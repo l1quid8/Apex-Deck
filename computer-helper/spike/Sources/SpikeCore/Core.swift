@@ -93,7 +93,7 @@ public enum Policy {
     guard let key = parts.last, !key.isEmpty, Set(parts).count == parts.count else { return nil }
     var flags: UInt64 = 0
     for modifier in parts.dropLast() {
-      guard let flag: UInt64 = ["Cmd": 1 << 20, "Shift": 1 << 17, "Alt": 1 << 19, "Control": 1 << 18][modifier] else { return nil }
+      guard let flag: UInt64 = ["Cmd": 1 << 20, "Shift": 1 << 17, "Alt": 1 << 19, "Control": 1 << 18, "Fn": 1 << 23][modifier] else { return nil }
       flags |= flag
     }
     let codes: [String: UInt16] = ["A":0,"S":1,"D":2,"F":3,"H":4,"G":5,"Z":6,"X":7,"C":8,"V":9,

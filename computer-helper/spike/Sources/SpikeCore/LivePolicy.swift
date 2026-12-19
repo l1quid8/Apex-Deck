@@ -24,6 +24,10 @@ public enum LiveEffect: Equatable {
   case scroll(ref: String, direction: String, steps: Int)
   /// `text` is the real value the host resolved from the handle; it has passed the field rules.
   case replaceField(ref: String, text: String)
+  /// `text` is the real value the host resolved; it may hold newlines and tabs (`typeTextOK`).
+  case typeText(ref: String?, text: String)
+  /// `keys` is a wire combo such as `cmd+t`, already validated by the decoder.
+  case pressKey(keys: String)
 }
 
 public enum LiveDecision: Equatable {
@@ -64,6 +68,15 @@ public enum LivePolicy {
       && text.rangeOfCharacter(from: .newlines.union(CharacterSet(charactersIn: "\t"))) == nil
   }
 
+  /// Longest `type_text` literal, in UTF-16 units.
+  public static let maxTypeTextUnits = 4000
+
+  /// Rules for `type_text` only: multi-line is allowed (`\n` Return, `\t` Tab) but no other control character.
+  public static func typeTextOK(_ text: String) -> Bool {
+    !text.isEmpty && text.utf16.count <= maxTypeTextUnits && Policy.text(text)
+      && !text.unicodeScalars.contains { $0.value == 13 || $0.value == 0x2028 || $0.value == 0x2029 }
+  }
+
   /// Decide without recording anything.
   public static func check(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
     proposal: LiveProposal, value: String? = nil, ledger: LiveActionLedger) -> LiveDecision {
@@ -91,6 +104,13 @@ public enum LivePolicy {
       guard let value else { return .refuse("needs_value") }
       guard fieldValueOK(value) else { return .refuse("invalid_value") }
       effect = .replaceField(ref: ref, text: value)
+    case .typeText(let ref, _):
+      guard let value else { return .refuse("needs_value") }
+      guard typeTextOK(value) else { return .refuse("invalid_value") }
+      effect = .typeText(ref: ref, text: value)
+    case .pressKey(let keys):
+      guard value == nil else { return .refuse("unexpected_value") }
+      effect = .pressKey(keys: keys)
     }
     guard level == .supervised else { return .refuse("not_supervised") }
     guard !state.takeover else { return .refuse("takeover") }

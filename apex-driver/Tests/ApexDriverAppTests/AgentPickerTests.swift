@@ -175,6 +175,19 @@ struct DriverWireParserTests {
         ]
     }
 
+    @Test func capabilitiesAcceptOldFourKeyAndNewAutopilotShapes() throws {
+        func parse(_ caps: [String: Any]) throws -> RuntimeSession.Capabilities? {
+            try RuntimeSession.parseCapabilities(try jsonData(["version": 1, "state": "profiles", "capabilities": caps]))
+        }
+        let four: [String: Any] = ["decide": true, "supervised": true, "voice_local": false, "voice_cloud": false]
+        #expect(try parse(four)?.autopilot == false)
+        #expect(try parse(four.merging(["autopilot": true]) { $1 })?.autopilot == true)
+        // Autopilot never reads on without supervised.
+        let off = ["decide": true, "supervised": false, "voice_local": false, "voice_cloud": false, "autopilot": true] as [String: Any]
+        #expect(try parse(off)?.autopilot == false)
+        #expect(throws: (any Error).self) { try parse(four.merging(["extra": true]) { $1 }) }
+    }
+
     @Test func parsesValidAgentsQualifyTargetsAndProfilesEnvelope() throws {
         let payload = try jsonData([
             "version": 1,

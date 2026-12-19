@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct Capabilities { pub decide: bool, pub supervised: bool, pub voice_local: bool, pub voice_cloud: bool }
+pub(crate) struct Capabilities { pub decide: bool, pub supervised: bool, pub autopilot: bool, pub voice_local: bool, pub voice_cloud: bool }
 
 // deny_unknown_fields: a document with extra keys is malformed ⇒ all false.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct Doc { decide: bool, supervised: bool, voice_local: bool, voice_cloud: bool }
+struct Doc { decide: bool, supervised: bool, #[serde(default)] autopilot: bool, voice_local: bool, voice_cloud: bool }
 
 fn path(data: &Path) -> PathBuf { data.join("driver-capabilities.json") }
 
@@ -30,6 +30,7 @@ pub(crate) fn current(data: &Path) -> Capabilities {
     Capabilities {
         decide: doc.decide,
         supervised: doc.decide && doc.supervised,
+        autopilot: doc.decide && doc.supervised && doc.autopilot,
         voice_local: doc.voice_local,
         voice_cloud: doc.voice_cloud,
     }
@@ -42,11 +43,14 @@ pub(crate) fn set(data: &Path, name: &str, on: bool) -> bool {
         "decide" => {
             doc.decide = on;
             // Turning decisions off must also drop the stronger level.
-            if !on { doc.supervised = false; }
+            if !on { doc.supervised = false; doc.autopilot = false; }
         }
         // Supervised needs decide; refuse rather than store a dead flag.
         "supervised" if on && !doc.decide => return false,
-        "supervised" => doc.supervised = on,
+        "supervised" => { doc.supervised = on; if !on { doc.autopilot = false; } }
+        // Autopilot needs supervised (and so decide).
+        "autopilot" if on && !(doc.decide && doc.supervised) => return false,
+        "autopilot" => doc.autopilot = on,
         "voice_local" => doc.voice_local = on,
         "voice_cloud" => doc.voice_cloud = on,
         _ => return false,
@@ -55,6 +59,10 @@ pub(crate) fn set(data: &Path, name: &str, on: bool) -> bool {
 }
 
 pub(crate) fn clear_all(data: &Path) -> bool {
+    // The protected store rejects writes to a ledger this process hasn't read
+    // (e.g. Emergency Cutoff right after a daemon restart). The read records the
+    // current revision even when the file is missing or malformed.
+    let _ = read(data);
     write(data, &Doc::default())
 }
 
@@ -123,11 +131,63 @@ mod tests {
     }
 
     #[test]
+    fn autopilot_requires_supervised_and_cascades_off() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!set(dir.path(), "autopilot", true));
+        set(dir.path(), "decide", true);
+        assert!(!set(dir.path(), "autopilot", true));
+        set(dir.path(), "supervised", true);
+        assert!(set(dir.path(), "autopilot", true));
+        assert!(current(dir.path()).autopilot);
+        set(dir.path(), "supervised", false);
+        assert!(!current(dir.path()).autopilot);
+        set(dir.path(), "supervised", true);
+        assert!(!current(dir.path()).autopilot, "must not silently return");
+        set(dir.path(), "autopilot", true);
+        set(dir.path(), "decide", false);
+        set(dir.path(), "decide", true);
+        set(dir.path(), "supervised", true);
+        assert!(!current(dir.path()).autopilot);
+        // hand-edited autopilot without supervised reads false
+        crate::authority_file::write(&path(dir.path()),
+            br#"{"decide":true,"supervised":false,"autopilot":true,"voice_local":false,"voice_cloud":false}"#).unwrap();
+        assert!(!current(dir.path()).autopilot);
+    }
+
+    #[test]
+    fn old_four_key_file_still_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::authority_file::write(&path(dir.path()),
+            br#"{"decide":true,"supervised":true,"voice_local":false,"voice_cloud":true}"#).unwrap();
+        let c = current(dir.path());
+        assert!(c.decide && c.supervised && c.voice_cloud && !c.autopilot);
+    }
+
+    #[test]
+    fn clear_all_clears_autopilot() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["decide", "supervised", "autopilot"] { assert!(set(dir.path(), n, true)); }
+        assert!(current(dir.path()).autopilot);
+        assert!(clear_all(dir.path()));
+        assert!(!current(dir.path()).autopilot);
+    }
+
+    #[test]
     fn clear_all_turns_everything_off() {
         let dir = tempfile::tempdir().unwrap();
         for n in ["decide", "supervised", "voice_local", "voice_cloud"] { assert!(set(dir.path(), n, true)); }
         assert_eq!(on(current(dir.path())), [true; 4]);
         assert!(clear_all(dir.path()));
+        assert_eq!(current(dir.path()), Capabilities::default());
+    }
+
+    #[test]
+    fn clear_all_reads_the_ledger_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["decide", "supervised"] { assert!(set(dir.path(), n, true)); }
+        let (cleared, reads) = crate::authority_file::tests::track_reads(|| clear_all(dir.path()));
+        assert!(cleared);
+        assert!(reads.contains(&path(dir.path())), "clear_all must read {:?} first: {reads:?}", path(dir.path()));
         assert_eq!(current(dir.path()), Capabilities::default());
     }
 }

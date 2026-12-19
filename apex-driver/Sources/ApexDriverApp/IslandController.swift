@@ -205,6 +205,7 @@ final class IslandController {
             do {
                 try await RuntimeSession.setCapability(name, on: on, connections: connections)
                 capabilities[name] = on
+                if (name == "decide" || name == "supervised"), !on { capabilities["autopilot"] = false }
                 if name == "decide", !on { capabilities["supervised"] = false }
             } catch InstalledRuntime.Failure.saveFailed {
                 model.showNotice("Couldn’t save. Check Apex Deck.")
@@ -250,7 +251,7 @@ final class IslandController {
         qualifyTargets = settings.qualifyTargets
         // The host is the authority; the mirror follows what it says.
         if let caps = settings.capabilities {
-            capabilities = ["decide": caps.decide, "supervised": caps.supervised,
+            capabilities = ["decide": caps.decide, "supervised": caps.supervised, "autopilot": caps.autopilot,
                             "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud]
         } else {
             capabilities = [:]

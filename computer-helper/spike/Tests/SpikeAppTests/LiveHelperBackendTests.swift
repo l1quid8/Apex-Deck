@@ -23,10 +23,10 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(choose(rows, bundles)?.pid, 6)
   }
 
-  func testRefusesApexDeckSecuritySurfacesAndUnknownOwnersInsteadOfLookingBehindThem() {
+  func testRefusesSecuritySurfacesAndUnknownOwnersInsteadOfLookingBehindThem() {
     let behind = row(20)
-    for bundle in ["dev.apexdeck.app", "dev.apexdeck.desktop", "com.apple.SecurityAgent", "com.apple.loginwindow",
-      "com.apple.systempreferences", "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.UserNotificationCenter"] {
+    for bundle in ["com.apple.SecurityAgent", "com.apple.loginwindow",
+      "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.UserNotificationCenter"] {
       XCTAssertNil(choose([row(10), behind], [10: bundle, 20: "com.apple.calculator"]), bundle)
     }
     XCTAssertNil(choose([row(10), behind], [20: "com.apple.calculator"]))            // no bundle ID
@@ -34,9 +34,187 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertNil(choose([], [:]))
   }
 
+  /// 2026-12-18: "how is it that apexdriver cannot use the mouse and keyboard for apex deck by my voice
+  /// command?" Deck was refused (`target_refused`). It is an app like any other now; the Driver's own
+  /// windows (Island, consent, Autopilot) and the UCU helper are still never targets.
+  func testApexDeckIsATargetButTheDriversOwnSurfacesAreNot() {
+    XCTAssertTrue(LiveTargetChoice.allowed("dev.apexdeck.app"))
+    XCTAssertEqual(choose([row(10), row(20)], [10: "dev.apexdeck.app", 20: "com.apple.calculator"])?.pid, 10)
+    XCTAssertEqual(try hinted([row(10)], LiveTargetHint(pid: 10, bundle: "dev.apexdeck.app", windowID: nil),
+      [10: "dev.apexdeck.app"]).get().pid, 10)
+    XCTAssertEqual(choose([row(2), row(3), row(10)], [2: "dev.apexdeck.driver", 3: "dev.apexdeck.unified-computer-use",
+      10: "dev.apexdeck.app"])?.pid, 10)
+    func code(_ r: Result<LiveTargetChoice.Row, Refusal>) -> String? { if case .failure(let e) = r { return e.code }; return nil }
+    // A hint at the Driver itself is skipped by bindTarget before this; if one ever got here it stays refused.
+    XCTAssertFalse(LiveTargetChoice.allowed("com.apple.SecurityAgent"))
+    XCTAssertEqual(code(hinted([row(12)], LiveTargetHint(pid: 12, bundle: "com.apple.loginwindow", windowID: nil),
+      [12: "com.apple.loginwindow"])), "target_refused")
+  }
+
+  /// The real layout on 2026-12-18 18:00 (front to back): full-screen Brave's two 40 px strips with no
+  /// accessibility children, its 109 px toolbar window with no accessibility window at all, then the
+  /// full-screen page, Deck, and Brave's normal YouTube window. The Driver bound the first strip and saw
+  /// 0 elements on every YouTube step.
+  private var fullScreenBrave: (rows: [LiveTargetChoice.Row], usable: Set<UInt32>) {
+    let brave: Int32 = 44, deck: Int32 = 88
+    let rows = [
+      LiveTargetChoice.Row(pid: brave, windowID: 19184, layer: 0, alpha: 1, frame: CGRect(x: 0, y: -1120, width: 1920, height: 40)),
+      LiveTargetChoice.Row(pid: brave, windowID: 19183, layer: 0, alpha: 1, frame: CGRect(x: 0, y: -1121, width: 1920, height: 41)),
+      LiveTargetChoice.Row(pid: brave, windowID: 19479, layer: 0, alpha: 1, frame: CGRect(x: 0, y: -1080, width: 1920, height: 109)),
+      LiveTargetChoice.Row(pid: brave, windowID: 19182, layer: 0, alpha: 1, frame: CGRect(x: 0, y: -1080, width: 1920, height: 1080)),
+      LiveTargetChoice.Row(pid: deck, windowID: 19577, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 29, width: 1352, height: 761)),
+      LiveTargetChoice.Row(pid: brave, windowID: 10433, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 29, width: 1352, height: 761)),
+    ]
+    // Only real windows have an accessibility window with something in it (the strips have none inside).
+    return (rows, [19182, 19577, 10433])
+  }
+
+  func testFullScreenBrowserStripsAreNeverTheTarget() throws {
+    let (rows, usable) = fullScreenBrave
+    let bundles: [Int32: String] = [44: "com.brave.Browser", 88: "dev.apexdeck.app"]
+    let pick = LiveTargetChoice.choose(rows: rows, ownPID: 1, bundle: { bundles[$0] }, usable: { usable.contains($0.windowID) })
+    XCTAssertEqual(pick?.windowID, 19182, "the full-screen page, not a strip")
+    let hint = LiveTargetHint(pid: 44, bundle: "com.brave.Browser", windowID: nil)
+    XCTAssertEqual(try LiveTargetChoice.chooseHinted(rows: rows, hint: hint, bundle: { bundles[$0] },
+      usable: { usable.contains($0.windowID) }).get().windowID, 19182)
+    // A remembered strip is not a window either: the app's front-most real window wins.
+    let rememberedStrip = LiveTargetHint(pid: 44, bundle: "com.brave.Browser", windowID: 19184)
+    XCTAssertEqual(try LiveTargetChoice.chooseHinted(rows: rows, hint: rememberedStrip, bundle: { bundles[$0] },
+      usable: { usable.contains($0.windowID) }).get().windowID, 19182)
+    // A remembered real window still wins over the front one.
+    let remembered = LiveTargetHint(pid: 44, bundle: "com.brave.Browser", windowID: 10433)
+    XCTAssertEqual(try LiveTargetChoice.chooseHinted(rows: rows, hint: remembered, bundle: { bundles[$0] },
+      usable: { usable.contains($0.windowID) }).get().windowID, 10433)
+    // Size alone rules the strips out even when accessibility can't be asked.
+    XCTAssertEqual(LiveTargetChoice.choose(rows: Array(rows.prefix(2)) + [rows[3]], ownPID: 1, bundle: { bundles[$0] })?.windowID, 19182)
+  }
+
+  func testAnAppWithOnlyStripsHasNoTarget() {
+    let strip = LiveTargetChoice.Row(pid: 10, windowID: 1, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 0, width: 900, height: 32))
+    func code(_ r: Result<LiveTargetChoice.Row, Refusal>) -> String? { if case .failure(let e) = r { return e.code }; return nil }
+    XCTAssertEqual(code(LiveTargetChoice.chooseHinted(rows: [strip], hint: LiveTargetHint(pid: 10, bundle: "com.example.term", windowID: nil),
+      bundle: { _ in "com.example.term" })), "target_gone")
+    // A strip of another app in front does not decide the app: the person's window behind it does.
+    let otherStrip = LiveTargetChoice.Row(pid: 10, windowID: 1, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 0, width: 900, height: 32))
+    XCTAssertEqual(LiveTargetChoice.choose(rows: [otherStrip, row(20)], ownPID: 1,
+      bundle: { [10: "com.example.term", 20: "com.apple.notes"][$0] })?.pid, 20)
+    // A full-size window the Mac can't read is still the app in front: no other app's window is bound instead.
+    XCTAssertNil(LiveTargetChoice.choose(rows: [row(10), row(20)], ownPID: 1, bundle: { [10: "com.example.term", 20: "com.apple.notes"][$0] },
+      usable: { $0.pid != 10 }))
+  }
+
+  /// Review of d135ef84 (2026-12-18): when Brave's accessibility read failed, `choose` passed over every
+  /// Brave window and bound the next app behind it (Deck here, TextEdit in the review). The app in front
+  /// decides; only its own windows can be bound.
+  func testAnUnreadableFrontAppNeverHandsTheTargetToTheAppBehindIt() {
+    let (rows, _) = fullScreenBrave
+    let textEdit = LiveTargetChoice.Row(pid: 55, windowID: 700, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 29, width: 900, height: 700))
+    let bundles: [Int32: String] = [44: "com.brave.Browser", 88: "dev.apexdeck.app", 55: "com.apple.TextEdit"]
+    XCTAssertNil(LiveTargetChoice.choose(rows: rows + [textEdit], ownPID: 1, bundle: { bundles[$0] }, usable: { $0.pid != 44 }))
+    // Brave's other real window (behind Deck) is still Brave, so it may be bound when the full-screen one can't be read.
+    XCTAssertEqual(LiveTargetChoice.choose(rows: rows + [textEdit], ownPID: 1, bundle: { bundles[$0] },
+      usable: { $0.windowID == 10433 || $0.pid != 44 })?.windowID, 10433)
+  }
+
+  /// Review of d135ef84: every window got its own one-second probe. The remembered window is probed first
+  /// (one probe in the usual case), strips are ruled out by size without a probe, and probing stops at the
+  /// first window that works.
+  func testProbesTheRememberedWindowFirstAndStopsAtTheFirstWorkableOne() throws {
+    let (rows, usable) = fullScreenBrave
+    let bundles: [Int32: String] = [44: "com.brave.Browser", 88: "dev.apexdeck.app"]
+    var probed = [UInt32]()
+    let probe: (LiveTargetChoice.Row) -> Bool = { probed.append($0.windowID); return usable.contains($0.windowID) }
+    let remembered = LiveTargetHint(pid: 44, bundle: "com.brave.Browser", windowID: 10433)
+    XCTAssertEqual(try LiveTargetChoice.chooseHinted(rows: rows, hint: remembered, bundle: { bundles[$0] }, usable: probe).get().windowID, 10433)
+    XCTAssertEqual(probed, [10433])
+    probed = []
+    let noWindow = LiveTargetHint(pid: 44, bundle: "com.brave.Browser", windowID: nil)
+    XCTAssertEqual(try LiveTargetChoice.chooseHinted(rows: rows, hint: noWindow, bundle: { bundles[$0] }, usable: probe).get().windowID, 19182)
+    XCTAssertEqual(probed, [19479, 19182], "strips are never probed; nothing after the page is")
+    probed = []
+    XCTAssertEqual(LiveTargetChoice.choose(rows: rows, ownPID: 1, bundle: { bundles[$0] }, usable: probe)?.windowID, 19182)
+    XCTAssertEqual(probed, [19479, 19182])
+    // A remembered window that stopped working is probed once, then the others front to back.
+    probed = []
+    let stale = LiveTargetHint(pid: 44, bundle: "com.brave.Browser", windowID: 19479)
+    XCTAssertEqual(try LiveTargetChoice.chooseHinted(rows: rows, hint: stale, bundle: { bundles[$0] }, usable: probe).get().windowID, 19182)
+    XCTAssertEqual(probed, [19479, 19182])
+  }
+
+  /// All the probes of one bind share one budget, so a hung app costs at most that budget, not a second per window.
+  func testAllProbesOfOneBindShareOneDeadline() {
+    var clock = 10.0
+    var given = [Double]()
+    let probe = LiveTargetChoice.budgeted(1.0, now: { clock }) { _, left in given.append(left); clock += 0.6; return false }
+    let window = row(10)
+    XCTAssertFalse(probe(window)); XCTAssertFalse(probe(window)); XCTAssertFalse(probe(window))
+    XCTAssertEqual(given.count, 2, "the third probe would start after the budget is spent")
+    XCTAssertEqual(given[0], 1.0, accuracy: 1e-9)
+    XCTAssertEqual(given[1], 0.4, accuracy: 1e-9)
+  }
+
+  /// Review of d135ef84: the practice build of the Driver (dev.apexdeck.driver.practice) passed `allowed`,
+  /// so a request could open or click that build's own Stop and Autopilot switches.
+  func testEveryBuildOfTheDriverAndTheHelperIsItsOwnSurface() {
+    for bundle in ["dev.apexdeck.driver", "dev.apexdeck.driver.practice", "DEV.APEXDECK.DRIVER.PRACTICE", "dev.apexdeck.driver.nightly",
+      "dev.apexdeck.unified-computer-use", "dev.apexdeck.unified-computer-use.nightly", "dev.apexdeck.unified-computer-use.dev"] {
+      XCTAssertFalse(LiveTargetChoice.allowed(bundle), bundle)
+      XCTAssertTrue(LiveTargetChoice.isOwnSurface(bundle, pid: 9, ownPID: 1), bundle)
+      XCTAssertNil(BrowserNavigation(launch: bundle), bundle)
+    }
+    XCTAssertEqual(choose([row(2), row(3)], [2: "dev.apexdeck.driver.practice", 3: "com.apple.notes"])?.pid, 3)
+    XCTAssertTrue(LiveTargetChoice.allowed("dev.apexdeck.app"))
+    XCTAssertTrue(LiveTargetChoice.allowed("dev.apexdeck.app.nightly"))
+  }
+
+  func testARefusedAppInFrontStillFailsClosedWhateverItsShape() {
+    let securityStrip = LiveTargetChoice.Row(pid: 10, windowID: 1, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 0, width: 400, height: 30))
+    XCTAssertNil(LiveTargetChoice.choose(rows: [securityStrip, row(20)], ownPID: 1,
+      bundle: { [10: "com.apple.SecurityAgent", 20: "com.apple.notes"][$0] }))
+  }
+
+  func testSystemSettingsIsAllowedButTheDriverAndLoginWindowStayRefused() {
+    XCTAssertEqual(choose([row(10)], [10: "com.apple.systempreferences"])?.pid, 10)
+    XCTAssertEqual(choose([row(10)], [10: "com.apple.Safari"])?.pid, 10)
+    XCTAssertEqual(choose([row(10)], [10: "com.apple.finder"])?.pid, 10)
+    XCTAssertTrue(LiveTargetChoice.allowed("com.apple.systempreferences"))
+    XCTAssertFalse(LiveTargetChoice.allowed("dev.apexdeck.driver"))
+    XCTAssertFalse(LiveTargetChoice.allowed("com.apple.loginwindow"))
+    // The Driver's own surface is skipped (the app behind it decides), never a target.
+    XCTAssertEqual(choose([row(2), row(3)], [2: "dev.apexdeck.driver", 3: "com.apple.systempreferences"])?.pid, 3)
+  }
+
+  private func hinted(_ rows: [LiveTargetChoice.Row], _ hint: LiveTargetHint, _ bundles: [Int32: String]) -> Result<LiveTargetChoice.Row, Refusal> {
+    LiveTargetChoice.chooseHinted(rows: rows, hint: hint, bundle: { bundles[$0] })
+  }
+
+  func testHintPicksTheAppThePersonWasInNotTheFrontMostWindow() throws {
+    let rows = [row(10), row(11)]
+    let bundles: [Int32: String] = [10: "com.apple.safari", 11: "com.apple.systempreferences"]
+    XCTAssertEqual(try hinted(rows, LiveTargetHint(pid: 11, bundle: "com.apple.systempreferences", windowID: nil), bundles).get().pid, 11)
+    // A remembered window id wins over the app's front window.
+    let second = LiveTargetChoice.Row(pid: 11, windowID: 999, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 0, width: 300, height: 300))
+    XCTAssertEqual(try hinted([row(11), second], LiveTargetHint(pid: 11, bundle: "com.apple.systempreferences", windowID: 999), bundles).get().windowID, 999)
+    // Each goal re-picks: a different hint gives a different app from the same window list.
+    XCTAssertEqual(try hinted(rows, LiveTargetHint(pid: 10, bundle: "com.apple.Safari", windowID: nil), bundles).get().pid, 10)
+  }
+
+  func testHintFailsClosed() {
+    let bundles: [Int32: String] = [10: "com.apple.safari", 11: "dev.apexdeck.driver", 12: "com.apple.loginwindow", 13: "com.apple.finder"]
+    func code(_ r: Result<LiveTargetChoice.Row, Refusal>) -> String? { if case .failure(let e) = r { return e.code }; return nil }
+    // pid reused by another app since the press
+    XCTAssertEqual(code(hinted([row(10)], LiveTargetHint(pid: 10, bundle: "com.apple.notes", windowID: nil), bundles)), "target_gone")
+    // no usable window
+    XCTAssertEqual(code(hinted([row(10, alpha: 0), row(10, layer: 25)], LiveTargetHint(pid: 10, bundle: "com.apple.Safari", windowID: nil), bundles)), "target_gone")
+    XCTAssertEqual(code(hinted([row(12)], LiveTargetHint(pid: 12, bundle: "com.apple.loginwindow", windowID: nil), bundles)), "target_refused")
+    XCTAssertEqual(code(hinted([row(11)], LiveTargetHint(pid: 11, bundle: "dev.apexdeck.driver", windowID: nil), bundles)), "target_refused")
+    // Finder is an app like any other
+    XCTAssertNil(code(hinted([row(13)], LiveTargetHint(pid: 13, bundle: "com.apple.finder", windowID: nil), bundles)))
+  }
+
   func testTargetErrorsAndDialAreRefusedBeforeBinding() {
     let backend = LiveHelperBackend(activity: nil)
-    XCTAssertThrowsError(try backend.observe(view: 1, detail: "ax", crop: nil))
+    XCTAssertThrowsError(try backend.observe(view: 1, detail: "ax", crop: nil, exempt: []))
     XCTAssertThrowsError(try backend.dial(view: 1, ref: "e1", op: "begin", value: nil))
     XCTAssertThrowsError(try backend.deliver(.click(ref: "e1"), view: 1, id: String(repeating: "1", count: 32), guardOpen: {}))
     backend.abortDial(); backend.close(); backend.close()
@@ -45,6 +223,212 @@ final class LiveHelperBackendTests: XCTestCase {
   func testShortCodeKeepsOnlyTheFirstToken() {
     XCTAssertEqual(LiveHelperBackend.shortCode(Refusal("field_changed_before_dispatch; read again")), "field_changed_before_dispatch")
     XCTAssertEqual(LiveHelperBackend.shortCode(NSError(domain: "x", code: 1)), "not_delivered")
+  }
+
+  /// Review of d4c0365a: after a click on a word read off the frame, a field that merely kept focus (the address
+  /// bar, another box) must not get the text. Only the editable element of the bound window under the click does.
+  func testTypingAfterAClickOnAWordNeedsTheFieldUnderTheClick() {
+    let click = CGPoint(x: 400, y: 120)
+    let searchBox = CGRect(x: 300, y: 100, width: 400, height: 40)
+    XCTAssertTrue(LiveHelperBackend.clickedInto(click, focused: searchBox, editable: true, inWindow: true))
+    // 2 pt of slack for the field's border.
+    XCTAssertTrue(LiveHelperBackend.clickedInto(CGPoint(x: 299, y: 120), focused: searchBox, editable: true, inWindow: true))
+    // The address bar kept focus: editable, but nowhere near the click.
+    let addressBar = CGRect(x: 120, y: 10, width: 900, height: 30)
+    XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: addressBar, editable: true, inWindow: true))
+    // Under the click but not editable, in another window, or with no readable frame.
+    XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: searchBox, editable: false, inWindow: true))
+    XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: searchBox, editable: true, inWindow: false))
+    XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: nil, editable: true, inWindow: true))
+  }
+
+  /// Review of a40dba3c: focus can move between the field's check and the keys (the page, a pop-up, another app).
+  /// Before every batch of keys, focus must still be where this type_text was fixed to type.
+  func testKeysGoOnlyWhereTheFieldWasFixed() {
+    typealias Target = LiveHelperBackend.KeyTarget<Int>
+    // 10 is the named search box and 11 the text field inside it; 20 is the address bar; 30 is a password field.
+    func go(_ target: Target, _ focused: Int?, front: Bool = true) -> Target? {
+      LiveHelperBackend.keysMayGo(to: target, focused: focused, frontmost: front, same: { $0 == $1 },
+        within: { $0 == $1 || ($0 == 11 && $1 == 10) }, protected: { $0 == 30 })
+    }
+    // The named box, or the field inside it, took focus: the first keys pin exactly that element.
+    XCTAssertEqual(go(.named(10), 11)?.element, 11)
+    XCTAssertEqual(go(.named(10), 10)?.element, 10)
+    XCTAssertNil(go(.named(10), nil)?.element, "focus not seen yet")
+    XCTAssertEqual(go(.field(11), 11)?.element, 11)
+    // Focus went to the address bar, a password field or nowhere, or the app went behind: nothing more is typed.
+    XCTAssertNil(go(.named(10), 20))
+    XCTAssertNil(go(.field(11), 20))
+    XCTAssertNil(go(.field(11), 10), "exactly the element pinned, not the box around it")
+    XCTAssertNil(go(.field(11), nil))
+    XCTAssertNil(go(.field(11), 11, front: false))
+    XCTAssertNil(go(.field(30), 30), "never a password field")
+    // Typing at the cursor: whatever held focus when typing began, and only that.
+    XCTAssertEqual(go(.cursor(20), 20)?.element, 20)
+    XCTAssertNil(go(.cursor(20), 10))
+    XCTAssertNil(go(.cursor(20), nil))
+    XCTAssertNotNil(go(.cursor(nil), nil), "an app that never says where focus is")
+    XCTAssertNil(go(.cursor(nil), 20))
+    XCTAssertNil(go(.cursor(30), 30))
+  }
+
+  /// Review of 5a770b59: reading focus and the front app can each take a busy app's whole AX timeout. Stop, a
+  /// takeover or another app coming forward in that time must still stop the key: what the reads approved goes out
+  /// only if the last check, right before the key, still passes.
+  func testNoKeyGoesOutAfterStopOrAnAppSwitchDuringTheFieldCheck() {
+    typealias Target = LiveHelperBackend.KeyTarget<Int>
+    var stopped = false, front = true, sent = 0, clock = 0.0, naps = 0
+    func reset() { stopped = false; front = true; sent = 0; clock = 0; naps = 0 }
+    func open() throws { if stopped { throw LiveNotDelivered(code: "fence_closed") } }
+    func run(_ target: Target, focused: () -> Int?, frontmost: (() -> Bool)? = nil) throws -> Target {
+      try LiveHelperBackend.awaitKeys(target, wait: 0.5, stillOpen: open, focused: focused,
+        frontmost: { frontmost?() ?? front },
+        go: { try LiveHelperBackend.lastCheck(.foreground, stillOpen: open, targetInFront: { front }); sent += 1 },
+        same: { $0 == $1 }, within: { $0 == $1 }, protected: { _ in false },
+        now: { clock }, sleep: { clock += $0; naps += 1 })
+    }
+    func code(_ error: Error) -> String? { (error as? LiveNotDelivered)?.code }
+
+    // Nothing stops: the key may go, and the last check ran once.
+    reset()
+    XCTAssertEqual(try run(.named(10), focused: { 10 }).element, 10)
+    XCTAssertEqual(sent, 1)
+    // Stop lands while focus is read.
+    reset()
+    XCTAssertThrowsError(try run(.field(11), focused: { stopped = true; return 11 })) { XCTAssertEqual(code($0), "fence_closed") }
+    XCTAssertEqual(sent, 0)
+    // Another app comes forward while focus is read: the front app is read after focus.
+    reset()
+    XCTAssertThrowsError(try run(.field(11), focused: { front = false; return 11 })) {
+      XCTAssertEqual(code($0), "field_focus_changed")
+    }
+    XCTAssertEqual(sent, 0)
+    // Another app comes forward between the front-app read and the key.
+    reset()
+    XCTAssertThrowsError(try run(.field(11), focused: { 11 }, frontmost: { defer { front = false }; return front })) {
+      XCTAssertEqual(code($0), "target_changed")
+    }
+    XCTAssertEqual(sent, 0)
+    // Stop while waiting for focus to land ends the wait on the next pass, not at the deadline.
+    reset()
+    var reads = 0
+    XCTAssertThrowsError(try run(.named(10), focused: {
+      reads += 1
+      if reads == 1 { stopped = true }
+      return reads >= 3 ? 10 : 20
+    })) { XCTAssertEqual(code($0), "fence_closed") }
+    XCTAssertEqual(naps, 1)
+    XCTAssertEqual(sent, 0)
+  }
+
+  /// Review of 5a770b59: Stop between two batches of keys came back as "nothing sent". Once a key, click or text write
+  /// may have gone out, whatever is thrown is uncertain; before that it is a clean refusal.
+  func testStopAfterABatchWentOutIsUncertainNeverNothingSent() {
+    var stopped = false, sent = false, typed = [String]()
+    func open() throws { if stopped { throw LiveNotDelivered(code: "fence_closed") } }
+    do {
+      // As `typeText` does right before each batch `Input.type` posts.
+      for batch in ["the quick brown ", "fox jumps over"] {
+        _ = try LiveHelperBackend.awaitKeys(LiveHelperBackend.KeyTarget<Int>.field(11), wait: 0.2, stillOpen: open,
+          focused: { 11 }, frontmost: { true }, go: { try open(); sent = true },
+          same: { $0 == $1 }, within: { $0 == $1 }, protected: { _ in false }, now: { 0 }, sleep: { _ in })
+        typed.append(batch)
+        stopped = true  // Stop, right after the first batch went out
+      }
+      XCTFail("Stop must end the typing")
+    } catch {
+      XCTAssertEqual(typed, ["the quick brown "])
+      let settled = LiveHelperBackend.settled(error, sent: sent, acting: true)
+      XCTAssertFalse(settled is LiveNotDelivered, "a batch went out")
+      XCTAssertEqual((settled as? Refusal)?.code, "fence_closed; delivery_uncertain")
+    }
+    // The same Stop before anything went out is a clean refusal.
+    XCTAssertEqual((LiveHelperBackend.settled(LiveNotDelivered(code: "fence_closed"), sent: false, acting: true)
+      as? LiveNotDelivered)?.code, "fence_closed")
+    // Before the act phase with nothing sent, any refusal is clean; a focusing click that went out makes it uncertain.
+    XCTAssertEqual((LiveHelperBackend.settled(Refusal("moved"), sent: false, acting: false) as? LiveNotDelivered)?.code, "moved")
+    XCTAssertTrue(LiveHelperBackend.settled(Refusal("not_a_text_field"), sent: true, acting: false) is Refusal)
+    // In the act phase, only the codes proven to come before posting are clean (the caller turns those into
+    // LiveNotDelivered); anything else stays uncertain.
+    XCTAssertTrue(LiveHelperBackend.settled(Refusal("cancelled_or_stopped"), sent: false, acting: true) is Refusal)
+  }
+
+  /// Review of 86083a27: `goingOut` read the front app after its last Stop check, so a Stop landing during that read
+  /// let the input through. Nothing goes out unless Stop is checked again after the front read.
+  func testAStopDuringTheFrontAppReadStillStopsTheInput() {
+    var stopped = false, opens = 0, frontReads = 0
+    func reset() { stopped = false; opens = 0; frontReads = 0 }
+    func open() throws { opens += 1; if stopped { throw LiveNotDelivered(code: "fence_closed") } }
+    func code(_ error: Error) -> String? { (error as? LiveNotDelivered)?.code }
+
+    // Stop lands while the front app is read.
+    reset()
+    XCTAssertThrowsError(try LiveHelperBackend.lastCheck(.foreground, stillOpen: open,
+      targetInFront: { frontReads += 1; stopped = true; return true })) { XCTAssertEqual(code($0), "fence_closed") }
+    XCTAssertEqual(frontReads, 1)
+    // Another app in front.
+    reset()
+    XCTAssertThrowsError(try LiveHelperBackend.lastCheck(.foreground, stillOpen: open,
+      targetInFront: { frontReads += 1; return false })) { XCTAssertEqual(code($0), "target_changed") }
+    // Nothing stops: Stop is checked on both sides of the one front read.
+    reset()
+    XCTAssertNoThrow(try LiveHelperBackend.lastCheck(.foreground, stillOpen: open, targetInFront: { frontReads += 1; return true }))
+    XCTAssertEqual(opens, 2)
+    XCTAssertEqual(frontReads, 1)
+    // Background input goes to the process, not to the front app: the front app isn't read, Stop still is, twice.
+    reset()
+    XCTAssertNoThrow(try LiveHelperBackend.lastCheck(.background, stillOpen: open, targetInFront: { frontReads += 1; return false }))
+    XCTAssertEqual(frontReads, 0)
+    XCTAssertEqual(opens, 2)
+    stopped = true
+    XCTAssertThrowsError(try LiveHelperBackend.lastCheck(.background, stillOpen: open, targetInFront: { true })) {
+      XCTAssertEqual(code($0), "fence_closed")
+    }
+  }
+
+  /// Review of 86083a27: a click made its last check before moving the pointer, then pressed 20 ms later. A press
+  /// with the real pointer goes to whatever is under it, so another app coming forward in between took the click.
+  /// The last check now runs right before every press, and nothing runs between a press and its release.
+  func testNoClickGoesToAnAppThatCameForwardAfterThePointerMoved() {
+    var front = true, stopped = false, events = [String]()
+    func reset() { front = true; stopped = false; events = [] }
+    func open() throws { if stopped { throw LiveNotDelivered(code: "fence_closed") } }
+    func code(_ error: Error) -> String? { (error as? LiveNotDelivered)?.code }
+    // `beforePress` as `deliver` passes it: `goingOut`'s check.
+    func click(count: Int = 1, during pause: (Double) -> Void) throws {
+      try Input.pointerClick(count: count,
+        move: { events.append("move") },
+        beforePress: {
+          try LiveHelperBackend.lastCheck(.foreground, stillOpen: open, targetInFront: { front })
+          events.append("checked")
+        },
+        press: { events.append("down\($0)") },
+        release: { events.append("up\($0)") },
+        pause: { events.append("pause"); pause($0) })
+    }
+
+    // Nothing changes: the check comes after the pointer settles, right before the press.
+    reset()
+    XCTAssertNoThrow(try click(during: { _ in }))
+    XCTAssertEqual(events, ["move", "pause", "checked", "down1", "pause", "up1"])
+    // Another app comes forward while the pointer settles: no press.
+    reset()
+    XCTAssertThrowsError(try click(during: { if $0 == 0.02 { front = false } })) { XCTAssertEqual(code($0), "target_changed") }
+    XCTAssertEqual(events, ["move", "pause"])
+    // Stop while the pointer settles: no press.
+    reset()
+    XCTAssertThrowsError(try click(during: { if $0 == 0.02 { stopped = true } })) { XCTAssertEqual(code($0), "fence_closed") }
+    XCTAssertEqual(events, ["move", "pause"])
+    // A double click: another app coming forward between the clicks stops the second press; the first was released.
+    reset()
+    XCTAssertThrowsError(try click(count: 2, during: { if $0 == 0.06 { front = false } })) {
+      XCTAssertEqual(code($0), "target_changed")
+    }
+    XCTAssertEqual(events, ["move", "pause", "checked", "down1", "pause", "up1", "pause"])
+    // Stop between a press and its release: the button is still released, never left held down.
+    reset()
+    XCTAssertNoThrow(try click(during: { if $0 == 0.03 { stopped = true } }))
+    XCTAssertEqual(events, ["move", "pause", "checked", "down1", "pause", "up1"])
   }
 }
 #endif

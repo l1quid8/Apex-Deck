@@ -78,6 +78,10 @@ final class RuntimeSession: @unchecked Sendable {
         var profile: String?
         var voice: String?
         var route: String?
+        // The app the person was in at Option+Space (goal only): pid, bundle id, front window number.
+        var app_pid: UInt64?
+        var app_bundle: String?
+        var app_window: UInt64?
     }
 
     /// Consent options (C3 `consent.profile` / `consent.voice`). Set before `.consent`.
@@ -105,9 +109,14 @@ final class RuntimeSession: @unchecked Sendable {
     private var service: RuntimeSocket?
     private var fence: (socket: RuntimeSocket, frame: Data)?
 
+    /// Where each goal learns which app the person was in. Tests inject their own.
+    private let targetHint: @Sendable () -> TargetMemory.Snapshot?
+
     init(connections: InstalledRuntime.Connections = .installed,
+         targetHint: @escaping @Sendable () -> TargetMemory.Snapshot? = { TargetMemory.current },
          onEvent: @escaping @Sendable (RuntimeEvent) -> Void = { _ in },
          onLoss: @escaping @Sendable () -> Void) {
+        self.targetHint = targetHint
         self.connections = connections
         self.onEvent = onEvent
         self.onLoss = onLoss
@@ -288,7 +297,13 @@ final class RuntimeSession: @unchecked Sendable {
                   (source == .speech) == (utterance != nil && epoch != nil),
                   source == .speech || (utterance == nil && epoch == nil) else { throw Failure.invalidInput }
             op = "goal"; expected = .ready
-            extra = { $0.text = value; $0.source = source.rawValue; $0.utterance = utterance; $0.epoch = epoch }
+            let app = targetHint()
+            extra = {
+                $0.text = value; $0.source = source.rawValue; $0.utterance = utterance; $0.epoch = epoch
+                if let app {
+                    $0.app_pid = UInt64(app.pid); $0.app_bundle = app.bundle; $0.app_window = app.window.map(UInt64.init)
+                }
+            }
         case (.ready, .onset(let epoch, let utterance)):
             op = "onset"; expected = .ready
             extra = { $0.epoch = epoch; $0.utterance = utterance }
@@ -390,7 +405,7 @@ final class RuntimeSession: @unchecked Sendable {
 
     struct Profile: Equatable, Sendable { let id: String; let name: String; let level: String }
 
-    /// `capability` op. `decide|supervised|voice_local|voice_cloud`. Throws saveFailed.
+    /// `capability` op. `decide|supervised|autopilot|voice_local|voice_cloud`. Throws saveFailed.
     static func setCapability(_ name: String, on: Bool, connections: InstalledRuntime.Connections) async throws {
         try await Task.detached(priority: .userInitiated) {
             let client = RuntimeSession(connections: connections, onLoss: {})
@@ -411,6 +426,8 @@ final class RuntimeSession: @unchecked Sendable {
     /// The four protected flags as the host holds them (`profiles` reply).
     struct Capabilities: Sendable, Equatable {
         var decide = false, supervised = false, voiceLocal = false, voiceCloud = false
+        /// Act without a per-action ⌘↵. Requires `supervised`; the host clears it with either.
+        var autopilot = false
     }
 
     struct DriverSettings: Equatable, Sendable {
@@ -454,11 +471,13 @@ final class RuntimeSession: @unchecked Sendable {
     static func parseCapabilities(_ data: Data) throws -> Capabilities? {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let raw = object["capabilities"] else { return nil }
-        guard let flags = raw as? [String: Any], Set(flags.keys) == ["decide", "supervised", "voice_local", "voice_cloud"],
+        let base: Set<String> = ["decide", "supervised", "voice_local", "voice_cloud"]
+        guard let flags = raw as? [String: Any], Set(flags.keys) == base || Set(flags.keys) == base.union(["autopilot"]),
               let decide = flags["decide"] as? Bool, let supervised = flags["supervised"] as? Bool,
               let local = flags["voice_local"] as? Bool, let cloud = flags["voice_cloud"] as? Bool
         else { throw Failure.invalidReply }
-        return Capabilities(decide: decide, supervised: supervised, voiceLocal: local, voiceCloud: cloud)
+        return Capabilities(decide: decide, supervised: supervised, voiceLocal: local, voiceCloud: cloud,
+                            autopilot: decide && supervised && (flags["autopilot"] as? Bool ?? false))
     }
 
     /// `profiles` op: qualified model profiles for the menu. Reply, then EOF.

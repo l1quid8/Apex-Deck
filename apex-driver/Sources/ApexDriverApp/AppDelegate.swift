@@ -139,6 +139,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func sessionUnavailable(_ notification: Notification) {
         focus.clear()
+        TargetMemory.forget()
         stop()
         recorder?.close()
         recorder = nil
@@ -172,6 +173,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             presentWindow(consent)
             return
         }
+        // The app the person is in right now, before the Island shows. Every goal sent from this
+        // invocation binds that app, not whichever window was in front the first time.
+        TargetMemory.remember()
         if controller.model.isVisible && controller.model.phase != .ended {
             panel?.orderFrontRegardless()
             return
@@ -489,6 +493,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let supervised = menu.addItem(withTitle: "Allow supervised clicks…", action: #selector(toggleSupervised), keyEquivalent: "")
         supervised.target = self
         supervised.state = controller.capabilities["supervised"] == true ? .on : .off
+        let autopilotAvailable = controller.capabilities["supervised"] == true
+        // Without an action the item is disabled by the menu itself; the host refuses it without supervised anyway.
+        let autopilot = menu.addItem(withTitle: "Act without asking (Autopilot)…",
+                                     action: autopilotAvailable ? #selector(toggleAutopilot) : nil, keyEquivalent: "")
+        autopilot.target = autopilotAvailable ? self : nil
+        autopilot.state = controller.capabilities["autopilot"] == true ? .on : .off
 
         let voice = NSMenuItem(title: "Voice", action: nil, keyEquivalent: "")
         let voiceMenu = NSMenu(title: "Voice")
@@ -579,6 +589,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                           "ApexDriver may click, scroll and fill one field at a time in the app you are using. " +
                           "Each action waits for you to press ⌘↵. Esc declines.", button: "Allow") {
             controller.setCapability("supervised", on: true)
+        }
+    }
+
+    @objc private func toggleAutopilot() {
+        if controller.capabilities["autopilot"] == true {
+            controller.setCapability("autopilot", on: false)
+        } else if confirm("Turn on Autopilot?",
+                          "ApexDriver will click, scroll and fill fields in the app you are using without waiting for ⌘↵. " +
+                          "Moving the mouse, typing, Esc or Stop takes control back at once.", button: "Turn on") {
+            controller.setCapability("autopilot", on: true)
         }
     }
 

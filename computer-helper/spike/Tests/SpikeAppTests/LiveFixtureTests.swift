@@ -4,6 +4,9 @@ import XCTest
 import SpikeCore
 @testable import SpikeApp
 
+/// What the fixture draws without accessibility (LiveFixture's `DrawnWords.text`).
+private enum DrawnWordsText { static let text = "Jazz Session 1" }
+
 /// Opt-in component test. Only the throwaway child receives AX writes. No key events,
 /// pointer input, live session, provider, microphone, or installed app is involved.
 final class LiveFixtureTests: XCTestCase {
@@ -17,6 +20,75 @@ final class LiveFixtureTests: XCTestCase {
   }
 
   func testNoteField() throws { try withFixture(noteOnly: true) }
+
+  /// Words drawn with nothing in the accessibility tree become a pressable item, pass the fresh re-check
+  /// right before a click, and are refused under the Island and as a dial. No pointer or key input.
+  func testDrawnWordsBecomeItems() throws {
+    guard let path = ProcessInfo.processInfo.environment["APEX_DRIVER_TEST_FIXTURE"] else {
+      throw XCTSkip("LiveFixture/scripts/run.sh --check only")
+    }
+    guard Server.sessionAvailable() else { throw Refusal("fixture_requires_unlocked_session") }
+    let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    let bundle = try XCTUnwrap(Bundle(url: url)?.bundleIdentifier)
+    guard bundle.hasPrefix("test.apexdriver.livefixture."), AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()
+    else { throw Refusal("fixture_preflight_failed") }
+    let child = Process()
+    child.executableURL = url.appendingPathComponent("Contents/MacOS/LiveFixture")
+    let trigger = FileManager.default.temporaryDirectory.appendingPathComponent("swap-words-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: trigger) }
+    child.arguments = ["--background", "--front", "--seed", "7", "--swap-words-when", trigger.path]
+    child.standardOutput = FileHandle.nullDevice
+    try child.run()
+    defer { if child.isRunning { child.terminate() }; child.waitUntilExit() }
+    let id = child.processIdentifier
+    let root = AXUIElementCreateApplication(id)
+    let (window, number): (AXUIElement, CGWindowID) = try eventually {
+      let windows = BackgroundSupport.allWindows(root: root)
+      guard child.isRunning, windows.count == 1, let window = windows.first, string(window, kAXTitleAttribute) == "Live Fixture",
+        let number = windowNumber(window), LiveHelperBackend.windowRows().contains(where: { $0.pid == id && $0.windowID == number })
+      else { return nil }
+      return (window, number)
+    }
+    let frame = try XCTUnwrap(rect(window))
+    // Nothing in the accessibility tree says these words.
+    XCTAssertFalse(LiveProjector().read(window: window, windowID: number, frame: frame).nodes.contains {
+      $0.label.contains(DrawnWordsText.text) || ($0.value ?? "").contains(DrawnWordsText.text)
+    })
+
+    let backend = LiveHelperBackend(activity: nil)
+    defer { backend.close() }
+    let info = try backend.bindTarget(hint: LiveTargetHint(pid: id, bundle: bundle, windowID: number))
+    XCTAssertEqual(info.pid, id)
+    var view: UInt64 = 0
+    let found: (view: UInt64, item: [String: Any]) = try eventually {
+      view += 1
+      guard let projection = try? backend.observe(view: view, detail: "ax", crop: nil, exempt: []) else { return nil }
+      if projection["withheld"] as? String == "occluded" { return nil }
+      let items = projection["elements"] as? [[String: Any]] ?? []
+      return items.first { $0["label"] as? String == DrawnWordsText.text }.map { (view, $0) }
+    }
+    XCTAssertEqual(found.item["role"] as? String, "AXStaticText")
+    XCTAssertEqual(found.item["actions"] as? [String], ["press"])
+    XCTAssertTrue(found.item["value"] is NSNull)
+    let ref = try XCTUnwrap(found.item["ref"] as? String)
+    // A capture taken now still shows the same words there.
+    XCTAssertNoThrow(try backend.revalidate(view: found.view, ref: ref, exempt: []))
+    // Under the Island it is refused, and a word is never a dial.
+    XCTAssertThrowsError(try backend.revalidate(view: found.view, ref: ref, exempt: [frame])) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "island_area")
+    }
+    XCTAssertThrowsError(try backend.dial(view: found.view, ref: ref, op: "probe", value: nil)) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "not_allowed")
+    }
+    // "Jazz Session 2" now sits in the same place, over the same (unchanged) element: one character is enough
+    // for the re-check to refuse it (review of d4c0365a).
+    try Data().write(to: trigger)
+    let refusal: String = try eventually {
+      do { try backend.revalidate(view: found.view, ref: ref, exempt: []); return nil }
+      catch { return (error as? Refusal)?.code }
+    }
+    XCTAssertEqual(refusal, "content_changed")
+  }
   func testLiveWindow() throws { try withFixture(noteOnly: false) }
 
   private func withFixture(noteOnly: Bool) throws {

@@ -138,8 +138,19 @@ impl DriverRpc {
         Self::wait(self.send(method, params, Some(gate))).await
     }
 
-    pub(super) async fn target(&self) -> Reply {
-        self.call("driver/target", json!({})).await
+    /// Binds the app the person was in (`hint`), or the front-most window when there is none.
+    pub(super) async fn target(&self, hint: Option<&super::session::TargetHint>) -> Reply {
+        let params = match hint {
+            Some(h) => {
+                let mut p = json!({"pid":h.pid,"bundle_id":h.bundle});
+                if let Some(w) = h.window {
+                    p["window"] = json!(w);
+                }
+                p
+            }
+            None => json!({}),
+        };
+        self.call("driver/target", params).await
     }
 
     pub(super) async fn observe(&self, view: u64, image: bool) -> Reply {
@@ -151,10 +162,22 @@ impl DriverRpc {
         self.call("driver/cue", json!({"action_id":action_id,"pending":pending})).await
     }
 
-    pub(super) async fn navigation_cue(&self, id: &str, gen: u64, rev: u64, nav: &super::navigation::Navigation) -> Reply {
-        self.call("driver/cue", json!({"action_id":id, "pending":true, "navigation":{
-            "browser":nav.browser, "url":nav.url.as_str(), "planning_generation":gen, "intent_revision":rev
-        }})).await
+    /// `fields` is `{browser, url}` or `{app_bundle}`; the helper re-validates either.
+    pub(super) async fn navigation_cue(&self, id: &str, gen: u64, rev: u64, mut fields: Value, autopilot: bool) -> Reply {
+        fields["planning_generation"] = json!(gen);
+        fields["intent_revision"] = json!(rev);
+        self.call("driver/cue", json!({"action_id":id, "pending":true, "autopilot":autopilot, "navigation":fields})).await
+    }
+
+    /// Read-only: which installed app a spoken name means. Refused `app_not_found` / `target_refused`.
+    pub(super) async fn resolve_app(&self, name: &str) -> Reply {
+        self.call("driver/resolve_app", json!({"name":name})).await
+    }
+
+    /// Read-only: the host name of the page in the bound window and whether the browser says it finished
+    /// loading. For the Host's own check after a browser handoff; never shown to a model or logged.
+    pub(super) async fn page(&self) -> Reply {
+        self.call("driver/page", json!({})).await
     }
 
     pub(super) async fn navigate(&self, id: &str, gen: u64, rev: u64) -> Reply {
@@ -203,6 +226,13 @@ impl DriverRpc {
 
     pub(super) async fn fence(&self, open: bool, planning_generation: u64, intent_revision: u64) -> Reply {
         Self::wait(self.fence_start(open, planning_generation, intent_revision, None)).await
+    }
+
+    /// Open the fence for an Autopilot act: the helper admits the act without a ⌘↵ capture
+    /// and clears that standing admission on any takeover, stop, cue-off or fence close.
+    pub(super) async fn fence_autopilot(&self, planning_generation: u64, intent_revision: u64) -> Reply {
+        Self::wait(self.send("driver/fence", json!({"open":true,"planning_generation":planning_generation,
+            "intent_revision":intent_revision,"autopilot":true}), None)).await
     }
 
     pub(super) async fn stop(&self) -> Reply {

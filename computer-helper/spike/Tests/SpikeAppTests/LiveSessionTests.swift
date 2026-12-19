@@ -12,27 +12,36 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome {
     beforeNavigation?()
     guard guardOpen() else { return .refused }
-    navigated.append(request.bundle + " " + request.url.absoluteString)
+    navigated.append(request.bundle + " " + (request.url?.absoluteString ?? "launch"))
     return navigationOutcome
   }
+  var resolved: Result<AppDirectory.App, Refusal> = .failure(Refusal("app_not_found"))
+  func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { resolved }
+  var shownPage = LivePage(host: "www.youtube.com", loaded: true)
+  func page() throws -> LivePage { shownPage }
   var result: Bool? = true
   var deliverError: Error?
   var revalidateError: Error?
   var bindError: Error?
   var dialCalls = 0
   var dialOps = [String]()
-  func bindTarget() throws -> LiveTargetInfo {
+  var hints = [LiveTargetHint?]()
+  func bindTarget() throws -> LiveTargetInfo { try bindTarget(hint: nil) }
+  func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo {
+    hints.append(hint)
     if let bindError { throw bindError }
     return LiveTargetInfo(app: "Calculator", windowTitle: "Calculator")
   }
   /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
   var projection: ((UInt64) -> [String: Any])?
-  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] {
+  func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] {
     projection?(view) ?? ["view": view, "withheld": NSNull()]
   }
   var exempt = [CGRect]()
   var aborts = 0, closes = 0
-  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { self.exempt = exempt; if let revalidateError { throw revalidateError } }
+  var windowChecks = 0, refChecks = 0
+  func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { windowChecks += 1; if let revalidateError { throw revalidateError } }
+  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { refChecks += 1; self.exempt = exempt; if let revalidateError { throw revalidateError } }
   func abortDial() { aborts += 1 }
   func close() { closes += 1 }
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
@@ -114,7 +123,7 @@ final class LiveSessionTests: XCTestCase {
   }
   var autoApprove = true
   private func act(_ proposal: [String: Any], value: String? = nil, gen: Int = 1, intent: Int = 1, view: Int = 1, id: String? = nil) -> [String: Any] {
-    if autoApprove, ["click", "scroll", "replace_field"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
+    if autoApprove, ["click", "scroll", "replace_field", "type_text", "press_key"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
     var p: [String: Any] = ["binding": binding(gen: gen, intent: intent, view: view, id: id), "proposal": proposal]
     if let value { p["value"] = value }
     return result(call("driver/act", p))
@@ -135,6 +144,113 @@ final class LiveSessionTests: XCTestCase {
     call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
     let nav: [String: Any] = ["browser": "Brave", "url": "https://youtube.com/", "planning_generation": 1, "intent_revision": 1]
     XCTAssertEqual(result(call("driver/cue", ["pending": true, "action_id": action1, "navigation": nav]))["pending"] as? Bool, true)
+  }
+
+  func testBrowserAutopilotAuthorizesOnlyThePreparedRequestWithoutInputOrTap() {
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    let nav: [String: Any] = ["browser": "Brave", "url": "https://youtube.com/", "planning_generation": 1, "intent_revision": 1]
+    XCTAssertEqual(result(call("driver/cue", ["pending": true, "autopilot": true, "action_id": action1, "navigation": nav]))["prepared"] as? Bool, true)
+    XCTAssertEqual(capture.starts, 0)
+    XCTAssertFalse(live.isFenceOpen)
+    XCTAssertEqual(result(call("driver/navigate", navBinding))["accepted"] as? Bool, true)
+    XCTAssertEqual(error(call("driver/navigate", navBinding)), "not_allowed")
+    XCTAssertEqual(backend.navigated, ["com.brave.Browser https://youtube.com/"])
+  }
+
+  func testAppLaunchAutopilotOpensOnlyThatAppOnceWithoutInput() {
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    let open: [String: Any] = ["app_bundle": "com.apple.TextEdit", "planning_generation": 1, "intent_revision": 1]
+    XCTAssertEqual(result(call("driver/cue", ["pending": true, "autopilot": true, "action_id": action1, "navigation": open]))["prepared"] as? Bool, true)
+    XCTAssertEqual(capture.starts, 0)
+    XCTAssertFalse(live.isFenceOpen)
+    XCTAssertEqual(result(call("driver/navigate", navBinding))["accepted"] as? Bool, true)
+    XCTAssertEqual(error(call("driver/navigate", navBinding)), "not_allowed")
+    XCTAssertEqual(backend.navigated, ["com.apple.TextEdit launch"])
+  }
+
+  /// "Switch to Apex Deck" brings Deck forward like any other app (it was refused until 2026-12-18).
+  func testAppLaunchCanOpenApexDeck() {
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    let open: [String: Any] = ["app_bundle": "dev.apexdeck.app", "planning_generation": 1, "intent_revision": 1]
+    XCTAssertEqual(result(call("driver/cue", ["pending": true, "autopilot": true, "action_id": action1, "navigation": open]))["prepared"] as? Bool, true)
+    XCTAssertEqual(result(call("driver/navigate", navBinding))["accepted"] as? Bool, true)
+    XCTAssertEqual(backend.navigated, ["dev.apexdeck.app launch"])
+  }
+
+  func testAppLaunchRefusesTheDriverSecuritySurfacesAndMixedFields() {
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    for fields: [String: Any] in [
+      ["app_bundle": "dev.apexdeck.driver"], ["app_bundle": "dev.apexdeck.driver.practice"],
+      ["app_bundle": "dev.apexdeck.unified-computer-use"], ["app_bundle": "com.apple.keychainaccess"], ["app_bundle": "com.apple.Passwords"],
+      ["app_bundle": "com.apple.TextEdit", "url": "https://youtube.com/"], ["app_bundle": ""],
+    ] {
+      var f = fields; f["planning_generation"] = 1; f["intent_revision"] = 1
+      XCTAssertEqual(error(call("driver/cue", ["pending": true, "autopilot": true, "action_id": action1, "navigation": f])), "not_allowed", "\(fields)")
+    }
+    XCTAssertTrue(backend.navigated.isEmpty)
+  }
+
+  private func refusal(_ r: Result<AppDirectory.App, Refusal>) -> String? {
+    if case .failure(let e) = r { return e.code }
+    return nil
+  }
+
+  func testAppDirectoryMatchesSpokenNames() {
+    let apps = [
+      AppDirectory.App(name: "Brave Browser", bundle: "com.brave.Browser"),
+      AppDirectory.App(name: "System Settings", bundle: "com.apple.systempreferences"),
+      AppDirectory.App(name: "TextEdit", bundle: "com.apple.TextEdit"),
+      AppDirectory.App(name: "Google Chrome", bundle: "com.google.Chrome"),
+      AppDirectory.App(name: "Microsoft Word", bundle: "com.microsoft.Word"),
+      AppDirectory.App(name: "Microsoft Excel", bundle: "com.microsoft.Excel"),
+    ]
+    XCTAssertEqual(AppDirectory.choose("brave", apps: apps)?.bundle, "com.brave.Browser")
+    XCTAssertEqual(AppDirectory.choose("brave browser", apps: apps)?.bundle, "com.brave.Browser")
+    XCTAssertEqual(AppDirectory.choose("settings", apps: apps)?.bundle, "com.apple.systempreferences")
+    XCTAssertEqual(AppDirectory.choose("textedit", apps: apps)?.bundle, "com.apple.TextEdit")
+    XCTAssertEqual(AppDirectory.choose("chrome", apps: apps)?.bundle, "com.google.Chrome")
+    XCTAssertEqual(AppDirectory.choose("word", apps: apps)?.bundle, "com.microsoft.Word")
+    XCTAssertNil(AppDirectory.choose("microsoft", apps: apps)) // two apps: ambiguous
+    XCTAssertNil(AppDirectory.choose("the file menu", apps: apps))
+    // Same name, two different apps: refuse rather than pick by list order. Same app twice is fine.
+    let twins = apps + [AppDirectory.App(name: "TextEdit", bundle: "com.example.FakeTextEdit"),
+      AppDirectory.App(name: "Brave Browser", bundle: "com.brave.Browser")]
+    XCTAssertNil(AppDirectory.choose("textedit", apps: twins))
+    XCTAssertEqual(refusal(AppDirectory.pick("textedit", apps: twins)), "app_ambiguous")
+    XCTAssertEqual(refusal(AppDirectory.pick("microsoft", apps: apps)), "app_ambiguous")
+    XCTAssertEqual(refusal(AppDirectory.pick("the file menu", apps: apps)), "app_not_found")
+    XCTAssertEqual(AppDirectory.choose("brave", apps: twins)?.bundle, "com.brave.Browser")
+  }
+
+  func testResolveAppIsAllowedOnTheWire() {
+    backend.resolved = .success(AppDirectory.App(name: "Brave Browser", bundle: "com.brave.Browser"))
+    let reply = result(call("driver/resolve_app", ["name": "brave"]))
+    XCTAssertEqual(reply["bundle_id"] as? String, "com.brave.Browser")
+    XCTAssertEqual(ended, 0)
+    backend.resolved = .failure(Refusal("app_not_found"))
+    XCTAssertEqual(error(call("driver/resolve_app", ["name": "nothing"])), "app_not_found")
+    XCTAssertEqual(ended, 0)
+  }
+
+  /// The Host's check after a browser handoff (review of d4c0365a): read-only, a bound window only, and only ever
+  /// a plain host name, never the rest of the address.
+  func testPageIsReadOnlyAndNeedsABoundWindow() {
+    XCTAssertEqual(error(call("driver/page")), "not_allowed", "nothing bound yet")
+    XCTAssertEqual(ended, 0)
+    _ = call("driver/target")
+    let reply = result(call("driver/page"))
+    XCTAssertEqual(reply["host"] as? String, "www.youtube.com")
+    XCTAssertEqual(reply["loaded"] as? Bool, true)
+    backend.shownPage = LivePage(host: "WWW.Example.ORG", loaded: nil)
+    let unsure = result(call("driver/page"))
+    XCTAssertEqual(unsure["host"] as? String, "www.example.org")
+    XCTAssertTrue(unsure["loaded"] is NSNull)
+    backend.shownPage = LivePage(host: nil, loaded: false)
+    XCTAssertTrue(result(call("driver/page"))["host"] is NSNull)
+    backend.shownPage = LivePage(host: "evil.example/path?q=secret", loaded: true)
+    XCTAssertTrue(result(call("driver/page"))["host"] is NSNull, "anything but a host name is dropped")
+    XCTAssertTrue(backend.delivered.isEmpty)
+    XCTAssertEqual(ended, 0)
   }
 
   func testBrowserHandoffRequiresOneMatchingApprovalWithoutAWindow() {
@@ -243,10 +359,34 @@ final class LiveSessionTests: XCTestCase {
     live.receive(line("driver/target", id: 2)); XCTAssertEqual(ended, 1)
   }
 
-  func testSecondTargetEndsAndTargetRefusalIsAnError() {
+  func testTargetRefusalIsAnErrorAndAGoalMayAskAgain() {
     backend.bindError = Refusal("target_unavailable")
     XCTAssertEqual(error(call("driver/target")), "target_unavailable")
-    XCTAssertNil(call("driver/target")); XCTAssertEqual(ended, 1)
+    backend.bindError = nil
+    XCTAssertEqual(result(call("driver/target"))["bound"] as? Bool, true)
+    XCTAssertEqual(ended, 0)
+  }
+
+  /// Each goal binds the app the person was in: the hint reaches the backend, and a re-bind drops
+  /// the old fence so nothing opened for the previous window can reach the new one.
+  func testRetargetPassesTheHintAndClosesTheOldFence() {
+    ready()
+    XCTAssertTrue(live.isFenceOpen)
+    let reply = result(call("driver/target", ["pid": 77, "bundle_id": "com.apple.systempreferences", "window": 5]))
+    XCTAssertEqual(reply["bound"] as? Bool, true)
+    XCTAssertEqual(backend.hints, [nil, LiveTargetHint(pid: 77, bundle: "com.apple.systempreferences", windowID: 5)])
+    XCTAssertFalse(live.isFenceOpen)
+    // A refused re-bind leaves the session unbound.
+    backend.bindError = Refusal("target_refused")
+    XCTAssertEqual(error(call("driver/target", ["pid": 1, "bundle_id": "dev.apexdeck.driver"])), "target_refused")
+    XCTAssertEqual(error(call("driver/observe", ["view": 9, "detail": "ax"])), "target_unavailable")
+    XCTAssertEqual(ended, 0)
+  }
+
+  func testMalformedHintEndsTheReservation() {
+    XCTAssertNil(call("driver/target", ["pid": 0, "bundle_id": "com.apple.Safari"])); XCTAssertEqual(ended, 1)
+    setUp()
+    XCTAssertNil(call("driver/target", ["pid": 5])); XCTAssertEqual(ended, 1)
   }
 
   /// Review finding (Negron #4): a refused bind must leave the session unbound, so a later
@@ -422,6 +562,48 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(backend.closes, 1)
   }
 
+  // MARK: Autopilot (owner-enabled): a flagged fence stands in for the key capture, nothing else
+  func testAutopilotFenceAdmitsAnActWithoutApproval() {
+    ready(); autoApprove = false
+    call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": 1, "autopilot": true])
+    XCTAssertEqual(act(click)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered.count, 1)
+    // The act spent it: no second act without a fresh flagged open.
+    XCTAssertEqual(act(click, id: action2)["detail"] as? String, "fence_closed")
+  }
+
+  func testAutopilotIsClearedByTakeover() {
+    ready(); autoApprove = false
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 900, y: 900)))
+    XCTAssertNotEqual(act(click)["status"] as? String, "verified")
+    // Even after a fresh observation and an unflagged reopen, the takeover must not leave autopilot standing.
+    call("driver/observe", ["view": 2, "detail": "ax"])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(["verb": "click", "view": 2, "ref": "e1"], view: 2)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testAutopilotIsClearedByFenceCloseAndCue() {
+    ready(); autoApprove = false
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    call("driver/fence", ["open": false, "planning_generation": 1])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    call("driver/cue", ["action_id": action1, "pending": true])
+    call("driver/cue", ["action_id": action1, "pending": false])
+    XCTAssertEqual(act(click, id: action2)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testWithoutAutopilotStillRefusedWithoutApproval() {
+    ready(); autoApprove = false
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": false])
+    XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
   func testIslandRectsReachRevalidate() {
     ready()
     call("driver/fence", ["open": true, "planning_generation": 1, "island_rects": [[0, 0, 300, 80]]])
@@ -470,6 +652,49 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(act(replace, value: String(repeating: "a", count: 513), id: action2)["detail"] as? String, "bad_value")
     XCTAssertEqual(act(replace, value: "hello", id: action2)["status"] as? String, "verified")
     XCTAssertEqual(backend.delivered, [.replace(ref: "e2", text: "hello")])
+  }
+
+  func testTypeTextTakesMultiLineWithoutATargetAndOnlyTypeTextDoes() {
+    ready()
+    let type: [String: Any] = ["verb": "type_text", "view": 1, "value": "v1"]
+    // Missing or unsafe text is refused before anything is delivered.
+    XCTAssertEqual(act(type, id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(type, value: "bad\u{1b}text", id: action2)["detail"] as? String, "bad_value")
+    XCTAssertEqual(act(type, value: String(repeating: "a", count: 4001), id: action2)["detail"] as? String, "bad_value")
+    XCTAssertTrue(backend.delivered.isEmpty)
+    // No ref: the window is checked, not an element, and \n and \t go through.
+    XCTAssertEqual(act(type, value: "one\n\ttwo", id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "one\n\ttwo")])
+    XCTAssertEqual(backend.windowChecks, 1); XCTAssertEqual(backend.refChecks, 0)
+    // With a ref, the element is revalidated.
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    let named: [String: Any] = ["verb": "type_text", "view": 1, "ref": "e2", "value": "v1"]
+    XCTAssertEqual(act(named, value: String(repeating: "a", count: 4000), id: String(repeating: "3", count: 32))["status"] as? String, "verified")
+    XCTAssertEqual(backend.refChecks, 1)
+    // The same newline stays refused for replace_field.
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    let replace: [String: Any] = ["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"]
+    XCTAssertEqual(act(replace, value: "one\ntwo", id: String(repeating: "4", count: 32))["detail"] as? String, "bad_value")
+  }
+
+  func testPressKeyNeedsNoElementAndRefusesJunk() {
+    ready()
+    let key: (String) -> [String: Any] = { ["verb": "press_key", "view": 1, "keys": $0] }
+    XCTAssertEqual(act(key("cmd+rm -rf"), id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(key("cmd+q"), id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(key("return"), value: "x", id: action2)["detail"] as? String, "bad_proposal")
+    XCTAssertTrue(backend.delivered.isEmpty)
+    XCTAssertEqual(act(key("cmd+t"), id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.pressKey(keys: "cmd+t")])
+    XCTAssertEqual(backend.windowChecks, 1); XCTAssertEqual(backend.refChecks, 0)
+  }
+
+  func testKeyActsNeedTheSameApprovalAsAnyEffect() {
+    ready()
+    autoApprove = false
+    let r = act(["verb": "press_key", "view": 1, "keys": "tab"])
+    XCTAssertEqual(r["detail"] as? String, "not_approved")
+    XCTAssertTrue(backend.delivered.isEmpty)
   }
 
   func testPointAndInspectNeverPostAndOtherVerbsAreRefused() {
@@ -540,7 +765,7 @@ final class LiveSessionTests: XCTestCase {
       var posted = false
       init(_ s: DispatchSemaphore, _ g: DispatchSemaphore) { started = s; gate = g }
       func bindTarget() throws -> LiveTargetInfo { LiveTargetInfo(app: "A", windowTitle: "A") }
-      func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] { [:] }
+      func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] { [:] }
       func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {}
       func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
         started.signal(); gate.wait()

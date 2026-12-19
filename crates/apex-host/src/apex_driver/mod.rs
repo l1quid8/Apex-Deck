@@ -1,15 +1,18 @@
 //! One volatile Preview per host: a default-off, supervised driver. The only
 //! unconditional effect is a desktop reservation; the model, the cue and any
 //! act are each gated by a protected capability (see `decision.rs`).
+mod activity;
 mod agents;
 mod decision;
 mod driver_rpc;
+mod launch;
 mod navigation;
 mod protocol;
 mod qualify;
 mod session;
 
 use crate::helper_channel;
+use activity::{code as log_code, Activity};
 use decision::{ensure_cue_clear, mint_token, new_goal, run_goal, Deps, Run};
 use driver_rpc::{DriverRpc, Note};
 use protocol::{
@@ -17,7 +20,7 @@ use protocol::{
     Command, Opening,
 };
 use serde_json::{json, Value};
-use session::{Effect, Phase, Preview, Shared};
+use session::{Effect, Phase, Preview, Shared, TargetHint};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,12 +60,22 @@ async fn authenticate(channel: Channel, helper: bool) -> Option<Channel> {
     .flatten()
 }
 
-async fn connect_helper() -> Option<Channel> {
-    let bundle = helper_channel::verified_bundle().await.ok()?;
+async fn connect_helper(activity: &Activity) -> Option<Channel> {
+    let bundle = match helper_channel::verified_bundle().await {
+        Ok(bundle) => bundle,
+        Err(_) => {
+            activity.log("helper", json!({"step":"verify_bundle","ok":false}));
+            return None;
+        }
+    };
     let channel = match helper_channel::connect().await {
         Ok(stream) => stream,
         Err(_) => {
-            helper_channel::launch(&bundle, false).await.ok()?;
+            if helper_channel::launch(&bundle, false).await.is_err() {
+                activity.log("helper", json!({"step":"launch","ok":false}));
+                return None;
+            }
+            activity.log("helper", json!({"step":"launch","ok":true}));
             loop {
                 sleep(Duration::from_millis(50)).await;
                 if let Ok(stream) = helper_channel::connect().await {
@@ -71,7 +84,9 @@ async fn connect_helper() -> Option<Channel> {
             }
         }
     };
-    authenticate(channel, true).await
+    let authed = authenticate(channel, true).await;
+    activity.log("helper", json!({"step":"authenticate","ok":authed.is_some()}));
+    authed
 }
 
 async fn reserve_helper(helper: &mut Channel, session: &str) -> Option<bool> {
@@ -119,6 +134,13 @@ impl LiveSessionCoordinator {
     // Called on a blocking worker. A dropped settings client cannot cancel
     // revocation or either save. Enabling requires a successful protected write.
     fn change(&self, setting: Setting, cut_off_ucu: impl FnOnce() -> bool) -> &'static str {
+        let result = self.change_inner(setting, cut_off_ucu);
+        let op = match setting { Setting::Enable => "enable", Setting::Disable => "disable", Setting::Emergency => "emergency" };
+        self.deps.activity.log("setting_change", json!({"op":op,"result":result}));
+        result
+    }
+
+    fn change_inner(&self, setting: Setting, cut_off_ucu: impl FnOnce() -> bool) -> &'static str {
         let _writer = self.writer.lock().unwrap();
         let enable = setting == Setting::Enable;
         if !enable {
@@ -157,11 +179,13 @@ impl LiveSessionCoordinator {
 
     fn set_capability(&self, name: &str, on: bool) -> &'static str {
         let _writer = self.writer.lock().unwrap();
-        if capabilities::set(&self.data, name, on) {
+        let result = if capabilities::set(&self.data, name, on) {
             if on { "enabled" } else { "disabled" }
         } else {
             "save_failed"
-        }
+        };
+        self.deps.activity.log("capability_change", json!({"name":log_code(name),"on":on,"result":result}));
+        result
     }
 
     pub(crate) async fn serve(
@@ -213,6 +237,8 @@ impl LiveSessionCoordinator {
                 })
                 .await
                 .ok()?;
+                self.deps.activity.log("profiles_read", json!({"qualified":list.len(),"agents":agents.len(),
+                    "targets":targets.len(),"caps":caps_json(&(self.deps.caps)())}));
                 let object = decision::profiles_reply_with_agents(
                     list,
                     &(self.deps.caps)(),
@@ -249,6 +275,8 @@ impl LiveSessionCoordinator {
                         }
                     }
                 };
+                self.deps.activity.log("qualify", json!({"ok":result["ok"].as_bool(),
+                    "level":result["level"].as_str().map(log_code),"error":result["error"].as_str().map(log_code)}));
                 return write_line(app.get_mut(), &result).await;
             }
             _ => return None,
@@ -269,9 +297,11 @@ impl LiveSessionCoordinator {
     {
         let mut policy = self.enabled.subscribe();
         if !*policy.borrow() {
+            self.deps.activity.log("reserve", json!({"result":"disabled"}));
             return reply(&mut app, "disabled", None, None).await;
         }
         let Ok(_slot) = self.slot.try_lock() else {
+            self.deps.activity.log("reserve", json!({"result":"busy"}));
             return reply(&mut app, "busy", None, None).await;
         };
         // A rapid off/on still invalidates the old subscription. Cover
@@ -286,21 +316,37 @@ impl LiveSessionCoordinator {
     async fn session(&self, mut app: Channel) -> Option<()> {
         let mut preview = Preview::new()?;
         preview.deps = self.deps.clone();
+        let activity = self.deps.activity.for_session(&preview.session);
         let startup = async {
-            let mut helper = connect_helper().await?;
-            let held = reserve_helper(&mut helper, &preview.session).await?;
-            Some((helper, held))
+            let mut helper = connect_helper(&activity).await?;
+            let held = reserve_helper(&mut helper, &preview.session).await;
+            activity.log("helper", json!({"step":"reserve","ok":held.is_some(),"held":held}));
+            Some((helper, held?))
         };
         // Owner loss or pipelined input cancels even a cold start.
         let result = tokio::select! {
             biased;
-            _ = app.fill_buf() => return None,
-            result = timeout(Duration::from_secs(8), startup) => result.ok().flatten(),
+            _ = app.fill_buf() => {
+                activity.log("reserve", json!({"result":"app_left"}));
+                return None;
+            }
+            result = timeout(Duration::from_secs(8), startup) => {
+                if result.is_err() {
+                    activity.log("reserve", json!({"result":"startup_timeout"}));
+                }
+                result.ok().flatten()
+            }
         };
         match result {
             Some((helper, true)) => run(app, helper, preview).await,
-            Some((_, false)) => reply(&mut app, "busy", None, None).await,
-            None => reply(&mut app, "unavailable", None, None).await,
+            Some((_, false)) => {
+                activity.log("reserve", json!({"result":"busy_helper"}));
+                reply(&mut app, "busy", None, None).await
+            }
+            None => {
+                activity.log("reserve", json!({"result":"unavailable"}));
+                reply(&mut app, "unavailable", None, None).await
+            }
         }
     }
 }
@@ -312,6 +358,7 @@ struct Ctx {
     out: mpsc::UnboundedSender<Value>,
     task: Option<JoinHandle<()>>,
     cancel: Option<watch::Sender<bool>>,
+    rebind: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Ctx {
@@ -352,6 +399,7 @@ impl Ctx {
             out: self.out.clone(),
             deps: deps.clone(),
             target: target.clone(),
+            rebind: self.rebind.clone(),
         };
         let receiver = cancel.subscribe();
         self.cancel = Some(cancel);
@@ -406,21 +454,55 @@ impl Drop for Closer {
     }
 }
 
-/// Ask the helper to bind the target window (once), when model decisions are allowed.
+fn caps_json(caps: &decision::Capabilities) -> Value {
+    json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,"voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud})
+}
+
+/// Ask the helper to bind the app the person was in (`hint`, from Option+Space), once per goal and
+/// when model decisions are allowed. Every goal re-picks; the previous binding is dropped first, and a
+/// bind that is superseded by a newer goal never publishes its result.
 fn bind_target(
     deps: &Deps,
+    core: &Arc<std::sync::Mutex<session::Core>>,
     rpc: &Arc<DriverRpc>,
     tx: &Arc<watch::Sender<Option<bool>>>,
-    once: &Arc<std::sync::atomic::AtomicBool>,
+    latest: &Arc<std::sync::atomic::AtomicU64>,
+    hint: Option<TargetHint>,
 ) {
     use std::sync::atomic::Ordering;
-    if !(deps.caps)().decide || once.swap(true, Ordering::SeqCst) {
+    if !(deps.caps)().decide {
         return;
     }
-    let (rpc, tx) = (rpc.clone(), tx.clone());
+    let mine = latest.fetch_add(1, Ordering::SeqCst) + 1;
+    {
+        let mut c = core.lock().unwrap();
+        c.target_failure = None;
+        c.target_bundle = None;
+    }
+    tx.send_replace(None);
+    let (rpc, tx, activity, latest, core) = (rpc.clone(), tx.clone(), deps.activity.clone(), latest.clone(), core.clone());
     tokio::spawn(async move {
-        let bound = rpc.target().await.is_ok();
-        tx.send_replace(Some(bound));
+        let reply = rpc.target(hint.as_ref()).await;
+        let bound = reply.is_ok();
+        if let Err(driver_rpc::RpcError::Refused(c)) = &reply {
+            core.lock().unwrap().target_failure = Some(log_code(c));
+        }
+        // App name, bundle id and pid only; never the window title.
+        let pick = |key: &str| reply.as_ref().ok().and_then(|v| v[key].as_str()).map(|s| log_code(&s.replace(' ', "_")));
+        activity.log("target", json!({"bound":bound,"code":match &reply {
+                Ok(_) => "ok".to_string(),
+                Err(driver_rpc::RpcError::Refused(c)) => format!("refused:{}", log_code(c)),
+                Err(driver_rpc::RpcError::Timeout) => "timeout".into(),
+                Err(driver_rpc::RpcError::Closed) => "closed".into(),
+            },
+            "app":pick("app"),"bundle_id":pick("bundle_id"),
+            "pid":reply.as_ref().ok().and_then(|v| v["pid"].as_u64()),
+            "hinted":hint.is_some()}));
+        if latest.load(Ordering::SeqCst) == mine {
+            core.lock().unwrap().target_bundle =
+                reply.as_ref().ok().and_then(|v| v["bundle_id"].as_str()).map(str::to_string);
+            tx.send_replace(Some(bound));
+        }
     });
 }
 
@@ -431,6 +513,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
         return None;
     }
     use std::os::fd::AsFd;
+    state.deps.activity = state.deps.activity.for_session(&state.session);
     let (app, helper) = (app.into_inner(), helper.into_inner());
     let (app_fd, helper_fd) = (app.as_fd().try_clone_to_owned().ok()?, helper.as_fd().try_clone_to_owned().ok()?);
     let (read_half, mut write_half) = app.into_split();
@@ -452,9 +535,9 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     let _closer = Closer::new(app_fd, helper_fd, rpc.clone(), reader.abort_handle());
     let (target_tx, target_rx) = watch::channel(None::<bool>);
     let target_tx = Arc::new(target_tx);
-    // `driver/target` is the only place the helper chooses a window, and a second call ends the
-    // reservation, so it is asked for at most once per session.
-    let bound_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // `driver/target` is the only place the helper chooses a window. It is asked for once per goal
+    // (the helper drops the old binding first); this counts the asks so a stale one can't publish.
+    let bind_latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let deps = state.deps.clone();
     let mut ctx = Ctx {
         core: state.core.clone(),
@@ -462,8 +545,15 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
         out: out.clone(),
         task: None,
         cancel: None,
+        rebind: {
+            let (deps, core, rpc, tx, latest) = (deps.clone(), state.core.clone(), rpc.clone(), target_tx.clone(), bind_latest.clone());
+            Arc::new(move || bind_target(&deps, &core, &rpc, &tx, &latest, None))
+        },
     };
     let session = state.session.clone();
+    let activity = deps.activity.clone();
+    activity.log("session_start", json!({"caps":caps_json(&(deps.caps)())}));
+    let mut reason = "closed";
     let deadline = sleep(state.total);
     tokio::pin!(deadline);
     ctx.say(state_line("reserved", Some(&session), None));
@@ -472,12 +562,15 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
         tokio::select! {
             biased;
             note = notes.recv() => match note {
-                None => break 'session None,
+                None => { reason = "helper_closed"; break 'session None }
                 Some(Note::Ended) => {
+                    activity.log("note", json!({"kind":"ended_by_helper"}));
                     ctx.interrupt();
                     ctx.say(ended_event("revoked"));
                 }
-                Some(Note::Takeover(reason)) => {
+                Some(Note::Takeover(why)) => {
+                    activity.log("note", json!({"kind":"takeover","reason":log_code(&why)}));
+                    let reason = why;
                     // The helper closed the fence itself; drop everything pending.
                     ctx.interrupt();
                     ctx.say(event("takeover", json!({"reason":reason})));
@@ -491,19 +584,23 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                 // flush below writes it before both sockets close.
                 ctx.interrupt();
                 ctx.say(ended_event("timeout"));
+                reason = "timeout";
                 break 'session Some(());
             }
             Some(line) = lines.recv() => {
                 if write_line(&mut write_half, &line).await.is_none() {
+                    reason = "app_write_failed";
                     break 'session None;
                 }
                 if line["event"] == "ended" {
+                    reason = "ended_event";
                     break 'session Some(());
                 }
             }
             command = commands.recv() => {
-                let Some(Some(command)) = command else { break 'session None };
-                let Some(name) = state.advance(command) else { break 'session None };
+                let Some(Some(command)) = command else { reason = "app_closed"; break 'session None };
+                let Some(name) = state.advance(command) else { reason = "protocol_error"; break 'session None };
+                activity.log("command", json!({"name":log_code(name)}));
                 let seq = state.next - 1;
                 let effect = state.effect.take();
                 if state.phase == Phase::Ended {
@@ -511,6 +608,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     // Best effort: the helper ends the reservation on stop.
                     let _ = timeout(Duration::from_millis(300), rpc.stop()).await;
                     ctx.say(state_line("ended", None, Some(seq)));
+                    reason = "stopped";
                     break 'session Some(());
                 }
                 let special = matches!(effect, Some(Effect::Dial { .. } | Effect::VoiceToken(_)));
@@ -534,13 +632,33 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     ctx.say(object);
                 }
                 match effect {
-                    Some(Effect::Consent) => bind_target(&deps, &rpc, &target_tx, &bound_once),
-                    Some(Effect::Goal { text }) => {
-                        // Decisions may have been allowed after consent: bind then (still exactly once).
-                        bind_target(&deps, &rpc, &target_tx, &bound_once);
+                    Some(Effect::Consent) => {
+                        let (profile, voice) = {
+                            let core = ctx.core.lock().unwrap();
+                            (core.profile.clone(), core.voice.clone())
+                        };
+                        let resolved = (deps.profile)(profile.as_deref());
+                        activity.log("consent", json!({"voice":log_code(&voice),"caps":caps_json(&(deps.caps)()),
+                            "profile_selected":profile.is_some(),"qualified":resolved.is_some(),
+                            "provider":resolved.as_ref().and_then(|(c, _)| c.key_name.as_deref().map(log_code)),
+                            "model":resolved.as_ref().map(|(c, _)| log_code(&c.model)),
+                            "level":resolved.as_ref().map_or("none", |(_, l)| if *l == decision::Level::Supervised { "supervised" } else { "preview" })}));
+                        // A first bind with no hint, so By Feel can work before any goal. Every goal
+                        // re-picks its own app below.
+                        bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, None)
+                    }
+                    Some(Effect::Goal { text, app }) => {
                         ctx.fence_closed(true);
                         ctx.interrupt();
+                        // Every goal re-picks its app: the one the person was in at Option+Space.
+                        bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, app);
                         let (gen, cancel) = new_goal(&ctx.core, &text);
+                        {
+                            let core = ctx.core.lock().unwrap();
+                            activity.log("goal_start", json!({"parsed":core.goal.is_some() || core.launch.is_some() || matches!(core.navigation, Some(Ok(_))),
+                                "launch":core.launch.is_some(),
+                                "direct_field":core.goal.as_ref().is_some_and(|g| g.field.is_some()),"chars":text.chars().count()}));
+                        }
                         ctx.start_goal(&deps, &target_rx, gen, cancel);
                     }
                     Some(Effect::Continue) => {
@@ -644,6 +762,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     ctx.interrupt();
     reader.abort();
     rpc.shutdown();
+    activity.log("session_end", json!({"reason":reason,"clean":finished.is_some()}));
     if finished.is_some() {
         while let Ok(line) = lines.try_recv() {
             write_line(&mut write_half, &line).await?;
