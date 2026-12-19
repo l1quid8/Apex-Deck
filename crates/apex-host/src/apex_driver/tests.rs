@@ -321,7 +321,7 @@ mod live {
         Level, Proposal, Route, Target, Verb, ADAPTER_VERSION, SCHEMA_VERSION,
     };
     use crate::apex_driver::decision::submit_key;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
     use tokio::sync::{mpsc, watch};
@@ -1977,6 +1977,122 @@ mod live {
         goal(&mut r.app, "type hello into Note and press - then Enter").await;
         r.app.goal_over().await;
         assert_eq!(keys_sent(&r), vec![json!("minus"), json!("return")]);
+    }
+
+    // Review of d2d1d6ff (Asstra): press “Shift+Enter” became "press v1" and let a plain Return through; a long
+    // prohibition ("do not under any circumstances press Enter") fell outside the four-word window; and any delivered
+    // act, a click instead of the typing or Tab instead of minus, unlocked a Return named after another step.
+
+    #[test]
+    fn a_quoted_shortcut_stays_a_key_and_typed_text_stays_opaque() {
+        use crate::apex_driver::decision::{asked_return_in, AskedReturn::*};
+        let h = |v: &str| HashMap::from([("v1".to_string(), v.to_string())]);
+        for (text, lit, want) in [("press v1", "Shift+Enter", Chord("shift+return".into())),
+            ("press v1", "Enter", Chord("return".into())), ("hit the v1 key", "⇧↩", Chord("shift+return".into())),
+            ("type hello and press v1", "cmd+return", After("cmd+return".into())),
+            ("v1", "shift+enter", Chord("shift+return".into())),
+            // Typed or searched text is data, never a key: "enter sandman", the word "enter" itself.
+            ("search youtube for v1", "enter sandman", Unnamed), ("search for v1", "enter", Unnamed),
+            ("type v1", "don't press enter", Unnamed), ("type v1 and press enter", "never", After("return".into()))] {
+            assert_eq!(asked_return_in(text, &h(lit)), want, "{text} / {lit}");
+        }
+    }
+
+    #[test]
+    fn a_prohibition_anywhere_earlier_in_the_step_forbids_return() {
+        use crate::apex_driver::decision::{asked_return, AskedReturn::*};
+        for said in ["type v1 and do not under any circumstances press Enter", "type v1 but you must never at any point hit return",
+            "do not, whatever happens, press the enter key", "type v1 without ever once pressing return",
+            "type v1 and I don't want you to press enter"] {
+            assert_eq!(asked_return(said), Forbidden, "{said}");
+        }
+        // A new step after "then" isn't covered by a prohibition before it.
+        assert_eq!(asked_return("don't wait for it to load, then press the enter key"), After("return".into()));
+        assert_eq!(asked_return("stop the video and press enter"), After("return".into()));
+    }
+
+    #[test]
+    fn the_step_before_a_named_return_is_read_from_the_words() {
+        use crate::apex_driver::decision::{prior_step, Prior::*};
+        let k = |s: &str| Some(Key(s.into()));
+        for (said, want) in [("type v1 and press Enter", Some(Typed("v1".into()))), ("Type v1, then press enter", Some(Typed("v1".into()))),
+            ("press - then Enter", k("minus")), ("press minus then Enter", k("minus")), ("press tab and then press enter", k("tab")),
+            ("hit cmd + a then return", k("cmd+a")), ("press shift+tab then enter", k("shift+tab")), ("press , then enter", k("comma")),
+            ("click Note and press enter", Some(Click(vec!["note".into()]))), ("click the Save button then hit return", Some(Click(vec!["save".into()]))),
+            ("press enter", None), ("scroll down and press enter", None), ("type hello world and press enter", None),
+            ("press the weird key then enter", None)] {
+            assert_eq!(prior_step(said), want, "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quoted_shift_enter_never_becomes_plain_return() {
+        for (proposed, sent) in [("return", vec![]), ("shift+return", vec![json!("shift+return")])] {
+            let d = decider(move |n, r| Ok(match n { 0 => press_key(view_of(r), proposed), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "press “Shift+Enter”").await;
+            r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), sent, "{proposed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_prohibition_keeps_return_out_after_typing() {
+        for said in ["type “hello” and do not under any circumstances press Enter", "type “hello” but you must never at any point hit return"] {
+            let d = decider(|n, r| Ok(match n { 0 => type_text(view_of(r), None, "v1"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new(), "{said}");
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "You said not to press Return, so I didn't", "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_named_step_unlocks_the_return_after_it() {
+        // The wrong step first: a click instead of typing, Tab or Left instead of minus. No Return goes.
+        for (said, first, keys) in [("type “hello” and press Enter", click(1, "e1"), vec![]),
+            ("press minus then Enter", press_key(1, "tab"), vec![json!("tab")]),
+            ("press - then Enter", press_key(1, "left"), vec![json!("left")])] {
+            let first = Arc::new(std::sync::Mutex::new(Some(first)));
+            let d = decider(move |n, r| Ok(match n {
+                0 => { let mut p = first.lock().unwrap().take().unwrap(); p.view = view_of(r); p }
+                1 | 2 => press_key(view_of(r), "return"),
+                _ => finish(view_of(r)),
+            }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), keys, "{said}");
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
+                "The step before Return wasn't the one you asked for, so I didn't press it", "{said}");
+        }
+        // The right step first: the Return follows it, once.
+        for (said, first, keys) in [("type “hello” and press Enter", type_text(1, None, "v1"), vec![json!("return")]),
+            ("press minus then Enter", press_key(1, "minus"), vec![json!("minus"), json!("return")]),
+            ("press - then Enter", press_key(1, "minus"), vec![json!("minus"), json!("return")])] {
+            let first = Arc::new(std::sync::Mutex::new(Some(first)));
+            let d = decider(move |n, r| Ok(match n {
+                0 => { let mut p = first.lock().unwrap().take().unwrap(); p.view = view_of(r); p }
+                1 => press_key(view_of(r), "return"),
+                _ => finish(view_of(r)),
+            }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), keys, "{said}");
+        }
+        // A chain the Host can't bind ("scroll down and press enter") gets no Return at all.
+        let d = decider(|n, r| Ok(match n { 0 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "scroll down and press enter").await;
+        r.app.goal_over().await;
+        assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new());
     }
 
     /// The keys of every press the helper was asked for, in order.

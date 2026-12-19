@@ -413,6 +413,8 @@ pub(super) struct Core {
     /// Acts delivered since the goal began or since its last verified named edit: a Return named after another
     /// step ("press - then enter") may go only once something has gone in between.
     pub acts_since_edit: u32,
+    /// The act last delivered since then, for a Return bound to the step named before it.
+    pub last_act: Option<super::decision::Done>,
 }
 
 /// Whether this goal may still send the Return into the box it just typed into.
@@ -452,6 +454,7 @@ impl Core {
             submit: Submit::None,
             return_spent: false,
             acts_since_edit: 0,
+            last_act: None,
         }
     }
 

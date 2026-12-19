@@ -7,6 +7,7 @@ use super::driver_rpc::{DriverRpc, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
 use super::session::{random_hex, Cue, Goal, Shared, Submit};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -499,6 +500,9 @@ pub(super) enum AskedReturn {
 /// Words that, just before a Return, say not to press it.
 const NOT_WORDS: &[&str] = &["don't", "dont", "not", "never", "without", "no", "avoid", "skip", "stop",
     "doesn't", "shouldn't", "won't", "nor"];
+/// Words that say not to press a Return named later in the same step, however far before it.
+const STRONG_NOT_WORDS: &[&str] = &["don't", "dont", "not", "never", "without", "avoid", "doesn't", "shouldn't",
+    "won't", "nor", "mustn't", "cannot", "can't"];
 /// Words that may lead a Return without being a step of their own.
 const LEAD_WORDS: &[&str] = &["press", "hit", "tap", "push", "the", "and", "then", "please", "just", "now", "also",
     "so", "key", "finally", "next"];
@@ -528,6 +532,15 @@ pub(super) fn asked_return(text: &str) -> AskedReturn {
         if before.iter().any(|w| NOT_WORDS.contains(w)) || before.windows(2).any(|p| p == ["do", "not"]) {
             return AskedReturn::Forbidden;
         }
+        // A plain prohibition anywhere earlier in the same step, however long ("do not under any circumstances
+        // press enter", review of d2d1d6ff). Typed text is a handle by now, so its words never count; only "then"
+        // starts a new step.
+        let clause = tokens[..start].iter().rev()
+            .filter_map(|t| match t { Tok::Word(w) => Some(w.as_str()), Tok::Sep => None })
+            .take_while(|w| *w != "then");
+        if clause.into_iter().any(|w| STRONG_NOT_WORDS.contains(&w)) {
+            return AskedReturn::Forbidden;
+        }
         let Some(c) = chord(&tokens[start..=i]) else { return AskedReturn::Unclear };
         bound += c.matches('+').count();
         first.get_or_insert(start);
@@ -549,6 +562,166 @@ pub(super) fn asked_return(text: &str) -> AskedReturn {
         Tok::Sep => true,
     });
     if after { AskedReturn::After(chord.clone()) } else { AskedReturn::Chord(chord.clone()) }
+}
+
+/// `asked_return` on a goal whose quoted pieces are handles: a quoted key combination stays a key, so
+/// press “Shift+Enter” binds ⇧Return (review of d2d1d6ff: it became "press v1" and let a plain Return through).
+/// Only a piece that is one whole Return chord is put back, and only right after a press word or when it holds a
+/// modifier; any other quoted text stays opaque, so typed words never name or forbid a key.
+pub(super) fn asked_return_in(text: &str, handles: &HashMap<String, String>) -> AskedReturn {
+    let mut words: Vec<String> = Vec::new();
+    for raw in text.split_whitespace() {
+        let core = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        let pressed = words.last().is_some_and(|w| {
+            matches!(w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str(), "press" | "hit" | "tap" | "push" | "the")
+        });
+        let literal = handles.get(core).filter(|lit| {
+            let tokens = key_tokens(lit);
+            chord(&tokens).is_some_and(|c| pressed || c.contains('+'))
+        });
+        words.push(match literal {
+            Some(lit) => raw.replacen(core, lit, 1),
+            None => raw.to_string(),
+        });
+    }
+    asked_return(&words.join(" "))
+}
+
+/// The one step a Return named after it must follow ("type “hi” and press enter", "press - then enter"). Only
+/// these are recognised; any other chain leaves no Return at all (review of d2d1d6ff: a click instead of typing,
+/// or Tab instead of minus, was enough to unlock Return).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Prior {
+    /// Typing exactly this handle's text.
+    Typed(String),
+    /// Pressing exactly this key combo, in the shared grammar.
+    Key(String),
+    /// Clicking a control whose name holds every one of these words.
+    Click(Vec<String>),
+}
+
+/// What was last delivered in this goal, for `Prior` to be checked against.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Done {
+    Typed(String),
+    Key(String),
+    Click(Option<String>),
+    Other,
+}
+
+impl Prior {
+    pub(super) fn met_by(&self, done: Option<&Done>, handles: &HashMap<String, String>) -> bool {
+        match (self, done) {
+            (Prior::Typed(h), Some(Done::Typed(t))) => handles.get(h).is_some_and(|v| v == t),
+            (Prior::Key(k), Some(Done::Key(d))) => k == d,
+            (Prior::Click(words), Some(Done::Click(Some(label)))) => {
+                let have: Vec<String> = label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+                    .map(str::to_lowercase).collect();
+                words.iter().all(|w| have.contains(w))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The step right before the first Return in `text` (handles still in place), or `None` when it isn't one of the
+/// forms `Prior` knows.
+pub(super) fn prior_step(text: &str) -> Option<Prior> {
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let clean = |w: &str| -> String {
+        let lower = w.to_lowercase();
+        let t = lower.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '(' | ')' | '"' | '“' | '”' | '\''));
+        if t.is_empty() { lower } else { t.to_string() }
+    };
+    let names_return = |w: &str| {
+        let w = clean(w);
+        w.chars().any(|c| matches!(c, '↩' | '⏎' | '⌤')) || w.split(['+', '-']).any(is_return_word)
+    };
+    let r = raw.iter().position(|w| names_return(w))?;
+    let mut j = r;
+    // Modifiers joined to the Return ("shift + enter"): a separator only between modifier words.
+    while j > 0 {
+        let w = clean(raw[j - 1]);
+        let joined = w.split(['+', '-']).all(|p| p.is_empty() || modifier(p).is_some()) && w != "-" && w != "+";
+        let sep = matches!(w.as_str(), "+" | "-" | "plus") && j >= 2 && modifier(&clean(raw[j - 2])).is_some();
+        if joined || sep { j -= 1 } else { break }
+    }
+    while j > 0 && LEAD_WORDS.contains(&clean(raw[j - 1]).as_str()) {
+        j -= 1;
+    }
+    let end = j;
+    let mut k = end;
+    while k > 0 {
+        let w = raw[k - 1];
+        if matches!(clean(w).as_str(), "and" | "then" | "&") || (k < end && w.ends_with([',', ';'])) {
+            break;
+        }
+        k -= 1;
+    }
+    let mut clause: Vec<String> = raw[k..end].iter().map(|w| clean(w)).collect();
+    while clause.first().is_some_and(|w| matches!(w.as_str(), "please" | "just" | "first" | "now" | "so" | "also")) {
+        clause.remove(0);
+    }
+    let (verb, rest) = clause.split_first()?;
+    match verb.as_str() {
+        "type" | "write" | "enter" => match rest {
+            [h] if h.len() > 1 && h.starts_with('v') && h[1..].chars().all(|c| c.is_ascii_digit()) => Some(Prior::Typed(h.clone())),
+            _ => None,
+        },
+        "press" | "hit" | "tap" | "push" => spoken_key(rest).map(Prior::Key),
+        "click" | "select" | "choose" | "pick" => {
+            let words: Vec<String> = rest.iter().filter(|w| !matches!(w.as_str(), "on" | "the" | "button"))
+                .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>())
+                .collect();
+            (!words.is_empty()).then_some(Prior::Click(words))
+        }
+        _ => None,
+    }
+}
+
+/// "minus", "-", "cmd + a", "shift+tab", "the escape key" as one combo in the shared grammar, or `None`.
+fn spoken_key(words: &[String]) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let n = words.len();
+    for (i, w) in words.iter().enumerate() {
+        let w = w.as_str();
+        if matches!(w, "the" | "key" | "button") || (matches!(w, "+" | "plus") && i + 1 < n) {
+            continue;
+        }
+        if w.len() > 1 && w.contains('+') {
+            parts.extend(w.split('+').filter(|p| !p.is_empty()));
+            if w.ends_with("++") { parts.push("+") }
+        } else {
+            parts.push(w);
+        }
+    }
+    let (key, mods) = parts.split_last()?;
+    let mut combo: Vec<&str> = Vec::new();
+    for m in mods {
+        combo.push(modifier(m)?);
+    }
+    let key = match *key {
+        "-" | "minus" | "hyphen" | "dash" => "minus",
+        "=" | "equal" | "equals" => "equal",
+        "," | "comma" => "comma",
+        "." | "period" | "dot" => "period",
+        "/" | "slash" => "slash",
+        "\\" | "backslash" => "backslash",
+        ";" | "semicolon" => "semicolon",
+        "'" | "quote" | "apostrophe" => "quote",
+        "`" | "grave" | "backtick" => "grave",
+        "[" => "leftbracket",
+        "]" => "rightbracket",
+        "esc" | "escape" => "escape",
+        "space" | "spacebar" => "space",
+        "backspace" | "delete" => "delete",
+        k => k,
+    };
+    let mut ordered: Vec<&str> = apex_core::computer_live::KEY_MODIFIERS.into_iter().filter(|m| combo.contains(m)).collect();
+    if ordered.len() != combo.len() { return None }
+    ordered.push(key);
+    let out = ordered.join("+");
+    apex_core::computer_live::is_key_combo(&out).then_some(out)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -886,7 +1059,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         // The Return the person's own words name binds any Return the model proposes for this goal, with or
         // without a named edit (review of 0a6cd613: "press shift+return" at the cursor became plain Return).
-        let asked_key = asked_return(&goal_text);
+        let asked_key = asked_return_in(&goal_text, &handles);
+        // The one step a Return named after another must follow, from the goal's words (`None`: no Return at all).
+        let prior = prior_step(&goal_text);
 
         let view = {
             let mut core = run.core.lock().unwrap();
@@ -1158,11 +1333,26 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                             run.deps.activity.log("notice", json!({"code":"submit_repeat"}));
                             return run.end(gen, "status", "submit_spent", "I already pressed Return for that");
                         }
-                        if matches!(asked_key, AskedReturn::After(_)) && core.acts_since_edit == 0 {
-                            drop(core);
-                            run.deps.activity.log("notice", json!({"code":"submit_early"}));
-                            let say = format!("{typed}Return comes after another step, so I didn't press it yet");
-                            return run.end(gen, "steer", "submit_early", &capitalized(&say));
+                        if matches!(asked_key, AskedReturn::After(_)) {
+                            // Bound to the step the words name, not to a count of acts: a click instead of the typing,
+                            // or Tab instead of minus, never unlocks it (review of d2d1d6ff).
+                            let done = if core.acts_since_edit == 0 { None } else { core.last_act.as_ref() };
+                            let met = prior.as_ref().is_some_and(|p| p.met_by(done, &handles));
+                            if !met {
+                                let code = match (&prior, core.acts_since_edit) {
+                                    (None, _) => "submit_unsupported",
+                                    (Some(_), 0) => "submit_early",
+                                    _ => "submit_out_of_order",
+                                };
+                                drop(core);
+                                run.deps.activity.log("notice", json!({"code":code}));
+                                let say = match code {
+                                    "submit_unsupported" => format!("{typed}I can't tell which step Return comes after, so I didn't press it. Ask for Return on its own"),
+                                    "submit_early" => format!("{typed}Return comes after another step, so I didn't press it yet"),
+                                    _ => format!("{typed}the step before Return wasn't the one you asked for, so I didn't press it"),
+                                };
+                                return run.end(gen, "steer", code, &capitalized(&say));
+                            }
                         }
                         core.return_spent = true;
                     }
@@ -1219,9 +1409,18 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm).await?;
         acted = true;
         if receipt.effects > 0 {
+            let done = match &proposal.verb {
+                Verb::TypeText { .. } | Verb::TypeTextAt { .. } | Verb::ReplaceField { .. } =>
+                    Done::Typed(value.clone().unwrap_or_default()),
+                Verb::PressKey { keys } => Done::Key(keys.clone()),
+                Verb::Click { target } => Done::Click(label(&observation, target)),
+                Verb::ClickAt { .. } => Done::Click(None),
+                _ => Done::Other,
+            };
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
                 core.acts_since_edit += 1;
+                core.last_act = Some(done);
             }
         }
         match receipt.status {
@@ -1248,6 +1447,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     let mut core = run.core.lock().unwrap();
                     if core.planning_generation == gen {
                         core.acts_since_edit = 0;
+                        core.last_act = None;
                     }
                 }
                 // "…and press enter": sent by the Host, never planned.
@@ -1851,6 +2051,7 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     core.submit = Submit::None;
     core.return_spent = false;
     core.acts_since_edit = 0;
+    core.last_act = None;
     core.navigation = navigation;
     core.launch = launch;
     core.intent_revision += 1;
