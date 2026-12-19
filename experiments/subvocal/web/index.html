@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Subvocal Studio</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <div class="brand">
+      <svg viewBox="0 0 40 32" aria-hidden="true"><path d="M3 15Q11 5 16 8T24 8Q29 5 37 15Q20 34 3 15ZM3 15Q20 20 37 15M3 15Q20 12 37 15"/></svg>
+      Subvocal <span>Studio</span>
+    </div>
+    <nav aria-label="Workspace">
+      <button data-tab="train" aria-current="page">Train</button>
+      <button data-tab="dictate">Dictate</button>
+      <button data-tab="dataset">Dataset</button>
+      <button data-tab="benchmarks">Benchmarks</button>
+    </nav>
+    <span class="local"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>This browser only</span>
+  </div>
+</header>
+<main class="wrap">
+  <div id="notice" role="status">Opening local library…</div>
+  <div id="workspace" hidden>
+    <section id="capture">
+      <div class="heading">
+        <h1 id="title">Guided calibration</h1>
+        <div class="switch" id="method" role="group" aria-label="Recording method">
+          <button id="guided">Guided</button>
+          <button id="manual">Manual</button>
+        </div>
+        <span id="version"></span>
+      </div>
+      <div class="desk">
+        <div class="camera">
+          <div class="view">
+            <video id="video" autoplay muted playsinline></video>
+            <div id="idle">
+              <svg viewBox="0 0 340 180" aria-hidden="true">
+                <path class="corners" d="M14 49V18H49M291 18H326V49M326 131V162H291M49 162H14V131"/>
+                <g id="contours"></g>
+              </svg>
+            </div>
+            <svg id="overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <path id="contour-path" class="upper"></path>
+              <path id="contour-path-lower" class="lower"></path>
+              <path id="contour-path-inner" class="inner"></path>
+              <path id="corner-path" class="corners-track"></path>
+            </svg>
+            <div id="guide" hidden></div>
+            <div class="readout"><span id="status" role="status">Camera off</span><span id="timing"></span></div>
+          </div>
+          <div class="controls" id="camera-controls">
+            <button id="enable" disabled>Enable camera</button>
+            <button id="stop" hidden>Stop camera</button>
+            <button id="record" class="primary" disabled>Record take</button>
+          </div>
+          <p id="detail" role="status">Face the camera in even light. Your microphone stays off.</p>
+        </div>
+        <div class="prompt">
+          <section id="train">
+            <div id="session">
+              <div class="row">
+                <select id="lesson-select" aria-label="Calibration prompts"></select>
+                <span id="tally"></span>
+              </div>
+              <progress id="meter" aria-label="Saved calibration takes" value="0" max="8"></progress>
+              <div aria-live="polite" aria-atomic="true">
+                <span id="purpose"></span>
+                <h2 id="prompt"></h2>
+                <p id="cue"></p>
+              </div>
+              <label id="permission"><input id="consent" type="checkbox" autocomplete="off">Save mouth clips, lip contours and labels in this browser automatically for this session.</label>
+              <button id="begin" class="primary" disabled>Start calibration</button>
+              <button id="cancel" hidden>Stop calibration</button>
+              <button id="try-model" class="primary" hidden>Try Dictate</button>
+            </div>
+            <div id="single" hidden>
+            <div class="row">
+              <span id="step"></span>
+              <div class="switch" aria-label="Purpose of the next take">
+                <button id="training">Training</button>
+                <button id="testing">Test</button>
+              </div>
+            </div>
+            <h2 id="phrase"></h2>
+            <p id="instruction"></p>
+            <div id="counts"></div>
+            </div>
+          </section>
+          <section id="dictate" hidden>
+            <div class="row"><label for="transcript">Transcript</label><button id="clear">Clear</button></div>
+            <textarea id="transcript" autocomplete="off" spellcheck="false" rows="4" placeholder="Recognized phrases appear here."></textarea>
+            <p id="known"></p>
+          </section>
+          <div id="review" hidden>
+            <div class="row playback">
+              <canvas width="88" height="88" id="preview" aria-label="Recorded mouth crop"></canvas>
+              <div><strong id="result"></strong><p id="stats"></p><button id="play">Replay</button></div>
+            </div>
+            <label for="label">What you mouthed</label>
+            <input id="label" maxlength="120" autocomplete="off" spellcheck="false">
+            <div class="controls">
+              <button id="discard">Discard</button>
+              <button id="save" class="primary">Save take</button>
+            </div>
+          </div>
+          <p class="fine">No audio or uploads. Review or delete saved takes in Dataset.</p>
+        </div>
+      </div>
+      <section id="lesson">
+        <div class="row"><h2 id="settings-title">Phrase list</h2><button id="fit" class="primary">Train model</button></div>
+        <div class="row mode-row">
+          <span id="mode-label">Input for training</span>
+          <div id="mode" class="switch" role="group" aria-labelledby="mode-label">
+            <button data-mode="combined">Image + lip contours</button>
+            <button data-mode="image">Image only</button>
+            <button data-mode="shape">Lip contours only</button>
+          </div>
+        </div>
+        <p id="mode-note"></p>
+        <p id="progress"></p>
+        <div id="queue"></div>
+        <form id="custom" class="controls">
+          <input id="new" spellcheck="false" aria-label="New phrase" maxlength="120" placeholder="Add a phrase you use often" required autocomplete="off">
+          <button>Add phrase</button>
+        </form>
+      </section>
+    </section>
+    <section id="dataset" hidden>
+      <div class="heading"><h1>Dataset</h1><button id="export">Export takes</button></div>
+      <p id="total"></p>
+      <p>Saved in this browser profile at this address. Clearing site data removes the library. Export a private copy before changing devices.</p>
+      <div id="library"></div>
+    </section>
+    <section id="benchmarks" hidden>
+      <div class="heading"><h1>Benchmarks</h1></div>
+      <p>All versions run on the same current test takes. A missed phrase, an unknown label or an uncertain result counts as a miss. These are new recordings of known phrases.</p>
+      <div id="scores"></div>
+    </section>
+  </div>
+</main>
+<dialog id="editor">
+  <h2>Review take</h2>
+  <div class="row playback">
+    <canvas width="88" height="88" id="saved" aria-label="Saved mouth crop"></canvas>
+    <div><p id="meta"></p><button id="replay">Replay</button></div>
+  </div>
+  <label for="revision">Phrase</label><input id="revision" spellcheck="false" maxlength="120" autocomplete="off">
+  <p id="impact"></p>
+  <div class="controls"><button id="remove">Delete</button><button id="close">Cancel</button><button id="update" class="primary">Update</button></div>
+</dialog>
+</body>
+</html>
