@@ -90,6 +90,89 @@ final class ElectronAccessTests: XCTestCase {
     XCTAssertEqual(fake.writes.count, 2)
   }
 
+  /// Thread-safe fake whose switch-off can be held mid-write, as a slow app holds an AX write.
+  private final class SlowApp: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+    private var log = [Bool]()
+    let offStarted = DispatchSemaphore(value: 0)
+    let finishOff = DispatchSemaphore(value: 0)
+    var holdOff = true
+    var tree: Bool { lock.lock(); defer { lock.unlock() }; return on }
+    var writes: [Bool] { lock.lock(); defer { lock.unlock() }; return log }
+    lazy var access = ElectronAccess(isElectron: { _ in true }, hasTree: { [unowned self] _ in self.tree },
+      set: { [unowned self] _, value in
+        if !value, self.holdOff { self.offStarted.signal(); self.finishOff.wait() }
+        self.lock.lock(); self.on = value; self.log.append(value); self.lock.unlock()
+        return true
+      }, settle: 0, isLive: { _ in true })
+  }
+
+  /// Review of d4c0365a: session A's switch-off was still on its way into the app when session B arrived. B saw
+  /// A's tree, took it for another tool's and held nothing, then A's write landed and B's page went dark.
+  /// Switch-on and switch-off of one app are serialized: B waits for A's write, then switches the app back on.
+  func testASwitchOffStillOnItsWayNeverUndoesTheNextSessionsSwitchOn() {
+    let slow = SlowApp()
+    slow.access.ensure(app, token: "a")
+    XCTAssertEqual(slow.writes, [true])
+    let releasing = expectation(description: "a released")
+    DispatchQueue.global().async { slow.access.release("a"); releasing.fulfill() }
+    XCTAssertEqual(slow.offStarted.wait(timeout: .now() + 5), .success, "a's switch-off reached the app")
+    let arriving = expectation(description: "b arrived")
+    DispatchQueue.global().async { slow.access.ensure(self.app, token: "b"); arriving.fulfill() }
+    // Let b run as far as it can while a's write is still in the app.
+    Thread.sleep(forTimeInterval: 0.2)
+    slow.finishOff.signal()
+    wait(for: [releasing, arriving], timeout: 5)
+    XCTAssertTrue(slow.tree, "b's page stays readable")
+    XCTAssertEqual(slow.writes, [true, false, true])
+    XCTAssertEqual(slow.access.switchedOn, [pid])
+    slow.holdOff = false
+    slow.access.release("b")
+    XCTAssertEqual(slow.writes, [true, false, true, false])
+    XCTAssertTrue(slow.access.switchedOn.isEmpty)
+  }
+
+  /// The books said "off" but the write had not started when the next session came: it takes the app over as it
+  /// is (still on, still ours) and the late switch-off writes nothing.
+  func testASessionArrivingBeforeTheSwitchOffIsWrittenKeepsTheAppOn() {
+    let fake = Fake()
+    fake.access.ensure(app, token: "a")
+    let pending = fake.access.letGo("a")
+    XCTAssertEqual(pending, [pid])
+    XCTAssertTrue(fake.tree)
+    fake.access.ensure(app, token: "b")
+    pending.forEach(fake.access.switchOff)
+    XCTAssertEqual(fake.writes.map(\.1), [true], "no off/on flicker, and never a late off")
+    XCTAssertEqual(fake.access.switchedOn, [pid])
+    fake.access.release("b")
+    XCTAssertEqual(fake.writes.map(\.1), [true, false])
+  }
+
+  /// Right after this helper switched an app off, its tree can still be there for a moment: that is ours fading,
+  /// not another tool's, so the next session switches it on and holds it.
+  func testATreeStillFadingFromOurOwnSwitchOffIsNotAnotherTools() {
+    var clock = 100.0
+    var tree = false
+    var writes = [Bool]()
+    let access = ElectronAccess(isElectron: { _ in true }, hasTree: { _ in tree },
+      set: { _, on in writes.append(on); if on { tree = true }; return true }, settle: 0, isLive: { _ in true },
+      now: { clock })
+    access.ensure(app, token: "a")
+    access.release("a")
+    XCTAssertTrue(tree, "the app has not torn its tree down yet")
+    clock += 1
+    access.ensure(app, token: "b")
+    XCTAssertEqual(writes, [true, false, true])
+    XCTAssertEqual(access.switchedOn, [pid])
+    access.release("b")
+    // Long after our switch-off, a tree that is still there belongs to someone else: left alone.
+    clock += ElectronAccess.fade + 1
+    access.ensure(app, token: "c")
+    access.release("c")
+    XCTAssertEqual(writes, [true, false, true, false])
+  }
+
   func testDetectsElectronByItsFramework() {
     XCTAssertFalse(ElectronAccess.bundled(NSRunningApplication.current))
   }

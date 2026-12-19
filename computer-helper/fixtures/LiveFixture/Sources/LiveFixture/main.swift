@@ -34,9 +34,9 @@ final class Blinker: NSView {
 /// Words drawn straight onto the window, with nothing in the accessibility tree: what ApexDriver reads off the
 /// frame (docs/apexdriver/visible-text-targets.md).
 final class DrawnWords: NSView {
-  /// Swapped for "Blue Train" in the same place once the file after `--swap-words-when` exists: a title
-  /// changing under an unchanged container, which only the pre-click re-check can see.
-  var text = "Kind of Blue"
+  /// Swapped for "Jazz Session 2" in the same place once the file after `--swap-words-when` exists: a title
+  /// one character away, changing under an unchanged container, which only the pre-click re-check can see.
+  var text = "Jazz Session 1"
   override func isAccessibilityElement() -> Bool { false }
   override func draw(_ r: NSRect) {
     (text as NSString).draw(at: NSPoint(x: 4, y: 4),
@@ -200,7 +200,7 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
       let trigger = args[i + 1]
       swapTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
         guard FileManager.default.fileExists(atPath: trigger) else { return }
-        drawn.text = "Blue Train"; drawn.needsDisplay = true; timer.invalidate()
+        drawn.text = "Jazz Session 2"; drawn.needsDisplay = true; timer.invalidate()
       }
     }
 

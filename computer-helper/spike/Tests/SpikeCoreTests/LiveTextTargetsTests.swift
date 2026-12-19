@@ -78,14 +78,20 @@ final class LiveTextTargetsTests: XCTestCase {
 
   // MARK: same text again before a click
 
-  func testSameTextToleratesRecognitionNoiseButNotAnotherTitle() {
+  /// Only case and spacing may differ (review of d4c0365a: "Jazz Session 2" passed for "Jazz Session 1",
+  /// so a scroll could play the wrong video). Any other difference refuses the click.
+  func testSameTextIsTheSameWordsExactly() {
     XCTAssertTrue(LiveTextMerge.sameText("Miles Davis - Kind of Blue", "miles davis -  Kind of Blue"))
-    XCTAssertTrue(LiveTextMerge.sameText("Lofi hip hop radio - beats to relax/study to", "Lofi hip hop radio - beats to relax/study t0"))
+    XCTAssertTrue(LiveTextMerge.sameText("東京 ナイト", "東京ナイト"))
+    XCTAssertFalse(LiveTextMerge.sameText("Jazz Session 1", "Jazz Session 2"))
+    XCTAssertFalse(LiveTextMerge.sameText("Jazz Session 1", "Jazz Session 10"))
+    XCTAssertFalse(LiveTextMerge.sameText("Lofi hip hop radio - beats to relax/study to", "Lofi hip hop radio - beats to relax/study t0"))
+    XCTAssertFalse(LiveTextMerge.sameText("Episode 12: The Long Road Home", "Episode 13: The Long Road Home"))
     XCTAssertFalse(LiveTextMerge.sameText("Miles Davis - Kind of Blue", "John Coltrane - Blue Train"))
     XCTAssertFalse(LiveTextMerge.sameText("OK", "No"))
-    XCTAssertFalse(LiveTextMerge.sameText("Title 1", "Title 2"), "short lines must match exactly")
-    XCTAssertTrue(LiveTextMerge.sameText("東京 ナイト", "東京 ナイト"))
+    XCTAssertFalse(LiveTextMerge.sameText("Title 1", "Title 2"))
     XCTAssertFalse(LiveTextMerge.sameText("abc", ""))
+    XCTAssertFalse(LiveTextMerge.sameText("", ""))
   }
 
   // MARK: projection

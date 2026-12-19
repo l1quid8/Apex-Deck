@@ -224,5 +224,22 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(LiveHelperBackend.shortCode(Refusal("field_changed_before_dispatch; read again")), "field_changed_before_dispatch")
     XCTAssertEqual(LiveHelperBackend.shortCode(NSError(domain: "x", code: 1)), "not_delivered")
   }
+
+  /// Review of d4c0365a: after a click on a word read off the frame, a field that merely kept focus (the address
+  /// bar, another box) must not get the text. Only the editable element of the bound window under the click does.
+  func testTypingAfterAClickOnAWordNeedsTheFieldUnderTheClick() {
+    let click = CGPoint(x: 400, y: 120)
+    let searchBox = CGRect(x: 300, y: 100, width: 400, height: 40)
+    XCTAssertTrue(LiveHelperBackend.clickedInto(click, focused: searchBox, editable: true, inWindow: true))
+    // 2 pt of slack for the field's border.
+    XCTAssertTrue(LiveHelperBackend.clickedInto(CGPoint(x: 299, y: 120), focused: searchBox, editable: true, inWindow: true))
+    // The address bar kept focus: editable, but nowhere near the click.
+    let addressBar = CGRect(x: 120, y: 10, width: 900, height: 30)
+    XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: addressBar, editable: true, inWindow: true))
+    // Under the click but not editable, in another window, or with no readable frame.
+    XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: searchBox, editable: false, inWindow: true))
+    XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: searchBox, editable: true, inWindow: false))
+    XCTAssertFalse(LiveHelperBackend.clickedInto(click, focused: nil, editable: true, inWindow: true))
+  }
 }
 #endif

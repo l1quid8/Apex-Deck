@@ -896,11 +896,32 @@ async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: R
     if !bound || !same {
         return run.end(gen, "warn", "navigate_target_mismatch", &format!("Opened {domain} in {}, but I couldn't work in its window", nav.browser));
     }
-    // Give the page a moment to load, but stop at once if this goal is no longer the current one.
-    let until = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < until {
+    // Wait for the page itself, never a fixed time (review of d4c0365a): the bound window must show the
+    // requested site and, when the browser says, have finished loading. A page that doesn't get there stops
+    // the goal before anything is done in it. Stops at once if this goal is no longer the current one.
+    let asked = Instant::now();
+    let ready = loop {
         run.alive(gen)?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let page = run.rpc.page().await;
+        run.alive(gen)?;
+        if page.as_ref().is_ok_and(|v| page_shows(v, domain)) {
+            break true;
+        }
+        match page {
+            Err(RpcError::Closed) => return None,
+            // A helper that didn't answer may still be busy: ask it nothing more in this goal.
+            Err(RpcError::Timeout) => break false,
+            _ => {}
+        }
+        if asked.elapsed() >= PAGE_WAIT {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    // Whether and how fast, never the address.
+    run.deps.activity.log("page_wait", json!({"ready":ready,"ms":asked.elapsed().as_millis() as u64}));
+    if !ready {
+        return run.end(gen, "warn", "navigate_not_loaded", &format!("Opened {domain} in {}, but the page didn't finish loading", nav.browser));
     }
     {
         let mut core = run.core.lock().unwrap();
@@ -908,6 +929,21 @@ async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: R
         core.goal = Some(goal);
     }
     drive(run, gen, cancel).await
+}
+
+/// How long a browser handoff with more to do waits for the requested page.
+const PAGE_WAIT: Duration = if cfg!(test) { Duration::from_millis(800) } else { Duration::from_secs(15) };
+
+/// The bound window shows `domain`'s site and the browser doesn't say it is still loading. The page may sit
+/// on a subdomain (youtube.com shows www.youtube.com) or on the parent (www.example.org shows example.org);
+/// "notyoutube.com" or "youtube.com.example.org" is another site. A browser that doesn't report loading is
+/// taken at its address.
+fn page_shows(page: &Value, domain: &str) -> bool {
+    let Some(host) = page["host"].as_str().map(str::to_ascii_lowercase) else { return false };
+    let domain = domain.to_ascii_lowercase();
+    let related = host == domain
+        || (host.contains('.') && (host.ends_with(&format!(".{domain}")) || domain.ends_with(&format!(".{host}"))));
+    related && page["loaded"].as_bool() != Some(false)
 }
 
 /// "open <app> [and …]": find the installed app, bring it forward (⌘↵ or Autopilot), bind its
@@ -1192,6 +1228,22 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_shows_its_site_or_a_subdomain_and_never_while_loading() {
+        let shows = |host: Value, loaded: Value, domain: &str| page_shows(&json!({"host":host,"loaded":loaded}), domain);
+        assert!(shows(json!("youtube.com"), json!(true), "youtube.com"));
+        assert!(shows(json!("www.youtube.com"), json!(true), "youtube.com"));
+        assert!(shows(json!("M.YouTube.com"), json!(null), "youtube.com"), "a browser that doesn't say is taken at its address");
+        assert!(shows(json!("example.org"), json!(true), "www.example.org"));
+        assert!(!shows(json!("notyoutube.com"), json!(true), "youtube.com"));
+        assert!(!shows(json!("youtube.com.example.org"), json!(true), "youtube.com"));
+        assert!(!shows(json!("search.brave.com"), json!(true), "youtube.com"));
+        assert!(!shows(json!("www.youtube.com"), json!(false), "youtube.com"));
+        assert!(!shows(json!(null), json!(true), "youtube.com"));
+        assert!(!shows(json!("com"), json!(true), "youtube.com"));
+        assert!(!page_shows(&json!({}), "youtube.com"));
+    }
 
     #[test]
     fn default_deps_start_with_empty_saved_agents() {

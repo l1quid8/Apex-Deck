@@ -5,7 +5,7 @@ import SpikeCore
 @testable import SpikeApp
 
 /// What the fixture draws without accessibility (LiveFixture's `DrawnWords.text`).
-private enum DrawnWordsText { static let text = "Kind of Blue" }
+private enum DrawnWordsText { static let text = "Jazz Session 1" }
 
 /// Opt-in component test. Only the throwaway child receives AX writes. No key events,
 /// pointer input, live session, provider, microphone, or installed app is involved.
@@ -80,7 +80,8 @@ final class LiveFixtureTests: XCTestCase {
     XCTAssertThrowsError(try backend.dial(view: found.view, ref: ref, op: "probe", value: nil)) {
       XCTAssertEqual(($0 as? Refusal)?.code, "not_allowed")
     }
-    // Another title now sits in the same place, over the same (unchanged) element: the re-check refuses it.
+    // "Jazz Session 2" now sits in the same place, over the same (unchanged) element: one character is enough
+    // for the re-check to refuse it (review of d4c0365a).
     try Data().write(to: trigger)
     let refusal: String = try eventually {
       do { try backend.revalidate(view: found.view, ref: ref, exempt: []); return nil }

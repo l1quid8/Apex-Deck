@@ -174,6 +174,12 @@ impl DriverRpc {
         self.call("driver/resolve_app", json!({"name":name})).await
     }
 
+    /// Read-only: the host name of the page in the bound window and whether the browser says it finished
+    /// loading. For the Host's own check after a browser handoff; never shown to a model or logged.
+    pub(super) async fn page(&self) -> Reply {
+        self.call("driver/page", json!({})).await
+    }
+
     pub(super) async fn navigate(&self, id: &str, gen: u64, rev: u64) -> Reply {
         self.call("driver/navigate", json!({"action_id":id,"planning_generation":gen,"intent_revision":rev})).await
     }

@@ -125,17 +125,41 @@ pub(super) fn parse(input: &str) -> Option<Result<Navigation, ()>> {
     )
 }
 
+/// Words that can sit between a verb and the browser it names ("open up the Safari", "go back to Chrome").
+const FILLERS: &[&str] = &["the", "a", "an", "up", "my", "over", "back", "new"];
+
+/// Whether a follow-up names a browser as the app to use, anywhere in it and whatever surrounds it
+/// ("please open Safari", "open Safari!", "search for jazz in Chrome", "go back to Google Chrome").
+/// A browser's name that is only part of the task ("search for brave new world", "listen to Brave",
+/// "look up safari animals") is not one: only a verb or preposition right before it, past filler
+/// words, makes it the app.
 fn opens_a_browser(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    ["open ", "launch ", "start ", "switch to ", "use "]
-        .iter()
-        .filter_map(|verb| lower.strip_prefix(verb))
-        .any(|s| {
-            let s = s.strip_prefix("the ").unwrap_or(s);
-            BROWSERS.iter().any(|(name, _)| {
-                s.strip_prefix(name).is_some_and(|t| t.is_empty() || t.starts_with([' ', ',', '.']))
-            })
-        })
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // Index of the first word of the run of fillers ending just before `i`.
+    let past_fillers = |mut i: usize| {
+        while i > 0 && FILLERS.contains(&words[i - 1]) {
+            i -= 1;
+        }
+        i
+    };
+    (0..words.len()).any(|i| {
+        let named = BROWSERS.iter().any(|(alias, _)| {
+            let alias: Vec<&str> = alias.split(' ').collect();
+            words.get(i..i + alias.len()) == Some(&alias[..])
+        });
+        let Some(cue) = named.then(|| past_fillers(i)).and_then(|j| j.checked_sub(1)) else {
+            return false;
+        };
+        match words[cue] {
+            "open" | "launch" | "start" | "use" | "using" | "in" | "on" | "into" | "with" | "via" => true,
+            // "switch to Safari", "go back to Chrome"; never "listen to Brave".
+            "to" => past_fillers(cue).checked_sub(1).is_some_and(|verb| {
+                matches!(words[verb], "switch" | "go" | "move" | "change" | "jump" | "head" | "get" | "swap" | "flip")
+            }),
+            _ => false,
+        }
+    })
 }
 
 fn site_after_verb(text: &str) -> Option<&str> {
@@ -244,6 +268,15 @@ mod tests {
             "example.org and open Safari",
             "youtube and then switch to Google Chrome.",
             "youtube, launch the Brave browser",
+            // Review of d4c0365a: politeness or punctuation must not hide a second browser.
+            "youtube and please open Safari",
+            "youtube and open Safari!",
+            "youtube, then could you open up Safari?",
+            "youtube and search for jazz in Chrome",
+            "youtube and go back to Google Chrome",
+            "youtube and use the Safari browser",
+            "youtube and open a new Firefox window",
+            "youtube and then, please, launch Microsoft Edge.",
             "youtube in Chrome",
             "youtube and",
             "youtube, then",
@@ -289,6 +322,15 @@ mod tests {
         go("open brave and go to youtube and open the first video", "Brave", "https://youtube.com/", "open the first video");
         go("open brave and go to youtube and search for brave new world", "Brave", "https://youtube.com/",
             "search for brave new world");
+        // A browser's name that is only part of the task is not a second browser.
+        go("open brave and go to youtube and listen to Brave by Sara Bareilles", "Brave", "https://youtube.com/",
+            "listen to Brave by Sara Bareilles");
+        go("open brave and go to youtube and search for microsoft edge tips", "Brave", "https://youtube.com/",
+            "search for microsoft edge tips");
+        go("open brave and go to youtube and look up safari animals", "Brave", "https://youtube.com/",
+            "look up safari animals");
+        go("open brave and go to youtube and play the edge of tomorrow trailer", "Brave", "https://youtube.com/",
+            "play the edge of tomorrow trailer");
         // No follow-up: unchanged.
         for text in ["open brave and go to youtube", "go to youtube on brave.", "Open YouTube in Brave Browser."] {
             assert_eq!(parse(text).unwrap().unwrap().rest, None, "{text}");

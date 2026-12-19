@@ -159,6 +159,26 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { AppDirectory.resolve(name) }
 
+  /// The bound window's first web area (breadth-first, so the page before any frame inside it): its address's
+  /// host and the browser's own "finished loading" flag. Bounded like `ElectronAccess.webAreaPresent`.
+  func page() throws -> LivePage {
+    guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID else { throw Refusal("target_gone") }
+    return ax.withDeadline(0.5) {
+      var queue = [t.window]
+      var seen = Set<AXUIElement>()
+      while !queue.isEmpty, seen.count < 400 {
+        let next = queue.removeFirst()
+        guard seen.insert(next).inserted else { continue }
+        if string(next, kAXRoleAttribute) == "AXWebArea" {
+          let url = attr(next, kAXURLAttribute).flatMap { CFGetTypeID($0) == CFURLGetTypeID() ? ($0 as! URL) : nil }
+          return LivePage(host: url?.host, loaded: attr(next, "AXLoaded") as? Bool)
+        }
+        queue += attr(next, kAXChildrenAttribute) as? [AXUIElement] ?? []
+      }
+      return LivePage(host: nil, loaded: nil)
+    }
+  }
+
   // MARK: target
 
   static func windowRows() -> [LiveTargetChoice.Row] {
@@ -553,8 +573,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// A named target gets keyboard focus first: AXFocused, else one click on the revalidated point (`clicked` is
   /// called once that click may have gone out). A word read off the frame is only a place to click: it never
-  /// takes AXFocused (its backing element may be a whole page), and after the click an editable element must
-  /// hold focus, or nothing is typed. Nothing here types.
+  /// takes AXFocused (its backing element may be a whole page), and after the click the field it went into must
+  /// hold focus — an editable element of the bound window that holds the clicked point — or nothing is typed. A
+  /// field elsewhere that merely kept focus (the address bar) never gets the text. Nothing here types.
   private func prepareTyping(entry: LiveEntry<AXUIElement>?, point: CGPoint, window t: WindowTarget, input: Input,
     id: String, mode: DeliveryMode, clicked: () -> Void) throws {
     guard let entry else { return }
@@ -574,8 +595,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     clicked()
     Thread.sleep(forTimeInterval: 0.1)
     if entry.recognized != nil {
-      guard let focused = focusedElement(t), editable(focused) else { throw Refusal("not_a_text_field") }
+      guard let focused = focusedElement(t), Self.clickedInto(point, focused: rect(focused), editable: editable(focused),
+        inWindow: belongs(focused, to: t.window)) else { throw Refusal("not_a_text_field") }
     }
+  }
+
+  /// After a click on a word read off the frame: focus went into the field under the click. The focused element
+  /// is editable, in the bound window, and holds the clicked point (2 pt of slack for its border).
+  static func clickedInto(_ point: CGPoint, focused frame: CGRect?, editable: Bool, inWindow: Bool) -> Bool {
+    guard editable, inWindow, let frame else { return false }
+    return frame.insetBy(dx: -2, dy: -2).contains(point)
   }
 
   /// Keyboard input lands as text here: a text role, or an element that takes text at its caret.

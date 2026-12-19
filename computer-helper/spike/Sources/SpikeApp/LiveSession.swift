@@ -10,6 +10,13 @@ struct LiveTargetInfo {
   var bundleID: String? = nil, pid: Int32? = nil
 }
 
+/// The page in the bound window, for the Host's own check after a browser handoff: its address's host name and
+/// whether the browser says it finished loading (nil: no page yet, or the browser doesn't say). Never a model's.
+struct LivePage: Equatable {
+  let host: String?
+  let loaded: Bool?
+}
+
 /// The app the person was in when they pressed Option+Space, as the Island saw it. The helper still
 /// checks it against the live window list and its own refusals; it never trusts it blindly.
 struct LiveTargetHint: Equatable {
@@ -51,6 +58,8 @@ protocol LiveBackend: AnyObject {
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome
   /// Read-only: which installed app a spoken name means.
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal>
+  /// Read-only: the bound window's page (`LivePage`).
+  func page() throws -> LivePage
   /// §3.2 projection as a JSON object.
   /// `exempt`: the Island's rects (global top-left points); nothing under them is published.
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any]
@@ -76,6 +85,7 @@ extension LiveBackend {
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome { .refused }
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { .failure(Refusal("app_not_found")) }
+  func page() throws -> LivePage { throw Refusal("not_allowed") }
   func abortDial() {}
   func close() {}
 }
@@ -221,7 +231,7 @@ final class LiveSession: @unchecked Sendable {
 
   // MARK: Wire
 
-  static let ids = Set(["driver/target", "driver/observe", "driver/fence", "driver/cue", "driver/act", "driver/dial", "driver/navigate", "driver/resolve_app", "driver/stop"])
+  static let ids = Set(["driver/target", "driver/observe", "driver/fence", "driver/cue", "driver/act", "driver/dial", "driver/navigate", "driver/resolve_app", "driver/page", "driver/stop"])
   private static func isHex(_ s: String, _ n: Int) -> Bool {
     s.utf8.count == n && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
   }
@@ -305,6 +315,7 @@ final class LiveSession: @unchecked Sendable {
     case "driver/cue": return cue(p)
     case "driver/navigate": return navigate(p)
     case "driver/resolve_app": return resolveApp(p)
+    case "driver/page": return page()
     case "driver/act": return act(p)
     case "driver/dial": return dial(p)
     default: return .end
@@ -556,6 +567,29 @@ final class LiveSession: @unchecked Sendable {
     case .success(let app): return .ok(["app": LiveText.clean(app.name), "bundle_id": app.bundle])
     case .failure(let refusal): return .fail(refusal.code)
     }
+  }
+
+  // MARK: driver/page
+
+  /// Read-only, after a browser handoff: which site the bound window shows and whether it finished loading.
+  /// A host name only (never a path, query or page text), for the Host's check; no input, no model.
+  private func page() -> Reply {
+    lock.lock()
+    let refused = !bound || stopping
+    lock.unlock()
+    guard !refused else { return .fail("not_allowed") }
+    do {
+      let page = try backend.page()
+      let host = page.host.map { $0.lowercased() }.flatMap(Self.hostName)
+      return .ok(["host": host ?? NSNull(), "loaded": page.loaded.map { $0 as Any } ?? NSNull()])
+    } catch let e as Refusal { return .fail(e.code) } catch { return .fail("not_allowed") }
+  }
+
+  /// A plain DNS host name (letters, digits, '-' and '.', at most 253), else nil.
+  static func hostName(_ s: String) -> String? {
+    guard !s.isEmpty, s.utf8.count <= 253,
+      s.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 }) else { return nil }
+    return s
   }
 
   // MARK: driver/navigate

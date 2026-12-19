@@ -704,7 +704,18 @@ mod live {
                 launched_yet.store(true, Ordering::SeqCst);
                 Some(json!({"action_id":p["action_id"],"accepted":true,"frontmost":true}))
             }
+            "driver/page" => Some(json!({"host":"www.youtube.com","loaded":true})),
             _ => default_reply(m, p),
+        })
+    }
+
+    /// `launch_reply` for Brave, with the bound window's page answered by `page` (called with each poll's number).
+    fn brave_with_page(page: impl Fn(usize) -> serde_json::Value + Send + Sync + 'static) -> Arc<Reply> {
+        let base = launch_reply(json!({"app":"Brave Browser","bundle_id":"com.brave.Browser"}), "com.brave.Browser");
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        Arc::new(move |m, p| match m {
+            "driver/page" => Some(page(polls.fetch_add(1, Ordering::SeqCst))),
+            _ => base(m, p),
         })
     }
 
@@ -744,6 +755,43 @@ mod live {
         let _ = r.app.goal_over().await;
         assert_eq!(r.count("driver/navigate"), 1);
         assert!(r.decider.calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    /// Review of d4c0365a: the rest of the goal waited a fixed 1.5 s, then worked in whatever the tab showed.
+    /// Now it starts only once the bound window shows the site it opened, finished loading.
+    #[tokio::test]
+    async fn navigate_with_a_rest_clause_waits_for_the_page_it_opened() {
+        let reply = brave_with_page(|poll| match poll {
+            0 => json!({"host":null,"loaded":null}),
+            1 => json!({"host":"www.youtube.com","loaded":false}),
+            _ => json!({"host":"www.youtube.com","loaded":true}),
+        });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "open brave and go to youtube and search for jazz").await;
+        let _ = r.app.goal_over().await;
+        assert_eq!(r.count("driver/page"), 3);
+        assert!(r.decider.calls.load(Ordering::SeqCst) >= 1);
+        let methods = r.methods();
+        let ready = methods.iter().rposition(|m| m == "driver/page").unwrap();
+        let first_look = methods.iter().position(|m| m == "driver/observe").unwrap();
+        assert!(first_look > ready, "nothing looked at the page before it was ready: {methods:?}");
+    }
+
+    #[tokio::test]
+    async fn navigate_with_a_rest_clause_stops_when_the_page_never_shows() {
+        // Another site (a search page instead of YouTube), a page that never finishes, or no page at all.
+        for page in [json!({"host":"search.brave.com","loaded":true}), json!({"host":"www.youtube.com","loaded":false}), json!({})] {
+            let reply = brave_with_page(move |_| page.clone());
+            let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "open brave and go to youtube and search for jazz").await;
+            let done = r.app.goal_over().await;
+            assert_eq!(last_text(&done), "Opened youtube.com in Brave, but the page didn't finish loading");
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(r.count("driver/observe") + r.count("driver/act"), 0);
+            assert!(r.count("driver/page") >= 2, "it asked more than once before giving up");
+        }
     }
 
     #[tokio::test]

@@ -17,6 +17,8 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   }
   var resolved: Result<AppDirectory.App, Refusal> = .failure(Refusal("app_not_found"))
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { resolved }
+  var shownPage = LivePage(host: "www.youtube.com", loaded: true)
+  func page() throws -> LivePage { shownPage }
   var result: Bool? = true
   var deliverError: Error?
   var revalidateError: Error?
@@ -227,6 +229,27 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(ended, 0)
     backend.resolved = .failure(Refusal("app_not_found"))
     XCTAssertEqual(error(call("driver/resolve_app", ["name": "nothing"])), "app_not_found")
+    XCTAssertEqual(ended, 0)
+  }
+
+  /// The Host's check after a browser handoff (review of d4c0365a): read-only, a bound window only, and only ever
+  /// a plain host name, never the rest of the address.
+  func testPageIsReadOnlyAndNeedsABoundWindow() {
+    XCTAssertEqual(error(call("driver/page")), "not_allowed", "nothing bound yet")
+    XCTAssertEqual(ended, 0)
+    _ = call("driver/target")
+    let reply = result(call("driver/page"))
+    XCTAssertEqual(reply["host"] as? String, "www.youtube.com")
+    XCTAssertEqual(reply["loaded"] as? Bool, true)
+    backend.shownPage = LivePage(host: "WWW.Example.ORG", loaded: nil)
+    let unsure = result(call("driver/page"))
+    XCTAssertEqual(unsure["host"] as? String, "www.example.org")
+    XCTAssertTrue(unsure["loaded"] is NSNull)
+    backend.shownPage = LivePage(host: nil, loaded: false)
+    XCTAssertTrue(result(call("driver/page"))["host"] is NSNull)
+    backend.shownPage = LivePage(host: "evil.example/path?q=secret", loaded: true)
+    XCTAssertTrue(result(call("driver/page"))["host"] is NSNull, "anything but a host name is dropped")
+    XCTAssertTrue(backend.delivered.isEmpty)
     XCTAssertEqual(ended, 0)
   }
 

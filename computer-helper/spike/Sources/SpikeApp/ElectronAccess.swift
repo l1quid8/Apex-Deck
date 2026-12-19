@@ -8,9 +8,16 @@ import ApplicationServices
 /// app while a turn works in it, and off when the last such turn ends. An app that already
 /// had its tree (VoiceOver, another tool) is never touched: its getter always reads false,
 /// so "already on" is told by a web area already being present.
+///
+/// Switching one app on and off is serialized by that app's gate: a switch-off still on its way into the app
+/// can never land after (and undo) a newer turn's switch-on (review of d4c0365a). The books are kept under `lock`,
+/// which never spans a call into an app; a gate does, so only the switch writes and the "already on" check wait
+/// on it, and never for longer than one app's AX timeouts.
 final class ElectronAccess {
   static let attribute = "AXManualAccessibility"
   static let enhancedAttribute = "AXEnhancedUserInterface"
+  /// For this long after this helper switched an app off, a tree still there is ours fading, not another tool's.
+  static let fade = 10.0
   private static let enhancedLock = NSLock()
   /// PIDs where this helper itself turned `AXEnhancedUserInterface` on, so we never disable
   /// it for an app that already had enhanced accessibility enabled (e.g. VoiceOver).
@@ -18,6 +25,13 @@ final class ElectronAccess {
   private let lock = NSLock()
   /// Apps this helper switched on, and the turns still working in each.
   private var holders = [pid_t: Set<String>]()
+  /// Apps whose last turn has ended but whose switch-off is not written yet: still on, still ours. The next turn
+  /// to arrive takes such an app over as it is, and the switch-off then writes nothing.
+  private var pendingOff = Set<pid_t>()
+  /// When this helper last switched each app off (`now`).
+  private var offAt = [pid_t: Double]()
+  /// One per app: held across that app's switch writes and its "already on" check.
+  private var gates = [pid_t: NSLock]()
   /// Not Electron: never checked again.
   private var plain = Set<pid_t>()
   /// Tree already on when this turn looked. Checked again by the next turn, because a
@@ -27,6 +41,7 @@ final class ElectronAccess {
   private let hasTree: (pid_t) -> Bool
   private let set: (pid_t, Bool) -> Bool
   private let settle: Double
+  private let now: () -> Double
   /// Whether the turn is still running. A turn can end while its action is on the way here.
   /// Set once by `Server.start`, before any connection.
   var isLive: (String) -> Bool
@@ -43,29 +58,58 @@ final class ElectronAccess {
   init(isElectron: @escaping (NSRunningApplication) -> Bool = ElectronAccess.bundled,
     hasTree: @escaping (pid_t) -> Bool = ElectronAccess.webAreaPresent,
     set: @escaping (pid_t, Bool) -> Bool = ElectronAccess.write, settle: Double = 1.0,
-    isLive: @escaping (String) -> Bool = { _ in true }) {
+    isLive: @escaping (String) -> Bool = { _ in true },
+    now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
     self.isElectron = isElectron; self.hasTree = hasTree; self.set = set; self.settle = settle; self.isLive = isLive
+    self.now = now
+  }
+
+  private func gate(_ pid: pid_t) -> NSLock {
+    lock.lock(); defer { lock.unlock() }
+    if let gate = gates[pid] { return gate }
+    let gate = NSLock(); gates[pid] = gate
+    return gate
+  }
+
+  private enum Join { case joined, skip, decide }
+
+  /// Under `lock` only: join an app this helper holds (or one whose switch-off is not written yet, which is
+  /// still on and still ours), skip one that needs nothing, or leave the decision to the caller.
+  private func join(_ pid: pid_t, _ token: String) -> Join {
+    lock.lock(); defer { lock.unlock() }
+    if holders[pid] != nil { holders[pid]?.insert(token); return .joined }
+    if pendingOff.remove(pid) != nil { holders[pid] = [token]; return .joined }
+    if plain.contains(pid) || foreign[pid]?.contains(token) == true { return .skip }
+    return .decide
   }
 
   /// Makes the app's tree readable for this turn. Never throws: a failure leaves the
-  /// app as it was, and reading falls back to what it already shows. Called only from the
-  /// serial action queue; `release` may run on any thread. The lock never spans a call
-  /// into the app, so a hung app can't hold up Stop.
+  /// app as it was, and reading falls back to what it already shows. Runs on a turn's or a session's
+  /// action queue; `release` may run on any thread. Stop never waits on `lock` for an app.
   func ensure(_ app: NSRunningApplication, token: String) {
     let pid = app.processIdentifier
-    lock.lock()
-    if holders[pid] != nil {
-      holders[pid]?.insert(token); lock.unlock()
-      if !alive(token) { release(token) }
-      return
+    switch join(pid, token) {
+    case .joined: if !alive(token) { release(token) }; return
+    case .skip: return
+    case .decide: break
     }
-    let skip = plain.contains(pid) || foreign[pid]?.contains(token) == true
-    lock.unlock()
-    guard !skip else { return }
     guard isElectron(app) else { lock.lock(); plain.insert(pid); lock.unlock(); return }
-    guard !hasTree(pid) else { lock.lock(); foreign[pid, default: []].insert(token); lock.unlock(); return }
-    guard set(pid, true) else { return }
-    lock.lock(); holders[pid, default: []].insert(token); lock.unlock()
+    let gate = gate(pid)
+    gate.lock()
+    // Another turn may have switched the app on, or a switch-off may have finished, while this one waited.
+    switch join(pid, token) {
+    case .joined: gate.unlock(); if !alive(token) { release(token) }; return
+    case .skip: gate.unlock(); return
+    case .decide: break
+    }
+    lock.lock(); let fading = offAt[pid].map { now() - $0 < Self.fade } ?? false; lock.unlock()
+    if !fading, hasTree(pid) {
+      lock.lock(); foreign[pid, default: []].insert(token); lock.unlock()
+      gate.unlock(); return
+    }
+    guard set(pid, true) else { gate.unlock(); return }
+    lock.lock(); holders[pid, default: []].insert(token); offAt.removeValue(forKey: pid); lock.unlock()
+    gate.unlock()
     // If the turn ended while switching on, its release found nothing to do; undo it now.
     if !alive(token) { release(token); return }
     // Chromium builds the tree asynchronously after the switch.
@@ -74,24 +118,40 @@ final class ElectronAccess {
   }
 
   /// The turn ended: switch off apps no other turn still needs.
-  func release(_ token: String) {
-    lock.lock()
+  func release(_ token: String) { letGo(token).forEach(switchOff) }
+
+  /// The books only: drops `token` everywhere and returns the apps it was the last turn in, now pending off.
+  func letGo(_ token: String) -> [pid_t] {
+    lock.lock(); defer { lock.unlock() }
     var off = [pid_t]()
     for (pid, tokens) in foreign where tokens.contains(token) {
       if tokens.count == 1 { foreign.removeValue(forKey: pid) } else { foreign[pid]?.remove(token) }
     }
     for (pid, tokens) in holders where tokens.contains(token) {
       var rest = tokens; rest.remove(token)
-      if rest.isEmpty { holders.removeValue(forKey: pid); off.append(pid) } else { holders[pid] = rest }
+      if rest.isEmpty { holders.removeValue(forKey: pid); pendingOff.insert(pid); off.append(pid) } else { holders[pid] = rest }
     }
-    lock.unlock()
-    off.forEach { _ = set($0, false) }
+    return off
+  }
+
+  /// Writes a pending switch-off, unless a newer turn took the app over first.
+  func switchOff(_ pid: pid_t) {
+    let gate = gate(pid)
+    gate.lock(); defer { gate.unlock() }
+    lock.lock(); let ours = pendingOff.remove(pid) != nil; lock.unlock()
+    guard ours else { return }
+    _ = set(pid, false)
+    lock.lock(); offAt[pid] = now(); lock.unlock()
   }
 
   /// Stop, takeover, or the helper quitting.
   func releaseAll() {
-    lock.lock(); let off = Array(holders.keys); holders.removeAll(); foreign.removeAll(); pinned.removeAll(); lock.unlock()
-    off.forEach { _ = set($0, false) }
+    lock.lock()
+    let off = Set(holders.keys).union(pendingOff)
+    pendingOff.formUnion(off)
+    holders.removeAll(); foreign.removeAll(); pinned.removeAll()
+    lock.unlock()
+    off.forEach(switchOff)
   }
 
   var switchedOn: [pid_t] { lock.lock(); defer { lock.unlock() }; return Array(holders.keys) }

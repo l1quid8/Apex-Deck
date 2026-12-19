@@ -68,25 +68,11 @@ public enum LiveTextMerge {
     return Array(ordered.prefix(min(maxLines, room)))
   }
 
-  /// The re-check right before a click: the same words, allowing recognition noise on long lines only
-  /// (short lines such as "Title 1" / "Title 2" must match exactly).
+  /// The re-check right before a click: exactly the same words, ignoring only case and spacing. No tolerance
+  /// for recognition noise: titles that differ by one character ("Jazz Session 1" / "Jazz Session 2") are
+  /// different targets, so a near match refuses the click (`content_changed`) and the model looks again.
   public static func sameText(_ a: String, _ b: String) -> Bool {
-    let x = Array(key(a)), y = Array(key(b))
-    if x == y { return true }
-    let longest = max(x.count, y.count)
-    guard longest >= 12, !x.isEmpty, !y.isEmpty else { return false }
-    let allowed = max(1, longest / 10)
-    guard abs(x.count - y.count) <= allowed else { return false }
-    // Levenshtein, one row at a time.
-    var previous = Array(0...y.count)
-    for i in 1...x.count {
-      var current = [i] + Array(repeating: 0, count: y.count)
-      for j in 1...y.count {
-        current[j] = min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
-      }
-      if current.min()! > allowed { return false }
-      previous = current
-    }
-    return previous[y.count] <= allowed
+    let x = key(a)
+    return !x.isEmpty && x == key(b)
   }
 }
