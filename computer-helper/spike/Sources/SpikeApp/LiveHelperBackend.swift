@@ -93,6 +93,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     request.open(guardOpen: guardOpen)
   }
 
+  func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { AppDirectory.resolve(name) }
+
   // MARK: target
 
   static func windowRows() -> [LiveTargetChoice.Row] {

@@ -40,7 +40,7 @@ pub(super) fn parse(input: &str) -> Option<Result<Navigation, ()>> {
     } else {
         let request = site_after_verb(rest)?;
         let request = request.strip_suffix('.').unwrap_or(request);
-        let (site, name) = request.rsplit_once(" in ")?;
+        let (site, name) = request.rsplit_once(" in ").or_else(|| request.rsplit_once(" on "))?;
         let browser = BROWSERS.iter().find(|(alias, _)| *alias == name)?.1;
         let offset = body.len() - rest.len() + rest.find(request)?;
         (browser, &body[offset..offset + site.len()])
@@ -127,6 +127,7 @@ mod tests {
             "Please launch Brave, then visit You Tube",
             "Open YouTube in Brave Browser.",
             "go to youtube.com in brave",
+            "go to youtube on Brave",
             "Switch to Brave and then open youtube",
         ] {
             let nav = parse(command).unwrap().unwrap();

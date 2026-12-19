@@ -162,10 +162,16 @@ impl DriverRpc {
         self.call("driver/cue", json!({"action_id":action_id,"pending":pending})).await
     }
 
-    pub(super) async fn navigation_cue(&self, id: &str, gen: u64, rev: u64, nav: &super::navigation::Navigation, autopilot: bool) -> Reply {
-        self.call("driver/cue", json!({"action_id":id, "pending":true, "autopilot":autopilot, "navigation":{
-            "browser":nav.browser, "url":nav.url.as_str(), "planning_generation":gen, "intent_revision":rev
-        }})).await
+    /// `fields` is `{browser, url}` or `{app_bundle}`; the helper re-validates either.
+    pub(super) async fn navigation_cue(&self, id: &str, gen: u64, rev: u64, mut fields: Value, autopilot: bool) -> Reply {
+        fields["planning_generation"] = json!(gen);
+        fields["intent_revision"] = json!(rev);
+        self.call("driver/cue", json!({"action_id":id, "pending":true, "autopilot":autopilot, "navigation":fields})).await
+    }
+
+    /// Read-only: which installed app a spoken name means. Refused `app_not_found` / `target_refused`.
+    pub(super) async fn resolve_app(&self, name: &str) -> Reply {
+        self.call("driver/resolve_app", json!({"name":name})).await
     }
 
     pub(super) async fn navigate(&self, id: &str, gen: u64, rev: u64) -> Reply {

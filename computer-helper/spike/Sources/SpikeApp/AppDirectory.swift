@@ -1,0 +1,78 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import SpikeCore
+
+/// Which installed app a spoken name means ("brave" → Brave Browser, "settings" → System Settings).
+/// Read-only: it lists apps, never opens one. `choose` is pure so it is testable.
+enum AppDirectory {
+  struct App: Equatable {
+    let name: String
+    let bundle: String
+  }
+
+  /// Common spoken names whose app name differs.
+  static let aliases: [String: String] = [
+    "settings": "system settings", "system preferences": "system settings", "preferences": "system settings",
+    "chrome": "google chrome", "edge": "microsoft edge", "vs code": "visual studio code", "vscode": "visual studio code",
+    "code": "visual studio code", "word": "microsoft word", "excel": "microsoft excel", "powerpoint": "microsoft powerpoint",
+    "outlook": "microsoft outlook", "teams": "microsoft teams", "app store": "app store", "itunes": "music",
+    "brave": "brave browser", "text edit": "textedit", "quicktime": "quicktime player", "activity": "activity monitor",
+  ]
+
+  static func normalize(_ s: String) -> String {
+    s.lowercased().split(whereSeparator: { $0 == " " || $0 == "-" }).joined(separator: " ")
+  }
+
+  /// Exact name (after alias), then the name plus " browser", then a single app whose name has the
+  /// spoken words as a whole-word prefix or suffix. Ambiguous → nil.
+  static func choose(_ spoken: String, apps: [App]) -> App? {
+    let said = normalize(spoken)
+    guard !said.isEmpty else { return nil }
+    let wanted = aliases[said] ?? said
+    var byName = [String: App]()
+    for app in apps where byName[normalize(app.name)] == nil { byName[normalize(app.name)] = app }
+    if let exact = byName[wanted] ?? byName[said] ?? byName[said + " browser"] { return exact }
+    let partial = byName.filter { key, _ in key.hasPrefix(said + " ") || key.hasSuffix(" " + said) }
+    let unique = Set(partial.values.map { $0.bundle.lowercased() })
+    return unique.count == 1 ? partial.values.first : nil
+  }
+
+  static let folders: [URL] = {
+    let fm = FileManager.default
+    var dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities"]
+      .map { URL(fileURLWithPath: $0, isDirectory: true) }
+    dirs.append(fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true))
+    return dirs
+  }()
+
+  /// Running regular apps plus every .app one level inside the usual folders.
+  static func installed() -> [App] {
+    var out = NSWorkspace.shared.runningApplications.compactMap { app -> App? in
+      guard app.activationPolicy == .regular, let b = app.bundleIdentifier, let n = app.localizedName else { return nil }
+      return App(name: n, bundle: b)
+    }
+    let fm = FileManager.default
+    for dir in folders {
+      guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+      for url in items where url.pathExtension == "app" {
+        guard let bundle = Bundle(url: url)?.bundleIdentifier else { continue }
+        out.append(App(name: url.deletingPathExtension().lastPathComponent, bundle: bundle))
+      }
+    }
+    return out
+  }
+
+  /// `app_not_found` when nothing matches; `target_refused` for Apex Deck or a security surface.
+  static func resolve(_ spoken: String) -> Result<App, Refusal> {
+    #if APEX_DRIVER_PRACTICE
+    return .failure(Refusal("app_not_found"))
+    #else
+    guard spoken.utf8.count <= 64, let app = choose(spoken, apps: installed()) else { return .failure(Refusal("app_not_found")) }
+    guard LiveTargetChoice.allowed(app.bundle),
+      !LiveTargetChoice.isOwnSurface(app.bundle, pid: -1, ownPID: ProcessInfo.processInfo.processIdentifier)
+    else { return .failure(Refusal("target_refused")) }
+    return .success(app)
+    #endif
+  }
+}
+#endif

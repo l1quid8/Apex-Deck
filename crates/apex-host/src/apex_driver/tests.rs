@@ -690,6 +690,99 @@ mod live {
         assert!(r.log.lock().unwrap().iter().all(|(m,p)| m != "driver/fence" || p["open"] != true));
     }
 
+    fn launch_reply(resolve: serde_json::Value, launched: &'static str) -> Arc<Reply> {
+        let launched_yet = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Arc::new(move |m, p| match m {
+            "driver/target" => Some(if !launched_yet.load(Ordering::SeqCst) {
+                json!({"app":"Calculator","window_title":"Calculator","bound":true,"bundle_id":"com.apple.calculator","pid":10})
+            } else {
+                json!({"app":"TextEdit","window_title":"Untitled","bound":true,"bundle_id":launched,"pid":11})
+            }),
+            "driver/resolve_app" => Some(resolve.clone()),
+            "driver/cue" if p["autopilot"] == true => Some(json!({"pending":false,"prepared":true})),
+            "driver/navigate" => {
+                launched_yet.store(true, Ordering::SeqCst);
+                Some(json!({"action_id":p["action_id"],"accepted":true,"frontmost":true}))
+            }
+            _ => default_reply(m, p),
+        })
+    }
+
+    fn last_text(done: &[serde_json::Value]) -> String {
+        done.last().unwrap()["message"]["spans"][0]["text"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn open_app_asks_once_then_works_in_it() {
+        let reply = launch_reply(json!({"app":"TextEdit","bundle_id":"com.apple.TextEdit"}), "com.apple.TextEdit");
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "open TextEdit and click the blue adapter").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Open TextEdit?");
+        assert_eq!(r.count("driver/navigate"), 0);
+        let id = confirm["action_id"].clone();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":id,"approved":true}}));
+        // The rest of the goal now runs in TextEdit: the planner is asked and proposes a click.
+        let _ = r.app.until(is_confirm).await;
+        assert_eq!(r.count("driver/navigate"), 1);
+        assert!(r.count("driver/target") >= 2);
+        assert!(r.decider.calls.load(Ordering::SeqCst) >= 1);
+        let log = r.log.lock().unwrap();
+        let cue = &log.iter().find(|(m, p)| m == "driver/cue" && !p["navigation"].is_null()).unwrap().1;
+        assert_eq!(cue["navigation"]["app_bundle"], "com.apple.TextEdit");
+        assert!(cue["navigation"]["url"].is_null());
+        let resolve = &log.iter().find(|(m, _)| m == "driver/resolve_app").unwrap().1;
+        assert_eq!(resolve["name"], "textedit");
+    }
+
+    #[tokio::test]
+    async fn open_app_autopilot_without_rest_just_opens_it() {
+        let reply = launch_reply(json!({"app":"Brave Browser","bundle_id":"com.brave.Browser"}), "com.brave.Browser");
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "open brave browser").await;
+        let done = r.app.goal_over().await;
+        assert!(!done.iter().any(is_confirm));
+        assert_eq!(last_text(&done), "Opened Brave Browser");
+        assert_eq!(r.count("driver/navigate"), 1);
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
+        assert!(r.log.lock().unwrap().iter().all(|(m,p)| m != "driver/fence" || p["open"] != true));
+        assert_eq!(r.core.lock().unwrap().effects, 1);
+    }
+
+    #[tokio::test]
+    async fn open_app_stops_when_a_different_window_comes_forward() {
+        let reply = launch_reply(json!({"app":"TextEdit","bundle_id":"com.apple.TextEdit"}), "com.apple.Notes");
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "open TextEdit and type hello").await;
+        let done = r.app.goal_over().await;
+        assert_eq!(last_text(&done), "Opened TextEdit, but I couldn't work in its window");
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(r.count("driver/act"), 0);
+    }
+
+    #[tokio::test]
+    async fn open_refused_app_never_launches() {
+        let reply = launch_reply(json!({"__error":"target_refused"}), "com.apple.keychainaccess");
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "open keychain access").await;
+        let done = r.app.goal_over().await;
+        assert_eq!(last_text(&done), "I can't work in that app");
+        assert_eq!(r.count("driver/navigate") + r.count("driver/cue"), 0);
+    }
+
+    #[tokio::test]
+    async fn open_unknown_name_is_an_ordinary_goal() {
+        let reply = launch_reply(json!({"__error":"app_not_found"}), "com.apple.calculator");
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+        goal(&mut r.app, "open the blue adapter").await;
+        let _ = r.app.until(is_confirm).await;
+        assert_eq!(r.count("driver/navigate"), 0);
+        assert!(r.decider.calls.load(Ordering::SeqCst) >= 1);
+    }
+
     #[tokio::test]
     async fn browser_navigation_warns_without_verified_focus_and_never_retries() {
         for (frontmost, warning) in [

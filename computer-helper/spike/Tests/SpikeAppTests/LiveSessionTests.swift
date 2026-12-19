@@ -12,7 +12,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome {
     beforeNavigation?()
     guard guardOpen() else { return .refused }
-    navigated.append(request.bundle + " " + request.url.absoluteString)
+    navigated.append(request.bundle + " " + (request.url?.absoluteString ?? "launch"))
     return navigationOutcome
   }
   var result: Bool? = true
@@ -151,6 +151,48 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(result(call("driver/navigate", navBinding))["accepted"] as? Bool, true)
     XCTAssertEqual(error(call("driver/navigate", navBinding)), "not_allowed")
     XCTAssertEqual(backend.navigated, ["com.brave.Browser https://youtube.com/"])
+  }
+
+  func testAppLaunchAutopilotOpensOnlyThatAppOnceWithoutInput() {
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    let open: [String: Any] = ["app_bundle": "com.apple.TextEdit", "planning_generation": 1, "intent_revision": 1]
+    XCTAssertEqual(result(call("driver/cue", ["pending": true, "autopilot": true, "action_id": action1, "navigation": open]))["prepared"] as? Bool, true)
+    XCTAssertEqual(capture.starts, 0)
+    XCTAssertFalse(live.isFenceOpen)
+    XCTAssertEqual(result(call("driver/navigate", navBinding))["accepted"] as? Bool, true)
+    XCTAssertEqual(error(call("driver/navigate", navBinding)), "not_allowed")
+    XCTAssertEqual(backend.navigated, ["com.apple.TextEdit launch"])
+  }
+
+  func testAppLaunchRefusesDeckSecuritySurfacesAndMixedFields() {
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    for fields: [String: Any] in [
+      ["app_bundle": "dev.apexdeck.app"], ["app_bundle": "com.apple.keychainaccess"], ["app_bundle": "com.apple.Passwords"],
+      ["app_bundle": "com.apple.TextEdit", "url": "https://youtube.com/"], ["app_bundle": ""],
+    ] {
+      var f = fields; f["planning_generation"] = 1; f["intent_revision"] = 1
+      XCTAssertEqual(error(call("driver/cue", ["pending": true, "autopilot": true, "action_id": action1, "navigation": f])), "not_allowed", "\(fields)")
+    }
+    XCTAssertTrue(backend.navigated.isEmpty)
+  }
+
+  func testAppDirectoryMatchesSpokenNames() {
+    let apps = [
+      AppDirectory.App(name: "Brave Browser", bundle: "com.brave.Browser"),
+      AppDirectory.App(name: "System Settings", bundle: "com.apple.systempreferences"),
+      AppDirectory.App(name: "TextEdit", bundle: "com.apple.TextEdit"),
+      AppDirectory.App(name: "Google Chrome", bundle: "com.google.Chrome"),
+      AppDirectory.App(name: "Microsoft Word", bundle: "com.microsoft.Word"),
+      AppDirectory.App(name: "Microsoft Excel", bundle: "com.microsoft.Excel"),
+    ]
+    XCTAssertEqual(AppDirectory.choose("brave", apps: apps)?.bundle, "com.brave.Browser")
+    XCTAssertEqual(AppDirectory.choose("brave browser", apps: apps)?.bundle, "com.brave.Browser")
+    XCTAssertEqual(AppDirectory.choose("settings", apps: apps)?.bundle, "com.apple.systempreferences")
+    XCTAssertEqual(AppDirectory.choose("textedit", apps: apps)?.bundle, "com.apple.TextEdit")
+    XCTAssertEqual(AppDirectory.choose("chrome", apps: apps)?.bundle, "com.google.Chrome")
+    XCTAssertEqual(AppDirectory.choose("word", apps: apps)?.bundle, "com.microsoft.Word")
+    XCTAssertNil(AppDirectory.choose("microsoft", apps: apps)) // two apps: ambiguous
+    XCTAssertNil(AppDirectory.choose("the file menu", apps: apps))
   }
 
   func testBrowserHandoffRequiresOneMatchingApprovalWithoutAWindow() {

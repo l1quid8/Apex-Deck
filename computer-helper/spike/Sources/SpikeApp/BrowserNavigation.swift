@@ -2,11 +2,20 @@
 import AppKit
 import Security
 
-/// A single HTTPS handoff. Never use the default handler or interpret a path supplied by the host.
+/// A single HTTPS handoff to a named browser, or (with no URL) bringing one installed app forward.
+/// Never use the default handler or interpret a path supplied by the host.
 struct BrowserNavigation {
   let bundle: String
   let team: String?
-  let url: URL
+  /// nil: open the app itself (`init(launch:)`).
+  let url: URL?
+
+  /// Bring an installed app forward. The bundle came from `AppDirectory.resolve`; it is checked
+  /// again here against the same target policy (never Apex Deck, never a security surface).
+  init?(launch bundle: String) {
+    guard bundle.utf8.count <= 255, LiveTargetChoice.allowed(bundle) else { return nil }
+    self.bundle = bundle; self.team = nil; self.url = nil
+  }
 
   init?(browser: String, address: String) {
     switch browser {
@@ -34,6 +43,14 @@ struct BrowserNavigation {
   /// or another installation. A matching name alone must never receive the user's URL.
   func application() -> URL? {
     guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return nil }
+    if url == nil {
+      // Launch only: no URL is handed over, so any validly signed copy of that bundle will do.
+      var code: SecStaticCode?
+      guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
+        SecStaticCodeCheckValidity(code, [], nil) == errSecSuccess,
+        Bundle(url: app)?.bundleIdentifier?.lowercased() == bundle.lowercased() else { return nil }
+      return app
+    }
     let signer = team.map { "anchor apple generic and certificate leaf[subject.OU] = \"\($0)\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" } ?? "anchor apple"
     let rule = "identifier \"\(bundle)\" and \(signer)"
     var requirement: SecRequirement?
@@ -68,14 +85,27 @@ struct BrowserNavigation {
     config.activates = true
     config.promptsUserIfNeeded = false
     guard guardOpen() else { return .refused }
-    NSWorkspace.shared.open([url], withApplicationAt: app, configuration: config) { running, error in
-      if error == nil, running?.bundleIdentifier == bundle { result.browser = running }
+    let handler: (NSRunningApplication?, Error?) -> Void = { running, error in
+      if error == nil, running?.bundleIdentifier?.lowercased() == bundle.lowercased() { result.browser = running }
       done.signal()
+    }
+    if let url {
+      NSWorkspace.shared.open([url], withApplicationAt: app, configuration: config, completionHandler: handler)
+    } else {
+      NSWorkspace.shared.openApplication(at: app, configuration: config, completionHandler: handler)
     }
     guard done.wait(timeout: .now() + 12) == .success else { return .uncertain }
     guard let browser = result.browser else { return .refused }
     let pid = browser.processIdentifier
     guard pid > 0, !browser.isTerminated else { return .uncertain }
+    // A cold launch has no window yet; the next step binds the front window, so wait for one.
+    if url == nil {
+      let until = ProcessInfo.processInfo.systemUptime + 10
+      while !Self.hasWindow(pid), ProcessInfo.processInfo.systemUptime < until {
+        guard guardOpen(), !browser.isTerminated else { return .uncertain }
+        Thread.sleep(forTimeInterval: 0.1)
+      }
+    }
     let root = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(root, 0.5)
     return Self.focus(guardOpen: { !browser.isTerminated && guardOpen() }, isFront: {
@@ -84,6 +114,11 @@ struct BrowserNavigation {
       AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     })
     #endif
+  }
+
+  static func hasWindow(_ pid: pid_t) -> Bool {
+    let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    return rows.contains { ($0[kCGWindowOwnerPID as String] as? pid_t) == pid && ($0[kCGWindowLayer as String] as? Int ?? 0) == 0 }
   }
 
   /// macOS can ignore a background helper's activation request. Ask once, then only observe.

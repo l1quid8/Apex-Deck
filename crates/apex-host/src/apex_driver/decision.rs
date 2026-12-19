@@ -297,6 +297,8 @@ pub(super) struct Run {
     pub deps: Deps,
     /// `Some(true)` once the helper bound a target, `Some(false)` if it refused.
     pub target: watch::Receiver<Option<bool>>,
+    /// Re-binds the front-most window (after an app was opened); publishes through `target`.
+    pub rebind: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Run {
@@ -426,13 +428,15 @@ fn withheld_sentence(reason: Withheld) -> &'static str {
 /// Runs one goal to its end. Returns when the goal is finished, stopped,
 /// interrupted or failed; shelf/phase events are emitted on the way.
 pub(super) async fn run_goal(run: Run, gen: u64, cancel: watch::Receiver<bool>) {
-    let navigation = {
+    let (navigation, launch) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return; }
-        core.navigation.take()
+        (core.navigation.take(), core.launch.take())
     };
     if let Some(request) = navigation {
         let _ = navigate(&run, gen, request).await;
+    } else if let Some(plan) = launch {
+        let _ = launch_app(&run, gen, cancel, plan).await;
     } else {
         let _ = drive(&run, gen, cancel).await;
     }
@@ -764,12 +768,19 @@ fn held(run: &Run, gen: u64) -> Option<()> {
     None
 }
 
-// A browser request is one native handoff. It neither needs a bound window nor
-// authorizes a keystroke, and never exposes the request or any window to a model.
-async fn navigate(run: &Run, gen: u64, request: Result<super::navigation::Navigation, ()>) -> Option<()> {
-    let Ok(nav) = request else {
-        return run.end(gen, "steer", "bad_navigation", "Use one website name or HTTPS address and one browser");
-    };
+/// How a native handoff (open a URL in a browser, or open an app) ended once it was sent.
+enum Handoff {
+    Front,
+    Behind,
+    FocusUnknown,
+    Refused,
+    Unverified,
+}
+
+/// One native open: supervised access, budget, ⌘↵ (or Autopilot), the helper's prepared request,
+/// then `driver/navigate`. It neither needs a bound window nor authorizes a keystroke, and never
+/// exposes the request or any window to a model. `None` means the goal already ended.
+async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> Option<Handoff> {
     let initial_caps = (run.deps.caps)();
     let (profile, rev, budget) = {
         let core = run.core.lock().unwrap();
@@ -780,10 +791,13 @@ async fn navigate(run: &Run, gen: u64, request: Result<super::navigation::Naviga
         caps.decide && caps.supervised && matches!((run.deps.profile)(profile.as_deref()), Some((_, Level::Supervised)))
     };
     if !allowed() {
-        return run.end(gen, "warn", "needs_supervised", "Opening a website needs supervised access");
+        let text = if verb == "launch" { "Opening an app needs supervised access" } else { "Opening a website needs supervised access" };
+        run.end(gen, "warn", "needs_supervised", text);
+        return None;
     }
     if !budget {
-        return run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+        run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+        return None;
     }
     run.emit(phase_event("thinking"));
     ensure_cue_clear(&run.rpc, &run.core).await;
@@ -792,16 +806,14 @@ async fn navigate(run: &Run, gen: u64, request: Result<super::navigation::Naviga
     let closed = run.rpc.fence(false, gen, rev).await;
     run.alive(gen)?;
     if !matches!(closed, Ok(ref reply) if reply["open"] == false && reply["planning_generation"] == gen) {
-        return run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare the browser request");
+        run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare that request");
+        return None;
     }
-    let Some(domain) = nav.url.domain() else {
-        return run.end(gen, "warn", "bad_navigation", "I couldn't verify the website address");
-    };
-    let ask = format!("Open {domain} in {}?", nav.browser);
-    let (id, autopilot) = confirm_action(run, gen, &ask, Some((&nav, rev))).await?;
+    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev))).await?;
     if !allowed() || (autopilot && !(run.deps.caps)().autopilot) {
         let _ = run.rpc.fence(false, gen, rev).await;
-        return run.end(gen, "warn", "access_changed", "Browser access changed, so I stopped");
+        run.end(gen, "warn", "access_changed", "Access changed, so I stopped");
+        return None;
     }
     let admitted = {
         let mut core = run.core.lock().unwrap();
@@ -814,38 +826,126 @@ async fn navigate(run: &Run, gen: u64, request: Result<super::navigation::Naviga
     };
     if !admitted {
         let _ = run.rpc.fence(false, gen, rev).await;
-        return run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+        run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+        return None;
     }
     run.emit(phase_event("acting"));
-    run.deps.activity.log("act_sent", json!({"verb":"navigate"}));
+    run.deps.activity.log("act_sent", json!({"verb":verb}));
     let result = run.rpc.navigate(&id, gen, rev).await;
-    run.deps.activity.log("act_result", json!({"verb":"navigate","accepted":matches!(&result, Ok(v) if v["action_id"] == id && v["accepted"] == true)}));
+    run.deps.activity.log("act_result", json!({"verb":verb,"accepted":matches!(&result, Ok(v) if v["action_id"] == id && v["accepted"] == true),
+        "frontmost":result.as_ref().ok().and_then(|v| v["frontmost"].as_bool())}));
     {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None; }
         core.acting = false;
     }
-    match result {
+    Some(match result {
         Ok(v) if v["action_id"] == id && v["accepted"] == true => match v["frontmost"].as_bool() {
-            Some(true) => run.end(gen, "status", "navigate_sent", &format!("Sent the address to {}", nav.browser)),
-            Some(false) => run.end(gen, "warn", "navigate_background", &format!("Opened in {}, but it's behind other windows", nav.browser)),
-            None => run.end(gen, "warn", "navigate_focus_unknown", &format!("I couldn't verify that {} came forward", nav.browser)),
+            Some(true) => Handoff::Front,
+            Some(false) => Handoff::Behind,
+            None => Handoff::FocusUnknown,
         },
-        Err(RpcError::Refused(_)) => run.end(gen, "warn", "navigate_refused", &format!("I couldn't open the address in {}", nav.browser)),
-        _ => run.end(gen, "warn", "navigate_unverified", "I couldn't verify the browser handoff"),
+        Err(RpcError::Refused(_)) => Handoff::Refused,
+        _ => Handoff::Unverified,
+    })
+}
+
+async fn navigate(run: &Run, gen: u64, request: Result<super::navigation::Navigation, ()>) -> Option<()> {
+    let Ok(nav) = request else {
+        return run.end(gen, "steer", "bad_navigation", "Use one website name or HTTPS address and one browser");
+    };
+    let Some(domain) = nav.url.domain() else {
+        return run.end(gen, "warn", "bad_navigation", "I couldn't verify the website address");
+    };
+    let ask = format!("Open {domain} in {}?", nav.browser);
+    let fields = json!({"browser":nav.browser, "url":nav.url.as_str()});
+    match handoff(run, gen, fields, &ask, "navigate").await? {
+        Handoff::Front => run.end(gen, "status", "navigate_sent", &format!("Sent the address to {}", nav.browser)),
+        Handoff::Behind => run.end(gen, "warn", "navigate_background", &format!("Opened in {}, but it's behind other windows", nav.browser)),
+        Handoff::FocusUnknown => run.end(gen, "warn", "navigate_focus_unknown", &format!("I couldn't verify that {} came forward", nav.browser)),
+        Handoff::Refused => run.end(gen, "warn", "navigate_refused", &format!("I couldn't open the address in {}", nav.browser)),
+        Handoff::Unverified => run.end(gen, "warn", "navigate_unverified", "I couldn't verify the browser handoff"),
     }
 }
 
+/// "open <app> [and …]": find the installed app, bring it forward (⌘↵ or Autopilot), bind its
+/// window, then hand the rest of the goal to the planner in that app. A name that isn't an
+/// installed app is an ordinary goal ("open the second message").
+async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: super::session::LaunchPlan) -> Option<()> {
+    if !(run.deps.caps)().decide {
+        return run.end(gen, "warn", "decisions_off", "Model decisions are switched off");
+    }
+    // Let the goal-start bind settle first: a later driver/target would drop a prepared open.
+    let mut target = run.target.clone();
+    let _ = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some())).await;
+    run.alive(gen)?;
+    let resolved = run.rpc.resolve_app(&plan.app).await;
+    run.alive(gen)?;
+    run.deps.activity.log("resolve_app", json!({"rpc":match &resolved { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) },
+        "bundle_id":resolved.as_ref().ok().and_then(|v| v["bundle_id"].as_str()).map(code)}));
+    let (bundle, name) = match &resolved {
+        Ok(v) => match (v["bundle_id"].as_str(), v["app"].as_str().and_then(plain_label)) {
+            (Some(b), Some(n)) if !b.is_empty() && b.len() <= 255 => (b.to_string(), n),
+            _ => return run.end(gen, "warn", "launch_unverified", "I couldn't verify that app"),
+        },
+        Err(RpcError::Refused(c)) if c == "target_refused" => {
+            return run.end(gen, "warn", "no_target", "I can't work in that app");
+        }
+        Err(RpcError::Refused(_)) => {
+            // Not an installed app: the whole request is an ordinary goal in the current app.
+            run.core.lock().unwrap().goal = plan.full;
+            return drive(run, gen, cancel).await;
+        }
+        Err(_) => return run.end(gen, "warn", "launch_unverified", "I couldn't look up that app"),
+    };
+    let already = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&bundle))
+        && *run.target.borrow() == Some(true);
+    if !already {
+        let fields = json!({"app_bundle":bundle});
+        match handoff(run, gen, fields, &format!("Open {name}?"), "launch").await? {
+            Handoff::Front => {}
+            Handoff::Behind => return run.end(gen, "warn", "launch_background", &format!("Opened {name}, but it's behind other windows")),
+            Handoff::FocusUnknown => return run.end(gen, "warn", "launch_focus_unknown", &format!("I couldn't verify that {name} came forward")),
+            Handoff::Refused => return run.end(gen, "warn", "launch_refused", &format!("I couldn't open {name}")),
+            Handoff::Unverified => return run.end(gen, "warn", "launch_unverified", &format!("I couldn't verify that {name} opened")),
+        }
+        if !plan.has_rest {
+            return run.end(gen, "status", "launch_sent", &format!("Opened {name}"));
+        }
+        // Bind the window now in front and check it really is the app just opened.
+        (run.rebind)();
+        let mut target = run.target.clone();
+        let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
+            .await.ok().and_then(|r| r.ok().map(|v| *v == Some(true))).unwrap_or(false);
+        run.alive(gen)?;
+        let same = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&bundle));
+        if !bound || !same {
+            return run.end(gen, "warn", "launch_target_mismatch", &format!("Opened {name}, but I couldn't work in its window"));
+        }
+    } else if !plan.has_rest {
+        return run.end(gen, "status", "launch_already", &format!("You're already in {name}"));
+    }
+    let Some(rest) = plan.rest else {
+        return run.end(gen, "steer", "no_goal", &format!("{name} is open. Try Type “your text” into Field Name"));
+    };
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return None; }
+        core.goal = Some(rest);
+    }
+    drive(run, gen, cancel).await
+}
+
 async fn confirm_action(
-    run: &Run, gen: u64, ask: &str, navigation: Option<(&super::navigation::Navigation, u64)>,
+    run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>,
 ) -> Option<(String, bool)> {
     let action_id = random_hex(16)?;
     // Autopilot (owner-enabled): no cue and no ⌘↵ wait; the rest of admission is unchanged.
     let autopilot = (run.deps.caps)().autopilot;
     if autopilot {
         run.alive(gen)?;
-        if let Some((nav, rev)) = navigation {
-            let reply = run.rpc.navigation_cue(&action_id, gen, rev, nav, true).await;
+        if let Some((fields, rev)) = &navigation {
+            let reply = run.rpc.navigation_cue(&action_id, gen, *rev, fields.clone(), true).await;
             run.alive(gen)?;
             if !matches!(reply, Ok(v) if v["prepared"] == true && v["pending"] == false) {
                 run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare the browser request");
@@ -870,7 +970,7 @@ async fn confirm_action(
             core.cue_off = Some(action_id.clone());
         }
         let on = match navigation {
-            Some((nav, rev)) => run.rpc.navigation_cue(&action_id, gen, rev, nav, false).await,
+            Some((fields, rev)) => run.rpc.navigation_cue(&action_id, gen, rev, fields, false).await,
             None => run.rpc.cue(&action_id, true).await,
         };
         if on.is_err() {
@@ -1026,10 +1126,18 @@ async fn confirm_and_act(
 
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
     let navigation = super::navigation::parse(text);
-    let goal = if navigation.is_none() { Goal::parse(text) } else { None };
+    let launch = if navigation.is_none() { super::launch::parse(text) } else { None };
+    let goal = if navigation.is_none() && launch.is_none() { Goal::parse(text) } else { None };
+    let launch = launch.map(|l| super::session::LaunchPlan {
+        app: l.app,
+        has_rest: l.rest.is_some(),
+        rest: l.rest.as_deref().and_then(Goal::parse),
+        full: Goal::parse(text),
+    });
     let mut core = core.lock().unwrap();
     core.goal = goal;
     core.navigation = navigation;
+    core.launch = launch;
     core.intent_revision += 1;
     // The caller has already interrupted; this is the generation to run under.
     (core.planning_generation, watch::channel(false).0)

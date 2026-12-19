@@ -51,6 +51,17 @@ pub(super) struct Cue {
     pub answer: Option<oneshot::Sender<bool>>,
 }
 
+/// An app to bring forward, then (optionally) the rest of the goal. `full` is the whole request
+/// as an ordinary goal, used when no installed app has that name.
+#[derive(Clone)]
+pub(super) struct LaunchPlan {
+    pub app: String,
+    /// Words followed the open clause (`rest` is None when they didn't make a goal).
+    pub has_rest: bool,
+    pub rest: Option<Goal>,
+    pub full: Option<Goal>,
+}
+
 #[derive(Clone)]
 pub(super) struct Goal {
     /// Goal text with literals already replaced by value handles.
@@ -192,6 +203,10 @@ pub(super) struct Core {
     pub goal: Option<Goal>,
     /// Taken before any await. A browser request cannot be replayed with Continue.
     pub navigation: Option<Result<super::navigation::Navigation, ()>>,
+    /// "open <app> [and …]". Taken before any await, like `navigation`.
+    pub launch: Option<LaunchPlan>,
+    /// Bundle ID of the app the helper last bound (only from the newest bind).
+    pub target_bundle: Option<String>,
     pub rects: Vec<[i64; 4]>,
     pub profile: Option<String>,
     pub voice: String,
@@ -215,6 +230,8 @@ impl Core {
             acting: false,
             goal: None,
             navigation: None,
+            launch: None,
+            target_bundle: None,
             rects: Vec::new(),
             profile: None,
             voice: "off".into(),

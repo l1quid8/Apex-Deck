@@ -5,6 +5,7 @@ mod activity;
 mod agents;
 mod decision;
 mod driver_rpc;
+mod launch;
 mod navigation;
 mod protocol;
 mod qualify;
@@ -357,6 +358,7 @@ struct Ctx {
     out: mpsc::UnboundedSender<Value>,
     task: Option<JoinHandle<()>>,
     cancel: Option<watch::Sender<bool>>,
+    rebind: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Ctx {
@@ -397,6 +399,7 @@ impl Ctx {
             out: self.out.clone(),
             deps: deps.clone(),
             target: target.clone(),
+            rebind: self.rebind.clone(),
         };
         let receiver = cancel.subscribe();
         self.cancel = Some(cancel);
@@ -471,7 +474,11 @@ fn bind_target(
         return;
     }
     let mine = latest.fetch_add(1, Ordering::SeqCst) + 1;
-    core.lock().unwrap().target_failure = None;
+    {
+        let mut c = core.lock().unwrap();
+        c.target_failure = None;
+        c.target_bundle = None;
+    }
     tx.send_replace(None);
     let (rpc, tx, activity, latest, core) = (rpc.clone(), tx.clone(), deps.activity.clone(), latest.clone(), core.clone());
     tokio::spawn(async move {
@@ -492,6 +499,8 @@ fn bind_target(
             "pid":reply.as_ref().ok().and_then(|v| v["pid"].as_u64()),
             "hinted":hint.is_some()}));
         if latest.load(Ordering::SeqCst) == mine {
+            core.lock().unwrap().target_bundle =
+                reply.as_ref().ok().and_then(|v| v["bundle_id"].as_str()).map(str::to_string);
             tx.send_replace(Some(bound));
         }
     });
@@ -536,6 +545,10 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
         out: out.clone(),
         task: None,
         cancel: None,
+        rebind: {
+            let (deps, core, rpc, tx, latest) = (deps.clone(), state.core.clone(), rpc.clone(), target_tx.clone(), bind_latest.clone());
+            Arc::new(move || bind_target(&deps, &core, &rpc, &tx, &latest, None))
+        },
     };
     let session = state.session.clone();
     let activity = deps.activity.clone();
@@ -642,7 +655,8 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         let (gen, cancel) = new_goal(&ctx.core, &text);
                         {
                             let core = ctx.core.lock().unwrap();
-                            activity.log("goal_start", json!({"parsed":core.goal.is_some() || matches!(core.navigation, Some(Ok(_))),
+                            activity.log("goal_start", json!({"parsed":core.goal.is_some() || core.launch.is_some() || matches!(core.navigation, Some(Ok(_))),
+                                "launch":core.launch.is_some(),
                                 "direct_field":core.goal.as_ref().is_some_and(|g| g.field.is_some()),"chars":text.chars().count()}));
                         }
                         ctx.start_goal(&deps, &target_rx, gen, cancel);

@@ -49,6 +49,8 @@ protocol LiveBackend: AnyObject {
   /// Binds the hinted app's window instead of whatever is in front. Called once per goal.
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome
+  /// Read-only: which installed app a spoken name means.
+  func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal>
   /// §3.2 projection as a JSON object.
   func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any]
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
@@ -72,6 +74,7 @@ extension LiveBackend {
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome { .refused }
+  func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { .failure(Refusal("app_not_found")) }
   func abortDial() {}
   func close() {}
 }
@@ -300,6 +303,7 @@ final class LiveSession: @unchecked Sendable {
     case "driver/observe": return observe(p)
     case "driver/cue": return cue(p)
     case "driver/navigate": return navigate(p)
+    case "driver/resolve_app": return resolveApp(p)
     case "driver/act": return act(p)
     case "driver/dial": return dial(p)
     default: return .end
@@ -538,6 +542,20 @@ final class LiveSession: @unchecked Sendable {
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("not_allowed") }
   }
 
+  // MARK: driver/resolve_app
+
+  private func resolveApp(_ p: [String: Any]) -> Reply {
+    guard let name = p["name"] as? String, !name.isEmpty, name.utf8.count <= 64 else { return .end }
+    lock.lock()
+    let stopped = stopping
+    lock.unlock()
+    guard !stopped else { return .fail("not_allowed") }
+    switch backend.resolveApp(name) {
+    case .success(let app): return .ok(["app": LiveText.clean(app.name), "bundle_id": app.bundle])
+    case .failure(let refusal): return .fail(refusal.code)
+    }
+  }
+
   // MARK: driver/navigate
 
   private func navigate(_ p: [String: Any]) -> Reply {
@@ -566,6 +584,16 @@ final class LiveSession: @unchecked Sendable {
 
   // MARK: driver/cue
 
+  /// `{browser, url}` for a website, or `{app_bundle}` to bring an installed app forward.
+  static func openRequest(_ fields: [String: Any]) -> BrowserNavigation? {
+    if let bundle = fields["app_bundle"] as? String {
+      guard fields["browser"] == nil, fields["url"] == nil else { return nil }
+      return BrowserNavigation(launch: bundle)
+    }
+    guard let browser = fields["browser"] as? String, let address = fields["url"] as? String else { return nil }
+    return BrowserNavigation(browser: browser, address: address)
+  }
+
   private func cue(_ p: [String: Any]) -> Reply {
     guard let id = p["action_id"] as? String, Self.isHex(id, 32), let pending = p["pending"] as? Bool else { return .end }
     lock.lock()
@@ -581,8 +609,7 @@ final class LiveSession: @unchecked Sendable {
     guard !takeoverLatched, cueAction == nil, navigation == nil else { lock.unlock(); return .fail("not_allowed") }
     if let raw = p["navigation"] {
       guard !fenceOpen, !executing, !ledger.contains(id), let fields = raw as? [String: Any],
-        let browser = fields["browser"] as? String, let address = fields["url"] as? String,
-        let request = BrowserNavigation(browser: browser, address: address),
+        let request = Self.openRequest(fields),
         Self.uint(fields["planning_generation"]) == generation, let intent = fenceIntent,
         intent > 0, Self.uint(fields["intent_revision"]) == intent
       else { lock.unlock(); return .fail("not_allowed") }
