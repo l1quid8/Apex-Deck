@@ -407,6 +407,12 @@ pub(super) struct Core {
     pub cue_window: Duration,
     /// The Return after this goal's named edit (`decision::submit`). Kept across Continue; only a new goal resets it.
     pub submit: Submit,
+    /// The one Return the person's words named for this goal has been proposed (review of 3e875f5f: "press enter"
+    /// went twice at the cursor, Continue included). Only a new goal resets it.
+    pub return_spent: bool,
+    /// Acts delivered since the goal began or since its last verified named edit: a Return named after another
+    /// step ("press - then enter") may go only once something has gone in between.
+    pub acts_since_edit: u32,
 }
 
 /// Whether this goal may still send the Return into the box it just typed into.
@@ -444,6 +450,8 @@ impl Core {
             target_failure: None,
             cue_window: CUE_WINDOW,
             submit: Submit::None,
+            return_spent: false,
+            acts_since_edit: 0,
         }
     }
 

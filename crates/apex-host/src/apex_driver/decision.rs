@@ -484,12 +484,24 @@ pub(super) fn submit_combo(then: &str) -> Option<String> {
 pub(super) enum AskedReturn {
     /// No Return or Enter named: the model's own choice (a search box's Return).
     Unnamed,
-    /// Exactly this combo, modifiers in the Host's order ("return", "shift+return", "fn+shift+return").
+    /// Exactly this combo, modifiers in the Host's order ("return", "shift+return", "fn+shift+return"). Once per goal.
     Chord(String),
-    /// A Return named alongside modifier words that aren't one clear chord ("return while holding shift"):
-    /// no Return at all, never a guess that could send a draft.
+    /// The same, named after another step ("press - then enter", "type hello and press enter"): it may go only once
+    /// something has gone in since the goal began or since its named edit, never first (review of 3e875f5f).
+    After(String),
+    /// A Return named alongside modifier words that aren't one clear chord ("return while holding shift"), or
+    /// spelled in a way that isn't one ("(re)enter"): no Return at all, never a guess that could send a draft.
     Unclear,
+    /// "don't press enter", "without pressing return": no Return at all (review of 3e875f5f).
+    Forbidden,
 }
+
+/// Words that, just before a Return, say not to press it.
+const NOT_WORDS: &[&str] = &["don't", "dont", "not", "never", "without", "no", "avoid", "skip", "stop",
+    "doesn't", "shouldn't", "won't", "nor"];
+/// Words that may lead a Return without being a step of their own.
+const LEAD_WORDS: &[&str] = &["press", "hit", "tap", "push", "the", "and", "then", "please", "just", "now", "also",
+    "so", "key", "finally", "next"];
 
 /// Every Return or Enter in `text` with the modifiers joined right before it, and every modifier word anywhere.
 /// One clear chord only when all Returns name the same one and no modifier word is left over (review of 0a6cd613:
@@ -497,6 +509,7 @@ pub(super) enum AskedReturn {
 pub(super) fn asked_return(text: &str) -> AskedReturn {
     let tokens = key_tokens(text);
     let mut chords: Vec<String> = Vec::new();
+    let mut first = None;
     let mut bound = 0;
     for (i, t) in tokens.iter().enumerate() {
         if !matches!(t, Tok::Word(w) if is_return_word(w)) { continue }
@@ -509,17 +522,33 @@ pub(super) fn asked_return(text: &str) -> AskedReturn {
                 _ => break,
             }
         }
+        // Up to four words before it: "don't press the enter key", "without pressing return".
+        let before: Vec<&str> = tokens[start.saturating_sub(4)..start].iter()
+            .filter_map(|t| match t { Tok::Word(w) => Some(w.as_str()), Tok::Sep => None }).collect();
+        if before.iter().any(|w| NOT_WORDS.contains(w)) || before.windows(2).any(|p| p == ["do", "not"]) {
+            return AskedReturn::Forbidden;
+        }
         let Some(c) = chord(&tokens[start..=i]) else { return AskedReturn::Unclear };
         bound += c.matches('+').count();
+        first.get_or_insert(start);
         chords.push(c);
     }
-    let Some(first) = chords.first() else { return AskedReturn::Unnamed };
+    let Some(chord) = chords.first() else {
+        // A Return the tokens don't show as one ("(re)enter", "↩︎"): never treated as unnamed (review of 3e875f5f).
+        let hidden = tokens.iter().any(|t| matches!(t, Tok::Word(w)
+            if w.split(|c: char| !c.is_alphanumeric()).any(is_return_word) || w.chars().any(|c| matches!(c, '↩' | '⏎' | '⌤'))));
+        return if hidden { AskedReturn::Unclear } else { AskedReturn::Unnamed };
+    };
     // Modifier words anywhere, "shift-click" included: any not part of a chord makes the ask unclear.
     let mentioned = modifier_mentions(text);
-    if chords.iter().any(|c| c != first) || mentioned != bound {
+    if chords.iter().any(|c| c != chord) || mentioned != bound {
         return AskedReturn::Unclear;
     }
-    AskedReturn::Chord(first.clone())
+    let after = tokens[..first.unwrap_or(0)].iter().any(|t| match t {
+        Tok::Word(w) => !LEAD_WORDS.contains(&w.as_str()),
+        Tok::Sep => true,
+    });
+    if after { AskedReturn::After(chord.clone()) } else { AskedReturn::Chord(chord.clone()) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -529,12 +558,18 @@ enum Tok {
     Sep,
 }
 
-/// Lowercase words split on spaces, with ⌘⇧⌥⌃ and ↩⏎⌤ standing alone and end punctuation trimmed. `+` and `-`
-/// separate only key names ("shift+return", "shift - enter", "shift plus return"); anywhere else they are a literal
-/// key or part of a word and stay one token ("-", "e-mail"), so they never vanish.
+/// Lowercase words split on spaces, with ⌘⇧⌥⌃ and ↩⏎⌤ standing alone and surrounding punctuation trimmed. Dashes,
+/// full-width plus and curly apostrophes are folded to their plain forms first. `+` and `-` separate only key names
+/// ("shift+return", "shift - enter", "⇧+Return", "Shift +Enter", "shift plus return"), even at a word's edge (review
+/// of 3e875f5f: "⇧+Return" left a "+return" word and became plain Return); anywhere else they are a literal key or
+/// part of a word and stay one token ("-", "e-mail"), so they never vanish.
 fn key_tokens(text: &str) -> Vec<Tok> {
+    const TRIM: &[char] = &['.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}', '"', '\'', '“', '”', '«', '»', '`', '\u{FE0F}'];
     let spaced: String = text.chars().flat_map(|c| match c {
         '⌘' | '⇧' | '⌥' | '⌃' | '↩' | '⏎' | '⌤' => vec![' ', c, ' '],
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{FE63}' | '\u{FF0D}' => vec!['-'],
+        '\u{FF0B}' | '\u{FE62}' => vec!['+'],
+        '\u{2018}' | '\u{2019}' => vec!['\''],
         c => vec![c],
     }).collect();
     let mut out = Vec::new();
@@ -544,14 +579,15 @@ fn key_tokens(text: &str) -> Vec<Tok> {
             out.push(Tok::Sep);
             continue;
         }
-        let trimmed = word.trim_end_matches(['.', ',', '!', '?', ';', ':']);
+        let trimmed = word.trim_matches(TRIM);
         // Only punctuation: a literal key ("press , then enter"), kept whole.
         let word = if trimmed.is_empty() { word.as_str() } else { trimmed };
         let parts: Vec<&str> = word.split(['+', '-']).collect();
-        if parts.len() > 1 && parts.iter().all(|p| modifier(p).is_some() || is_return_word(p)) {
+        let named = parts.iter().filter(|p| !p.is_empty()).count();
+        if parts.len() > 1 && named > 0 && parts.iter().all(|p| p.is_empty() || modifier(p).is_some() || is_return_word(p)) {
             for (n, p) in parts.iter().enumerate() {
                 if n > 0 { out.push(Tok::Sep) }
-                out.push(Tok::Word((*p).to_string()));
+                if !p.is_empty() { out.push(Tok::Word((*p).to_string())) }
             }
         } else {
             out.push(Tok::Word(word.to_string()));
@@ -1092,7 +1128,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     // many chats) into a plain Return that sends, Autopilot included. Words that name one unclearly
                     // allow none (review of 0a6cd613).
                     match &asked_key {
-                        AskedReturn::Chord(want) if *want != combo => {
+                        AskedReturn::Forbidden => {
+                            run.deps.activity.log("notice", json!({"code":"submit_forbidden"}));
+                            let say = format!("{typed}you said not to press Return, so I didn't");
+                            return run.end(gen, "steer", "submit_forbidden", &capitalized(&say));
+                        }
+                        AskedReturn::Chord(want) | AskedReturn::After(want) if *want != combo => {
                             run.deps.activity.log("notice", json!({"code":"submit_key_mismatch"}));
                             let say = format!("{typed}that wasn't the key you asked for, so I didn't press it");
                             return run.end(gen, "steer", "submit_key_mismatch", &capitalized(&say));
@@ -1103,6 +1144,27 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                             return run.end(gen, "steer", "submit_key_unclear", &capitalized(&say));
                         }
                         _ => {}
+                    }
+                    // A Return the person named goes once per goal, whatever came of it: a second proposal, or one
+                    // after Continue, is refused before anything is sent (review of 3e875f5f). One named after another
+                    // step waits for something to have gone in first ("press - then enter" never Returns before the -).
+                    if let AskedReturn::Chord(_) | AskedReturn::After(_) = &asked_key {
+                        let mut core = run.core.lock().unwrap();
+                        if core.planning_generation != gen {
+                            return None;
+                        }
+                        if core.return_spent {
+                            drop(core);
+                            run.deps.activity.log("notice", json!({"code":"submit_repeat"}));
+                            return run.end(gen, "status", "submit_spent", "I already pressed Return for that");
+                        }
+                        if matches!(asked_key, AskedReturn::After(_)) && core.acts_since_edit == 0 {
+                            drop(core);
+                            run.deps.activity.log("notice", json!({"code":"submit_early"}));
+                            let say = format!("{typed}Return comes after another step, so I didn't press it yet");
+                            return run.end(gen, "steer", "submit_early", &capitalized(&say));
+                        }
+                        core.return_spent = true;
                     }
                     // After a named edit in this goal, the model never sends Return or Enter itself: it goes through
                     // the Host's one-use `submit` into that box, and once tried never again, Continue included
@@ -1156,6 +1218,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let arm = bound_field.is_some() && then.is_some();
         let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm).await?;
         acted = true;
+        if receipt.effects > 0 {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation == gen {
+                core.acts_since_edit += 1;
+            }
+        }
         match receipt.status {
             // The helper re-checked the pixels at the spot right before pressing and they had
             // changed (a page loaded, a list moved): nothing was done. Look again and re-plan.
@@ -1175,6 +1243,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         return None;
                     }
                     core.submit = Submit::Armed(label, role, value.clone().unwrap_or_default());
+                }
+                {
+                    let mut core = run.core.lock().unwrap();
+                    if core.planning_generation == gen {
+                        core.acts_since_edit = 0;
+                    }
                 }
                 // "…and press enter": sent by the Host, never planned.
                 if let Some(combo) = then.as_deref().and_then(submit_combo) {
@@ -1222,6 +1296,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
             return None;
         }
         // Spent before anything else: whatever happens next, this goal sends no second Return.
+        core.return_spent = true;
         let field = match std::mem::replace(&mut core.submit, Submit::Spent) {
             Submit::Armed(label, role, text) => Some((label, role, text)),
             _ => None,
@@ -1774,6 +1849,8 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     let mut core = core.lock().unwrap();
     core.goal = goal;
     core.submit = Submit::None;
+    core.return_spent = false;
+    core.acts_since_edit = 0;
     core.navigation = navigation;
     core.launch = launch;
     core.intent_revision += 1;

@@ -1692,7 +1692,8 @@ mod live {
             r.app.send("continue", json!({})).await;
             r.app.until(|v| v["phase"] == "ready").await;
             assert!(return_acts(&r) <= 1, "{said}: {} returns", return_acts(&r));
-            assert_eq!(return_acts(&r), usize::from(!empty_second_view), "{said}");
+            // "then click Note and press enter": the model skipped the click, so its Return is early (review of 3e875f5f).
+            assert_eq!(return_acts(&r), usize::from(!empty_second_view && !said.contains("click")), "{said}");
             let log = r.log.lock().unwrap();
             assert!(log.iter().filter(|(m, p)| m == "driver/act" && p["proposal"]["verb"] == "press_key").all(|(_, p)| p["into"] == "e2"));
         }
@@ -1868,14 +1869,114 @@ mod live {
     fn the_return_a_request_names_is_one_clear_chord_or_none() {
         use crate::apex_driver::decision::{asked_return, AskedReturn::*};
         let chord = |c: &str| Chord(c.into());
-        for (said, want) in [("press shift+return", chord("shift+return")), ("type v1 and press shift+return", chord("shift+return")),
+        for (said, want) in [("press shift+return", chord("shift+return")), ("type v1 and press shift+return", After("shift+return".into())),
             ("press shift plus return", chord("shift+return")), ("press ⇧↩", chord("shift+return")),
             ("press shift+fn+return", chord("shift+fn+return")), ("press shift+cmd+return twice", chord("cmd+shift+return")),
-            ("press - then enter", chord("return")), ("press enter", chord("return")), ("search for cats", Unnamed),
+            ("press - then enter", After("return".into())), ("press enter", chord("return")), ("search for cats", Unnamed),
             ("press return while holding shift", Unclear), ("hold shift and press return", Unclear),
             ("press shift+return then cmd+return", Unclear), ("shift-click the row and press return", Unclear)] {
             assert_eq!(asked_return(said), want, "{said}");
         }
+    }
+
+    // Review of 3e875f5f (Asstra): "⇧+Return" and "Shift +Enter" left a "+return" word and became plain Return; one
+    // named Return went twice at the cursor or standalone, Continue included; Return went before "-" in "press -
+    // then Enter", and despite "don't press Enter".
+
+    #[test]
+    fn mixed_and_wrapped_spellings_keep_the_modifier_and_not_forbids() {
+        use crate::apex_driver::decision::{asked_return, submit_combo, AskedReturn::*};
+        let chord = |c: &str| Chord(c.into());
+        for (said, want) in [("press ⇧+Return", chord("shift+return")), ("press Shift +Enter", chord("shift+return")),
+            ("press ⇧ +Return", chord("shift+return")), ("press ⌘+Enter", chord("cmd+return")),
+            ("press (shift+return)", chord("shift+return")), ("press “shift+return”", chord("shift+return")),
+            ("press \"shift+enter\"", chord("shift+return")), ("press shift\u{2011}return", chord("shift+return")),
+            ("press shift\u{FF0B}return", chord("shift+return")), ("press shift\u{00A0}+\u{00A0}return", chord("shift+return")),
+            ("press shift+ +return", Unclear), ("press (re)enter", Unclear),
+            ("please don't press Enter", Forbidden), ("don’t hit return", Forbidden), ("do not press the enter key", Forbidden),
+            ("type it without pressing return", Forbidden), ("never press enter", Forbidden),
+            ("type hello and press enter", After("return".into())), ("press enter please", chord("return"))] {
+            assert_eq!(asked_return(said), want, "{said}");
+        }
+        for (said, want) in [("press ⇧+Return", "shift+return"), ("press Shift +Enter", "shift+return"), ("hit (shift+return)", "shift+return")] {
+            assert_eq!(submit_combo(said).as_deref(), Some(want), "{said}");
+        }
+        assert_eq!(submit_combo("please don't press Enter"), None);
+    }
+
+    #[tokio::test]
+    async fn mixed_spellings_send_the_modified_return_directly() {
+        for (said, sent) in [("press ⇧+Return", "shift+return"), ("press Shift +Enter", "shift+return"), ("press ⌘+Enter", "cmd+return")] {
+            let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, &format!("type hello into Note and {said}")).await;
+            r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), vec![json!(sent)], "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_named_return_goes_once_at_the_cursor_or_alone() {
+        for said in ["type hello and press Enter", "press Enter"] {
+            let typing = said.starts_with("type");
+            let d = decider(move |n, r| Ok(match (n, typing) {
+                (0, true) => type_text(view_of(r), None, "v1"),
+                (0, false) | (1, _) | (2, true) => press_key(view_of(r), "return"),
+                _ => finish(view_of(r)),
+            }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), vec![json!("return")], "{said}");
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "I already pressed Return for that", "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn continue_after_an_uncertain_named_return_at_the_cursor_sends_no_second() {
+        for (said, view) in [("press Enter", 1), ("type hello and press Enter", 2)] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/act" && p["binding"]["view"] == view { a["status"] = json!("uncertain"); }
+                Some(a)
+            });
+            let typing = said.starts_with("type");
+            let d = decider(move |n, r| Ok(match (n, typing) {
+                (0, true) => type_text(view_of(r), None, "v1"),
+                (0, false) | (1, _) | (2, true) => press_key(view_of(r), "return"),
+                _ => finish(view_of(r)),
+            }), false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            r.app.until(|v| v["phase"] == "held").await;
+            r.app.send("continue", json!({})).await;
+            r.app.until(|v| v["phase"] == "ready").await;
+            assert_eq!(keys_sent(&r), vec![json!("return")], "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn return_never_goes_before_the_step_named_ahead_of_it_or_when_forbidden() {
+        for (said, says) in [("type hello into Note and press - then Enter", "Typed, but Return comes after another step, so I didn't press it yet"),
+            ("type hello into Note and please don't press Enter", "Typed, but you said not to press Return, so I didn't")] {
+            let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new(), "{said}");
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], says, "{said}");
+        }
+        // In order, the "-" goes and then the Return may be proposed (the helper still refuses it after the "-").
+        let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 => press_key(view_of(r), "minus"), 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type hello into Note and press - then Enter").await;
+        r.app.goal_over().await;
+        assert_eq!(keys_sent(&r), vec![json!("minus"), json!("return")]);
     }
 
     /// The keys of every press the helper was asked for, in order.
