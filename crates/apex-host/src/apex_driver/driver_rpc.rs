@@ -186,10 +186,13 @@ impl DriverRpc {
         self.call("driver/navigate", json!({"action_id":id,"planning_generation":gen,"intent_revision":rev})).await
     }
 
-    pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>) -> Reply {
+    pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>) -> Reply {
         let mut params = json!({"binding":binding,"proposal":proposal});
         if let Some(value) = value {
             params["value"] = json!(value);
+        }
+        if let Some(into) = into {
+            params["into"] = json!(into);
         }
         self.call("driver/act", params).await
     }

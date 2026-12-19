@@ -124,10 +124,12 @@ final class LiveSessionTests: XCTestCase {
     drain()
   }
   var autoApprove = true
-  private func act(_ proposal: [String: Any], value: String? = nil, gen: Int = 1, intent: Int = 1, view: Int = 1, id: String? = nil) -> [String: Any] {
+  private func act(_ proposal: [String: Any], value: String? = nil, gen: Int = 1, intent: Int = 1, view: Int = 1, id: String? = nil,
+    into: String? = nil) -> [String: Any] {
     if autoApprove, ["click", "scroll", "replace_field", "type_text", "press_key"].contains(proposal["verb"] as? String) { approve(id ?? action1) }
     var p: [String: Any] = ["binding": binding(gen: gen, intent: intent, view: view, id: id), "proposal": proposal]
     if let value { p["value"] = value }
+    if let into { p["into"] = into }
     return result(call("driver/act", p))
   }
   private let click: [String: Any] = ["verb": "click", "view": 1, "ref": "e1"]
@@ -731,6 +733,19 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(act(key("cmd+t"), id: action2)["status"] as? String, "verified")
     XCTAssertEqual(backend.delivered, [.pressKey(keys: "cmd+t")])
     XCTAssertEqual(backend.windowChecks, 1); XCTAssertEqual(backend.refChecks, 0)
+  }
+
+  func testABoundReturnNamesItsFieldAndIsReturnOnly() {
+    ready()
+    // The Host's own Return after a verified edit: revalidated like a ref, sent only into that field.
+    let key: (String) -> [String: Any] = { ["verb": "press_key", "view": 1, "keys": $0] }
+    XCTAssertEqual(act(key("tab"), id: action2, into: "e2")["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(key("return"), id: action2, into: "not a ref")["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(["verb": "click", "view": 1, "ref": "e1"], id: action2, into: "e2")["detail"] as? String, "bad_proposal")
+    XCTAssertTrue(backend.delivered.isEmpty)
+    XCTAssertEqual(act(key("return"), id: action2, into: "e2")["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.pressKeyIn(ref: "e2", keys: "return")])
+    XCTAssertEqual(backend.refChecks, 1); XCTAssertEqual(backend.windowChecks, 0)
   }
 
   func testKeyActsNeedTheSameApprovalAsAnyEffect() {

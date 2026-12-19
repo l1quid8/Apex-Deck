@@ -415,11 +415,19 @@ fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
     if !named.is_empty() {
         return named;
     }
-    let best = boxes.iter().map(|e| hits(e)).max().unwrap_or(0);
-    if best == 0 {
-        return vec![];
-    }
-    boxes.into_iter().filter(|e| hits(e) == best).collect()
+    // Beyond that, a box is meant only if its name holds EVERY word said ("message box" is "Message the
+    // room"). One shared word is not enough: "first name" must never land in "Last Name".
+    boxes.into_iter().filter(|e| hits(e) == wanted.len()).collect()
+}
+
+/// "…and press enter" / "hit return": the Return a direct typing command asks for next. It is sent by the
+/// Host itself into the field just edited (`submit`), never planned: no second model call sees the edit,
+/// and the field must still hold focus when the key goes. Anything else ("and send it") is a goal of its own.
+fn submit_key(then: &str) -> bool {
+    let words: Vec<String> = then.split(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | ','))
+        .filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| *w != "the" && *w != "key").collect();
+    matches!(words.as_slice(), ["press" | "hit", "enter" | "return"])
 }
 
 /// Box names the app can show (`plain_label`), each once, after `head`, within the 160 characters it shows.
@@ -571,6 +579,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut acted = false;
     // `at` acts whose pixels changed before the press, re-planned from a fresh look (twice at most).
     let mut replans = 0u8;
+    // The box a direct typing command named, by label and role, for a following Return (`submit`).
+    let mut bound_field: Option<(String, String)> = None;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
@@ -670,6 +680,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 }
                 _ => goal_text,
             };
+            bound_field = Some((element.label.clone(), element.role.clone()));
             (Some(&element.element_ref), goal_text)
         } else {
             (None, goal_text)
@@ -893,7 +904,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
 
         let at_act = at_of(&proposal.verb).is_some();
-        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref()).await?;
+        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None).await?;
         acted = true;
         match receipt.status {
             // The helper re-checked the pixels at the spot right before pressing and they had
@@ -909,6 +920,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             ReceiptStatus::Verified if field.is_some() && receipt.effects == 1 => {
                 // "…and press enter": the next step is a goal of its own, in the person's words,
                 // planned from a fresh look at the window.
+                if then.as_deref().is_some_and(submit_key) {
+                    if let Some(field) = bound_field.take() {
+                        return submit(run, gen, &field).await;
+                    }
+                }
                 let Some(next) = then.as_deref().and_then(Goal::parse) else {
                     return run.end(gen, "status", "typed", "Typed without submitting");
                 };
@@ -937,6 +953,61 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         last_receipt = Some(receipt);
     }
     run.end(gen, "steer", "step_limit", "I've taken a lot of steps — tell me what to do next")
+}
+
+/// The Return after a verified direct edit ("…and press enter"). The goal is already spent (`confirm_and_act`
+/// cleared it before the edit), so Continue after an uncertain Return never sends a second one. A fresh look must
+/// still show exactly one enabled box with the same name and role; the helper then sends Return only while that
+/// box holds keyboard focus, unprotected, with its app in front. No model is asked.
+async fn submit(run: &Run, gen: u64, field: &(String, String)) -> Option<()> {
+    let view = {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen {
+            return None;
+        }
+        core.goal = None;
+        let view = core.next_view;
+        core.next_view += 1;
+        view
+    };
+    let observed = run.rpc.observe(view, false).await;
+    run.alive(gen)?;
+    let Some(observation) = observed.ok().and_then(|v| parse_observation(v, view)) else {
+        return run.end(gen, "warn", "observe_failed", "Typed, but I lost sight of the window, so I didn't press Return");
+    };
+    if observation.withheld.is_some() {
+        return run.end(gen, "warn", "submit_withheld", "Typed, but the window changed, so I didn't press Return");
+    }
+    let found: Vec<&Element> = observation.elements.iter()
+        .filter(|e| is_text_box(e) && e.role == field.1 && e.label == field.0)
+        .collect();
+    let target = match found.as_slice() {
+        [one] if one.enabled => one.element_ref.clone(),
+        _ => {
+            run.deps.activity.log("notice", json!({"code":"submit_field_gone","found":found.len()}));
+            return run.end(gen, "steer", "submit_field_gone", "Typed, but the box changed, so I didn't press Return");
+        }
+    };
+    if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
+        return run.end(gen, "status", "budget_limit", "That's my limit for this session");
+    }
+    let ask = match plain_label(&field.0) {
+        Some(l) => format!("Press Return in “{l}”?"),
+        None => "Press Return in this field?".into(),
+    };
+    run.deps.activity.log("submit", json!({}));
+    let proposal = Proposal { view, verb: Verb::PressKey { keys: "return".into() }, note: None };
+    let receipt = confirm_and_act(run, gen, view, &proposal, "Pressing Return", &ask, None, Some(&target)).await?;
+    match receipt.status {
+        ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
+            run.end(gen, "status", "submitted", "Typed and pressed Return"),
+        // Never retried: the goal is spent, so Continue only says so.
+        ReceiptStatus::Uncertain => held(run, gen),
+        ReceiptStatus::Refused if receipt.detail.starts_with("field_focus_changed") =>
+            run.end(gen, "steer", "submit_unfocused", "Typed, but the box lost focus, so I didn't press Return"),
+        ReceiptStatus::Refused => run.end(gen, "warn", "act_refused", "Typed, but I couldn't press Return"),
+        ReceiptStatus::Stale => run.end(gen, "warn", "act_stale", "Typed, but the screen moved on, so I didn't press Return"),
+    }
 }
 
 /// Read-only `driver/dial` probe for one ref. `Some(Some(message))` when it is a numeric control;
@@ -1327,7 +1398,14 @@ async fn confirm_and_act(
     doing: &str,
     ask: &str,
     value: Option<&str>,
+    submit_into: Option<&str>,
 ) -> Option<Receipt> {
+    let wire = act_json(proposal)?;
+    // Only the Host's own Return names a field (`into`, outside the model's proposal grammar): the helper sends it
+    // only while that field holds focus.
+    if submit_into.is_some() && !matches!(&proposal.verb, Verb::PressKey { keys } if keys == "return") {
+        return None;
+    }
     let (action_id, autopilot) = confirm_action(run, gen, ask, None).await?;
     let (rev, session) = {
         let mut core = run.core.lock().unwrap();
@@ -1358,7 +1436,7 @@ async fn confirm_and_act(
         "planning_generation":gen,"intent_revision":rev,"view":view,"action_id":action_id});
     let verb = verb_name(&proposal.verb);
     run.deps.activity.log("act_sent", json!({"verb":verb}));
-    let result = run.rpc.act(binding, act_json(proposal)?, value).await;
+    let result = run.rpc.act(binding, wire, value, submit_into).await;
     let receipt = match &result {
         Ok(v) => serde_json::from_value::<Receipt>(v.clone())
             .ok()
@@ -1442,7 +1520,7 @@ mod tests {
         assert_eq!(refs(&deck, "message box"), ["e2"]);
         assert_eq!(refs(&deck, "Message the room"), ["e2"], "the exact name still works");
         assert_eq!(refs(&deck, "messages field"), ["e2"]);
-        assert_eq!(refs(&deck, "chat message box"), ["e2"], "the one box with the most of the words");
+        assert!(refs(&deck, "chat message box").is_empty(), "every word said must be in the name");
         assert_eq!(refs(&deck, "search bar"), ["e3"]);
         assert!(refs(&deck, "chat box").is_empty(), "no word in common is no box");
         // YouTube in Brave: the page's own "Search" before the browser's address bar.
@@ -1450,12 +1528,13 @@ mod tests {
         assert_eq!(refs(&brave, "search box"), ["e2"]);
         assert_eq!(refs(&brave, "search bar"), ["e2"]);
         assert_eq!(refs(&brave, "address bar"), ["e1"]);
-        // Two boxes that fit equally well both come back, so the caller asks instead of guessing.
+        // Two boxes that both hold every word come back, so the caller asks instead of guessing.
         let form = [el("e1", "AXTextField", "Email"), el("e2", "AXTextField", "Confirm email"),
                     el("e3", "AXTextField", "Name"), el("e4", "AXTextField", "Recipient email")];
         assert_eq!(refs(&form, "email field"), ["e1"]);
         assert_eq!(refs(&form, "confirm box"), ["e2"]);
-        assert_eq!(refs(&form, "recipient name box"), ["e3", "e4"]);
+        assert!(refs(&form, "recipient name box").is_empty(), "half the words is no box");
+        assert_eq!(refs(&[el("e1", "AXTextField", "Work email"), el("e2", "AXTextField", "Home email")], "email box"), ["e1", "e2"]);
         assert_eq!(refs(&form, "text box").len(), 4);
         // "the text box" is the window's only box, when it has one. A box with no name can't be named
         // to the model, which matches a box only by its exact name.
@@ -1464,6 +1543,25 @@ mod tests {
         assert!(refs(&[el("e2", "AXTextField", "Say “hi” message")], "message box").is_empty());
         // Only boxes count: never a button or visible words with the same name.
         assert!(refs(&[el("e1", "AXStaticText", "Message"), el("e2", "AXButton", "Message")], "message box").is_empty());
+    }
+
+    #[test]
+    fn every_spoken_word_must_be_in_the_box_name() {
+        let form = [el("e1", "AXTextField", "Last Name"), el("e2", "AXTextArea", "Message the room")];
+        assert!(refs(&form, "first name field").is_empty());
+        assert!(refs(&form, "name field").len() == 1);
+        assert_eq!(refs(&form, "message box"), ["e2"]);
+        assert!(refs(&form, "room message draft").is_empty());
+    }
+
+    #[test]
+    fn only_a_plain_enter_or_return_is_the_hosts_own_submit() {
+        for yes in ["press enter", "hit return", "press the Enter key", "press Return!", "hit enter."] {
+            assert!(submit_key(yes), "{yes}");
+        }
+        for no in ["send it", "submit", "press enter twice", "press tab", "click send", "press cmd+enter"] {
+            assert!(!submit_key(no), "{no}");
+        }
     }
 
     #[test]

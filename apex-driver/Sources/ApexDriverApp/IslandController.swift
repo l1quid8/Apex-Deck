@@ -279,7 +279,8 @@ final class IslandController {
     func consentText() -> String {
         let name = profiles.first { $0.id == selectedProfile }?.name
         return ConsentCopy.text(voice: effectiveVoice, provider: cloudProvider, modelName: name,
-                                decide: capabilities["decide"] == true, supervised: capabilities["supervised"] == true, screenshots: sharingScreenshots)
+                                decide: capabilities["decide"] == true, supervised: capabilities["supervised"] == true, screenshots: sharingScreenshots,
+                                autopilot: capabilities["autopilot"] == true)
     }
 
     var canBecomeKey: Bool { model.canBecomeKey }
@@ -542,7 +543,8 @@ final class IslandController {
         let name = profiles.first { $0.id == selectedProfile }?.name
         model.showDetails([.text(ConsentCopy.summary(voice: effectiveVoice, modelName: name,
                                                      decide: capabilities["decide"] == true,
-                                                     supervised: capabilities["supervised"] == true, screenshots: sharingScreenshots))])
+                                                     supervised: capabilities["supervised"] == true, screenshots: sharingScreenshots,
+                                                     autopilot: capabilities["autopilot"] == true))])
         refresh()
     }
     func showShortcutNote(_ words: String, kind: ShelfKind = .warn) {

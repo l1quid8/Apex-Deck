@@ -13,6 +13,18 @@ struct ConsentCopyTests {
         }
     }
 
+    @Test func autopilotIsNeverDescribedAsPerActionApproval() {
+        let on = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: true)
+        #expect(on.contains("without asking") && !on.contains("⌘↵ for each action"))
+        #expect(ConsentCopy.summary(voice: .off, modelName: "Flash", decide: true, supervised: true, autopilot: true)
+            .contains("Autopilot: acts without asking"))
+        let off = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: false)
+        #expect(off.contains("⌘↵ for each action") && !off.contains("without asking"))
+        // Autopilot can't act where clicking isn't allowed at all.
+        #expect(ConsentCopy.text(voice: .off, provider: .openai, modelName: nil, decide: false, supervised: false, autopilot: true)
+            .contains("only point"))
+    }
+
     @Test func offMeansNoMicNoModelAndOnlyPointing() {
         let t = ConsentCopy.text(voice: .off, provider: .openai, modelName: nil, decide: false, supervised: false)
         #expect(t.contains("microphone stays off") && t.contains("No model is used") && t.contains("only point"))

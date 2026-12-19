@@ -588,13 +588,17 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
     }
-    // `goingOut` for a click or wheel event: on a screenshot pixel the first window at the point (past our cursor
-    // overlay) must also be the bound window. Refusing here, before `sent`, posts nothing.
-    func goingPress(_ mode: DeliveryMode) throws {
-      guard let pixel else { return try goingOut(mode) }
+    // `goingOut` for every click or wheel event, including a click made only to focus a field: in the foreground
+    // (and always on a screenshot pixel) the first window at the point, past our cursor overlay, must be the bound
+    // window, so a floating window over it never takes the press. The window list read can be slow, so Stop, a
+    // takeover and the latch are checked again after it (review of 7c911d70). Refusing here, before `sent`, posts nothing.
+    func goingPress(_ mode: DeliveryMode, at spot: CGPoint) throws {
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
-      do { try Input.requireTopWindow(at: pixel, windowID: t.windowID) } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
+      if mode == .foreground || pixel != nil {
+        do { try Input.requireTopWindow(at: pixel ?? spot, windowID: t.windowID) } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
+        try stillOpen()
+      }
       sent = true
     }
     do {
@@ -619,11 +623,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           if case .replace = act, let entry { try self.focusField(entry.handle, window: t) }
           if case .typeText(let ref, _) = act {
             keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
-              mode: delivery, goingOut: { try goingOut(delivery) })
+              mode: delivery, goingOut: { try goingPress(delivery, at: point) })
           }
           if case .typeTextAt = act {
             keyTarget = try self.prepareTyping(entry: entry, point: point, window: t, input: input, id: id,
-              mode: delivery, goingOut: { try goingPress(delivery) })
+              mode: delivery, goingOut: { try goingPress(delivery, at: point) })
           }
         },
         observe: { self.thumbnailView(t, id: id) },
@@ -639,14 +643,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           case .click, .clickAt:
             do {
               try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
-                beforePost: { try goingPress(delivery) })
+                beforePost: { try goingPress(delivery, at: point) })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
           case .scroll(_, let direction, let steps), .scrollAt(_, let direction, let steps):
             do {
               try input.scroll(at: point, direction: direction, amount: steps, target: t, id: id, mode: delivery,
-                beforePost: { try goingPress(delivery) })
+                beforePost: { try goingPress(delivery, at: point) })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
@@ -659,6 +663,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               stillOpen: stillOpen, goingOut: goingOut)
           case .pressKey(let keys):
             try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: { try goingOut(delivery) })
+          case .pressKeyIn(_, let keys):
+            // The edited field must still hold focus, unprotected, with the app in front, checked last before the key.
+            guard let entry else { throw LiveNotDelivered(code: "stale") }
+            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+              _ = try self.checkKeys(.named(entry.handle), window: t, mode: delivery, first: true, stillOpen: stillOpen,
+                goingOut: goingOut)
+            })
           }
         },
         wait: { seconds in if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } },

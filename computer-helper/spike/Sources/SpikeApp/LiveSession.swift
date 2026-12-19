@@ -40,11 +40,15 @@ enum LiveAct: Equatable {
   case typeTextAt(at: [Int], text: String)
   /// A wire combo such as `cmd+t`, sent to the target app. No element involved.
   case pressKey(keys: String)
+  /// Return into `ref`: revalidated like a click target, then sent only while that field (or something in it) holds
+  /// keyboard focus, is not secure, and the app is in front. The helper never focuses or clicks it first.
+  case pressKeyIn(ref: String, keys: String)
   /// The element this act names, if any. Keyboard acts may name none.
   var ref: String? {
     switch self {
     case .click(let r), .scroll(let r, _, _), .replace(let r, _): return r
     case .typeText(let r, _): return r
+    case .pressKeyIn(let r, _): return r
     case .clickAt, .scrollAt, .typeTextAt, .pressKey: return nil
     }
   }
@@ -464,6 +468,13 @@ final class LiveSession: @unchecked Sendable {
     else { return fail("refused", ["replace_field", "type_text"].contains(verb) ? "bad_value" : "bad_proposal") }
     guard proposal.view == view else { return fail("stale", "view_mismatch") }
     let text = value as? String
+    // `into`: the Host's own Return after a verified edit names the field it must land in. Host-built, outside the
+    // model's proposal grammar; only Return, and only that field while it holds focus (`LiveAct.pressKeyIn`).
+    let into = p["into"]
+    if let into {
+      guard let ref = into as? String, LiveProposal.isRef(ref), case .pressKey(keys: "return") = proposal.verb
+      else { return fail("refused", "bad_proposal") }
+    }
 
     // Atomic admission: all five binding fields, fence, cue, takeover, approval, ledger. Then `executing`.
     lock.lock()
@@ -527,7 +538,7 @@ final class LiveSession: @unchecked Sendable {
       act = .typeTextAt(at: at, text: typed)
     case .pressKey(let keys):
       guard LiveKeys.isCombo(keys) else { return fail("refused", "bad_proposal") }
-      act = .pressKey(keys: keys)
+      act = (into as? String).map { .pressKeyIn(ref: $0, keys: keys) } ?? .pressKey(keys: keys)
     }
     do {
       if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }

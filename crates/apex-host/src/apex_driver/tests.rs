@@ -1515,13 +1515,103 @@ mod live {
             r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         }
         let seen = r.app.goal_over().await;
-        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "All done", "{seen:?}");
-        assert_eq!(*d.goals.lock().unwrap(), ["Type v1 into Message the room", "press enter", "press enter"]);
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed and pressed Return", "{seen:?}");
+        // Return is the Host's own, bound to the box just filled: the model is asked once, for the edit.
+        assert_eq!(*d.goals.lock().unwrap(), ["Type v1 into Message the room"]);
         let log = r.log.lock().unwrap();
         let acts: Vec<_> = log.iter().filter(|(m, _)| m == "driver/act").map(|(_, p)| p.clone()).collect();
         assert_eq!(acts.len(), 2);
         assert_eq!(acts[0]["value"], "hello");
-        assert_eq!(acts[1]["proposal"]["verb"], "press_key");
+        assert_eq!(acts[1]["proposal"], json!({"verb":"press_key","view":2,"keys":"return"}));
+        assert_eq!(acts[1]["into"], "e2");
+        assert!(acts[0].get("into").is_none());
+    }
+
+    // Review of 7c911d70 (Asstra): one shared word bound "first name" to "Last Name"; Return went out after the
+    // box was gone; Continue after an uncertain Return sent a second one; the typed text reached the next prompt.
+
+    #[tokio::test]
+    async fn one_shared_word_never_binds_another_box() {
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            let mut a = default_reply(m, p)?;
+            if m == "driver/observe" { a["elements"][1]["label"] = json!("Last Name"); }
+            Some(a)
+        });
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type Alice in the first name field").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(seen.last().unwrap()["message"]["kind"], "steer", "{seen:?}");
+        assert_eq!((r.count("driver/act"), d.calls.load(Ordering::SeqCst)), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn return_is_never_sent_once_the_box_is_gone() {
+        for gone in [json!([]), json!([{"ref":"e2","role":"AXTextField","label":"Other","enabled":true,"frame":[1,9,5,5],"value":null,"actions":[]}])] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/observe" && p["view"] == 2 { a["elements"] = gone.clone(); }
+                Some(a)
+            });
+            let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "type hello into Note and press enter").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed, but the box changed, so I didn't press Return");
+            assert_eq!((r.count("driver/act"), d.calls.load(Ordering::SeqCst)), (1, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn continue_never_sends_an_uncertain_return_again() {
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            let mut a = default_reply(m, p)?;
+            if m == "driver/act" && p["binding"]["view"] == 2 { a["status"] = json!("uncertain"); }
+            Some(a)
+        });
+        let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type hello into Note and press enter").await;
+        r.app.until(|v| v["phase"] == "held").await;
+        assert_eq!(r.count("driver/act"), 2);
+        r.app.send("continue", json!({})).await;
+        r.app.until(|v| v["phase"] == "ready").await;
+        assert_eq!((r.count("driver/act"), d.calls.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn the_typed_text_is_not_sent_back_to_the_model_for_the_return() {
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            let mut a = default_reply(m, p)?;
+            if m == "driver/observe" && p["view"] == 2 { a["elements"][1]["value"] = json!("TestPhrase"); }
+            Some(a)
+        });
+        let d = decider(|n, r| Ok(if n == 0 { replace_field(view_of(r), "e2", "v1") } else { finish(view_of(r)) }), false);
+        let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type TestPhrase into Note and press enter").await;
+        r.app.goal_over().await;
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_return_the_helper_refuses_for_focus_says_so() {
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            let mut a = default_reply(m, p)?;
+            if m == "driver/act" && p["binding"]["view"] == 2 {
+                a["status"] = json!("refused"); a["effects"] = json!(0); a["detail"] = json!("field_focus_changed");
+            }
+            Some(a)
+        });
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "type hello into Note and hit return").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed, but the box lost focus, so I didn't press Return");
     }
 
     #[tokio::test]
