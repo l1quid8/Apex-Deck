@@ -1,4 +1,5 @@
 import { MAX_STEPS_SHOWN, PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWorkingTurn';
+import { phoneCompanionMode } from './phoneCompanion';
 import { LinkedMedia } from '../media/LinkedMedia';
 import { PhoneComposerRow } from '../ThreadComposer';
 import { WorkspaceTaskDetails } from '../WorkspaceTaskDetails';
@@ -5510,10 +5511,12 @@ function ThreadView(props: {
           // "Null is writing…", but a named step reads as itself: "Running: npm test".
           const doing = /^(Thinking|Writing|Working|Planning|Waiting for you)$/.test(words) ? `${name} is ${words.toLowerCase()}…` : words;
           const stepCount = turn.work.structured ? turn.work.steps.length : turn.steps.length;
+          const companion = phoneCompanionMode({ asking: asking(id), planning: Boolean(props.plan), phase: turn.phase });
           return (
             <PhoneWorkingTurn key={`w-${id}`} name={name} doing={doing} header={by(id, true)} open={open}
               progressId={`ph-progress-${id}`} onToggle={() => watch(id)} stepCount={stepCount}
               time={elapsed(Math.max(0, now - turn.startedAt))} asking={asking(id)}
+              companion={companion}
               onStop={!paused ? () => props.onStop(id) : undefined}>
               {structured && <div className="ph-progress"><WorkSteps turn={turn.work} live maxShown={MAX_STEPS_SHOWN} renderText={(text) => <Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />} /></div>}
               {open && (

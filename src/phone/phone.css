@@ -379,6 +379,13 @@
 .ph-working { display: flex; align-items: center; gap: 8px; min-height: 36px; font-size: 13px; color: var(--muted); }
 .ph-working.asking { color: var(--amber); }
 .ph-working.asking .working-dots i { background: var(--amber); animation: none; opacity: .9; }
+/* The live activity companion in the phone working line. It inherits the shared
+   em-based sizing from styles.css (about a 14px icon beside 13px words) so the
+   icon stays proportionate at every phone width and on desktop. */
+.ph-working .lc { flex: 1 1 auto; min-width: 0; font-size: 13px; }
+.ph-working .lc-slot { flex: none; }
+.ph-working.asking .lc[data-mode="waiting"] .lc-phrase,
+.ph-working .lc[data-mode="waiting"] .lc-phrase { color: var(--amber); }
 /* The working line is one tap target that opens the bot's progress; Stop sits beside it. */
 .ph-working-toggle.ph-working-toggle { flex: 1; min-width: 0; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 0; background: transparent; border: 0; color: inherit; font: inherit; text-align: left; }
 .ph-working-toggle:active { opacity: .6; }
