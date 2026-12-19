@@ -6,6 +6,15 @@ import XCTest
 
 final class FakeBackend: LiveBackend, @unchecked Sendable {
   var delivered = [LiveAct]()
+  var navigated = [String]()
+  var navigationOutcome = BrowserNavigation.Outcome.accepted(frontmost: true)
+  var beforeNavigation: (() -> Void)?
+  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome {
+    beforeNavigation?()
+    guard guardOpen() else { return .refused }
+    navigated.append(request.bundle + " " + request.url.absoluteString)
+    return navigationOutcome
+  }
   var result: Bool? = true
   var deliverError: Error?
   var revalidateError: Error?
@@ -121,6 +130,116 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(result(call("driver/target"))["bound"] as? Bool, true)
     XCTAssertNotNil(call("driver/observe", ["view": 1, "detail": "ax"])?["result"])
     XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 1]))["open"] as? Bool, true)
+  }
+
+  private var navBinding: [String: Any] {
+    ["planning_generation": 1, "intent_revision": 1, "action_id": action1]
+  }
+
+  private func browserCue() {
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    let nav: [String: Any] = ["browser": "Brave", "url": "https://youtube.com/", "planning_generation": 1, "intent_revision": 1]
+    XCTAssertEqual(result(call("driver/cue", ["pending": true, "action_id": action1, "navigation": nav]))["pending"] as? Bool, true)
+  }
+
+  func testBrowserAutopilotAuthorizesOnlyThePreparedRequestWithoutInputOrTap() {
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    let nav: [String: Any] = ["browser": "Brave", "url": "https://youtube.com/", "planning_generation": 1, "intent_revision": 1]
+    XCTAssertEqual(result(call("driver/cue", ["pending": true, "autopilot": true, "action_id": action1, "navigation": nav]))["prepared"] as? Bool, true)
+    XCTAssertEqual(capture.starts, 0)
+    XCTAssertFalse(live.isFenceOpen)
+    XCTAssertEqual(result(call("driver/navigate", navBinding))["accepted"] as? Bool, true)
+    XCTAssertEqual(error(call("driver/navigate", navBinding)), "not_allowed")
+    XCTAssertEqual(backend.navigated, ["com.brave.Browser https://youtube.com/"])
+  }
+
+  func testBrowserHandoffRequiresOneMatchingApprovalWithoutAWindow() {
+    backend.bindError = Refusal("target_unavailable")
+    XCTAssertEqual(error(call("driver/target")), "target_unavailable")
+    browserCue()
+    XCTAssertFalse(live.isFenceOpen)
+    XCTAssertTrue(backend.navigated.isEmpty)
+    capture.handler?(.approve); drain()
+    let reply = result(call("driver/navigate", navBinding))
+    XCTAssertEqual(reply["accepted"] as? Bool, true)
+    XCTAssertEqual(reply["frontmost"] as? Bool, true)
+    XCTAssertEqual(error(call("driver/navigate", navBinding)), "not_allowed")
+    XCTAssertEqual(backend.navigated, ["com.brave.Browser https://youtube.com/"])
+    XCTAssertTrue(backend.delivered.isEmpty)
+    XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testBackgroundHandoffIsReportedAndConsumesApproval() {
+    backend.navigationOutcome = .accepted(frontmost: false)
+    browserCue()
+    capture.handler?(.approve); drain()
+    let reply = result(call("driver/navigate", navBinding))
+    XCTAssertEqual(reply["accepted"] as? Bool, true)
+    XCTAssertEqual(reply["frontmost"] as? Bool, false)
+    XCTAssertEqual(error(call("driver/navigate", navBinding)), "not_allowed")
+    XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testBrowserFocusRequiresLiveApprovalAndObservedForeground() {
+    var attempts = 0
+    var allowed = false
+    func focus() -> BrowserNavigation.Outcome {
+      BrowserNavigation.focus(guardOpen: { allowed }, isFront: { false }, requestFocus: {
+        attempts += 1
+        allowed = false
+      })
+    }
+    XCTAssertEqual(focus(), .uncertain)
+    XCTAssertEqual(attempts, 0)
+    allowed = true
+    XCTAssertEqual(focus(), .uncertain)
+    XCTAssertEqual(attempts, 1)
+    var front = false
+    XCTAssertEqual(BrowserNavigation.focus(guardOpen: { true }, isFront: { front }, requestFocus: {
+      front = true
+    }), .accepted(frontmost: true))
+    XCTAssertEqual(BrowserNavigation.focus(guardOpen: { true }, isFront: { true }, requestFocus: {
+      XCTFail("Already in front")
+    }), .accepted(frontmost: true))
+  }
+
+  func testBrowserHandoffCannotSpendAnotherApprovalOrSurviveInterruption() {
+    for fault in ["id", "revision", "generation", "takeover", "pause", "decline", "not_approved", "stop", "late_takeover"] {
+      setUp()
+      browserCue()
+      if fault != "not_approved" { capture.handler?(fault == "decline" ? .decline : .approve); drain() }
+      var binding = navBinding
+      switch fault {
+      case "id": binding["action_id"] = action2
+      case "revision": binding["intent_revision"] = 2
+      case "generation": binding["planning_generation"] = 2
+      case "takeover": live.human(LiveHumanEvent(kind: .pointerMove))
+      case "late_takeover": backend.beforeNavigation = { [weak self] in self?.live.human(LiveHumanEvent(kind: .pointerMove)) }
+      case "pause": call("driver/fence", ["open": false, "planning_generation": 2])
+      case "stop": live.shutdown()
+      default: break
+      }
+      call("driver/navigate", binding)
+      XCTAssertTrue(backend.navigated.isEmpty, fault)
+    }
+  }
+
+  func testInvalidatedBrowserCueNeverApprovesOrdinaryInput() {
+    ready(); autoApprove = false
+    browserCue()
+    call("driver/fence", ["open": false, "planning_generation": 2, "intent_revision": 1])
+    capture.handler?(.approve); drain()
+    call("driver/fence", ["open": true, "planning_generation": 2, "intent_revision": 1])
+    XCTAssertNotEqual(act(click, gen: 2)["status"] as? String, "verified")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testBrowserDestinationsAreValidatedAgainByHelper() {
+    for address in ["file:///tmp/test", "javascript:alert(1)", "https://user@site.com/", "https://a.com:99/",
+                    "https://a.com\\@b.com/", "https://127.0.0.1/", "https://site.com/\n", "https://user:pass@site.com/"] {
+      XCTAssertNil(BrowserNavigation(browser: "Brave", address: address), address)
+    }
+    XCTAssertNil(BrowserNavigation(browser: "Terminal", address: "https://example.org/"))
   }
 
   // MARK: channel rules

@@ -190,6 +190,8 @@ pub(super) struct Core {
     pub cue_off: Option<String>,
     pub acting: bool,
     pub goal: Option<Goal>,
+    /// Taken before any await. A browser request cannot be replayed with Continue.
+    pub navigation: Option<Result<super::navigation::Navigation, ()>>,
     pub rects: Vec<[i64; 4]>,
     pub profile: Option<String>,
     pub voice: String,
@@ -212,6 +214,7 @@ impl Core {
             cue_off: None,
             acting: false,
             goal: None,
+            navigation: None,
             rects: Vec::new(),
             profile: None,
             voice: "off".into(),

@@ -5,6 +5,7 @@ mod activity;
 mod agents;
 mod decision;
 mod driver_rpc;
+mod navigation;
 mod protocol;
 mod qualify;
 mod session;
@@ -641,7 +642,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         let (gen, cancel) = new_goal(&ctx.core, &text);
                         {
                             let core = ctx.core.lock().unwrap();
-                            activity.log("goal_start", json!({"parsed":core.goal.is_some(),
+                            activity.log("goal_start", json!({"parsed":core.goal.is_some() || matches!(core.navigation, Some(Ok(_))),
                                 "direct_field":core.goal.as_ref().is_some_and(|g| g.field.is_some()),"chars":text.chars().count()}));
                         }
                         ctx.start_goal(&deps, &target_rx, gen, cancel);

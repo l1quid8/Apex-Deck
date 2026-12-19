@@ -426,7 +426,16 @@ fn withheld_sentence(reason: Withheld) -> &'static str {
 /// Runs one goal to its end. Returns when the goal is finished, stopped,
 /// interrupted or failed; shelf/phase events are emitted on the way.
 pub(super) async fn run_goal(run: Run, gen: u64, cancel: watch::Receiver<bool>) {
-    let _ = drive(&run, gen, cancel).await;
+    let navigation = {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return; }
+        core.navigation.take()
+    };
+    if let Some(request) = navigation {
+        let _ = navigate(&run, gen, request).await;
+    } else {
+        let _ = drive(&run, gen, cancel).await;
+    }
 }
 
 async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()> {
@@ -755,22 +764,94 @@ fn held(run: &Run, gen: u64) -> Option<()> {
     None
 }
 
-/// Cue → wait for the helper's key capture → fence open → act → receipt.
-/// `None` ends the goal (declined, expired, interrupted or already reported).
-async fn confirm_and_act(
-    run: &Run,
-    gen: u64,
-    view: u64,
-    proposal: &Proposal,
-    doing: &str,
-    ask: &str,
-    value: Option<&str>,
-) -> Option<Receipt> {
+// A browser request is one native handoff. It neither needs a bound window nor
+// authorizes a keystroke, and never exposes the request or any window to a model.
+async fn navigate(run: &Run, gen: u64, request: Result<super::navigation::Navigation, ()>) -> Option<()> {
+    let Ok(nav) = request else {
+        return run.end(gen, "steer", "bad_navigation", "Use one website name or HTTPS address and one browser");
+    };
+    let initial_caps = (run.deps.caps)();
+    let (profile, rev, budget) = {
+        let core = run.core.lock().unwrap();
+        (core.profile.clone(), core.intent_revision, core.budget_left_for(initial_caps.autopilot))
+    };
+    let allowed = || {
+        let caps = (run.deps.caps)();
+        caps.decide && caps.supervised && matches!((run.deps.profile)(profile.as_deref()), Some((_, Level::Supervised)))
+    };
+    if !allowed() {
+        return run.end(gen, "warn", "needs_supervised", "Opening a website needs supervised access");
+    }
+    if !budget {
+        return run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+    }
+    run.emit(phase_event("thinking"));
+    ensure_cue_clear(&run.rpc, &run.core).await;
+    run.alive(gen)?;
+    // The interrupt precedes new_goal, so sync the new revision with input still closed.
+    let closed = run.rpc.fence(false, gen, rev).await;
+    run.alive(gen)?;
+    if !matches!(closed, Ok(ref reply) if reply["open"] == false && reply["planning_generation"] == gen) {
+        return run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare the browser request");
+    }
+    let Some(domain) = nav.url.domain() else {
+        return run.end(gen, "warn", "bad_navigation", "I couldn't verify the website address");
+    };
+    let ask = format!("Open {domain} in {}?", nav.browser);
+    let (id, autopilot) = confirm_action(run, gen, &ask, Some((&nav, rev))).await?;
+    if !allowed() || (autopilot && !(run.deps.caps)().autopilot) {
+        let _ = run.rpc.fence(false, gen, rev).await;
+        return run.end(gen, "warn", "access_changed", "Browser access changed, so I stopped");
+    }
+    let admitted = {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen || core.intent_revision != rev { return None; }
+        if core.budget_left_for(autopilot) {
+            core.acting = true;
+            core.effects += 1; // A lost response must never make the action free or replayable.
+            true
+        } else { false }
+    };
+    if !admitted {
+        let _ = run.rpc.fence(false, gen, rev).await;
+        return run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+    }
+    run.emit(phase_event("acting"));
+    run.deps.activity.log("act_sent", json!({"verb":"navigate"}));
+    let result = run.rpc.navigate(&id, gen, rev).await;
+    run.deps.activity.log("act_result", json!({"verb":"navigate","accepted":matches!(&result, Ok(v) if v["action_id"] == id && v["accepted"] == true)}));
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return None; }
+        core.acting = false;
+    }
+    match result {
+        Ok(v) if v["action_id"] == id && v["accepted"] == true => match v["frontmost"].as_bool() {
+            Some(true) => run.end(gen, "status", "navigate_sent", &format!("Sent the address to {}", nav.browser)),
+            Some(false) => run.end(gen, "warn", "navigate_background", &format!("Opened in {}, but it's behind other windows", nav.browser)),
+            None => run.end(gen, "warn", "navigate_focus_unknown", &format!("I couldn't verify that {} came forward", nav.browser)),
+        },
+        Err(RpcError::Refused(_)) => run.end(gen, "warn", "navigate_refused", &format!("I couldn't open the address in {}", nav.browser)),
+        _ => run.end(gen, "warn", "navigate_unverified", "I couldn't verify the browser handoff"),
+    }
+}
+
+async fn confirm_action(
+    run: &Run, gen: u64, ask: &str, navigation: Option<(&super::navigation::Navigation, u64)>,
+) -> Option<(String, bool)> {
     let action_id = random_hex(16)?;
     // Autopilot (owner-enabled): no cue and no ⌘↵ wait; the rest of admission is unchanged.
     let autopilot = (run.deps.caps)().autopilot;
     if autopilot {
         run.alive(gen)?;
+        if let Some((nav, rev)) = navigation {
+            let reply = run.rpc.navigation_cue(&action_id, gen, rev, nav, true).await;
+            run.alive(gen)?;
+            if !matches!(reply, Ok(v) if v["prepared"] == true && v["pending"] == false) {
+                run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare the browser request");
+                return None;
+            }
+        }
         run.deps.activity.log("approval", json!({"outcome":"autopilot"}));
     } else {
         let (answer, approval) = oneshot::channel();
@@ -788,7 +869,10 @@ async fn confirm_and_act(
             });
             core.cue_off = Some(action_id.clone());
         }
-        let on = run.rpc.cue(&action_id, true).await;
+        let on = match navigation {
+            Some((nav, rev)) => run.rpc.navigation_cue(&action_id, gen, rev, nav, false).await,
+            None => run.rpc.cue(&action_id, true).await,
+        };
         if on.is_err() {
             // The helper may have armed its tap even though the reply failed: switch it off.
             {
@@ -851,6 +935,21 @@ async fn confirm_and_act(
         run.end(gen, "warn", "autopilot_revoked", "Autopilot was switched off, so I didn't do it");
         return None;
     }
+    Some((action_id, autopilot))
+}
+
+/// Cue → wait for the helper's key capture → fence open → act → receipt.
+/// `None` ends the goal (declined, expired, interrupted or already reported).
+async fn confirm_and_act(
+    run: &Run,
+    gen: u64,
+    view: u64,
+    proposal: &Proposal,
+    doing: &str,
+    ask: &str,
+    value: Option<&str>,
+) -> Option<Receipt> {
+    let (action_id, autopilot) = confirm_action(run, gen, ask, None).await?;
     let (rev, session) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen {
@@ -926,9 +1025,11 @@ async fn confirm_and_act(
 }
 
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
-    let goal = Goal::parse(text);
+    let navigation = super::navigation::parse(text);
+    let goal = if navigation.is_none() { Goal::parse(text) } else { None };
     let mut core = core.lock().unwrap();
     core.goal = goal;
+    core.navigation = navigation;
     core.intent_revision += 1;
     // The caller has already interrupted; this is the generation to run under.
     (core.planning_generation, watch::channel(false).0)
