@@ -447,3 +447,13 @@ test('job rows say what is running, what waits for approval and what the Watchdo
   assert.equal(model.projectJobState({status:'running',desiredState:'paused',attempts},1000).detail,'');
   assert.equal(model.projectJobState({status:'needs_you',attempts},1000).detail,'');
 });
+test('Assign projects lists assignments Deck no longer knows so they can be removed',async()=>{
+  const gone={hostId:'host',workspaceId:'deleted',cwd:'/work/watchdog-test'};
+  const saved=[];const h=harness({lane:{assistant:{...record,projects:[{project,tools:'ask'},{project:gone,tools:'full'}]},name:'Ada',offline:false,configureWorkspace:async input=>saved.push(input)}});
+  let tree=h.render();await tick();tree=h.render();button(tree,'Assign projects').props.onClick();tree=h.render();
+  const dialog=find(tree,node=>node.props.role==='dialog');assert.match(text(dialog),/watchdog-test\s+is no longer in Deck/);
+  const label=find(dialog,node=>node.type==='label'&&text(node).includes('watchdog-test'));const checkbox=find(label,node=>node.type==='input');
+  assert.equal(checkbox.props.checked,true);assert.equal(checkbox.props.disabled,false);checkbox.props.onChange({target:{checked:false}});tree=h.render();
+  find(tree,node=>node.type==='form').props.onSubmit({preventDefault(){}});await tick();
+  assert.deepEqual(saved,[{expectedRevision:record.revision,projects:[{project,tools:'ask'}]}]);
+});
