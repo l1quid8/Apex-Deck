@@ -896,6 +896,105 @@ mod live {
         }
     }
 
+    fn type_text(view: u64, target: Option<&str>, value: &str) -> Proposal {
+        prop(view, Verb::TypeText { target: target.map(Into::into), value: value.into() })
+    }
+    fn press_key(view: u64, keys: &str) -> Proposal {
+        prop(view, Verb::PressKey { keys: keys.into() })
+    }
+
+    #[tokio::test]
+    async fn type_text_without_a_target_is_dispatched_and_resolved_locally() {
+        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { type_text(v, None, "v1") } else { finish(v) }) }, false);
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "Write “hello there” in the document").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        assert_eq!(d.goals.lock().unwrap()[0], "Write v1 in the document");
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Type “hello there”?");
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        let seen = r.app.goal_over().await;
+        assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"] == "Typing “hello there”"), "{seen:?}");
+        let log = r.log.lock().unwrap();
+        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+        assert_eq!(act["value"], "hello there");
+        assert_eq!(act["proposal"], json!({"verb":"type_text","view":1,"value":"v1"}));
+    }
+
+    #[tokio::test]
+    async fn type_text_names_its_target_and_long_text_is_cut_in_the_shelf() {
+        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { type_text(v, Some("e2"), "v1") } else { finish(v) }) }, false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "Write “abcdefghijklmnopqrstuvwxyz0123456789” in the note").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Type “abcdefghijklmnopqrstuvwxyz0123…”?");
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.goal_over().await;
+        let log = r.log.lock().unwrap();
+        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+        assert_eq!(act["proposal"], json!({"verb":"type_text","view":1,"ref":"e2","value":"v1"}));
+        assert_eq!(act["value"], "abcdefghijklmnopqrstuvwxyz0123456789");
+    }
+
+    #[tokio::test]
+    async fn type_text_with_a_ref_not_on_screen_is_refused_before_a_cue() {
+        let d = decider(|_, r| Ok(type_text(view_of(r), Some("e9"), "v1")), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "Write “hi” in the note").await;
+        r.app.goal_over().await;
+        assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn multi_line_text_is_allowed_for_type_text_only() {
+        // Same literal, two verbs: only type_text may carry the newline and tab.
+        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { type_text(v, None, "v1") } else { finish(v) }) }, false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "Write “line one\n\tline two” in the document").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Type “line one  line two”?");
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        r.app.goal_over().await;
+        let log = r.log.lock().unwrap();
+        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+        assert_eq!(act["value"], "line one\n\tline two");
+        drop(log);
+
+        let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "Write “line one\nline two” in the note").await;
+        let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+        assert_eq!(reply.last().unwrap()["message"]["kind"], "steer", "{reply:?}");
+        assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
+    }
+
+    #[test]
+    fn type_text_literal_rules() {
+        use crate::apex_driver::decision::type_text_literal_ok as ok;
+        assert!(ok("a\nb\tc"));
+        assert!(ok(&"x".repeat(4000)));
+        assert!(!ok(&"x".repeat(4001)));
+        assert!(!ok(""));
+        assert!(!ok("a\rb"));
+        assert!(!ok("a\u{1b}b"));
+        assert!(!ok("a\u{2028}b"));
+    }
+
+    #[tokio::test]
+    async fn press_key_needs_no_element_and_says_what_it_presses() {
+        let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { press_key(v, "cmd+t") } else { finish(v) }) }, false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "open a new tab").await;
+        let confirm = r.app.until(is_confirm).await.pop().unwrap();
+        assert_eq!(confirm["message"]["spans"][0]["text"], "Press ⌘T?");
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+        let seen = r.app.goal_over().await;
+        assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"] == "Pressing ⌘T"), "{seen:?}");
+        let log = r.log.lock().unwrap();
+        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+        assert_eq!(act["proposal"], json!({"verb":"press_key","view":1,"keys":"cmd+t"}));
+        assert!(act["value"].is_null());
+    }
+
     #[tokio::test]
     async fn typed_text_stays_in_the_host_and_is_resolved_locally() {
         let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { replace_field(v, "e2", "v1") } else { finish(v) }) }, false);

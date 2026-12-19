@@ -59,8 +59,59 @@ fn act_json(p: &Proposal) -> Option<Value> {
         Verb::Scroll { target, direction, steps } => json!({"verb":"scroll","view":view,"ref":target,
             "direction":match direction { Direction::Up => "up", Direction::Down => "down" },"steps":steps}),
         Verb::ReplaceField { target, value } => json!({"verb":"replace_field","view":view,"ref":target,"value":value}),
+        Verb::TypeText { target: Some(target), value } => json!({"verb":"type_text","view":view,"ref":target,"value":value}),
+        Verb::TypeText { target: None, value } => json!({"verb":"type_text","view":view,"value":value}),
+        Verb::PressKey { keys } => json!({"verb":"press_key","view":view,"keys":keys}),
         _ => return None,
     })
+}
+
+/// `type_text` may carry `\n` and `\t` but no other control character, within 4,000 UTF-16 units.
+pub(super) fn type_text_literal_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.encode_utf16().count() <= apex_core::computer_live::TYPE_TEXT_MAX_UNITS
+        && !v.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{2028}' || c == '\u{2029}')
+}
+
+/// The first ~30 characters for the shelf, on one line, with an ellipsis when cut.
+fn type_preview(v: &str) -> String {
+    let flat: String = v.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = flat.trim();
+    let mut out: String = flat.chars().take(30).collect();
+    if flat.chars().count() > 30 {
+        out.push('…');
+    }
+    out
+}
+
+/// `cmd+shift+n` → `⌘⇧N`; `return` → `Return`. Input already passed `is_key_combo`.
+fn key_label(keys: &str) -> String {
+    let mut out = String::new();
+    for part in keys.split('+') {
+        match part {
+            "cmd" => out.push('⌘'),
+            "shift" => out.push('⇧'),
+            "option" => out.push('⌥'),
+            "ctrl" => out.push('⌃'),
+            "fn" => out.push_str("fn "),
+            "up" => out.push('↑'),
+            "down" => out.push('↓'),
+            "left" => out.push('←'),
+            "right" => out.push('→'),
+            "escape" => out.push_str("Esc"),
+            "forwarddelete" => out.push_str("Forward Delete"),
+            "pageup" => out.push_str("Page Up"),
+            "pagedown" => out.push_str("Page Down"),
+            k => {
+                let mut c = k.chars();
+                if let Some(first) = c.next() {
+                    out.extend(first.to_uppercase());
+                    out.push_str(c.as_str());
+                }
+            }
+        }
+    }
+    out
 }
 
 pub(super) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -320,6 +371,8 @@ fn verb_name(verb: &Verb) -> &'static str {
         Verb::Click { .. } => "click",
         Verb::Scroll { .. } => "scroll",
         Verb::ReplaceField { .. } => "replace_field",
+        Verb::TypeText { .. } => "type_text",
+        Verb::PressKey { .. } => "press_key",
         Verb::Wait { .. } => "wait",
         Verb::Ask { .. } => "ask",
         Verb::Finish { .. } => "finish",
@@ -337,6 +390,8 @@ fn verb_facts(verb: &Verb, o: &Observation) -> (&'static str, Option<String>, Op
         Verb::Click { target } => ("click", Some(target)),
         Verb::Scroll { target, .. } => ("scroll", Some(target)),
         Verb::ReplaceField { target, .. } => ("replace_field", Some(target)),
+        Verb::TypeText { target, .. } => ("type_text", target.as_ref()),
+        Verb::PressKey { .. } => ("press_key", None),
         Verb::Wait { .. } => ("wait", None),
         Verb::Ask { .. } => ("ask", None),
         Verb::Finish { .. } => ("finish", None),
@@ -595,27 +650,45 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let ask = label(&observation, target).map_or("Type into this field?".into(), |l| format!("Type into “{l}”?"));
                 ("Typing into the field".into(), ask, Some(literal.clone()))
             }
+            Verb::TypeText { value, .. } => {
+                // Multi-line text is allowed here only: \n (Return) and \t (Tab), nothing else.
+                let literal = handles.get(value).filter(|v| type_text_literal_ok(v));
+                let Some(literal) = literal else {
+                    return run.end(gen, "steer", "bad_literal", "That text can't be typed — keep it to plain text under 4,000 characters");
+                };
+                let preview = type_preview(literal);
+                (format!("Typing “{preview}”"), format!("Type “{preview}”?"), Some(literal.clone()))
+            }
+            Verb::PressKey { keys } => {
+                let label = key_label(keys);
+                (format!("Pressing {label}"), format!("Press {label}?"), None)
+            }
         };
 
         // Write verbs only. Preview level (or supervised switched off) never acts.
-        let target = match &proposal.verb {
-            Verb::Click { target } | Verb::Scroll { target, .. } | Verb::ReplaceField { target, .. } => target,
+        // `PressKey` and an untargeted `TypeText` act on whatever has keyboard focus: no element to look up.
+        let target: Option<&String> = match &proposal.verb {
+            Verb::Click { target } | Verb::Scroll { target, .. } | Verb::ReplaceField { target, .. } => Some(target),
+            Verb::TypeText { target, .. } => target.as_ref(),
+            Verb::PressKey { .. } => None,
             _ => return None,
         };
         let supervised = (run.deps.caps)().supervised && level == Level::Supervised;
         if !supervised {
             return run.end(gen, "warn", "needs_supervised", "I can show you where, but clicking needs supervised mode");
         }
-        let Some(element) = find_element(&observation, target) else {
-            return run.end(gen, "warn", "element_missing", "I couldn't find that on screen");
-        };
-        if !element.enabled {
-            let what = match &proposal.verb {
-                Verb::Click { .. } => "click",
-                Verb::Scroll { .. } => "scroll",
-                _ => "type into",
+        if let Some(target) = target {
+            let Some(element) = find_element(&observation, target) else {
+                return run.end(gen, "warn", "element_missing", "I couldn't find that on screen");
             };
-            return run.end(gen, "steer", "element_disabled", &disabled_sentence(plain_label(&element.label), what));
+            if !element.enabled {
+                let what = match &proposal.verb {
+                    Verb::Click { .. } => "click",
+                    Verb::Scroll { .. } => "scroll",
+                    _ => "type into",
+                };
+                return run.end(gen, "steer", "element_disabled", &disabled_sentence(plain_label(&element.label), what));
+            }
         }
         if !run.core.lock().unwrap().budget_left() {
             run.alive(gen)?;

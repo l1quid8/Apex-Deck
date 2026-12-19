@@ -24,6 +24,10 @@ public struct LiveProposal: Equatable {
     case click(ref: String)
     case scroll(ref: String, direction: String, steps: Int)
     case replaceField(ref: String, value: String)
+    /// Insert text at the caret without replacing anything. `ref` (optional) is focused first.
+    case typeText(ref: String?, value: String)
+    /// A key or shortcut; `keys` always passes `LiveKeys.isCombo`.
+    case pressKey(keys: String)
     case wait(predicate: String, ref: String?, seconds: Int)
     case ask(reason: String, candidates: [String])
     case finish(refs: [String])
@@ -72,6 +76,8 @@ public struct LiveProposal: Equatable {
     case "click": (required, optional) = (["ref"], [])
     case "scroll": (required, optional) = (["ref", "direction", "steps"], [])
     case "replace_field": (required, optional) = (["ref", "value"], [])
+    case "type_text": (required, optional) = (["value"], ["ref"])
+    case "press_key": (required, optional) = (["keys"], [])
     case "wait": (required, optional) = (["predicate", "seconds"], ["ref"])
     case "ask": (required, optional) = (["reason", "candidates"], [])
     case "finish": (required, optional) = (["refs"], [])
@@ -136,6 +142,12 @@ public struct LiveProposal: Equatable {
     case "replace_field":
       guard case .string(let h) = dict["value"]!, isValueHandle(h) else { throw LiveProposalError("bad_value") }
       v = .replaceField(ref: try ref("ref"), value: h)
+    case "type_text":
+      guard case .string(let h) = dict["value"]!, isValueHandle(h) else { throw LiveProposalError("bad_value") }
+      v = .typeText(ref: dict["ref"] == nil ? nil : try ref("ref"), value: h)
+    case "press_key":
+      guard case .string(let k) = dict["keys"]!, LiveKeys.isCombo(k) else { throw LiveProposalError("bad_value") }
+      v = .pressKey(keys: k)
     case "wait":
       let p = try oneOf("predicate", ["window_changed", "element_appears", "element_enabled", "value_changed"])
       let r: String? = dict["ref"] == nil ? nil : try ref("ref")
@@ -175,6 +187,44 @@ public struct LiveProposal: Equatable {
     #"\b[XY]\s?\d"#, #"\b[xy]\s*="#, #"#[0-9A-Fa-f]{3,8}\b"#,
     #"\b\d+(?:\.\d+)?\s?(?:%|deg\b)"#, #"\b\d+\.\d+\b"#, #"\b[0-9a-f]{8,}\b"#,
   ].map { try! NSRegularExpression(pattern: $0) }
+}
+
+/// The fixed key vocabulary of `press_key` (Rust twin: `apex_core::computer_live::is_key_combo`).
+/// Lowercase, `+`-joined, modifiers first, no repeats; quit and force-quit are never allowed.
+public enum LiveKeys {
+  public static let modifiers = ["cmd", "shift", "option", "ctrl", "fn"]
+  /// Wire name -> the name `Policy.key` (the UCU `press_key` vocabulary) understands.
+  static let names: [String: String] = [
+    "return": "Return", "tab": "Tab", "escape": "Escape", "space": "Space", "delete": "Backspace",
+    "forwarddelete": "Delete", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "home": "Home",
+    "end": "End", "pageup": "PageUp", "pagedown": "PageDown", "minus": "Minus", "equal": "Equal",
+    "leftbracket": "LeftBracket", "rightbracket": "RightBracket", "backslash": "Backslash",
+    "semicolon": "Semicolon", "quote": "Quote", "comma": "Comma", "period": "Period", "slash": "Slash",
+    "grave": "Grave", "f1": "F1", "f2": "F2", "f3": "F3", "f4": "F4", "f5": "F5", "f6": "F6", "f7": "F7",
+    "f8": "F8", "f9": "F9", "f10": "F10", "f11": "F11", "f12": "F12",
+  ]
+  private static let modifierNames = ["cmd": "Cmd", "shift": "Shift", "option": "Alt", "ctrl": "Control", "fn": "Fn"]
+
+  /// The UCU key name (`Cmd-Shift-N`) for a valid combo, nil for anything else.
+  public static func ucuName(_ keys: String) -> String? {
+    let parts = keys.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
+    guard let key = parts.last, parts.count <= modifiers.count + 1, parts.dropLast().count == Set(parts.dropLast()).count else { return nil }
+    var out = [String]()
+    for m in parts.dropLast() {
+      guard let name = modifierNames[m] else { return nil }
+      out.append(name)
+    }
+    if let name = names[key] {
+      out.append(name)
+    } else if key.utf8.count == 1, let c = key.utf8.first, (0x61...0x7A).contains(c) || (0x30...0x39).contains(c) {
+      out.append(key.uppercased())
+    } else { return nil }
+    let mods = Set(parts.dropLast())
+    if key == "q" && mods.contains("cmd") { return nil }
+    if key == "escape" && mods.contains("cmd") && mods.contains("option") { return nil }
+    return out.joined(separator: "-")
+  }
+  public static func isCombo(_ keys: String) -> Bool { ucuName(keys) != nil }
 }
 
 /// Minimal strict JSON reader: objects keep order and reject duplicate keys (after unescaping),
