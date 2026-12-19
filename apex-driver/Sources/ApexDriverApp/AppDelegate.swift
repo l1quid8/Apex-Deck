@@ -26,6 +26,70 @@ struct FocusMemory<App: Equatable> {
     }
 }
 
+/// Builds the Driver row and its agent submenu so saved agents do not crowd the
+/// top-level status menu.
+@MainActor
+enum DriverAgentMenu {
+    static func title(activeName: String?, isLive: Bool, paused: Bool) -> String {
+        var title = "Driver"
+        if let activeName, !activeName.isEmpty { title += ": \(activeName)" }
+        if isLive && !paused { title += " (Pause to switch)" }
+        return title
+    }
+
+    static func makeSubmenu(
+        agents: [DriverAgent],
+        activeID: String?,
+        busyTesting: Bool,
+        target: AnyObject,
+        chooseAction: Selector,
+        testAction: Selector
+    ) -> NSMenu? {
+        guard !agents.isEmpty else { return nil }
+        let submenu = NSMenu(title: "Driver")
+        for agent in agents {
+            let item: NSMenuItem
+            switch AgentSelectionPolicy.menuState(for: agent) {
+            case .appBased:
+                item = NSMenuItem(
+                    title: "\(agent.name) — Can’t drive · app-based agent",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                item.isEnabled = false
+            case .missingKey:
+                item = NSMenuItem(
+                    title: "\(agent.name) — \(agent.model) · Add API key in Deck",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                item.isEnabled = false
+            case .needsTest:
+                item = NSMenuItem(
+                    title: "\(agent.name) — \(agent.model) · Test to drive…",
+                    action: busyTesting ? nil : testAction,
+                    keyEquivalent: ""
+                )
+                item.target = busyTesting ? nil : target
+                item.isEnabled = !busyTesting
+                item.representedObject = agent.id
+            case .drivable:
+                item = NSMenuItem(
+                    title: "\(agent.name) — \(agent.model) · \(agent.badgeText)",
+                    action: chooseAction,
+                    keyEquivalent: ""
+                )
+                item.target = target
+                item.state = (activeID == agent.id) ? .on : .off
+                item.representedObject = agent.id
+            }
+            item.image = AgentAvatarRenderer.menuItemImage(seed: agent.seed, color: agent.color)
+            submenu.addItem(item)
+        }
+        return submenu
+    }
+}
+
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let controller = IslandController()
@@ -305,50 +369,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        if !controller.agents.isEmpty {
-            let headerTitle = (controller.isLive && !controller.paused) ? "Driver (Pause to switch)" : "Driver"
-            let header = menu.addItem(withTitle: headerTitle, action: nil, keyEquivalent: "")
-            header.isEnabled = false
-            let activeID = controller.activeAgent?.id
-            for agent in controller.agents {
-                let agentItem: NSMenuItem
-                switch AgentSelectionPolicy.menuState(for: agent) {
-                case .appBased:
-                    agentItem = menu.addItem(
-                        withTitle: "\(agent.name) — Can’t drive · app-based agent",
-                        action: nil,
-                        keyEquivalent: ""
-                    )
-                    agentItem.isEnabled = false
-                case .missingKey:
-                    agentItem = menu.addItem(
-                        withTitle: "\(agent.name) — \(agent.model) · Add API key in Deck",
-                        action: nil,
-                        keyEquivalent: ""
-                    )
-                    agentItem.isEnabled = false
-                case .needsTest:
-                    let busyTesting = controller.qualifyingTargetID != nil
-                    agentItem = menu.addItem(
-                        withTitle: "\(agent.name) — \(agent.model) · Test to drive…",
-                        action: busyTesting ? nil : #selector(chooseUntestedAgent(_:)),
-                        keyEquivalent: ""
-                    )
-                    agentItem.target = busyTesting ? nil : self
-                    agentItem.isEnabled = !busyTesting
-                    agentItem.representedObject = agent.id
-                case .drivable:
-                    agentItem = menu.addItem(
-                        withTitle: "\(agent.name) — \(agent.model) · \(agent.badgeText)",
-                        action: #selector(chooseAgent(_:)),
-                        keyEquivalent: ""
-                    )
-                    agentItem.target = self
-                    agentItem.state = (activeID == agent.id) ? .on : .off
-                    agentItem.representedObject = agent.id
-                }
-                agentItem.image = AgentAvatarRenderer.menuItemImage(seed: agent.seed, color: agent.color)
-            }
+        if let agentMenu = DriverAgentMenu.makeSubmenu(
+            agents: controller.agents,
+            activeID: controller.activeAgent?.id,
+            busyTesting: controller.qualifyingTargetID != nil,
+            target: self,
+            chooseAction: #selector(chooseAgent(_:)),
+            testAction: #selector(chooseUntestedAgent(_:))
+        ) {
+            let header = NSMenuItem(
+                title: DriverAgentMenu.title(
+                    activeName: controller.activeAgent?.name,
+                    isLive: controller.isLive,
+                    paused: controller.paused
+                ),
+                action: nil,
+                keyEquivalent: ""
+            )
+            header.submenu = agentMenu
+            menu.addItem(header)
             menu.addItem(.separator())
         }
         menu.addItem(withTitle: "Open ApexDriver", action: #selector(invoke), keyEquivalent: "").target = self

@@ -434,6 +434,94 @@ struct AgentSelectionPolicyTests {
     }
 }
 
+// MARK: - Collapsible Driver menu
+
+@MainActor
+struct DriverAgentMenuTests {
+    private final class MenuTarget: NSObject {
+        @objc func choose(_ sender: NSMenuItem) {}
+        @objc func test(_ sender: NSMenuItem) {}
+    }
+
+    private let appBased = DriverAgent(
+        id: "negron", name: "Negron", model: "claude-sonnet",
+        seed: "n", color: "#a78bfa", fullAccess: true,
+        profileID: nil, level: "none", qualifiable: false
+    )
+    private let missingKey = DriverAgent(
+        id: "nokey", name: "No Key", model: "gpt-4o",
+        seed: "k", color: "#f59e0b", fullAccess: false,
+        profileID: "prof-nokey", level: "none", qualifiable: false
+    )
+    private let needsTest = DriverAgent(
+        id: "untested", name: "Untested", model: "gemini-pro",
+        seed: "u", color: "#60a5fa", fullAccess: true,
+        profileID: "prof-untested", level: "none", qualifiable: true
+    )
+    private let drivable = DriverAgent(
+        id: "full", name: "Full", model: "gpt-4o",
+        seed: "f", color: "#2dd4bf", fullAccess: true,
+        profileID: "prof-full", level: "supervised", qualifiable: true
+    )
+
+    @Test func agentsAreCollapsedIntoOneSubmenu() throws {
+        let target = MenuTarget()
+        let submenu = try #require(DriverAgentMenu.makeSubmenu(
+            agents: [appBased, missingKey, needsTest, drivable],
+            activeID: "full",
+            busyTesting: false,
+            target: target,
+            chooseAction: #selector(MenuTarget.choose(_:)),
+            testAction: #selector(MenuTarget.test(_:))
+        ))
+        #expect(submenu.items.count == 4)
+
+        let appBasedItem = submenu.items[0]
+        #expect(!appBasedItem.isEnabled && appBasedItem.action == nil)
+        let missingKeyItem = submenu.items[1]
+        #expect(!missingKeyItem.isEnabled && missingKeyItem.action == nil)
+        let needsTestItem = submenu.items[2]
+        #expect(needsTestItem.isEnabled)
+        #expect(needsTestItem.representedObject as? String == "untested")
+        #expect(needsTestItem.action == #selector(MenuTarget.test(_:)))
+        let drivableItem = submenu.items[3]
+        #expect(drivableItem.isEnabled)
+        #expect(drivableItem.state == .on)
+        #expect(drivableItem.representedObject as? String == "full")
+        #expect(drivableItem.action == #selector(MenuTarget.choose(_:)))
+    }
+
+    @Test func busyTestingDisablesUntestedAgentAndEmptyListHasNoSubmenu() throws {
+        let target = MenuTarget()
+        let submenu = try #require(DriverAgentMenu.makeSubmenu(
+            agents: [needsTest],
+            activeID: nil,
+            busyTesting: true,
+            target: target,
+            chooseAction: #selector(MenuTarget.choose(_:)),
+            testAction: #selector(MenuTarget.test(_:))
+        ))
+        #expect(submenu.items.count == 1)
+        #expect(!submenu.items[0].isEnabled)
+        #expect(submenu.items[0].action == nil)
+        #expect(DriverAgentMenu.makeSubmenu(
+            agents: [],
+            activeID: nil,
+            busyTesting: false,
+            target: target,
+            chooseAction: #selector(MenuTarget.choose(_:)),
+            testAction: #selector(MenuTarget.test(_:))
+        ) == nil)
+    }
+
+    @Test func titleShowsActiveAgentAndPauseHint() {
+        #expect(DriverAgentMenu.title(activeName: nil, isLive: false, paused: false) == "Driver")
+        #expect(DriverAgentMenu.title(activeName: "Full", isLive: false, paused: false) == "Driver: Full")
+        #expect(DriverAgentMenu.title(activeName: "Full", isLive: true, paused: false) == "Driver: Full (Pause to switch)")
+        #expect(DriverAgentMenu.title(activeName: "Full", isLive: true, paused: true) == "Driver: Full")
+    }
+}
+
 // MARK: - 4. IslandModel (No Default Second Row & Auto-Consent)
 
 struct IslandModelAgentPickerTests {
