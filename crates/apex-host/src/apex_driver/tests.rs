@@ -1332,7 +1332,7 @@ mod live {
         use apex_core::computer_live::Direction;
         for (mode, allowed) in [
             ("button", false), ("disabled", false), ("duplicate", false), ("missing", false),
-            ("editor", false), ("reused", false), ("AXScrollArea", true), ("AXList", true),
+            ("editor", false), ("reused", false), ("empty", false), ("AXScrollArea", true), ("AXList", true),
             ("AXTable", true), ("AXOutline", true),
         ] {
             let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
@@ -1348,6 +1348,7 @@ mod live {
                         }
                         "disabled" => item["enabled"] = json!(false),
                         "editor" => item["role"] = json!("AXTextArea"),
+                        "empty" => item["frame"] = json!([1, 1, 0, 5]),
                         "missing" => item["ref"] = json!("e29"),
                         "duplicate" => result["elements"][1]["ref"] = json!("e28"),
                         _ => item["role"] = json!(mode),
@@ -1367,6 +1368,35 @@ mod live {
             assert_eq!(r.count("driver/act"), usize::from(allowed || mode == "reused"), "{mode}");
             assert_eq!(last_text(&done) == "All done", allowed, "{mode}");
         }
+    }
+
+    #[tokio::test]
+    async fn latest_message_keeps_the_chosen_list_when_other_lists_are_visible() {
+        use apex_core::computer_live::Direction;
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            let mut result = conversation_reply(m, p)?;
+            if m == "driver/observe" {
+                let sidebar = &mut result["elements"][1];
+                sidebar["role"] = json!("AXList");
+                sidebar["label"] = json!("Rooms");
+                result["elements"].as_array_mut().unwrap().reverse();
+            }
+            Some(result)
+        });
+        let d = decider(|n, r| {
+            let v = view_of(r);
+            assert!(r.goal.contains("using the ref") && r.goal.contains("Never use coordinates"));
+            if n > 0 { return Ok(finish(v)); }
+            Ok(prop(v, Verb::Scroll { target: "e1".into(), direction: Direction::Down, steps: 5 }))
+        }, false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "Scroll to the latest message").await;
+        assert_eq!(last_text(&r.app.goal_over().await), "All done");
+        assert_eq!(r.count("driver/act"), 1);
+        let log = r.log.lock().unwrap();
+        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+        assert_eq!(act["proposal"], json!({"verb":"scroll","view":1,"ref":"e1","direction":"down","steps":5}));
     }
 
     #[tokio::test]

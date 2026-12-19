@@ -743,7 +743,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 (Some(progress::Search::Edit { field, .. }), _) =>
                     format!("{goal_text}. First use replace_field on the search field {field} with value v1. No other action yet."),
                 (_, Some(step)) => step.prompt(&goal_text),
-                _ if scrolling => format!("{goal_text}. Scroll down in the active conversation with steps 5 until the newest message is visible, then finish. Only use scroll or finish. Omit notes."),
+                _ if scrolling => format!("{goal_text}. If the newest message is visible, finish. Otherwise scroll down 5 steps using the ref of the active conversation's scrollable list. Never use coordinates. If you cannot identify that list, ask. Omit notes."),
                 _ => progress::draft_goal(goal_text, direct_target.map(String::as_str).filter(|_| then.is_none()), cursor_only),
             };
             let decided = run.deps.decider.decide(
@@ -801,7 +801,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if selection.as_ref().is_some_and(|step| !step.permits(&observation, &proposal.verb)) {
             return run.end(gen, "steer", "selection_mismatch", "I couldn't confirm that action");
         }
-        if scrolling && !progress::scroll_step(&proposal, &observation) {
+        if scrolling && !progress::scroll_step(&proposal.verb, &observation) {
             return run.end(gen, "steer", "scroll_mismatch", "I couldn't confirm where to scroll");
         }
         if search.as_ref().is_some_and(|step| !step.permits(&proposal.verb))

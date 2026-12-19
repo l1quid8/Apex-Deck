@@ -353,6 +353,62 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertTrue(LiveHelperBackend.settled(Refusal("cancelled_or_stopped"), sent: false, acting: true) is Refusal)
   }
 
+  func testScrollOwnerIsTheNearestContainerNotJustAnyAncestor() throws {
+    // A wheel over a text row belongs to the list containing it. A nested
+    // list or an interactive child could consume the wheel itself.
+    for role in ["AXScrollArea", "AXList", "AXTable", "AXOutline"] {
+      var roles = [0: "AXStaticText", 1: "AXRow", 2: role, 3: role]
+      func check(_ hit: Int?) throws {
+        try LiveHelperBackend.checkScrollOwner(2, expectedRole: role, hit: hit,
+          role: { roles[$0] }, parent: { $0 + 1 }, same: ==, checkOpen: {})
+      }
+      try check(2)
+      try check(0)
+      XCTAssertThrowsError(try check(nil))
+      XCTAssertThrowsError(try check(3))
+      for blocker in ["AXScrollArea", "AXList", "AXTable", "AXOutline", "AXScrollBar", "AXTextArea",
+                      "AXButton", "AXSlider", "AXSecureTextField", "AXWebArea", "AXWindow", ""] {
+        roles[1] = blocker
+        XCTAssertThrowsError(try check(0), blocker)
+      }
+      roles[1] = nil
+      XCTAssertThrowsError(try check(0))
+      roles[2] = "AXGroup"
+      XCTAssertThrowsError(try check(2))
+    }
+  }
+
+  func testScrollStopsOnChangedOwnerOrTakeoverBetweenWheelEvents() throws {
+    var owner = 1, stopped = false, wheels = 0
+    func open() throws { if stopped { throw LiveNotDelivered(code: "fence_closed") } }
+    func wheel(stopDuringRead: Bool = false) throws {
+      try LiveHelperBackend.checkScrollOwner(1, expectedRole: "AXList", hit: 0,
+        role: { node in
+          if node == 0 { return "AXCell" }
+          if stopDuringRead { stopped = true }
+          return "AXList"
+        }, parent: { _ in owner }, same: ==, checkOpen: open)
+      wheels += 1
+    }
+    owner = 2
+    XCTAssertThrowsError(try wheel())
+    XCTAssertEqual(wheels, 0)
+    owner = 1
+    try wheel()
+    owner = 2
+    XCTAssertThrowsError(try wheel())
+    owner = 1
+    XCTAssertThrowsError(try wheel(stopDuringRead: true)) { XCTAssertEqual(($0 as? LiveNotDelivered)?.code, "fence_closed") }
+    XCTAssertEqual(wheels, 1)
+  }
+
+  func testBrokenScrollParentChainIsBounded() {
+    var reads = 0
+    XCTAssertThrowsError(try LiveHelperBackend.checkScrollOwner(1, expectedRole: "AXList", hit: 0,
+      role: { _ in reads += 1; return "AXGroup" }, parent: { $0 }, same: ==, checkOpen: {}))
+    XCTAssertEqual(reads, 8)
+  }
+
   /// Review of 86083a27: `goingOut` read the front app after its last Stop check, so a Stop landing during that read
   /// let the input through. Nothing goes out unless Stop is checked again after the front read.
   func testAStopDuringTheFrontAppReadStillStopsTheInput() {

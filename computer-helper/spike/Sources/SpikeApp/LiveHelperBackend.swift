@@ -479,6 +479,29 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   // MARK: revalidate
 
+  private static let scrollRoles: Set<String> = ["AXScrollArea", "AXList", "AXTable", "AXOutline"]
+
+  /// A wheel can be consumed by a nested scroller even when the original
+  /// list is still an ancestor. Stop at the first scrollable owner.
+  static func checkScrollOwner<Node>(_ expected: Node, expectedRole: String, hit: Node?,
+    role: (Node) -> String?, parent: (Node) -> Node?, same: (Node, Node) -> Bool,
+    checkOpen: () throws -> Void) throws {
+    var candidate = hit
+    for _ in 0..<8 {
+      try checkOpen()
+      guard let node = candidate, let current = role(node), !current.isEmpty else { break }
+      if scrollRoles.contains(current) {
+        guard current == expectedRole, same(node, expected) else { break }
+        try checkOpen()
+        return
+      }
+      if same(node, expected) || LiveObservationBuilder.actionableRoles.contains(current)
+        || ["AXSecureTextField", "AXScrollBar", "AXWebArea", "AXWindow"].contains(current) { break }
+      candidate = parent(node)
+    }
+    throw LiveNotDelivered(code: "target_changed")
+  }
+
   /// The element under `point` is `entry` or one of its descendants (a button's label, a row's cell).
   private func hit(_ point: CGPoint, is entry: AXUIElement, pid: pid_t) -> Bool {
     var found: AXUIElement?
@@ -572,6 +595,25 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     func stillOpen() throws {
       try guardOpen()
       try latch.check(id)
+      // The hover or a previous wheel event may have put a different list
+      // under the pointer. Check before moving and again before every wheel.
+      if case .scroll = act, let entry, Self.scrollRoles.contains(entry.role) {
+        var hit: AXUIElement?
+        let root = AXUIElementCreateApplication(t.app.processIdentifier)
+        guard let frame = rect(entry.handle), Self.near(frame, entry.frame),
+          (attr(entry.handle, kAXEnabledAttribute) as? Bool) != false,
+          AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success
+        else { throw LiveNotDelivered(code: "target_changed") }
+        try Self.checkScrollOwner(entry.handle, expectedRole: entry.role, hit: hit,
+          role: { string($0, kAXRoleAttribute) }, parent: { element($0, kAXParentAttribute) },
+          same: { CFEqual($0, $1) }, checkOpen: { try guardOpen(); try self.latch.check(id) })
+        if delivery == .foreground, NSWorkspace.shared.frontmostApplication?.processIdentifier != t.app.processIdentifier {
+          throw LiveNotDelivered(code: "target_changed")
+        }
+        try guardOpen()
+        try latch.check(id)
+        return
+      }
       // Input calls this again after the hover delay, immediately before each
       // down event. A hover may have changed the query or covered the button.
       guard let pair = searchBinding, case .click(let ref) = act, pair.button == ref else { return }
