@@ -26,7 +26,7 @@ pub(super) enum Phase {
 #[derive(Debug, PartialEq)]
 pub(super) enum Effect {
     Consent,
-    Goal { text: String },
+    Goal { text: String, app: Option<TargetHint> },
     Onset,
     /// pause or mute: same fences as onset, plus a phase event for pause.
     Interrupt,
@@ -35,6 +35,14 @@ pub(super) enum Effect {
     Dial { view: u64, target: String, op: String, value: Option<f64> },
     Rects(Vec<[i64; 4]>),
     VoiceToken(String),
+}
+
+/// The app the person was in when they pressed Option+Space. Each goal asks the helper to bind it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TargetHint {
+    pub pid: u32,
+    pub bundle: String,
+    pub window: Option<u32>,
 }
 
 pub(super) struct Cue {
@@ -185,6 +193,8 @@ pub(super) struct Core {
     pub rects: Vec<[i64; 4]>,
     pub profile: Option<String>,
     pub voice: String,
+    /// Why the last target bind failed (a code), so the goal can say what went wrong.
+    pub target_failure: Option<String>,
     /// How long a cue waits for ⌘↵ (a field so tests can shorten it).
     pub cue_window: Duration,
 }
@@ -205,6 +215,7 @@ impl Core {
             rects: Vec::new(),
             profile: None,
             voice: "off".into(),
+            target_failure: None,
             cue_window: CUE_WINDOW,
         }
     }
@@ -294,7 +305,15 @@ impl Preview {
             }
             (Paused | Ready, "unmute") => self.muted = false,
             (Ready, "text" | "goal") => {
-                effect = Some(Effect::Goal { text: request.text? });
+                let app = match (request.app_pid, request.app_bundle) {
+                    (Some(pid), Some(bundle)) => Some(TargetHint {
+                        pid: u32::try_from(pid).ok()?,
+                        bundle,
+                        window: request.app_window.map(|w| u32::try_from(w).ok()).unwrap_or(None),
+                    }),
+                    _ => None,
+                };
+                effect = Some(Effect::Goal { text: request.text?, app });
             }
             (Paused | Ready, "onset") => effect = Some(Effect::Onset),
             (Ready, "continue") => effect = Some(Effect::Continue),
@@ -427,7 +446,7 @@ mod tests {
         assert_eq!(s.core.lock().unwrap().voice, "local");
         let g = goal(&s, "make it warmer", true);
         assert_eq!(s.advance(g), Some("ready"));
-        assert_eq!(s.effect.take(), Some(Effect::Goal { text: "make it warmer".into() }));
+        assert_eq!(s.effect.take(), Some(Effect::Goal { text: "make it warmer".into(), app: None }));
         let mut onset = cmd(&s, "onset");
         onset.epoch = Some(2);
         onset.utterance = Some(1);

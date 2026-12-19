@@ -78,6 +78,10 @@ final class RuntimeSession: @unchecked Sendable {
         var profile: String?
         var voice: String?
         var route: String?
+        // The app the person was in at Option+Space (goal only): pid, bundle id, front window number.
+        var app_pid: UInt64?
+        var app_bundle: String?
+        var app_window: UInt64?
     }
 
     /// Consent options (C3 `consent.profile` / `consent.voice`). Set before `.consent`.
@@ -105,9 +109,14 @@ final class RuntimeSession: @unchecked Sendable {
     private var service: RuntimeSocket?
     private var fence: (socket: RuntimeSocket, frame: Data)?
 
+    /// Where each goal learns which app the person was in. Tests inject their own.
+    private let targetHint: @Sendable () -> TargetMemory.Snapshot?
+
     init(connections: InstalledRuntime.Connections = .installed,
+         targetHint: @escaping @Sendable () -> TargetMemory.Snapshot? = { TargetMemory.current },
          onEvent: @escaping @Sendable (RuntimeEvent) -> Void = { _ in },
          onLoss: @escaping @Sendable () -> Void) {
+        self.targetHint = targetHint
         self.connections = connections
         self.onEvent = onEvent
         self.onLoss = onLoss
@@ -288,7 +297,13 @@ final class RuntimeSession: @unchecked Sendable {
                   (source == .speech) == (utterance != nil && epoch != nil),
                   source == .speech || (utterance == nil && epoch == nil) else { throw Failure.invalidInput }
             op = "goal"; expected = .ready
-            extra = { $0.text = value; $0.source = source.rawValue; $0.utterance = utterance; $0.epoch = epoch }
+            let app = targetHint()
+            extra = {
+                $0.text = value; $0.source = source.rawValue; $0.utterance = utterance; $0.epoch = epoch
+                if let app {
+                    $0.app_pid = UInt64(app.pid); $0.app_bundle = app.bundle; $0.app_window = app.window.map(UInt64.init)
+                }
+            }
         case (.ready, .onset(let epoch, let utterance)):
             op = "onset"; expected = .ready
             extra = { $0.epoch = epoch; $0.utterance = utterance }

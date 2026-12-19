@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// Reads the bound window's AX tree (read-only, bounded) and builds the §3.2 projection.
 /// The only SpikeApp piece of h4; every decision lives in SpikeCore and is tested there.
 final class LiveProjector {
-  static let maxDepth = 14, maxNodes = 4000, maxJPEGBytes = 1_500_000
+  static let maxDepth = 24, maxNodes = 8000, maxJPEGBytes = 1_500_000
   static let longEdge = 1280.0
 
   // The two AppKit practice tables have no headers or non-row children.
@@ -22,7 +22,7 @@ final class LiveProjector {
   }
 
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
-  func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.0) -> Read {
+  func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5) -> Read {
     var nodes: [LiveNode<AXUIElement>] = []
     var visited = 0
     let key = "axDeadline"
@@ -31,10 +31,16 @@ final class LiveProjector {
     dict[key] = ProcessInfo.processInfo.systemUptime + budget
     defer { if let previous { dict[key] = previous } else { dict.removeObject(forKey: key) } }
 
-    func walk(_ e: AXUIElement, depth: Int) {
+    // The app's focused element, so it survives the cap even if it sits deep in the tree.
+    var pid: pid_t = 0
+    AXUIElementGetPid(window, &pid)
+    let focusedElement = pid > 0 ? element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) : nil
+
+    func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone) {
       guard depth <= Self.maxDepth, visited < Self.maxNodes else { return }
       visited += 1
       let role = string(e, kAXRoleAttribute) ?? ""
+      let zone = Self.zone(role: role, inherited: inherited, element: e)
       if depth > 0, LiveObservationBuilder.allowedRoles.contains(role) || role == "AXSecureTextField",
         let f = rect(e), f.intersects(frame) {
         let value = Self.valueText(e)
@@ -42,19 +48,35 @@ final class LiveProjector {
           ?? string(e, kAXDescriptionAttribute) ?? ""
         let enabled = (attr(e, kAXEnabledAttribute) as? Bool) ?? true
         nodes.append(LiveNode(role: role, subrole: string(e, kAXSubroleAttribute) ?? "", label: label,
-                              value: value, enabled: enabled, frame: f, actions: actions(e), handle: e))
+                              value: value, enabled: enabled, frame: f, actions: actions(e), handle: e,
+                              zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false))
       }
       let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
-      for kid in (attr(e, children) as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1) }
+      for kid in (attr(e, children) as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1, zone: zone) }
     }
-    walk(window, depth: 0)
+    walk(window, depth: 0, zone: .body)
+    // At most `maxElements`, most useful first (focus, sheets, toolbar, sidebar, enabled controls), in reading order.
+    nodes = LiveObservationBuilder.prioritize(nodes)
 
-    let projected = nodes.filter { LiveObservationBuilder.allowedRoles.contains($0.role == "AXSecureTextField" ? "AXTextField" : $0.role) }
-      .prefix(LiveObservationBuilder.maxElements)
+    let projected = nodes
       .map { (handle: $0.handle, role: $0.role == "AXSecureTextField" ? "AXTextField" : $0.role) }
     let ax = LiveAXRead(windowID: windowID, frame: rect(window) ?? frame, elements: Array(projected),
                         childSurfaces: Self.childSurfaces(window))
     return Read(nodes: nodes, ax: ax)
+  }
+
+  /// Which region of the window `e` starts, so its descendants rank accordingly. A sheet stays a sheet.
+  static func zone(role: String, inherited: LiveZone, element e: AXUIElement) -> LiveZone {
+    if inherited == .sheet { return .sheet }
+    switch role {
+    case "AXSheet", "AXDrawer", "AXPopover": return .sheet
+    case "AXToolbar": return .toolbar
+    case "AXOutline", "AXList", "AXScrollArea", "AXSplitGroup", "AXGroup":
+      let sub = string(e, kAXSubroleAttribute) ?? ""
+      if sub == "AXSourceList" || sub == "AXSidebar" { return .sidebar }
+    default: break
+    }
+    return inherited
   }
 
   /// Sheets and other child windows attached to the window (a new one ⇒ `modal_inserted`).

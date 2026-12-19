@@ -452,7 +452,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         run.alive(gen)?;
         run.deps.activity.log("target_wait", json!({"bound":bound,"step":step}));
         if !bound {
-            return run.end(gen, "warn", "no_target", "I couldn't find an app to work in");
+            let why = run.core.lock().unwrap().target_failure.clone();
+            return match why.as_deref() {
+                Some("target_refused") => run.end(gen, "warn", "no_target", "I can't work in that app"),
+                Some("target_gone") => run.end(gen, "warn", "no_target", "The app you were in has no window I can use"),
+                _ => run.end(gen, "warn", "no_target", "I couldn't find an app to work in"),
+            };
         }
         ensure_cue_clear(&run.rpc, &run.core).await;
         run.alive(gen)?;

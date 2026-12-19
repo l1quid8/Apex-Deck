@@ -13,9 +13,10 @@ enum LiveTargetChoice {
     let frame: CGRect
   }
 
-  /// OS authorization / security surfaces: never a Live target.
+  /// OS authorization / security surfaces: never a Live target. System Settings is deliberately NOT
+  /// here: the owner gave ApexDriver full access to it.
   static let securityBundles: Set<String> = [
-    "com.apple.securityagent", "com.apple.loginwindow", "com.apple.systempreferences",
+    "com.apple.securityagent", "com.apple.loginwindow",
     "com.apple.keychainaccess", "com.apple.passwords", "com.apple.usernotificationcenter",
   ]
 
@@ -33,6 +34,19 @@ enum LiveTargetChoice {
     guard let bundle, Policy.target(bundle) else { return false }
     let lower = bundle.lowercased()
     return !lower.hasPrefix("dev.apexdeck.") && !securityBundles.contains(lower)
+  }
+
+  /// The window of the app the person was in when they pressed Option+Space. `rows` are front to back.
+  /// Fails closed: the live owner of `hint.pid` must still carry `hint.bundle` and be allowed, and the
+  /// window must still be a normal visible one. The remembered window wins; otherwise the app's front window.
+  /// Returns `target_refused` for a refused app and `target_gone` when it has no window.
+  static func chooseHinted(rows: [Row], hint: LiveTargetHint, bundle: (Int32) -> String?) -> Result<Row, Refusal> {
+    guard let live = bundle(hint.pid), live.lowercased() == hint.bundle.lowercased() else { return .failure(Refusal("target_gone")) }
+    guard allowed(live) else { return .failure(Refusal("target_refused")) }
+    let windows = rows.filter { $0.pid == hint.pid && $0.layer == 0 && $0.alpha > 0 && $0.frame.width >= 1 && $0.frame.height >= 1 }
+    if let id = hint.windowID, let exact = windows.first(where: { $0.windowID == id }) { return .success(exact) }
+    guard let front = windows.first else { return .failure(Refusal("target_gone")) }
+    return .success(front)
   }
 
   /// `rows` are front to back. The first visible layer-0 window that is not the Driver's own decides:
@@ -88,16 +102,39 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
   }
 
-  func bindTarget() throws -> LiveTargetInfo {
+  func bindTarget() throws -> LiveTargetInfo { try bindTarget(hint: nil) }
+
+  /// Drops the previous binding (capture, input latch, tap listener) before a new goal binds its own.
+  private func releaseTarget() {
+    capture?.stop(); capture = nil; captureStarted = false
+    if let listener { activity?.remove(listener); self.listener = nil }
+    latch.stop()
+    target = nil; resolved = nil; lastElementCount = -1
+    table = ViewTable<AXUIElement>()
+  }
+
+  func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo {
+    releaseTarget()
     guard ax.trusted() else { throw Refusal("target_unavailable") }
     #if APEX_DRIVER_PRACTICE
     let row = try PracticeHelper.readyWindow()
     guard let app = NSRunningApplication(processIdentifier: row.pid), PracticeHelper.matches(app)
     else { throw Refusal("target_unavailable") }
     #else
-    guard let row = LiveTargetChoice.choose(rows: Self.windowRows(), ownPID: ProcessInfo.processInfo.processIdentifier,
-      bundle: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }),
-      let app = NSRunningApplication(processIdentifier: row.pid), !app.isTerminated
+    let ownPID = ProcessInfo.processInfo.processIdentifier
+    let bundleOf: (Int32) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    let rows = Self.windowRows()
+    let chosen: LiveTargetChoice.Row?
+    if let hint, !LiveTargetChoice.isOwnSurface(hint.bundle, pid: hint.pid, ownPID: ownPID) {
+      switch LiveTargetChoice.chooseHinted(rows: rows, hint: hint, bundle: bundleOf) {
+      case .success(let row): chosen = row
+      case .failure(let refusal): throw refusal
+      }
+    } else {
+      // No hint, or the Island itself was in front: the front-most window that is not the Driver's own.
+      chosen = LiveTargetChoice.choose(rows: rows, ownPID: ownPID, bundle: bundleOf)
+    }
+    guard let row = chosen, let app = NSRunningApplication(processIdentifier: row.pid), !app.isTerminated
     else { throw Refusal("target_unavailable") }
     #endif
     let root = AXUIElementCreateApplication(row.pid)
@@ -117,7 +154,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     capture.start { result in if case .success = result { ok = true }; started.signal() }
     _ = started.wait(timeout: .now() + 3)
     captureStarted = ok
-    return LiveTargetInfo(app: appName, windowTitle: LiveText.clean(title))
+    return LiveTargetInfo(app: appName, windowTitle: LiveText.clean(title), bundleID: app.bundleIdentifier, pid: row.pid)
   }
 
   // MARK: observe

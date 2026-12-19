@@ -4,8 +4,20 @@ import SpikeCore
 
 // MARK: - Backend seam (real implementation: LiveHelperBackend)
 
-/// Result of binding the target. `driver/target` is the ONLY place a target is chosen.
-struct LiveTargetInfo { let app: String; let windowTitle: String }
+/// Result of binding the target. `driver/target` is the ONLY place a target is chosen, once per goal.
+struct LiveTargetInfo {
+  let app: String; let windowTitle: String
+  var bundleID: String? = nil, pid: Int32? = nil
+}
+
+/// The app the person was in when they pressed Option+Space, as the Island saw it. The helper still
+/// checks it against the live window list and its own refusals; it never trusts it blindly.
+struct LiveTargetHint: Equatable {
+  let pid: Int32
+  let bundle: String
+  /// The CGWindowID of that app's front window at the moment of the press, when known.
+  let windowID: UInt32?
+}
 
 /// One effect the helper may deliver. Refs are scoped to a view.
 enum LiveAct: Equatable {
@@ -34,6 +46,8 @@ struct LiveNotDelivered: Error { let code: String }
 /// must be cheap, lock-protected and free of AX/IO (they run on tap callbacks and the registry).
 protocol LiveBackend: AnyObject {
   func bindTarget() throws -> LiveTargetInfo
+  /// Binds the hinted app's window instead of whatever is in front. Called once per goal.
+  func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo
   /// §3.2 projection as a JSON object.
   func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any]
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
@@ -55,6 +69,7 @@ protocol LiveBackend: AnyObject {
 
 extension LiveBackend {
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
+  func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
   func abortDial() {}
   func close() {}
 }
@@ -149,8 +164,6 @@ final class LiveSession: @unchecked Sendable {
   private var ended = false
   private var nextID = 2
   private var inFlight = false
-  /// A target was asked for once; a second `driver/target` ends the reservation either way.
-  private var targetAttempted = false
   /// The target is actually bound. Only true after `bindTarget()` succeeded, so a refused
   /// bind can never let a later fence, cue, observe or dial through.
   private var bound = false
@@ -270,7 +283,7 @@ final class LiveSession: @unchecked Sendable {
 
   private func run(_ method: String, _ p: [String: Any]) -> Reply {
     switch method {
-    case "driver/target": return target()
+    case "driver/target": return target(p)
     case "driver/observe": return observe(p)
     case "driver/cue": return cue(p)
     case "driver/act": return act(p)
@@ -281,17 +294,33 @@ final class LiveSession: @unchecked Sendable {
 
   // MARK: driver/target, observe
 
-  private func target() -> Reply {
+  /// Binds (or re-binds, once per goal). A re-bind drops the old binding first: nothing approved or fenced
+  /// for the previous window can reach the new one, and a refused bind leaves the session unbound.
+  private func target(_ p: [String: Any]) -> Reply {
+    var hint: LiveTargetHint?
+    if p["pid"] != nil || p["bundle_id"] != nil || p["window"] != nil {
+      guard let pid = Self.uint(p["pid"]), pid >= 1, pid <= UInt64(Int32.max), let bundle = p["bundle_id"] as? String,
+        !bundle.isEmpty, bundle.utf8.count <= 255 else { return .end }
+      var window: UInt32?
+      if let raw = p["window"] {
+        guard let w = Self.uint(raw), w <= UInt64(UInt32.max) else { return .end }
+        window = UInt32(w)
+      }
+      hint = LiveTargetHint(pid: Int32(pid), bundle: bundle, windowID: window)
+    }
     lock.lock()
-    if targetAttempted { lock.unlock(); return .end } // a second call ends the reservation
-    targetAttempted = true
+    bound = false; fenceOpen = false; approvedAction = nil; takeoverLatched = false
     lock.unlock()
+    backend.abortDial()
     do {
-      let info = try backend.bindTarget()
+      let info = try backend.bindTarget(hint: hint)
       lock.lock()
       bound = !stopping
       lock.unlock()
-      return .ok(["app": info.app, "window_title": info.windowTitle, "bound": true])
+      var out: [String: Any] = ["app": info.app, "window_title": info.windowTitle, "bound": true]
+      if let id = info.bundleID { out["bundle_id"] = id }
+      if let pid = info.pid { out["pid"] = Int(pid) }
+      return .ok(out)
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("target_unavailable") }
   }
 

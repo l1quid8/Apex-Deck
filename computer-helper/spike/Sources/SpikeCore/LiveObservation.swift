@@ -66,7 +66,14 @@ public enum LiveText {
 }
 
 /// One AX node as the projector read it. `frame` is global points.
+/// Where in the window a node sits. Decides which nodes survive when the window has more than
+/// `maxElements` of them.
+public enum LiveZone: Int, Sendable { case body, toolbar, sidebar, sheet }
+
 public struct LiveNode<H> {
+  public var zone: LiveZone = .body
+  /// The app's focused UI element.
+  public var focused = false
   public var role: String, subrole: String, label: String
   public var value: String?
   public var enabled: Bool
@@ -74,7 +81,8 @@ public struct LiveNode<H> {
   public var actions: [String]
   public var handle: H
   public init(role: String, subrole: String = "", label: String, value: String? = nil, enabled: Bool = true,
-              frame: CGRect?, actions: [String] = [], handle: H) {
+              frame: CGRect?, actions: [String] = [], handle: H, zone: LiveZone = .body, focused: Bool = false) {
+    self.zone = zone; self.focused = focused
     self.role = role; self.subrole = subrole; self.label = label; self.value = value
     self.enabled = enabled; self.frame = frame; self.actions = actions; self.handle = handle
   }
@@ -125,12 +133,40 @@ public struct ViewTable<H> {
 
 public enum LiveObservationBuilder {
   public static let maxElements = 400
-  public static let allowedRoles: Set<String> = [
-    "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTextField",
-    "AXTextArea", "AXSearchField", "AXComboBox", "AXSlider", "AXIncrementor", "AXStepper", "AXRow",
-    "AXCell", "AXStaticText", "AXLink", "AXTabGroup", "AXScrollArea", "AXList", "AXTable",
-    "AXOutline", "AXImage",
+  /// Roles a person or the model can act on. Switches are checkboxes (subrole AXSwitch) or `AXSwitch`
+  /// depending on the macOS version; segmented controls expose their segments as radio buttons.
+  public static let actionableRoles: Set<String> = [
+    "AXButton", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTextField",
+    "AXTextArea", "AXSearchField", "AXComboBox", "AXSlider", "AXIncrementor", "AXStepper", "AXLink",
+    "AXDisclosureTriangle", "AXMenuItem", "AXSegmentedControl", "AXColorWell", "AXDateField", "AXTimeField",
+    "AXTab",
   ]
+  public static let allowedRoles: Set<String> = actionableRoles.union([
+    "AXRow", "AXCell", "AXStaticText", "AXTabGroup", "AXScrollArea", "AXList", "AXTable",
+    "AXOutline", "AXImage", "AXHeading", "AXMenu",
+  ])
+
+  /// Lower is kept first: the focused element and anything in a sheet or popover, then enabled
+  /// toolbar and sidebar controls, then other enabled controls, then disabled ones, then passive
+  /// text and containers.
+  static func rank<H>(_ n: LiveNode<H>) -> Int {
+    let role = n.role == "AXSecureTextField" ? "AXTextField" : n.role
+    let actionable = actionableRoles.contains(role)
+    if n.focused { return 0 }
+    if n.zone == .sheet { return actionable ? 0 : 3 }
+    if actionable { return !n.enabled ? 4 : (n.zone == .toolbar || n.zone == .sidebar ? 1 : 2) }
+    if role == "AXRow" || role == "AXTabGroup" { return n.zone == .sidebar ? 1 : 3 }
+    return 5
+  }
+
+  /// At most `limit` of the allowed nodes, chosen by `rank` then reading order, and returned in
+  /// reading order so refs still run top to bottom.
+  public static func prioritize<H>(_ nodes: [LiveNode<H>], limit: Int = maxElements) -> [LiveNode<H>] {
+    let kept = nodes.enumerated().filter { allowedRoles.contains($0.element.role == "AXSecureTextField" ? "AXTextField" : $0.element.role) }
+    if kept.count <= limit { return kept.map(\.element) }
+    return kept.sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+      .prefix(limit).sorted { $0.offset < $1.offset }.map(\.element)
+  }
   static let actionNames: [String: String] = [
     "AXPress": "press", "AXIncrement": "increment", "AXDecrement": "decrement",
     "AXShowMenu": "show_menu", "AXPick": "pick", "AXConfirm": "confirm", "AXCancel": "cancel",

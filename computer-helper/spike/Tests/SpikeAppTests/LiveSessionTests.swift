@@ -12,7 +12,10 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var bindError: Error?
   var dialCalls = 0
   var dialOps = [String]()
-  func bindTarget() throws -> LiveTargetInfo {
+  var hints = [LiveTargetHint?]()
+  func bindTarget() throws -> LiveTargetInfo { try bindTarget(hint: nil) }
+  func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo {
+    hints.append(hint)
     if let bindError { throw bindError }
     return LiveTargetInfo(app: "Calculator", windowTitle: "Calculator")
   }
@@ -137,10 +140,34 @@ final class LiveSessionTests: XCTestCase {
     live.receive(line("driver/target", id: 2)); XCTAssertEqual(ended, 1)
   }
 
-  func testSecondTargetEndsAndTargetRefusalIsAnError() {
+  func testTargetRefusalIsAnErrorAndAGoalMayAskAgain() {
     backend.bindError = Refusal("target_unavailable")
     XCTAssertEqual(error(call("driver/target")), "target_unavailable")
-    XCTAssertNil(call("driver/target")); XCTAssertEqual(ended, 1)
+    backend.bindError = nil
+    XCTAssertEqual(result(call("driver/target"))["bound"] as? Bool, true)
+    XCTAssertEqual(ended, 0)
+  }
+
+  /// Each goal binds the app the person was in: the hint reaches the backend, and a re-bind drops
+  /// the old fence so nothing opened for the previous window can reach the new one.
+  func testRetargetPassesTheHintAndClosesTheOldFence() {
+    ready()
+    XCTAssertTrue(live.isFenceOpen)
+    let reply = result(call("driver/target", ["pid": 77, "bundle_id": "com.apple.systempreferences", "window": 5]))
+    XCTAssertEqual(reply["bound"] as? Bool, true)
+    XCTAssertEqual(backend.hints, [nil, LiveTargetHint(pid: 77, bundle: "com.apple.systempreferences", windowID: 5)])
+    XCTAssertFalse(live.isFenceOpen)
+    // A refused re-bind leaves the session unbound.
+    backend.bindError = Refusal("target_refused")
+    XCTAssertEqual(error(call("driver/target", ["pid": 1, "bundle_id": "dev.apexdeck.driver"])), "target_refused")
+    XCTAssertEqual(error(call("driver/observe", ["view": 9, "detail": "ax"])), "target_unavailable")
+    XCTAssertEqual(ended, 0)
+  }
+
+  func testMalformedHintEndsTheReservation() {
+    XCTAssertNil(call("driver/target", ["pid": 0, "bundle_id": "com.apple.Safari"])); XCTAssertEqual(ended, 1)
+    setUp()
+    XCTAssertNil(call("driver/target", ["pid": 5])); XCTAssertEqual(ended, 1)
   }
 
   /// Review finding (Negron #4): a refused bind must leave the session unbound, so a later

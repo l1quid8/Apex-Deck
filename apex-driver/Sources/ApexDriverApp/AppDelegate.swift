@@ -139,6 +139,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func sessionUnavailable(_ notification: Notification) {
         focus.clear()
+        TargetMemory.forget()
         stop()
         recorder?.close()
         recorder = nil
@@ -172,6 +173,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             presentWindow(consent)
             return
         }
+        // The app the person is in right now, before the Island shows. Every goal sent from this
+        // invocation binds that app, not whichever window was in front the first time.
+        TargetMemory.remember()
         if controller.model.isVisible && controller.model.phase != .ended {
             panel?.orderFrontRegardless()
             return
