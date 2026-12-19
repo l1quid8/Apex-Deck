@@ -1317,12 +1317,87 @@ mod live {
         })
     }
 
+    fn conversation_reply(m: &str, p: &serde_json::Value) -> Option<serde_json::Value> {
+        let mut result = default_reply(m, p)?;
+        if m == "driver/observe" {
+            result["elements"][0]["role"] = json!("AXScrollArea");
+            result["elements"][0]["label"] = json!("Conversation");
+            result["elements"][0]["actions"] = json!([]);
+        }
+        Some(result)
+    }
+
+    #[tokio::test]
+    async fn latest_message_uses_only_a_unique_enabled_scroll_container_by_ref() {
+        use apex_core::computer_live::Direction;
+        for (mode, allowed) in [
+            ("button", false), ("disabled", false), ("duplicate", false), ("missing", false),
+            ("editor", false), ("reused", false), ("AXScrollArea", true), ("AXList", true),
+            ("AXTable", true), ("AXOutline", true),
+        ] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut result = conversation_reply(m, p)?;
+                if m == "driver/observe" {
+                    let item = &mut result["elements"][0];
+                    item["ref"] = json!("e28");
+                    match mode {
+                        "reused" if p["view"] == 1 => {}
+                        "button" | "reused" => {
+                            item["role"] = json!("AXButton");
+                            item["label"] = json!("Rename conversation");
+                        }
+                        "disabled" => item["enabled"] = json!(false),
+                        "editor" => item["role"] = json!("AXTextArea"),
+                        "missing" => item["ref"] = json!("e29"),
+                        "duplicate" => result["elements"][1]["ref"] = json!("e28"),
+                        _ => item["role"] = json!(mode),
+                    }
+                }
+                Some(result)
+            });
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                if n > usize::from(mode == "reused") { return Ok(finish(v)); }
+                Ok(prop(v, Verb::Scroll { target: "e28".into(), steps: 5, direction: Direction::Down }))
+            }, false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Scroll to the newest message").await;
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), usize::from(allowed || mode == "reused"), "{mode}");
+            assert_eq!(last_text(&done) == "All done", allowed, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_message_checks_the_container_before_asking_and_honours_decline() {
+        use apex_core::computer_live::Direction;
+        for valid in [false, true] {
+            let d = decider(|_, r| Ok(prop(view_of(r), Verb::Scroll {
+                target: "e1".into(), direction: Direction::Down, steps: 5,
+            })), false);
+            let reply: Arc<Reply> = if valid { Arc::new(conversation_reply) } else { default() };
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            goal(&mut r.app, "Scroll to the latest message").await;
+            if valid {
+                let prompt = r.app.until(is_confirm).await.pop().unwrap();
+                assert_eq!(prompt["message"]["spans"][0]["text"], "Scroll “Conversation” down?");
+                assert_eq!(r.count("driver/act"), 0);
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":prompt["action_id"],"approved":false}}));
+            }
+            r.app.goal_over().await;
+            if !valid { assert_eq!(r.count("driver/cue"), 0); }
+            assert_eq!(r.count("driver/act"), 0);
+        }
+    }
+
     #[tokio::test]
     async fn scroll_goal_stops_when_stalled_and_cannot_authorize_other_actions() {
         use apex_core::computer_live::Direction;
         for mode in ["stuck", "alternate", "press", "click", "up", "oversize", "ok"] {
             let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
-                let mut result = default_reply(m,p)?;
+                let mut result = conversation_reply(m, p)?;
                 if m == "driver/act" && mode == "stuck" { result["status"] = json!("no_visible_change"); }
                 if m == "driver/act" && mode == "alternate" {
                     result["status"] = if p["binding"]["view"].as_u64().unwrap() % 2 == 1 {
@@ -1383,7 +1458,7 @@ mod live {
                     _ => Err(DecisionError::Proposal(ProposalError::Incomplete)),
                 }
             }, false);
-            let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+            let mut r = rig(d.clone(), Level::Supervised, true, Arc::new(conversation_reply), |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, "Scroll to the last message").await;
             let done = r.app.goal_over().await;

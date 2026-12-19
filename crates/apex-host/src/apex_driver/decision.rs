@@ -801,7 +801,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if selection.as_ref().is_some_and(|step| !step.permits(&observation, &proposal.verb)) {
             return run.end(gen, "steer", "selection_mismatch", "I couldn't confirm that action");
         }
-        if scrolling && !progress::scroll_step(&proposal) {
+        if scrolling && !progress::scroll_step(&proposal, &observation) {
             return run.end(gen, "steer", "scroll_mismatch", "I couldn't confirm where to scroll");
         }
         if search.as_ref().is_some_and(|step| !step.permits(&proposal.verb))

@@ -21,7 +21,18 @@ pub(super) fn latest_message(goal: &Goal) -> bool {
         ["scroll", "to", "the", "latest" | "newest" | "last", "message"])
 }
 
-pub(super) fn scroll_step(proposal: &super::Proposal) -> bool {
+pub(super) fn scroll_step(proposal: &super::Proposal, obs: &Observation) -> bool {
+    if let Verb::Scroll { target, .. } = &proposal.verb {
+        // The helper wheels at the centre of the ref. A room title or a
+        // button above the transcript can send the wheel to a different pane.
+        // Recheck the current view even when the ref number hasn't changed.
+        let mut items = obs.elements.iter().filter(|e| &e.element_ref == target);
+        let Some(item) = items.next() else { return false };
+        if items.next().is_some() || !is_element_ref(target) || !item.enabled
+            || !matches!(item.role.as_str(), "AXScrollArea" | "AXList" | "AXTable" | "AXOutline") {
+            return false;
+        }
+    }
     // The same wire verb covers both element and pixel scrolling.
     matches!(proposal.verb, Verb::Ask { .. } | Verb::Stop { .. } | Verb::Finish { .. } | Verb::Wait { .. })
         || super::act_json(proposal).is_some_and(|p| p["verb"] == "scroll" && p["direction"] == "down"
