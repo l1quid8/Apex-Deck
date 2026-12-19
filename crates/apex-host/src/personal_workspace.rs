@@ -459,6 +459,10 @@ impl Host {
             {
                 continue;
             }
+            // A folder that can no longer be resolved may have been saved under another
+            // spelling (a symlink, say), so the paths can't be compared. Fall back to the
+            // recorded project identity: unfinished work on this host blocks the removal.
+            let gone = Path::new(&old.project.cwd).canonicalize().is_err();
             let personal_active = assistant.tasks.iter().any(|task| {
                 !matches!(
                     task.status,
@@ -468,7 +472,7 @@ impl Host {
                 ) && task
                     .operation
                     .as_ref()
-                    .is_some_and(|op| op.host == old.project.host_id && op.cwd == old.project.cwd)
+                    .is_some_and(|op| op.host == old.project.host_id && (gone || same_folder(&op.cwd, &old.project.cwd)))
             });
             let project_active = self
                 .assistant_tasks
@@ -478,7 +482,7 @@ impl Host {
                 .any(|task| {
                     (task.owner.host_id == old.project.host_id
                         || (task.owner.host_id == "local" && old.project.host_id == local))
-                        && same_folder(&task.owner.cwd, &old.project.cwd)
+                        && (gone || same_folder(&task.owner.cwd, &old.project.cwd))
                         && (!matches!(
                             task.status,
                             crate::assistant_tasks::TaskStatus::Done
@@ -652,8 +656,22 @@ mod tests {
         assert!(host.workspace_projects(&assistant,vec![]).unwrap().is_empty());
         // A new assignment to a missing folder is still refused, and the error names it.
         assistant.projects.clear();
-        let error=host.workspace_projects(&assistant,vec![stale]).unwrap_err();
+        let error=host.workspace_projects(&assistant,vec![stale.clone()]).unwrap_err();
         assert!(error.contains(&gone),"{error}");
+        // Unfinished personal work on the same host blocks removal even when the task
+        // saved the folder under another spelling (a symlink) that can no longer be compared.
+        assistant.projects=vec![stale.clone()];
+        let link=root.join("link-to-deleted").to_string_lossy().into_owned();
+        assistant.tasks=vec![serde_json::from_value(serde_json::json!({"id":"t","goal":"g","completionCriteria":[],"targetHost":"qa","status":"running","operation":{"tool":"host.command","host":"qa","cwd":link,"argv":[]},"fromEvent":"e","maxAttempts":1,"createdAt":0,"updatedAt":0})).unwrap()];
+        let error=host.workspace_projects(&assistant,vec![]).unwrap_err();
+        assert!(error.contains("active project work"),"{error}");
+        // Finished work no longer blocks, so the stale assignment is dropped.
+        assistant.tasks[0].status=crate::personal::TaskStatus::Done;
+        assert!(host.workspace_projects(&assistant,vec![]).unwrap().is_empty());
+        // Work on a different host does not block either.
+        assistant.tasks[0].status=crate::personal::TaskStatus::Running;
+        assistant.tasks[0].operation.as_mut().unwrap().host="other".into();
+        assert!(host.workspace_projects(&assistant,vec![]).unwrap().is_empty());
         drop(host);let _=std::fs::remove_dir_all(root);
     }
     #[test]
