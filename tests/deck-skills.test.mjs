@@ -3,8 +3,18 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { appFile } from "../desktop/files.mjs";
-import { indexSkills } from "../scripts/index-deck-skills.mjs";
+import { indexSkills, skillMetadata } from "../scripts/index-deck-skills.mjs";
 import { searchDeckSkills, loadDeckSkill } from "../src/deckSkills.ts";
+
+test("indexing rejects metadata or headings the literal loader cannot match", () => {
+  const source = "---\nname: sample\ndescription: Plain text\n---\n\n# Sample\nBody.";
+  assert.deepEqual(skillMetadata("sample", source.replaceAll("\n", "\r\n")),
+    { id: "sample", title: "Sample", description: "Plain text" });
+  for (const invalid of ["Plain text\nversion: 1", "'Plain text'", "Plain text # comment"]) {
+    assert.throws(() => skillMetadata("sample", source.replace("Plain text", invalid)), /Invalid skill/);
+  }
+  assert.throws(() => skillMetadata("sample", source.replace("# Sample", "# Sample ")), /Invalid skill/);
+});
 
 test("the picker index matches every portable folder and the desktop route loads its body", async () => {
   const skills = searchDeckSkills();
