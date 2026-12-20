@@ -43,6 +43,19 @@ final class LivePlayerTests: XCTestCase {
         groups:path,playerFrame:box,playerName:[65],duration:end,position:time)
     }
     let initial = sample()
+    for fault in ["late","lost","changed","interrupted","static"] {
+      var elapsed = 0.0, reads = 0
+      let result = initial.waitForMotion(since:10,open:{ fault != "interrupted" || reads < 2 },
+        read:{
+          reads += 1
+          if reads == 2 && fault == "lost" { return nil }
+          if reads == 2 && fault == "changed" { return sample(shifted:true) }
+          return sample(time:elapsed >= 0.2 && fault != "static" ? 11 : 10)
+        },now:{ elapsed },wait:{ elapsed += $0 })
+      XCTAssertEqual(result != nil,fault == "late",fault)
+      XCTAssertLessThanOrEqual(elapsed,1.5)
+      if fault != "late" && fault != "static" { XCTAssertEqual(reads,2) }
+    }
     XCTAssertFalse(initial.matches(initial,advance:true))
     XCTAssertTrue(initial.matches(initial,advance:false))
     XCTAssertTrue(initial.matches(sample(time:11),advance:true))

@@ -533,10 +533,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Some players stop updating the accessible position while their controls
   /// are hidden. Hover is part of the already approved click. Never send a
   /// down event unless that exact player has advanced since the first read.
-  private func checkPlayer(_ t: WindowTarget, view: UInt64, exempt: [CGRect], afterHover: Bool) throws {
+  private func checkPlayer(_ t: WindowTarget, view: UInt64, exempt: [CGRect], afterHover: Bool,
+    open: () -> Bool = { true }) throws {
     guard let approved = nativePlayer else { return }
-    guard approved.view == view, let (now,_) = readPlayer(t,exempt:exempt),
-      approved.scene.matches(now,advance:false), !afterHover || now.position > approved.start
+    guard approved.view == view else { throw Refusal("stale") }
+    func read() -> Player? { readPlayer(t,exempt:exempt)?.0 }
+    let next = afterHover ? approved.scene.waitForMotion(since:approved.start,open:open,read:read) : read()
+    guard let now = next, approved.scene.matches(now,advance:false)
     else { throw Refusal("target_changed") }
     nativePlayer = (view,now,approved.start,exempt)
   }
@@ -1317,7 +1320,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       return LiveWebProof(origin:web.document.page,query:pair.query)
     }()
     if let proof {
-      guard let web, let entry, let current = pageInfo(t).1, current.page == proof.origin,
+      guard let web, let entry, let current = pageInfo(t).1, proof.stillAtOrigin(current.page),
         CFEqual(current.area,web.document.area), web.holds(entry.handle,proof:proof)
       else { throw LiveNotDelivered(code:"target_changed") }
     }
@@ -1474,8 +1477,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         else { throw LiveNotDelivered(code:"target_changed") }
         return
       }
-      if let proof, web?.holds(entry.handle,proof:proof) != true {
-        throw LiveNotDelivered(code:"target_changed")
+      if let proof {
+        guard let web, let current = self.pageInfo(t).1, proof.stillAtOrigin(current.page),
+          current.bounds == web.document.bounds, CFEqual(current.area,web.document.area),
+          web.holds(entry.handle,proof:proof) else { throw LiveNotDelivered(code:"target_changed") }
+        try stillOpen()
       }
       if case .click = act, entry.role == "AXLink", entry.recognized == nil {
         guard let window = rect(t.window), Self.near(window, observedWindowFrame),
@@ -1494,7 +1500,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     func aimClick() throws {
       guard let entry else { throw LiveNotDelivered(code: "stale") }
       if let player = self.nativePlayer {
-        do { try self.checkPlayer(t,view:view,exempt:player.exempt,afterHover:playerAimed) }
+        do {
+          try self.checkPlayer(t,view:view,exempt:player.exempt,afterHover:playerAimed,
+            open:{ (try? stillOpen()) != nil })
+        }
         catch { throw LiveNotDelivered(code:"target_changed") }
         playerAimed = true
         try stillOpen()
@@ -1819,9 +1828,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         lastEdit = .unproven
         // Never issue another click to test an uncertain result. The
         // delivered act owns this proof, which expires before the reply.
-        if let proof, verdict == nil, sent, dispatchedAt != nil, strayFront == nil,
-          before.windowID == t.windowID, after.windowID == t.windowID,
-          before.frontPID == pid, after.frontPID == pid {
+        if let proof {
+          guard sent, dispatchedAt != nil, strayFront == nil,
+            before.windowID == t.windowID, after.windowID == t.windowID,
+            before.frontPID == pid, after.frontPID == pid else { return nil }
           let outcome = LiveWebProof.confirm(open:{
             do { try checkDelivery(true); try self.latch.check(id) } catch { return false }
             return t.app.isActive && !t.app.isTerminated && t.app.launchDate == t.launch
@@ -1830,11 +1840,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           },read:{ self.webSample(t,proof:proof) })
           try checkDelivery(true)
           try self.latch.check(id)
-          switch outcome {
-          case .address, .results: return true
-          case .title: matchedTitle = (id,view)
-          case nil: break
-          }
+          if outcome == .title { matchedTitle = (id,view) }
+          return proof.verdict(verdict,outcome:outcome)
         }
       }
       return verdict

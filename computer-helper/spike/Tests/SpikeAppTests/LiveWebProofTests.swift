@@ -6,6 +6,21 @@ final class LiveWebProofTests: XCTestCase {
   private let start = "https://example.org/results?q=old"
   private let destination = "https://example.org/movie?id=a&token=b"
 
+  func testButtonChangeCannotStandInForTheBoundDestination() throws {
+    let origin = try XCTUnwrap(LiveWebProof.Page(URL(string:start),revision:1))
+    let link = try XCTUnwrap(LiveWebProof(origin:origin,link:URL(string:destination),title:"Blue"))
+    let later = try XCTUnwrap(LiveWebProof.Page(URL(string:start),revision:3))
+    XCTAssertFalse(link.stillAtOrigin(later))
+    XCTAssertFalse(link.stillAtOrigin(nil))
+    XCTAssertTrue(link.stillAtOrigin(origin))
+    for generic in [true,false,nil] as [Bool?] {
+      XCTAssertNil(link.verdict(generic,outcome:.title))
+      XCTAssertNotEqual(link.verdict(generic,outcome:nil),true)
+      XCTAssertNotEqual(link.verdict(generic,outcome:.results),true)
+      XCTAssertTrue(link.verdict(generic,outcome:.address) == true)
+    }
+  }
+
   func testOnlyFullSameOriginAddressesCanProveNavigation() throws {
     func page(_ url: String, _ revision: UInt32) -> LiveWebProof.Page? {
       .init(URL(string:url),revision:revision)

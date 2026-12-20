@@ -60,6 +60,21 @@ struct LivePlayer<H: Equatable> {
       && duration.isFinite && duration == next.duration && position > 0 && position < duration
       && (advance ? next.position > position : next.position >= position) && next.position < duration
   }
+
+  /// Poll state only while the same approved control is under the pointer.
+  /// There is no retry of a press, missing player or failed ownership proof.
+  func waitForMotion(since start: Double, open: () -> Bool, read: () -> Self?,
+    now: () -> Double = { ProcessInfo.processInfo.systemUptime },
+    wait: (Double) -> Void = { Thread.sleep(forTimeInterval:$0) }) -> Self? {
+    let deadline = now() + 1.4
+    for _ in 0..<30 {
+      guard open(), now() < deadline, let current = read(),
+        matches(current,advance:false), open(), now() < deadline else { return nil }
+      if current.position > start { return current }
+      wait(0.05)
+    }
+    return nil
+  }
 }
 
 extension LivePlayer where H == AXUIElement {

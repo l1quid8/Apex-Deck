@@ -83,6 +83,22 @@ struct LiveWebProof {
     return nil
   }
 
+  func stillAtOrigin(_ page: Page?) -> Bool {
+    guard let page else { return false }
+    return page == origin && page.address.utf8.elementsEqual(origin.address.utf8)
+  }
+
+  /// A generic click can change a label without navigating. Once a
+  /// destination has been bound, only its own readback verifies the act.
+  func verdict(_ generic: Bool?, outcome: Outcome?) -> Bool? {
+    switch outcome {
+    case .address: return target != nil ? true : nil
+    case .results: return query != nil ? true : nil
+    case .title: return nil
+    case nil: return generic == false ? false : nil
+    }
+  }
+
   /// Read only after one completed press. No polling path can post input.
   static func confirm(open: () -> Bool, read: () -> Sample?,
     now: () -> Double = { ProcessInfo.processInfo.systemUptime },
