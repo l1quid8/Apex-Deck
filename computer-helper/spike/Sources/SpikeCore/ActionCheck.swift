@@ -19,7 +19,7 @@ public struct ActionView: Equatable {
   /// Greyscale thumbnail of the target window, or nil if it could not be captured.
   public var pixels: [UInt8]?
   /// Set by `ActionCheck.run` on the final post-action view: whether a pixel-only change held in two
-  /// consecutive samples outside the ambient mask. nil on views `run` never judged.
+  /// consecutive samples outside the quiet range. nil on views `run` never judged.
   public var pixelsConfirmed: Bool?
   /// The acted element's own attributes, one reading each in a fixed order (role, subrole, title, description, value,
   /// enabled), when the act named one and its role could be read; an attribute that couldn't be read is nil. Set by
@@ -29,6 +29,25 @@ public struct ActionView: Equatable {
   /// How far the scrolled area's own scroll bar stands, signed so that the requested direction is larger. Set by
   /// the caller's `observe` for a scroll whose scroll bar could be read; only `confirmed` reads it.
   public var targetScroll: Double?
+
+  /// Bounds of the target window's static title on the thumbnail grid.
+  public struct TitleLabel: Equatable {
+    let text: String
+    let pixels: CGRect
+    let frame: CGRect
+    public init?(text: String, frame: CGRect, window: CGRect) {
+      guard !text.isEmpty, !frame.isEmpty, !window.isEmpty, window.contains(frame),
+        window.width.isFinite, window.height.isFinite else { return nil }
+      let size = ThumbnailGrid.size(windowWidth: window.width, windowHeight: window.height)
+      let sx = CGFloat(size.width) / window.width, sy = CGFloat(size.height) / window.height
+      self.text = text
+      self.frame = frame
+      pixels = CGRect(x: (frame.minX - window.minX) * sx, y: (frame.minY - window.minY) * sy,
+        width: frame.width * sx, height: frame.height * sy).integral
+    }
+  }
+  public var titleLabel: TitleLabel?
+
   public init(frontPID: Int32? = nil, frontName: String = "", windowID: UInt32? = nil, windowTitle: String = "",
     windowCount: Int = 0, focusedElement: Int? = nil, focusedRole: String = "", focusedValue: Int? = nil,
     selection: [Int]? = nil, pixels: [UInt8]? = nil, pixelsConfirmed: Bool? = nil) {
@@ -85,9 +104,12 @@ public enum ActionCheck {
   /// If `prepare` or `act` throws, `recover` gets that front app before the error is rethrown,
   /// so a failed action gets the same guarded front-app restore as a successful one.
   ///
+  /// `quietThumbnail` can reuse the target's filter for the pre-input burst without
+  /// repeating accessibility reads. A failed capture leaves the visual check unavailable.
+  ///
   /// `envelope` (ApexDriver Live only) supplies the recent stream frames. When it holds at least one
   /// frame on the same grid as the baseline, the per-pixel range of those frames replaces the baseline
-  /// pixels plus the 0.12 s ambient probe as the reference, and no probe is taken. If the range says
+  /// and quiet one-shot captures as the reference, and no probe is taken. If the range says
   /// too much moves on its own (`Envelope.maxMovingShare`) the pixels are treated as unavailable
   /// ("couldn't check"). `streamAfter(t)` then yields the newest stream frame captured after clock
   /// reading `t` (the instant just before the input), so after-samples need no one-shot capture;
@@ -95,7 +117,8 @@ public enum ActionCheck {
   /// unusable, everything below behaves exactly as without it.
   public static func run(targetPID: Int32, background: Bool = false, validate: () throws -> Void, focus: () throws -> Void,
     front: (() -> (pid: Int32?, name: String))? = nil,
-    prepare: () throws -> Void, observe: () -> ActionView, act: () throws -> Void, wait: (Double) -> Void, now: () -> Double,
+    prepare: () throws -> Void, observe: () -> ActionView, quietThumbnail: (() -> [UInt8]?)? = nil,
+    act: () throws -> Void, wait: (Double) -> Void, now: () -> Double,
     recover: ((pid: Int32?, name: String)?) -> Void = { _ in },
     envelope: (() -> ChangeEvidence.Envelope?)? = nil,
     streamAfter: ((Double) -> ChangeEvidence.Frame?)? = nil,
@@ -105,6 +128,7 @@ public enum ActionCheck {
     try focus()
     let original = front?()
     var before: ActionView
+    var quietReference: ChangeEvidence.Envelope.Reference?
     var ambient = [Bool]()
     var reference: ChangeEvidence.Envelope.Reference?
     var actStamp = 0.0
@@ -112,16 +136,33 @@ public enum ActionCheck {
       try prepare()
       before = observe()
       if let original { before.frontPID = original.pid; before.frontName = original.name }
-      // Two quiet observations: whatever already moves on its own (caret, spinner, clock) is masked
-      // out of the later diff. Skipped when there is no thumbnail to mask.
       if let env = envelope?(), let newest = env.frames.last, let ref = env.reference(now: now()),
         before.pixels.map({ $0.count == ref.pixelCount }) ?? true {
         // The stream's own recent range is the reference: no second quiet sample.
         reference = ref
         before.pixels = ref.tooBusy ? nil : newest.pixels
-      } else if before.pixels != nil {
-        wait(0.12)
-        if let a = before.pixels, let b = observe().pixels { ambient = ChangeEvidence.ambientMask(a, b) }
+      } else if let warmup = before.pixels {
+        // Discard the first thumbnail. Stagger capture starts so a periodic blink
+        // can't hide in a matching pair. Capture time counts toward each deadline.
+        var quiet = ChangeEvidence.Envelope()
+        let offsets = [0.0, 0.07, 0.155, 0.25]
+        let start = now()
+        for offset in offsets {
+          let remaining = start + offset - now()
+          if remaining > 0 { wait(remaining) }
+          let shot: [UInt8]?
+          if let quietThumbnail { shot = quietThumbnail() } else { shot = observe().pixels }
+          guard let pixels = shot, pixels.count == warmup.count else { break }
+          quiet.add(pixels, at: now())
+        }
+        // A missing or resized capture leaves too little evidence to rule out a blink.
+        if quiet.frameCount == offsets.count, let ref = quiet.reference(), !ref.tooBusy {
+          quietReference = ref
+          ambient = ChangeEvidence.ambientMask(ref.low, ref.high)
+          before.pixels = quiet.frames.last?.pixels
+        } else {
+          before.pixels = nil
+        }
       }
       if reference != nil { actStamp = now() }
       try act()
@@ -179,8 +220,9 @@ public enum ActionCheck {
         persistence.add(hit: hit, at: hit ? clock() : 0)
         return persistence.confirmed ? true : nil
       }
-      guard let a = before.pixels, let b = after.pixels else { return false }  // can't tell: stop waiting
-      let hit = ChangeEvidence.pixelsDiffer(a, b, mask: ambient)
+      guard let quietReference, let b = after.pixels else { return false }  // can't tell: stop waiting
+      let stableTitle = background && before.titleLabel == after.titleLabel ? before.titleLabel?.pixels : nil
+      let hit = ChangeEvidence.pixelsDiffer(quietReference, b, mask: ambient, ignoring: stableTitle)
       persistence.add(hit: hit, at: hit ? clock() : 0)
       return persistence.confirmed ? true : nil
     }

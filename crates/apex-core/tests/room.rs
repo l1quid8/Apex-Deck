@@ -16,7 +16,7 @@ fn bot(id: &str, lines: &[&str]) -> Arc<ScriptedParticipant> {
 fn room(bots: &[&Arc<ScriptedParticipant>], policy: TurnPolicy, max_bot_hops: impl Into<Option<usize>>) -> Room {
     let roster: Vec<Arc<dyn Participant>> =
         bots.iter().map(|b| Arc::clone(*b) as Arc<dyn Participant>).collect();
-    Room::new(roster, RoomOptions { policy, max_bot_hops: max_bot_hops.into() })
+    Room::new(roster, RoomOptions { policy, max_bot_hops: max_bot_hops.into(), ..Default::default() })
 }
 
 fn say(room: &mut Room, text: &str) -> Vec<RoomEvent> {
@@ -386,7 +386,7 @@ fn activity_and_token_use_are_reported_alongside_the_reply() {
     };
     let quiet = bot("quiet", &["hello"]);
     let roster: Vec<Arc<dyn Participant>> = vec![Arc::new(WorkingBot(config)), quiet.clone()];
-    let mut room = Room::new(roster, RoomOptions { policy: TurnPolicy::RoundRobin, max_bot_hops: Some(0) });
+    let mut room = Room::new(roster, RoomOptions { policy: TurnPolicy::RoundRobin, max_bot_hops: Some(0), ..Default::default() });
     let events = say(&mut room, "go");
 
     let about_worker: Vec<&RoomEvent> = events
@@ -595,7 +595,7 @@ fn asking_room() -> (Room, ParticipantId) {
         appearance: None, media: None
     };
     let roster: Vec<Arc<dyn Participant>> = vec![Arc::new(AskingBot(config))];
-    (Room::new(roster, RoomOptions { policy: TurnPolicy::Mention, max_bot_hops: Some(0) }), id)
+    (Room::new(roster, RoomOptions { policy: TurnPolicy::Mention, max_bot_hops: Some(0), ..Default::default() }), id)
 }
 
 /// Run a round, answering every proposal with `approve` from another
@@ -738,7 +738,7 @@ fn editor(id: &str, path: &'static str) -> Arc<dyn Participant> {
 }
 #[test]
 fn changes_and_baseline_survive_restore_and_reset_on_clear() {
-    let mut room = Room::new(vec![editor("a", "x.rs"), editor("b", "y.rs")], RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0) });
+    let mut room = Room::new(vec![editor("a", "x.rs"), editor("b", "y.rs")], RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() });
     say(&mut room, "go");
     let changes = room.snapshot().changes;
     assert_eq!(changes.len(), 2);
@@ -756,7 +756,7 @@ fn changes_and_baseline_survive_restore_and_reset_on_clear() {
 #[test]
 fn edits_are_recorded_when_stopped_in_parallel_or_sequential_turns() {
     for policy in [TurnPolicy::Everyone, TurnPolicy::RoundRobin] {
-        let mut room = Room::new(vec![editor("a", "x.rs")], RoomOptions { policy, max_bot_hops: Some(0) });
+        let mut room = Room::new(vec![editor("a", "x.rs")], RoomOptions { policy, max_bot_hops: Some(0), ..Default::default() });
         let stop = room.stop_handle();
         block_on(room.post_human("go", &|event| {
             if matches!(event, RoomEvent::Changed { .. }) { stop.store(true, Ordering::SeqCst); }
@@ -794,7 +794,7 @@ fn fork_retains_pins_and_baseline_but_drops_future_summary() {
 
 #[test]
 fn fork_excludes_edits_after_its_message_cutoff() {
-    let mut r = Room::new(vec![editor("a", "x.rs")], RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0) });
+    let mut r = Room::new(vec![editor("a", "x.rs")], RoomOptions { policy: TurnPolicy::Everyone, max_bot_hops: Some(0), ..Default::default() });
     say(&mut r, "one");
     say(&mut r, "two");
     let saved = r.snapshot();
@@ -838,7 +838,7 @@ fn token_totals_add_up_per_bot_survive_a_restart_and_clear_but_not_a_fork() {
     };
     let quiet = bot("quiet", &["hello", "again"]);
     let roster: Vec<Arc<dyn Participant>> = vec![Arc::new(WorkingBot(config.clone())), quiet.clone()];
-    let mut room = Room::new(roster, RoomOptions { policy: TurnPolicy::RoundRobin, max_bot_hops: Some(0) });
+    let mut room = Room::new(roster, RoomOptions { policy: TurnPolicy::RoundRobin, max_bot_hops: Some(0), ..Default::default() });
     say(&mut room, "go");
     say(&mut room, "again");
     assert_eq!(room.usage().get(&id), Some(&TokenTotals { input_reported_turns: Some(2), output_reported_turns: Some(2), input: 240, output: 14, turns: 2, cost_micros: 0, unknown_cost_turns: 2, ..Default::default() }));

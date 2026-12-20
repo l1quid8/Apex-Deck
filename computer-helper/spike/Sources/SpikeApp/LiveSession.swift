@@ -15,6 +15,8 @@ struct LiveTargetInfo {
 struct LivePage: Equatable {
   let host: String?
   let loaded: Bool?
+  /// Meaningful only between reads in this binding. The address never leaves the helper.
+  var revision: UInt32? = nil
 }
 
 /// The app the person was in when they pressed Option+Space, as the Island saw it. The helper still
@@ -707,8 +709,7 @@ final class LiveSession: @unchecked Sendable {
 
   // MARK: driver/page
 
-  /// Read-only, after a browser handoff: which site the bound window shows and whether it finished loading.
-  /// A host name only (never a path, query or page text), for the Host's check; no input, no model.
+  /// Host-only browser checks. No path, query, fragment, page text or address hash on the wire.
   private func page() -> Reply {
     lock.lock()
     let refused = !bound || stopping
@@ -717,7 +718,9 @@ final class LiveSession: @unchecked Sendable {
     do {
       let page = try backend.page()
       let host = page.host.map { $0.lowercased() }.flatMap(Self.hostName)
-      return .ok(["host": host ?? NSNull(), "loaded": page.loaded.map { $0 as Any } ?? NSNull()])
+      let revision = page.revision.flatMap { $0 > 0 && host != nil ? $0 : nil }
+      return .ok(["host": host ?? NSNull(), "loaded": page.loaded.map { $0 as Any } ?? NSNull(),
+        "revision": revision.map { $0 as Any } ?? NSNull()])
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("not_allowed") }
   }
 

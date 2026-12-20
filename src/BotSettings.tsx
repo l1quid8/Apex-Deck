@@ -63,7 +63,7 @@ export function BotSettings({ config, roomId, anchor = null, inline = false, bac
   const loadCurrentRef = useRef(loadCurrent);
   loadCurrentRef.current = loadCurrent;
   const orderedSave = useRef(latestSaveQueue<{ change: Change; base: ParticipantConfig }>(async value => {
-    const current = loadCurrentRef.current ? await loadCurrentRef.current() : roomId ? (await backend.roomCreate(roomId, [], { policy: 'mention', max_bot_hops: 0 }, '')).participants.find(p => p.id === value.base.id) : undefined;
+    const current = loadCurrentRef.current ? await loadCurrentRef.current() : roomId ? (await backend.roomCreate(roomId, [], { policy: 'mention', max_bot_hops: 0, status_emojis: false }, '')).participants.find(p => p.id === value.base.id) : undefined;
     if (!current) throw new Error('This agent is no longer in the thread.');
     await saveRef.current(applyTurnChange(current, value.change), current);
   }));

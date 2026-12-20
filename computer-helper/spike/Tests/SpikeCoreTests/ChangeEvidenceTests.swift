@@ -55,11 +55,11 @@ final class ChangeEvidenceTests: XCTestCase {
     XCTAssertFalse(p.confirmed)
   }
 
-  // ---- ActionCheck.run scenarios on a fake clock; observe(i) is the i-th observation (0 baseline, 1 ambient probe).
+  // ---- ActionCheck.run scenarios on a fake clock; i counts observations since the action, starting at 1.
   func runScenario(clock: inout Double, views: @escaping (Double, Int) -> ActionView) throws -> (before: ActionView, after: ActionView) {
-    var t = 0.0, i = 0
+    var t = 0.0, i = 0, acted = false
     let result = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
-      observe: { defer { i += 1 }; return views(t, i) }, act: {}, wait: { t += $0 }, now: { t })
+      observe: { if acted { i += 1 }; return views(t, i) }, act: { acted = true }, wait: { t += $0 }, now: { t })
     clock = t
     return (result.before, result.after)
   }
@@ -72,53 +72,40 @@ final class ChangeEvidenceTests: XCTestCase {
         let on = Int((t + phase) / 0.25) % 2 == 0
         return self.view(on ? self.painted(3) : self.flat)
       }
-      // Baseline and probe (120 ms apart) may land in the same blink phase; then the mask is empty
-      // and only the persistence rule protects us. Report which phases that is.
-      let changed = ActionCheck.changed(r.before, r.after)
-      if ambientPairDiffers(phase) { XCTAssertEqual(changed, false, "phase \(phase)") }
+      XCTAssertEqual(ActionCheck.changed(r.before, r.after), false, "phase \(phase)")
     }
   }
-  func ambientPairDiffers(_ phase: Double) -> Bool {
-    func on(_ t: Double) -> Bool { Int((t + phase) / 0.25) % 2 == 0 }
-    return on(0) != on(0.12)
-  }
   func testB03NoChangeNoiseNeverTrueAtFirstSample() throws {
-    // Noise appears only in the first post-action sample (observe 2): never confirmed.
+    // Noise appears only in the first post-action sample: never confirmed.
     var clock = 0.0
-    let r = try runScenario(clock: &clock) { _, i in self.view(i == 2 ? self.painted(10) : self.flat) }
+    let r = try runScenario(clock: &clock) { _, i in self.view(i == 1 ? self.painted(10) : self.flat) }
     XCTAssertEqual(ActionCheck.changed(r.before, r.after), false)
     XCTAssertEqual(r.after.pixelsConfirmed, false)
   }
   func testPersistentFivePercentChangeIsTrue() throws {
     var clock = 0.0
-    let r = try runScenario(clock: &clock) { _, i in self.view(i >= 2 ? self.painted(5) : self.flat) }
+    let r = try runScenario(clock: &clock) { _, i in self.view(i >= 1 ? self.painted(5) : self.flat) }
     XCTAssertEqual(ActionCheck.changed(r.before, r.after), true)
   }
   func testAXChangeIsImmediate() throws {
-    var clock = 0.0
-    var waits = [Double]()
-    var t = 0.0, i = 0
+    var t = 0.0, acted = false, waits = [Double]()
     let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
-      observe: { defer { i += 1 }; return self.view(self.flat, value: i >= 2 ? 2 : 1) }, act: {},
-      wait: { waits.append($0); t += $0 }, now: { t })
-    clock = t
+      observe: { self.view(self.flat, value: acted ? 2 : 1) }, act: { acted = true },
+      wait: { if acted { waits.append($0) }; t += $0 }, now: { t })
     XCTAssertEqual(ActionCheck.changed(r.before, r.after), true)
-    XCTAssertEqual(waits, [0.12, 0.25], "no extra polling after AX evidence")
+    XCTAssertEqual(waits, [0.25], "no extra polling after AX evidence")
   }
   func testDelayedChangeAt600msIsCaught() throws {
-    var clock = 0.0
-    var actAt = 0.0
-    var t = 0.0, i = 0
+    var actAt = Double.infinity, t = 0.0
     let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
-      observe: { defer { i += 1 }; return self.view(t - actAt >= 0.6 && i >= 2 ? self.painted(5) : self.flat) },
+      observe: { self.view(t - actAt >= 0.6 ? self.painted(5) : self.flat) },
       act: { actAt = t }, wait: { t += $0 }, now: { t })
-    clock = t
     XCTAssertEqual(ActionCheck.changed(r.before, r.after), true)
   }
   func testChangeAt1200msIsOutOfBudget() throws {
-    var actAt = 0.0, t = 0.0, i = 0
+    var actAt = Double.infinity, t = 0.0
     let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
-      observe: { defer { i += 1 }; return self.view(t - actAt >= 1.2 && i >= 2 ? self.painted(5) : self.flat) },
+      observe: { self.view(t - actAt >= 1.2 ? self.painted(5) : self.flat) },
       act: { actAt = t }, wait: { t += $0 }, now: { t })
     XCTAssertEqual(ActionCheck.changed(r.before, r.after), false)
     XCTAssertLessThanOrEqual(t - actAt, 1.4)

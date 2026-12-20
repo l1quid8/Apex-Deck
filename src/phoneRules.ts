@@ -204,6 +204,16 @@ export function threadSend(links: LinkView[], hostId: string, draft: string, att
   return { enabled: true, reason: "" };
 }
 
+/** The machine's saved Status emojis choice: the top-level setting, else its per-thread copy, else off. */
+export function savedStatusEmojis(saved: unknown): boolean {
+  const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  const settings = record(saved);
+  if (!settings) return false;
+  if (typeof settings.statusEmojis === "boolean") return settings.statusEmojis;
+  const thread = record(settings.newThread);
+  return typeof thread?.status_emojis === "boolean" ? thread.status_emojis : false;
+}
+
 /** Admission follows the machine that owns the project's folder. */
 export function newThreadGate(target: LinkView | undefined, legacySaveUnavailable = false): { ok: boolean; reason: string } {
   if (!target) return { ok: false, reason: "This thread's machine isn't paired with this phone." };

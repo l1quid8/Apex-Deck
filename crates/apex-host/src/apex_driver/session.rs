@@ -75,7 +75,153 @@ pub(super) struct Goal {
 }
 
 impl Goal {
+    pub(super) fn cursor_only(&self) -> bool {
+        let text = self.text.strip_suffix(" without pressing Return").unwrap_or(&self.text);
+        let (text, tail) = text.split_once(", then ").unwrap_or((text, ""));
+        let mut words = text.strip_suffix('.').unwrap_or(text).split_whitespace();
+        self.field.is_none() && self.then.is_none() && self.handles.len() == 1
+            && self.handles.contains_key("v1") && words.next().is_some_and(|w| w.eq_ignore_ascii_case("type"))
+            && words.next() == Some("v1") && words.next().is_none()
+            && !Self::explicit_step(Self::clause(&tail.to_ascii_lowercase()))
+    }
+
     pub(super) fn parse(text: &str) -> Option<Self> {
+        // Parse explicit no-send instructions outside both forms of a draft edit.
+        // If the remaining words do not describe a single edit, decline to plan.
+        let body = text.trim();
+        let lower = body.to_ascii_lowercase();
+        if lower.split_whitespace().next().is_some_and(|verb| matches!(verb, "type" | "replace")) {
+            let lower = lower.trim_end_matches(['.', '!', '?']);
+            if let Some(before) = lower.strip_suffix(" at the cursor") {
+                let edit = Self::parse_command(body.get(..before.len())?.trim_end())?;
+                return edit.cursor_only().then_some(edit);
+            }
+            if let Some(result) = Self::edit_clause(body, lower) { return result; }
+            for suffix in ["without submitting", "without sending", "without pressing enter", "without pressing return",
+                           "don't press enter", "don't press return", "don’t press enter", "don’t press return",
+                           "never press enter", "never press return", "never submit", "never send",
+                           "dont press enter", "dont press return", "don’t submit", "don’t send",
+                           "do not press enter", "do not press return", "don't submit", "do not submit", "don't send", "do not send"] {
+                let Some(before) = lower.strip_suffix(suffix) else { continue };
+                if !before.ends_with([' ', ',']) { continue; }
+                let before = before.trim_end_matches([',', ' ']);
+                let before = before.strip_suffix(" please").unwrap_or(before);
+                let before = before.strip_suffix(" and").or_else(|| before.strip_suffix(" but")).unwrap_or(before);
+                let prefix = body[..before.len()].trim_end_matches([',', ' ']);
+                let mut goal = Self::parse_command(prefix)?;
+                if goal.field.is_some() && goal.then.is_none() {
+                    let no_return = suffix.ends_with("enter") || suffix.ends_with("return");
+                    goal.text.push_str(if no_return { " without pressing Return" } else { " without submitting" });
+                    return Some(goal);
+                }
+                return goal.cursor_only().then_some(goal);
+            }
+            // A longer restriction must not disappear into an unquoted cursor
+            // literal. Quoted data is opaque, even when it contains a command.
+            if !body.contains(['"', '“', '”']) && Self::restricted_input(lower) {
+                return None;
+            }
+        }
+        Self::parse_command(text)
+    }
+
+    /// A quoted edit already has an unambiguous end. Additional commentary
+    /// cannot give the planner another turn. Only an explicit next action can.
+    /// For dictation, keep ordinary conjunctions ("bread and butter") in v1.
+    fn edit_clause(body: &str, lower: &str) -> Option<Option<Self>> {
+        let (masked, literals) = super::protocol::extract_literals(lower);
+        let voice = literals.is_empty();
+        let quoted_end = masked.split_once("v1").and_then(|(lead, rest)| {
+            let edit = lead.trim() == "type" || (lead.starts_with("replace the ") && lead.ends_with(" with "));
+            (!voice && edit && !Self::destination(rest) && !rest.trim().is_empty()).then_some(lead.len() + 2)
+        });
+        // A field follows the quoted value in “type … into Note”. Find its
+        // boundary separately. Skip commas that are part of spoken text.
+        let at = quoted_end.or_else(|| {
+            [" and ", " then ", " but ", ", ", ". ", " — ", " - ", " without "].iter()
+                .flat_map(|join| masked.match_indices(join).map(|(i, _)| i))
+                .filter(|&i| {
+                    if !voice { return masked[..i].split_whitespace().any(|s| s == "v1"); }
+                    let clause = Self::clause(&masked[i..]);
+                    Self::deferred(clause) || Self::explicit_step(clause)
+                })
+                .min()
+        })?;
+        let tail = Self::clause(&masked[at..]);
+        if Self::explicit_step(tail) {
+            if Self::restricted_input(tail) || Self::delayed_step(tail) { return Some(None); }
+            return None;
+        }
+        if literals.len() > 1 { return Some(None); }
+        // A location after this boundary belongs to the instruction. Dropping
+        // it could turn a named edit into typing in whichever app has focus.
+        if Self::destination(tail) { return Some(None); }
+        let prohibited = Self::restricted_input(tail);
+        // Only one literal, entirely before the joiner. Byte offsets measured
+        // from the end therefore survive replacement of that literal with v1.
+        let cut = lower.len().checked_sub(masked.len() - at)?;
+        let raw = body.get(..cut)?.trim_end_matches([',', ' ']);
+        if !voice && super::protocol::extract_literals(raw).1.len() != 1 { return Some(None); }
+        let Some(mut edit) = Self::parse_command(raw) else { return Some(None) };
+        if edit.then.is_some() || !(edit.field.is_some() || edit.cursor_only()) { return Some(None); }
+        if prohibited && (tail.contains("enter") || tail.contains("return")) {
+            edit.text.push_str(" without pressing Return");
+        } else if edit.field.is_some() {
+            edit.text.push_str(" without submitting");
+        }
+        Some(Some(edit))
+    }
+
+    fn clause(text: &str) -> &str {
+        let text = text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '-' | '—' | '–'));
+        let text = text.strip_prefix("and ").or_else(|| text.strip_prefix("but ")).unwrap_or(text);
+        let text = text.strip_prefix("then ").unwrap_or(text);
+        text.strip_prefix("please ").unwrap_or(text).trim_start()
+    }
+
+    fn destination(tail: &str) -> bool {
+        let mut words = tail.split_whitespace().peekable();
+        while let Some(word) = words.next() {
+            match word {
+                "in" | "into" | "inside" => return true,
+                "on" if !matches!(words.peek(), Some(&"pressing" | &"hitting" | &"sending" | &"submitting")) => return true,
+                // A timing restriction ("never at any point") isn't a field.
+                "at" if words.peek() != Some(&"any") => return true,
+                "to" if !matches!(words.peek(), Some(&"press" | &"hit" | &"send" | &"submit")) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn explicit_step(clause: &str) -> bool {
+        matches!(clause.split_whitespace().next(), Some("press" | "hit" | "send" | "submit" | "click" | "tap" | "search"))
+    }
+
+    fn deferred(clause: &str) -> bool {
+        // Only whole, terminal phrases delimit unquoted text. "Wait for me"
+        // or "keep me posted" can be the person's actual words.
+        let words: Vec<_> = clause.trim_end_matches(['.', '!', '?']).split_whitespace().take(7).collect();
+        matches!(words.as_slice(), ["wait"] | ["hold", "off"] | ["leave", "it", "unsent"]
+            | ["keep" | "save", "it", "as", "a", "draft"] | ["save", "it", "for", "later"]
+            | ["save", "as", "draft"] | ["save", "as", "a", "draft"]
+            | ["hold", "off", "on" | "from", "pressing" | "hitting", "enter" | "return"]
+            | ["hold", "off", "on" | "from", "sending" | "submitting"]
+            | ["wait", "before", "pressing" | "hitting", "enter" | "return"]
+            | ["wait", "to", "press" | "hit", "enter" | "return"]
+            | ["wait", "before", "sending" | "submitting"]
+            | ["i'll" | "i’ll", "send", "it", "myself"] | ["i", "will", "send", "it", "myself"]
+            | ["until", "i", "say", "go"] | ["before", "pressing" | "hitting", "enter" | "return"]
+            | ["before", "sending" | "submitting"])
+    }
+
+    fn delayed_step(text: &str) -> bool {
+        [" and ", " but ", " then ", ", ", ". ", " — ", " - "].iter().any(|join| {
+            text.match_indices(join).any(|(i, _)| Self::deferred(Self::clause(&text[i..])))
+        }) || text.contains(" until i say") || text.contains(" but wait for ")
+    }
+
+    fn parse_command(text: &str) -> Option<Self> {
         // Pasting the whole example in quotes must never authorize typing
         // the instruction itself. Only unwrap a complete typing command.
         let body = text.trim();
@@ -120,6 +266,13 @@ impl Goal {
                 if rest.contains(['"', '“', '”']) {
                     // Quoted pieces become handles; the other words stay as the goal's own words.
                     let (clean, values) = super::protocol::extract_literals(command);
+                    // An unbound destination must not turn into a cursor edit.
+                    let lower = clean.to_ascii_lowercase();
+                    if let Some(after) = lower.strip_prefix("type v1") {
+                        if Self::destination(after) && !Self::explicit_step(Self::clause(after)) {
+                            return None;
+                        }
+                    }
                     let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
                     return Some(Self { text: clean, handles, field: None, then: None });
                 }
@@ -166,8 +319,67 @@ impl Goal {
             return None;
         }
         let (clean, values) = super::protocol::extract_literals(text);
+        let lower = clean.trim().trim_end_matches('.').to_ascii_lowercase();
+        if (lower.starts_with("search ") || lower.starts_with("change the search ") || lower.starts_with("look up "))
+            && Self::restricted_search(&lower) {
+            return None;
+        }
+        // Whole-field replacements have the same one-edit boundary as typing into a
+        // named box. Never treat a selection or a quoted find/replace as a box name.
+        if let [value] = values.as_slice() {
+            if let Some(name) = lower.strip_prefix("replace the ").and_then(|s| s.strip_suffix(" with v1")) {
+                let named_box = name.split_whitespace().count() > 1
+                    && matches!(name.split_whitespace().last(), Some("box" | "field" | "input" | "textbox"));
+                if named_box || matches!(name, "message" | "subject") {
+                    if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
+                        return None;
+                    }
+                    return Self::spoken_goal(&format!("“{value}”"), "into", &format!("the {name}"), "");
+                }
+            }
+        }
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
         Some(Self { text: clean, handles, field: None, then: None })
+    }
+
+    fn restricted_input(command: &str) -> bool {
+        let mut negative = false;
+        for word in command.split(|c: char| !c.is_alphabetic() && !matches!(c, '\'' | '’')) {
+            if matches!(word, "don't" | "don’t" | "dont" | "not" | "never" | "without" | "avoid" | "no") {
+                negative = true;
+            }
+            if negative && matches!(word, "return" | "enter" | "send" | "sending" | "submit" | "submitting") {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn restricted_search(command: &str) -> bool {
+        let words: Vec<_> = command.split(|c: char| !c.is_alphabetic() && !matches!(c, '\'' | '’'))
+            .filter(|s| !s.is_empty()).collect();
+        if Self::delayed_step(command) { return true; }
+        // A voice query can itself be a title like "Don't Stop Believin".
+        // Keep a negative clause out of the query even with intervening words
+        // ("don't actually press the button", "without ever running it").
+        words.iter().enumerate().any(|(i, word)| {
+            if !matches!(*word, "don't" | "don’t" | "dont" | "never" | "without" | "not" | "no" | "avoid" | "skip") {
+                return false;
+            }
+            let tail = &words[i + 1..];
+            // At the start of spoken query data, "never let me go" and
+            // "don't open the door" are plausible titles. A later clause
+            // or explicit submission instruction is still a restriction.
+            let title = i == 0 && matches!(*word, "don't" | "don’t" | "dont" | "never" | "no")
+                && tail.len() >= 2 && !tail.iter().any(|s| matches!(*s, "and" | "but" | "then"));
+            tail.is_empty() || tail.iter().any(|w| matches!(*w,
+                "press" | "pressing" | "hit" | "hitting" | "enter" | "return" | "submit" | "submitting" | "submission"
+                | "send" | "sending" | "click" | "clicking" | "tap" | "tapping" | "run" | "running"
+                | "search" | "searching" | "execute" | "executing" | "select" | "selecting"
+                | "post" | "posting" | "confirm" | "confirming")
+                || (!title && matches!(*w, "go" | "open" | "opening" | "play" | "playing")))
+                || matches!(words[..i].last(), Some(&"and" | &"but" | &"then" | &"please"))
+        })
     }
 
     /// Spoken search: "search for X", "search X", "look up X", "search <place> for X". Voice can't
@@ -225,6 +437,8 @@ impl Goal {
         }
         let source = source.trim_start();
         let lsource = source.to_ascii_lowercase();
+        // A spoken restriction cannot be hidden in v1 and submitted as a query.
+        if Self::restricted_search(&lsource) { return Some(None); }
         let cut = CUTS.iter().map(|m| m.to_string())
             .chain(FOLLOW_VERBS.iter().map(|v| format!(" and {v} ")))
             .filter_map(|m| lsource.find(&m).map(|i| (i, m.len())))
@@ -670,6 +884,113 @@ mod tests {
         let goal = Goal::parse(said).unwrap_or_else(|| panic!("no goal: {said}"));
         assert_eq!(goal.handles.len(), 1, "{said}");
         (goal.text, goal.handles["v1"].clone(), goal.field)
+    }
+
+    #[test]
+    fn negative_words_in_spoken_titles_stay_in_the_query() {
+        for (command, expected) in [
+            ("search for never gonna give you up", "never gonna give you up"),
+            ("search youtube for without me eminem", "without me eminem"),
+            ("search for don't stop believin", "don't stop believin"),
+            ("search for Don't Go Breaking My Heart", "Don't Go Breaking My Heart"),
+            ("search for Never Let Me Go", "Never Let Me Go"),
+            ("search for Don’t Open the Door", "Don’t Open the Door"),
+            ("search for No Time to Play", "No Time to Play"),
+            ("search for Wait for Me", "Wait for Me"),
+            ("search for Before I Forget", "Before I Forget"),
+            ("search for leave it unsent", "leave it unsent"),
+            ("search for songs without lyrics", "songs without lyrics"),
+        ] {
+            let goal = Goal::parse(command).unwrap();
+            assert_eq!(goal.handles["v1"], expected);
+            assert!(!goal.text.contains(expected));
+        }
+        for command in ["search for jazz and don't actually press Enter", "search for jazz without ever running it",
+                        "search for jazz, no submission", "look up “jazz” but never click go",
+                        "change the search to “jazz” but don't", "search for jazz but don't do it yet",
+                        "search for jazz but hold off on pressing enter", "search for jazz, wait before submitting",
+                        "search for jazz but wait for me", "search for never press Return",
+                        "search for don't click go", "search for jazz but don't open it",
+                        "search for don't go and don't press enter", "search for jazz, leave it unsent",
+                        "search for jazz and wait until I say go"] {
+            assert!(Goal::parse(command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn no_submission_clause_never_becomes_the_query_or_an_extra_action() {
+        for command in ["Search for jazz and do not press Return", "Search for jazz without submitting",
+                        "search for jazz and don’t click Search", "Search for jazz but don't run it",
+                        "Search for “jazz” but do not run it"] {
+            assert!(Goal::parse(command).is_none(), "{command}");
+        }
+        let quoted = Goal::parse("Search for “without submitting”").unwrap();
+        assert_eq!(quoted.handles["v1"], "without submitting");
+        let draft = Goal::parse("Replace the message with “Ready”, and don't press Return").unwrap();
+        assert_eq!(draft.field.as_deref(), Some("message"));
+        assert_eq!(draft.handles["v1"], "Ready");
+        assert!(draft.then.is_none());
+        for suffix in [" without submitting", ", don’t press Return", " but don't send", " and do not submit"] {
+            let g = Goal::parse(&format!("Replace the message with “Ready”{suffix}")).unwrap();
+            assert_eq!(g.field.as_deref(), Some("message"));
+            assert!(g.then.is_none());
+        }
+        assert!(Goal::parse("Type “Ready” and don't press Return").unwrap().cursor_only());
+        for suffix in ["and never press Enter", "but don’t send", "and dont press return"] {
+            let goal = Goal::parse(&format!("Type hello {suffix}")).unwrap();
+            assert!(goal.cursor_only());
+            assert_eq!(goal.handles["v1"], "hello");
+        }
+        assert!(Goal::parse("Type hello and do not under any circumstances press Enter").is_none());
+        assert_eq!(Goal::parse("Type “never press Enter”").unwrap().handles["v1"], "never press Enter");
+    }
+
+    #[test]
+    fn conversational_phrases_are_not_the_end_of_dictation() {
+        for words in ["thanks, keep me posted", "see you there and wait for me", "ok, hold on", "come and leave early"] {
+            let plain = Goal::parse(&format!("type {words}")).unwrap();
+            assert!(plain.cursor_only());
+            assert_eq!(plain.handles["v1"], words);
+            let named = Goal::parse(&format!("type {words} in the message box")).unwrap();
+            assert_eq!(named.field.as_deref(), Some("message box"));
+            assert_eq!(named.handles["v1"], words);
+            assert!(named.then.is_none());
+        }
+        assert!(Goal::parse("Type “hi”, keep it short in the message box").is_none());
+        assert!(Goal::parse("Type “hi” — leave it unsent in the message box").is_none());
+        assert!(Goal::parse("Type “hi” in the other room").is_none());
+        for text in ["Type hi at the cursor", "Type “hi” at the cursor."] {
+            let goal = Goal::parse(text).unwrap();
+            assert!(goal.cursor_only());
+            assert_eq!(goal.handles["v1"], "hi");
+        }
+    }
+
+    #[test]
+    fn draft_clauses_end_at_a_single_edit_and_keep_positive_commands_explicit() {
+        assert!(Goal::parse("type hi and send it but don't press enter").is_none());
+        assert!(Goal::parse("Type “two” words into Note and leave it unsent").is_none());
+        let quoted = Goal::parse("Type “don't send” and press Enter").unwrap();
+        assert!(!quoted.cursor_only());
+        assert_eq!(quoted.handles["v1"], "don't send");
+        let correct = Goal::parse("type hello into Note then press Return").unwrap();
+        assert_eq!(correct.then.as_deref(), Some("press Return"));
+        assert_eq!(Goal::parse("Type bread and butter").unwrap().handles["v1"], "bread and butter");
+    }
+
+    #[test]
+    fn replacing_a_field_is_distinct_from_replacing_document_text() {
+        for input in ["Replace the message with “Meet at 4”", "Replace the subject with \"Revised\".",
+                      "replace the billing address field with “21 West St”"] {
+            let parsed = Goal::parse(input).unwrap();
+            assert!(parsed.field.is_some() && parsed.then.is_none());
+            assert!(!parsed.text.contains(parsed.handles.get("v1").unwrap().as_str()));
+        }
+        for input in ["Replace the selection with “hello”", "Replace “Monday” with “Thursday”",
+                      "Replace the message with “Meet” and send it", "Replace the word with “green”"] {
+            assert!(Goal::parse(input).unwrap().field.is_none());
+        }
+        assert!(Goal::parse("Replace the message with “a\nb”").is_none());
     }
 
     #[test]

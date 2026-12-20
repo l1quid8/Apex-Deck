@@ -2,6 +2,8 @@
 //! (supervised) cue → approval → one act → receipt → next observation.
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
+mod progress;
+
 use super::activity::{code, Activity};
 use super::driver_rpc::{DriverRpc, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
@@ -318,6 +320,21 @@ pub(super) async fn ensure_cue_clear(rpc: &DriverRpc, core: &Shared) {
     }
 }
 
+pub(super) struct BackRequest {
+    app: String,
+    bundle: String,
+}
+
+/// Only a browser search with an ordinal follow-up reads page revisions.
+/// Bind both clicks after approval without retaining an address.
+pub(super) struct SearchPage {
+    app: String,
+    bundle: String,
+    submit_view: u64,
+    baseline: std::sync::OnceLock<u32>,
+    results: std::sync::OnceLock<u32>,
+}
+
 pub(super) struct Run {
     pub rpc: Arc<DriverRpc>,
     pub core: Shared,
@@ -327,6 +344,10 @@ pub(super) struct Run {
     pub target: watch::Receiver<Option<bool>>,
     /// Re-binds the front-most window (after an app was opened); publishes through `target`.
     pub rebind: Arc<dyn Fn() + Send + Sync>,
+    /// Set once for an explicit Back in this generation. An ordinary shortcut
+    /// in an editor must never trigger a page read.
+    pub back: std::sync::OnceLock<BackRequest>,
+    pub search_page: std::sync::OnceLock<SearchPage>,
 }
 
 impl Run {
@@ -403,19 +424,26 @@ fn name_words(s: &str) -> Vec<String> {
 
 /// The text boxes a spoken name means, in the first of these that finds any: the exact name (as
 /// before); the name without its box words ("search box" is "Search"); the boxes whose names hold the
-/// most of those words ("message box" is "Message the room"). More than one is a question, never a guess.
+/// full set of requested words ("message box" is "Message the room"). More than one is a question, never a guess.
 /// Only boxes whose names can be put in the goal count beyond the exact name: the model matches a box
 /// only by its exact name, so it is told that name.
 fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
     const BOX_WORDS: [&str; 11] = ["the", "this", "that", "my", "box", "field", "bar", "area", "input", "text", "textbox"];
+    // "Search messages" and "Filter by subject" are not places to draft a message.
+    // A search control is still a valid target when the request actually names it.
+    let requested = name_words(name);
+    let drafts = requested.iter().any(|w| matches!(w.as_str(), "message" | "messages" | "subject" | "draft"))
+        && !requested.iter().any(|w| matches!(w.as_str(), "search" | "filter" | "find"));
+    let eligible = |e: &Element| is_text_box(e) && !(drafts && (e.role == "AXSearchField"
+        || name_words(&e.label).iter().any(|w| matches!(w.as_str(), "search" | "filter" | "find"))));
     let exact: Vec<&Element> = elements.iter()
-        .filter(|e| is_text_box(e) && e.label.trim().eq_ignore_ascii_case(name.trim()))
+        .filter(|e| eligible(e) && e.label.trim().eq_ignore_ascii_case(name.trim()))
         .collect();
     if !exact.is_empty() {
         return exact;
     }
-    let boxes: Vec<&Element> = elements.iter().filter(|e| is_text_box(e) && goal_label(&e.label).is_some()).collect();
-    let wanted: Vec<String> = name_words(name).into_iter().filter(|w| !BOX_WORDS.contains(&w.as_str())).collect();
+    let boxes: Vec<&Element> = elements.iter().filter(|e| eligible(e) && goal_label(&e.label).is_some()).collect();
+    let wanted: Vec<String> = requested.into_iter().filter(|w| !BOX_WORDS.contains(&w.as_str())).collect();
     if wanted.is_empty() {
         // "the text box": the window's only box, when it has just one.
         return boxes;
@@ -426,6 +454,10 @@ fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
         let have = name_words(&e.label);
         wanted.iter().filter(|w| have.iter().any(|h| same(h, w))).count()
     };
+    // Never give a partial match (such as Last Name for First Name) to the planner.
+    if !boxes.iter().any(|e| hits(e) == wanted.len()) {
+        return vec![];
+    }
     let named: Vec<&Element> = boxes.iter().copied()
         .filter(|e| name_words(&e.label).len() == wanted.len() && hits(e) == wanted.len())
         .collect();
@@ -1142,6 +1174,15 @@ pub(super) async fn run_goal(run: Run, gen: u64, cancel: watch::Receiver<bool>) 
 }
 
 async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()> {
+    // After the first query edit, Continue cannot replay the search. Only this
+    // still-live generation owns its remaining steps.
+    let mut local_goal: Option<Goal> = None;
+    let mut edited_search: Option<(progress::Form, String)> = None;
+    let mut previous_results: Option<progress::Results> = None;
+    let mut confirmation: Option<progress::Confirmation> = None;
+    let mut waited_for_player = false;
+    let mut unchanged_scrolls = 0;
+    let mut retried_scroll = false;
     let mut last_receipt: Option<Receipt> = None;
     // Set once an act is sent; `last_receipt` can't tell, as each decision takes it.
     let mut acted = false;
@@ -1205,6 +1246,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let Some((config, level, vision)) = resolved else {
             return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
         };
+        let goal = local_goal.clone().or(goal);
+        let scrolling = goal.as_ref().is_some_and(progress::latest_message);
+        let cursor_only = goal.as_ref().is_some_and(Goal::cursor_only);
+        let search_tail = goal.as_ref().and_then(progress::search_tail).map(str::to_owned);
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
@@ -1293,8 +1338,59 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
 
+        if let Some(check) = &confirmation {
+            if let progress::Selection::Playback { pause, .. } = &check.selection {
+                if check.same_player(&observation, !pause) {
+                    let message = if *pause { "Clicked Pause and the button now says Play" }
+                        else { "Clicked Play and the button now says Pause" };
+                    return run.end(gen, "status", "playback_changed", message);
+                }
+                if !waited_for_player && check.same_player(&observation, *pause) {
+                    // An unchanged control can lag. Observe once more without
+                    // another proposal, approval or input.
+                    waited_for_player = true;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    run.alive(gen)?;
+                    continue;
+                }
+                return run.end(gen, "warn", "playback_unverified", "I couldn't confirm the playback control changed");
+            }
+            return if check.changed(&observation) {
+                run.end(gen, "status", "navigation_changed", "The view changed")
+            } else {
+                run.end(gen, "warn", "navigation_unverified", "I couldn't confirm the switch, so I stopped")
+            };
+        }
+        let browser = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
+        let selection = if let Some(results) = &mut previous_results {
+            let request = run.search_page.get()?;
+            let page = run.rpc.page().await;
+            run.alive(gen)?;
+            let revision = page.ok().filter(|p| p["loaded"] == true).as_ref().and_then(page_revision);
+            if observation.app != request.app || run.core.lock().unwrap().target_bundle.as_ref() != Some(&request.bundle)
+                || !revision.zip(request.baseline.get()).is_some_and(|(r, before)| r > *before
+                    && *request.results.get_or_init(|| r) == r)
+            {
+                return run.end(gen, "steer", "search_page_changed", "I couldn't verify the new results page");
+            }
+            match results.observe(&observation) {
+                Ok(None) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    run.alive(gen)?;
+                    continue;
+                }
+                Ok(Some(target)) => Some(progress::Selection::Ordinal { target }),
+                Err(()) => return run.end(gen, "steer", "results_unclear", "I couldn't confirm the order of the results"),
+            }
+        } else if field.is_some() || then.is_some() { None } else {
+            match progress::Selection::resolve(&goal_text, &handles, &observation, browser) {
+                Ok(step) => step,
+                Err(why) => return run.end(gen, "steer", "selection_missing", why),
+            }
+        };
         // Bind the direct command to one text control, never a nearby label or a
         // second field. The helper revalidates the same ref after approval.
+        let no_return = goal_text.ends_with(" without pressing Return");
         let (direct_target, goal_text) = if let Some(name) = &field {
             let found = named_fields(&observation.elements, name);
             let element = match found.as_slice() {
@@ -1309,7 +1405,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             // message box") is named to it as it is on screen ("Message the room").
             let goal_text = match goal_label(&element.label) {
                 Some(label) if !label.eq_ignore_ascii_case(name.trim()) => {
-                    let rest = if goal_text.ends_with(" without submitting") { " without submitting" } else { "" };
+                    let rest = if no_return || goal_text.ends_with(" without submitting") { " without submitting" } else { "" };
                     format!("Type v1 into {label}{rest}")
                 }
                 _ => goal_text,
@@ -1339,35 +1435,83 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         run.alive(gen)?;
         let asked = std::time::Instant::now();
-        let decided = run
-            .deps
-            .decider
-            .decide(
+        // Reject an unprovable follow-up before editing the original field.
+        if let Some(tail) = search_tail.as_deref().filter(|tail| !tail.is_empty()) {
+            if !browser || progress::result_position(tail).is_none() {
+                return run.end(gen, "steer", "results_unavailable", "I need a browser and a position from first to fifth");
+            }
+        }
+        let search = if let Some((form, tail)) = &edited_search {
+            let submit = local_goal.as_ref()
+                .and_then(|goal| progress::Search::after_edit(goal, &observation, form, tail));
+            if submit.is_none() {
+                return run.end(gen, "warn", "search_changed", "I couldn't verify the search field, so I stopped");
+            }
+            submit
+        } else {
+            match search_tail.map(|tail| progress::Search::start(tail, &observation)) {
+                Some(Err(())) => return run.end(gen, "steer", "search_ambiguous", "I couldn't identify one search field and button"),
+                Some(Ok(step)) => step,
+                None => None,
+            }
+        };
+        // The Mac projection trims field values and limits them to 120 characters.
+        // Never leave a partial edit behind if the full query cannot be checked.
+        if matches!(search, Some(progress::Search::Edit { .. }))
+            && !handles.get("v1").is_some_and(|v| v.trim() == v && v.chars().count() <= 120)
+        {
+            return run.end(gen, "steer", "query_unverifiable",
+                "Use up to 120 characters with no spaces at either end so I can check the search");
+        }
+        let proposal = if let Some(progress::Search::Submit { button, .. }) = &search {
+            // The explicit query has been verified. The only permitted action is
+            // a click on this fresh ref, subject to the same approval as any click.
+            run.deps.activity.log("search_submit", json!({"step":step}));
+            Proposal { view, verb: Verb::Click { target: button.clone() }, note: None }
+        } else {
+            let planner_goal = match (&search, &selection) {
+                (Some(progress::Search::Edit { field, .. }), _) =>
+                    format!("{goal_text}. First use replace_field on the search field {field} with value v1. No other action yet."),
+                (_, Some(step)) => step.prompt(&goal_text),
+                _ if scrolling => format!("{goal_text}. If the newest message is visible, finish. Otherwise scroll down 5 steps using the ref of the active conversation's scrollable list. Never use coordinates. If you cannot identify that list, ask. Omit notes."),
+                _ => progress::draft_goal(goal_text, direct_target.map(String::as_str).filter(|_| then.is_none()), cursor_only),
+            };
+            let decided = run.deps.decider.decide(
                 &config,
                 DecisionRequest {
-                    goal: goal_text,
+                    goal: planner_goal,
                     intent_revision: rev,
-                    last_receipt: last_receipt.take(),
+                    last_receipt: last_receipt.clone(),
                     observation: observation.clone(),
                     allow_image,
                 },
                 cancel.clone(),
-            )
-            .await;
-        run.alive(gen)?;
+            ).await;
+            run.alive(gen)?;
         run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
             "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
             "outcome":outcome_code(&decided),"status":match &decided { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
-        let proposal = match decided {
-            Ok(decision) => decision.proposal,
-            Err(error) => {
-                if let DecisionError::Proposal(code) = &error {
-                    // Daemon log only: the reason code, never the model's words.
-                    eprintln!("[apex-driver] model answer unusable: {code}");
+            match decided {
+                Ok(decision) => {
+                    last_receipt = None;
+                    decision.proposal
                 }
-                return match error_sentence(&error, acted) {
-                    Some(text) => run.end(gen, "warn", "model_error", text),
-                    None => None,
+                Err(DecisionError::Proposal(apex_core::computer_live::ProposalError::Incomplete))
+                    if scrolling && !retried_scroll => {
+                    // No proposal was accepted. A new step must observe again;
+                    // keep the last actual receipt, never replay its input.
+                    retried_scroll = true;
+                    continue;
+                }
+                Err(error) => {
+                    if let DecisionError::Proposal(code) = &error {
+                        // Daemon log only: the reason code, never the model's words.
+                        eprintln!("[apex-driver] model answer unusable: {code}");
+                    }
+                    return match error_sentence(&error, acted) {
+                        Some(text) => run.end(gen, "warn", "model_error", text),
+                        None => None,
+                    }
                 }
             }
         };
@@ -1405,6 +1549,18 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
 
+        if selection.as_ref().is_some_and(|step| !step.permits(&proposal.verb)) {
+            return run.end(gen, "steer", "selection_mismatch", "I couldn't confirm that action");
+        }
+        if scrolling && !progress::scroll_step(&proposal.verb, &observation) {
+            return run.end(gen, "steer", "scroll_mismatch", "I couldn't confirm where to scroll");
+        }
+        if search.as_ref().is_some_and(|step| !step.permits(&proposal.verb)) {
+            return run.end(gen, "steer", "search_mismatch", "I couldn't confirm the next search step");
+        }
+        if cursor_only && !matches!(&proposal.verb, Verb::TypeText { target: None, value } if value == "v1") {
+            return run.end(gen, "steer", "cursor_mismatch", "I couldn't confirm typing at the current cursor");
+        }
         let (sentence, ask, value) = match &proposal.verb {
             Verb::Inspect { target } => {
                 // By Feel: inspecting a slider, stepper or number field hands the control to the
@@ -1566,6 +1722,32 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // The area this scroll goes into, as the screen shows it now. A scroll with no area found leaves none, so if it
         // isn't confirmed nothing proves the next one moves anything: it stops.
         let scroll_area = scrolling.then(|| scrolled_area(&observation, &proposal.verb)).flatten();
+        if let Some(progress::Search::Submit { tail, .. }) = &search {
+            if !tail.is_empty() {
+                let bundle = run.core.lock().unwrap().target_bundle.clone();
+                let Some((bundle, results)) = bundle.filter(|_| browser).zip(progress::Results::new(&observation, tail)) else {
+                    return run.end(gen, "steer", "results_unavailable", "I couldn't verify the browser search");
+                };
+                run.search_page.set(SearchPage { app: observation.app.clone(), bundle, submit_view: view,
+                    baseline: Default::default(), results: Default::default() }).ok()?;
+                previous_results = Some(results);
+            }
+        }
+        if selection.is_some() || matches!(search, Some(progress::Search::Edit { .. })) {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen { return None; }
+            local_goal = core.goal.take();
+            if matches!(selection, Some(progress::Selection::Back)) {
+                let armed = core.target_bundle.as_ref().is_some_and(|bundle| {
+                    super::navigation::browser_bundle(bundle)
+                        && run.back.set(BackRequest { app: observation.app.clone(), bundle: bundle.clone() }).is_ok()
+                });
+                if !armed {
+                    drop(core);
+                    return run.end(gen, "warn", "back_unavailable", "I couldn't verify the browser, so I didn't press Back");
+                }
+            }
+        }
         if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
             run.alive(gen)?;
             run.deps.activity.log("goal_end", json!({"kind":"status","code":"budget_limit"}));
@@ -1675,7 +1857,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 }
                 // Anything else is a goal of its own, in the person's words, planned from a fresh look.
                 let Some(next) = then.as_deref().and_then(Goal::parse) else {
-                    return run.end(gen, "status", "typed", "Typed without submitting");
+                    let message = if no_return { "Typed, but you said not to press Return, so I didn't" } else { "Typed without submitting" };
+                    return run.end(gen, "status", "typed", message);
                 };
                 run.deps.activity.log("typed_then", json!({}));
                 {
@@ -1690,8 +1873,54 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if field.is_some() =>
                 return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the field"),
-            ReceiptStatus::Verified | ReceiptStatus::NotChecked => {}
+            ReceiptStatus::Verified if selection.is_some() && receipt.effects == 1 => {
+                if let Some(step) = selection {
+                    if matches!(step, progress::Selection::Draft { .. }) {
+                        return run.end(gen, "status", "typed", "Typed without submitting");
+                    }
+                    if matches!(step, progress::Selection::Ordinal { .. }) {
+                        if previous_results.is_some() {
+                            return run.end(gen, "status", "result_clicked", "Clicked the result");
+                        }
+                        return run.end(gen, "status", "link_clicked", "Clicked a link");
+                    }
+                    if matches!(step, progress::Selection::Play { .. }) {
+                        return run.end(gen, "status", "item_clicked", "Clicked the item");
+                    }
+                    confirmation = Some(progress::Confirmation { selection: step, before: observation });
+                }
+            }
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if selection.is_some() =>
+                return run.end(gen, "warn", "selection_unverified", "I couldn't verify that action, so I stopped"),
+            ReceiptStatus::Verified if search.is_some() && receipt.effects == 1 => {
+                match search? {
+                    progress::Search::Edit { form, tail, .. } => edited_search = Some((form, tail)),
+                    progress::Search::Submit { tail, .. } if tail.is_empty() =>
+                        return run.end(gen, "status", "search_sent", "Clicked Search"),
+                    progress::Search::Submit { tail, .. } => {
+                        edited_search = None;
+                        local_goal = Some(Goal { text: format!("Search was submitted. {tail}. Use only the new result ref."),
+                            handles: Default::default(), field: None, then: None });
+                    }
+                }
+            }
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if search.is_some() =>
+                return run.end(gen, "warn", "search_unverified", "I couldn't verify the search step, so I stopped"),
+            ReceiptStatus::Verified if cursor_only && receipt.effects == 1 => {
+                let message = if no_return { "You said not to press Return, so I didn't" } else { "Typed at the cursor" };
+                return run.end(gen, "status", "typed", message);
+            }
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if cursor_only =>
+                return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the text"),
+            ReceiptStatus::Verified => unchanged_scrolls = 0,
+            ReceiptStatus::NotChecked => {}
             ReceiptStatus::NoVisibleChange => {
+                if scrolling {
+                    unchanged_scrolls += 1;
+                    if unchanged_scrolls >= 2 {
+                        return run.end(gen, "warn", "scroll_stalled", "The view stopped moving, so I stopped scrolling");
+                    }
+                }
                 run.deps.activity.log("notice", json!({"code":"no_visible_change"}));
                 run.emit(shelf_event("status", "That didn't seem to change anything"));
             }
@@ -2047,6 +2276,50 @@ fn page_shows(page: &Value, domain: &str) -> bool {
     site(&host) == site(&domain.to_ascii_lowercase()) && page["loaded"].as_bool() != Some(false)
 }
 
+fn page_revision(page: &Value) -> Option<u32> {
+    let host = page["host"].as_str()?;
+    if host.is_empty() || host.len() > 253 || !host.split('.').all(|part| {
+        !part.is_empty() && part.len() <= 63 && !part.starts_with('-') && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) { return None; }
+    u32::try_from(page["revision"].as_u64()?).ok().filter(|v| *v > 0)
+}
+
+/// A changed title can be an unread count. Read the bound page after one
+/// verified Back and report only a loaded address change. No second key.
+async fn finish_back(run: &Run, gen: u64, request: &BackRequest, baseline: u32) -> Option<()> {
+    let unverified = || run.end(gen, "warn", "back_unverified", "I pressed Back but couldn't confirm the page changed");
+    let view = {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return None; }
+        let view = core.next_view;
+        core.next_view += 1;
+        view
+    };
+    let fresh = run.rpc.observe(view, false).await;
+    run.alive(gen)?;
+    if !fresh.ok().and_then(|v| parse_observation(v, view))
+        .is_some_and(|o| o.app == request.app && o.withheld.is_none()) {
+        return unverified();
+    }
+    let deadline = Instant::now() + PAGE_WAIT.min(Duration::from_secs(3));
+    loop {
+        run.alive(gen)?;
+        if Instant::now() >= deadline { return unverified(); }
+        let result = timeout_at(deadline, run.rpc.page()).await;
+        run.alive(gen)?;
+        let Ok(Ok(page)) = result else { return unverified() };
+        if run.core.lock().unwrap().target_bundle.as_ref() != Some(&request.bundle) { return unverified(); }
+        if let Some(revision) = page_revision(&page) {
+            if revision < baseline { return unverified(); }
+            if revision > baseline && page["loaded"] == true {
+                return run.end(gen, "status", "back_changed", "The page changed");
+            }
+        }
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(200))).await;
+    }
+}
+
 /// "open <app> [and …]": find the installed app, bring it forward (⌘↵ or Autopilot), bind its
 /// window, then hand the rest of the goal to the planner in that app. A name that isn't an
 /// installed app is an ordinary goal ("open the second message").
@@ -2256,7 +2529,7 @@ async fn confirm_and_act(
         }
         // A timeout or takeover after dispatch must not make a single edit
         // replayable via Continue, even if we never get its receipt.
-        if core.goal.as_ref().is_some_and(|goal| goal.field.is_some()) {
+        if core.goal.as_ref().is_some_and(|goal| goal.field.is_some() || goal.cursor_only()) {
             core.goal = None;
         }
         core.acting = true;
@@ -2273,9 +2546,50 @@ async fn confirm_and_act(
     // another generation, sends nothing (primitive review of c83f2a78).
     if !matches!(&opened, Ok(v) if v["open"] == true && v["planning_generation"] == gen) {
         let _ = run.rpc.fence(false, gen, rev).await;
+        run.alive(gen)?;
+        run.core.lock().unwrap().acting = false;
         run.end(gen, "warn", "fence_failed", "I couldn't start that");
         return None;
     }
+    if let Some(request) = run.search_page.get() {
+        let page = run.rpc.page().await;
+        run.alive(gen)?;
+        let caps = (run.deps.caps)();
+        let verified = matches!(proposal.verb, Verb::Click { .. })
+            && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+            && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
+            && page.ok().filter(|p| p["loaded"] == true).as_ref().and_then(page_revision).is_some_and(|r| {
+                if view == request.submit_view { request.baseline.set(r).is_ok() }
+                else { request.results.get() == Some(&r) }
+            });
+        if !verified {
+            let _ = run.rpc.fence(false, gen, rev).await;
+            run.alive(gen)?;
+            run.core.lock().unwrap().acting = false;
+            run.end(gen, "warn", "search_unavailable", "I couldn't verify the page, so I didn't click");
+            return None;
+        }
+    }
+    let back = if let Some(request) = run.back.get() {
+        // The approval wait may have outlasted the page. Read the baseline
+        // after approval and recheck generation and permissions before input.
+        let page = run.rpc.page().await;
+        run.alive(gen)?;
+        let caps = (run.deps.caps)();
+        let baseline = page.ok().as_ref().and_then(page_revision).filter(|_| {
+            matches!(&proposal.verb, Verb::PressKey { keys } if keys == "cmd+leftbracket")
+                && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+                && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
+        });
+        let Some(revision) = baseline else {
+            let _ = run.rpc.fence(false, gen, rev).await;
+            run.alive(gen)?;
+            run.core.lock().unwrap().acting = false;
+            run.end(gen, "warn", "back_unavailable", "I couldn't verify the page, so I didn't press Back");
+            return None;
+        };
+        Some((request, revision))
+    } else { None };
     // A capability pulled while the fence request was outstanding voids the act, read again right before it goes.
     let caps = (run.deps.caps)();
     if !(caps.decide && caps.supervised) || (autopilot && !caps.autopilot) {
@@ -2285,6 +2599,8 @@ async fn confirm_and_act(
         } else {
             ("supervised_revoked", "Supervised mode was switched off, so I didn't do it")
         };
+        run.alive(gen)?;
+        run.core.lock().unwrap().acting = false;
         run.end(gen, "warn", code, say);
         return None;
     }
@@ -2328,6 +2644,11 @@ async fn confirm_and_act(
     }
     run.alive(gen)?;
     match (result, receipt) {
+        (_, Some(r)) if back.is_some() && r.status == ReceiptStatus::Verified && r.effects == 1 => {
+            let (request, baseline) = back?;
+            finish_back(run, gen, request, baseline).await;
+            None
+        }
         (_, Some(receipt)) => Some(receipt),
         // A reply that is not ours (stale / foreign receipt) must never lead to another act.
         (Ok(_), None) => {
@@ -2386,6 +2707,12 @@ mod tests {
         // Deck's message box is called "Message the room": "the message box" failed with "use its exact name".
         let deck = [el("e1", "AXButton", "Send"), el("e2", "AXTextArea", "Message the room"),
                     el("e3", "AXTextField", "Search threads")];
+        assert!(refs(&[el("e1", "AXTextField", "Last Name")], "first name field").is_empty());
+        let searches = [el("e1", "AXSearchField", "Message"), el("e2", "AXTextField", "Search messages"),
+                        el("e3", "AXComboBox", "Filter by subject")];
+        assert!(refs(&searches, "message").is_empty());
+        assert!(refs(&searches, "subject").is_empty());
+        assert_eq!(refs(&searches, "search messages"), ["e2"]);
         assert_eq!(refs(&deck, "message box"), ["e2"]);
         assert_eq!(refs(&deck, "Message the room"), ["e2"], "the exact name still works");
         assert_eq!(refs(&deck, "messages field"), ["e2"]);

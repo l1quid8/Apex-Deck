@@ -9,7 +9,7 @@ import { setThreadTrashed, TrashDeliveryHolds } from "./threadTrash.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Backend } from "./backend";
 import type { HostConnectionStore } from "./hostConnections";
-import type { Access, Pane, ParticipantConfig, RoomEvent, RoomSnapshot, Speed, Workspace } from "./types";
+import type { Access, Pane, ParticipantConfig, RoomEvent, RoomOptions, RoomSnapshot, Speed, Workspace } from "./types";
 import { workspaceHost } from "./hostSession.ts";
 import { addFolders, setHidden } from "./workspaces.ts";
 import { ChatDeliveryController, JsonChatDeliveryStorage, type ChatDeliverySnapshot } from "./chatDelivery.ts";
@@ -172,20 +172,22 @@ export interface DesktopChats {
   promoteOver(row: ChatEntry): Promise<ChatEntry | null>;
 }
 
-export function useDesktopChats({ machines, backendOf, connectionOf, onError, storage = localStorage }: {
+export function useDesktopChats({ machines, backendOf, connectionOf, onError, storage = localStorage, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false } }: {
   machines: ChatMachine[];
   backendOf(hostId: string): Backend | null;
   connectionOf(hostId: string): HostConnectionStore | null;
   onError(message: string): void;
   storage?: Pick<Storage, "getItem" | "setItem">;
+  /** Settings defaults for new threads; read when a chat is created so a stale closure cannot pin it off. */
+  newThread?: RoomOptions;
 }): DesktopChats {
   const [catalog, setCatalog] = useState<ChatCatalog>(emptyCatalog);
   const [rooms, setRooms] = useState<Record<string, boolean | undefined>>({});
   const [problems, setProblems] = useState<Record<string, string>>({});
   const [tick, setTick] = useState(0);
   const [statusTick, setStatusTick] = useState(0);
-  const live = useRef({ machines, backendOf, connectionOf, onError, storage });
-  live.current = { machines, backendOf, connectionOf, onError, storage };
+  const live = useRef({ machines, backendOf, connectionOf, onError, storage, newThread });
+  live.current = { machines, backendOf, connectionOf, onError, storage, newThread };
   const catalogRef = useRef(catalog);
   catalogRef.current = catalog;
 
@@ -312,7 +314,7 @@ export function useDesktopChats({ machines, backendOf, connectionOf, onError, st
     async create(hostId, profiles) {
       const backend = need(hostId);
       const id = `chat-${crypto.randomUUID()}`;
-      const snapshot = await backend.call<RoomSnapshot>("chat_create", { id, title: "New chat", participants: profiles.map((profile) => ({ profile })), options: { policy: "everyone", max_bot_hops: 3 } });
+      const snapshot = await backend.call<RoomSnapshot>("chat_create", { id, title: "New chat", participants: profiles.map((profile) => ({ profile })), options: { policy: "everyone", max_bot_hops: 3, status_emojis: live.current.newThread.status_emojis === true } });
       const row = parseChatEntry(hostId, { id, kind: "chat", title: "New chat", participants: snapshot.participants, updatedAt: Date.now(), archived: false, profiles: Object.fromEntries(snapshot.participants.map((bot, index) => [bot.id, profiles[index] ?? bot.id])) });
       if (!row) throw new Error(`${machineName(hostId)} didn't confirm the new chat.`);
       setCatalog((current) => withRoom(current, hostId, machineName(hostId), row));

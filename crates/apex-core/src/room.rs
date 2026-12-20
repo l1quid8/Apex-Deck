@@ -15,7 +15,7 @@ use crate::mention::{parse_mentions, MentionTarget};
 use crate::participant::{Participant, ParticipantError, Progress, ProgressSink, Reply, TurnRequest};
 use crate::participant_holds::{HeldMessage, ParticipantHolds};
 use crate::types::{AgentTool, Message, ParticipantConfig, ParticipantId, PlanWindow, Speaker, TokenTotals};
-use crate::view::{answers_system_for_capability, GeneratedUiCapability, pinned_section, render_view_hiding, system_prompt, Role, ViewTurn, COMPACT_ASK, COMPACT_SYSTEM, MAX_PIN_CHARS, PASS_TOKEN};
+use crate::view::{answers_system_for_capability, GeneratedUiCapability, pinned_section, render_view_hiding, system_prompt_with_status, Role, ViewTurn, COMPACT_ASK, COMPACT_SYSTEM, MAX_PIN_CHARS, PASS_TOKEN};
 
 /// Who answers a human message that does not @mention anyone.
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -37,6 +37,10 @@ fn default_bot_hops() -> Option<usize> {
     Some(3)
 }
 
+fn status_emojis_off(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomOptions {
     pub policy: TurnPolicy,
@@ -46,11 +50,15 @@ pub struct RoomOptions {
     /// new, or the person presses Stop.
     #[serde(default = "default_bot_hops")]
     pub max_bot_hops: Option<usize>,
+    /// Put at most one emoji at the front of status lines in this thread.
+    /// New threads take it from Settings; older threads default to off.
+    #[serde(default, skip_serializing_if = "status_emojis_off")]
+    pub status_emojis: bool,
 }
 
 impl Default for RoomOptions {
     fn default() -> Self {
-        Self { policy: TurnPolicy::Mention, max_bot_hops: None }
+        Self { policy: TurnPolicy::Mention, max_bot_hops: None, status_emojis: false }
     }
 }
 
@@ -1613,7 +1621,7 @@ impl Room {
     }
 
     pub(crate) fn turn_system(&self, config: &ParticipantConfig, answers: bool, capability: GeneratedUiCapability, plan: bool) -> String {
-        let mut system = system_prompt(config, &self.configs()) + &pinned_section(&self.pins)
+        let mut system = system_prompt_with_status(config, &self.configs(), self.options.status_emojis) + &pinned_section(&self.pins)
             + &if curation::stands(&self.curations) { curation::journal_section(self.journal_path.lock().unwrap().as_deref()) } else { String::new() }
             + &self.checklist_section(&config.id)
             // Before Plan mode's text: next_steps_request cuts that off the end.
@@ -1966,6 +1974,17 @@ mod approver_tests {
         let messages = reopened.snapshot().transcript;
         assert_eq!(messages[0].origin_seq, Some(first));
         assert!(messages[1].origin_seq.unwrap() > second);
+    }
+
+    #[test]
+    fn status_emojis_ride_with_the_thread_options_into_the_prompt() {
+        let bot = Arc::new(crate::testing::ScriptedParticipant::new("null", &["done"]));
+        let id = ParticipantId::new("null");
+        let plain = Room::new(vec![bot.clone()], RoomOptions::default()).request_for(&id).unwrap().1.system;
+        assert!(plain.contains("Do not add emojis to status updates in this thread."));
+        let emoji = Room::new(vec![bot], RoomOptions { status_emojis: true, ..RoomOptions::default() }).request_for(&id).unwrap().1.system;
+        assert!(emoji.contains("Status emojis are on in this thread."));
+        assert!(emoji.contains("Formatting must never change the meaning"));
     }
 
     #[test]

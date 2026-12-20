@@ -100,11 +100,69 @@ enum LiveTargetChoice {
   }
 }
 
+/// Per binding, not per site. A failed read must not create an apparent page change.
+/// Only the sequence number goes on the wire. A hash collision means no confirmation.
+final class LivePageTracker {
+  private let lock = NSLock()
+  private var closed = false
+  private var last: Int?
+  private var counter: UInt32 = 0
+
+  func reset(closing: Bool = false) {
+    lock.lock(); defer { lock.unlock() }
+    last = nil
+    counter = 0
+    if closing { closed = true }
+  }
+
+  func revision(_ url: URL?) -> UInt32? {
+    guard let url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+      let host = parts.host, LiveSession.hostName(host.lowercased()) != nil,
+      parts.user == nil, parts.password == nil else { return nil }
+    parts.fragment = nil
+    guard let hash = parts.string?.hashValue else { return nil }
+    lock.lock(); defer { lock.unlock() }
+    guard !closed else { return nil }
+    if last != hash {
+      last = hash
+      if counter < UInt32.max { counter += 1 }
+    }
+    return counter
+  }
+
+  /// Keep the existing first-document handoff check. A revision additionally
+  /// requires one top-level web area. Never descend into its embedded frames.
+  static func document<Node: Hashable>(_ root: Node, isWebArea: (Node) -> Bool?,
+    onFirst: (Node) -> Void = { _ in }, children: (Node) -> [Node]?) -> (first: Node?, unique: Bool) {
+    var queue = [root], seen = Set<Node>()
+    var first: Node?
+    var complete = true
+    var index = 0
+    while index < queue.count && seen.count < 400 {
+      let node = queue[index]
+      index += 1
+      guard seen.insert(node).inserted else { continue }
+      guard let isPage = isWebArea(node) else { complete = false; continue }
+      if isPage {
+        guard first == nil else { return (first, false) }
+        first = node
+        onFirst(node)
+      } else {
+        guard let next = children(node) else { complete = false; continue }
+        queue += next
+      }
+    }
+    return (first, first != nil && complete && index == queue.count)
+  }
+}
+
 /// The real `LiveBackend`: binds the front-most allowed window, projects it, revalidates a ref
 /// right before input, and delivers one foreground effect verified by `ActionCheck`.
 /// Everything except `abortDial`/`close` runs on the session's serial action queue.
 final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private let ax = Accessibility()
+  private let pageTracker = LivePageTracker()
   /// The reservation's own latch: real input in the target during an act refuses it.
   private let latch = Latch()
   private weak var activity: ActivityTap?
@@ -137,6 +195,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// the screen. Only set when the image was actually published; cleared by the next observe and `releaseTarget`.
   private var frozen: (view: UInt64, sample: FrozenSample)?
   private let dials = DialSlot()
+  private var searchBinding: LiveSearchBinding?
   /// UCU's switch for Electron apps and Chromium browsers (Deck, Slack, VS Code, Brave...): their page
   /// is invisible to accessibility until it is on. Shared with UCU so the two never fight over an app.
   private let pages: DriverPageAccess?
@@ -176,18 +235,25 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   func page() throws -> LivePage {
     guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID else { throw Refusal("target_gone") }
     return ax.withDeadline(0.5) {
-      var queue = [t.window]
-      var seen = Set<AXUIElement>()
-      while !queue.isEmpty, seen.count < 400 {
-        let next = queue.removeFirst()
-        guard seen.insert(next).inserted else { continue }
-        if string(next, kAXRoleAttribute) == "AXWebArea" {
-          let url = attr(next, kAXURLAttribute).flatMap { CFGetTypeID($0) == CFURLGetTypeID() ? ($0 as! URL) : nil }
-          return LivePage(host: url?.host, loaded: attr(next, "AXLoaded") as? Bool)
+      var url: URL?, loaded: Bool?
+      let result = LivePageTracker.document(t.window, isWebArea: { node in
+        string(node, kAXRoleAttribute).map { $0 == "AXWebArea" }
+      }, onFirst: { node in
+        // Preserve the first page's handoff result even when checking the
+        // rest of the window for a second top-level document exhausts the budget.
+        url = attr(node, kAXURLAttribute).flatMap { CFGetTypeID($0) == CFURLGetTypeID() ? ($0 as! URL) : nil }
+        loaded = attr(node, "AXLoaded") as? Bool
+      }, children: { node in
+        // The preceding role read sets a bounded timeout. Missing children
+        // are normal for a leaf. A timeout is not proof of an empty subtree.
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &value) {
+        case .success: return value as? [AXUIElement]
+        case .attributeUnsupported, .noValue: return []
+        default: return nil
         }
-        queue += attr(next, kAXChildrenAttribute) as? [AXUIElement] ?? []
-      }
-      return LivePage(host: nil, loaded: nil)
+      })
+      return LivePage(host: url?.host, loaded: loaded, revision: result.unique ? pageTracker.revision(url) : nil)
     }
   }
 
@@ -208,6 +274,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// Drops the previous binding (capture, input latch, tap listener) before a new goal binds its own.
   private func releaseTarget() {
+    pageTracker.reset()
+    searchBinding = nil
     capture?.stop(); capture = nil; captureStarted = false
     if let listener { activity?.remove(listener); self.listener = nil }
     latch.stop()
@@ -351,6 +419,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let scene = capture.revisions.scene
     let observation = try projector.project(view: view, scene: scene, app: appName, title: LiveText.clean(t.title), read: read,
       frozen: frozen, wantImage: wantImage, withheld: withheld, table: &table)
+    searchBinding = LiveSearchBinding(observation)
     resolved = nil
     let focus = focusedElement(t)
     observedFocus = (view, focus, focus.flatMap { focusState($0) })
@@ -677,6 +746,29 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   // MARK: revalidate
 
+  private static let scrollRoles: Set<String> = ["AXScrollArea", "AXList", "AXTable", "AXOutline"]
+
+  /// A wheel can be consumed by a nested scroller even when the original
+  /// list is still an ancestor. Stop at the first scrollable owner.
+  static func checkScrollOwner<Node>(_ expected: Node, expectedRole: String, hit: Node?,
+    role: (Node) -> String?, parent: (Node) -> Node?, same: (Node, Node) -> Bool,
+    checkOpen: () throws -> Void) throws {
+    var candidate = hit
+    for _ in 0..<8 {
+      try checkOpen()
+      guard let node = candidate, let current = role(node), !current.isEmpty else { break }
+      if scrollRoles.contains(current) {
+        guard current == expectedRole, same(node, expected) else { break }
+        try checkOpen()
+        return
+      }
+      if same(node, expected) || LiveObservationBuilder.actionableRoles.contains(current)
+        || ["AXSecureTextField", "AXScrollBar", "AXWebArea", "AXWindow"].contains(current) { break }
+      candidate = parent(node)
+    }
+    throw LiveNotDelivered(code: "target_changed")
+  }
+
   /// The element under `point` is `entry` or one of its descendants (a button's label, a row's cell).
   private func hit(_ point: CGPoint, is entry: AXUIElement, pid: pid_t) -> Bool {
     var found: AXUIElement?
@@ -842,6 +934,51 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let observed = observedFocus.flatMap { $0.view == view ? $0 : nil }
     // Stop, a takeover or the input latch. Checked on every pass of a wait.
     func stillOpen() throws {
+      try guardOpen()
+      try latch.check(id)
+      // The hover or a previous wheel event may have put a different list
+      // under the pointer. Check before moving and again before every wheel.
+      if case .scroll = act, let entry, Self.scrollRoles.contains(entry.role) {
+        var hit: AXUIElement?
+        let root = AXUIElementCreateApplication(t.app.processIdentifier)
+        // An enabled state read when the list was projected must still read (primitive review of the ab9f59fb
+        // candidate: losing it is never permission).
+        guard let frame = rect(entry.handle), Self.near(frame, entry.frame),
+          LiveExact.enabledHolds(entry.exact?.enabled, attr(entry.handle, kAXEnabledAttribute) as? Bool),
+          AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success
+        else { throw LiveNotDelivered(code: "target_changed") }
+        try Self.checkScrollOwner(entry.handle, expectedRole: entry.role, hit: hit,
+          role: { string($0, kAXRoleAttribute) }, parent: { element($0, kAXParentAttribute) },
+          same: { CFEqual($0, $1) }, checkOpen: { try guardOpen(); try self.latch.check(id) })
+        if delivery == .foreground, NSWorkspace.shared.frontmostApplication?.processIdentifier != t.app.processIdentifier {
+          throw LiveNotDelivered(code: "target_changed")
+        }
+        try guardOpen()
+        try latch.check(id)
+        return
+      }
+      // Input calls this again after the hover delay, immediately before each
+      // down event. A hover may have changed the query or covered the button.
+      guard let pair = searchBinding, case .click(let ref) = act, pair.button == ref else { return }
+      try pair.check(act, view: view) { fieldRef in
+        guard let button = entry, let field = try? self.table.resolve(ref: fieldRef, view: view),
+              field.recognized == nil, button.recognized == nil,
+              self.belongs(field.handle, to: t.window), let frame = rect(field.handle),
+              Self.near(frame, field.frame), self.hit(point, is: button.handle, pid: t.app.processIdentifier)
+        else { return nil }
+        // Both exactly as projected: whole label and value, enabled state as read (primitive review of the ab9f59fb
+        // candidate: the signature's first 120 characters and an assumed "enabled" let a changed control pass).
+        let control = Self.liveRead(button.handle)
+        let live = Self.liveRead(field.handle)
+        guard control.readable, control.role == button.role, Self.exactHolds(button.exact, control.exact),
+              live.readable, !live.secure, !Policy.protectedRole(live.rawRole, live.subrole),
+              live.role == field.role, Self.exactHolds(field.exact, live.exact) else { return nil }
+        // The projection may be cleaned or truncated. Compare the entire raw value.
+        return LiveProjector.valueText(field.handle)
+      }
+      if delivery == .foreground, NSWorkspace.shared.frontmostApplication?.processIdentifier != t.app.processIdentifier {
+        throw LiveNotDelivered(code: "target_changed")
+      }
       try guardOpen()
       try latch.check(id)
     }
@@ -1646,6 +1783,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   func abortDial() { dials.abort() }
 
   func close() {
+    pageTracker.reset(closing: true)
     guard dials.shutdown() else { return }
     capture?.stop()
     if let listener { activity?.remove(listener) }
