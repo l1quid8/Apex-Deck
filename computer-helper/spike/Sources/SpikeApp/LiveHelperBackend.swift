@@ -615,14 +615,17 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     return now.sameKind(bound) && LiveExact.enabledHolds(bound.enabled, now.enabled)
   }
 
-  /// The nearest scroll area above `owner` (never `owner` itself), every role on the way up read: `.unknown` when one
-  /// doesn't read or the path runs past 64 levels, `.none` when the top is reached without one. The area's state is
-  /// left for `areaHolds` to read.
-  static func areaAbove<E>(_ owner: E, role: (E) -> String?, parent: (E) -> E?) -> (handle: E?, known: Bool) {
+  /// The nearest scroll area above `owner` (never `owner` itself), every role on the way up read. None is known only
+  /// once the walk reaches `top`, the window the view was read from (where `LiveArea.outside` starts). A parent that
+  /// doesn't read, a role that doesn't read, a path that ends anywhere else or runs past 64 levels is unknown: a failed
+  /// or timed-out AXParent read comes back nil, and a list moved into area B whose parent stopped reading took all three
+  /// wheel events as "still in no area" (primitive review of c2429927). The area's state is left for `areaHolds`.
+  static func areaAbove<E>(_ owner: E, top: E, role: (E) -> String?, parent: (E) -> E?,
+    same: (E, E) -> Bool) -> (handle: E?, known: Bool) {
     var current = parent(owner)
     for _ in 0..<64 {
-      guard let node = current else { return (nil, true) }
-      guard let r = role(node), !r.isEmpty else { return (nil, false) }
+      guard let node = current, let r = role(node), !r.isEmpty else { return (nil, false) }
+      if same(node, top) { return (nil, true) }
       if r == "AXScrollArea" { return (node, true) }
       current = parent(node)
     }
@@ -634,7 +637,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// area the view recorded (`LiveEntry.area`), never one found later (primitive review of 6359e2bc: the list moved from
   /// "Conversation A" to "Conversation B" between the look and the scroll, and B was bound). Holds only while the
   /// nearest scroll area above the owner (`areaAbove`) is still that one and reads as it was then (`ownerHolds`: whole
-  /// name, role, enabled state); recorded with none above it, there must still be none. Unknown never holds.
+  /// name, role, enabled state); recorded with none above it, the walk up must still reach the window without one.
+  /// Unknown never holds.
   static func areaHolds<E>(bound: LiveArea<E>, now: (handle: E?, known: Bool), read: (E) -> LiveExact?,
     same: (E, E) -> Bool) -> Bool {
     guard now.known else { return false }
@@ -650,7 +654,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// When a named list, table or outline is aimed at: the area the view recorded for it (`LiveEntry.area`) must be
   /// known, readable and not disabled now, and still be the one it sits in (`areaHolds`). Returns it as the binding
   /// every wheel event and every bar sample then checks.
-  static func bindArea<E>(recorded: LiveArea<E>?, owner: E, role: (E) -> String?, parent: (E) -> E?,
+  static func bindArea<E>(recorded: LiveArea<E>?, owner: E, top: E, role: (E) -> String?, parent: (E) -> E?,
     read: (E) -> LiveExact?, same: (E, E) -> Bool) throws -> LiveArea<E> {
     guard let recorded else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
     switch recorded {
@@ -660,7 +664,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard let now = read(handle), !now.role.isEmpty else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
       guard now.enabled != false else { throw LiveNotDelivered(code: "disabled") }
     }
-    guard areaHolds(bound: recorded, now: areaAbove(owner, role: role, parent: parent), read: read, same: same)
+    guard areaHolds(bound: recorded, now: areaAbove(owner, top: top, role: role, parent: parent, same: same), read: read,
+      same: same)
     else { throw LiveNotDelivered(code: "target_changed") }
     return recorded
   }
@@ -1156,8 +1161,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     func wheelBound() -> Bool {
       guard let owner = wheelOwner, Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(owner).exact) else { return false }
       guard let bound = wheelArea else { return wheelOwnerExact?.role == "AXScrollArea" }
-      return Self.areaHolds(bound: bound, now: Self.areaAbove(owner, role: role, parent: parent),
-        read: { Self.liveRead($0).exact }, same: { CFEqual($0, $1) })
+      return Self.areaHolds(bound: bound, now: Self.areaAbove(owner, top: t.window, role: role, parent: parent,
+        same: { CFEqual($0, $1) }), read: { Self.liveRead($0).exact }, same: { CFEqual($0, $1) })
     }
     // The bound bar's position, only while the owner and its area still read as they were bound (`ownedPosition`).
     func boundPosition() -> Double? {
@@ -1231,7 +1236,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             // proof can read, never the one it sits in after the look.
             if ownerRead.exact.role != "AXScrollArea" {
               guard containerScroll, let entry, entry.recognized == nil else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
-              wheelArea = try Self.bindArea(recorded: entry.area, owner: owner, role: role, parent: parent,
+              wheelArea = try Self.bindArea(recorded: entry.area, owner: owner, top: t.window, role: role, parent: parent,
                 read: { Self.liveRead($0).exact }, same: { CFEqual($0, $1) })
             }
             guard wheelBound() else { throw LiveNotDelivered(code: "target_changed") }

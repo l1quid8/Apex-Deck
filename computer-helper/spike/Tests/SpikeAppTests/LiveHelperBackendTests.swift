@@ -984,8 +984,8 @@ final class LiveHelperBackendTests: XCTestCase {
       // 20 is an element between the list and area 2 whose role the tree doesn't give.
       let parentNow = { (e: Int) -> Int? in e == 3 ? parentOf3 : (e == 20 ? 2 : self.parent(e)) }
       let roleNow = { (e: Int) -> String? in roleOf[e] ?? self.role(e) }
-      return LiveHelperBackend.areaHolds(bound: bound, now: LiveHelperBackend.areaAbove(3, role: roleNow, parent: parentNow),
-        read: { _ in now }, same: ==)
+      return LiveHelperBackend.areaHolds(bound: bound,
+        now: LiveHelperBackend.areaAbove(3, top: 1, role: roleNow, parent: parentNow, same: ==), read: { _ in now }, same: ==)
     }
     XCTAssertTrue(holds(boundA, now: area("Conversation A")))
     XCTAssertFalse(holds(boundA, now: area("Conversation B")), "renamed")
@@ -1015,7 +1015,7 @@ final class LiveHelperBackendTests: XCTestCase {
     func bind(_ recorded: LiveArea<Int>?, parentOf3: Int? = 2, read: [Int: LiveExact] = [:]) -> String? {
       let reads: [Int: LiveExact] = [2: area("Conversation A"), 7: area("Conversation B")].merging(read) { $1 }
       do {
-        _ = try LiveHelperBackend.bindArea(recorded: recorded, owner: 3, role: self.role,
+        _ = try LiveHelperBackend.bindArea(recorded: recorded, owner: 3, top: 1, role: self.role,
           parent: { e in e == 3 ? parentOf3 : self.parent(e) }, read: { reads[$0] }, same: ==)
         return nil
       } catch let e as LiveNotDelivered { return e.code } catch { return "\(error)" }
@@ -1037,15 +1037,19 @@ final class LiveHelperBackendTests: XCTestCase {
   /// ("Conversation A"). The guard runs before the pointer moves and before every wheel event (`aimWheel`), and the
   /// proof's bar sample is read only while it holds on both sides (`boundPosition`).
   func testAChangedAreaStopsTheWheelAndItsProof() {
-    struct World { var title = "Conversation A"; var enabled: Bool? = true; var parentOf3 = 2; var bar = 0.25 }
+    struct World { var title = "Conversation A"; var enabled: Bool? = true; var parentOf3: Int? = 2; var bar = 0.25 }
     let list = LiveExact(role: "AXList", subrole: "", label: "Messages", value: nil, enabled: true, title: "Messages",
       description: nil)
     func run(_ change: (Int, inout World) -> Void) -> (posts: Int, sample: Double?) {
-      var world = World()
-      let boundArea = LiveArea<Int>.area(2, area(world.title, enabled: world.enabled))
+      runFrom(.area(2, area("Conversation A")), World(), change)
+    }
+    // `posts` counts every wheel event that went out, wherever the list then sat.
+    func runFrom(_ boundArea: LiveArea<Int>, _ start: World, _ change: (Int, inout World) -> Void) -> (posts: Int, sample: Double?) {
+      var world = start
       let guardHolds = { () -> Bool in
         LiveHelperBackend.ownerHolds(list, now: list) && LiveHelperBackend.areaHolds(bound: boundArea,
-          now: LiveHelperBackend.areaAbove(3, role: self.role, parent: { e in e == 3 ? world.parentOf3 : self.parent(e) }),
+          now: LiveHelperBackend.areaAbove(3, top: 1, role: self.role,
+            parent: { e in e == 3 ? world.parentOf3 : self.parent(e) }, same: ==),
           read: { e in e == 2 ? self.area(world.title, enabled: world.enabled) : self.area("Other") }, same: ==)
       }
       // Call 0 is before the pointer moves; the change hook runs after each call and after each post.
@@ -1075,6 +1079,40 @@ final class LiveHelperBackendTests: XCTestCase {
     let moved = run { at, w in if at == 7 { w.bar = 0.75 } }
     XCTAssertEqual(moved.posts, 3)
     XCTAssertEqual(moved.sample, 0.75)
+
+    // Primitive review of c2429927: the list was read directly under the window (1), in no area. A failed or timed-out
+    // AXParent read comes back nil, and nil was taken as "still in no area": moved into area 7 with its parent no
+    // longer reading, it took all three wheel events. Only reaching the window proves no area.
+    var outside = World(); outside.parentOf3 = 1
+    XCTAssertEqual(runFrom(.outside, outside) { at, w in if at == 0 { w.parentOf3 = 7 } }.posts, 0, "moved into B, parent reads")
+    XCTAssertEqual(runFrom(.outside, outside) { at, w in if at == 0 { w.parentOf3 = nil } }.posts, 0,
+      "moved into B, parent unreadable")
+    XCTAssertEqual(runFrom(.outside, outside) { at, w in if at == 3 { w.parentOf3 = nil } }.posts, 1,
+      "moved and lost its parent after the first wheel event")
+    XCTAssertEqual(runFrom(.area(2, area("Conversation A")), World()) { at, w in if at == 0 { w.parentOf3 = nil } }.posts, 0,
+      "a known area's list whose parent stopped reading")
+    XCTAssertNil(runFrom(.outside, outside) { at, w in if at == 7 { w.parentOf3 = nil } }.sample, "no sample once it stops")
+    let still = runFrom(.outside, outside) { at, w in if at == 7 { w.bar = 0.75 } }
+    XCTAssertEqual(still.posts, 3, "still directly under the window")
+    XCTAssertEqual(still.sample, 0.75)
+  }
+
+  /// Primitive review of c2429927: no scroll area is known only once the walk up reaches the window the view was read
+  /// from. A parent that doesn't read, a chain that ends anywhere else, or another window never proves it.
+  func testNoAreaIsProvenOnlyAtTheObservedWindow() {
+    // 30 is a group whose parent doesn't read; 31 is another window, 32 a group in it.
+    let extra: [Int: (String, Int?)] = [30: ("AXGroup", nil), 31: ("AXWindow", nil), 32: ("AXGroup", 31)]
+    func above(_ parentOf3: Int?, top: Int = 1) -> (handle: Int?, known: Bool) {
+      LiveHelperBackend.areaAbove(3, top: top, role: { extra[$0]?.0 ?? self.role($0) },
+        parent: { e in e == 3 ? parentOf3 : (extra[e].map { $0.1 } ?? self.parent(e)) }, same: ==)
+    }
+    XCTAssertTrue(above(1).known && above(1).handle == nil, "directly under the observed window")
+    XCTAssertEqual(above(2).handle, 2)
+    XCTAssertTrue(above(2).known)
+    XCTAssertFalse(above(nil).known, "the list's parent doesn't read")
+    XCTAssertFalse(above(30).known, "a parent above it doesn't read")
+    XCTAssertFalse(above(32).known, "the chain reaches another window")
+    XCTAssertFalse(above(1, top: 31).known, "the observed window was another")
   }
 
   /// Primitive review of c83f2a78: every wheel event reaches the scroller fixed before the pointer moved.
