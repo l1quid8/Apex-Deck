@@ -7,8 +7,8 @@
 
 use super::agents::resolve_qual_target;
 use apex_adapters::live_decision::{
-    BoxFuture, ChatCompletionsCodec, DecisionCodec, DecisionConfig, DecisionError, ResponsesCodec,
-    Route, Transport,
+    subscription_tool_from_origin, BoxFuture, ChatCompletionsCodec, DecisionCodec, DecisionConfig,
+    DecisionError, ResponsesCodec, Route, SubscriptionCodec, SubscriptionTransport, Transport,
 };
 use apex_adapters::live_qualify::{qualify, record_for, save_record, QualificationReport};
 use apex_core::computer_live::profile_id;
@@ -23,6 +23,7 @@ const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
 static CHAT_CODEC: ChatCompletionsCodec = ChatCompletionsCodec;
 static RESPONSES_CODEC: ResponsesCodec = ResponsesCodec;
+static SUBSCRIPTION_CODEC: SubscriptionCodec = SubscriptionCodec;
 
 /// Local HTTP transport matching `apex_adapters::live_decision`'s private
 /// `ReqwestTransport`: redirects disabled (so Bearer credentials never follow
@@ -112,6 +113,7 @@ fn codec_for(route: Route) -> (&'static dyn DecisionCodec, &'static str) {
     match route {
         Route::ChatCompletions => (&CHAT_CODEC, "chat_completions"),
         Route::Responses => (&RESPONSES_CODEC, "responses"),
+        Route::Subscription => (&SUBSCRIPTION_CODEC, "subscription"),
     }
 }
 
@@ -155,6 +157,13 @@ fn safe_base_url(base: &str) -> bool {
     true
 }
 
+fn safe_base_url_for(route: Route, base: &str) -> bool {
+    if route == Route::Subscription {
+        return subscription_tool_from_origin(base).is_some();
+    }
+    safe_base_url(base)
+}
+
 fn resolve_target_and_key(
     target_id: &str,
     saved: &[ParticipantConfig],
@@ -175,7 +184,9 @@ fn resolve_target_and_key(
             Some(resolved) => resolved,
             None => {
                 if let Some((probed, _)) = resolve_qual_target(target_id, saved, |_| true) {
-                    if safe_base_url(&probed.base_url) && !probed.model.trim().is_empty() {
+                    if safe_base_url_for(probed.route, &probed.base_url)
+                        && !probed.model.trim().is_empty()
+                    {
                         return Err("no_key");
                     }
                 }
@@ -183,7 +194,7 @@ fn resolve_target_and_key(
             }
         };
 
-    if !safe_base_url(&config.base_url) || config.model.trim().is_empty() {
+    if !safe_base_url_for(config.route, &config.base_url) || config.model.trim().is_empty() {
         return Err("unknown_target");
     }
 
@@ -217,6 +228,24 @@ pub(crate) async fn run_qualification(
     let Some(seed) = random_seed() else {
         return error_reply("transport");
     };
+    let is_subscription = matches!(
+        resolve_qual_target(target_id, saved, |_| true),
+        Some((cfg, _)) if cfg.route == Route::Subscription
+    );
+    if is_subscription {
+        let transport = SubscriptionTransport::new(crate::agents::login_path());
+        return run_qualification_with(
+            target_id,
+            saved,
+            qual_path,
+            &transport,
+            apex_adapters::keys::lookup,
+            seed,
+            now_secs(),
+            cancel,
+        )
+        .await;
+    }
     let transport = QualTransport::new();
     run_qualification_with(
         target_id,
@@ -336,11 +365,15 @@ mod tests {
         let user_text = body["messages"][1]["content"][0]["text"]
             .as_str()
             .or_else(|| body["input"][0]["content"][0]["text"].as_str())
-            .expect("user prompt text must be present in chat or responses request body");
+            .or_else(|| body["user_text"].as_str())
+            .expect("user prompt text must be present in chat, responses, or subscription request body");
         serde_json::from_str(user_text).expect("user prompt text must be valid JSON")
     }
 
     fn encode_tool_response(url: &str, proposal_args: String) -> Vec<u8> {
+        if url.ends_with("/subscription") {
+            return proposal_args.into_bytes();
+        }
         let payload = if url.ends_with("/responses") {
             json!({
                 "status": "completed",
@@ -673,12 +706,6 @@ mod tests {
         );
         media_agent.media = Some(MediaSettings::default());
 
-        let mut cli_agent = api_agent("cli-bot", "https://api.example.com/v1", "m", None);
-        cli_agent.backend = Backend::Agent {
-            tool: AgentTool::Codex,
-            model: Some("gpt-5".into()),
-        };
-
         let mut scripted_agent = api_agent("scripted-bot", "https://api.example.com/v1", "m", None);
         scripted_agent.backend = Backend::Scripted { lines: vec![] };
 
@@ -689,7 +716,7 @@ mod tests {
             Some("EXAMPLE_API_KEY"),
         );
 
-        let saved = vec![media_agent, cli_agent, scripted_agent, insecure_http];
+        let saved = vec![media_agent, scripted_agent, insecure_http];
         let transport = MockTransport::new(MockMode::Supervised);
 
         for bad_target in [
@@ -699,7 +726,6 @@ mod tests {
             "agent:deck-api\n",
             "preset:anthropic:claude",
             "agent:media-bot",
-            "agent:cli-bot",
             "agent:scripted-bot",
             "agent:remote-http",
         ] {
@@ -956,5 +982,49 @@ mod tests {
             unknown,
             json!({"version": 1, "state": "qualify", "ok": false, "error": "unknown_target"})
         );
+    }
+
+    #[tokio::test]
+    async fn subscription_agent_qualifies_and_persists_without_api_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let qual_path = dir.path().join("driver-qualifications.json");
+        let mut sub_agent = api_agent("codex-sub", "https://unused.example/v1", "m", None);
+        sub_agent.backend = Backend::Agent {
+            tool: AgentTool::Codex,
+            model: Some("gpt-5.3-codex".into()),
+        };
+        let saved = vec![sub_agent];
+        let transport = MockTransport::new(MockMode::Supervised);
+        let (_tx, rx) = watch::channel(false);
+
+        let out = run_qualification_with(
+            "agent:codex-sub",
+            &saved,
+            &qual_path,
+            &transport,
+            |_| None,
+            23,
+            1_750_000_900,
+            rx,
+        )
+        .await;
+
+        let expected_pid = profile_id("", "subscription://codex", "subscription", "gpt-5.3-codex");
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["profile_id"], expected_pid);
+        assert_eq!(out["level"], "supervised");
+        assert_eq!(out["cases"], 20);
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 20);
+        assert!(calls
+            .iter()
+            .all(|(u, b)| u == "subscription://codex/subscription" && b.is_none()));
+
+        let records = load_records(&qual_path);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].route, "subscription");
+        assert_eq!(records[0].origin, "subscription://codex");
+        assert_eq!(records[0].model, "gpt-5.3-codex");
+        assert_eq!(records[0].level, "supervised");
     }
 }

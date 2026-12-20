@@ -26,8 +26,8 @@ const MAX_STEPS_AUTOPILOT: usize = 60;
 
 // The shared types, the adapter and the capability store are the real ones.
 pub(super) use apex_adapters::live_decision::{
-    decide as adapter_decide, Decision, DecisionConfig, DecisionError, DecisionRequest, Route, ADAPTER_VERSION,
-    SCHEMA_VERSION,
+    decide_with_path as adapter_decide_with_path, Decision, DecisionConfig, DecisionError,
+    DecisionRequest, Route, ADAPTER_VERSION, SCHEMA_VERSION,
 };
 pub(super) use apex_adapters::live_qualify::{load_records, QualRecord};
 pub(super) use apex_core::computer_live::{
@@ -138,7 +138,7 @@ impl Decider for AdapterDecider {
         request: DecisionRequest,
         cancel: watch::Receiver<bool>,
     ) -> BoxFut<'a, Result<Decision, DecisionError>> {
-        Box::pin(adapter_decide(config, request, cancel))
+        Box::pin(adapter_decide_with_path(config, request, cancel, crate::agents::login_path()))
     }
 }
 
@@ -216,6 +216,7 @@ pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(Decis
     let route = match record.route.as_str() {
         "chat_completions" => Route::ChatCompletions,
         "responses" => Route::Responses,
+        "subscription" => Route::Subscription,
         _ => return None,
     };
     Some((

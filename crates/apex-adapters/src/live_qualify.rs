@@ -40,8 +40,12 @@ pub fn load_records(path: &Path) -> Vec<QualRecord> {
     items.into_iter().filter_map(|v| serde_json::from_value::<QualRecord>(v).ok()).collect()
 }
 
-/// `scheme://host[:port]` of a base URL; `None` if it is not plain http(s).
+/// `scheme://host[:port]` of a base URL, or `subscription://<tool>` for a
+/// known subscription-authenticated CLI agent. `None` otherwise.
 pub fn origin_of(base_url: &str) -> Option<String> {
+    if let Some(tool) = crate::live_decision::subscription_tool_from_origin(base_url) {
+        return Some(crate::live_decision::subscription_origin(tool));
+    }
     let (scheme, rest) = base_url.trim().split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {

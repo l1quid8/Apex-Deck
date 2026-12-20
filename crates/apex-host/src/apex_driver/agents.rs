@@ -3,7 +3,7 @@
 //! Pure, fail-closed mapping from Deck's saved `ParticipantConfig`s and
 //! `driver-qualifications.json` records into non-secret wire payloads for
 //! `driver.sock`. Never serializes API keys or environment variable names.
-use apex_adapters::live_decision::{DecisionConfig, Route, ADAPTER_VERSION, SCHEMA_VERSION};
+use apex_adapters::live_decision::{subscription_origin, DecisionConfig, Route, ADAPTER_VERSION, SCHEMA_VERSION};
 use apex_adapters::live_qualify::{clean_base_url, origin_of, QualRecord};
 use apex_core::computer_live::profile_id;
 use apex_core::{Access, AgentTool, Backend, ParticipantConfig};
@@ -212,43 +212,69 @@ pub(crate) fn load_driver_agents(
         let mut level = "none".to_string();
         let mut qualifiable = false;
 
-        if let Backend::OpenAiCompatible {
-            base_url,
-            model: raw_model,
-            api_key_env,
-        } = &p.backend
-        {
-            let trimmed_model = clean_text(raw_model, 80);
-            if !trimmed_model.is_empty() {
-                if let Some((_, origin)) = safe_base_url(base_url) {
-                    let (_, route_str) = route_for_origin(&origin);
-                    let trimmed_key = api_key_env
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|k| !k.is_empty());
-                    let key_name = trimmed_key.unwrap_or("");
-                    let pid = profile_id(key_name, &origin, route_str, &trimmed_model);
-                    level = qual_level(quals, &pid);
-                    pid_out = Some(pid);
-                    let key_ok = match trimmed_key {
-                        Some(k) => has_key(k),
-                        None => true,
-                    };
-                    qualifiable = key_ok;
-                    if qualifiable && candidates.len() < MAX_TARGETS {
-                        let target_id = format!("agent:{id}");
-                        if target_id.chars().count() <= 128 {
-                            candidates.push(QualCandidate {
-                                id: target_id,
-                                name: format!("{name} · {trimmed_model}").chars().take(80).collect(),
-                                model: trimmed_model,
-                                agent_id: Some(id.clone()),
-                                qualified: level.clone(),
-                            });
+        match &p.backend {
+            Backend::OpenAiCompatible {
+                base_url,
+                model: raw_model,
+                api_key_env,
+            } => {
+                let trimmed_model = clean_text(raw_model, 80);
+                if !trimmed_model.is_empty() {
+                    if let Some((_, origin)) = safe_base_url(base_url) {
+                        let (_, route_str) = route_for_origin(&origin);
+                        let trimmed_key = api_key_env
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|k| !k.is_empty());
+                        let key_name = trimmed_key.unwrap_or("");
+                        let pid = profile_id(key_name, &origin, route_str, &trimmed_model);
+                        level = qual_level(quals, &pid);
+                        pid_out = Some(pid);
+                        let key_ok = match trimmed_key {
+                            Some(k) => has_key(k),
+                            None => true,
+                        };
+                        qualifiable = key_ok;
+                        if qualifiable && candidates.len() < MAX_TARGETS {
+                            let target_id = format!("agent:{id}");
+                            if target_id.chars().count() <= 128 {
+                                candidates.push(QualCandidate {
+                                    id: target_id,
+                                    name: format!("{name} · {trimmed_model}").chars().take(80).collect(),
+                                    model: trimmed_model,
+                                    agent_id: Some(id.clone()),
+                                    qualified: level.clone(),
+                                });
+                            }
                         }
                     }
                 }
             }
+            Backend::Agent { tool, model: raw_model } => {
+                let origin = subscription_origin(*tool);
+                let model_key = raw_model
+                    .as_deref()
+                    .map(|m| clean_text(m, 80))
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                let pid = profile_id("", &origin, "subscription", &model_key);
+                level = qual_level(quals, &pid);
+                pid_out = Some(pid);
+                qualifiable = true;
+                if candidates.len() < MAX_TARGETS {
+                    let target_id = format!("agent:{id}");
+                    if target_id.chars().count() <= 128 {
+                        candidates.push(QualCandidate {
+                            id: target_id,
+                            name: format!("{name} · {model}").chars().take(80).collect(),
+                            model: model.clone(),
+                            agent_id: Some(id.clone()),
+                            qualified: level.clone(),
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
 
         if agents.len() < MAX_AGENTS {
@@ -298,39 +324,56 @@ pub(crate) fn resolve_qual_target(
         let p = saved
             .iter()
             .find(|p| p.media.is_none() && p.id.as_str() == agent_id)?;
-        let Backend::OpenAiCompatible {
-            base_url,
-            model,
-            api_key_env,
-        } = &p.backend
-        else {
-            return None;
-        };
-        let clean_model = clean_text(model, 80);
-        if clean_model.is_empty() {
-            return None;
-        }
-        let (cleaned_url, origin) = safe_base_url(base_url)?;
-        let (route, route_str) = route_for_origin(&origin);
-        let key_name = api_key_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(str::to_string);
-        if let Some(ref k) = key_name {
-            if !has_key(k) {
-                return None;
+        return match &p.backend {
+            Backend::OpenAiCompatible {
+                base_url,
+                model,
+                api_key_env,
+            } => {
+                let clean_model = clean_text(model, 80);
+                if clean_model.is_empty() {
+                    return None;
+                }
+                let (cleaned_url, origin) = safe_base_url(base_url)?;
+                let (route, route_str) = route_for_origin(&origin);
+                let key_name = api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_string);
+                if let Some(ref k) = key_name {
+                    if !has_key(k) {
+                        return None;
+                    }
+                }
+                Some((
+                    DecisionConfig {
+                        base_url: cleaned_url,
+                        route,
+                        model: clean_model,
+                        key_name,
+                    },
+                    route_str,
+                ))
             }
-        }
-        return Some((
-            DecisionConfig {
-                base_url: cleaned_url,
-                route,
-                model: clean_model,
-                key_name,
-            },
-            route_str,
-        ));
+            Backend::Agent { tool, model } => {
+                let model_key = model
+                    .as_deref()
+                    .map(|m| clean_text(m, 80))
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                Some((
+                    DecisionConfig {
+                        base_url: subscription_origin(*tool),
+                        route: Route::Subscription,
+                        model: model_key,
+                        key_name: None,
+                    },
+                    "subscription",
+                ))
+            }
+            _ => None,
+        };
     }
 
     for preset in PRESET_TARGETS {
@@ -448,15 +491,18 @@ mod tests {
         assert_eq!(agents[1].id, "negron");
         assert!(agents[1].full_access);
         assert_eq!(agents[1].model, "Gemini 4 Neon");
-        assert_eq!(agents[1].profile_id, None);
+        let negron_pid = profile_id("", "subscription://gemini", "subscription", "Gemini 4 Neon");
+        assert_eq!(agents[1].profile_id.as_deref(), Some(negron_pid.as_str()));
         assert_eq!(agents[1].level, "none");
-        assert!(!agents[1].qualifiable);
+        assert!(agents[1].qualifiable);
 
-        assert_eq!(targets.len(), 2);
+        assert_eq!(targets.len(), 3);
         assert_eq!(targets[0].id, "agent:venice");
         assert_eq!(targets[0].qualified, "supervised");
-        assert_eq!(targets[1].id, "preset:openai:gpt-4o-mini");
+        assert_eq!(targets[1].id, "agent:negron");
         assert_eq!(targets[1].qualified, "none");
+        assert_eq!(targets[2].id, "preset:openai:gpt-4o-mini");
+        assert_eq!(targets[2].qualified, "none");
 
         let serialized = serde_json::to_string(&(&agents, &targets)).unwrap();
         assert!(!serialized.contains("VENICE_API_KEY"));
@@ -524,5 +570,33 @@ mod tests {
 
         let (cfg, _) = resolve_qual_target("agent:venice", &[padded], |k| k == "VENICE_API_KEY").unwrap();
         assert_eq!(cfg.key_name.as_deref(), Some("VENICE_API_KEY"));
+    }
+
+    #[test]
+    fn all_subscription_tools_are_qualifiable_and_resolve_to_subscription_route() {
+        let saved = vec![
+            cli_agent("claude", "Claude", AgentTool::ClaudeCode, Some("claude-sonnet-4-5"), Access::Full),
+            cli_agent("codex", "Codex", AgentTool::Codex, Some("gpt-5.3-codex"), Access::Ask),
+            cli_agent("gemini", "Gemini", AgentTool::Gemini, None, Access::Full),
+            cli_agent("grok", "Grok", AgentTool::Grok, Some("grok-4"), Access::Ask),
+            cli_agent("muse", "Muse", AgentTool::Muse, Some("muse-spark"), Access::Full),
+        ];
+
+        let (agents, targets) = load_driver_agents(&saved, &[], |_| false);
+        assert_eq!(agents.len(), 5);
+        assert_eq!(targets.len(), 5);
+        for (agent, target) in agents.iter().zip(targets.iter()) {
+            assert!(agent.profile_id.is_some());
+            assert!(agent.qualifiable);
+            assert_eq!(target.id, format!("agent:{}", agent.id));
+            let (cfg, route_str) = resolve_qual_target(&target.id, &saved, |_| false).unwrap();
+            assert_eq!(cfg.route, Route::Subscription);
+            assert_eq!(route_str, "subscription");
+            assert_eq!(cfg.key_name, None);
+            assert!(cfg.base_url.starts_with("subscription://"));
+        }
+        let (gem_cfg, _) = resolve_qual_target("agent:gemini", &saved, |_| false).unwrap();
+        assert_eq!(gem_cfg.model, "default");
+        assert_eq!(gem_cfg.base_url, "subscription://gemini");
     }
 }

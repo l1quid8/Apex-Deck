@@ -34,7 +34,7 @@ struct DriverAgent: Equatable, Sendable, Identifiable {
     }
 
     var isQualified: Bool { level == "supervised" || level == "preview" }
-    /// True only when this agent has an API profile that passed qualification.
+    /// True only when this agent has a driving profile (API or subscription) that passed qualification.
     var canDrive: Bool { profileID != nil && isQualified }
 
     var badgeText: String {
@@ -191,21 +191,19 @@ enum DriverWireParser {
 
 enum AgentSelectionPolicy {
     enum MenuEntryState: Equatable, Sendable {
-        case appBased
         case missingKey
         case needsTest
         case drivable
     }
 
     static func menuState(for agent: DriverAgent) -> MenuEntryState {
-        guard agent.profileID != nil else { return .appBased }
-        if agent.isQualified { return .drivable }
+        if agent.profileID != nil && agent.isQualified { return .drivable }
         return agent.qualifiable ? .needsTest : .missingKey
     }
 
     /// Returns the active drivable agent for the menu bar face. Never falls back
-    /// to an unqualified or app-based agent, and never shows a mismatched face
-    /// when a standalone model profile is selected.
+    /// to an unqualified agent, and never shows a mismatched face when a
+    /// standalone model profile is selected.
     static func activeAgent(
         in agents: [DriverAgent],
         selectedID: String?,
