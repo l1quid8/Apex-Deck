@@ -73,7 +73,8 @@ const C = Math.cos;
 
 /** The colour at `t` seconds, eased per channel through the stops. */
 export function inkAt(t: number): string {
-  const n = (t % (CYCLE_STEP_SECONDS * CYCLE_COLORS.length)) / CYCLE_STEP_SECONDS;
+  // The first animation frame can be timestamped just before the effect starts.
+  const n = (Math.max(0, t) % (CYCLE_STEP_SECONDS * CYCLE_COLORS.length)) / CYCLE_STEP_SECONDS;
   const i = Math.floor(n);
   const f = (1 - C(PI * (n - i))) / 2;
   const channel = (stop: number, at: number) => parseInt(CYCLE_COLORS[stop % CYCLE_COLORS.length].slice(at, at + 2), 16);

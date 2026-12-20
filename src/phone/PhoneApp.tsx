@@ -3610,6 +3610,7 @@ export function PhoneApp() {
               Connecting to the worker thread… <button type="button" onClick={() => setQuestionLink(null)}>Dismiss</button>
             </div>}
             {showAlfredConversation ? <ApexAgentAll
+              thinkingIndicator={thinkingIndicator}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
               alfredAvatarActions={{ computers: links.map(link => {
                 const assistant = personal?.assistant;
@@ -5538,9 +5539,13 @@ function ThreadView(props: {
           const open = Boolean(watching[id]);
           const words = toolLine(turnWords(turn, asking(id), props.plan));
           // "Null is writing…", but a named step reads as itself: "Running: npm test".
-          const doing = /^(Thinking|Writing|Working|Planning|Waiting for you)$/.test(words) ? `${name} is ${words.toLowerCase()}…` : words;
+          const phaseLabel = /^(Thinking|Writing|Working|Planning|Waiting for you)$/.test(words);
+          const doing = paused ? "Waiting for connection" : phaseLabel ? `${name} is ${words.toLowerCase()}…` : words;
           const stepCount = turn.work.structured ? turn.work.steps.length : turn.steps.length;
-          const companion = phoneCompanionMode({ asking: asking(id), planning: Boolean(props.plan), phase: turn.phase });
+          const companion = phoneCompanionMode({
+            asking: asking(id), planning: Boolean(props.plan), phase: turn.phase, offline: paused,
+            toolOutsideWindow: !structured && !phaseLabel,
+          });
           return (
             <PhoneWorkingTurn key={`w-${id}`} name={name} doing={doing} header={by(id, true)} open={open}
               progressId={`ph-progress-${id}`} onToggle={() => watch(id)} stepCount={stepCount}

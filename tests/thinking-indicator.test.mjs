@@ -6,6 +6,8 @@ register(new URL("./helpers/tsx-loader.mjs", import.meta.url), { parentURL: impo
 const React = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
 const motion = await import("../src/thinkingMotion.ts");
+const { COMPANION_PHRASES } = await import("../src/liveCompanionEngine.ts");
+const { ParticleActivity } = await import("../src/ParticleActivity.tsx");
 const { ThinkingGlyph } = await import("../src/ThinkingGlyph.tsx");
 const { PhoneWorkingTurn } = await import("../src/phone/PhoneWorkingTurn.tsx");
 const phoneAppearance = await import("../src/phone/appearance.ts");
@@ -130,6 +132,7 @@ test("with random off every turn takes the chosen shape", () => {
 // ---- Color cycle ----
 
 test("the cycle starts on mint, repeats every twelve seconds and stays valid", () => {
+  assert.equal(inkAt(-0.001), CYCLE_COLORS[0], "a slightly early first frame starts on mint");
   assert.equal(inkAt(0), CYCLE_COLORS[0]);
   assert.equal(inkAt(12), inkAt(0));
   assert.equal(inkAt(24), inkAt(0));
@@ -254,26 +257,40 @@ const workingTurn = (over = {}) => renderToStaticMarkup(React.createElement(Phon
   asking: false, companion: null, onStop: noop, ...over,
 }));
 
-test("the phone line shows the glyph instead of the dots when it is set", () => {
-  const html = workingTurn({ thinkingIndicator: DEFAULT_THINKING_INDICATOR, runKey: "p:null:1" });
-  assert.match(html, /class="thinking-glyph"/);
-  assert.doesNotMatch(html, /working-dots/);
-  assert.match(html, /role="status">Null is thinking…/);
-  assert.match(html, /aria-label="Stop Null"/);
+test("desktop and phone pair one particle with a decorative phrase and a stable status", () => {
+  const prefs = DEFAULT_THINKING_INDICATOR;
+  const desktop = renderToStaticMarkup(React.createElement(ParticleActivity, { prefs, runKey: "desktop", status: "Thinking" }));
+  const phone = workingTurn({ companion: "full", thinkingIndicator: prefs, runKey: "phone" });
+  for (const html of [desktop, phone]) {
+    const phrase = html.match(/class="lc-phrase" aria-hidden="true">([^<]+)</)?.[1];
+    assert.ok(COMPANION_PHRASES.includes(phrase), phrase);
+    assert.equal(html.match(/class="thinking-glyph"/g)?.length, 1);
+    assert.equal(html.match(/role="status"/g)?.length, 1);
+    assert.doesNotMatch(html, /working-dots|lc-mover/);
+  }
+  assert.match(desktop, /role="status">Thinking</);
+  assert.match(phone, /role="status">Null is thinking…</);
+  assert.match(phone, /aria-label="Null: Null is thinking. Show progress, 2 steps"/);
+  assert.match(phone, /aria-label="Stop Null"/);
   clearThinking();
 });
 
-test("the phone keeps the three dots when there is no preference", () => {
-  const html = workingTurn();
-  assert.match(html, /class="working-dots"/);
-  assert.doesNotMatch(html, /thinking-glyph/);
+test("offline phone turns keep dots even with a saved indicator", () => {
+  for (const thinkingIndicator of [null, DEFAULT_THINKING_INDICATOR]) {
+    const html = workingTurn({ thinkingIndicator, doing: "Waiting for connection" });
+    assert.match(html, /class="working-dots"/);
+    assert.match(html, /role="status">Waiting for connection</);
+    assert.doesNotMatch(html, /thinking-glyph|lc-phrase/);
+  }
 });
 
-test("the companion still wins over the glyph on the phone", () => {
-  const html = workingTurn({ companion: "full", thinkingIndicator: DEFAULT_THINKING_INDICATOR });
-  assert.match(html, /class="lc"/);
-  assert.doesNotMatch(html, /thinking-glyph/);
-  assert.doesNotMatch(html, /working-dots/);
+test("requests, writing, planning and named steps keep their real labels", () => {
+  for (const doing of ["Waiting for you", "Writing", "Planning", "Running tests"]) {
+    const asking = doing === "Waiting for you";
+    const html = workingTurn({ doing, asking, companion: asking ? "waiting" : "gentle", thinkingIndicator: DEFAULT_THINKING_INDICATOR });
+    assert.ok(html.includes(`class="lc-phrase">${doing}</span>`));
+    assert.doesNotMatch(html, /thinking-glyph|working-dots/);
+  }
 });
 
 // ---- The phone's own copy ----

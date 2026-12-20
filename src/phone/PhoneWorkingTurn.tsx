@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { LiveActivityCompanion, type CompanionMode } from '../LiveActivityCompanion';
-import { ThinkingGlyph } from '../ThinkingGlyph';
+import { ParticleActivity } from '../ParticleActivity';
 import type { ThinkingIndicator } from '../thinkingMotion';
 import { toolLine } from '../phoneRules';
 import { ChevronDown } from './icons';
@@ -21,15 +21,13 @@ export function PhoneWorkingTurn({ name, doing, header, open, progressId, onTogg
     <div className={`ph-working${asking ? ' asking' : ''}`}>
       <button type="button" className="ph-working-toggle" aria-expanded={open} aria-controls={progressId}
         aria-label={`${name}: ${doing.replace(/…$/, '')}. ${open ? 'Hide' : 'Show'} progress${stepCount > 0 ? `, ${stepCount === 1 ? '1 step' : `${stepCount} steps`}` : ''}`} onClick={onToggle}>
-        {companion ? (
+        {companion === 'full' && thinkingIndicator && !asking ? (
+          <ParticleActivity runKey={runKey ?? name} prefs={thinkingIndicator} status={doing} />
+        ) : companion ? (
           <LiveActivityCompanion mode={companion} status={doing} showStatus />
         ) : (
           <>
-            {thinkingIndicator ? (
-              <ThinkingGlyph runKey={runKey ?? name} prefs={thinkingIndicator} />
-            ) : (
-              <span className="working-dots" aria-hidden="true"><i /><i /><i /></span>
-            )}
+            <span className="working-dots" aria-hidden="true"><i /><i /><i /></span>
             <span className="ph-grow ph-ellipsis" role="status">{doing}</span>
           </>
         )}

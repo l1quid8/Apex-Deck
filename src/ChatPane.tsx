@@ -120,7 +120,7 @@ import { ChangedFilesStrip } from "./ChangedFilesStrip";
 import { GitChangesMenu, type GitMenuRequest } from "./GitChangesMenu";
 import { MAX_STEPS_SHOWN, SavedSteps, WorkSteps, InterruptedSteps } from "./WorkSteps.tsx";
 import { LiveActivityCompanion } from "./LiveActivityCompanion.tsx";
-import { ThinkingGlyph } from "./ThinkingGlyph.tsx";
+import { ParticleActivity } from "./ParticleActivity.tsx";
 import { DEFAULT_THINKING_INDICATOR, type ThinkingIndicator } from "./thinkingMotion";
 import { companionModeFor, companionStatusFor } from "./liveCompanionState.ts";
 import { applyStepEvent, createStepsIndexLoader, currentActivityLabel, dropStepsFrom, emptyTurnSteps, hasLiveActivityWindow, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
@@ -4425,19 +4425,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 ))}
                 {answered[id] && <div className="qform-answered">You answered: {answered[id]}</div>}
                 <div className={`working-line ${asks[id]?.length ? "asking" : quiet ? "quiet" : ""}${showingLiveActivity ? " working-line-compact" : ""}${companion ? " working-line-companion" : ""}`} role={companion === "full" ? undefined : "status"}>
-                  {companion ? (
+                  {companion === "full" && thinkingIndicator ? (
+                    <ParticleActivity runKey={`${pane.id}:${id}:${turn?.startedAt}`} prefs={thinkingIndicator} status={companionStatus} />
+                  ) : companion ? (
                     <LiveActivityCompanion mode={companion} status={companionStatus} />
                   ) : !showingLiveActivity ? (
                     <>
-                      {thinkingIndicator ? (
-                        <ThinkingGlyph runKey={`${pane.id}:${id}:${turn?.startedAt ?? 0}`} prefs={thinkingIndicator} />
-                      ) : (
-                        <span className="working-dots" aria-hidden="true">
-                          <i />
-                          <i />
-                          <i />
-                        </span>
-                      )}
+                      <span className="working-dots" aria-hidden="true"><i /><i /><i /></span>
                       <span className="working-status">{companionStatus}</span>
                     </>
                   ) : null}
