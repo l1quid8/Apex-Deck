@@ -28,6 +28,7 @@ import { DesignPanel } from "./DesignPanel";
 import { RightPhone } from "./RightPhone";
 import { RightWorktreesTab } from "./RightWorktrees";
 import { DEFAULT_LANDING_TEXTURE } from "./settings";
+import { DEFAULT_THINKING_INDICATOR } from "./thinkingMotion";
 import { TerminalPane } from "./TerminalPane";
 import { DEFAULT_APPEARANCE, type AppearanceValues } from "./themes";
 import { useAppearance } from "./useAppearance";
@@ -48,6 +49,7 @@ const EMPTY_BUNDLE: ChatBundle = {
   confirmSteer: true,
   chipParts: { tool: true, effort: true, usage: true },
   landingTexture: DEFAULT_LANDING_TEXTURE,
+  thinkingIndicator: DEFAULT_THINKING_INDICATOR,
   // No Run buttons until the owner says whether Settings has them on.
   codeRunButtons: false,
 };
@@ -451,6 +453,7 @@ function PaneBody({ snapshot, route, title, ptyId, url, previewSource, openExter
                 onVoiceSettings={(voice) => send({ type: "voice-settings", voice })}
                 chipParts={bundle.chipParts}
                 landingTexture={bundle.landingTexture}
+                thinkingIndicator={bundle.thinkingIndicator}
                 codeRunButtons={bundle.codeRunButtons}
                 details={details}
                 artifactsHost={paneArtifacts}
@@ -646,6 +649,7 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
                   confirmSteer={bundle.confirmSteer}
                   chipParts={bundle.chipParts}
                   landingTexture={bundle.landingTexture}
+                  thinkingIndicator={bundle.thinkingIndicator}
                   onActivity={() => {}}
                   onSignal={() => {}}
                   details={isArtifacts ? undefined : details}

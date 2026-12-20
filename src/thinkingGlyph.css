@@ -1,0 +1,12 @@
+/* The thinking indicator in a working line, beside the words. Sized in the same
+   em the words use, so it tracks text size and never crowds the line. */
+.thinking-glyph {
+  flex: none;
+  display: block;
+  width: 1.7em;
+  height: 1.7em;
+  overflow: visible;
+}
+@media (prefers-reduced-motion: reduce) {
+  .thinking-glyph { overflow: visible; }
+}
