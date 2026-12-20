@@ -3986,6 +3986,83 @@ mod live {
     }
 
     #[tokio::test]
+    async fn continue_keeps_an_unproven_scroll_and_never_says_all_done_after_it() {
+        // Primitive review of 94d1cfe1: after an uncertain scroll ("delivery_uncertain", one effect) the goal held, and
+        // Continue started it again with both marks cleared, so a second scroll went in, or Finish said "All done". The
+        // marks belong to the goal: an uncertain receipt, or none at all before a takeover, keeps them across Continue.
+        use crate::apex_driver::decision::Direction;
+        let stopped = "I couldn't confirm the last scroll moved anything, so I stopped";
+        let unproven = "I stopped there, but I couldn't confirm every step went in";
+        for (how, next, acts, says) in [
+            ("uncertain", "scroll", vec!["scroll"], stopped),
+            ("uncertain", "finish", vec!["scroll"], unproven),
+            ("no_receipt", "scroll", vec!["scroll"], stopped),
+            ("no_receipt", "finish", vec!["scroll"], unproven),
+            ("uncertain_click", "finish", vec!["click"], unproven),
+            ("uncertain_click", "scroll", vec!["click", "scroll"], unproven),
+        ] {
+            for autopilot in [true, false] {
+                // "no_receipt": the act's answer is held back until after the takeover, and then it is "verified": a
+                // receipt for an interrupted generation settles nothing.
+                let late: Arc<StdMutex<Option<serde_json::Value>>> = Arc::default();
+                let held_back = late.clone();
+                let reply: Arc<Reply> = Arc::new(move |m, p| {
+                    let mut a = default_reply(m, p)?;
+                    if m == "driver/observe" {
+                        a["elements"][0]["role"] = json!("AXList");
+                    }
+                    if m == "driver/act" && p["binding"]["view"] == 1 {
+                        if how == "no_receipt" {
+                            *held_back.lock().unwrap() = Some(json!({"jsonrpc":"2.0","id":p["__id"],"result":a}));
+                            return None;
+                        }
+                        a["status"] = json!("uncertain");
+                        a["detail"] = json!("delivery_uncertain");
+                        a["effects"] = json!(1);
+                    }
+                    Some(a)
+                });
+                let d = decider(move |n, r| {
+                    let v = view_of(r);
+                    let scroll = prop(v, Verb::Scroll { target: "e1".into(), steps: 3, direction: Direction::Down });
+                    Ok(match (n, how, next) {
+                        (0, "uncertain_click", _) => click(v, "e1"),
+                        (0, _, _) | (1, _, "scroll") => scroll,
+                        _ => finish(v),
+                    })
+                }, false);
+                let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+                r.autopilot.store(autopilot, Ordering::SeqCst);
+                // The latest-message request allows only scrolls; the click case is a plain one.
+                goal(&mut r.app, if how == "uncertain_click" { "Scroll down the list" } else { "Scroll to the latest message" }).await;
+                let approve = |r: &Rig, confirm: &serde_json::Value| r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed",
+                    "params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+                if !autopilot {
+                    let confirm = r.app.until(is_confirm).await.pop().unwrap();
+                    approve(&r, &confirm);
+                }
+                if how == "no_receipt" {
+                    while r.count("driver/act") == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
+                    r.app.until(|v| v["phase"] == "held").await;
+                    let answer = late.lock().unwrap().take().unwrap();
+                    r.helper_says(answer);
+                } else {
+                    r.app.until(|v| v["phase"] == "held").await;
+                }
+                r.app.send("continue", json!({})).await;
+                if !autopilot && next == "scroll" && how == "uncertain_click" {
+                    let confirm = r.app.until(is_confirm).await.pop().unwrap();
+                    approve(&r, &confirm);
+                }
+                let seen = r.app.goal_over().await;
+                assert_eq!(acts_sent(&r), acts, "{how} {next} autopilot={autopilot}");
+                assert_eq!(last_shelf(&seen), says, "{how} {next} autopilot={autopilot}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn no_click_is_armed_for_a_return() {
         // Primitive review of 9c8bb0f3: a click is confirmed by a change in the clicked control itself, so it never
         // proves the field a Return would go into. "click Pay Now and press Enter" sends nothing and arms nothing,

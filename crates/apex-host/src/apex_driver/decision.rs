@@ -1189,14 +1189,20 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut replans = 0u8;
     // The box a direct typing command named, by label and role, for a following Return (`submit`).
     let mut bound_field: Option<(String, String)> = None;
-    // An act whose effect the helper couldn't confirm: the goal never ends as "All done" after it (primitive review of
-    // 0a262acf: typing aimed at a button, or two blind scrolls, then Finish, said "All done").
-    let mut unconfirmed = false;
-    // A scroll the helper couldn't confirm. No other scroll follows it in this goal: only the helper's own proof (the
-    // bound scroll bar moving the way it was scrolled) lets scrolling go on. The Host reading progress off the screen
-    // was routed around in four reviews running (0a262acf, ab9f59fb, 9c8bb0f3 and the 011479e5 candidate: a clock, a
-    // reordered or relabelled list, a list moved whole or replaced, and an unrelated control moving in it).
-    let mut blind_scroll = false;
+    // An act whose effect the helper couldn't confirm (`Core::unproven`): the goal never ends as "All done" after it
+    // (primitive review of 0a262acf: typing aimed at a button, or two blind scrolls, then Finish, said "All done").
+    // A scroll the helper couldn't confirm (`Core::blind_scroll`): no other scroll follows it in this goal, only the
+    // helper's own proof (the bound scroll bar moving the way it was scrolled) lets scrolling go on. The Host reading
+    // progress off the screen was routed around in four reviews running (0a262acf, ab9f59fb, 9c8bb0f3 and the 011479e5
+    // candidate). Both belong to the goal, not this generation: Continue keeps them, and an act sent in an earlier
+    // generation whose receipt never settled counts as unproven here (primitive review of 94d1cfe1).
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen {
+            return None;
+        }
+        core.fold_sent();
+    }
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
@@ -1611,7 +1617,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 };
                 return run.end(gen, "steer", "ask", text);
             }
-            Verb::Finish { .. } if unconfirmed => {
+            Verb::Finish { .. } if run.core.lock().unwrap().unproven => {
                 return run.end(gen, "warn", "finish_unconfirmed", "I stopped there, but I couldn't confirm every step went in")
             }
             Verb::Finish { .. } => return run.end(gen, "status", "finish", "All done"),
@@ -1718,7 +1724,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         // This step is a scroll (not `scrolling`, which says the request is a scroll to the latest message).
         let scroll_act = matches!(&proposal.verb, Verb::Scroll { .. } | Verb::ScrollAt { .. });
-        if scroll_act && blind_scroll {
+        if scroll_act && run.core.lock().unwrap().blind_scroll {
             run.deps.activity.log("notice", json!({"code":"scroll_no_progress"}));
             return run.end(gen, "steer", "scroll_no_progress", "I couldn't confirm the last scroll moved anything, so I stopped");
         }
@@ -1779,22 +1785,28 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return None;
             }
             core.pending_step = step_act;
+            core.pending_scroll = scroll_act;
         }
         let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm).await;
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
                 core.pending_step = false;
+                core.pending_scroll = false;
             }
         }
         let receipt = receipt?;
         acted = true;
         let confirmed = receipt.status == ReceiptStatus::Verified && receipt.effects >= 1;
-        if !confirmed && (receipt.effects >= 1 || receipt.status == ReceiptStatus::Verified) {
-            unconfirmed = true;
-        }
-        if scroll_act && !confirmed {
-            blind_scroll = true;
+        {
+            // Only this generation's own receipt settles the act it sent; with no receipt (`receipt?` above) the act
+            // stays sent and unproven for the next generation.
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen {
+                return None;
+            }
+            core.settle_sent(scroll_act, confirmed,
+                receipt.effects >= 1 || matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::Uncertain));
         }
         // A step of a request read whole counts only on the helper's verified receipt with an effect: nothing else
         // (not checked, no visible change, uncertain) is success or lets the next step go, and nothing is retried.
@@ -2625,6 +2637,10 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     core.steps_done = 0;
     core.step_tried = false;
     core.pending_step = false;
+    core.unproven = false;
+    core.blind_scroll = false;
+    core.pending_scroll = false;
+    core.sent = None;
     core.navigation = navigation;
     core.launch = launch;
     core.intent_revision += 1;

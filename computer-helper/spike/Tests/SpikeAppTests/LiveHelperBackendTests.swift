@@ -505,6 +505,38 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertFalse(LiveHelperBackend.ownerHolds(bound, now: nil))
   }
 
+  /// Primitive review of 94d1cfe1: right after the last wheel event the app switched the bound list from
+  /// "Conversation A" to "Conversation B" (or disabled it) and the same bar moved from 0.25 to 0.75. That sample
+  /// verified the scroll. A bar sample counts only while the owner holds both before and after the read.
+  func testAScrollBarSampleCountsOnlyWhileItsOwnerHolds() {
+    func list(_ title: String, enabled: Bool? = true) -> LiveExact {
+      LiveExact(role: "AXList", subrole: "", label: title, value: nil, enabled: enabled, title: title, description: nil)
+    }
+    let bound = list("Conversation A")
+    func sample(_ owners: [LiveExact?], bar: Double?) -> (Double?, Int, Int) {
+      var reads = 0, barReads = 0
+      let v = LiveHelperBackend.ownedPosition(holds: {
+        defer { reads += 1 }
+        return LiveHelperBackend.ownerHolds(bound, now: owners[min(reads, owners.count - 1)])
+      }, read: { barReads += 1; return bar })
+      return (v, reads, barReads)
+    }
+    XCTAssertEqual(sample([bound, bound], bar: 0.75).0, 0.75, "the same list, moved")
+    XCTAssertNil(sample([list("Conversation B")], bar: 0.75).0, "renamed before the read")
+    XCTAssertEqual(sample([list("Conversation B")], bar: 0.75).2, 0, "the bar isn't read for another list")
+    XCTAssertNil(sample([bound, list("Conversation B")], bar: 0.75).0, "renamed during the read")
+    XCTAssertNil(sample([bound, list("Conversation A", enabled: false)], bar: 0.75).0, "disabled during the read")
+    XCTAssertNil(sample([bound, nil], bar: 0.75).0, "stopped reading")
+    XCTAssertNil(sample([bound, bound], bar: nil).0, "no bar reading")
+    XCTAssertEqual(sample([bound, bound], bar: 0.75).1, 2, "the owner is read on both sides of the bar")
+    // A renamed owner's sample is nil, and a nil sample on either side is never a scroll.
+    var before = ActionView(); before.targetScroll = 0.25
+    var after = ActionView(); after.targetScroll = sample([bound, list("Conversation B")], bar: 0.75).0
+    XCTAssertFalse(ActionCheck.scrolled(before, after))
+    after.targetScroll = sample([bound, bound], bar: 0.75).0
+    XCTAssertTrue(ActionCheck.scrolled(before, after))
+  }
+
   /// Review of ca416569: the value read can take 100 ms, and focus can move inside the app meanwhile (to another
   /// field or a password field) while the edited element still answers "hello". Focus is read again after the value
   /// and after the role check; any move, a protected element or no answer sends nothing.

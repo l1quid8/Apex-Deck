@@ -641,13 +641,47 @@ pub(super) struct Core {
     pub step_tried: bool,
     /// The act being confirmed is that next step, marked tried the moment it is sent.
     pub pending_step: bool,
+    /// An act of this goal went in, or may have, and its effect wasn't proven: the goal never ends as "All done".
+    /// Kept across Continue; only a new goal resets it (primitive review of 94d1cfe1: Continue after an uncertain
+    /// scroll started with this cleared, then Finish said "All done").
+    pub unproven: bool,
+    /// A scroll of this goal went in, or may have, unproven: no other scroll goes in this goal, Continue included
+    /// (primitive review of 94d1cfe1: Continue after an uncertain scroll sent a second one).
+    pub blind_scroll: bool,
+    /// The act being confirmed is a scroll (set right before `confirm_and_act`, like `pending_step`).
+    pub pending_scroll: bool,
+    /// An act was sent and its receipt not yet settled: `Some(scroll)`. Set the moment it goes, so an act whose receipt
+    /// never came (a takeover, Stop or timeout meanwhile) counts as unproven in the next generation (`fold_sent`).
+    pub sent: Option<bool>,
 }
 
 impl Core {
-    /// Marks the pending step tried: called right before its act goes to the helper.
+    /// Marks the pending step tried and the act sent and unproven: called right before its act goes to the helper.
     pub(super) fn spend_pending(&mut self) {
         if std::mem::take(&mut self.pending_step) {
             self.step_tried = true;
+        }
+        self.fold_sent();
+        self.sent = Some(std::mem::take(&mut self.pending_scroll));
+    }
+
+    /// An act sent with no receipt settled for it went in as far as anyone knows, unproven.
+    pub(super) fn fold_sent(&mut self) {
+        if let Some(scroll) = self.sent.take() {
+            self.unproven = true;
+            self.blind_scroll |= scroll;
+        }
+    }
+
+    /// Settles the act just sent from its receipt: anything short of a verified effect leaves it unproven, and a
+    /// scroll short of one blocks every later scroll in the goal.
+    pub(super) fn settle_sent(&mut self, scroll: bool, confirmed: bool, delivered: bool) {
+        self.sent = None;
+        if !confirmed && delivered {
+            self.unproven = true;
+        }
+        if scroll && !confirmed {
+            self.blind_scroll = true;
         }
     }
 }
@@ -690,6 +724,10 @@ impl Core {
             steps_done: 0,
             step_tried: false,
             pending_step: false,
+            unproven: false,
+            blind_scroll: false,
+            pending_scroll: false,
+            sent: None,
         }
     }
 

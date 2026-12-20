@@ -615,6 +615,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     return now.sameKind(bound) && LiveExact.enabledHolds(bound.enabled, now.enabled)
   }
 
+  /// A scroll's proof sample: where the bound bar stands, read only while the owner reads as it was bound
+  /// (`ownerHolds`) both right before and right after the read. A list switched from "Conversation A" to
+  /// "Conversation B" right after the last wheel event, with the same area and bar moving, proved the earlier
+  /// conversation's scroll (primitive review of 94d1cfe1); an owner that changed or stopped reading gives no sample.
+  static func ownedPosition(holds: () -> Bool, read: () -> Double?) -> Double? {
+    guard holds(), let value = read(), holds() else { return nil }
+    return value
+  }
+
   /// The path from `hit` up to and including `owner` (empty if `owner` is not above it).
   static func wheelChain<E>(from hit: E?, to owner: E, parent: (E) -> E?, same: (E, E) -> Bool) -> [E] {
     var chain = [E]()
@@ -1090,6 +1099,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       if case .scroll = act, let entry, Self.containerRoles.contains(entry.role) { return true }
       return false
     }()
+    // The bound bar's position, only while the owner still reads as it was bound (`ownedPosition`).
+    func boundPosition() -> Double? {
+      guard let bound = scrollBar else { return nil }
+      return Self.ownedPosition(holds: { Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(bound.owner).exact) },
+        read: { self.scrollPosition(bound) })
+    }
     func aimWheel() throws {
       guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
       guard Self.wheelOwnerHolds(owner: owner, ownerRole: wheelOwnerRole, container: containerScroll, chain: wheelPath,
@@ -1160,7 +1175,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         observe: {
           var view = self.thumbnailView(t, id: id)
           if let entry { view.targetState = Self.liveState(entry.handle) }
-          if let bound = scrollBar { view.targetScroll = self.scrollPosition(bound) }
+          if scrollBar != nil { view.targetScroll = boundPosition() }
           return view
         },
         act: {
@@ -1189,7 +1204,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               try input.scroll(at: point, direction: direction, amount: steps, target: t, id: id, mode: delivery,
                 beforePost: {
                   calls += 1
-                  if calls == 2, let bound = scrollBar { wheelBase = self.scrollPosition(bound) }
+                  if calls == 2, scrollBar != nil { wheelBase = boundPosition() }
                   try goingPress(delivery, at: point, aim: aimWheel, hold: aimWheel)
                 })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
