@@ -4525,10 +4525,10 @@ export function PhoneApp() {
               <MenuRow label="New sub-thread" detail={sheetChat.parentId ? "1-level max" : "Separate thread under this chat"} disabled={Boolean(sheetChat.parentId)} onClick={() => {
                 if (sheetChat.parentId) return;
                 const row = sheetChat;
-                const host = hostsRef.current.get(row.hostId);
+                const host = hostsRef.current.find((item) => item.machine.id === row.hostId);
                 if (!host) { setNotice("Connect to this machine first."); return; }
                 const id = crypto.randomUUID();
-                host.call("sub_thread_create", { parent_id: row.id, id }).then(() => { setChatSheet(null); void refreshChats(row.hostId); }, (error) => setNotice(words(error)));
+                host.backend.call("sub_thread_create", { parentId: row.id, id }).then(() => { setChatSheet(null); void refreshChats(row.hostId); }, (error: unknown) => setNotice(words(error)));
               }} />
               <MenuRow label="Where this chat runs" detail={chatMachine(sheetChat.hostId).name} onClick={() => setChatSheet({ kind: "where", hostId: sheetChat.hostId, id: sheetChat.id })} />
               {!sheetChat.promotedTo && <MenuRow label="Move to a Work thread…" onClick={() => setChatSheet({ kind: "move", hostId: sheetChat.hostId, id: sheetChat.id })} />}
@@ -4552,10 +4552,10 @@ export function PhoneApp() {
               <MenuRow label="New sub-thread" detail={sheetChat.parentId ? "1-level max" : "Separate thread under this thread"} disabled={Boolean(sheetChat.parentId)} onClick={() => {
                 if (sheetChat.parentId) return;
                 const row = sheetChat;
-                const host = hostsRef.current.get(row.hostId);
+                const host = hostsRef.current.find((item) => item.machine.id === row.hostId);
                 if (!host) { setNotice("Connect to this machine first."); return; }
                 const id = crypto.randomUUID();
-                host.call("sub_thread_create", { parent_id: row.id, id }).then(() => { setChatSheet(null); void refreshChats(row.hostId); }, (error) => setNotice(words(error)));
+                host.backend.call("sub_thread_create", { parentId: row.id, id }).then(() => { setChatSheet(null); void refreshChats(row.hostId); }, (error: unknown) => setNotice(words(error)));
               }} />
               <MenuRow label="Rename…" onClick={() => setChatSheet({ kind: "rename", hostId: sheetChat.hostId, id: sheetChat.id, text: sheetChat.title })} />
               <MenuRow label={sheetChat.archived ? "Unarchive" : "Archive"} danger={!sheetChat.archived} onClick={() => {
@@ -4917,9 +4917,9 @@ const apiModelName = (models: ApiModel[], id: string) => models.find((m) => m.id
 /** One API account on one machine: its address and the name its key is saved under. */
 const apiAccountKey = (hostId: string, backend: { base_url: string; api_key_env: string | null }) => `${hostId}:${backend.base_url.trim().replace(/\/+$/, "")}|${backend.api_key_env ?? ""}`;
 
-function MenuRow({ label, detail, danger, onClick }: { label: string; detail?: string; danger?: boolean; onClick(): void }) {
+function MenuRow({ label, detail, danger, disabled, onClick }: { label: string; detail?: string; danger?: boolean; disabled?: boolean; onClick(): void }) {
   return (
-    <button type="button" className={`ph-srow${danger ? " ph-red" : ""}`} onClick={onClick}>
+    <button type="button" className={`ph-srow${danger ? " ph-red" : ""}`} disabled={disabled} onClick={onClick}>
       <span className="ph-grow"><strong>{label}</strong>{detail && <small>{detail}</small>}</span>
     </button>
   );

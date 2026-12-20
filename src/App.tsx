@@ -1642,7 +1642,7 @@ export function App() {
     }
     const id = crypto.randomUUID();
     try {
-      await backend.call("sub_thread_create", { parent_id: parent.id, id });
+      await backend.call("sub_thread_create", { parentId: parent.id, id });
       // Expand parent fold so the new child is visible immediately.
       const folds = readSubThreadFolds();
       const fKey = subThreadKey(hostId, parent.id);
