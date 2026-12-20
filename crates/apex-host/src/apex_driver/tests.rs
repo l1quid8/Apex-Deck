@@ -1619,6 +1619,132 @@ mod live {
     // reached the model, and Continue after its uncertain Return sent a second; an expired Return cue said nothing
     // had changed after a verified edit. (Mouse movement between the edit and the Return is the helper's: Swift.)
 
+    /// Review of 26332ff5: 37 requests and interruptions from Asstra's probes, each with the only input it may send
+    /// and, where it matters, what it may say. Courtesy and commas grant nothing, a click needs the whole name,
+    /// a ban on sending stops before input, a field's next step is judged before the box is touched, and nothing
+    /// unconfirmed is reported as done.
+    #[tokio::test]
+    async fn review_26332ff5_requests() {
+        for (name, command, steps, first, second, alter, status, effects, want, say) in [
+            ("prefix_plain", "can you press Enter", "backspace return", "", "", 0, "verified", 1, "", ""),
+            ("prefix_click", "could you press minus then Enter", "click minus return", "", "", 0, "verified", 1, "", ""),
+            ("prefix_comma", "please, press minus then Enter", "backspace minus return", "", "", 0, "verified", 1, "", ""),
+            ("prefix_stray", "uh, press minus then Enter", "backspace minus return", "", "", 0, "verified", 1, "", ""),
+            ("prefix_once", "press Tab once then press Enter", "backspace tab return", "", "", 0, "verified", 1, "", ""),
+            ("prefix_quoted", "can you type “hello” and press Enter", "tab type type return", "", "", 2, "not_checked", 1, "", ""),
+            ("prefix_polite", "can you type “hello” and press Enter", "type return", "", "", 0, "verified", 1, "type_text return", "Pressed Return"),
+            ("prefix_positive", "please press minus then Enter", "minus return", "", "", 0, "verified", 1, "minus return", "Pressed Return"),
+            ("prefix_negative", "please press minus then Enter", "backspace minus return", "", "", 0, "verified", 1, "", ""),
+            ("unknown_prior", "scroll down and press Enter", "click return", "", "", 0, "verified", 1, "", "which step Return comes after"),
+            ("follow_wrong", "press Enter then click Delete for Me", "return click", "Delete", "Delete for Me", 0, "verified", 1, "return", ""),
+            ("follow_right", "press Enter then click Delete for Me", "return exact", "Delete", "Delete for Me", 0, "verified", 1, "return e3", "All done"),
+            ("follow_now", "press Enter then click Pay Now", "return click", "Pay", "Pay Now", 0, "verified", 1, "return", ""),
+            ("follow_only", "press Enter then click Read Only", "return click", "Read", "Read Only", 0, "verified", 1, "return", ""),
+            ("follow_on", "press Enter then click Turn On", "return click", "Turn", "Turn On", 0, "verified", 1, "return", ""),
+            ("follow_on_right", "press Enter then click Turn On", "return exact", "Turn", "Turn On", 0, "verified", 1, "return e3", "All done"),
+            ("follow_and", "press Enter then click Save and Stop", "return click", "Save", "Save and Stop", 0, "verified", 1, "return", ""),
+            ("follow_dupe", "press Enter then click Blue adapter", "return click", "Blue adapter", "Blue adapter", 0, "verified", 1, "return", ""),
+            ("prior_short", "click Delete for Me and press Enter", "click return", "Delete", "Delete for Me", 0, "verified", 1, "", ""),
+            ("follow_held", "press Enter then press Tab", "return tab tab", "", "", 2, "uncertain", 1, "return tab", "couldn't confirm"),
+            ("follow_zero", "press Enter then press Tab", "return tab tab", "", "", 2, "verified", 0, "return tab", "couldn't confirm"),
+            ("return_held", "press Enter", "return return", "", "", 1, "uncertain", 1, "return", "couldn't confirm"),
+            ("field_zero", "type hello into Note and press enter", "replace return", "", "", 2, "verified", 0, "e2 return", "couldn't confirm"),
+            ("field_follow", "type hello into Note and press enter then press Tab", "replace return tab", "", "", 0, "verified", 1, "", ""),
+            ("field_twice", "type hello into Note and press enter twice", "replace return return", "", "", 0, "verified", 1, "", ""),
+            ("field_chain", "type hello into Note and press enter then press Tab and click Blue adapter", "replace return tab click", "", "", 0, "verified", 1, "", ""),
+            ("field_nosend", "type hello into Note and press enter but don't send it", "replace return", "", "", 0, "verified", 1, "", ""),
+            ("field_ok", "type hello into Note and press enter", "replace return", "", "", 0, "verified", 1, "e2 return", "Typed and pressed Return"),
+            ("caution", "press Enter but do not submit", "return", "", "", 0, "verified", 1, "", ""),
+            ("caution_pre", "without sending it, press Enter", "return", "", "", 0, "verified", 1, "", ""),
+            ("unsent", "press Enter and leave it unsent", "return", "", "", 0, "verified", 1, "", ""),
+            ("nosend", "type “hello” and press Enter without sending", "type return", "", "", 0, "verified", 1, "", ""),
+            ("ban_click", "press Enter but don't click anything", "return", "", "", 0, "verified", 1, "return", "Pressed Return"),
+        ] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/observe" {
+                    if !first.is_empty() {
+                        a["elements"][0]["label"] = json!(first);
+                        let mut row = a["elements"][0].clone();
+                        row["label"] = json!(second);
+                        row["ref"] = json!("e3");
+                        row["frame"] = json!([1, 17, 5, 5]);
+                        a["elements"].as_array_mut().unwrap().push(row);
+                    }
+                    if p["view"] != 1 { a["elements"][1]["value"] = json!("hello"); }
+                }
+                if m == "driver/act" && p["binding"]["view"] == alter {
+                    a["status"] = json!(status);
+                    a["effects"] = json!(effects);
+                    if status == "uncertain" { a["detail"] = json!("delivery_uncertain"); }
+                }
+                Some(a)
+            });
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                Ok(match steps.split_whitespace().nth(n) {
+                    Some("click") => click(v, "e1"),
+                    Some("exact") => click(v, "e3"),
+                    Some("type") => type_text(v, None, "v1"),
+                    Some("replace") => replace_field(v, "e2", "v1"),
+                    Some(k) => press_key(v, k),
+                    None => finish(v),
+                })
+            }, false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, command).await;
+            if status == "uncertain" {
+                r.app.until(|v| v["phase"] == "held").await;
+                r.app.send("continue", json!({})).await;
+            }
+            let events = r.app.goal_over().await;
+            let raw = r.raw.lock().unwrap();
+            let acts: Vec<String> = raw.iter().filter(|v| v["method"] == "driver/act").map(|v| {
+                let p = &v["params"]["proposal"];
+                p["keys"].as_str().or(p["ref"].as_str()).or(p["verb"].as_str()).unwrap_or("?").to_string()
+            }).collect();
+            let last = events.last().unwrap()["message"]["spans"][0]["text"].as_str().unwrap_or("").to_string();
+            assert_eq!(acts.join(" "), want, "{name}: {command} said {last:?}");
+            assert!(last.contains(say), "{name}: {command} said {last:?}");
+            assert!(!last.contains("already pressed") && (last != "All done" || say == "All done"), "{name}: {last:?}");
+        }
+    }
+
+    /// Review of 26332ff5: a takeover while an act was out, a late refusal, then Continue: one act only, and never
+    /// "I already pressed Return" or "I already did the steps" for something not seen to go in.
+    #[tokio::test]
+    async fn review_26332ff5_interrupts() {
+        for mode in ["late_return_refusal", "late_tail_refusal"] {
+            let tail = mode == "late_tail_refusal";
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                if m == "driver/act" && p["binding"]["view"] == if tail { 2 } else { 1 } { return None; }
+                default_reply(m, p)
+            });
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                Ok(if tail && n > 0 { press_key(v, "tab") } else { press_key(v, "return") })
+            }, false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, if tail { "press Enter then press Tab" } else { "press Enter" }).await;
+            timeout(Duration::from_secs(2), async {
+                while r.count("driver/act") < if tail { 2 } else { 1 } { tokio::time::sleep(Duration::from_millis(2)).await; }
+            }).await.unwrap();
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
+            r.app.until(|v| v["phase"] == "held").await;
+            let req = r.raw.lock().unwrap().iter().rev().find(|v| v["method"] == "driver/act").unwrap().clone();
+            let b = &req["params"]["binding"];
+            r.helper_says(json!({"jsonrpc":"2.0","id":req["id"],"result":{"action_id":b["action_id"],"view":b["view"],
+                "status":"refused","effects":0,"detail":"fence_closed","next_view":null}}));
+            r.app.send("continue", json!({})).await;
+            let events = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), if tail { 2 } else { 1 }, "{mode}");
+            let last = events.last().unwrap()["message"]["spans"][0]["text"].as_str().unwrap_or("").to_string();
+            assert!(last.contains("couldn't confirm"), "{mode}: {last:?}");
+        }
+    }
+
     fn return_acts(r: &Rig) -> usize {
         r.log.lock().unwrap().iter()
             .filter(|(m, p)| m == "driver/act" && p["proposal"]["verb"] == "press_key")
@@ -2082,12 +2208,19 @@ mod live {
         assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new());
         assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
             "That wasn't the step you named before Return, so I didn't do it");
+        // A comma alone makes nothing longer (review of 26332ff5).
+        let d = decider(|n, r| Ok(match n { 0 => press_key(view_of(r), "tab"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "in this box, press - then Enter").await;
+        r.app.goal_over().await;
+        assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new());
         // In a longer request the steps on the way are the model's, so a wrong step there still goes, but never
         // unlocks the Return.
         let d = decider(|n, r| Ok(match n { 0 => press_key(view_of(r), "tab"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
         let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
         r.autopilot.store(true, Ordering::SeqCst);
-        goal(&mut r.app, "in this box, press - then Enter").await;
+        goal(&mut r.app, "focus the box, press - then Enter").await;
         let seen = r.app.goal_over().await;
         assert_eq!(keys_sent(&r), vec![json!("tab")]);
         assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
@@ -2506,9 +2639,9 @@ mod live {
         goal(&mut r.app, "type hello into Note and then press shift+return twice").await;
         let seen = r.app.goal_over().await;
         assert_eq!(return_acts(&r), 0);
-        // "twice" can't be one Return: only the named edit goes, then nothing (review of 7f4ac432).
-        assert_eq!(r.count("driver/act"), 1);
-        assert!(seen.last().unwrap()["message"]["spans"][0]["text"].as_str().unwrap().starts_with("I couldn't tell exactly what you want after Return"));
+        // "twice" can't be one Return: nothing goes, not even the edit (reviews of 7f4ac432 and 26332ff5).
+        assert_eq!(r.count("driver/act"), 0);
+        assert!(seen.last().unwrap()["message"]["spans"][0]["text"].as_str().unwrap().starts_with("I couldn't tell exactly what you want after typing"));
     }
 
     #[tokio::test]

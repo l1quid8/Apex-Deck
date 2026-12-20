@@ -506,6 +506,42 @@ const STRONG_NOT_WORDS: &[&str] = &["don't", "dont", "not", "never", "without", 
 /// Words that may lead a Return without being a step of their own.
 const LEAD_WORDS: &[&str] = &["press", "hit", "tap", "push", "the", "and", "then", "please", "just", "now", "also",
     "so", "key", "finally", "next"];
+/// Courtesy that may open a request without being a step ("please,", "can you", "could you please", "ok so"): read
+/// past before any step is judged, so a comma or a polite start never grants extra actions (review of 26332ff5).
+const INTRO_WORDS: &[&str] = &["please", "can", "could", "would", "will", "you", "kindly", "hey", "ok", "okay", "so",
+    "now", "just", "pls", "plz"];
+/// Words that start a step of their own. Only words like these before the step a Return follows make the request
+/// longer than that step; anything else ("uh,", "for the record,") leaves it direct (review of 26332ff5).
+const ACTION_WORDS: &[&str] = &["open", "go", "search", "find", "navigate", "visit", "switch", "launch", "start",
+    "select", "click", "double-click", "type", "write", "press", "hit", "tap", "push", "scroll", "choose", "pick",
+    "focus", "move", "close", "copy", "paste", "play", "pause", "delete", "clear", "fill", "add", "create", "make",
+    "look", "show", "put", "drag", "log", "sign", "reply", "compose", "jump", "head", "pull", "bring", "use", "set",
+    "change", "turn", "toggle", "check", "uncheck", "expand", "collapse", "save", "rename", "edit", "insert"];
+/// Words that name sending or submitting, besides the Return keys.
+const SUBMIT_WORDS: &[&str] = &["submit", "submits", "submitting", "submitted", "send", "sends", "sending", "sent",
+    "unsent", "post", "posts", "posting", "posted", "publish", "publishing", "published", "deliver", "delivering"];
+
+/// `text` without the courtesy it opens with (`INTRO_WORDS`), punctuation and all.
+pub(super) fn strip_intro(text: &str) -> &str {
+    let mut at = 0;
+    for w in text.split_whitespace() {
+        let start = w.as_ptr() as usize - text.as_ptr() as usize;
+        if !INTRO_WORDS.contains(&clean_word(w).as_str()) {
+            return &text[start..];
+        }
+        at = start + w.len();
+    }
+    &text[at..]
+}
+
+/// Whether the words forbid sending anywhere ("but do not submit", "without sending it", "leave it unsent"): a
+/// Return could do exactly that, so a request that names one stops before any input (review of 26332ff5).
+fn forbids_sending(text: &str) -> bool {
+    let words: Vec<String> = text.split_whitespace().map(clean_word).collect();
+    let negated = |i: usize| words[..i].iter().any(|w| NOT_WORDS.contains(&w.as_str()) || STRONG_NOT_WORDS.contains(&w.as_str())
+        || matches!(w.as_str(), "nothing" | "no" | "leave" | "keep" | "hold" | "draft"));
+    words.iter().enumerate().any(|(i, w)| w == "unsent" || (SUBMIT_WORDS.contains(&w.as_str()) && negated(i)))
+}
 
 /// Every Return or Enter in `text` with the modifiers joined right before it, and every modifier word anywhere.
 /// One clear chord only when all Returns name the same one and no modifier word is left over (review of 0a6cd613:
@@ -569,7 +605,7 @@ pub(super) fn asked_return(text: &str) -> AskedReturn {
 /// Only a piece that is one whole Return chord is put back, and only right after a press word or when it holds a
 /// modifier; any other quoted text stays opaque, so typed words never name or forbid a key.
 pub(super) fn asked_return_in(text: &str, handles: &HashMap<String, String>) -> AskedReturn {
-    asked_return(&keys_unquoted(text, handles))
+    asked_return(&keys_unquoted(strip_intro(text), handles))
 }
 
 /// `text` with each quoted piece that is one whole Return chord put back in place of its handle (see
@@ -695,6 +731,8 @@ pub(super) struct ReturnState {
     pub met: bool,
     /// The Return was verified as the last thing delivered.
     pub return_ok: bool,
+    /// The step after the Return was verified as the last thing delivered.
+    pub tail_ok: bool,
 }
 
 /// What a Return the person named (`want`) allows of the next proposal (reviews of 41693d25 and 7f4ac432), as a
@@ -706,12 +744,22 @@ pub(super) struct ReturnState {
 ///   named, nothing more goes and nothing is reported as done again (Continue included).
 pub(super) fn return_gate(want: &str, st: &ReturnState, tail: &Tail, verb: &Verb, o: &Observation) -> Option<(&'static str, String)> {
     let key = key_label(want);
+    // Sent once and never again; "already did" only when it was seen to go in (review of 26332ff5: a takeover or an
+    // uncertain receipt, then Continue, said "I already pressed Return for that").
     if st.tail_spent {
-        return Some(("request_spent", "I already did the steps you asked for".to_string()));
+        return Some(if st.tail_ok {
+            ("request_spent", "I already did the steps you asked for".to_string())
+        } else {
+            ("tail_unconfirmed", format!("I tried the step after {key} once but couldn't confirm it went in, so I didn't do it again"))
+        });
     }
     if st.return_spent {
         let Tail::Next(next) = tail else {
-            return Some(("submit_spent", format!("I already pressed {key} for that")));
+            return Some(if st.return_ok {
+                ("submit_spent", format!("I already pressed {key} for that"))
+            } else {
+                ("submit_unconfirmed", format!("I tried {key} once but couldn't confirm it went in, so I didn't press it again"))
+            });
         };
         if matches!(verb, Verb::Finish { .. }) {
             return Some(("tail_skipped", format!("I didn't do the step after {key}, so that isn't done")));
@@ -785,7 +833,10 @@ const TAIL_NOT_WORDS: &[&str] = &["don't", "dont", "not", "never", "without", "a
 
 /// `Tail` of the first Return in `text`, handles still in place.
 pub(super) fn return_tail(text: &str, handles: &HashMap<String, String>) -> Tail {
-    let text = keys_unquoted(text, handles);
+    let text = keys_unquoted(strip_intro(text), handles);
+    if forbids_sending(&text) {
+        return Tail::Unclear;
+    }
     let raw: Vec<&str> = text.split_whitespace().collect();
     let Some(r) = raw.iter().position(|w| names_return(w)) else { return Tail::Ends };
     let raw = &raw[r + 1..];
@@ -807,15 +858,20 @@ pub(super) fn return_tail(text: &str, handles: &HashMap<String, String>) -> Tail
     while i < raw.len() && matches!(clean_word(raw[i]).as_str(), "and" | "then" | "also" | "after" | "that" | "finally" | "next" | "") {
         i += 1;
     }
+    // A click's object runs to the end: "click Save and Stop" is one name, never "Save" (review of 26332ff5).
+    let clicks = raw.get(i).is_some_and(|w| matches!(clean_word(w).as_str(), "click" | "select" | "choose" | "pick"));
     let mut end = i;
     while end < raw.len() {
         let w = clean_word(raw[end]);
-        if end > i && matches!(w.as_str(), "and" | "then" | "&") { break }
+        if !clicks && end > i && matches!(w.as_str(), "and" | "then" | "&") { break }
         end += 1;
-        if raw[end - 1].ends_with([',', ';']) { break }
+        if !clicks && raw[end - 1].ends_with([',', ';']) { break }
     }
     let mut clause: Vec<String> = raw[i..end].iter().map(|w| clean_word(w)).collect();
-    while clause.last().is_some_and(|w| STEP_TRAIL.contains(&w.as_str())) {
+    // A click's object is the control's whole name: "click Delete for Me" never becomes a click on "Delete"
+    // (review of 26332ff5). Courtesy is dropped only after typing or a key.
+    let click = clause.first().is_some_and(|w| matches!(w.as_str(), "click" | "select" | "choose" | "pick"));
+    while !click && clause.last().is_some_and(|w| STEP_TRAIL.contains(&w.as_str())) {
         clause.pop();
     }
     let rest_ends = raw[end..].iter().map(|w| clean_word(w)).all(|w| w.is_empty() || END_WORDS.contains(&w.as_str()));
@@ -845,7 +901,7 @@ fn names_return(w: &str) -> bool {
 /// `prior_step`, and whether the request is nothing but that step and its Return ("type “hi” and press enter",
 /// "press - then enter, please"): nothing before the step, nothing but courtesy after the Return.
 pub(super) fn prior_clause(text: &str, handles: &HashMap<String, String>) -> Option<(Prior, bool)> {
-    let text = keys_unquoted(text, handles);
+    let text = keys_unquoted(strip_intro(text), handles);
     let raw: Vec<&str> = text.split_whitespace().collect();
     let clean = |w: &str| -> String {
         let lower = w.to_lowercase();
@@ -880,7 +936,9 @@ pub(super) fn prior_clause(text: &str, handles: &HashMap<String, String>) -> Opt
     let clause: Vec<String> = raw[k..end].iter().map(|w| clean(w)).collect();
     // The first step is judged on its own, whatever follows the Return (review of 7f4ac432: "press minus then Enter
     // for me" pressed Tab first).
-    let direct = k == 0;
+    // Only a step of its own before it makes the request longer; a comma or stray words never do (review of
+    // 26332ff5: "please, press minus then Enter" let Backspace go first).
+    let direct = !raw[..k].iter().any(|w| ACTION_WORDS.contains(&clean(w).as_str()));
     Some((step_of(clause)?, direct))
 }
 
@@ -897,7 +955,13 @@ pub(super) fn step_of(mut clause: Vec<String>) -> Option<Prior> {
         },
         "press" | "hit" | "tap" | "push" => spoken_key(rest).map(Prior::Key),
         "click" | "select" | "choose" | "pick" => {
-            let words: Vec<String> = rest.iter().filter(|w| !matches!(w.as_str(), "on" | "the" | "button"))
+            // Only syntax around the name is dropped ("on the … button"): "Turn On" stays "Turn On" (review of
+            // 26332ff5).
+            let mut rest = rest;
+            if let [first, more @ ..] = rest { if first == "on" { rest = more } }
+            if let [first, more @ ..] = rest { if first == "the" { rest = more } }
+            if let [more @ .., last] = rest { if last == "button" && !more.is_empty() { rest = more } }
+            let words: Vec<String> = rest.iter()
                 .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>())
                 .collect();
             (!words.is_empty()).then_some(Prior::Click(words))
@@ -923,6 +987,10 @@ fn spoken_key(words: &[String]) -> Option<String> {
         }
     }
     let (key, mods) = parts.split_last()?;
+    // "+" alone is a shifted "=", as the planner presses it.
+    if mods.is_empty() && matches!(*key, "+" | "plus") {
+        return Some("shift+equal".into());
+    }
     let mut combo: Vec<&str> = Vec::new();
     for m in mods {
         combo.push(modifier(m)?);
@@ -1301,6 +1369,27 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "steer", "tail_unclear",
                 "I couldn't tell exactly what you want after Return, so I didn't do anything. Ask for one step after it, like press enter then press tab");
         }
+        // A Return named after a step the Host can't read ("open Notes and press enter", "can you … and press
+        // enter" before courtesy was read past) never goes, so nothing goes before it either (review of 26332ff5).
+        if matches!(asked_key, AskedReturn::After(_)) && prior.is_none() {
+            run.deps.activity.log("notice", json!({"code":"submit_unsupported"}));
+            return run.end(gen, "steer", "submit_unsupported",
+                "I can't tell which step Return comes after, so I didn't do anything. Ask for one step before it, like type “hi” and press enter");
+        }
+        // After a named edit, a next step that names a Return or sending is one clear Return or nothing at all, decided
+        // before the box is touched (review of 26332ff5: "…into Note and press enter twice" replaced the text first).
+        if let Some(t) = then.as_deref() {
+            // Clear: one Return on its own ("and press enter"), or one step and then the Return that ends it ("and
+            // press - then enter"). A step after the Return can't go after the Host's own Return into the box.
+            let names = t.split_whitespace().any(names_return) && asked_return_in(t, &handles) != AskedReturn::Forbidden;
+            let clear = submit_combo(t).is_some()
+                || (prior_clause(t, &handles).is_some() && return_tail(t, &handles) == Tail::Ends);
+            if names && (!clear || forbids_sending(t)) {
+                run.deps.activity.log("notice", json!({"code":"tail_unclear"}));
+                return run.end(gen, "steer", "tail_unclear",
+                    "I couldn't tell exactly what you want after typing, so I didn't do anything. Ask for one step after it, like type “hi” into Message and press enter");
+            }
+        }
         // The Return the words name is the request's last step: once it goes, the request is over.
         let return_last = named_return && tail == Tail::Ends;
 
@@ -1448,11 +1537,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     tail_spent: core.tail_spent,
                     met,
                     return_ok: matches!(done, Some(Done::Key(k)) if submits(k).is_some()),
+                    tail_ok: matches!(&tail, Tail::Next(n) if n.met_by(done, &handles)),
                 }
             };
             if let Some((code, say)) = return_gate(want, &return_state, &tail, &proposal.verb, &observation) {
                 run.deps.activity.log("notice", json!({"code":code}));
-                let kind = if matches!(code, "submit_spent" | "request_spent") { "status" } else { "steer" };
+                let kind = match code {
+                    "submit_spent" | "request_spent" => "status",
+                    "submit_unconfirmed" | "tail_unconfirmed" => "warn",
+                    _ => "steer",
+                };
                 return run.end(gen, kind, code, &say);
             }
         }
@@ -1610,7 +1704,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         if core.return_spent {
                             drop(core);
                             run.deps.activity.log("notice", json!({"code":"submit_repeat"}));
-                            return run.end(gen, "status", "submit_spent", "I already pressed Return for that");
+                            return run.end(gen, "status", "submit_spent", "I already tried Return for that, so I didn't press it again");
                         }
                         if matches!(asked_key, AskedReturn::After(_)) {
                             // Bound to the step the words name, not to a count of acts: a click instead of the typing,
@@ -1850,7 +1944,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
         core.goal = None;
         let Some(field) = field else {
             drop(core);
-            return run.end(gen, "status", "submit_spent", "I already pressed Return for that");
+            return run.end(gen, "status", "submit_spent", "I already tried Return for that, so I didn't press it again");
         };
         let view = core.next_view;
         core.next_view += 1;
@@ -1887,8 +1981,11 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     let doing = format!("Pressing {key}");
     let receipt = confirm_and_act(run, gen, view, &proposal, &doing, &ask, None, Some(&target), false).await?;
     match receipt.status {
-        ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
+        // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
+        ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if receipt.effects >= 1 =>
             run.end(gen, "status", "submitted", &format!("Typed and pressed {key}")),
+        ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
+            run.end(gen, "warn", "submit_unverified", &format!("Typed, but I couldn't confirm {key} went in")),
         // Never retried: the goal is spent, so Continue only says so.
         ReceiptStatus::Uncertain => held(run, gen),
         ReceiptStatus::Refused if receipt.detail.starts_with("field_focus_changed") =>
