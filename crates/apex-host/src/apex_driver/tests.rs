@@ -2670,6 +2670,33 @@ mod live {
     }
 
     #[tokio::test]
+    async fn qualified_search_follows_only_the_same_sites_new_result_revision() {
+        for (mode, effects) in [("ok",3),("old",2),("host",2),("late",2)] {
+            let base = search_reply("result");
+            let delivered = AtomicUsize::new(0);
+            let result_reads = AtomicUsize::new(0);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/act" { delivered.fetch_add(1,Ordering::SeqCst); }
+                if m != "driver/page" { return base(m,p); }
+                let submitted = delivered.load(Ordering::SeqCst) >= 2;
+                let revision = if !submitted || mode=="old" { 9 }
+                    else if mode=="late" && result_reads.fetch_add(1,Ordering::SeqCst)>0 { 11 }
+                    else { 10 };
+                let host = if submitted && mode=="host" { "other.org" } else { "www.example.org" };
+                Some(json!({"host":host,"loaded":true,"revision":revision}))
+            });
+            let d = decider(|n,r| Ok(if n==0 {replace_field(view_of(r),"e2","v1")}
+                else {click(view_of(r),"e9")}),false);
+            let mut r = rig(d,Level::Supervised,true,reply,|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,"On example.org, search for “jazz trio” and play the first result.").await;
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),effects,"{mode}: {:?}",last_text(&done));
+            assert_eq!(last_text(&done)=="Clicked the result",mode=="ok");
+        }
+    }
+
+    #[tokio::test]
     async fn search_follows_a_verified_value_across_ref_changes_without_repeating_the_submit() {
         for mode in ["ok", "becomes_enabled"] {
             let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
