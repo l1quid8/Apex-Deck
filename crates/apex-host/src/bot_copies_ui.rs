@@ -5,15 +5,19 @@ use crate::{
     storage::Store,
     worktrees::{self, CopyInfo, WorktreeList},
 };
-use std::{path::Path};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 fn git(project_data: &Path, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = crate::project_process::git_command(project_data, root)?
         .arg("-C")
         .arg(root)
         .args(args)
-        .output()
+        .output_bounded(Duration::from_secs(3), 8 << 20, 64 << 10)
         .map_err(|e| e.to_string())?;
+    if out.stdout_truncated {
+        return Err("Too many changes to count".into());
+    }
+    let out = out.output;
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -31,14 +35,27 @@ fn valid_copy(data: &Path, copy: &BotCopy) -> bool {
         && bot_copies::validate_identifier(&copy.bot, "bot").is_ok()
         && bot_copies::is_copy_work(data, copy)
 }
+// Listing is a read. Compare tracked files directly to the hidden base
+// (including agent commits), then union untracked paths without hashing them.
+fn change_count(data: &Path, copy: &BotCopy) -> Result<u32, String> {
+    let tracked = git(data, &copy.work, &[
+        "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
+        &copy.base, "--", ".", ":(exclude)node_modules",
+    ])?;
+    let other = git(data, &copy.work, &bot_copies::untracked_args(&copy.work))?;
+    let paths: HashSet<_> = [&tracked, &other].into_iter()
+        .flat_map(|bytes| bytes.split(|b| *b == 0))
+        .filter(|path| !path.is_empty())
+        .collect();
+    Ok(paths.len() as u32)
+}
+
 pub fn list(root: &Path, data: &Path) -> Result<WorktreeList, String> {
-    let mut listing = worktrees::list(data, root, &data.join("apex-agent/tasks"))?;
     let copies = bot_copies::load_copies(data);
+    let find_copy = |path: &Path| copies.iter().find(|c| valid_copy(data, c) && same(path, &c.work));
+    let mut listing = worktrees::list_except(data, root, &data.join("apex-agent/tasks"), |path| find_copy(path).is_some())?;
     for row in &mut listing.items {
-        if let Some(copy) = copies
-            .iter()
-            .find(|c| valid_copy(data, c) && same(Path::new(&row.path), &c.work))
-        {
+        if let Some(copy) = find_copy(Path::new(&row.path)) {
             let (state, reason) = match &copy.state {
                 CopyState::Working => ("working", None),
                 CopyState::Folding => ("folding", None),
@@ -53,25 +70,7 @@ pub fn list(root: &Path, data: &Path) -> Result<WorktreeList, String> {
                 state: state.into(),
                 reason,
             });
-            // Count against the hidden base, even if the bot committed its edits.
-            row.changes = bot_copies::snapshot_tree_id(data, &copy.work)
-                .ok()
-                .and_then(|tree| {
-                    git(data,
-                        &copy.work,
-                        &[
-                            "diff-tree",
-                            "-r",
-                            "--no-commit-id",
-                            "--name-only",
-                            "-z",
-                            &copy.base,
-                            &tree,
-                        ],
-                    )
-                    .ok()
-                })
-                .map(|out| out.split(|b| *b == 0).filter(|p| !p.is_empty()).count() as u32);
+            row.changes = change_count(data, copy).ok();
         }
     }
     listing.check_command = project_check::resolve_check(data, Path::new(&listing.root));
@@ -191,8 +190,13 @@ mod tests {
     fn parse_list_marks_bot_copies() {
         let (tmp, root, data) = fixture();
         let copy = create_copy(&root, &data, "thread", "forge").unwrap();
+        fs::write(copy.work.join("seed"), "committed").unwrap();
+        git(&data, &copy.work, &["commit", "-am", "agent edit"]).unwrap();
         fs::write(copy.work.join("changed"), "new").unwrap();
+        let objects = || git(&data, &root, &["count-objects", "-v"]).unwrap();
+        let before = objects();
         let rows = list(&root, &data).unwrap();
+        assert_eq!(objects(), before, "listing copies must not write Git objects");
         let row = rows
             .items
             .iter()
@@ -203,7 +207,7 @@ mod tests {
         assert_eq!(serde_json::to_value(info).unwrap()["thread"], "thread");
         assert_eq!(info.thread_title, "");
         assert_eq!(info.state, "working");
-        assert_eq!(row.changes, Some(1));
+        assert_eq!(row.changes, Some(2));
         let store = Store::new(data.clone());
         store
             .save_session(&serde_json::json!({"panes": [{"id": "thread", "title": "Fix search"}]}))

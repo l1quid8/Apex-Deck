@@ -305,3 +305,21 @@ test('pull request cards and Ship it reach only a service that supports them, ad
  assert.equal((await lane.cancelShip('r',expected)).message,'Confirming cancellation with GitHub…');
  assert.deepEqual(sent,[['offers',{assistantId:'asst-1'}],['ship',{assistantId:'asst-1',pr:84,head,repo:expected.repo}],['cancel',{id:'r',action:{kind:'cancel_merge',expected}}]]);
 });
+
+test('unchanged assistant polls stay quiet while revisions and connection changes reach subscribers', async () => {
+ const f=fixture();
+ let updates=0;
+ f.collection.subscribe(()=>updates++);
+ await f.collection.refresh();
+ await f.collection.refresh();
+ assert.equal(updates,1);
+ f.lists.local=[record('mac','asst-1',2)];
+ await f.collection.refresh();
+ assert.equal(updates,2);
+ f.offline.add('a');
+ await f.collection.refresh();
+ assert.equal(updates,3);
+ f.offline.clear();
+ await f.collection.refresh();
+ assert.equal(updates,4);
+});

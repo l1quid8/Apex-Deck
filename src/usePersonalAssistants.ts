@@ -94,7 +94,20 @@ export class PersonalAssistantsCollection {
   update(options: PersonalAssistantsOptions) { this.options = options; }
   private storage() { return this.options.storage ?? (typeof sessionStorage === "undefined" ? undefined : sessionStorage); }
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
-  private emit() { for (const listener of this.listeners) listener(); }
+  private published = "";
+  private emit(poll = false) {
+    // Keep freshness timestamps for offline displays, but don't wake the entire
+    // desktop for a heartbeat. newerAssistant gates content on these revisions.
+    const key = JSON.stringify([
+      this.selected, this.pendingNotification, this.localHostId,
+      [...this.hosts.values()].map(h => [h.routeHostId, h.hostId, h.name, h.state, h.problem]),
+      [...this.rows.values()].map(row => [row.epoch, row.assistant.revision,
+        row.assistant.taskLifecycleSnapshotRevision, this.offline(row)]),
+    ]);
+    if (poll && key === this.published) return;
+    this.published = key;
+    for (const listener of this.listeners) listener();
+  }
   private choose() {
     if (this.pendingNotification) {
       const pending = this.rows.get(assistantIdentityKey(this.pendingNotification));
@@ -182,7 +195,7 @@ export class PersonalAssistantsCollection {
         this.hosts.set(host.id, { routeHostId: host.id, name: host.name, state: unsupported ? "unsupported" : "error", problem: unsupported ? "Update this machine's service to use personal assistants." : message(error) });
       }
     }));
-    this.choose(); this.emit();
+    this.choose(); this.emit(true);
     if (this.token) await this.registerPushToken(this.token);
   };
   private captured(ref: AssistantRef, allowArchived=false) {

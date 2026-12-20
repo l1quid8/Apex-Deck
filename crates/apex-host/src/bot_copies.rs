@@ -76,6 +76,7 @@ struct TempIndexGuard(PathBuf);
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("lock"));
     }
 }
 
@@ -89,9 +90,7 @@ fn run_git_writing(
 ) -> Result<String, String> {
     let mut cmd = crate::project_process::git_command(project_data, root)?;
     cmd.writable(checkout).current_dir(root).args(args);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Could not run git {}: {e}", args.first().unwrap_or(&"")))?;
+    let out = bounded_git(&mut cmd, args.first().copied().unwrap_or("command"), 16 << 20)?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -122,9 +121,7 @@ fn run_git(project_data: &Path,
         }
     }
     cmd.args(args);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Could not run git {}: {e}", args.first().unwrap_or(&"")))?;
+    let out = bounded_git(&mut cmd, args.first().copied().unwrap_or("command"), 16 << 20)?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string())
     } else {
@@ -134,6 +131,25 @@ fn run_git(project_data: &Path,
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+const MAX_COPY_FILE: usize = 100 << 20;
+const MAX_COPY_TOTAL: u64 = 2 << 30;
+
+fn bounded_git(
+    cmd: &mut crate::project_process::ProjectCommand,
+    operation: &str,
+    cap: usize,
+) -> Result<std::process::Output, String> {
+    let result = cmd.output_bounded(std::time::Duration::from_secs(60), cap, 64 << 10)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut => format!("Agent copy timed out during git {operation}. Ignore generated files and retry."),
+            _ => format!("Could not run git {operation}: {e}"),
+        })?;
+    if result.stdout_truncated {
+        return Err(format!("Agent copy exceeded the output limit during git {operation}. Ignore generated files and retry."));
+    }
+    Ok(result.output)
 }
 
 fn verify_git_repo(project_data: &Path, root: &Path) -> Result<PathBuf, String> {
@@ -182,6 +198,75 @@ fn verify_git_repo(project_data: &Path, root: &Path) -> Result<PathBuf, String> 
     Ok(root)
 }
 
+// Only new SwiftPM output is disposable. A tracked file under .build must
+// still participate in edits and deletes, including in older agent copies.
+pub(crate) fn untracked_args(root: &Path) -> Vec<&'static str> {
+    let mut args = vec!["ls-files", "-z", "--others", "--exclude-standard", "--", ".", ":(exclude)node_modules"];
+    if root.join("Package.swift").is_file() && root.join(".build").is_dir() {
+        args.push(":(exclude).build");
+    }
+    args
+}
+
+// Enumerate before hashing. In particular a sparse Swift compiler cache can
+// occupy a few MB on disk while Git has to read tens of GB of logical bytes.
+fn stage_copy(data: &Path, root: &Path, index: &Path) -> Result<(), String> {
+    let env = [("GIT_INDEX_FILE", index.as_os_str())];
+    let mut total = 0_u64;
+    let mut additions = Vec::new();
+    for tracked in [true, false] {
+        let mut cmd = crate::project_process::git_command(data, root)?;
+        cmd.env("GIT_INDEX_FILE", crate::assistant_git::external_path(index).as_os_str());
+        if tracked {
+            cmd.args(["ls-files", "-z", "--cached"]);
+        } else {
+            cmd.args(untracked_args(root));
+        }
+        let out = bounded_git(&mut cmd, "ls-files", 16 << 20)?;
+        if !out.status.success() {
+            return Err(format!("Could not enumerate agent copy files: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        for raw in out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            #[cfg(unix)]
+            let path = Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(raw));
+            #[cfg(not(unix))]
+            let path = Path::new(std::str::from_utf8(raw).map_err(|_| "Invalid Git path")?);
+            let meta = match std::fs::symlink_metadata(root.join(path)) {
+                Ok(meta) => meta,
+                Err(e) if tracked && matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+                Err(e) => return Err(format!("Cannot inspect {}: {e}", path.display())),
+            };
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if meta.len() > MAX_COPY_FILE as u64 || total > MAX_COPY_TOTAL {
+                    return Err(format!("Agent copy too large at {} (100 MiB per file, 2 GiB total). Move large assets outside the checkout or ignore untracked build output and retry.", path.display()));
+                }
+            }
+            if !tracked {
+                if raw.ends_with(b"/") {
+                    return Err(format!("Nested repository at {}. Open it separately or ignore it.", path.display()));
+                }
+                additions.extend_from_slice(raw);
+                additions.push(0);
+            }
+        }
+    }
+    // Preserve deletions, tracked edits inside ignored directories and Git's
+    // racy-index checks. Feed new paths literally, without pathspec expansion.
+    run_git(data, root, &env, &["add", "-u", "--", "."])?;
+    if !additions.is_empty() {
+        let mut cmd = crate::project_process::git_command(data, root)?;
+        if root.starts_with(data) || is_copy_work_path(root) { cmd.writable(root); }
+        cmd.env("GIT_INDEX_FILE", crate::assistant_git::external_path(index).as_os_str())
+            .args(["update-index", "--add", "--replace", "-z", "--stdin"]).input(&additions);
+        let out = bounded_git(&mut cmd, "update-index", 64 << 10)?;
+        if !out.status.success() {
+            return Err(format!("Could not stage agent copy: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    Ok(())
+}
+
 pub fn snapshot_tree_and_id(project_data: &Path, root: &Path) -> Result<(String, String), String> {
     let root = verify_git_repo(project_data, root)?;
     let git_dir_str = run_git(project_data, &root, &[], &["rev-parse", "--absolute-git-dir"])?;
@@ -214,13 +299,7 @@ pub fn snapshot_tree_and_id(project_data: &Path, root: &Path) -> Result<(String,
         )?;
     }
 
-    // An exclude pathspec makes `git add` refuse outright when the path is
-    // also ignored, so add everything and then drop the shared paths.
-    run_git(project_data,
-        &root,
-        &[("GIT_INDEX_FILE", temp_index.as_os_str())],
-        &["add", "-A", "--", "."],
-    )?;
+    // Remove shared shortcuts before any file content is read.
     let mut rm_args = vec!["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--"];
     rm_args.extend_from_slice(SHARED_SHORTCUT_PATHS);
     run_git(project_data,
@@ -229,6 +308,7 @@ pub fn snapshot_tree_and_id(project_data: &Path, root: &Path) -> Result<(String,
         &rm_args,
     )?;
 
+    stage_copy(project_data, &root, &temp_index)?;
     let tree = run_git(project_data,
         &root,
         &[("GIT_INDEX_FILE", temp_index.as_os_str())],
@@ -526,9 +606,7 @@ fn diff_trees(project_data: &Path,
     let mut cmd = crate::project_process::git_command(project_data, repo)?;
     cmd.current_dir(repo);
     cmd.args(["diff-tree", "-r", "--raw", "--no-renames", "-z", commit_a, commit_b]);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Could not run git diff-tree: {e}"))?;
+    let out = bounded_git(&mut cmd, "diff-tree", 32 << 20)?;
     if !out.status.success() {
         return Err(format!(
             "git diff-tree failed: {}",
@@ -592,9 +670,7 @@ fn get_blob(project_data: &Path, repo: &Path, sha: &str) -> Result<Vec<u8>, Stri
     let mut cmd = crate::project_process::git_command(project_data, repo)?;
     cmd.current_dir(repo);
     cmd.args(["cat-file", "-p", sha]);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Could not run git cat-file: {e}"))?;
+    let out = bounded_git(&mut cmd, "cat-file", MAX_COPY_FILE)?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -615,13 +691,9 @@ fn get_ignored_new_in_work(project_data: &Path, root: &Path, work: &Path) -> Res
     let mut command = crate::project_process::git_command(project_data, work)?;
     let data = std::fs::canonicalize(project_data).unwrap_or_else(|_| project_data.to_path_buf());
     if work.starts_with(&data) { command.writable(work); }
-    let out = match command
-        .current_dir(work)
-        .args(["status", "--ignored", "--porcelain", "-z"])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Ok(skipped),
+    command.current_dir(work).args(["status", "--ignored", "--porcelain", "-z"]);
+    let Ok(out) = bounded_git(&mut command, "status", 16 << 20) else {
+        return Ok(skipped);
     };
     let stdout = out.stdout;
     let mut i = 0;
@@ -830,16 +902,15 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
 
             // The three sides sit in the host's temp folder, which the Linux
             // jail replaces with its own unless it is handed this one.
-            let res = crate::project_process::git_command(project_data, &root)?
-                .readable(&temp_dir)
+            let mut merge = crate::project_process::git_command(project_data, &root)?;
+            merge.readable(&temp_dir)
                 .args(["merge-file", "-p", "-L", "copy", "-L", "base", "-L", "main"])
                 .arg(&c_file)
                 .arg(&base_file)
-                .arg(&m_file)
-                .output()
-                .map_err(|e| format!("Could not run git merge-file: {e}"))?;
-
+                .arg(&m_file);
+            let res = bounded_git(&mut merge, "merge-file", MAX_COPY_FILE);
             let _ = std::fs::remove_dir_all(&temp_dir);
+            let res = res?;
 
             let target = work.join(path);
             if target.is_symlink() {
@@ -1701,6 +1772,50 @@ mod tests {
         let data = temp.path().join("deck-data");
         fs::create_dir_all(&data).unwrap();
         (temp, root, data)
+    }
+
+    #[test]
+    fn snapshot_skips_only_untracked_swift_cache_and_preserves_tracked_edits() {
+        let (_tmp, root, data) = init_repo("swift-cache");
+        fs::write(root.join("Package.swift"), "package").unwrap();
+        fs::create_dir_all(root.join(".build/out")).unwrap();
+        fs::write(root.join(".build/keep"), "before").unwrap();
+        run_git(&data, &root, &[], &["add", ".build/keep"]).unwrap();
+        fs::write(root.join(".build/keep"), "after").unwrap();
+        fs::write(root.join(".build/out/cache"), "generated").unwrap();
+        let copy = create_copy(&root, &data, "thread", "forge").unwrap();
+        assert!(!copy.work.join(".build/out/cache").exists());
+        assert_eq!(fs::read(copy.work.join(".build/keep")).unwrap(), b"after");
+        assert!(root.join(".build/out/cache").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unborn_swift_project_skips_sparse_cache_without_touching_real_index() {
+        let tmp = Temp::new("swift-unborn");
+        let data = tmp.path().join("data");
+        let root = tmp.path().join("app");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(root.join(".build/out/CompilationCache.noindex")).unwrap();
+        run_git(&data, &root, &[], &["init", "-b", "main"]).unwrap();
+        fs::write(root.join("Package.swift"), "package").unwrap();
+        fs::write(root.join("a\nb.swift"), "code").unwrap();
+        fs::File::create(root.join(".build/out/CompilationCache.noindex/data.v1"))
+            .unwrap().set_len(40_u64 << 30).unwrap();
+        let copy = create_copy(&root, &data, "thread", "forge").unwrap();
+        assert!(!copy.work.join(".build").exists());
+        assert_eq!(fs::read(copy.work.join("a\nb.swift")).unwrap(), b"code");
+        assert!(!root.join(".git/index").exists());
+    }
+
+    #[test]
+    fn snapshot_refuses_large_sparse_input_before_hashing() {
+        let (_tmp, root, data) = init_repo("large-file");
+        fs::File::create(root.join("huge.bin")).unwrap().set_len(101 * 1024 * 1024).unwrap();
+        let err = snapshot_tree(&data, &root).unwrap_err();
+        assert!(err.contains("huge.bin") && err.contains("ignore"), "{err}");
+        assert!(!fs::read_dir(root.join(".git")).unwrap().flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("apex-copy-index-")));
     }
 
     #[test]
