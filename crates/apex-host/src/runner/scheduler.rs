@@ -67,8 +67,10 @@ pub fn eval_dispatch(snapshot: &RunnerSnapshot, cause: &RunnerWake, now_ms: u64)
         // Note: resuming after expiration should require explicit extension; we pause here.
         let mut next = snapshot.clone();
         if !matches!(next.phase, RunnerPhase::Paused | RunnerPhase::Completed | RunnerPhase::Ended) {
+            let kind = next.reached_limit_kind(now_ms).unwrap_or(RunnerLimitKind::CheckIn);
             next.phase = RunnerPhase::Paused;
-            next.reason = if next.spend_cap_reached() || next.invocation_cap_reached() { RunnerReason::Limit } else { RunnerReason::CheckIn };
+            next.reason = if kind.is_hard() { RunnerReason::Limit } else { RunnerReason::CheckIn };
+            next.limit_kind = Some(kind);
             next.revision += 1;
             next.usage.elapsed_ms = now_ms.saturating_sub(next.started_at);
         }
@@ -125,12 +127,15 @@ pub fn eval_dispatch(snapshot: &RunnerSnapshot, cause: &RunnerWake, now_ms: u64)
                 }
                 // Lifetime already checked above
 
-                // Limits
+                // Limits: the configured cap is checked against the current
+                // window, not against cumulative usage, so a resumed run gets a
+                // fresh allowance instead of re-pausing on its old totals.
                 if let Some(max_turns) = snapshot.limits.max_turns {
-                    if snapshot.usage.turns >= max_turns {
+                    if snapshot.window_turns >= max_turns {
                         let mut next = snapshot.clone();
                         next.phase = RunnerPhase::Paused;
                         next.reason = RunnerReason::CheckIn;
+                        next.limit_kind = Some(RunnerLimitKind::CheckIn);
                         next.revision += 1;
                         return Ok(EvalResult { snapshot: next, dispatch: None, cancel: false });
                     }
@@ -205,9 +210,10 @@ pub fn eval_dispatch(snapshot: &RunnerSnapshot, cause: &RunnerWake, now_ms: u64)
             if result_snapshot.kind == RunnerKind::Goal && result_snapshot.phase == RunnerPhase::Running {
                 // Check limits
                 if let Some(max) = result_snapshot.limits.max_turns {
-                    if result_snapshot.usage.turns >= max {
+                    if result_snapshot.window_turns >= max {
                         result_snapshot.phase = RunnerPhase::Paused;
                         result_snapshot.reason = RunnerReason::CheckIn;
+                        result_snapshot.limit_kind = Some(RunnerLimitKind::CheckIn);
                     } else {
                         let new_attempt = format!("attempt-{}-{}", result_snapshot.generation, now_ms + 1);
                         let key = RunnerAttemptKey { runner_id: result_snapshot.id.clone(), generation: result_snapshot.generation, attempt_id: new_attempt };
@@ -314,6 +320,7 @@ mod tests {
             kind: RunnerKind::Goal,
             phase,
             reason: RunnerReason::None,
+            limit_kind: None,
             objective: Some("fix".into()),
             prompt: None,
             interval_seconds: None,
@@ -343,6 +350,7 @@ mod tests {
             kind: RunnerKind::Loop,
             phase,
             reason: RunnerReason::None,
+            limit_kind: None,
             objective: None,
             prompt: Some("check".into()),
             interval_seconds: Some(600),

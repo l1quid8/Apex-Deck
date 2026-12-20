@@ -85,18 +85,14 @@ impl RunnerService {
         if input.runner.schema_version != SCHEMA_VERSION {
             return Err(format!("unsupported schemaVersion {}", input.runner.schema_version));
         }
-        input.runner.limits.validate()?;
+        input.runner.limits.validate_for_kind(&input.runner.kind)?;
         let mut input = input;
         // A loop is an appointment, so it gets the week-long check-in window and
-        // no turn or call cap unless the caller asked for something else. Goal
-        // payloads and older clients that send the goal defaults are upgraded;
-        // a client that sent its own numbers keeps them.
-        if input.runner.kind == RunnerKind::Loop {
-            if input.runner.limits.lifetime_ms == DEFAULT_LIFETIME_MS {
-                input.runner.limits.lifetime_ms = DEFAULT_LOOP_LIFETIME_MS;
-            }
-            if input.runner.limits.max_turns == Some(DEFAULT_MAX_TURNS) { input.runner.limits.max_turns = None; }
-            if input.runner.limits.max_invocations == Some(DEFAULT_MAX_INVOCATIONS) { input.runner.limits.max_invocations = None; }
+        // no turn or call cap. Only an untouched goal-default payload is
+        // substituted: anything the caller actually chose is kept, including an
+        // explicit 120-call cap on a loop.
+        if input.runner.kind == RunnerKind::Loop && is_untouched_goal_defaults(&input.runner.limits) {
+            input.runner.limits = RunnerLimits::default_loop_limits();
         }
 
         // Idempotency first
@@ -140,6 +136,7 @@ impl RunnerService {
             checkpoint: None,
             limits: input.runner.limits.clone(),
             usage: RunnerUsage { turns: 0, invocations: 0, cost_micros: None, unknown_cost_turns: 0, elapsed_ms: 0 },
+            limit_kind: None,
             started_at: now_ms,
             window_started_at: now_ms,
             window_turns: 0,
@@ -217,15 +214,18 @@ impl RunnerService {
             }
             "update_limits" => {
                 let new_limits = input.action.limits.ok_or("limits required")?;
-                new_limits.validate()?;
+                new_limits.validate_for_kind(&existing.kind)?;
                 let mut snap = existing.clone();
                 snap.limits = new_limits;
                 snap.deadline_at = snap.started_at.saturating_add(snap.limits.lifetime_ms);
                 snap.revision += 1;
-                if limit_reached(&snap,now_ms) {
+                if let Some(kind)=snap.reached_limit_kind(now_ms) {
                     snap.phase=RunnerPhase::Paused;
-                    snap.reason=if snap.spend_cap_reached()||snap.invocation_cap_reached(){RunnerReason::Limit}else{RunnerReason::CheckIn};
+                    snap.reason=if kind.is_hard(){RunnerReason::Limit}else{RunnerReason::CheckIn};
+                    snap.limit_kind=Some(kind);
                     snap.generation+=1;snap.in_flight=None;snap.next_run_at=None;
+                } else {
+                    snap.limit_kind=None;
                 }
                 match self.store.commit(snap.clone(), Some(input.expected_revision), Some(input.request_id))? {
                     CommitResult::Applied(s) => return Ok(RunnerMutation::Applied(s)),
@@ -241,8 +241,11 @@ impl RunnerService {
             // A spend or invocation cap is hard: the user must raise it. A turn or
             // time check-in is soft: resume extends the window and carries on, so
             // the check-in reads as a question rather than a wall.
-            if base.spend_cap_reached() || base.invocation_cap_reached() {
-                return Err("Increase the exhausted limit before resuming".into());
+            if base.spend_cap_reached() {
+                return Err("Raise the spend cap before resuming".into());
+            }
+            if base.invocation_cap_reached() {
+                return Err("Raise the call cap before resuming".into());
             }
             if base.check_in_due(now_ms) { base.extend_check_in(now_ms); }
         }
@@ -375,8 +378,26 @@ impl RunnerService {
         if let Some(mut s) = self.store.load(room)? {
             if s.is_terminal() { return Ok(()); }
             let previous = s.revision;
-            s.phase = RunnerPhase::Paused; s.reason = reason; s.generation += 1; s.in_flight = None; s.next_run_at = None;
+            s.phase = RunnerPhase::Paused; s.reason = reason; s.limit_kind = None; s.generation += 1; s.in_flight = None; s.next_run_at = None;
             s.usage.elapsed_ms = now_ms.saturating_sub(s.started_at).max(s.usage.elapsed_ms); s.revision += 1;
+            self.save(s, previous)?;
+        }
+        Ok(())
+    }
+
+    /// Pause on an exhausted guard and record which one it was, so a soft
+    /// check-in and a hard wall stay distinguishable.
+    pub fn pause_limit(&self, room: &str, now_ms: u64) -> Result<(), String> {
+        let kind = match self.state(room)? {
+            Some(s) => s.reached_limit_kind(now_ms).unwrap_or(RunnerLimitKind::CheckIn),
+            None => return Ok(()),
+        };
+        self.pause_reason(room, if kind.is_hard() { RunnerReason::Limit } else { RunnerReason::CheckIn }, now_ms)?;
+        if let Some(mut s) = self.store.load(room)? {
+            if s.is_terminal() { return Ok(()); }
+            let previous = s.revision;
+            s.limit_kind = Some(kind);
+            s.revision += 1;
             self.save(s, previous)?;
         }
         Ok(())
@@ -391,7 +412,17 @@ impl RunnerService {
         let previous = s.revision;
         let interrupted = s.in_flight.take().is_some();
         s.generation += 1; s.revision += 1;
-        if interrupted { s.worker_index = 0; s.phase = RunnerPhase::Running; s.pending_request_id = None; s.reason = RunnerReason::None; }
+        if s.pending_request_id.is_some() {
+            // Chat interrupted the attempt but answered nothing: keep the pending
+            // need and hold the run paused, so it neither loses the request nor
+            // carries on by itself.
+            s.phase = RunnerPhase::Paused;
+            if matches!(s.reason, RunnerReason::None | RunnerReason::Human) { s.reason = RunnerReason::Approval; }
+            s.limit_kind = None;
+            s.next_run_at = None;
+        } else if interrupted {
+            s.worker_index = 0; s.phase = RunnerPhase::Running; s.reason = RunnerReason::None; s.limit_kind = None;
+        }
         self.save(s, previous)?;
         Ok(interrupted)
     }
@@ -474,6 +505,7 @@ impl RunnerService {
         next.generation += 1;
         next.phase = RunnerPhase::Paused;
         next.reason = RunnerReason::Configuration;
+        next.limit_kind = None;
         next.revision += 1;
         next.pending_request_id = None;
         next.in_flight = None;
@@ -484,8 +516,18 @@ impl RunnerService {
     }
 }
 
+/// True when the payload is exactly the goal default set, which is what an
+/// older client or a goal-shaped form sends for a loop.
+fn is_untouched_goal_defaults(limits: &RunnerLimits) -> bool {
+    limits.schema_version == SCHEMA_VERSION
+        && limits.max_turns == Some(DEFAULT_MAX_TURNS)
+        && limits.max_invocations == Some(DEFAULT_MAX_INVOCATIONS)
+        && limits.lifetime_ms == DEFAULT_LIFETIME_MS
+        && limits.max_cost_micros == DEFAULT_MAX_COST_MICROS
+}
+
 pub fn limit_reached(s: &RunnerSnapshot, now: u64) -> bool {
-    s.spend_cap_reached() || s.invocation_cap_reached() || s.check_in_due(now)
+    s.reached_limit_kind(now).is_some()
 }
 
 #[cfg(test)]

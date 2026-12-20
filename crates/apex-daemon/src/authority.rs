@@ -869,6 +869,7 @@ pub(crate) mod tests {
             ("room_runner_start", true, json!({ "id": "mine", "requestId": "r1", "runner": { "schemaVersion": 1, "kind": "goal", "objective": "obj", "workers": ["w1"], "limits": { "schemaVersion": 1, "lifetimeMs": 7200000 } } })),
             ("room_runner_action", true, json!({ "id": "mine", "runnerId": "r1", "expectedRevision": 1, "requestId": "r2", "action": { "action": "pause" } })),
             ("room_runner_state", true, json!({ "id": "mine" })),
+            ("room_runners_list", true, json!({})),
             ("folder_accept", true, json!({ "path": "/tmp/p", "who": "user" })),
             ("folder_withdraw", true, json!({ "path": "/tmp/p" })),
             ("trust_status", true, json!({})),

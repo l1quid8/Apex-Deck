@@ -1,6 +1,7 @@
 //! Conversational check-ins: soft turn/time pauses resume themselves, spend and
 //! call caps stay hard, and schedule edits are in place.
-use apex_host::runner::model::{RunnerLimits, RunnerSnapshot};
+use apex_host::runner::model::{RunnerLimitKind, RunnerLimits, RunnerSnapshot};
+use serde_json::json;
 use apex_host::runner::scheduler::{Dispatch, RunnerAttemptKey};
 use apex_host::runner::service::{
     limit_reached, RunnerActionInput, RunnerActionPayload, RunnerMutation, RunnerService, RunnerStartInput,
@@ -123,7 +124,8 @@ fn a_turn_check_in_resumes_by_itself_and_a_spend_cap_does_not() {
     let paused = service.state("r").unwrap().unwrap();
     assert_eq!(paused.usage.turns, 1);
     let resumed = act(&service, &paused, "resume", None, 3_000).expect("a check-in must resume without a limit change");
-    assert!(resumed.limits.max_turns.unwrap() > 1, "the window must grow so the next dispatch is not paused again");
+    assert_eq!(resumed.limits.max_turns, Some(1), "the configured cap itself is unchanged");
+    assert_eq!(resumed.window_turns, 0, "resume opens a fresh window so the next dispatch is not paused again");
     assert!(!limit_reached(&resumed, 3_000), "a resumed check-in must not immediately re-pause");
     assert_ne!(resumed.phase, RunnerPhase::Paused);
 
@@ -139,7 +141,7 @@ fn a_turn_check_in_resumes_by_itself_and_a_spend_cap_does_not() {
     service.pause_reason("r", RunnerReason::Limit, 11_000).unwrap();
     let paused = service.state("r").unwrap().unwrap();
     let err = act(&service, &paused, "resume", None, 12_000).unwrap_err();
-    assert!(err.contains("limit"), "cost cap must stay hard: {err}");
+    assert!(err.contains("spend cap"), "cost cap must stay hard: {err}");
 
     // Hard: so does the call cap.
     service.remove("r").unwrap();
@@ -149,6 +151,147 @@ fn a_turn_check_in_resumes_by_itself_and_a_spend_cap_does_not() {
     let (_, used) = reserve(&service, &snap, 20_100);
     assert!(used.invocation_cap_reached());
     assert!(!used.spend_cap_reached());
+    service.pause_limit("r", 21_000).unwrap();
+    let calls_paused = service.state("r").unwrap().unwrap();
+    assert_eq!(calls_paused.reason, RunnerReason::Limit);
+    assert_eq!(calls_paused.limit_kind, Some(RunnerLimitKind::Invocations));
+    assert!(act(&service, &calls_paused, "resume", None, 22_000).unwrap_err().contains("call cap"));
+}
+
+/// A report the host accepts as ordinary progress, so a turn can finish without
+/// completing or blocking the goal.
+fn working_report() -> &'static str {
+    "Step done.\n\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"step\",\"next\":\"next\",\"blocker\":null,\"criteria\":[]}\n```"
+}
+
+#[test]
+fn a_soft_check_in_resumes_into_a_real_second_dispatch() {
+    let fixture = Fixture::new("second-dispatch");
+    let service = fixture.service();
+    let mut limits = RunnerLimits::default_limits();
+    limits.max_turns = Some(1);
+    let snap = start(&service, RunnerKind::Goal, limits, 1_000);
+
+    let (key, first) = reserve(&service, &snap, 1_100);
+    assert_eq!(first.window_turns, 1);
+    service.finish_attempt("r", &key, working_report(), None, None, 1_200).unwrap();
+
+    // The tick pauses on the spent turn, naming it as a check-in rather than a wall.
+    service.pause_limit("r", 1_300).unwrap();
+    let paused = service.state("r").unwrap().unwrap();
+    assert_eq!(paused.reason, RunnerReason::CheckIn);
+    assert_eq!(paused.limit_kind, Some(RunnerLimitKind::CheckIn));
+    assert!(paused.check_in_due(1_300), "the spent window is the reason for the pause");
+
+    let resumed = act(&service, &paused, "resume", None, 1_400).unwrap();
+    assert_eq!(resumed.limit_kind, None, "resume clears the marker");
+    assert!(!limit_reached(&resumed, 1_400));
+    assert_eq!(resumed.usage.turns, 1, "totals stay cumulative across a check-in");
+
+    // The actual second dispatch, not just a phase flip.
+    let (second_key, second) = reserve(&service, &resumed, 1_500);
+    assert_eq!(second.generation, resumed.generation, "a check-in is not a new generation");
+    assert_eq!(second.usage.turns, 2);
+    assert_eq!(second.window_turns, 1, "the new window counts on its own");
+    service.finish_attempt("r", &second_key, working_report(), None, None, 1_600).unwrap();
+}
+
+#[test]
+fn repeated_check_ins_each_open_a_fresh_window() {
+    let fixture = Fixture::new("repeat-check-in");
+    let service = fixture.service();
+    let mut limits = RunnerLimits::default_limits();
+    limits.max_turns = Some(1);
+    let snap = start(&service, RunnerKind::Goal, limits, 1_000);
+    let (key, _) = reserve(&service, &snap, 1_100);
+    service.finish_attempt("r", &key, working_report(), None, None, 1_200).unwrap();
+
+    let mut now = 1_300;
+    let mut snap = service.state("r").unwrap().unwrap();
+    for round in 1..=3 {
+        service.pause_limit("r", now).unwrap();
+        let paused = service.state("r").unwrap().unwrap();
+        assert_eq!(paused.limit_kind, Some(RunnerLimitKind::CheckIn), "round {round}");
+        now += 100;
+        snap = act(&service, &paused, "resume", None, now).unwrap();
+        assert!(!limit_reached(&snap, now), "round {round} must not re-pause on resume");
+        assert_eq!(snap.usage.turns, round, "cumulative turns keep climbing");
+        assert_eq!(snap.window_turns, 0, "round {round} starts a fresh window");
+        now += 100;
+        let (key, reserved) = reserve(&service, &snap, now);
+        assert_eq!(reserved.usage.turns, round + 1, "round {round} really dispatches");
+        now += 100;
+        service.finish_attempt("r", &key, working_report(), None, None, now).unwrap();
+        snap = service.state("r").unwrap().unwrap();
+        now += 100;
+    }
+}
+
+#[test]
+fn ordinary_chat_leaves_a_pending_approval_waiting() {
+    let fixture = Fixture::new("chat-pending");
+    let service = fixture.service();
+    let snap = start(&service, RunnerKind::Goal, RunnerLimits::default_limits(), 1_000);
+    let (key, reserved) = reserve(&service, &snap, 1_100);
+    service.waiting("r", &key, Some(("req-1".into(), RunnerReason::Approval))).unwrap();
+    let waiting = service.state("r").unwrap().unwrap();
+    assert_eq!(waiting.phase, RunnerPhase::Waiting);
+    assert_eq!(reserved.in_flight.is_some(), true);
+
+    // A human types something unrelated. Chat does not approve or answer.
+    service.yield_to_human("r").unwrap();
+    let after = service.state("r").unwrap().unwrap();
+    assert_eq!(after.pending_request_id, Some("req-1".into()), "the pending need survives chat");
+    assert_eq!(after.phase, RunnerPhase::Paused, "chat must not switch a waiting run to running");
+    assert_eq!(after.reason, RunnerReason::Approval);
+    assert!(after.in_flight.is_none(), "the interrupted attempt is released");
+    assert_eq!(after.limit_kind, None);
+
+    // Resume re-presents the need rather than assuming an answer.
+    let resumed = act(&service, &after, "resume", None, 1_200).unwrap();
+    assert_eq!(resumed.phase, RunnerPhase::Waiting, "resume waits on the unresolved request");
+    assert_eq!(resumed.pending_request_id, Some("req-1".into()));
+
+    // Without a pending need the same call still releases the interrupted turn,
+    // so the human's own reply owns the room.
+    service.remove("r").unwrap();
+    let snap = start(&service, RunnerKind::Goal, RunnerLimits::default_limits(), 2_000);
+    reserve(&service, &snap, 2_100);
+    assert_eq!(service.yield_to_human("r").unwrap(), true, "an in-flight turn yields to chat");
+    let yielded = service.state("r").unwrap().unwrap();
+    assert_eq!(yielded.phase, RunnerPhase::Running);
+    assert!(yielded.in_flight.is_none());
+    assert_eq!(yielded.pending_request_id, None);
+}
+
+#[test]
+fn only_a_loop_may_run_a_month() {
+    let month = RunnerLimits { lifetime_ms: 30 * 24 * 3600 * 1000, ..RunnerLimits::default_limits() };
+    assert!(month.validate_for_kind(&RunnerKind::Loop).is_ok());
+    assert!(month.validate_for_kind(&RunnerKind::Goal).is_err(), "a goal reports back inside a day");
+    let day = RunnerLimits { lifetime_ms: 24 * 3600 * 1000, ..RunnerLimits::default_limits() };
+    assert!(day.validate_for_kind(&RunnerKind::Goal).is_ok());
+    assert!(day.validate_for_kind(&RunnerKind::Loop).is_ok());
+}
+
+#[test]
+fn an_explicit_loop_call_cap_is_kept() {
+    let fixture = Fixture::new("keep-cap");
+    let service = fixture.service();
+    let mut limits = loop_limits();
+    limits.max_invocations = Some(120);
+    let snap = start(&service, RunnerKind::Loop, limits, 1_000);
+    assert_eq!(snap.limits.max_invocations, Some(120), "a supplied cap is not swapped for the default");
+}
+
+#[test]
+fn limit_kind_serializes_as_snake_case() {
+    assert_eq!(serde_json::to_value(RunnerLimitKind::CheckIn).unwrap(), json!("check_in"));
+    assert_eq!(serde_json::to_value(RunnerLimitKind::Cost).unwrap(), json!("cost"));
+    assert_eq!(serde_json::to_value(RunnerLimitKind::Invocations).unwrap(), json!("invocations"));
+    assert!(RunnerLimitKind::Cost.is_hard());
+    assert!(RunnerLimitKind::Invocations.is_hard());
+    assert!(!RunnerLimitKind::CheckIn.is_hard());
 }
 
 #[test]

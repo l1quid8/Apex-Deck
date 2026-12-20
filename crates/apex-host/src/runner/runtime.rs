@@ -103,10 +103,10 @@ impl Host {
         if limit_reached(&snapshot, time) {
             // Spend and call caps are walls. Turns and elapsed time are only a
             // check-in, so resume can extend the window and carry on.
-            let hard = snapshot.spend_cap_reached() || snapshot.invocation_cap_reached();
-            let reason = if hard { RunnerReason::Limit } else { RunnerReason::CheckIn };
-            if snapshot.reason != reason {
-                self.runner_service.lock().unwrap().pause_reason(room, reason, time)?;
+            let kind = snapshot.reached_limit_kind(time).unwrap_or(RunnerLimitKind::CheckIn);
+            let reason = if kind.is_hard() { RunnerReason::Limit } else { RunnerReason::CheckIn };
+            if snapshot.reason != reason || snapshot.limit_kind != Some(kind) {
+                self.runner_service.lock().unwrap().pause_limit(room, time)?;
                 if let Ok(handle) = self.handle(room) { handle.runtime.stop(None); handle.approvals.reject_all(); }
                 self.runner_changed(room);
             }
@@ -194,8 +194,7 @@ impl Host {
             } else if let Some(s)=current.filter(|s|s.phase==RunnerPhase::Paused&&matches!(s.reason,RunnerReason::CheckIn|RunnerReason::Limit)) {
                 // The scheduler paused this run instead of finishing it. Say which
                 // guard it was so the reply is a question, not a dead end.
-                let hard=matches!(s.reason,RunnerReason::Limit);
-                let note=check_in_note(&s,hard);
+                let note=check_in_note(&s);
                 self.runner_note(room,&handle,&note).await?;
             }
             self.runner_changed(room);
@@ -282,8 +281,7 @@ impl Host {
         if current.as_ref().is_some_and(|s|s.id==key.runner_id&&s.generation==key.generation&&s.in_flight.as_deref()==Some(key.attempt_id.as_str())&&!s.is_terminal()&&time>=s.deadline_at) {
             // A run that outlived its check-in window is a soft pause, not a
             // failed run: resume extends the window.
-            let hard=current.as_ref().is_some_and(|s|s.spend_cap_reached()||s.invocation_cap_reached());
-            service.pause_reason(room,if hard{RunnerReason::Limit}else{RunnerReason::CheckIn},time)?;
+            service.pause_limit(room,time)?;
             handle.runtime.stop(Some(&ParticipantId::new(worker)));
             handle.approvals.reject_for(&ParticipantId::new(worker));
         }
@@ -315,18 +313,18 @@ pub(crate) fn human_interval(seconds: u64) -> String {
 
 /// The quiet line a soft check-in leaves in the thread. Hard caps name the
 /// number to raise so the reply is actionable.
-pub(crate) fn check_in_note(s: &RunnerSnapshot, hard: bool) -> String {
+pub(crate) fn check_in_note(s: &RunnerSnapshot) -> String {
     let what = if s.kind == RunnerKind::Goal { "goal" } else { "loop" };
-    if hard {
-        let cap = if s.spend_cap_reached() {
+    if s.limit_kind.is_some_and(|k| k.is_hard()) {
+        let cap = if s.limit_kind == Some(RunnerLimitKind::Cost) {
             s.limits.max_cost_micros.map(|c| format!("${:.2}", c as f64 / 1e6)).unwrap_or_default()
         } else {
             format!("{} calls", s.limits.max_invocations.unwrap_or(0))
         };
         return format!("Paused at the {cap} guard after {} {}. Resume needs a higher cap. [Runner {} paused]", s.usage.turns, if s.kind == RunnerKind::Goal { "turns" } else { "runs" }, s.id);
     }
-    let why = if s.limits.max_turns.is_some_and(|cap| s.usage.turns >= cap) {
-        format!("{} {} in", s.usage.turns, if s.kind == RunnerKind::Goal { "turns" } else { "runs" })
+    let why = if s.limits.max_turns.is_some_and(|cap| s.window_turns >= cap) {
+        format!("{} {} in", s.window_turns, if s.kind == RunnerKind::Goal { "turns" } else { "runs" })
     } else {
         format!("{} minutes in", s.limits.lifetime_ms / 60_000)
     };

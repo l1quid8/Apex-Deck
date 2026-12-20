@@ -980,6 +980,12 @@ export type RunnerCriteria = {
 
 export type RunnerKind = "goal" | "loop";
 
+/**
+ * Which guard stopped a run. `check_in` is soft: resume extends the window.
+ * `cost` and `invocations` are walls: the number has to change first.
+ */
+export type RunnerLimitKind = "check_in" | "cost" | "invocations";
+
 export type RunnerLimits = {
   lifetimeMs: number;
   maxCostMicros?: number | null;
@@ -1007,6 +1013,11 @@ export type RunnerSnapshot = {
   inFlight?: string | null;
   intervalSeconds?: number | null;
   kind: RunnerKind;
+  /**
+   * Which guard the pause was, so a soft check-in and a hard wall read
+   * differently. Cleared on resume.
+   */
+  limitKind?: RunnerLimitKind | null;
   limits: RunnerLimits;
   madeChange?: boolean;
   nextRunAt?: number | null;

@@ -12,6 +12,8 @@ pub const MIN_LIFETIME_MS: u64 = 60_000;
 /// the two hours a goal gets before it reports back.
 pub const DEFAULT_LOOP_LIFETIME_MS: u64 = 7 * 24 * 3600 * 1000;
 pub const MAX_LIFETIME_MS: u64 = 30 * 24 * 3600 * 1000;
+/// A goal is expected to report back inside a day; only a loop may run a month.
+pub const MAX_GOAL_LIFETIME_MS: u64 = 24 * 3600 * 1000;
 pub const DEFAULT_MAX_COST_MICROS: Option<u64> = Some(5_000_000);
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,6 +76,25 @@ pub enum RunnerReason {
     None,
 }
 
+/// Which guard stopped a run. `check_in` is soft: resume extends the window.
+/// `cost` and `invocations` are walls: the number has to change first.
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunnerLimitKind {
+    #[serde(rename = "check_in")]
+    CheckIn,
+    #[serde(rename = "cost")]
+    Cost,
+    #[serde(rename = "invocations")]
+    Invocations,
+}
+
+impl RunnerLimitKind {
+    pub fn is_hard(self) -> bool {
+        matches!(self, RunnerLimitKind::Cost | RunnerLimitKind::Invocations)
+    }
+}
+
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerLimits {
@@ -108,7 +129,8 @@ impl RunnerLimits {
             ..Self::default_limits()
         }
     }
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> { self.validate_for_kind(&RunnerKind::Loop) }
+    pub fn validate_for_kind(&self, kind: &RunnerKind) -> Result<(), String> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(format!("unsupported schemaVersion {}", self.schema_version));
         }
@@ -118,8 +140,9 @@ impl RunnerLimits {
         if let Some(v) = self.max_invocations {
             if v < 1 || v > 1000 { return Err("maxInvocations must be 1..1000".into()); }
         }
-        if self.lifetime_ms < MIN_LIFETIME_MS || self.lifetime_ms > MAX_LIFETIME_MS {
-            return Err("lifetime 1m..30d".into());
+        let max_lifetime = if *kind == RunnerKind::Goal { MAX_GOAL_LIFETIME_MS } else { MAX_LIFETIME_MS };
+        if self.lifetime_ms < MIN_LIFETIME_MS || self.lifetime_ms > max_lifetime {
+            return Err(if *kind == RunnerKind::Goal { "lifetime 1m..24h for a goal".into() } else { "lifetime 1m..30d for a loop".into() });
         }
         if let Some(c) = self.max_cost_micros {
             if c < 10_000 || c > 1_000_000_000 {
@@ -182,6 +205,10 @@ pub struct RunnerSnapshot {
     pub kind: RunnerKind,
     pub phase: RunnerPhase,
     pub reason: RunnerReason,
+    /// Which guard the pause was, so a soft check-in and a hard wall read
+    /// differently. Cleared on resume.
+    #[serde(default)]
+    pub limit_kind: Option<RunnerLimitKind>,
     #[serde(default)]
     pub objective: Option<String>,
     #[serde(default)]
@@ -258,10 +285,18 @@ impl RunnerSnapshot {
     }
     /// Extend the check-in window so a soft pause can be resumed cleanly.
     /// Totals in `usage` are untouched; only the window moves.
+    /// Which guard is exhausted right now, if any. Hard walls win, because they
+    /// cannot be cleared by waiting.
+    pub fn reached_limit_kind(&self, now_ms: u64) -> Option<RunnerLimitKind> {
+        if self.spend_cap_reached() { return Some(RunnerLimitKind::Cost); }
+        if self.invocation_cap_reached() { return Some(RunnerLimitKind::Invocations); }
+        if self.check_in_due(now_ms) { return Some(RunnerLimitKind::CheckIn); }
+        None
+    }
     pub fn extend_check_in(&mut self, now_ms: u64) {
-        if self.limits.max_turns.is_some_and(|cap| self.window_turns >= cap) {
-            self.limits.max_turns = Some(self.window_turns.saturating_add(DEFAULT_MAX_TURNS));
-        }
+        // The configured cap stays as configured; only the window moves on, so a
+        // resumed run gets a fresh window instead of a quietly raised limit.
+        self.limit_kind = None;
         self.window_started_at = now_ms;
         self.window_turns = 0;
         if now_ms >= self.deadline_at {
@@ -373,6 +408,7 @@ pub fn reduce(mut snapshot: RunnerSnapshot, event: RunnerEvent, now_ms: u64) -> 
                 snapshot.reason = RunnerReason::None;
                 dispatch = true;
             }
+            snapshot.limit_kind = None;
         }
         RunnerEvent::End { reason } => {
             snapshot.phase = RunnerPhase::Ended;
@@ -380,6 +416,7 @@ pub fn reduce(mut snapshot: RunnerSnapshot, event: RunnerEvent, now_ms: u64) -> 
             snapshot.generation += 1;
             snapshot.pending_request_id = None;
             snapshot.next_run_at = None;
+            snapshot.limit_kind = None;
         }
         RunnerEvent::Waiting { request_id, reason } => {
             if snapshot.is_terminal() { return Err(RunnerError::TerminalReject); }
@@ -496,7 +533,7 @@ pub fn can_start_new(existing: Option<&RunnerSnapshot>) -> bool {
 }
 
 pub fn validate_start(snapshot: &RunnerSnapshot) -> Result<(), String> {
-    snapshot.limits.validate()?;
+    snapshot.limits.validate_for_kind(&snapshot.kind)?;
     if snapshot.workers.is_empty() { return Err("at least one worker required".into()); }
     let unique: std::collections::HashSet<_> = snapshot.workers.iter().collect();
     if unique.len() != snapshot.workers.len() { return Err("duplicate worker".into()); }
@@ -537,6 +574,7 @@ mod tests {
             kind,
             phase: RunnerPhase::Running,
             reason: RunnerReason::None,
+            limit_kind: None,
             objective: Some("fix bug".into()),
             prompt: if is_loop { Some("check".into()) } else { None },
             interval_seconds: if is_loop { Some(600) } else { None },

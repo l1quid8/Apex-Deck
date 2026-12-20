@@ -1773,8 +1773,7 @@ impl Host {
                     let hit=snapshot.phase==crate::runner::RunnerPhase::Paused&&matches!(snapshot.reason,crate::runner::RunnerReason::CheckIn|crate::runner::RunnerReason::Limit);
                     if hit {
                         if let Ok(handle)=self.handle(&room) {
-                            let hard=matches!(snapshot.reason,crate::runner::RunnerReason::Limit);
-                            let note=runner_runtime::check_in_note(snapshot,hard);
+                            let note=runner_runtime::check_in_note(snapshot);
                             self.runner_note(&room,&handle,&note).await?;
                         }
                     }
