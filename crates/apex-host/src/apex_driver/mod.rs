@@ -258,6 +258,9 @@ impl LiveSessionCoordinator {
                     .await
                     .ok()?;
                 let qual_path = self.data.join("driver-qualifications.json");
+                let route = agents::resolve_qual_target(&target, &saved, |_| true)
+                    .map(|(cfg, _)| cfg.route);
+                let deadline = qualify::qualification_deadline_for(route);
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let work = qualify::run_qualification(&target, &saved, &qual_path, cancel_rx);
                 tokio::pin!(work);
@@ -267,7 +270,7 @@ impl LiveSessionCoordinator {
                         let _ = cancel_tx.send(true);
                         return None;
                     }
-                    res = timeout(Duration::from_secs(120), &mut work) => match res {
+                    res = timeout(deadline, &mut work) => match res {
                         Ok(val) => val,
                         Err(_) => {
                             let _ = cancel_tx.send(true);

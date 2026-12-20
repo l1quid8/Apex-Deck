@@ -672,7 +672,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func promptQualify(_ target: QualifyTarget) {
         guard confirm("Test \(target.name) for ApexDriver?",
-                      "Runs 20 synthetic safety checks on your saved Deck model connection.",
+                      "Runs 20 synthetic safety checks on your saved Deck API connection. " +
+                      "This uses a few cents on your API account.",
                       button: "Run Test") else { return }
         controller.qualifyTarget(target.id)
     }

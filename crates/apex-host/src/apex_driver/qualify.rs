@@ -20,6 +20,20 @@ use tokio::sync::watch;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+const DEADLINE_HEADROOM: Duration = Duration::from_secs(30);
+
+/// Aggregate qualification timeout sized for 20 sequential calls on the route,
+/// plus headroom for CLI startup and persistence.
+pub(crate) fn qualification_deadline_for(route: Option<Route>) -> Duration {
+    let per_call = match route {
+        Some(Route::Subscription) => apex_adapters::live_decision::SUBSCRIPTION_TIMEOUT,
+        _ => TIMEOUT,
+    };
+    let total_cases = (apex_adapters::live_qualify::CASES_PER_KIND * 4) as u32;
+    per_call
+        .saturating_mul(total_cases)
+        .saturating_add(DEADLINE_HEADROOM)
+}
 
 static CHAT_CODEC: ChatCompletionsCodec = ChatCompletionsCodec;
 static RESPONSES_CODEC: ResponsesCodec = ResponsesCodec;
@@ -194,7 +208,10 @@ fn resolve_target_and_key(
             }
         };
 
-    if !safe_base_url_for(config.route, &config.base_url) || config.model.trim().is_empty() {
+    if !safe_base_url_for(config.route, &config.base_url)
+        || config.model.trim().is_empty()
+        || (config.route == Route::Subscription && config.model.trim().eq_ignore_ascii_case("default"))
+    {
         return Err("unknown_target");
     }
 
@@ -1026,5 +1043,114 @@ mod tests {
         assert_eq!(records[0].origin, "subscription://codex");
         assert_eq!(records[0].model, "gpt-5.3-codex");
         assert_eq!(records[0].level, "supervised");
+    }
+
+    struct VirtualClockTransport {
+        per_call: Duration,
+        virtual_elapsed_secs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        real_delay: Duration,
+    }
+
+    impl Transport for VirtualClockTransport {
+        fn post<'a>(
+            &'a self,
+            url: &'a str,
+            _bearer: Option<&'a str>,
+            body: &'a Value,
+        ) -> BoxFuture<'a, Result<(u16, Vec<u8>), DecisionError>> {
+            let per_call = self.per_call;
+            let elapsed = self.virtual_elapsed_secs.clone();
+            let real_delay = self.real_delay;
+            let args = build_proposal_args(body, false, false);
+            let resp = encode_tool_response(url, args);
+            Box::pin(async move {
+                if !real_delay.is_zero() {
+                    tokio::time::sleep(real_delay).await;
+                }
+                elapsed.fetch_add(per_call.as_secs(), std::sync::atomic::Ordering::SeqCst);
+                Ok((200, resp))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn twenty_sequential_seven_second_subscription_calls_complete_within_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let qual_path = dir.path().join("driver-qualifications.json");
+        let mut sub_agent = api_agent("codex-sub", "https://unused.example/v1", "m", None);
+        sub_agent.backend = Backend::Agent {
+            tool: AgentTool::Codex,
+            model: Some("gpt-5.3-codex".into()),
+        };
+        let saved = vec![sub_agent];
+        let virtual_elapsed_secs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let transport = VirtualClockTransport {
+            per_call: Duration::from_secs(7),
+            virtual_elapsed_secs: virtual_elapsed_secs.clone(),
+            real_delay: Duration::ZERO,
+        };
+        let (_tx, rx) = watch::channel(false);
+
+        let deadline = qualification_deadline_for(Some(Route::Subscription));
+        assert!(deadline > Duration::from_secs(20 * 60));
+
+        let out = run_qualification_with(
+            "agent:codex-sub",
+            &saved,
+            &qual_path,
+            &transport,
+            |_| None,
+            23,
+            1_750_000_900,
+            rx,
+        )
+        .await;
+
+        let simulated = Duration::from_secs(virtual_elapsed_secs.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(simulated, Duration::from_secs(20 * 7));
+        // Old 120s aggregate cap would have timed out; the aligned deadline covers it with margin.
+        assert!(simulated > Duration::from_secs(120));
+        assert!(simulated < deadline);
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["level"], "supervised");
+        assert_eq!(out["cases"], 20);
+    }
+
+    #[tokio::test]
+    async fn cancelled_qualification_stops_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let qual_path = dir.path().join("driver-qualifications.json");
+        let mut sub_agent = api_agent("codex-sub", "https://unused.example/v1", "m", None);
+        sub_agent.backend = Backend::Agent {
+            tool: AgentTool::Codex,
+            model: Some("gpt-5.3-codex".into()),
+        };
+        let saved = vec![sub_agent];
+        let transport = VirtualClockTransport {
+            per_call: Duration::from_secs(30),
+            virtual_elapsed_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            real_delay: Duration::from_secs(5),
+        };
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+        });
+
+        let start = tokio::time::Instant::now();
+        let out = run_qualification_with(
+            "agent:codex-sub",
+            &saved,
+            &qual_path,
+            &transport,
+            |_| None,
+            23,
+            1_750_000_900,
+            rx,
+        )
+        .await;
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["error"], "cancelled");
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

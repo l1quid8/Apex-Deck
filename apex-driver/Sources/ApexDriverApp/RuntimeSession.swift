@@ -540,7 +540,10 @@ final class RuntimeSession: @unchecked Sendable {
                     }
                     let frame = try JSONEncoder().encode(QualifyRequest(version: 1, op: "qualify", target: target)) + [10]
                     try socket.sendLine(frame)
-                    let data = try socket.nextLine(timeout: .seconds(130))
+                    // Host allows 20 sequential 60s subscription calls + 30s headroom (1230s);
+                    // wait 1260s so the socket does not cut off a still-running qualification.
+                    // Task cancellation still closes the socket immediately via onCancel.
+                    let data = try socket.nextLine(timeout: .seconds(1260))
                     return try DriverWireParser.parseQualifyOutcome(data)
                 } catch {
                     if client.gate.withLock({ client.stopped }) { throw Failure.cancelled }

@@ -216,7 +216,13 @@ pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(Decis
     let route = match record.route.as_str() {
         "chat_completions" => Route::ChatCompletions,
         "responses" => Route::Responses,
-        "subscription" => Route::Subscription,
+        "subscription" => {
+            let m = record.model.trim();
+            if m.is_empty() || m.eq_ignore_ascii_case("default") {
+                return None;
+            }
+            Route::Subscription
+        }
         _ => return None,
     };
     Some((
@@ -237,6 +243,7 @@ pub(super) fn profiles_from_records(records: &[QualRecord]) -> Vec<Value> {
         .filter(|r| matches!(r.level.as_str(), "preview" | "supervised"))
         .filter(|r| r.adapter_version == ADAPTER_VERSION && r.schema_version == SCHEMA_VERSION)
         .filter(|r| !r.model.trim().is_empty())
+        .filter(|r| !(r.route == "subscription" && r.model.trim().eq_ignore_ascii_case("default")))
         .take(32)
         .map(|r| {
             let name: String = r.model.chars().take(80).collect();

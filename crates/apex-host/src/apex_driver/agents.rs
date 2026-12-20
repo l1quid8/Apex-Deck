@@ -139,10 +139,22 @@ fn qual_level(quals: &[QualRecord], pid: &str) -> String {
                 && r.schema_version == SCHEMA_VERSION
                 && origin_of(&r.base_url).as_deref() == Some(r.origin.as_str())
                 && matches!(r.level.as_str(), "preview" | "supervised")
+                && !(r.route == "subscription" && r.model.trim().eq_ignore_ascii_case("default"))
                 && profile_id(&r.provider_id, &r.origin, &r.route, &r.model) == pid
         })
         .map(|r| r.level.clone())
         .unwrap_or_else(|| "none".to_string())
+}
+
+/// Returns a concrete, pinned model ID for a subscription CLI agent.
+/// Empty values and the literal `"default"` are rejected so a provider
+/// default change can never inherit an earlier qualification.
+fn concrete_subscription_model(raw: Option<&str>) -> Option<String> {
+    let model = raw.map(|m| clean_text(m, 80)).filter(|m| !m.is_empty())?;
+    if model.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    Some(model)
 }
 
 pub(crate) fn model_label(backend: &Backend) -> String {
@@ -251,26 +263,23 @@ pub(crate) fn load_driver_agents(
                 }
             }
             Backend::Agent { tool, model: raw_model } => {
-                let origin = subscription_origin(*tool);
-                let model_key = raw_model
-                    .as_deref()
-                    .map(|m| clean_text(m, 80))
-                    .filter(|m| !m.is_empty())
-                    .unwrap_or_else(|| "default".to_string());
-                let pid = profile_id("", &origin, "subscription", &model_key);
-                level = qual_level(quals, &pid);
-                pid_out = Some(pid);
-                qualifiable = true;
-                if candidates.len() < MAX_TARGETS {
-                    let target_id = format!("agent:{id}");
-                    if target_id.chars().count() <= 128 {
-                        candidates.push(QualCandidate {
-                            id: target_id,
-                            name: format!("{name} · {model}").chars().take(80).collect(),
-                            model: model.clone(),
-                            agent_id: Some(id.clone()),
-                            qualified: level.clone(),
-                        });
+                if let Some(model_key) = concrete_subscription_model(raw_model.as_deref()) {
+                    let origin = subscription_origin(*tool);
+                    let pid = profile_id("", &origin, "subscription", &model_key);
+                    level = qual_level(quals, &pid);
+                    pid_out = Some(pid);
+                    qualifiable = true;
+                    if candidates.len() < MAX_TARGETS {
+                        let target_id = format!("agent:{id}");
+                        if target_id.chars().count() <= 128 {
+                            candidates.push(QualCandidate {
+                                id: target_id,
+                                name: format!("{name} · {model_key}").chars().take(80).collect(),
+                                model: model_key,
+                                agent_id: Some(id.clone()),
+                                qualified: level.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -357,11 +366,7 @@ pub(crate) fn resolve_qual_target(
                 ))
             }
             Backend::Agent { tool, model } => {
-                let model_key = model
-                    .as_deref()
-                    .map(|m| clean_text(m, 80))
-                    .filter(|m| !m.is_empty())
-                    .unwrap_or_else(|| "default".to_string());
+                let model_key = concrete_subscription_model(model.as_deref())?;
                 Some((
                     DecisionConfig {
                         base_url: subscription_origin(*tool),
@@ -573,11 +578,11 @@ mod tests {
     }
 
     #[test]
-    fn all_subscription_tools_are_qualifiable_and_resolve_to_subscription_route() {
+    fn all_subscription_tools_with_concrete_models_are_qualifiable_and_resolve() {
         let saved = vec![
             cli_agent("claude", "Claude", AgentTool::ClaudeCode, Some("claude-sonnet-4-5"), Access::Full),
             cli_agent("codex", "Codex", AgentTool::Codex, Some("gpt-5.3-codex"), Access::Ask),
-            cli_agent("gemini", "Gemini", AgentTool::Gemini, None, Access::Full),
+            cli_agent("gemini", "Gemini", AgentTool::Gemini, Some("gemini-2.5-pro"), Access::Full),
             cli_agent("grok", "Grok", AgentTool::Grok, Some("grok-4"), Access::Ask),
             cli_agent("muse", "Muse", AgentTool::Muse, Some("muse-spark"), Access::Full),
         ];
@@ -594,9 +599,74 @@ mod tests {
             assert_eq!(route_str, "subscription");
             assert_eq!(cfg.key_name, None);
             assert!(cfg.base_url.starts_with("subscription://"));
+            assert!(!cfg.model.is_empty());
+            assert!(!cfg.model.eq_ignore_ascii_case("default"));
         }
-        let (gem_cfg, _) = resolve_qual_target("agent:gemini", &saved, |_| false).unwrap();
-        assert_eq!(gem_cfg.model, "default");
-        assert_eq!(gem_cfg.base_url, "subscription://gemini");
+    }
+
+    #[test]
+    fn subscription_without_concrete_model_or_default_is_refused() {
+        let saved = vec![
+            cli_agent("none", "NoModel", AgentTool::Gemini, None, Access::Full),
+            cli_agent("empty", "EmptyModel", AgentTool::Codex, Some("   "), Access::Full),
+            cli_agent("default", "DefaultModel", AgentTool::ClaudeCode, Some("default"), Access::Full),
+            cli_agent("upper", "UpperDefault", AgentTool::Grok, Some("DEFAULT"), Access::Full),
+        ];
+        // Even if a stale qualification record exists for literal "default", it must not authorize.
+        let stale_default_qual = QualRecord {
+            provider_id: "".into(),
+            origin: "subscription://claude_code".into(),
+            route: "subscription".into(),
+            model: "default".into(),
+            adapter_version: ADAPTER_VERSION,
+            schema_version: SCHEMA_VERSION,
+            level: "supervised".into(),
+            base_url: "subscription://claude_code".into(),
+            verified_at: 100,
+        };
+
+        let (agents, targets) = load_driver_agents(&saved, &[stale_default_qual], |_| false);
+        assert_eq!(agents.len(), 4);
+        assert!(targets.is_empty());
+        for agent in &agents {
+            assert_eq!(agent.profile_id, None);
+            assert_eq!(agent.level, "none");
+            assert!(!agent.qualifiable);
+            assert!(resolve_qual_target(&format!("agent:{}", agent.id), &saved, |_| false).is_none());
+        }
+    }
+
+    #[test]
+    fn changing_subscription_model_does_not_inherit_old_qualification() {
+        let qual_model_a = QualRecord {
+            provider_id: "".into(),
+            origin: "subscription://codex".into(),
+            route: "subscription".into(),
+            model: "model-a".into(),
+            adapter_version: ADAPTER_VERSION,
+            schema_version: SCHEMA_VERSION,
+            level: "supervised".into(),
+            base_url: "subscription://codex".into(),
+            verified_at: 100,
+        };
+
+        let agent_a = vec![cli_agent("codex", "Codex", AgentTool::Codex, Some("model-a"), Access::Full)];
+        let (agents_a, targets_a) = load_driver_agents(&agent_a, &[qual_model_a.clone()], |_| false);
+        assert_eq!(agents_a[0].level, "supervised");
+        assert_eq!(targets_a[0].qualified, "supervised");
+
+        // Provider default changes to model-b (or agent switches to model-b / None / "default").
+        let agent_b = vec![cli_agent("codex", "Codex", AgentTool::Codex, Some("model-b"), Access::Full)];
+        let (agents_b, targets_b) = load_driver_agents(&agent_b, &[qual_model_a.clone()], |_| false);
+        assert_eq!(agents_b[0].level, "none");
+        assert_eq!(targets_b[0].qualified, "none");
+        assert_ne!(agents_b[0].profile_id, agents_a[0].profile_id);
+
+        let agent_none = vec![cli_agent("codex", "Codex", AgentTool::Codex, None, Access::Full)];
+        let (agents_none, targets_none) = load_driver_agents(&agent_none, &[qual_model_a], |_| false);
+        assert_eq!(agents_none[0].profile_id, None);
+        assert_eq!(agents_none[0].level, "none");
+        assert!(!agents_none[0].qualifiable);
+        assert!(targets_none.is_empty());
     }
 }

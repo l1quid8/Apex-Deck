@@ -509,6 +509,71 @@ fn image_ext_for_mime(mime: &str) -> &'static str {
     }
 }
 
+fn validate_subscription_model(raw: &str) -> Result<String, DecisionError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Err(DecisionError::Transport);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn create_private_temp_dir() -> Result<std::path::PathBuf, DecisionError> {
+    let mut rand = [0u8; 16];
+    getrandom::fill(&mut rand).map_err(|_| DecisionError::Transport)?;
+    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    let scratch = std::env::temp_dir().join(format!("apex-driver-sub-{hex}"));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&scratch).map_err(|_| DecisionError::Transport)?;
+    Ok(scratch)
+}
+
+fn stage_subscription_image(
+    scratch: &std::path::Path,
+    image_val: &Value,
+) -> Result<Option<std::path::PathBuf>, DecisionError> {
+    if image_val.is_null() {
+        return Ok(None);
+    }
+    let mime = image_val["mime"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(DecisionError::Transport)?;
+    let b64 = image_val["base64"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(DecisionError::Transport)?;
+
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| DecisionError::Transport)?;
+    if bytes.is_empty() {
+        return Err(DecisionError::Transport);
+    }
+
+    let ext = image_ext_for_mime(mime);
+    let img_path = scratch.join(format!("observation.{ext}"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write;
+    let mut file = opts.open(&img_path).map_err(|_| DecisionError::Transport)?;
+    file.write_all(&bytes).map_err(|_| DecisionError::Transport)?;
+    Ok(Some(img_path))
+}
+
 impl Transport for SubscriptionTransport {
     fn post<'a>(
         &'a self,
@@ -520,45 +585,25 @@ impl Transport for SubscriptionTransport {
         Box::pin(async move {
             let base = url.strip_suffix("/subscription").unwrap_or(url);
             let tool = subscription_tool_from_origin(base).ok_or(DecisionError::Transport)?;
-            let raw_model = body["model"].as_str().unwrap_or("").trim();
-            let model = (!raw_model.is_empty() && raw_model != "default")
-                .then(|| raw_model.to_string());
+            let model = validate_subscription_model(body["model"].as_str().unwrap_or(""))?;
             let system = body["system"].as_str().ok_or(DecisionError::Transport)?;
             let mut user_content = body["user_text"].as_str().ok_or(DecisionError::Transport)?.to_string();
 
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let scratch = std::env::temp_dir().join(format!(
-                "apex-driver-sub-{}-{unique}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&scratch).map_err(|_| DecisionError::Transport)?;
+            let scratch = create_private_temp_dir()?;
             let _guard = TempDirGuard(scratch.clone());
 
             let mut attachment_roots = Vec::new();
-            if let (Some(mime), Some(b64)) = (
-                body["image"]["mime"].as_str(),
-                body["image"]["base64"].as_str(),
-            ) {
-                use base64::Engine;
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                    let ext = image_ext_for_mime(mime);
-                    let img_path = scratch.join(format!("observation.{ext}"));
-                    if std::fs::write(&img_path, bytes).is_ok() {
-                        if let Ok(root) = scratch.canonicalize() {
-                            attachment_roots.push(root);
-                        }
-                        user_content.push_str(&format!("\n\nAttached image: {}", img_path.display()));
-                    }
-                }
+            if let Some(img_path) = stage_subscription_image(&scratch, &body["image"])? {
+                let root = scratch.canonicalize().map_err(|_| DecisionError::Transport)?;
+                attachment_roots.push(root);
+                user_content.push_str(&format!("\n\nAttached image: {}", img_path.display()));
             }
 
             let config = ParticipantConfig {
                 can_read_images: false,
                 id: ParticipantId::new("apex-driver-subscription"),
                 display_name: "ApexDriver".into(),
-                backend: Backend::Agent { tool, model },
+                backend: Backend::Agent { tool, model: Some(model) },
                 persona: String::new(),
                 access: Access::Read,
                 effort: None,
@@ -613,6 +658,7 @@ pub async fn fetch(
         return Err(DecisionError::Cancelled);
     }
     let base = if config.route == Route::Subscription {
+        validate_subscription_model(&config.model)?;
         let tool = subscription_tool_from_origin(&config.base_url).ok_or(DecisionError::Transport)?;
         subscription_origin(tool)
     } else {
@@ -906,5 +952,83 @@ mod tests {
         assert_eq!(built["user_text"], "hello");
         assert_eq!(built["image"]["mime"], "image/png");
         assert_eq!(built["image"]["base64"], "AAAA");
+    }
+
+    #[test]
+    fn subscription_rejects_empty_and_default_model() {
+        assert_eq!(validate_subscription_model("").unwrap_err(), DecisionError::Transport);
+        assert_eq!(validate_subscription_model("   ").unwrap_err(), DecisionError::Transport);
+        assert_eq!(validate_subscription_model("default").unwrap_err(), DecisionError::Transport);
+        assert_eq!(validate_subscription_model("DEFAULT").unwrap_err(), DecisionError::Transport);
+        assert_eq!(validate_subscription_model("  gpt-5.3-codex  ").unwrap(), "gpt-5.3-codex");
+    }
+
+    #[tokio::test]
+    async fn subscription_transport_rejects_default_model_before_launch() {
+        let transport = SubscriptionTransport::new(None);
+        for bad_model in ["", "default", "DEFAULT"] {
+            let body = json!({
+                "model": bad_model,
+                "system": "sys",
+                "user_text": "{}",
+                "image": null,
+            });
+            let res = transport.post("subscription://codex/subscription", None, &body).await;
+            assert_eq!(res.unwrap_err(), DecisionError::Transport);
+        }
+    }
+
+    #[test]
+    fn subscription_image_staging_writes_payload_privately_and_cleans_up() {
+        use base64::Engine;
+        let payload = b"\x89PNG\r\n\x1a\nfake-image-bytes";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+        let scratch = create_private_temp_dir().unwrap();
+        let scratch_copy = scratch.clone();
+        {
+            let _guard = TempDirGuard(scratch.clone());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir_mode = std::fs::metadata(&scratch).unwrap().permissions().mode() & 0o777;
+                assert_eq!(dir_mode, 0o700);
+            }
+            let image_val = json!({"mime": "image/png", "base64": b64});
+            let staged = stage_subscription_image(&scratch, &image_val).unwrap().unwrap();
+            assert_eq!(std::fs::read(&staged).unwrap(), payload);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let file_mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+                assert_eq!(file_mode, 0o600);
+            }
+            assert!(stage_subscription_image(&scratch, &Value::Null).unwrap().is_none());
+        }
+        assert!(!scratch_copy.exists());
+    }
+
+    #[test]
+    fn subscription_image_staging_fails_closed_on_invalid_base64_and_missing_fields() {
+        let scratch = create_private_temp_dir().unwrap();
+        let _guard = TempDirGuard(scratch.clone());
+        for bad in [
+            json!({"mime": "image/png", "base64": "!!!not-base64!!!"}),
+            json!({"mime": "image/png", "base64": ""}),
+            json!({"mime": "", "base64": "AAAA"}),
+            json!({"mime": "image/png"}),
+            json!({"base64": "AAAA"}),
+        ] {
+            assert_eq!(stage_subscription_image(&scratch, &bad).unwrap_err(), DecisionError::Transport);
+        }
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn subscription_image_staging_fails_closed_on_write_error() {
+        // Point staging at a missing directory so OpenOptions::create_new fails.
+        let missing = std::env::temp_dir().join("apex-driver-nonexistent-dir-test-12345");
+        let _ = std::fs::remove_dir_all(&missing);
+        let image_val = json!({"mime": "image/png", "base64": "AAAA"});
+        assert_eq!(stage_subscription_image(&missing, &image_val).unwrap_err(), DecisionError::Transport);
     }
 }
