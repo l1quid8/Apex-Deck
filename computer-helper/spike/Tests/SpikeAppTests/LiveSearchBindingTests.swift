@@ -4,6 +4,22 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveSearchBindingTests: XCTestCase {
+  func testASecondNamedFieldDoesNotDisableTheFirstOrConfuseEqualNames() {
+    let bounds = CGRect(x:0,y:40,width:500,height:400)
+    func field(_ label: String, _ index: Int) -> LiveNode<Int> {
+      LiveNode(role:"AXTextField",label:label,value:"",frame:CGRect(x:10,y:50+40*index,width:90,height:20),handle:index)
+    }
+    let a = field("Subject",1), b = field("Message",2)
+    let cases: [([LiveNode<Int>],[Int])] = [
+      ([a,b],[1,2]), ([a,b,field("  message ",3)],[1]), ([a,a,b],[2]),
+      ([a,field("Else",1),b],[2]), ([a,field("",2)],[1]),
+      ([field(String(repeating:"A",count:121),1),field(String(repeating:"A",count:120)+"B",2)],[])
+    ]
+    for (nodes,expected) in cases {
+      XCTAssertEqual(LiveWebField.candidates(nodes,in:bounds).map(\.handle),expected)
+    }
+  }
+
   func testOnlyTheExactDocumentPathCanScheduleASecondWebFieldRead() {
     func path(_ parents:[Int:Int], deny:Int = -1) -> [Int]? {
       LiveWebField.path(from:0,to:4,parent:{ parents[$0] },group:{ $0 != deny })

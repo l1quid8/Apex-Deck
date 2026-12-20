@@ -2407,11 +2407,12 @@ mod live {
 
     #[tokio::test]
     async fn native_playback_rechecks_the_button_without_pixels_or_coordinate_authority() {
-        for (mode,pause) in ["ok","label","missing","extra","moved","wrong","browser","stream","generic"]
+        for (mode,pause) in ["ok","label","missing","extra","moved","wrong","browser","stream","generic","uncertain"]
             .into_iter().flat_map(|mode| [true,false].map(|pause| (mode,pause))) {
             let kind = if pause { "pause" } else { "resume" };
             let reply: Arc<Reply> = Arc::new(move |m,p| {
                 let mut a = default_reply(m,p)?;
+                if m == "driver/act" && mode == "uncertain" { a["status"] = json!("uncertain"); }
                 if m == "driver/target" && mode != "browser" { a["bundle_id"] = json!("com.apple.Safari"); }
                 if m == "driver/observe" {
                     let refreshed = p["view"] == 2;
@@ -2453,6 +2454,16 @@ mod live {
                 }
             }
             hold.add_permits(2);
+            if mode == "uncertain" {
+                r.app.until(|v|v["phase"]=="held").await;
+                assert!(r.core.lock().unwrap().goal.is_none(),"{kind} must already be spent");
+                r.app.send("continue",json!({})).await;
+                r.app.until(|v|v["phase"]=="ready").await;
+                assert_eq!(r.count("driver/act"),1);
+                assert_eq!(r.count("driver/observe"),2);
+                assert_eq!(d.calls.load(Ordering::SeqCst),1);
+                continue;
+            }
             let done = r.app.goal_over().await;
             assert_eq!(r.count("driver/act"),usize::from(mode=="ok"),"{mode}: {:?}",last_text(&done));
             assert_eq!(last_text(&done).contains(if pause { "button now says Play" } else { "button now says Pause" }),mode=="ok");

@@ -54,13 +54,27 @@ struct LiveWebField {
     })
   }
 
-  init?(document: Document, nodes: [LiveNode<AXUIElement>], responder: AXUIElement?) {
-    let candidates = nodes.filter {
-      ActionCheck.textRoles.contains($0.role) && $0.recognized == nil && $0.enabledRead == true
-        && $0.value != nil && !$0.label.isEmpty && !Policy.protectedRole($0.role,$0.subrole)
-        && $0.frame.map { !$0.isEmpty && document.bounds.contains($0) } == true
+  /// Distinct named fields in one form may each be addressed. Neither a
+  /// duplicate handle nor two indistinguishable projected labels can bind.
+  static func candidates<H: Hashable>(_ nodes: [LiveNode<H>], in bounds: CGRect) -> [LiveNode<H>] {
+    let visible = nodes.filter {
+      ActionCheck.textRoles.contains($0.role) && $0.recognized == nil
+        && $0.frame.map { !$0.isEmpty && bounds.intersects($0) } == true
     }
-    guard let responder, candidates.count == 1, let target = candidates.first, let frame = target.frame,
+    func name(_ node: LiveNode<H>) -> String {
+      LiveText.clean(node.label).lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator:" ")
+    }
+    let labels = Dictionary(grouping:visible,by:name)
+    let handles = Dictionary(grouping:visible,by:{ $0.handle })
+    return visible.filter {
+      $0.enabledRead == true && $0.value != nil && !Policy.protectedRole($0.role,$0.subrole)
+        && !name($0).isEmpty && labels[name($0)]?.count == 1 && handles[$0.handle]?.count == 1
+        && $0.frame.map { bounds.contains($0) } == true
+    }
+  }
+
+  init?(document: Document, target: LiveNode<AXUIElement>, responder: AXUIElement?) {
+    guard let responder, let frame = target.frame,
       target.focused == CFEqual(target.handle,responder),
       let text = target.value, let path = Self.groups(target.handle,document),
       let range = selectedRange(target.handle) else { return nil }

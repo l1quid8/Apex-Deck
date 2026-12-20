@@ -1290,7 +1290,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     // A missing document, ambiguous field or mismatch must not downgrade
     // a browser edit to the generic replacement path.
-    guard let web = webView, let binding = web.editable, CFEqual(binding.field,entry.handle),
+    guard let web = webView, let binding = web.fields[entry.handle], CFEqual(binding.field,entry.handle),
       web.view == view, entry.recognized == nil, belongs(binding.responder,to:t.window),
       !protectedElement(binding.responder),
       entry.frame == binding.frame, entry.exact?.value != nil else { throw Refusal("stale") }
@@ -1305,8 +1305,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try LiveWebField.confirm(read:{ self.fieldHit(binding,in:t) }, check:open,
       pause:{ Thread.sleep(forTimeInterval:0.06) }, validate:{
         try self.revalidate(view:view,ref:ref,exempt:exempt)
-        guard let fresh = self.pageInfo(t).1, CFEqual(fresh.area,web.document.area),
-          fresh.page == web.document.page, fresh.bounds == web.document.bounds,
+        guard let fresh = self.pageInfo(t).1, web.document.matches(fresh),
           binding.holds(fresh,beforeFocus:true) else { throw Refusal("content_changed") }
       })
   }
@@ -1433,7 +1432,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // ref `revalidate` just resolved, in this view.
     let (entry, point) = try Self.spot(for: act, view: view, resolved: resolved) { try self.table.resolve(ref: $0, view: view) }
     let webField: LiveWebField? = {
-      guard case .replace = act, let entry, let web, web.view == view, let binding = web.editable,
+      guard case .replace = act, let entry, let web, web.view == view, let binding = web.fields[entry.handle],
         CFEqual(binding.field,entry.handle) else { return nil }
       return binding
     }()
@@ -1442,7 +1441,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     func verifyField(_ beforeFocus: Bool) throws {
       guard let web, let webField else { return }
-      guard webField.holds(web.document,beforeFocus:beforeFocus),
+      guard !t.app.isTerminated, t.app.isActive, t.app.launchDate == t.launch,
+        windowNumber(t.window) == t.windowID, rect(t.window) == t.frame,
+        let fresh = pageInfo(t).1, web.document.matches(fresh),
+        webField.holds(fresh,beforeFocus:beforeFocus),
         fieldHit(webField,in:t) == .field, same(element(AXUIElementCreateApplication(t.app.processIdentifier),
           kAXFocusedWindowAttribute),t.window),
         same(focusedElement(t),beforeFocus ? webField.responder : webField.field)
