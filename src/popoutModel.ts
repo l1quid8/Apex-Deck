@@ -6,6 +6,7 @@ import type { ChipParts } from "./botChip";
 import type { DashboardDestination, DashRow } from "./dashboardModel";
 import type { ServerChoice } from "./PreviewPane";
 import type { LandingTextureSettings } from "./settings";
+import type { ThinkingIndicator } from "./thinkingMotion";
 import type { AppearanceValues, AppearanceSettings } from "./themes";
 import type { Access, AgentInfo, Pane, ParticipantConfig, RoomOptions } from "./types";
 import type { VoiceSettings } from "./voice/types";
@@ -43,6 +44,7 @@ export interface ChatBundle {
   confirmSteer: boolean;
   chipParts: ChipParts;
   landingTexture: LandingTextureSettings;
+  thinkingIndicator: ThinkingIndicator;
   /** Settings → General "Run buttons on code blocks". */
   codeRunButtons: boolean;
   /** Call look, pause and voices, so a popped thread's call matches the owner's. */

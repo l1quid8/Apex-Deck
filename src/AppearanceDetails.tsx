@@ -6,6 +6,7 @@ import { useRef, useState, type ChangeEvent } from "react";
 import { editedKeys, displayName, importPreset, presetLimitError } from "./appearanceDraft";
 import { LandingTextureControls } from "./AppearanceSettings";
 import { ChipStylePicker } from "./ChipStylePicker";
+import { ThinkingIndicatorControls } from "./ThinkingIndicatorControls";
 import type { AppSettings } from "./settings";
 import { parseSkin, skinPrompt, type SkinFile } from "./themes";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
@@ -34,6 +35,9 @@ function ChipsAndEffects({ studio }: { studio: AppearanceStudioState }) {
     </section>
     <section className="studio-block" data-ctl="field">
       <LandingTextureControls value={draft.landingTexture} onChange={(landingTexture) => studio.edit({ ...draft, landingTexture })} switchId="studio-field-on" />
+    </section>
+    <section className="studio-block" data-ctl="thinking">
+      <ThinkingIndicatorControls value={draft.thinkingIndicator} onChange={(thinkingIndicator) => studio.edit({ ...draft, thinkingIndicator })} switchId="studio-thinking-random" />
     </section>
   </>;
 }
