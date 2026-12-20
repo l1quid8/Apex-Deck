@@ -1126,3 +1126,108 @@ test("createLiveVoiceController stops pending/queued captures synchronously duri
   await ctrl.end("cleanup");
   await ctrl2.end("cleanup");
 });
+
+test("startScreenShare returns false and stays off when track ends during setScreenTrack", async () => {
+  const listeners = new Map();
+  let stops = 0;
+  const videoTrack = {
+    kind: "video",
+    readyState: "live",
+    enabled: true,
+    stop() { stops++; this.readyState = "ended"; },
+    addEventListener(type, fn) {
+      const set = listeners.get(type) ?? new Set();
+      set.add(fn);
+      listeners.set(type, set);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  const endByOs = () => {
+    videoTrack.readyState = "ended";
+    for (const fn of [...(listeners.get("ended") ?? [])]) fn();
+  };
+  const mic = { kind: "audio", readyState: "live", enabled: true, stop() {} };
+  const attached = [];
+  let entered;
+  let release;
+  const enteredP = new Promise((r) => { entered = r; });
+  const gateP = new Promise((r) => { release = r; });
+
+  const ctrl = createLiveVoiceController({
+    candidates: [],
+    bridge: () => ({ subscribe: () => () => {}, submit: async (t) => ({ requestId: t.requestId }), cancel: async () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({ sdp: "v=0\r\n", model: "gpt-live-1.2", voice: "verse", delegation: { type: "client" } }),
+    focus() {},
+    shareScreenOnStart: false,
+    getUserMedia: async () => ({ getAudioTracks: () => [mic], getVideoTracks: () => [], getTracks: () => [mic] }),
+    selectScreen: async () => ({ getAudioTracks: () => [], getVideoTracks: () => [videoTrack], getTracks: () => [videoTrack] }),
+    createAudio: () => ({ autoplay: false, pause() {}, play: async () => {}, srcObject: null }),
+    connect: async () => ({
+      send() {},
+      close() {},
+      setMuted() {},
+      async setScreenTrack(track) {
+        attached.push(track);
+        if (track) {
+          entered();
+          await gateP;
+        }
+      },
+    }),
+  });
+
+  await ctrl.start({ hostId: "h1", roomId: "r1", participantId: "p1" });
+  const shareP = ctrl.startScreenShare();
+  await enteredP;
+  endByOs();
+  release();
+
+  assert.equal(await shareP, false);
+  assert.equal(ctrl.getState().screenSharing, false);
+  assert.equal(stops, 1);
+  assert.equal(attached.at(-1), null);
+  await ctrl.end("cleanup");
+});
+
+test("direct start while sharing clears previous screenStream and reports not sharing", async () => {
+  let screenStops = 0;
+  const screenTrack = {
+    kind: "video",
+    readyState: "live",
+    enabled: true,
+    stop() { screenStops++; this.readyState = "ended"; },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const mic = { kind: "audio", readyState: "live", enabled: true, stop() {} };
+
+  const ctrl = createLiveVoiceController({
+    candidates: [],
+    bridge: () => ({ subscribe: () => () => {}, submit: async (t) => ({ requestId: t.requestId }), cancel: async () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({ sdp: "v=0\r\n", model: "gpt-live-1.2", voice: "verse", delegation: { type: "client" } }),
+    focus() {},
+    shareScreenOnStart: false,
+    getUserMedia: async () => ({ getAudioTracks: () => [mic], getVideoTracks: () => [], getTracks: () => [mic] }),
+    selectScreen: async () => ({ getAudioTracks: () => [], getVideoTracks: () => [screenTrack], getTracks: () => [screenTrack] }),
+    createAudio: () => ({ autoplay: false, pause() {}, play: async () => {}, srcObject: null }),
+    connect: async () => ({
+      send() {},
+      close() {},
+      setMuted() {},
+      setScreenTrack: async () => {},
+    }),
+  });
+
+  await ctrl.start({ hostId: "h1", roomId: "r1", participantId: "p1" });
+  assert.equal(await ctrl.startScreenShare(), true);
+  assert.equal(ctrl.getState().screenSharing, true);
+
+  await ctrl.start({ hostId: "h1", roomId: "r2", participantId: "p2" });
+  assert.equal(screenStops, 1);
+  assert.equal(ctrl.getState().screenSharing, false);
+  await ctrl.end("cleanup");
+});

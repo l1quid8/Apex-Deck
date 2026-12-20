@@ -109,6 +109,9 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
     }
   };
 
+  const isLiveTrack = (track: MediaStreamTrack | null | undefined): track is MediaStreamTrack =>
+    Boolean(track && track.readyState !== "ended");
+
   const stopAllScreenStreams = (session: ScreenSession) => {
     detachScreenEnded();
     const toStop = new Set<MediaStream>(session.pending);
@@ -162,18 +165,54 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
       const prevTrack = prev?.getVideoTracks()[0] ?? null;
       let replaced = false;
 
+      if (nextValid && !isLiveTrack(nextTrack)) {
+        stopOwnedScreenStream(session, nextValid);
+        if (!isStale()) {
+          if (prev && isLiveTrack(prevTrack)) {
+            session.active = prev;
+            screenStream = prev;
+            attachInitialScreenEnded(prevTrack, gen);
+            set({ screenSharing: true });
+          } else {
+            detachScreenEnded();
+            session.active = undefined;
+            screenStream = undefined;
+            set({ screenSharing: false });
+          }
+        }
+        return;
+      }
+
+      let endedDuringSet = false;
+      const onPendingEnded = () => {
+        endedDuringSet = true;
+      };
+      if (nextTrack && typeof nextTrack.addEventListener === "function") {
+        nextTrack.addEventListener("ended", onPendingEnded);
+      }
+
       try {
         await pcClient?.setScreenTrack(nextTrack, nextValid ?? null);
         replaced = true;
       } catch (err) {
+        if (nextTrack && typeof nextTrack.removeEventListener === "function") {
+          try { nextTrack.removeEventListener("ended", onPendingEnded); } catch {}
+        }
         if (nextValid && nextValid !== prev) {
           // Start/switch failed: stop the failed new capture and restore previous share if still on this call.
           stopOwnedScreenStream(session, nextValid);
           if (!isStale()) {
-            session.active = prev;
-            screenStream = prev;
-            attachInitialScreenEnded(prevTrack, gen);
-            set({ screenSharing: Boolean(prevTrack) });
+            if (prev && isLiveTrack(prevTrack)) {
+              session.active = prev;
+              screenStream = prev;
+              attachInitialScreenEnded(prevTrack, gen);
+              set({ screenSharing: true });
+            } else {
+              detachScreenEnded();
+              session.active = undefined;
+              screenStream = undefined;
+              set({ screenSharing: false });
+            }
           } else {
             stopOwnedScreenStream(session, prev);
           }
@@ -186,6 +225,9 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
         }
         throw err;
       } finally {
+        if (nextTrack && typeof nextTrack.removeEventListener === "function") {
+          try { nextTrack.removeEventListener("ended", onPendingEnded); } catch {}
+        }
         if (replaced && prev && prev !== nextValid) {
           stopOwnedScreenStream(session, prev);
         }
@@ -195,13 +237,26 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
         if (nextValid) stopOwnedScreenStream(session, nextValid);
         return;
       }
+      if (nextValid && (endedDuringSet || !isLiveTrack(nextTrack))) {
+        stopOwnedScreenStream(session, nextValid);
+        try {
+          await pcClient?.setScreenTrack(null, null);
+        } catch {}
+        if (!isStale()) {
+          detachScreenEnded();
+          session.active = undefined;
+          screenStream = undefined;
+          set({ screenSharing: false });
+        }
+        return;
+      }
       if (nextValid) {
         session.pending.delete(nextValid);
       }
       session.active = nextValid;
       screenStream = nextValid;
       attachInitialScreenEnded(nextTrack, gen);
-      set({ screenSharing: Boolean(nextTrack) });
+      set({ screenSharing: isLiveTrack(nextTrack) });
     };
 
     const op = session.chain.then(run, run);
@@ -230,10 +285,11 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
     stopStreamTracks(localStream);
     localStream = undefined;
     const endingSession = screenSession;
-    screenSession = undefined;
     if (endingSession) {
       stopAllScreenStreams(endingSession);
+      screenSession = undefined;
     } else {
+      screenSession = undefined;
       detachScreenEnded();
       stopStreamTracks(screenStream);
       screenStream = undefined;
@@ -322,7 +378,7 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
           return;
         }
         const initialTrack = pickedScreen?.getVideoTracks()[0] ?? null;
-        if (initialTrack && pickedScreen) {
+        if (isLiveTrack(initialTrack) && pickedScreen) {
           session.active = pickedScreen;
           screenStream = pickedScreen;
           attachInitialScreenEnded(initialTrack, gen);
@@ -429,10 +485,14 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
       }
 
       pcClient = client;
+      const initialLive = isLiveTrack(screenStream?.getVideoTracks()[0]);
+      if (!initialLive && screenStream) {
+        stopOwnedScreenStream(session, screenStream);
+      }
       set({
         status: "listening",
         voices: [],
-        screenSharing: Boolean(screenStream?.getVideoTracks()[0]),
+        screenSharing: initialLive,
       });
       deps.focus(scope ?? nextScope);
     } catch (e) {
@@ -471,14 +531,14 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
       }
       if (!picked) return false;
       const track = picked.getVideoTracks()[0];
-      if (!track || gen !== callGen || opGen !== screenOpGen || !callId || !pcClient) {
+      if (!isLiveTrack(track) || gen !== callGen || opGen !== screenOpGen || !callId || !pcClient) {
         stopStreamTracks(picked);
         return false;
       }
       const session = ensureScreenSession(gen);
       trackScreenStream(session, picked);
       await setScreenStream(picked, opGen);
-      return gen === callGen && opGen === screenOpGen && Boolean(screenStream?.getVideoTracks()[0]);
+      return gen === callGen && opGen === screenOpGen && isLiveTrack(screenStream?.getVideoTracks()[0]);
     } finally {
       if (opGen === screenOpGen) {
         screenStartBusy = false;
