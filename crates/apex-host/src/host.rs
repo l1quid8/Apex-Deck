@@ -2652,13 +2652,7 @@ impl Host {
         let previous = self.runner_service.lock().unwrap().state(&room)?;
         let res = self.runner_service.lock().unwrap().action(input, now_ms)?;
         if matches!(res, crate::runner::service::RunnerMutation::Applied(_)) {
-            let previous_owns_turn = previous.as_ref().is_some_and(|p| {
-                p.in_flight.is_some()
-                    || matches!(
-                        p.phase,
-                        crate::runner::RunnerPhase::Running | crate::runner::RunnerPhase::Waiting
-                    )
-            });
+            let previous_owns_turn = previous.as_ref().is_some_and(|p| p.in_flight.is_some());
             let transitioned_to_paused = matches!(
                 &res,
                 crate::runner::service::RunnerMutation::Applied(s)

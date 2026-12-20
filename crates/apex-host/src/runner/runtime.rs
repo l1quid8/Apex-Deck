@@ -1319,4 +1319,103 @@ mod review_tests {
         drop(host);
         let _ = std::fs::remove_dir_all(data);
     }
+
+    #[tokio::test]
+    async fn ending_runner_after_yield_to_human_preserves_unrelated_approval() {
+        let (data, host, started) = test_host("end-after-yield-approval");
+        let start = {
+            let service = host.runner_service.lock().unwrap();
+            match service
+                .start(
+                    RunnerStartInput {
+                        id: "r".into(),
+                        request_id: "start".into(),
+                        expected_room_revision: None,
+                        runner: RunnerStartPayload {
+                            schema_version: 1,
+                            kind: RunnerKind::Goal,
+                            objective: Some("Finish work".into()),
+                            prompt: None,
+                            interval_seconds: None,
+                            workers: vec!["w".into()],
+                            checker: None,
+                            limits: RunnerLimits::default_limits(),
+                            checks: vec![],
+                        },
+                    },
+                    started,
+                )
+                .unwrap()
+            {
+                RunnerMutation::Applied(s) => s,
+                other => panic!("start failed: {other:?}"),
+            }
+        };
+        let dispatched = {
+            let service = host.runner_service.lock().unwrap();
+            let dispatch = service
+                .reconcile("r", RunnerWake::Timer, started)
+                .unwrap()
+                .unwrap();
+            service.reserve_dispatch(&dispatch, started).unwrap()
+        };
+        assert!(dispatched.in_flight.is_some());
+
+        let outcome = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .yield_to_human("r")
+            .unwrap();
+        assert!(outcome.interrupted);
+        assert!(outcome.awaiting.is_none());
+
+        let after_yield = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("r")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_yield.phase, RunnerPhase::Running);
+        assert!(after_yield.in_flight.is_none());
+
+        let handle = host.handle("r").unwrap();
+        let (req_id, rx) = handle.approvals.open_for(ParticipantId::new("w"));
+
+        host.room_runner_action(RunnerActionInput {
+            id: "r".into(),
+            runner_id: start.id.clone(),
+            expected_revision: after_yield.revision,
+            request_id: "end".into(),
+            action: RunnerActionPayload {
+                action: "end".into(),
+                interval_seconds: None,
+                limits: None,
+            },
+        })
+        .await
+        .unwrap();
+
+        let after = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("r")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.phase, RunnerPhase::Ended);
+        assert_eq!(
+            handle.approvals.waiting(),
+            1,
+            "ending a runner after yield_to_human must not reject an unrelated pending approval"
+        );
+        assert!(handle
+            .approvals
+            .resolve(&req_id, apex_core::Decision::Approve));
+        let _ = rx.await;
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
 }
