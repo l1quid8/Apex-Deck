@@ -468,35 +468,45 @@ fn caps_json(caps: &decision::Capabilities) -> Value {
     json!({"decide":caps.decide,"supervised":caps.supervised,"autopilot":caps.autopilot,"voice_local":caps.voice_local,"voice_cloud":caps.voice_cloud})
 }
 
-/// Ask the helper to bind the app the person was in (`hint`, from Option+Space), once per goal and
-/// when model decisions are allowed. Every goal re-picks; the previous binding is dropped first, and a
-/// bind that is superseded by a newer goal never publishes its result.
+/// Allocate the order synchronously. A new correction may arrive before the
+/// consent task even runs. It must wait for that binding, not win a race
+/// to choose the frontmost app. No lock is held across an RPC.
+#[derive(Default)]
+struct BindOrder {
+    latest: u64,
+    tail: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// Fresh bindings are for consent, a new invocation or confirmed app handoff.
+/// Unhinted corrections can only renew the helper's current window.
 fn bind_target(
     deps: &Deps,
     core: &Arc<std::sync::Mutex<session::Core>>,
     rpc: &Arc<DriverRpc>,
     tx: &Arc<watch::Sender<Option<bool>>>,
-    latest: &Arc<std::sync::atomic::AtomicU64>,
+    latest: &Arc<std::sync::Mutex<BindOrder>>,
     hint: Option<TargetHint>,
+    preserve: bool,
 ) {
-    use std::sync::atomic::Ordering;
     if !(deps.caps)().decide {
         return;
     }
-    let mine = latest.fetch_add(1, Ordering::SeqCst) + 1;
-    {
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let (mine, prior) = {
+        let mut order = latest.lock().unwrap();
+        order.latest += 1;
         let mut c = core.lock().unwrap();
         c.target_failure = None;
         c.target_bundle = None;
-    }
-    tx.send_replace(None);
+        drop(c);
+        tx.send_replace(None);
+        (order.latest, order.tail.replace(wait))
+    };
     let (rpc, tx, activity, latest, core) = (rpc.clone(), tx.clone(), deps.activity.clone(), latest.clone(), core.clone());
     tokio::spawn(async move {
-        let reply = rpc.target(hint.as_ref()).await;
+        if let Some(prior) = prior { let _ = prior.await; }
+        let reply = rpc.target(hint.as_ref(), preserve).await;
         let bound = reply.is_ok();
-        if let Err(driver_rpc::RpcError::Refused(c)) = &reply {
-            core.lock().unwrap().target_failure = Some(log_code(c));
-        }
         // App name, bundle id and pid only; never the window title.
         let pick = |key: &str| reply.as_ref().ok().and_then(|v| v[key].as_str()).map(|s| log_code(&s.replace(' ', "_")));
         activity.log("target", json!({"bound":bound,"code":match &reply {
@@ -508,11 +518,18 @@ fn bind_target(
             "app":pick("app"),"bundle_id":pick("bundle_id"),
             "pid":reply.as_ref().ok().and_then(|v| v["pid"].as_u64()),
             "hinted":hint.is_some()}));
-        if latest.load(Ordering::SeqCst) == mine {
-            core.lock().unwrap().target_bundle =
-                reply.as_ref().ok().and_then(|v| v["bundle_id"].as_str()).map(str::to_string);
+        let order = latest.lock().unwrap();
+        if order.latest == mine {
+            let mut c = core.lock().unwrap();
+            if let Err(driver_rpc::RpcError::Refused(code)) = &reply {
+                c.target_failure = Some(log_code(code));
+            }
+            c.target_bundle = reply.as_ref().ok().and_then(|v| v["bundle_id"].as_str()).map(str::to_string);
+            drop(c);
             tx.send_replace(Some(bound));
         }
+        drop(order);
+        let _ = done.send(());
     });
 }
 
@@ -545,9 +562,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     let _closer = Closer::new(app_fd, helper_fd, rpc.clone(), reader.abort_handle());
     let (target_tx, target_rx) = watch::channel(None::<bool>);
     let target_tx = Arc::new(target_tx);
-    // `driver/target` is the only place the helper chooses a window. It is asked for once per goal
-    // (the helper drops the old binding first); this counts the asks so a stale one can't publish.
-    let bind_latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bind_latest = Arc::new(std::sync::Mutex::new(BindOrder::default()));
     let deps = state.deps.clone();
     let mut ctx = Ctx {
         core: state.core.clone(),
@@ -557,7 +572,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
         cancel: None,
         rebind: {
             let (deps, core, rpc, tx, latest) = (deps.clone(), state.core.clone(), rpc.clone(), target_tx.clone(), bind_latest.clone());
-            Arc::new(move || bind_target(&deps, &core, &rpc, &tx, &latest, None))
+            Arc::new(move || bind_target(&deps, &core, &rpc, &tx, &latest, None, false))
         },
     };
     let session = state.session.clone();
@@ -661,15 +676,14 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                             "model":resolved.as_ref().map(|(c, _, _)| log_code(&c.model)),
                             "vision":resolved.as_ref().is_some_and(|(_, _, v)| *v),
                             "level":resolved.as_ref().map_or("none", |(_, l, _)| if *l == decision::Level::Supervised { "supervised" } else { "preview" })}));
-                        // A first bind with no hint, so By Feel can work before any goal. Every goal
-                        // re-picks its own app below.
-                        bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, None)
+                        // Initial binding also makes By Feel available before a goal.
+                        bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, None, false)
                     }
                     Some(Effect::Goal { text, app }) => {
                         ctx.fence_closed(true);
                         ctx.interrupt();
-                        // Every goal re-picks its app: the one the person was in at Option+Space.
-                        bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, app);
+                        let preserve = app.is_none();
+                        bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, app, preserve);
                         let (gen, cancel) = new_goal(&ctx.core, &text);
                         {
                             let core = ctx.core.lock().unwrap();

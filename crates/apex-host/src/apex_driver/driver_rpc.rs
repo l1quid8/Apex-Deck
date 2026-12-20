@@ -152,9 +152,11 @@ impl DriverRpc {
         Self::wait(self.send(method, params, Some(gate))).await
     }
 
-    /// Binds the app the person was in (`hint`), or the front-most window when there is none.
-    pub(super) async fn target(&self, hint: Option<&super::session::TargetHint>) -> Reply {
+    /// A correction without a new invocation must pin the same native window.
+    /// A helper that ignored this parameter cannot supply the acknowledgement.
+    pub(super) async fn target(&self, hint: Option<&super::session::TargetHint>, preserve: bool) -> Reply {
         let params = match hint {
+            Some(_) if preserve => return Err(RpcError::Refused("target_unavailable".into())),
             Some(h) => {
                 let mut p = json!({"pid":h.pid,"bundle_id":h.bundle});
                 if let Some(w) = h.window {
@@ -162,9 +164,14 @@ impl DriverRpc {
                 }
                 p
             }
+            None if preserve => json!({"preserve_window":true}),
             None => json!({}),
         };
-        self.call("driver/target", params).await
+        let result = self.call("driver/target", params).await?;
+        if preserve && (result["preserved"] != true || result["bound"] != true) {
+            return Err(RpcError::Refused("target_unavailable".into()));
+        }
+        Ok(result)
     }
 
     pub(super) async fn observe(&self, view: u64, image: bool, planning_generation: u64) -> Reply {

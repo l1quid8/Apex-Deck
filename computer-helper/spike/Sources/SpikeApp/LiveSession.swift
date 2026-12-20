@@ -81,6 +81,7 @@ protocol LiveBackend: AnyObject {
   func bindTarget() throws -> LiveTargetInfo
   /// Binds the hinted app's window instead of whatever is in front. Called once per goal.
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo
+  func preserveTarget() throws -> LiveTargetInfo
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome
   /// Read-only: which installed app a spoken name means.
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal>
@@ -127,6 +128,7 @@ extension LiveBackend {
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { throw Refusal("stale") }
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
+  func preserveTarget() throws -> LiveTargetInfo { throw Refusal("target_unavailable") }
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome { .refused }
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { .failure(Refusal("app_not_found")) }
   func page() throws -> LivePage { throw Refusal("not_allowed") }
@@ -429,6 +431,11 @@ final class LiveSession: @unchecked Sendable {
   /// for the previous window can reach the new one, and a refused bind leaves the session unbound.
   private func target(_ p: [String: Any]) -> Reply {
     var hint: LiveTargetHint?
+    let preserve = p["preserve_window"] != nil
+    if preserve {
+      guard let value = p["preserve_window"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
+        value.boolValue, p["pid"] == nil, p["bundle_id"] == nil, p["window"] == nil else { return .end }
+    }
     if p["pid"] != nil || p["bundle_id"] != nil || p["window"] != nil {
       guard let pid = Self.uint(p["pid"]), pid >= 1, pid <= UInt64(Int32.max), let bundle = p["bundle_id"] as? String,
         !bundle.isEmpty, bundle.utf8.count <= 255 else { return .end }
@@ -440,6 +447,7 @@ final class LiveSession: @unchecked Sendable {
       hint = LiveTargetHint(pid: Int32(pid), bundle: bundle, windowID: window)
     }
     lock.lock()
+    let previouslyBound = bound
     bound = false; observedFrame = nil; fenceOpen = false; approvedAction = nil
     nativeView = nil
     watchingPlan = nil
@@ -448,11 +456,13 @@ final class LiveSession: @unchecked Sendable {
     lock.unlock()
     backend.abortDial()
     do {
-      let info = try backend.bindTarget(hint: hint)
+      guard !preserve || previouslyBound else { return .fail("target_unavailable") }
+      let info = try preserve ? backend.preserveTarget() : backend.bindTarget(hint:hint)
       lock.lock()
       bound = !stopping
       lock.unlock()
       var out: [String: Any] = ["app": info.app, "window_title": info.windowTitle, "bound": true]
+      if preserve { out["preserved"] = true }
       if let id = info.bundleID { out["bundle_id"] = id }
       if let pid = info.pid { out["pid"] = Int(pid) }
       return .ok(out)

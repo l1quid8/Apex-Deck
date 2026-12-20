@@ -31,6 +31,12 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var dialCalls = 0
   var dialOps = [String]()
   var hints = [LiveTargetHint?]()
+  var preserved = 0
+  func preserveTarget() throws -> LiveTargetInfo {
+    preserved += 1
+    if let bindError { throw bindError }
+    return LiveTargetInfo(app:"Calculator",windowTitle:"Calculator")
+  }
   func bindTarget() throws -> LiveTargetInfo { try bindTarget(hint: nil) }
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo {
     hints.append(hint)
@@ -568,6 +574,30 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertNil(call("driver/target", ["pid": 0, "bundle_id": "com.apple.Safari"])); XCTAssertEqual(ended, 1)
     setUp()
     XCTAssertNil(call("driver/target", ["pid": 5])); XCTAssertEqual(ended, 1)
+  }
+
+  func testPreservingAnUnhintedTargetNeverPicksANewWindow() {
+    XCTAssertEqual(error(call("driver/target",["preserve_window":true])),"target_unavailable")
+    XCTAssertTrue(backend.hints.isEmpty)
+    ready()
+    XCTAssertTrue(live.isFenceOpen)
+    let reply = result(call("driver/target",["preserve_window":true]))
+    XCTAssertEqual(reply["preserved"] as? Bool,true)
+    XCTAssertFalse(live.isFenceOpen)
+    XCTAssertEqual(backend.hints,[nil])
+    XCTAssertEqual(backend.preserved,1)
+    backend.bindError = Refusal("target_gone")
+    XCTAssertEqual(error(call("driver/target",["preserve_window":true])),"target_gone")
+    XCTAssertEqual(error(call("driver/observe",["view":9,"detail":"ax"])),"target_unavailable")
+    XCTAssertEqual(backend.preserved,2)
+    XCTAssertEqual(backend.hints,[nil])
+  }
+
+  func testCannotMixPreservationAndExplicitRetargeting() {
+    ready()
+    XCTAssertNil(call("driver/target",["preserve_window":true,"pid":10,"bundle_id":"com.apple.TextEdit"]))
+    XCTAssertEqual(ended,1)
+    XCTAssertEqual(backend.hints,[nil])
   }
 
   /// Review finding (Negron #4): a refused bind must leave the session unbound, so a later

@@ -2,7 +2,7 @@
 {"id":3,"jsonrpc":"2.0","result":{"max":1,"min":0,"value":0.5}}
 {"id":4,"jsonrpc":"2.0","result":{"open":false,"planning_generation":0}}
 {"id":5,"jsonrpc":"2.0","result":{"open":false,"planning_generation":2}}
-{"id":6,"jsonrpc":"2.0","result":{"app":"Calculator","bound":true,"window_title":"Calculator"}}
+{"id":6,"jsonrpc":"2.0","result":{"app":"Calculator","bound":true,"preserved":true,"window_title":"Calculator"}}
 {"id":7,"jsonrpc":"2.0","result":{"app":"Calculator","elements":[{"actions":["press"],"enabled":true,"frame":[10,10,40,20],"label":"Blue adapter","ref":"e1","role":"AXButton","value":null}],"image":null,"image_size":[200,100],"scene":4,"view":1,"window_title":"Calculator","withheld":null}}
 {"id":8,"jsonrpc":"2.0","result":{"pending":true}}
 {"jsonrpc":"2.0","method":"driver\/confirmed","params":{"action_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","approved":true,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
@@ -11,7 +11,7 @@
 {"id":11,"jsonrpc":"2.0","result":{"app":"Calculator","elements":[{"actions":["press"],"enabled":true,"frame":[10,10,40,20],"label":"Blue adapter","ref":"e1","role":"AXButton","value":null}],"image":null,"image_size":[200,100],"scene":4,"view":2,"window_title":"Calculator","withheld":null}}
 {"id":12,"jsonrpc":"2.0","result":{"open":false,"planning_generation":2}}
 {"id":13,"jsonrpc":"2.0","result":{"open":false,"planning_generation":3}}
-{"id":14,"jsonrpc":"2.0","result":{"app":"Calculator","bound":true,"window_title":"Calculator"}}
+{"id":14,"jsonrpc":"2.0","result":{"app":"Calculator","bound":true,"preserved":true,"window_title":"Calculator"}}
 {"id":15,"jsonrpc":"2.0","result":{"app":"Calculator","elements":[{"actions":["press"],"enabled":true,"frame":[10,10,40,20],"label":"Blue adapter","ref":"e1","role":"AXButton","value":null}],"image":null,"image_size":[200,100],"scene":4,"view":3,"window_title":"Calculator","withheld":null}}
 {"id":16,"jsonrpc":"2.0","result":{"max":1,"min":0,"value":0.5}}
 {"id":17,"jsonrpc":"2.0","result":{"open":false,"planning_generation":3}}

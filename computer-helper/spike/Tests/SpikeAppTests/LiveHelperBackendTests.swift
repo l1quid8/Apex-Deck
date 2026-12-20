@@ -513,6 +513,25 @@ final class LiveHelperBackendTests: XCTestCase {
     LiveTargetChoice.choose(rows: rows, ownPID: 1, bundle: { bundles[$0] })
   }
 
+  func testPreservationOnlyProbesTheSameForegroundWindow() {
+    let pinned = row(2)
+    let sibling = LiveTargetChoice.Row(pid: 2, windowID: 99, layer: 0, alpha: 1, frame: pinned.frame)
+    var probes: [UInt32] = []
+    func keep(_ rows: [LiveTargetChoice.Row], readable: Bool = true) -> LiveTargetChoice.Row? {
+      LiveTargetChoice.preserved(rows: rows, ownPID: 1, pid: 2, windowID: pinned.windowID,
+        bundle: { [2: "com.apple.TextEdit", 3: "com.apple.Safari", 4: "com.apple.SecurityAgent"][$0] },
+        usable: { probes.append($0.windowID); return readable })
+    }
+    XCTAssertNil(keep([row(3), pinned]))
+    XCTAssertNil(keep([sibling, pinned]))
+    XCTAssertNil(keep([row(4), pinned]))
+    XCTAssertNil(keep([row(3)]))
+    XCTAssertTrue(probes.isEmpty)
+    XCTAssertNil(keep([pinned, sibling], readable: false))
+    XCTAssertEqual(keep([row(1), row(2, frame: CGRect(x: 0, y: 0, width: 66, height: 20)), pinned]), pinned)
+    XCTAssertEqual(probes, [pinned.windowID, pinned.windowID])
+  }
+
   func testChoosesTheFrontMostAllowedWindow() {
     XCTAssertEqual(choose([row(10), row(11)], [10: "com.apple.calculator", 11: "com.apple.notes"])?.pid, 10)
   }

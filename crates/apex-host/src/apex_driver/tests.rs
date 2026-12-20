@@ -370,6 +370,8 @@ mod live {
 
     fn default_reply(method: &str, p: &serde_json::Value) -> Option<serde_json::Value> {
         Some(match method {
+            "driver/target" if p["preserve_window"] == true =>
+                json!({"app":"Calculator","window_title":"Calculator","bound":true,"preserved":true}),
             "driver/target" => json!({"app":"Calculator","window_title":"Calculator","bound":true}),
             "driver/observe" => observation(p["view"].as_u64().unwrap()),
             "driver/fence" => json!({"open":p["open"],"planning_generation":p["planning_generation"]}),
@@ -919,8 +921,35 @@ mod live {
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1);
     }
 
-    /// Each goal binds the app the person was in at Option+Space: the hint rides `driver/target`, and
-    /// a second goal asks again instead of reusing the first goal's window.
+    /// A typed correction needs a positive acknowledgement of the original binding.
+    #[tokio::test]
+    async fn unhinted_correction_requires_the_same_window_before_observation() {
+        for acknowledge in [false, true] {
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let reply: Arc<Reply> = Arc::new(move |m, p| {
+                if m != "driver/target" { return default_reply(m, p); }
+                let first = first.swap(false, Ordering::SeqCst);
+                // An old helper picks another app but never supplies proof.
+                let same = p["preserve_window"] == true && acknowledge;
+                Some(json!({"app":if first || same {"Calculator"} else {"Other"},
+                    "window_title":"Test","bound":true,"preserved":same}))
+            });
+            let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            r.app.send("text", json!({"text":"press the blue adapter"})).await;
+            assert_eq!(r.app.next().await["state"], "ready");
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), usize::from(acknowledge));
+            assert_eq!(r.count("driver/observe") > 0, acknowledge);
+            let log = r.log.lock().unwrap();
+            let targets: Vec<_> = log.iter().filter(|(m, _)| m == "driver/target").map(|(_, p)| p).collect();
+            assert_eq!(targets.len(), 2);
+            assert!(targets[0].get("preserve_window").is_none());
+            assert_eq!(targets[1]["preserve_window"], true);
+        }
+    }
+
+    /// An explicit invocation carries the Option+Space hint on each new goal.
     #[tokio::test]
     async fn every_goal_retargets_the_app_the_person_was_in() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
@@ -999,9 +1028,11 @@ mod live {
         let launched_yet = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Arc::new(move |m, p| match m {
             "driver/target" => Some(if !launched_yet.load(Ordering::SeqCst) {
-                json!({"app":"Calculator","window_title":"Calculator","bound":true,"bundle_id":"com.apple.calculator","pid":10})
+                json!({"app":"Calculator","window_title":"Calculator","bound":true,"bundle_id":"com.apple.calculator","pid":10,
+                    "preserved":p["preserve_window"]==true})
             } else {
-                json!({"app":"TextEdit","window_title":"Untitled","bound":true,"bundle_id":launched,"pid":11})
+                json!({"app":"TextEdit","window_title":"Untitled","bound":true,"bundle_id":launched,"pid":11,
+                    "preserved":p["preserve_window"]==true})
             }),
             "driver/resolve_app" => Some(resolve.clone()),
             "driver/cue" if p["autopilot"] == true => Some(json!({"pending":false,"prepared":true})),

@@ -83,6 +83,20 @@ enum LiveTargetChoice {
     return .success(front)
   }
 
+  /// A correction must not probe a new app or silently switch siblings.
+  static func preserved(rows: [Row], ownPID: Int32, pid: Int32, windowID: UInt32,
+    bundle: (Int32) -> String?, usable: (Row) -> Bool) -> Row? {
+    for row in rows where visible(row) {
+      let id = bundle(row.pid)
+      if isOwnSurface(id, pid: row.pid, ownPID: ownPID) { continue }
+      guard allowed(id) else { return nil }
+      guard roomy(row) else { continue }
+      guard row.pid == pid, row.windowID == windowID, usable(row) else { return nil }
+      return row
+    }
+    return nil
+  }
+
   /// `rows` are front to back. The first visible, big-enough window that is not the Driver's own decides
   /// the app, and only that app's windows can be bound: its front-most usable one, else nothing. A window
   /// the Mac can't read never hands the target to the app behind it (review of d135ef84: Brave's unread
@@ -331,10 +345,22 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if let listener { activity?.remove(listener); self.listener = nil }
     latch.stop()
     target = nil; resolved = nil; frozen = nil; observedFocus = nil; lastElementCount = -1
+    lastEdit = nil
     table = ViewTable<AXUIElement>()
   }
 
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo {
+    try bindTarget(hint:hint,previous:nil)
+  }
+
+  /// Typed corrections do not always have an invocation hint. They can
+  /// renew the exact bound foreground window, never choose a replacement.
+  func preserveTarget() throws -> LiveTargetInfo {
+    guard let previous = target else { throw Refusal("target_unavailable") }
+    return try bindTarget(hint:nil,previous:previous)
+  }
+
+  private func bindTarget(hint: LiveTargetHint?, previous: WindowTarget?) throws -> LiveTargetInfo {
     releaseTarget()
     guard ax.trusted() else { throw Refusal("target_unavailable") }
     #if APEX_DRIVER_PRACTICE
@@ -348,7 +374,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let chosen: LiveTargetChoice.Row?
     // One second for all the window probes of this bind, however many windows the app has.
     let usable = LiveTargetChoice.budgeted(1) { [unowned self] row, left in self.usableWindow(row, within: left) }
-    if let hint, !LiveTargetChoice.isOwnSurface(hint.bundle, pid: hint.pid, ownPID: ownPID) {
+    if let previous {
+      guard !previous.app.isTerminated, previous.app.isActive, previous.app.launchDate == previous.launch,
+        let selected = LiveTargetChoice.preserved(rows: rows, ownPID: ownPID,
+          pid: previous.app.processIdentifier, windowID: previous.windowID, bundle: bundleOf, usable: usable)
+      else { throw Refusal("target_gone") }
+      chosen = selected
+    } else if let hint, !LiveTargetChoice.isOwnSurface(hint.bundle, pid: hint.pid, ownPID: ownPID) {
       switch LiveTargetChoice.chooseHinted(rows: rows, hint: hint, bundle: bundleOf, usable: usable) {
       case .success(let row): chosen = row
       case .failure(let refusal): throw refusal
@@ -365,6 +397,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let root = AXUIElementCreateApplication(row.pid)
     let window = ax.withDeadline(1) { BackgroundSupport.allWindows(root: root).first { windowNumber($0) == CGWindowID(row.windowID) } }
     guard let window, let frame = rect(window) else { throw Refusal("target_unavailable") }
+    func current() -> Bool {
+      guard let previous else { return true }
+      return previous.app.processIdentifier == app.processIdentifier && !previous.app.isTerminated
+        && !app.isTerminated && app.isActive && app.launchDate == previous.launch
+        && previous.windowID == row.windowID && CFEqual(previous.window,window)
+        && same(element(root,kAXFocusedWindowAttribute),window)
+        && NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    }
+    guard current() else { throw Refusal("target_gone") }
     let title = string(window, kAXTitleAttribute) ?? ""
     target = WindowTarget(app: app, launch: app.launchDate, window: window, windowID: CGWindowID(row.windowID), frame: frame, title: title)
     observedWindowFrame = frame; lastTitle = title
@@ -381,6 +422,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     capture.start { result in if case .success = result { ok = true }; started.signal() }
     _ = started.wait(timeout: .now() + 3)
     captureStarted = ok
+    guard current() else { releaseTarget(); throw Refusal("target_gone") }
     return LiveTargetInfo(app: appName, windowTitle: LiveText.clean(title), bundleID: app.bundleIdentifier, pid: row.pid)
   }
 
