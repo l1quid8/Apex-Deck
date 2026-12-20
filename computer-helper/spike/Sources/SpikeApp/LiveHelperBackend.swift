@@ -423,7 +423,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     let root = AXUIElementCreateApplication(owner)
     guard !exempt.contains(where:{ $0.contains(point) }),
-      let top = LiveClickAt.frontWindow(at:point, rows:Input.windowRows()),
+      let top = LiveForeground.owner(at:point),
       top.pid == owner, top.number == Int(scene.id), hit(point, is:field, pid:owner),
       same(element(root,kAXFocusedWindowAttribute), t.window),
       same(element(root,kAXFocusedUIElementAttribute), field) else { return false }
@@ -477,7 +477,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       scene.window == t.window, pid(scene.button) == owner, pid(scene.slider) == owner,
       belongs(scene.button,to:t.window), belongs(scene.slider,to:t.window),
       !exempt.contains(where:{ $0.intersects(scene.buttonFrame) }),
-      let top = LiveClickAt.frontWindow(at:point,rows:Input.windowRows()),
+      let top = LiveForeground.owner(at:point),
       top.pid == owner, top.number == Int(t.windowID),
       same(element(AXUIElementCreateApplication(owner),kAXFocusedWindowAttribute),t.window),
       same(focusedElement(t),scene.focus), rect(scene.button) == scene.buttonFrame,
@@ -1441,7 +1441,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       if mode == .foreground || pixel != nil {
-        do { try Input.requireTopWindow(at: pixel ?? spot, windowID: t.windowID) } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
+        if mode == .foreground {
+          guard let top = LiveForeground.owner(at:pixel ?? spot),
+            top.number == Int(t.windowID), top.pid == t.app.processIdentifier
+          else { throw LiveNotDelivered(code:"window_covered") }
+        } else {
+          do { try Input.requireTopWindow(at: pixel ?? spot, windowID: t.windowID) } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
+        }
         try stillOpen()
       }
       try hold()
