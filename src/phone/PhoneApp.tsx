@@ -3695,6 +3695,7 @@ export function PhoneApp() {
             toIds={openRoom && answerers?.paneId === openRoom.id ? answerers.ids : null}
             crewShut={viewingPending ? false : crewShut}
             chipStyle={chipStyle}
+            workingPhrases={openPane ? findRoom(catalog, openHostId, openPane.id)?.workingPhrases : undefined}
             thinkingIndicator={thinkingIndicator}
             onCrew={foldCrew}
             onBots={() => { if (viewingPending) setMenu({ kind: "draft-bots" }); else if (openPane) { setBotChange(null); setMenu({ kind: "bots", id: openPane.id }); } }}
@@ -4941,6 +4942,7 @@ function ThreadView(props: {
   to: string | null;
   /** The same, as bot ids, for the bar to light up. */
   toIds: string[] | null;
+  workingPhrases?: readonly string[];
   /** The bot bar is folded into the title bar; the phone remembers this for every thread. */
   crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator | null; onCrew(shut: boolean): void;
   botOpen: string | null; onBot(id: string, pull: BotPull | null): void;
@@ -5551,6 +5553,7 @@ function ThreadView(props: {
               progressId={`ph-progress-${id}`} onToggle={() => watch(id)} stepCount={stepCount}
               time={elapsed(Math.max(0, now - turn.startedAt))} asking={asking(id)}
               companion={companion} thinkingIndicator={props.thinkingIndicator ?? null}
+              workingPhrases={props.workingPhrases} activity={phaseLabel ? null : words}
               runKey={`${props.paneId}:${id}:${turn.startedAt}`}
               onStop={!paused ? () => props.onStop(id) : undefined}>
               {structured && <div className="ph-progress"><WorkSteps turn={turn.work} live maxShown={MAX_STEPS_SHOWN} renderText={(text) => <Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />} /></div>}

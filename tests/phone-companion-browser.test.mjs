@@ -22,6 +22,9 @@ test('phone working-line companion scales to its wording on mobile and desktop w
     import { createRoot } from 'react-dom/client';
     import '/src/styles.css';
     import '/src/phone/phone.css';
+    import '/src/thinkingGlyph.css';
+    import { PhoneWorkingTurn } from '/src/phone/PhoneWorkingTurn.tsx';
+    import { DEFAULT_THINKING_INDICATOR } from '/src/thinkingMotion.ts';
     import { LiveActivityCompanion } from '/src/LiveActivityCompanion.tsx';
 
     const WIDTHS = [320, 360, 390, 430, 900];
@@ -40,9 +43,23 @@ test('phone working-line companion scales to its wording on mobile and desktop w
       );
     }
 
+    function Thread({width}) {
+      const [workingPhrases, receive] = React.useState();
+      React.useEffect(() => {
+        window['receive' + width] = () => receive(['Negotiating with the Dynamic Island…', 'Hunting pixels…']);
+      }, []);
+      return React.createElement('div', { id: 'thread-' + width, style: {width: width + 'px'} },
+        React.createElement(PhoneWorkingTurn, {
+          name: 'Null', doing: 'Working', companion: 'full', thinkingIndicator: DEFAULT_THINKING_INDICATOR,
+          runKey: 'run-' + width, workingPhrases, activity: 'Reading Island styles',
+          open: false, progressId: 'steps-' + width, time: '12s', onToggle() {}, onStop() {},
+        }));
+    }
+
     function Harness() {
       return React.createElement('div', { className: 'ph-app', style: { display: 'block', height: 'auto', overflow: 'visible' } },
         WIDTHS.flatMap((width) => [
+          React.createElement(Thread, {key: 'thread-' + width, width}),
           React.createElement(Line, { key: 'full-' + width, width, mode: 'full', status: 'Working', tag: 'full-' + width }),
           React.createElement(Line, { key: 'long-' + width, width, mode: 'gentle', status: LONG, tag: 'long-' + width }),
           React.createElement(Line, { key: 'wait-' + width, width, mode: 'waiting', status: 'Waiting for you', tag: 'wait-' + width }),
@@ -91,6 +108,24 @@ test('phone working-line companion scales to its wording on mobile and desktop w
 
           const WIDTHS = [320, 360, 390, 430, 900];
           for (const width of WIDTHS) {
+            const live = await run(async (width) => {
+              const row = document.getElementById('thread-' + width);
+              const glyph = row.querySelector('.thinking-glyph');
+              window['receive' + width]();
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+              const phrase = row.querySelector('.lc-phrase');
+              const time = row.querySelector('.ph-time').getBoundingClientRect();
+              const stop = row.querySelector('.ph-stop').getBoundingClientRect();
+              return {
+                same: !!glyph && row.querySelector('.thinking-glyph') === glyph,
+                text: phrase.textContent, height: phrase.getBoundingClientRect().height,
+                status: row.querySelector('[role=status]').textContent,
+                fits: time.right < stop.left && stop.right <= row.getBoundingClientRect().right + 1,
+              };
+            }, width);
+            assert.equal(live.text, 'Negotiating with the Dynamic Island…');
+            assert.equal(live.status, 'Working');
+            assert.ok(live.same && live.fits && live.height <= 24, width + 'px ' + JSON.stringify(live));
             const geometry = await run((width) => {
               const read = (tag) => {
                 const row = document.getElementById('row-' + tag);

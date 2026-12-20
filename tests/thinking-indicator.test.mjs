@@ -308,3 +308,21 @@ test("garbage or blocked storage falls back instead of throwing", () => {
   assert.deepEqual(phoneAppearance.loadPhoneThinkingIndicator({ getItem: () => { throw new Error("blocked"); } }), DEFAULT_THINKING_INDICATOR);
   assert.equal(phoneAppearance.savePhoneThinkingIndicator({ setItem: () => { throw new Error("full"); } }, DEFAULT_THINKING_INDICATOR), false);
 });
+
+test("desktop and phone display the same contextual batch only on normal turns", () => {
+  const prefs = DEFAULT_THINKING_INDICATOR;
+  const phrases = ["Chasing pixels…", "Untangling toolbar styles…"];
+  const activity = "Reading toolbar layout";
+  const desktop = renderToStaticMarkup(React.createElement(ParticleActivity, { prefs, runKey: "desk", status: "Working", phrases, activity }));
+  const props = { thinkingIndicator: prefs, workingPhrases: phrases, activity };
+  const phone = workingTurn({ ...props, companion: "full" });
+  for (const html of [desktop, phone]) {
+    assert.match(html, /class="lc-phrase" aria-hidden="true">Untangling toolbar styles…</);
+    assert.doesNotMatch(html, /Reading toolbar layout/);
+    assert.equal(html.match(/role="status"/g)?.length, 1);
+  }
+  for (const companion of ["waiting", "gentle", null]) {
+    assert.doesNotMatch(workingTurn({ ...props, companion }), /Chasing pixels|Untangling toolbar/);
+  }
+  clearThinking();
+});

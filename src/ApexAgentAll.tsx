@@ -1235,7 +1235,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           <div className="assistant-chat-message assistant apex-agent-personal">
             <small className="apex-agent-message-meta">{assistantAvatar}{personal!.name}</small>
             {pendingReply.state === 'processing' && !personal?.offline ? (
-              <ParticleActivity runKey={`assistant:${personalLaneId}:${pendingReply.id}`} prefs={thinkingIndicator} status="Thinking" />
+              <ParticleActivity runKey={`assistant:${personalLaneId}:${pendingReply.id}`} prefs={thinkingIndicator} status="Thinking"
+                activity={activeDesktopWork?.eventId === pendingReply.id ? activeDesktopWork.label : null} />
             ) : (
               <div className="dot-typing" role="status" aria-label={personal?.offline ? 'Waiting for connection' : 'Queued'}><i></i><i></i><i></i></div>
             )}

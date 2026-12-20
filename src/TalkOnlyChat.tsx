@@ -120,6 +120,6 @@ export function TalkOnlyChat(props: Props) {
       chatDraft={props.draft} onChatDraft={props.onDraft} onChatSend={send} chatBlocked={blocked} chatReadOnly={!!row.promotedTo || !!ticket || moving} onChatAddBot={online?addBot:undefined} chatDelivery={delivery} onChatParticipants={setBots}
       agents={props.agents} profiles={props.profiles} onProfilesChange={props.onProfilesChange} disabledProviders={settings.disabledProviders} focused onActivity={()=>{}} onStatus={(_id,s)=>setStatus(s.text)}
       reveal={props.reveal} onRevealed={props.onRevealed} onFork={fork} menuRequest={request} onMenuDone={()=>setRequest(undefined)} onCopy={text=>act(deckClipboard.writeText(text))}
-      chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} confirmSteer={settings.confirmSteer} landingTexture={settings.landingTexture} codeRunButtons={false} /> : <p role="status">The chat's machine is unavailable.</p>}</div>
+      chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={row.workingPhrases} confirmSteer={settings.confirmSteer} landingTexture={settings.landingTexture} codeRunButtons={false} /> : <p role="status">The chat's machine is unavailable.</p>}</div>
   </section>;
 }

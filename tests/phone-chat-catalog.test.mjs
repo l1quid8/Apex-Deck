@@ -124,3 +124,17 @@ test('old Local chat history is kept only when it holds a real reply', () => {
   assert.deepEqual(legacyChats('{"broken"'), []);
   assert.deepEqual(legacyChats(null), []);
 });
+
+test('working phrases survive reload, stay scoped to their host and room, and tolerate old catalogs', () => {
+  const phrases = ['Hunting rogue pixels…', 'Tracking the toolbar…', 'रंग मिलाना…'];
+  const mac = parseChatList('mac', { rooms: [
+    room('same', { kind: 'work', workingPhrases: [...phrases, null, 9, '<b>bad</b>…', 'x'.repeat(37) + '…'] }),
+    room('other', { workingPhrases: 'malformed' }),
+  ] });
+  let catalog = withHostRooms(emptyCatalog(), 'mac', 'Mac', mac);
+  catalog = withHostRooms(catalog, 'vps', 'VPS', parseChatList('vps', { rooms: [room('same')] }));
+  const restored = readCatalog(JSON.stringify(catalog));
+  assert.deepEqual(findRoom(restored, 'mac', 'same').workingPhrases, phrases);
+  assert.equal(findRoom(restored, 'mac', 'other').workingPhrases, undefined);
+  assert.equal(findRoom(restored, 'vps', 'same').workingPhrases, undefined);
+});

@@ -453,7 +453,7 @@ function PaneBody({ snapshot, route, title, ptyId, url, previewSource, openExter
                 onVoiceSettings={(voice) => send({ type: "voice-settings", voice })}
                 chipParts={bundle.chipParts}
                 landingTexture={bundle.landingTexture}
-                thinkingIndicator={bundle.thinkingIndicator}
+                thinkingIndicator={bundle.thinkingIndicator} workingPhrases={bundle.workingPhrases}
                 codeRunButtons={bundle.codeRunButtons}
                 details={details}
                 artifactsHost={paneArtifacts}
@@ -649,7 +649,7 @@ function TabBody({ snapshot, backend, route, title, url, rows, taskRows, taskPro
                   confirmSteer={bundle.confirmSteer}
                   chipParts={bundle.chipParts}
                   landingTexture={bundle.landingTexture}
-                  thinkingIndicator={bundle.thinkingIndicator}
+                  thinkingIndicator={bundle.thinkingIndicator} workingPhrases={bundle.workingPhrases}
                   onActivity={() => {}}
                   onSignal={() => {}}
                   details={isArtifacts ? undefined : details}

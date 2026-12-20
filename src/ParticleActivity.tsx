@@ -1,12 +1,20 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CompanionDirector, createCompanionRng } from "./liveCompanionEngine";
 import { ThinkingGlyph } from "./ThinkingGlyph";
 import type { ThinkingIndicator } from "./thinkingMotion";
 
-/** Keep the companion's phrase history and cadence independent of the canvas. */
-function WorkingPhrase() {
+interface PhraseContext {
+  phrases?: readonly string[];
+  activity?: string | null;
+}
+
+/** Keep phrase history and cadence independent of the canvas. */
+function WorkingPhrase({ phrases, activity }: PhraseContext) {
   const [director] = useState(() => new CompanionDirector(createCompanionRng()));
-  const [phrase, setPhrase] = useState(() => director.nextPhrase());
+  const [phrase, setPhrase] = useState(() => director.nextPhrase(phrases, activity));
+  // Frequent step and catalog updates must not restart the rotation timer.
+  const context = useRef({ phrases, activity });
+  useEffect(() => { context.current = { phrases, activity }; }, [phrases, activity]);
 
   useEffect(() => {
     const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -15,7 +23,7 @@ function WorkingPhrase() {
       window.clearTimeout(timer);
       if (document.hidden || motion?.matches) return;
       timer = window.setTimeout(() => {
-        if (!document.hidden && !motion?.matches) setPhrase(director.nextPhrase());
+        if (!document.hidden && !motion?.matches) setPhrase(director.nextPhrase(context.current.phrases, context.current.activity));
         schedule();
       }, director.nextTransformDelay());
     };
@@ -33,7 +41,7 @@ function WorkingPhrase() {
 }
 
 /** Only for ordinary work. Keep the real status stable for assistive technology. */
-export function ParticleActivity({ runKey, prefs, status }: {
+export function ParticleActivity({ runKey, prefs, status, phrases, activity }: PhraseContext & {
   runKey: string;
   prefs: ThinkingIndicator;
   status: string;
@@ -41,7 +49,7 @@ export function ParticleActivity({ runKey, prefs, status }: {
   return (
     <span key={runKey} className="lc" data-mode="full">
       <ThinkingGlyph runKey={runKey} prefs={prefs} />
-      <WorkingPhrase />
+      <WorkingPhrase key={phrases?.join("|")} phrases={phrases} activity={activity} />
       <span className="lc-sr" role="status">{status}</span>
     </span>
   );
