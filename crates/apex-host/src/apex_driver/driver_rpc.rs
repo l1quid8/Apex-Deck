@@ -167,11 +167,11 @@ impl DriverRpc {
         self.call("driver/target", params).await
     }
 
-    pub(super) async fn observe(&self, view: u64, image: bool) -> Reply {
+    pub(super) async fn observe(&self, view: u64, image: bool, planning_generation: u64) -> Reply {
         // A previous signed helper accepted ax+image without the two secure
         // tree checks. Its strict parser rejects this new detail instead.
         let detail = if image { "ax+safe-image-v1" } else { "ax" };
-        self.call("driver/observe", json!({"view":view,"detail":detail})).await
+        self.call("driver/observe", json!({"view":view,"detail":detail,"planning_generation":planning_generation})).await
     }
 
     pub(super) async fn cue(&self, action_id: &str, pending: bool) -> Reply {
@@ -398,7 +398,7 @@ mod tests {
         let mut helper = BufReader::new(helper);
         let (rpc, _notes) = DriverRpc::start(host, "s");
         let rpc = Arc::new(rpc);
-        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false).await } });
+        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false, 1).await } });
         let first = line(&mut helper).await;
         assert_eq!((first["id"].clone(), first["method"].clone()), (json!(2), json!("driver/observe")));
         assert_eq!(first["params"]["session"], "s");
@@ -424,11 +424,11 @@ mod tests {
         let mut helper = BufReader::new(helper);
         let (rpc, _notes) = DriverRpc::start(host, "s");
         let rpc = Arc::new(rpc);
-        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false).await } });
+        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false, 1).await } });
         let first = line(&mut helper).await;
         a.abort();
         let _ = a.await;
-        let b = tokio::spawn({ let r = rpc.clone(); async move { r.observe(2, false).await } });
+        let b = tokio::spawn({ let r = rpc.clone(); async move { r.observe(2, false, 1).await } });
         assert!(tokio::time::timeout(Duration::from_millis(150), line(&mut helper)).await.is_err());
         send(&mut helper, json!({"jsonrpc":"2.0","id":first["id"],"result":{}})).await;
         let next = line(&mut helper).await;
@@ -446,7 +446,7 @@ mod tests {
         send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":"s","action_id":"ab","approved":true}})).await;
         assert_eq!(notes.recv().await, Some(Note::Takeover("pointer".into())));
         assert_eq!(notes.recv().await, Some(Note::Confirmed { action_id: "ab".into(), approved: true }));
-        let pending = tokio::spawn(async move { rpc.observe(1, false).await });
+        let pending = tokio::spawn(async move { rpc.observe(1, false, 1).await });
         let _ = line(&mut helper).await;
         send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":"other","reason":"pointer"}})).await;
         assert_eq!(notes.recv().await, None);

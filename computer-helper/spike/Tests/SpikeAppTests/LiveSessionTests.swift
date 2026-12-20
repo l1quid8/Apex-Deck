@@ -1263,6 +1263,60 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 1]))["open"] as? Bool, false)
   }
 
+  private func watching(_ view: Int, _ generation: Int) -> [String: Any]? {
+    call("driver/observe", ["view":view, "detail":"ax", "planning_generation":generation])
+  }
+
+  func testPlanningInputCancelsInferenceWithoutOpeningTheFence() {
+    call("driver/fence", ["open":false, "planning_generation":1])
+    call("driver/target")
+    XCTAssertNotNil(watching(1, 1)?["result"])
+    XCTAssertFalse(live.isFenceOpen)
+    live.human(LiveHumanEvent(kind: .key, keyCode:123))
+    live.human(LiveHumanEvent(kind: .key, keyCode:123, isKeyUp:true))
+    drain()
+    sink.lock()
+    let notes = sent.filter { $0["method"] as? String == "driver/takeover" }
+    sink.unlock()
+    XCTAssertEqual(notes.count, 1)
+    XCTAssertEqual((notes.first?["params"] as? [String: Any])?["reason"] as? String, "keyboard")
+    // An already queued refresh must not reset takeover in this plan.
+    XCTAssertNil(watching(2, 1)?["result"])
+    XCTAssertNil(call("driver/observe", ["view":3, "detail":"ax"])?["result"])
+    XCTAssertEqual(result(call("driver/fence", ["open":true, "planning_generation":1]))["open"] as? Bool, false)
+    call("driver/fence", ["open":false, "planning_generation":2])
+    XCTAssertNil(watching(4, 1)?["result"])
+    XCTAssertNotNil(watching(5, 2)?["result"])
+    XCTAssertEqual(result(call("driver/fence", ["open":true, "planning_generation":2]))["open"] as? Bool, true)
+  }
+
+  func testPlanningInputDuringReadInvalidatesTheReadItself() {
+    call("driver/fence", ["open":false, "planning_generation":1])
+    call("driver/target")
+    backend.projection = { [weak self] view in
+      self?.live.human(LiveHumanEvent(kind: .scroll, location: CGPoint(x: 50, y: 60)))
+      return ["view": view, "withheld": NSNull()]
+    }
+    XCTAssertNil(watching(1, 1)?["result"])
+    XCTAssertFalse(live.isFenceOpen)
+    XCTAssertEqual(result(call("driver/fence", ["open":true, "planning_generation":1]))["open"] as? Bool, false)
+  }
+
+  func testPlanningInputExemptsIslandAndStopsWatchingAtGoalEnd() {
+    call("driver/fence", ["open":false, "planning_generation":4, "island_rects":[[20,20,120,80]]])
+    call("driver/target")
+    XCTAssertNotNil(watching(1, 4)?["result"])
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 60, y: 50)))
+    XCTAssertNotNil(watching(2, 4)?["result"])
+    call("driver/fence", ["open":false, "planning_generation":4])
+    live.human(LiveHumanEvent(kind: .key, keyCode: 0))
+    drain()
+    sink.lock()
+    let notes = sent.filter { $0["method"] as? String == "driver/takeover" }
+    sink.unlock()
+    XCTAssertTrue(notes.isEmpty)
+  }
+
   func testNothingIsTakeoverWhileFenceCueAndActAreAllIdle() {
     call("driver/target")
     live.human(LiveHumanEvent(kind: .key, keyCode: 0)); drain()

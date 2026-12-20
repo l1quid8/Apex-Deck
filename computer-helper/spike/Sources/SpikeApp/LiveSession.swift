@@ -234,6 +234,10 @@ final class LiveSession: @unchecked Sendable {
   private var islandRects: [CGRect] = []
   private var executing = false
   private var takeoverLatched = false
+  // The model may still be working with the observed screen while no input
+  // fence is open. A refresh for that plan cannot undo a person's takeover.
+  private var watchingPlan: UInt64?
+  private var interruptedPlan: UInt64?
   private var cueAction: String?
   private var cueSerial = 0
   private var releasing = false
@@ -403,7 +407,9 @@ final class LiveSession: @unchecked Sendable {
       hint = LiveTargetHint(pid: Int32(pid), bundle: bundle, windowID: window)
     }
     lock.lock()
-    bound = false; observedFrame = nil; fenceOpen = false; approvedAction = nil; takeoverLatched = false
+    bound = false; observedFrame = nil; fenceOpen = false; approvedAction = nil
+    watchingPlan = nil
+    takeoverLatched = interruptedPlan == generation
     autopilotFence = false; navigation = nil; browserCue = false; armedReturn = nil; dependentReturn = nil
     lock.unlock()
     backend.abortDial()
@@ -422,6 +428,8 @@ final class LiveSession: @unchecked Sendable {
   private func observe(_ p: [String: Any]) -> Reply {
     guard let view = Self.uint(p["view"]), view >= 1, let detail = p["detail"] as? String,
       detail == "ax" || detail == "ax+safe-image-v1" else { return .end }
+    let plan = Self.uint(p["planning_generation"])
+    if p["planning_generation"] != nil, plan == nil || plan == 0 { return .end }
     var crop: [Int]?
     if let raw = p["crop"] {
       guard let a = raw as? [Int], a.count == 4, a[2] >= 1, a[3] >= 1, a.allSatisfy({ $0 >= 0 }) else { return .end }
@@ -433,6 +441,12 @@ final class LiveSession: @unchecked Sendable {
       let code = !bound ? "target_unavailable" : (cueAction != nil ? "not_allowed" : "stale")
       lock.unlock(); return .fail(code)
     }
+    // A goal or explicit Continue closes the fence at a newer generation
+    // before it reads. The observation must never be able to advance it.
+    guard plan.map({ $0 == generation }) ?? true, interruptedPlan != generation else {
+      lock.unlock(); return .fail("stale")
+    }
+    if let plan { watchingPlan = plan }
     latestView = view
     // An observation can itself take long enough to span a repaint. Only a successful
     // projection can authorize an effect, and only against the frame it started on.
@@ -446,7 +460,12 @@ final class LiveSession: @unchecked Sendable {
       let projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine
       else { return .fail("too_large") }
-      lock.lock(); observedFrame = frame; lock.unlock()
+      lock.lock()
+      guard !stopping, !takeoverLatched, plan == nil || (plan == generation && plan == watchingPlan) else {
+        lock.unlock(); return .fail("stale")
+      }
+      observedFrame = frame
+      lock.unlock()
       return .ok(projection)
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("capture_unavailable") }
   }
@@ -480,7 +499,10 @@ final class LiveSession: @unchecked Sendable {
       approvedAction = nil; approvedGeneration = nil; autopilotFence = false
       if cueAction != nil, !browserCue { droppedCue = true; cueAction = nil; cueSerial += 1; releasing = false }
     }
-    if gen >= generation { generation = gen }
+    if gen >= generation {
+      if gen > generation || !open { watchingPlan = nil }
+      generation = gen
+    }
     defer { if droppedCue { capture.stop() } }
     if !open {
       armedReturn = nil
@@ -952,7 +974,7 @@ final class LiveSession: @unchecked Sendable {
     lock.lock()
     // An approved action not yet spent is live: real input between ⌘↵ and the act takes over and voids it
     // (primitive review of c83f2a78: a click, key or wheel there let the approved act deliver).
-    let active = fenceOpen || executing || cueAction != nil || navigation != nil || approvedAction != nil
+    let active = fenceOpen || executing || cueAction != nil || navigation != nil || approvedAction != nil || watchingPlan != nil
     // Between a verified edit and the Host's Return, or between ⌘↵ and the act it approved, no fence is open, but
     // real input still ends the goal. Letting go of ⌘↵ (⌘ alone, Return's key-up) is not input.
     let armedOnly = !(fenceOpen || executing || cueAction != nil || navigation != nil)
@@ -964,6 +986,11 @@ final class LiveSession: @unchecked Sendable {
     else { lock.unlock(); return }
     armedReturn = nil
     let hadCue = cueAction != nil
+    if let plan = watchingPlan {
+      interruptedPlan = plan
+      watchingPlan = nil
+      observedFrame = nil
+    }
     navigation = nil
     fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
     lock.unlock()

@@ -376,8 +376,10 @@ impl Run {
             // helper's fence for this same generation changes nothing else.
             if core.submit != Submit::None {
                 core.submit = Submit::Spent;
-                let _ = self.rpc.fence_start(false, gen, core.intent_revision, None);
             }
+            // An observation also watches for real input during inference. Disarm
+            // that watch on every terminal response, even when no action ran.
+            drop(self.rpc.fence_start(false, gen, core.intent_revision, None));
         }
         self.deps.activity.log("goal_end", json!({"kind":kind,"code":why}));
         // `ready` first: the app clears the shelf on `ready`, so the final sentence must land after it.
@@ -1376,7 +1378,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         // Only a model that passed the click-by-pixel test at qualification is sent a screenshot.
         let mut allow_image = vision;
-        let observed = run.rpc.observe(view, allow_image).await;
+        let observed = run.rpc.observe(view, allow_image, gen).await;
         run.alive(gen)?;
         let observed_code = match &observed {
             Ok(_) => "ok".to_string(),
@@ -1702,6 +1704,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                             return None;
                         }
                         core.goal = None;
+                        drop(run.rpc.fence_start(false, gen, core.intent_revision, None));
                     }
                     // `ready` first, or the app's `ready` would wipe the draggable word on arrival.
                     run.emit(phase_event("ready"));
@@ -2090,7 +2093,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
         (view, field)
     };
     let frame_before = run.rpc.frame();
-    let observed = run.rpc.observe(view, false).await;
+    let observed = run.rpc.observe(view, false, gen).await;
     run.alive(gen)?;
     let Some(observation) = observed.ok().and_then(|v| parse_observation(v, view)) else {
         return run.end(gen, "warn", "observe_failed", "Typed, but I lost sight of the window, so I didn't press Return");
@@ -2365,7 +2368,7 @@ async fn finish_back(run: &Run, gen: u64, request: &BackRequest, baseline: u32) 
         core.next_view += 1;
         view
     };
-    let fresh = run.rpc.observe(view, false).await;
+    let fresh = run.rpc.observe(view, false, gen).await;
     run.alive(gen)?;
     if !fresh.ok().and_then(|v| parse_observation(v, view))
         .is_some_and(|o| o.app == request.app && o.withheld.is_none()) {

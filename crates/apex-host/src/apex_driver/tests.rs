@@ -696,6 +696,27 @@ mod live {
         assert!(!serde_json::to_string(&r.app.lines).unwrap().contains("AQID"));
     }
 
+    #[tokio::test]
+    async fn observe_watches_for_takeover_in_the_current_plan() {
+        let mut r = rig(decider(|_, r| Ok(finish(view_of(r))), false),
+            Level::Supervised, true, default(), with_vision(true)).await;
+        goal(&mut r.app, "find the blue adapter").await;
+        assert_eq!(last_shelf(&r.app.goal_over().await), "All done");
+        assert_eq!(r.count("driver/act"), 0);
+        let gen = r.core.lock().unwrap().planning_generation;
+        for _ in 0..100 {
+            {
+                let log = r.log.lock().unwrap();
+                let read = log.iter().position(|(m, _)| m == "driver/observe").unwrap();
+                assert_eq!(log[read].1["planning_generation"], gen);
+                if log[read + 1..].iter().any(|(m, p)| m == "driver/fence" && p["open"] == false
+                    && p["planning_generation"] == gen) { return; }
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("input watch never ended after Finish");
+    }
+
     /// A vision profile gets the picture (and only through the image side of the prompt).
     #[tokio::test]
     async fn a_vision_profile_gets_the_picture_beside_the_text() {
@@ -4677,7 +4698,11 @@ mod live {
         });
         let (sent, _) = c2_flow(reply, notification).await;
         // The scripted ids must line up with the fixture, or replies would have gone to the wrong calls.
-        assert_eq!(sent.len(), 15);
+        // Each finished goal also closes its input watch. Compare the actual
+        // sequence, including the two close requests, instead of just its size.
+        let expected: Vec<serde_json::Value> = include_str!("../../../../docs/apexdriver/fixtures/c2-host-requests.jsonl")
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(sent, expected);
         assert_eq!(sent.last().unwrap()["method"], "driver/stop");
         // The By Feel probe is on the wire as a read-only dial, and nothing in it carries a value.
         let probe = sent.iter().find(|v| v["method"] == "driver/dial" && v["params"]["op"] == "probe").expect("a probe request");
