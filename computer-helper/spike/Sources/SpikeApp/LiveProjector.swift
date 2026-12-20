@@ -62,7 +62,8 @@ final class LiveProjector {
       default: scan.incomplete(); return nil
       }
     }
-    func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone) {
+    // `area`: the nearest scroll area above `e` (`LiveArea`), carried down so a list records the one it sits in.
+    func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>) {
       guard depth <= (checkImage ? Policy.maxAncestry : Self.maxDepth), visited < Self.maxNodes,
         ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return }
       visited += 1
@@ -81,14 +82,17 @@ final class LiveProjector {
                             zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
         node.enabledRead = enabledRead
         node.titleRead = title; node.descriptionRead = description
+        if LiveArea<AXUIElement>.recorded.contains(role) { node.area = area }
         nodes.append(node)
       }
       let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
       let raw = checkImage ? imageAttribute(e, children) : attr(e, children)
       if let raw, !(raw is [AXUIElement]) { scan.incomplete() }
-      for kid in (raw as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1, zone: zone) }
+      // Read exactly as every check before a wheel event reads it, so the two compare like for like.
+      let inner = area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
+      for kid in (raw as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1, zone: zone, area: inner) }
     }
-    walk(window, depth: 0, zone: .body)
+    walk(window, depth: 0, zone: .body, area: .outside)
     // At most `maxElements`, most useful first (focus, sheets, toolbar, sidebar, enabled controls), in reading order.
     nodes = LiveObservationBuilder.prioritize(nodes)
 

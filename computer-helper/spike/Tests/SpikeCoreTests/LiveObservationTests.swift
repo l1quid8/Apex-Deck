@@ -127,15 +127,43 @@ final class LiveObservationTests: XCTestCase {
     XCTAssertThrowsError(try t.resolve(ref: "e1", view: 6))
   }
 
-  /// A scroll binds the area its list sits in as the view showed it (primitive review of fdd8a5af).
-  func testViewTableFindsAnElementByHandleInItsOwnViewOnly() throws {
-    var t = ViewTable<Int>()
-    let area = LiveEntry(handle: 2, role: "AXScrollArea", frame: frame)
-    XCTAssertThrowsError(try t.entry(for: 2, view: 0, same: ==))
-    try t.install(view: 5, geometry: nil, entries: ["e1": area, "e2": LiveEntry(handle: 3, role: "AXList", frame: frame)])
-    XCTAssertEqual(try t.entry(for: 2, view: 5, same: ==)?.role, "AXScrollArea")
-    XCTAssertNil(try t.entry(for: 7, view: 5, same: ==), "not projected")
-    XCTAssertThrowsError(try t.entry(for: 2, view: 4, same: ==)) { XCTAssertEqual(($0 as? Refusal)?.code, "stale") }
+  /// Primitive review of 6359e2bc: a list records the scroll area it sits in as the view read it, carried down from
+  /// the window, so a scroll binds that one and never the one it sits in later.
+  func testAListRecordsTheScrollAreaTheViewReadItIn() throws {
+    func exact(_ title: String, role: String = "AXScrollArea") -> LiveExact {
+      LiveExact(role: role, subrole: "", label: title, value: nil, enabled: true, title: title, description: nil)
+    }
+    // Window -> group -> area 9 "Conversation A" -> group -> list.
+    var seen = LiveArea<Int>.outside
+    seen = seen.below(role: "AXWindow", handle: 1, read: { XCTFail("only an area is read"); return nil })
+    seen = seen.below(role: "AXGroup", handle: 2, read: { nil })
+    guard case .outside = seen else { return XCTFail("no area yet") }
+    seen = seen.below(role: "AXScrollArea", handle: 9, read: { exact("Conversation A") })
+    seen = seen.below(role: "AXGroup", handle: 4, read: { nil })
+    guard case .area(9, let a) = seen else { return XCTFail("area 9") }
+    XCTAssertEqual(a, exact("Conversation A"))
+    // A nearer area replaces it; an unreadable role, or an area that doesn't read, makes it unknown.
+    guard case .area(10, _) = seen.below(role: "AXScrollArea", handle: 10, read: { exact("Inner") }) else { return XCTFail() }
+    guard case .unknown = seen.below(role: "", handle: 5, read: { nil }) else { return XCTFail() }
+    guard case .unknown = seen.below(role: nil, handle: 5, read: { nil }) else { return XCTFail() }
+    guard case .unknown = seen.below(role: "AXScrollArea", handle: 10, read: { nil }) else { return XCTFail() }
+    guard case .unknown = seen.below(role: "AXScrollArea", handle: 10, read: { exact("x", role: "") }) else { return XCTFail() }
+    // Unknown stays unknown below anything but a readable area.
+    guard case .unknown = LiveArea<Int>.unknown.below(role: "AXGroup", handle: 6, read: { nil }) else { return XCTFail() }
+    guard case .area(11, _) = LiveArea<Int>.unknown.below(role: "AXScrollArea", handle: 11, read: { exact("B") })
+    else { return XCTFail() }
+
+    // The entry keeps it; a line of text read off the frame keeps none.
+    var list = LiveNode(role: "AXList", label: "Messages", frame: frame, handle: 3)
+    list.area = .area(9, exact("Conversation A"))
+    var word = LiveNode(role: "AXStaticText", label: "hello", frame: frame, handle: 3)
+    word.recognized = LiveRecognized(point: CGPoint(x: frame.midX, y: frame.midY), box: frame, text: "hello",
+      backingRole: "AXList", backingFrame: frame, backingSignature: "")
+    let (_, table) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(),
+      nodes: [list, word], image: nil)
+    guard case .area(9, _)? = table["e1"]?.area else { return XCTFail("the list's area") }
+    XCTAssertNil(table["e2"]?.area)
+    XCTAssertEqual(LiveArea<Int>.recorded, ["AXList", "AXTable", "AXOutline"])
   }
 
   func testImageEncodedAndNeverNullWhenGiven() throws {

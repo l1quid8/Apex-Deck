@@ -104,6 +104,31 @@ public struct LiveExact: Equatable {
   }
 }
 
+/// The scroll area a named list, table or outline sat in when the view read it, found on the way down from the window
+/// (primitive review of 6359e2bc: the list "Messages" moved from area "Conversation A" to "Conversation B" between the
+/// look and the scroll, and the scroll bound B, the area it found then, so all three wheel events reached B and B's
+/// bar verified them). Helper-local, never on the wire, and kept whether or not the area itself was projected.
+public enum LiveArea<H> {
+  /// No scroll area above it: every element on the way down from the window read its role, and none was one.
+  case outside
+  /// The nearest scroll area above it, exactly as it read then.
+  case area(H, LiveExact)
+  /// A role on the way down, or the area itself, didn't read: nothing may scroll the list.
+  case unknown
+
+  /// What the children of an element see, when the element itself sees `self`: a scroll area (read whole by `read`)
+  /// becomes the nearest one, an element whose role didn't read makes it unknown, anything else passes it on.
+  public func below(role: String?, handle: H, read: () -> LiveExact?) -> LiveArea<H> {
+    guard let role, !role.isEmpty else { return .unknown }
+    guard role == "AXScrollArea" else { return self }
+    guard let exact = read(), !exact.role.isEmpty else { return .unknown }
+    return .area(handle, exact)
+  }
+
+  /// Roles that record the area they sit in: the named containers that can be scrolled without being the scroll area.
+  public static var recorded: Set<String> { ["AXList", "AXTable", "AXOutline"] }
+}
+
 /// One AX node as the projector read it. `frame` is global points.
 /// Where in the window a node sits. Decides which nodes survive when the window has more than
 /// `maxElements` of them.
@@ -126,6 +151,8 @@ public struct LiveNode<H> {
   public var handle: H
   /// Set for a line of text read off the frame (`handle` is then the element under it). Never on the wire.
   public var recognized: LiveRecognized?
+  /// For a list, table or outline: the scroll area it sat in when read (`LiveArea`). nil otherwise.
+  public var area: LiveArea<H>?
   public init(role: String, subrole: String = "", label: String, value: String? = nil, enabled: Bool = true,
               frame: CGRect?, actions: [String] = [], handle: H, zone: LiveZone = .body, focused: Bool = false) {
     self.zone = zone; self.focused = focused
@@ -152,10 +179,13 @@ public struct LiveEntry<H> {
   /// The element exactly as projected (for a word or pixel, its backing element's): what every check before input
   /// compares. nil only for an entry built without a read, which no check accepts.
   public let exact: LiveExact?
+  /// For a list, table or outline: the scroll area it sat in when the view read it (`LiveArea`). nil for anything
+  /// else, and for a line of text read off the frame; a named scroll of a container with none never goes.
+  public let area: LiveArea<H>?
   public init(handle: H, role: String, frame: CGRect, signature: String = "", recognized: LiveRecognized? = nil,
-              value: [UInt16]? = nil, exact: LiveExact? = nil) {
+              value: [UInt16]? = nil, exact: LiveExact? = nil, area: LiveArea<H>? = nil) {
     self.handle = handle; self.role = role; self.frame = frame; self.signature = signature; self.recognized = recognized
-    self.value = value; self.exact = exact
+    self.value = value; self.exact = exact; self.area = area
   }
 
   /// Secure fields contribute no value. Text is cleaned exactly as the projection cleans it.
@@ -185,12 +215,6 @@ public struct ViewTable<H> {
     guard view == self.view, self.view != 0 else { throw Refusal("stale") }
     guard let e = entries[ref] else { throw Refusal("unknown_ref") }
     return e
-  }
-  /// The element itself (never a line of text read off it) as `view` showed it, or nil if that view didn't project it.
-  /// Any other view is `stale`.
-  public func entry(for handle: H, view: UInt64, same: (H, H) -> Bool) throws -> LiveEntry<H>? {
-    guard view == self.view, self.view != 0 else { throw Refusal("stale") }
-    return entries.values.first { $0.recognized == nil && same($0.handle, handle) }
   }
 }
 
@@ -265,7 +289,8 @@ public enum LiveObservationBuilder {
                      signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure),
                      value: secure ? nil : n.value.map { Array($0.utf16) },
                      exact: LiveExact(role: n.role, subrole: n.subrole, label: n.label, value: n.value, enabled: n.enabledRead,
-                                       title: n.titleRead, description: n.descriptionRead))
+                                       title: n.titleRead, description: n.descriptionRead),
+                     area: n.area)
     }
     return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
                             elements: out, image: image, withheld: nil), table)

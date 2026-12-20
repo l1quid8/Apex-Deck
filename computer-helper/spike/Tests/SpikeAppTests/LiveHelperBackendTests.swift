@@ -971,19 +971,21 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertNil(x("pw", role: "AXTextField", subrole: "AXSecureTextField", value: "hunter2").value)
   }
 
+  private func area(_ title: String, enabled: Bool? = true, role: String = "AXScrollArea") -> LiveExact {
+    LiveExact(role: role, subrole: "", label: title, value: nil, enabled: enabled, title: title, description: nil)
+  }
+
   /// Primitive review of fdd8a5af: the named list "Messages" (3) sits in scroll area 2, titled "Conversation A", which
   /// takes its wheel events and owns its bar. The list held while the area was renamed, disabled or swapped for area 7,
   /// and the wheel events and the proof carried on. The area is bound with the list and must hold too.
   func testAListsScrollAreaIsBoundWithIt() {
-    func area(_ title: String, enabled: Bool? = true, role: String = "AXScrollArea") -> LiveExact {
-      LiveExact(role: role, subrole: "", label: title, value: nil, enabled: enabled, title: title, description: nil)
-    }
-    let boundA = (handle: 2, exact: area("Conversation A"))
-    func holds(_ bound: (handle: Int, exact: LiveExact)?, owner: Int = 3, now: LiveExact?, parentOf3: Int = 2) -> Bool {
-      let parentNow = { (e: Int) -> Int? in e == 3 ? parentOf3 : self.parent(e) }
-      return LiveHelperBackend.areaHolds(owner: owner, bound: bound, area: {
-        LiveHelperBackend.scrollOwner(from: $0, roles: LiveHelperBackend.wheelOwnerRoles, role: self.role, parent: parentNow)
-      }, read: { _ in now }, same: ==)
+    let boundA = LiveArea<Int>.area(2, area("Conversation A"))
+    func holds(_ bound: LiveArea<Int>, now: LiveExact?, parentOf3: Int? = 2, roleOf: [Int: String?] = [:]) -> Bool {
+      // 20 is an element between the list and area 2 whose role the tree doesn't give.
+      let parentNow = { (e: Int) -> Int? in e == 3 ? parentOf3 : (e == 20 ? 2 : self.parent(e)) }
+      let roleNow = { (e: Int) -> String? in roleOf[e] ?? self.role(e) }
+      return LiveHelperBackend.areaHolds(bound: bound, now: LiveHelperBackend.areaAbove(3, role: roleNow, parent: parentNow),
+        read: { _ in now }, same: ==)
     }
     XCTAssertTrue(holds(boundA, now: area("Conversation A")))
     XCTAssertFalse(holds(boundA, now: area("Conversation B")), "renamed")
@@ -993,11 +995,42 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertFalse(holds(boundA, now: nil))
     XCTAssertFalse(holds(boundA, now: area("Conversation A"), parentOf3: 7), "the list moved to another area")
     XCTAssertFalse(holds(boundA, now: area("Conversation A"), parentOf3: 1), "the list left its area")
-    // The direct path: an owner that is itself a scroll area binds nothing more, and nothing more appears.
-    XCTAssertTrue(holds(nil, owner: 2, now: nil))
-    XCTAssertTrue(holds(nil, now: nil, parentOf3: 1), "a list in no area stays in none")
-    XCTAssertFalse(holds(nil, now: area("Conversation A")), "a list bound in no area now sits in one")
-    XCTAssertFalse(holds((handle: 3, exact: area("Messages", role: "AXList")), now: nil), "the owner is not its own area")
+    XCTAssertFalse(holds(boundA, now: area("Conversation A"), parentOf3: nil), "the list has no parent")
+    // A list recorded in no area stays in none; one recorded as unknown never scrolls.
+    XCTAssertTrue(holds(.outside, now: nil, parentOf3: 1), "a list in no area stays in none")
+    XCTAssertFalse(holds(.outside, now: area("Conversation A")), "a list recorded in no area now sits in one")
+    XCTAssertFalse(holds(.unknown, now: area("Conversation A")))
+    XCTAssertFalse(holds(.unknown, now: nil, parentOf3: 1))
+    // Every role on the way up must read: an element whose role doesn't could be the nearer area.
+    XCTAssertFalse(holds(.outside, now: nil, parentOf3: 1, roleOf: [1: ""]), "the window's role didn't read")
+    XCTAssertFalse(holds(boundA, now: area("Conversation A"), parentOf3: 20), "an element between the list and its area didn't read")
+    XCTAssertTrue(holds(boundA, now: area("Conversation A"), parentOf3: 20, roleOf: [20: "AXGroup"]), "that element reads")
+  }
+
+  /// Primitive review of 6359e2bc: the view read the list "Messages" (3) in area 2, "Conversation A". Between the look
+  /// and the scroll it moved to area 7 ("Conversation B"), shown before or new, with or without a bar, or out of any
+  /// area. Aiming bound the area it found then, so all three wheel events reached B and B's bar verified them. The
+  /// binding is the recorded one: every one of these refuses before the pointer moves.
+  func testAListsAreaIsTheOneTheViewRecorded() {
+    func bind(_ recorded: LiveArea<Int>?, parentOf3: Int? = 2, read: [Int: LiveExact] = [:]) -> String? {
+      let reads: [Int: LiveExact] = [2: area("Conversation A"), 7: area("Conversation B")].merging(read) { $1 }
+      do {
+        _ = try LiveHelperBackend.bindArea(recorded: recorded, owner: 3, role: self.role,
+          parent: { e in e == 3 ? parentOf3 : self.parent(e) }, read: { reads[$0] }, same: ==)
+        return nil
+      } catch let e as LiveNotDelivered { return e.code } catch { return "\(error)" }
+    }
+    let recordedA = LiveArea<Int>.area(2, area("Conversation A"))
+    XCTAssertNil(bind(recordedA), "unchanged")
+    XCTAssertEqual(bind(recordedA, parentOf3: 7), "target_changed", "moved to B, shown or new, with or without a bar")
+    XCTAssertEqual(bind(recordedA, parentOf3: 1), "target_changed", "moved out of any area")
+    XCTAssertEqual(bind(recordedA, read: [2: area("Conversation B")]), "target_changed", "A renamed in place")
+    XCTAssertEqual(bind(recordedA, read: [2: area("Conversation A", enabled: false)]), "disabled")
+    XCTAssertEqual(bind(recordedA, read: [2: area("Conversation A", role: "")]), "scroll_owner_unknown")
+    XCTAssertEqual(bind(.unknown), "scroll_owner_unknown", "the view couldn't tell")
+    XCTAssertEqual(bind(nil), "scroll_owner_unknown", "nothing recorded (a line of text read off the frame)")
+    XCTAssertNil(bind(.outside, parentOf3: 1), "recorded in no area, still in none")
+    XCTAssertEqual(bind(.outside), "target_changed", "recorded in no area, now in A")
   }
 
   /// Primitive review of fdd8a5af, the five cases as wheel events: a three-step scroll of the list "Messages" in area 2
@@ -1009,18 +1042,11 @@ final class LiveHelperBackendTests: XCTestCase {
       description: nil)
     func run(_ change: (Int, inout World) -> Void) -> (posts: Int, sample: Double?) {
       var world = World()
-      let boundArea = (handle: 2, exact: LiveExact(role: "AXScrollArea", subrole: "", label: world.title, value: nil,
-        enabled: world.enabled, title: world.title, description: nil))
+      let boundArea = LiveArea<Int>.area(2, area(world.title, enabled: world.enabled))
       let guardHolds = { () -> Bool in
-        LiveHelperBackend.ownerHolds(list, now: list) && LiveHelperBackend.areaHolds(owner: 3, bound: boundArea, area: {
-          LiveHelperBackend.scrollOwner(from: $0, roles: LiveHelperBackend.wheelOwnerRoles, role: self.role,
-            parent: { e in e == 3 ? world.parentOf3 : self.parent(e) })
-        }, read: { e in
-          e == 2 ? LiveExact(role: "AXScrollArea", subrole: "", label: world.title, value: nil, enabled: world.enabled,
-            title: world.title, description: nil)
-            : LiveExact(role: "AXScrollArea", subrole: "", label: "Other", value: nil, enabled: true, title: "Other",
-              description: nil)
-        }, same: ==)
+        LiveHelperBackend.ownerHolds(list, now: list) && LiveHelperBackend.areaHolds(bound: boundArea,
+          now: LiveHelperBackend.areaAbove(3, role: self.role, parent: { e in e == 3 ? world.parentOf3 : self.parent(e) }),
+          read: { e in e == 2 ? self.area(world.title, enabled: world.enabled) : self.area("Other") }, same: ==)
       }
       // Call 0 is before the pointer moves; the change hook runs after each call and after each post.
       var posts = 0
