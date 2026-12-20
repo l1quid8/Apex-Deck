@@ -62,10 +62,17 @@ export function RunnerControlsView({ snapshot, hostNowOffsetMs, onAction, onRevi
         </li>)}</ul>
       : <p className="runner-controls-activity">{view.activityLine}</p>}
 
-    {view.isCheckIn && <p className="runner-controls-checkin" role="note">
+    {view.isCheckIn && !view.hardLimit && <p className="runner-controls-checkin" role="note">
       Still running. Say <em>keep going</em> in the chat to continue, or <em>stop here</em> to end it.
     </p>}
-    {view.needsYou && !view.isCheckIn && <p className="runner-controls-checkin" role="note">Waiting for your answer in the chat.</p>}
+    {view.hardLimit && <p className="runner-controls-checkin hard" role="note">
+      {view.limitKind === 'cost' ? 'The spend cap is used up.' : 'The call cap is used up.'} Resume cannot help;
+      raise it in Settings, or end this {snapshot.kind} and start again.
+    </p>}
+    {view.waiting && <p className="runner-controls-checkin" role="note">
+      Waiting on your answer in the chat. Chatting does not approve it by itself.
+    </p>}
+    {view.needsYou && !view.isCheckIn && !view.hardLimit && !view.waiting && <p className="runner-controls-checkin" role="note">Waiting for your answer in the chat.</p>}
 
     {snapshot.kind === 'goal'
       ? view.elapsedLabel && <p className="runner-controls-meta">Working for {view.elapsedLabel}</p>
@@ -76,7 +83,7 @@ export function RunnerControlsView({ snapshot, hostNowOffsetMs, onAction, onRevi
             <input id={`${id}-interval`} value={draft} placeholder={cadence || '10m'} onFocus={() => { editing.current = true; }} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); applyCadence(); } }} aria-describedby={`${id}-hint`} />
             <button type="button" onClick={applyCadence} disabled={!onUpdateInterval}>Apply</button>
           </div>}
-          {!view.isTerminal && <p id={`${id}-hint`} className="runner-controls-hint">10s to 24h, e.g. 10m. Changing the schedule keeps the history.</p>}
+          {!view.isTerminal && <p id={`${id}-hint`} className="runner-controls-hint">10s to 24h, e.g. 10m. Changing the schedule keeps the history and does not resume a pause.</p>}
           {error && <p className="runner-controls-error" role="alert">{error}</p>}
         </div>}
 
@@ -85,7 +92,10 @@ export function RunnerControlsView({ snapshot, hostNowOffsetMs, onAction, onRevi
         ? <><button type="button" onClick={onReviewChanges}>Review changes</button><button type="button" onClick={() => onAction('dismiss')}>Dismiss</button></>
         : confirm
           ? <><span>End this {snapshot.kind}?</span><button type="button" className="danger" onClick={() => { setConfirm(false); onAction('end'); }}>End {snapshot.kind}</button><button type="button" onClick={() => setConfirm(false)}>Cancel</button></>
-          : <><button type="button" onClick={() => onAction(view.paused ? 'resume' : 'pause')}>{view.paused ? 'Resume' : 'Pause'}</button><button type="button" onClick={() => setConfirm(true)}>End {snapshot.kind}</button></>}
+          : <>{view.paused
+              ? view.canResume && <button type="button" onClick={() => onAction('resume')}>Resume</button>
+              : <button type="button" onClick={() => onAction('pause')}>Pause</button>}
+            <button type="button" onClick={() => setConfirm(true)}>End {snapshot.kind}</button></>}
     </div>
     <p className="runner-controls-hint">Working: {snapshot.workers.map(nameOf).join(', ')}{snapshot.checker ? ` · Checker: ${nameOf(snapshot.checker)}` : ''}</p>
   </div>;
