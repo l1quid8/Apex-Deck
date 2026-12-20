@@ -191,6 +191,14 @@ impl DriverRpc {
         self.call("driver/observe", params).await
     }
 
+    /// A local range operation never publishes the document or its contents.
+    pub(super) async fn observe_document(&self, view: u64, gen: u64, operation: &Value, from: Option<u64>) -> Reply {
+        let mut params = json!({"view":view,"detail":"ax","planning_generation":gen,
+            "native_action":"document","document":operation});
+        if let Some(from) = from { params["native_from"] = json!(from); }
+        self.call("driver/observe",params).await
+    }
+
     pub(super) async fn cue(&self, action_id: &str, pending: bool) -> Reply {
         self.call("driver/cue", json!({"action_id":action_id,"pending":pending})).await
     }

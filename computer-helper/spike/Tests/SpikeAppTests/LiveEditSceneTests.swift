@@ -134,6 +134,28 @@ final class LiveEditSceneTests: XCTestCase {
     XCTAssertFalse(LiveHelperBackend.nativeBatchHolds(base, state("a🟣!",[1,0]), sent:prefix))
   }
 
+  func testDocumentSelectionMayChangeOnlyTheFieldRange() throws {
+    func scene(_ range: NSRange, change: String = "") throws -> LiveEditScene<Int> {
+      let field = LiveNode(role:"AXTextArea", label:"", value:"red blue", frame:box, handle:2, focused:true)
+      let empty = LiveEditAttributes.Value.absent(AXError.attributeUnsupported.rawValue)
+      let attributes = LiveEditAttributes(values:[empty,.absent(AXError.failure.rawValue),
+        .text(Array("red blue".utf16)),empty,empty,empty,
+        .range(range.location,change == "range" ? 0 : range.length),empty],actions:[])
+      let window = LiveEditAttributes(values:[.number(change == "window" ? "1" : "0")],actions:[])
+      let tree: LiveEditScene<Int>.Tree = [(1,"AXWindow","",0,window),(2,"AXTextArea","",1,attributes)]
+      return try XCTUnwrap(LiveEditScene(window:1,id:1,frame:CGRect(x:0,y:0,width:520,height:500),
+        title:"scratch",epoch:1,tree:tree,nodes:[field],selection:range,complete:true,
+        writableWithoutEnabled:true,document:[change == "file" ? 2 : 1]))
+    }
+    let selected = NSRange(location:4,length:4)
+    let initial = try scene(NSRange(location:0,length:0))
+    XCTAssertTrue(initial.matches(try scene(selected),afterSelecting:selected,same:==))
+    XCTAssertFalse(initial.matches(try scene(selected),same:==))
+    for change in ["window","file","range"] {
+      XCTAssertFalse(initial.matches(try scene(selected,change:change),afterSelecting:selected,same:==),change)
+    }
+  }
+
   func testDocumentEvidenceCannotCoverTimeoutOtherOwnerOrNamedEdits() throws {
     func proof(_ url: String = "file:///tmp/page.txt", operation: String = "insert", role: String = "AXTextArea",
       parent: String = "AXScrollArea", status: AXError = .failure, writable: Bool = true) -> [UInt8]? {
@@ -143,6 +165,7 @@ final class LiveEditSceneTests: XCTestCase {
     XCTAssertNotNil(proof())
     XCTAssertNotNil(proof(operation:"newline"))
     XCTAssertNotNil(proof(operation:"selection"))
+    XCTAssertNotNil(proof(operation:"document"))
     XCTAssertNotEqual(proof(),proof("file:///tmp/another.txt"))
     for url in ["https://example.test/page", "file://other.test/tmp/page", "file:///tmp/page?q=1"] {
       XCTAssertNil(proof(url))

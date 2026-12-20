@@ -30,6 +30,7 @@ struct LiveTargetHint: Equatable {
 
 /// One effect the helper may deliver. Refs are scoped to a view.
 enum LiveAct: Equatable {
+  case document(LiveDocumentOperation)
   case click(ref: String)
   /// A pixel of the screenshot the model was shown; resolved by `revalidateAt`, not by a ref.
   case clickAt(at: [Int])
@@ -52,7 +53,7 @@ enum LiveAct: Equatable {
     case .click(let r), .scroll(let r, _, _), .replace(let r, _): return r
     case .typeText(let r, _): return r
     case .pressKeyIn(let r, _): return r
-    case .clickAt, .scrollAt, .typeTextAt, .pressKey: return nil
+    case .clickAt, .scrollAt, .typeTextAt, .pressKey, .document: return nil
     }
   }
   /// Typing of any kind: a Return right after it relies on the field it typed into (`PriorEdit`).
@@ -94,6 +95,7 @@ protocol LiveBackend: AnyObject {
   /// Optional AX-only proposal followed by a native identity check and a
   /// fresh projection. Only the first read may fall back to ordinary vision.
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])?
+  func documentReady(_ operation: LiveDocumentOperation, view: UInt64) -> Bool
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
@@ -122,6 +124,7 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  func documentReady(_ operation: LiveDocumentOperation, view: UInt64) -> Bool { false }
   func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws {
     try check()
     try revalidate(view:view,ref:ref,exempt:exempt)
@@ -259,9 +262,10 @@ final class LiveSession: @unchecked Sendable {
     let kind, ref: String
     let refreshed: Bool
     let capture, continuity: UInt64
+    let document: LiveDocumentOperation?
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "selection", "pause"].contains(kind)
+      refreshed && ["insert", "replace", "selection", "pause", "document"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
@@ -486,8 +490,13 @@ final class LiveSession: @unchecked Sendable {
     let plan = Self.uint(p["planning_generation"])
     if p["planning_generation"] != nil, plan == nil || plan == 0 { return .end }
     let nativeKind = p["native_action"] as? String, from = Self.uint(p["native_from"])
+    let document = LiveDocumentOperation(p["document"])
+    if nativeKind == "document" || p["document"] != nil {
+      guard document != nil, nativeKind == "document", detail == "ax",
+        p.count == (from == nil ? 6 : 7) else { return .end }
+    }
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","selection","newline","pause"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","selection","newline","pause","document"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?
@@ -510,7 +519,7 @@ final class LiveSession: @unchecked Sendable {
     let continuity = nativeKind == nil ? nil : backend.captureContinuity
     if let from {
       guard let previous, !previous.refreshed, previous.plan == plan, watchingPlan == plan,
-        previous.continuity == continuity,
+        previous.continuity == continuity, previous.document == document,
         previous.kind == nativeKind, previous.view == from, latestView == from, previous.capture == latestFrame.generation,
         !fenceOpen, approvedAction == nil, !takeoverLatched
       else { lock.unlock(); return .fail("stale") }
@@ -535,12 +544,17 @@ final class LiveSession: @unchecked Sendable {
           Self.uint(read["view"]) == view, from == nil || previous?.ref == ref
         else { return .fail("stale") }
         guard let continuity, continuity == backend.captureContinuity else { return .fail("stale") }
+        if let document {
+          guard backend.documentReady(document,view:view) else { return .fail("stale") }
+          projection = ["native_kind":nativeKind,"native_ref":ref,"view":view]
+        } else {
+          projection = ["native_kind":nativeKind,"native_ref":ref,"observation":read]
+        }
         edit = NativeView(view:view, plan:plan, kind:nativeKind, ref:ref, refreshed:from != nil,
-          capture:frame.generation, continuity:continuity)
-        projection = ["native_kind":nativeKind,"native_ref":ref,"observation":read]
+          capture:frame.generation, continuity:continuity, document:document)
       } else {
         // An ambiguous selection or player never grants pixel authority.
-        guard from == nil, nativeKind != "pause", nativeKind != "selection" else { return .fail("stale") }
+        guard from == nil, nativeKind != "pause", nativeKind != "selection", document == nil else { return .fail("stale") }
         projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       }
       guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine
@@ -630,12 +644,26 @@ final class LiveSession: @unchecked Sendable {
     func fail(_ status: String, _ detail: String) -> Reply { receipt(id, view, status, 0, detail) }
     let value = p["value"]
     if value != nil, !(value is String) { return fail("refused", "bad_value") }
-    guard Self.actVerbs.contains(verb) else { return fail("refused", "verb_not_allowed") }
-    // The strict §3.1 decoder (same documents as the host's), on exactly what the host forwarded.
-    guard let proposalData = try? JSONSerialization.data(withJSONObject: rawProposal),
-      let proposal = try? LiveProposal.decode(proposalData)
-    else { return fail("refused", ["replace_field", "type_text"].contains(verb) ? "bad_value" : "bad_proposal") }
-    guard proposal.view == view else { return fail("stale", "view_mismatch") }
+    let proposal: LiveProposal?
+    let document: LiveDocumentOperation?
+    if verb == "document" {
+      // The Host's local request is outside the model vocabulary. Require
+      // the exact operation twice observed for this action, with no keys,
+      // values, coordinates, arming or other modifiers.
+      guard p.count == 3, rawProposal.count == 3, Self.uint(rawProposal["view"]) == view,
+        let operation = LiveDocumentOperation(rawProposal["operation"]) else { return fail("refused","bad_proposal") }
+      document = operation
+      proposal = nil
+    } else {
+      guard Self.actVerbs.contains(verb) else { return fail("refused", "verb_not_allowed") }
+      guard let proposalData = try? JSONSerialization.data(withJSONObject: rawProposal),
+        let decoded = try? LiveProposal.decode(proposalData)
+      else { return fail("refused", ["replace_field", "type_text"].contains(verb) ? "bad_value" : "bad_proposal") }
+      guard decoded.view == view else { return fail("stale", "view_mismatch") }
+      proposal = decoded
+      document = nil
+    }
+    let spends = document != nil || Self.effectVerbs.contains(verb)
     let text = value as? String
     // `into`: the Host's own Return after a verified edit names the field it must land in. Host-built, outside the
     // model's proposal grammar; only Return, and only that field while it holds focus (`LiveAct.pressKeyIn`).
@@ -646,7 +674,7 @@ final class LiveSession: @unchecked Sendable {
       // A named replacement, a cursor typing step, or a key that is not itself a Return (primitive review of 9b2760b5).
       // Never a click: no click is a Return's destination (primitive review of 9c8bb0f3).
       let armable: Bool = {
-        switch proposal.verb {
+        switch proposal?.verb {
         case .replaceField: return true
         case .typeText(let ref, _): return ref == nil
         case .pressKey(let keys): return !Self.isReturn(keys)
@@ -659,7 +687,7 @@ final class LiveSession: @unchecked Sendable {
     let arm = p["arm"] as? Bool == true
     if let into {
       // Return exactly as approved, modifiers included (Shift+Return is a new line, not Send: review of e3d9064b).
-      guard let ref = into as? String, LiveProposal.isRef(ref), case .pressKey(let keys) = proposal.verb,
+      guard let ref = into as? String, LiveProposal.isRef(ref), case .pressKey(let keys) = proposal?.verb,
         Self.isReturn(keys)
       else { return fail("refused", "bad_proposal") }
     }
@@ -667,9 +695,11 @@ final class LiveSession: @unchecked Sendable {
     // Atomic admission: all five binding fields, fence, cue, takeover, approval, ledger. Then `executing`.
     lock.lock()
     guard !stopping, bound, navigation == nil else { lock.unlock(); return fail("refused", "not_allowed") }
+    guard nativeView?.document == document else { lock.unlock(); return fail("refused","bad_proposal") }
     if let edit = nativeView {
       guard !arm, into == nil, edit.plan == generation, watchingPlan == generation,
-        edit.view == view, edit.permits(proposal.verb, text:text)
+        edit.view == view, edit.refreshed,
+        proposal.map({ edit.permits($0.verb,text:text) }) ?? (document != nil && edit.kind == "document")
       else { lock.unlock(); return fail("refused", "bad_proposal") }
     }
     // With an exact revision from the fence, the binding must match it. Without one the helper cannot
@@ -680,23 +710,26 @@ final class LiveSession: @unchecked Sendable {
     let approved = (approvedAction == id && approvedGeneration == binding.planningGeneration
         && binding.planningGeneration == generation)
       || (autopilotFence && fenceOpen && !takeoverLatched && cueAction == nil)
-    if Self.effectVerbs.contains(verb) { approvedAction = nil; approvedGeneration = nil; autopilotFence = false }
+    if spends { approvedAction = nil; approvedGeneration = nil; autopilotFence = false }
     // The Host's Return spends the edit's arming; any other act voids it. Taken before any refusal below, so a
     // refused or failed Return can never be tried again.
     let armed = armedReturn == binding.planningGeneration
     let dependent = dependentReturn == binding.planningGeneration
-    if Self.effectVerbs.contains(verb) || into != nil { armedReturn = nil; dependentReturn = nil }
+    if spends || into != nil { armedReturn = nil; dependentReturn = nil }
     if arm { dependentReturn = binding.planningGeneration }
     if into != nil, !armed { lock.unlock(); return fail("refused", "submit_unarmed") }
     // A Return that follows an armed step goes only on that step's arming: verified, and nothing real in between.
-    if dependent, into == nil, case .pressKey(let keys) = proposal.verb, Self.isReturn(keys), !armed {
+    if dependent, into == nil, case .pressKey(let keys) = proposal?.verb, Self.isReturn(keys), !armed {
       lock.unlock(); return fail("refused", "submit_unarmed")
     }
     let state = LiveHelperState(session: session, generation: generation, intent: fenceIntent ?? (intentStale ? maxIntent : binding.intentRevision),
       latestView: latestView, fenceOpen: fenceOpen, takeover: takeoverLatched)
     if cueAction != nil { lock.unlock(); return fail("refused", "cue_pending") }
     var effect: LiveEffect?
-    switch LivePolicy.check(level: .supervised, binding: binding, state: state, proposal: proposal, value: text, ledger: ledger) {
+    let decision = proposal.map {
+      LivePolicy.check(level:.supervised,binding:binding,state:state,proposal:$0,value:text,ledger:ledger)
+    } ?? LivePolicy.checkDocument(level:.supervised,binding:binding,state:state,view:view,ledger:ledger)
+    switch decision {
     case .refuse(let code):
       lock.unlock()
       switch code {
@@ -745,6 +778,9 @@ final class LiveSession: @unchecked Sendable {
     // Second, independent check of the typed text: the same rules as the SpikeApp ApexDriver struct.
     let act: LiveAct
     switch effect {
+    case .document:
+      guard let document else { return fail("refused","bad_proposal") }
+      act = .document(document)
     case .click(let ref): act = .click(ref: ref)
     case .clickAt(let at): act = .clickAt(at: at)
     case .scroll(let ref, let direction, let steps): act = .scroll(ref: ref, direction: direction, steps: steps)

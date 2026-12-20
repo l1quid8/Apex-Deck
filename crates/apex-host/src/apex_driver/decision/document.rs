@@ -1,0 +1,176 @@
+//! One local document operation, initiated by an unambiguous request.
+//! The helper alone knows the file, original contents and resolved range.
+//! A model cannot propose this operation or choose any of its arguments.
+
+use super::{confirm_and_act, Dispatch, Goal, Level, ReceiptStatus, Run};
+use apex_core::computer_live::is_element_ref;
+use serde_json::{json, Value};
+
+pub(super) enum Operation<'a> {
+    NewLine(&'a str),
+    Replace(&'a str, &'a str),
+    Select(&'a str, u32),
+}
+
+impl Operation<'_> {
+    fn wire(&self) -> Value {
+        match self {
+            Self::NewLine(text) => json!({"kind":"new_line","text":text}),
+            Self::Replace(find, text) => json!({"kind":"replace","find":find,"text":text}),
+            Self::Select(find, n) => json!({"kind":"select","find":find,"ordinal":n}),
+        }
+    }
+
+    fn question(&self) -> String {
+        match self {
+            Self::NewLine(text) => format!("Add “{text}” on a new line at the end of this document?"),
+            Self::Replace(find, text) => format!("Replace “{find}” with “{text}” in this document?"),
+            Self::Select(find, n) => format!("Select occurrence {n} of “{find}” in this document?"),
+        }
+    }
+}
+
+fn ordinal(s: &str) -> Option<u32> {
+    let words = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
+    if let Some(i) = words.iter().position(|&w| w == s) {
+        return Some(i as u32 + 1);
+    }
+    let head = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let n = head.parse::<u32>().ok().filter(|n| (1..=100).contains(n))?;
+    let suffix = match (n % 100, n % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    (format!("{n}{suffix}") == s).then_some(n)
+}
+
+/// No inference about content, app, focus or ranges here. A compound,
+/// conditional or malformed document request never falls back to free planning.
+pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
+    if goal.field.is_some() || goal.then.is_some() { return Ok(None); }
+    let lower = goal.text.trim().to_ascii_lowercase();
+    let words: Vec<_> = lower.strip_suffix('.').unwrap_or(&lower).split_whitespace().collect();
+    let literal = |key: &str| -> Result<&str, ()> {
+        goal.handles.get(key).map(String::as_str).filter(|s| {
+            !s.trim().is_empty() && s.encode_utf16().count() <= 100
+                && !s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '“' | '”' | '"'))
+        }).ok_or(())
+    };
+    let op = match words.as_slice() {
+        ["add" | "append" | "insert", "v1", "on", "a", "new", "line"] |
+        ["add" | "append" | "insert", "v1", "on", "a", "new", "line", "below"]
+            if goal.handles.len() == 1 => Operation::NewLine(literal("v1")?),
+        ["replace", "v1", "with", "v2"] if goal.handles.len() == 2 => {
+            let (from, to) = (literal("v1")?, literal("v2")?);
+            if from == to { return Err(()); }
+            Operation::Replace(from, to)
+        }
+        ["find", "v1", "and", "select", "its" | "the", n, "occurrence"] |
+        ["select", "the", n, "occurrence", "of", "v1"] if goal.handles.len() == 1 => {
+            Operation::Select(literal("v1")?, ordinal(n).ok_or(())?)
+        }
+        ["replace", "v1", ..] => return Err(()),
+        ["find" | "select", ..] if words.contains(&"occurrence") || words.contains(&"occurrences") => return Err(()),
+        ["add" | "append" | "insert", ..] if words.windows(2).any(|w| w == ["new","line"]) => return Err(()),
+        _ => return Ok(None),
+    };
+    Ok(Some(op))
+}
+
+/// Created only by two matching read-only views. These fields never come
+/// from the model, a previous session or another planning generation.
+pub(super) struct Ready {
+    view: u64,
+    operation: Value,
+}
+
+impl Ready {
+    pub(super) fn proposal(&self, view: u64) -> Option<Value> {
+        (self.view == view).then(|| json!({"verb":"document","view":view,"operation":self.operation}))
+    }
+}
+
+fn reference(value: &Value, view: u64) -> Option<&str> {
+    if value.as_object()?.len() != 3 || value["view"].as_u64()? != view || value["native_kind"] != "document" {
+        return None;
+    }
+    value["native_ref"].as_str().filter(|s| is_element_ref(s))
+}
+
+pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>) -> Option<()> {
+    let caps = (run.deps.caps)();
+    if !caps.decide || !caps.supervised || level != Level::Supervised {
+        return run.end(gen,"warn","needs_supervised","Editing a document needs supervised mode");
+    }
+    let next = || {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen || core.intent_revision != rev { return None; }
+        let view = core.next_view;
+        core.next_view = view.checked_add(1)?;
+        Some(view)
+    };
+    let operation = op.wire();
+    let initial = next()?;
+    let frame = run.rpc.frame();
+    let draft = run.rpc.observe_document(initial,gen,&operation,None).await.ok();
+    run.alive(gen)?;
+    let field = draft.as_ref().and_then(|v| reference(v,initial));
+    run.deps.activity.log("observe",json!({"view":initial,"parsed":field.is_some()}));
+    if field.is_none() {
+        return run.end(gen,"steer","document_unavailable","I couldn't identify the requested range in a focused local document");
+    }
+    let view = next()?;
+    let fresh = run.rpc.observe_document(view,gen,&operation,Some(initial)).await.ok();
+    run.alive(gen)?;
+    let current = run.rpc.frame();
+    let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view)) == field;
+    run.deps.activity.log("native_refresh",json!({"view":view,"matched":matched,"repainted":frame.1!=current.1}));
+    if !matched {
+        return run.end(gen,"steer","document_changed","The document or selection changed, so I stopped");
+    }
+    if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
+        return run.end(gen,"warn","budget_limit","That's my limit for this session");
+    }
+    let bound = Ready { view, operation };
+    let selecting = matches!(op,Operation::Select(..));
+    let doing = if selecting { "Selecting text" } else { "Editing the document" };
+    let receipt = confirm_and_act(run,gen,view,Dispatch::Document(&bound),doing,&op.question(),None,None,false,current,None).await?;
+    let confirmed = receipt.status == ReceiptStatus::Verified && receipt.effects == 1 && receipt.detail == "changed";
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return None; }
+        core.settle_sent(false,confirmed,receipt.effects == 1 ||
+            matches!(receipt.status,ReceiptStatus::Verified|ReceiptStatus::Uncertain));
+    }
+    if confirmed {
+        let done = if selecting { "Selected the requested occurrence" } else { "Updated the document" };
+        return run.end(gen,"status","document_verified",done);
+    }
+    run.end(gen,"warn","document_unverified","I couldn't verify the document, so I stopped")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_only_complete_single_operations() {
+        for text in ["Append “three” on a new line", "Select the 21st occurrence of “two”",
+                     "Find “one” and select its third occurrence.", "Replace “x” with “v1”."] {
+            assert!(matches!(Goal::parse(text).map(|g| parse(&g).is_ok_and(|o|o.is_some())),Some(true)),"{text}");
+        }
+        for text in ["Add “one” on a new line and send", "Find “one” and select its 11st occurrence",
+                     "Replace “abc” with “abc”", "Replace “x” with “z” if it is selected",
+                     "Replace “x” with “y” and press Enter", "Select the 0th occurrence of “x”",
+                     "Replace “one” with “two\nthree”", "Replace v1 with v2"] {
+            assert!(Goal::parse(text).is_none_or(|g|parse(&g).is_err()),"{text}");
+        }
+        for other in ["Replace the mail field with “Hi”","Type “Hello”","Find “a word”",
+                      "Replace the selection with “yes”", "Press Return"] {
+            assert!(parse(&Goal::parse(other).unwrap()).unwrap().is_none(),"{other}");
+        }
+    }
+}

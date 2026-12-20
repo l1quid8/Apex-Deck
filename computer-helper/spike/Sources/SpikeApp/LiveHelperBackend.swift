@@ -1136,7 +1136,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     switch act {
     case .click, .clickAt: return .click
     case .scroll, .scrollAt: return .scroll
-    case .replace, .typeText, .typeTextAt: return .text
+    case .replace, .typeText, .typeTextAt, .document: return .text
     case .pressKey, .pressKeyIn: return .key
     }
   }
@@ -1420,6 +1420,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let web = webView
     webView = nil
     matchedTitle = nil
+    if case .document(let operation) = act {
+      return try applyDocument(operation,view:view,id:id,checkDelivery:checkDelivery)
+    }
     guard let t = target else { throw LiveNotDelivered(code: "stale") }
     // Keyboard acts may name no element; everything else (and a targeted type_text) needs the
     // ref `revalidate` just resolved, in this view.
@@ -1797,6 +1800,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
           #endif
           switch act {
+          case .document: throw LiveNotDelivered(code:"bad_proposal")
           case .click, .clickAt:
             do {
               try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
@@ -2668,6 +2672,69 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if let listener { activity?.remove(listener) }
     latch.stop()
     pages?.close()
+  }
+}
+
+extension LiveHelperBackend {
+  /// No keyboard emulation, pasteboard, selection retry or synthetic Return.
+  private func documentPlan(_ operation: LiveDocumentOperation, view: UInt64, in t: WindowTarget)
+    -> (EditScene,LiveDocumentPlan)? {
+    guard let edit = nativeEdit, edit.kind == "document", edit.view == view,
+      let value = edit.scene.field.value, canReturn(edit.scene,in:t),
+      let plan = operation.resolve(value:value,selection:edit.scene.selection) else { return nil }
+    return (edit.scene,plan)
+  }
+
+  func documentReady(_ operation: LiveDocumentOperation, view: UInt64) -> Bool {
+    guard let t = target else { return false }
+    return documentPlan(operation,view:view,in:t) != nil
+  }
+
+  private func applyDocument(_ operation: LiveDocumentOperation, view: UInt64, id: String,
+    checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    guard let t = target, let edit = nativeEdit, let (scene,plan) = documentPlan(operation,view:view,in:t),
+      let value = scene.field.value else { throw LiveNotDelivered(code:"target_changed") }
+    nativeEdit = nil
+    let field = scene.field.handle
+    let attempt = LiveDocumentAttempt()
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    func gate() throws {
+      try Self.lastCheck(.foreground,stillOpen:{ try checkDelivery(attempt.sent); try self.latch.check(id,epoch:scene.epoch) },
+        targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+    }
+    func check(_ text: String, _ range: NSRange) throws {
+      try gate()
+      guard self.ownsEditor(scene,window:t,exempt:edit.exempt),
+        LiveEditDocument.quiet(window:t.window,field:field),
+        let selected = string(field,kAXSelectedTextAttribute),
+        range.length == 0 ? selected.isEmpty : LiveEditDocument.selected(text,range:range,read:selected),
+        let live = LiveFocusedEdit.read(field), live.matches(text,range) else { throw Refusal("field_changed") }
+      try gate()
+    }
+    func set(_ key: String, _ object: CFTypeRef) throws {
+      try attempt.set(gate:gate) { AXUIElementSetAttributeValue(field,key as CFString,object) }
+    }
+    do {
+      return try plan.apply(check:{ range in
+        if range.length > 0 {
+          // Only our selection may differ, even when it is the final effect.
+          guard let (now,_,_) = self.readEditor(t,kind:"document",exempt:edit.exempt),
+            scene.matches(now,afterSelecting:range,same:Self.identical) else { throw Refusal("field_changed") }
+        }
+        try check(value,range)
+      }, select:{ range in
+        var r = CFRange(location:range.location,length:range.length)
+        guard let data = AXValueCreate(.cfRange,&r) else { throw Refusal("selection_failed") }
+        try check(value,scene.selection)
+        try set(kAXSelectedTextRangeAttribute,data)
+      }, write:{ replacement in
+        try set(kAXSelectedTextAttribute,replacement as CFString)
+      }, verify:{ expected, range in
+        try check(expected,range)
+        return true
+      })
+    } catch { throw Self.settled(error,sent:attempt.sent,acting:false) }
   }
 }
 #endif

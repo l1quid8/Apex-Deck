@@ -39,6 +39,10 @@ enum LiveFocusedEdit {
 /// matching error on a separate read are required for that case alone.
 enum LiveEditDocument {
   static func acceptsReturn(window: AXUIElement, field: AXUIElement) -> Bool {
+    quiet(window:window,field:field) && string(field,kAXSelectedTextAttribute) == ""
+  }
+
+  static func quiet(window: AXUIElement, field: AXUIElement) -> Bool {
     func absent(_ element: AXUIElement, _ name: String, unsupported: Bool = false) -> Bool {
       var result: CFTypeRef?
       let status = AXUIElementCopyAttributeValue(element,name as CFString,&result)
@@ -48,7 +52,7 @@ enum LiveEditDocument {
       && attr(window,kAXMainAttribute) as? Bool == true && attr(window,kAXModalAttribute) as? Bool == false
       && absent(window,kAXDefaultButtonAttribute) && absent(window,kAXCancelButtonAttribute)
       && absent(window,"AXSheets",unsupported:true) && absent(field,"AXMarkedTextRange",unsupported:true)
-      && absent(field,kAXExpandedAttribute,unsupported:true) && string(field,kAXSelectedTextAttribute) == ""
+      && absent(field,kAXExpandedAttribute,unsupported:true)
   }
 
   static func selected(_ value: String, range: NSRange, read: String?) -> Bool {
@@ -74,7 +78,7 @@ enum LiveEditDocument {
 
   static func identity(_ url: URL?, operation: String, role: String, parent: String,
     description: AXError, writable: Bool) -> [UInt8]? {
-    guard ["insert","newline","selection"].contains(operation), role == "AXTextArea", parent == "AXScrollArea", writable,
+    guard ["insert","newline","selection","document"].contains(operation), role == "AXTextArea", parent == "AXScrollArea", writable,
       description == .failure, let url, url.isFileURL, url.path.hasPrefix("/"),
       url.host?.isEmpty != false, url.user == nil, url.password == nil, url.port == nil,
       url.fragment == nil, url.query == nil, !url.lastPathComponent.isEmpty else { return nil }
@@ -82,7 +86,7 @@ enum LiveEditDocument {
   }
 
   static func read(_ field: AXUIElement, window: AXUIElement, operation: String) -> [UInt8]? {
-    guard ["insert","newline","selection"].contains(operation), let parent = element(field,kAXParentAttribute),
+    guard ["insert","newline","selection","document"].contains(operation), let parent = element(field,kAXParentAttribute),
       same(element(field,kAXWindowAttribute),window),
       let document = attr(window,kAXDocumentAttribute) else { return nil }
     let url = (document as? URL) ?? (document as? String).flatMap(URL.init(string:))
@@ -104,9 +108,19 @@ struct LiveEditAttributes: Equatable {
   let values: [Value]
   let actions: [String]
 
+  private static let keys = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXEnabledAttribute,
+    kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXPlaceholderValueAttribute]
+
+  func selecting(from: NSRange, to: NSRange) -> Self? {
+    // Only AXSelectedTextRange can differ after our own selection.
+    guard let index = Self.keys.firstIndex(of:kAXSelectedTextRangeAttribute), values.count == Self.keys.count,
+      values[index] == .range(from.location,from.length) else { return nil }
+    var next = values
+    next[index] = .range(to.location,to.length)
+    return Self(values:next,actions:actions)
+  }
+
   static func read(_ element: AXUIElement, remaining: inout Int) -> Self? {
-    let keys = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXEnabledAttribute,
-      kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXPlaceholderValueAttribute]
     var result: CFArray?
     guard AXUIElementCopyMultipleAttributeValues(element,keys as CFArray,[],&result) == .success,
       let items = result as? [AnyObject], items.count == keys.count else { return nil }
@@ -218,20 +232,28 @@ struct LiveEditScene<H> {
   static func initial<T>(_ first: T, scene: (T) -> Self, read: () -> T?, same: (H,H) -> Bool) -> T? {
     guard let second = read() else { return nil }
     if scene(first).matches(scene(second),same:same) { return second }
-    guard scene(first).sameProjection(scene(second),afterFocusing:false,same:same),
+    guard scene(first).sameProjection(scene(second),afterFocusing:false,selection:scene(first).selection,same:same),
       let third = read(), scene(second).matches(scene(third),same:same) else { return nil }
     return third
   }
 
-  func matches(_ other: Self, afterFocusing: Bool = false, same: (H,H) -> Bool) -> Bool {
-    guard sameProjection(other,afterFocusing:afterFocusing,same:same), tree.count == other.tree.count else { return false }
+  func matches(_ other: Self, afterFocusing: Bool = false, afterSelecting: NSRange? = nil, same: (H,H) -> Bool) -> Bool {
+    if let afterSelecting {
+      guard document != nil, !afterFocusing, selection.length == 0, afterSelecting.length > 0,
+        tree.filter({same($0.handle,field.handle)}).count == 1 else { return false }
+    }
+    guard sameProjection(other,afterFocusing:afterFocusing,selection:afterSelecting ?? selection,same:same),
+      tree.count == other.tree.count else { return false }
     return zip(tree,other.tree).allSatisfy { a,b in
-      same(a.handle,b.handle) && a.role == b.role && a.subrole == b.subrole
-        && a.depth == b.depth && a.attributes == b.attributes
+      guard same(a.handle,b.handle), a.role == b.role, a.subrole == b.subrole, a.depth == b.depth else { return false }
+      if let afterSelecting, same(a.handle,field.handle) {
+        return a.attributes.selecting(from:selection,to:afterSelecting) == b.attributes
+      }
+      return a.attributes == b.attributes
     }
   }
 
-  private func sameProjection(_ other: Self, afterFocusing: Bool, same: (H,H) -> Bool) -> Bool {
+  private func sameProjection(_ other: Self, afterFocusing: Bool, selection: NSRange, same: (H,H) -> Bool) -> Bool {
     if afterFocusing {
       guard !field.focused, other.field.focused, same(field.handle,other.field.handle) else { return false }
     }

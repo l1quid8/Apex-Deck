@@ -2,6 +2,7 @@
 //! (supervised) cue → approval → one act → receipt → next observation.
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
+mod document;
 mod native_action;
 mod progress;
 
@@ -1327,6 +1328,15 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
         };
         let goal = local_goal.clone().or(goal);
+        if let Some(request) = &goal {
+            match document::parse(request) {
+                Ok(Some(operation)) if !acted && local_goal.is_none() => {
+                    return document::execute(run,gen,rev,level,operation).await;
+                }
+                Ok(None) => {}
+                _ => return run.end(gen,"steer","document_unclear","Give me one exact document edit"),
+            }
+        }
         let scrolling = goal.as_ref().is_some_and(progress::latest_message);
         let replaces_selection = goal.as_ref().is_some_and(Goal::selection_only);
         let cursor_only = replaces_selection || goal.as_ref().is_some_and(Goal::cursor_only);
@@ -2003,7 +2013,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             core.pending_step = step_act;
             core.pending_scroll = scroll_act;
         }
-        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
+        let receipt = confirm_and_act(run, gen, view, Dispatch::Model(&proposal), &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
@@ -2226,7 +2236,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     run.deps.activity.log("submit", json!({}));
     let proposal = Proposal { view, verb: Verb::PressKey { keys: keys.into() }, note: None };
     let doing = format!("Pressing {key}");
-    let receipt = confirm_and_act(run, gen, view, &proposal, &doing, &ask, None, Some(&target), false, frame_before, None).await?;
+    let receipt = confirm_and_act(run, gen, view, Dispatch::Model(&proposal), &doing, &ask, None, Some(&target), false, frame_before, None).await?;
     match receipt.status {
         // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
         ReceiptStatus::Verified if receipt.effects >= 1 =>
@@ -2673,13 +2683,18 @@ async fn confirm_action(
     Some((action_id, autopilot))
 }
 
+enum Dispatch<'a> {
+    Model(&'a Proposal),
+    Document(&'a document::Ready),
+}
+
 /// Cue → wait for the helper's key capture → fence open → act → receipt.
 /// `None` ends the goal (declined, expired, interrupted or already reported).
 async fn confirm_and_act(
     run: &Run,
     gen: u64,
     view: u64,
-    proposal: &Proposal,
+    dispatch: Dispatch<'_>,
     doing: &str,
     ask: &str,
     value: Option<&str>,
@@ -2688,14 +2703,20 @@ async fn confirm_and_act(
     frame_before: (u64, u64),
     refreshed: Option<native_action::Refreshed>,
 ) -> Option<Receipt> {
-    let wire = act_json(proposal)?;
+    let (wire, verb) = match dispatch {
+        Dispatch::Model(p) => (act_json(p)?,Some(&p.verb)),
+        Dispatch::Document(d) if value.is_none() && !arm && submit_into.is_none() && refreshed.is_none()
+            && run.search_origin.get().is_none() && run.search_page.get().is_none() && run.back.get().is_none() =>
+                (d.proposal(view)?,None),
+        Dispatch::Document(_) => return None,
+    };
     // Only the Host's own Return names a field (`into`, outside the model's proposal grammar): the helper sends it
     // only while that field holds focus.
-    if submit_into.is_some() && !matches!(&proposal.verb, Verb::PressKey { keys } if is_return(keys)) {
+    if submit_into.is_some() && !matches!(verb, Some(Verb::PressKey { keys }) if is_return(keys)) {
         return None;
     }
-    if arm && !matches!(&proposal.verb, Verb::ReplaceField { .. } | Verb::TypeText { target: None, .. } | Verb::Click { .. })
-        && !matches!(&proposal.verb, Verb::PressKey { keys } if submits(keys).is_none())
+    if arm && !matches!(verb, Some(Verb::ReplaceField { .. } | Verb::TypeText { target: None, .. } | Verb::Click { .. }))
+        && !matches!(verb, Some(Verb::PressKey { keys }) if submits(keys).is_none())
     {
         return None;
     }
@@ -2707,7 +2728,7 @@ async fn confirm_and_act(
         }
         // A timeout or takeover after dispatch must not make a single edit
         // replayable via Continue, even if we never get its receipt.
-        if core.goal.as_ref().is_some_and(|goal| goal.field.is_some() || goal.cursor_only() || goal.selection_only()) {
+        if verb.is_none() || core.goal.as_ref().is_some_and(|goal| goal.field.is_some() || goal.cursor_only() || goal.selection_only()) {
             core.goal = None;
         }
         core.acting = true;
@@ -2734,7 +2755,7 @@ async fn confirm_and_act(
         run.alive(gen)?;
         let bundle = run.core.lock().unwrap().target_bundle.clone();
         let caps = (run.deps.caps)();
-        let verified = matches!(proposal.verb, Verb::ReplaceField { .. } | Verb::Click { .. })
+        let verified = matches!(verb, Some(Verb::ReplaceField { .. } | Verb::Click { .. }))
             && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
             && page.ok().and_then(|p| SearchOrigin::read(&p,&origin.site,bundle)).as_ref() == Some(origin);
         if !verified {
@@ -2749,7 +2770,7 @@ async fn confirm_and_act(
         let page = run.rpc.page().await;
         run.alive(gen)?;
         let caps = (run.deps.caps)();
-        let verified = matches!(proposal.verb, Verb::Click { .. })
+        let verified = matches!(verb, Some(Verb::Click { .. }))
             && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
             && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
             && page.ok().filter(|p| p["loaded"] == true
@@ -2774,7 +2795,7 @@ async fn confirm_and_act(
         run.alive(gen)?;
         let caps = (run.deps.caps)();
         let baseline = page.ok().as_ref().and_then(page_revision).filter(|_| {
-            matches!(&proposal.verb, Verb::PressKey { keys } if keys == "cmd+leftbracket")
+            matches!(verb, Some(Verb::PressKey { keys }) if keys == "cmd+leftbracket")
                 && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
                 && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
         });
@@ -2809,13 +2830,15 @@ async fn confirm_and_act(
         // No await or logging between the last generation/frame checks and enqueue.
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None; }
-        let frame = match refreshed {
-            Some(proof) if proof.matches(view, &proposal.verb, value) && !arm && submit_into.is_none() => {
-                let current = run.rpc.frame();
-                if current.0 == frame_before.0 { current } else { frame_before }
-            }
-            _ => frame_before,
+        let rechecked = match (refreshed,verb) {
+            (None,None) => true, // the two matching observations in document::Ready
+            (Some(proof),Some(action)) => proof.matches(view,action,value) && !arm && submit_into.is_none(),
+            _ => false,
         };
+        let frame = if rechecked {
+            let current = run.rpc.frame();
+            if current.0 == frame_before.0 { current } else { frame_before }
+        } else { frame_before };
         let queued = run.rpc.act_start(slot, frame, binding, wire, value, submit_into, arm);
         if queued.is_ok() { core.spend_pending(); }
         queued
@@ -2836,8 +2859,7 @@ async fn confirm_and_act(
             return None;
         }
     };
-    let verb = verb_name(&proposal.verb);
-    run.deps.activity.log("act_sent", json!({"verb":verb}));
+    run.deps.activity.log("act_sent", json!({"verb":verb.map(verb_name).unwrap_or("document")}));
     let result = DriverRpc::wait(pending).await;
     let receipt = match &result {
         Ok(v) => serde_json::from_value::<Receipt>(v.clone())
@@ -2851,7 +2873,7 @@ async fn confirm_and_act(
         (Err(e), None) => json!({"code":rpc_code(e)}),
     });
     if let Some(r) = &receipt {
-        let detail = verdict_detail(&proposal.verb, r);
+        let detail = verb.and_then(|v| verdict_detail(v,r));
         run.deps.activity.log("verdict", json!({"status":format!("{:?}",r.status).to_lowercase(),"effects":r.effects,"detail":detail}));
     }
     {

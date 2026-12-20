@@ -47,6 +47,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
   var projection: ((UInt64) -> [String: Any])?
   var exactField: String?
+  func documentReady(_ operation: LiveDocumentOperation, view: UInt64) -> Bool { exactField != nil }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
     guard let exactField else { return nil }
     return (exactField, ["view": view, "image": NSNull(), "withheld": NSNull()])
@@ -1431,6 +1432,53 @@ final class LiveSessionTests: XCTestCase {
       if mode=="return" { p=["verb":"press_key","view":view,"keys":"return"] }
       _ = act(p,value:mode=="return" ? nil : (mode=="empty" ? "" : "new"),view:view,arm:mode=="arm")
       XCTAssertEqual(backend.delivered.count,mode=="ok" ? 1 : 0,mode)
+    }
+  }
+
+  func testDocumentActRequiresTheSameOperationFromDraftThroughApproval() {
+    for mode in ["ok","noField","changed","injected","other","noApproval","arm","stale","takeover","replay",
+      "autopilot","revoked","wrongIntent"] {
+      setUp()
+      call("driver/fence", ["open":false,"planning_generation":1])
+      call("driver/target")
+      if mode != "noField" { backend.exactField = "e2" }
+      let op = ["kind":"replace","find":"Lunch","text":"Café"]
+      var other = op
+      other["text"] = "Cafe\u{301}"
+      var read: [String:Any] = ["view":1,"detail":"ax","planning_generation":1,
+        "native_action":"document","document":op]
+      let draft = result(call("driver/observe",read))
+      if mode == "noField" { XCTAssertTrue(draft.isEmpty); continue }
+      guard draft["native_ref"] as? String == "e2" else { XCTFail("No draft"); return }
+      XCTAssertEqual(Set(draft.keys),Set(["view","native_ref","native_kind"]))
+      read["native_from"] = 1
+      read["view"] = 2
+      if mode == "changed" { read["document"] = other }
+      let fresh = result(call("driver/observe",read))
+      if mode == "changed" { XCTAssertTrue(fresh.isEmpty); continue }
+      XCTAssertEqual(fresh["view"] as? UInt64,2)
+      let automatic = mode == "autopilot" || mode == "revoked"
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1,"autopilot":automatic])
+      if mode == "revoked" {
+        call("driver/fence",["open":false,"planning_generation":1])
+        call("driver/fence",["open":true,"planning_generation":1])
+      }
+      if mode != "noApproval" && !automatic { approve(action1) }
+      if mode == "stale" { backend.captureContinuity = 10 }
+      if mode == "takeover" {
+        backend.duringRevalidation = { [unowned self] in
+          self.live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:500,y:500)))
+        }
+      }
+      var actWire: [String:Any] = ["view":2,"verb":"document","operation":mode == "other" ? other : op]
+      if mode == "injected" { actWire["keys"] = "return" }
+      _ = act(actWire,intent:mode == "wrongIntent" ? 2 : 1,view:2,arm:mode == "arm")
+      if mode == "replay" {
+        call("driver/fence",["open":true,"planning_generation":1])
+        approve(action1)
+        _ = act(actWire,view:2)
+      }
+      XCTAssertEqual(backend.delivered.count,["ok","autopilot","replay"].contains(mode) ? 1 : 0,mode)
     }
   }
 

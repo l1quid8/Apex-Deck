@@ -1402,6 +1402,85 @@ mod live {
         assert!(!methods.iter().any(|m| m == "driver/act"));
     }
 
+    #[tokio::test]
+    async fn document_commands_require_two_equivalent_reads_and_one_native_act() {
+        for (request, operation) in [
+            ("Add “Next topic” on a new line below.", json!({"kind":"new_line","text":"Next topic"})),
+            ("Replace “Tuesday” with “Friday”.", json!({"kind":"replace","find":"Tuesday","text":"Friday"})),
+            ("Find “résumé” and select its second occurrence.", json!({"kind":"select","find":"résumé","ordinal":2})),
+        ] {
+            for mode in ["ok", "ref", "extra", "fallback", "uncertain", "missing"] {
+                let d = decider(|_,r| Ok(finish(view_of(r))), false);
+                let helper: Arc<Reply> = Arc::new(move |m,p| {
+                    if m == "driver/observe" && p["native_action"] == "document" && mode != "fallback" {
+                        let mut read = json!({"native_kind":"document","native_ref":"e2","view":p["view"]});
+                        if p["view"] == 2 {
+                            if mode == "ref" { read["native_ref"] = json!("e1"); }
+                            if mode == "extra" { read["value"] = json!("test"); }
+                            if mode == "missing" { return Some(json!({})); }
+                        }
+                        return Some(read);
+                    }
+                    let mut reply = default_reply(m,p)?;
+                    if m == "driver/act" { reply["detail"] = json!("changed"); }
+                    if m == "driver/act" && mode == "uncertain" { reply["status"] = json!("uncertain"); }
+                    Some(reply)
+                });
+                let mut r = rig(d.clone(), Level::Supervised, true, helper, with_vision(true)).await;
+                r.autopilot.store(true, Ordering::SeqCst);
+                goal(&mut r.app, request).await;
+                r.app.goal_over().await;
+                let deliver = matches!(mode, "ok" | "uncertain");
+                assert_eq!(d.calls.load(Ordering::SeqCst), 0, "{request} {mode}");
+                assert_eq!(r.count("driver/act"), usize::from(deliver), "{mode}");
+                assert_eq!(r.count("driver/observe"), if mode == "fallback" { 1 } else { 2 });
+                let log = r.log.lock().unwrap();
+                for (_,p) in log.iter().filter(|(method,_)| method == "driver/observe") {
+                    assert_eq!(p["detail"], "ax");
+                    assert_eq!(p["document"], operation);
+                    if p["view"] == 2 { assert_eq!(p["native_from"], 1); }
+                }
+                for (_,p) in log.iter().filter(|(method,_)| method == "driver/act") {
+                    assert_eq!(p["proposal"], json!({"verb":"document","view":2,"operation":operation}));
+                    assert_eq!(p["binding"]["view"], 2);
+                    assert_eq!(p["session"],r.app.session);
+                    assert_eq!(p.as_object().unwrap().len(), 3);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_document_is_never_edited_on_decline_revocation_or_spent_budget() {
+        for mode in ["declined","revoked","budget","ok","preview"] {
+            let d = decider(click_then_finish, false);
+            let helper: Arc<Reply> = Arc::new(|m,p| {
+                if m == "driver/observe" && p["native_action"] == "document" {
+                    return Some(json!({"native_kind":"document","native_ref":"e2","view":p["view"]}));
+                }
+                let mut answer = default_reply(m,p)?;
+                if m == "driver/act" { answer["detail"] = json!("changed"); }
+                Some(answer)
+            });
+            let level = if mode == "preview" { Level::Preview } else { Level::Supervised };
+            let mut r = rig(d.clone(),level,true,helper, |_| {}).await;
+            if mode == "budget" { r.core.lock().unwrap().effects = u32::MAX; }
+            goal(&mut r.app,"Replace “oak” with “pine”.").await;
+            if !matches!(mode,"budget"|"preview") {
+                let cue = r.app.until(is_confirm).await.pop().unwrap();
+                assert_eq!(r.count("driver/act"),0);
+                if mode == "revoked" { r.supervised.store(false,Ordering::SeqCst); }
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":cue["action_id"],"approved":mode!="declined"}}));
+            }
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0);
+            assert_eq!(r.count("driver/act"),usize::from(mode=="ok"),"{mode}");
+            let core = r.core.lock().unwrap();
+            assert!(core.goal.is_none() && !core.acting);
+        }
+    }
+
     fn exact_edit_helper(fault: &'static str) -> Arc<Reply> {
         Arc::new(move |m, p| {
             if m != "driver/observe" || p.get("native_action").is_none() {
