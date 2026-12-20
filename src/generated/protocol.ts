@@ -996,11 +996,13 @@ export type RunnerLimits = {
 
 export type RunnerPhase = "running" | "scheduled" | "waiting" | "paused" | "completed" | "ended";
 
-export type RunnerReason = "human" | "approval" | "question" | "blocked" | "stuck" | "limit" | "provider_usage" | "provider_error" | "recovery" | "configuration" | "storage" | "completed" | "none" | "check_in";
+export type RunnerReason = "human" | "approval" | "question" | "blocked" | "stuck" | "limit" | "provider_usage" | "provider_error" | "recovery" | "configuration" | "storage" | "completed" | "none";
 
 export type RunnerSnapshot = {
   accounted?: Array<string>;
   changedPaths?: Array<string>;
+  /** Automatic check-ins so far, so each thread line reads differently. */
+  checkInCount?: number;
   checkResults?: Array<RunnerCheckResult>;
   checker?: string | null;
   checkpoint?: RunnerCheckpoint | null;
