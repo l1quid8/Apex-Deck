@@ -1002,3 +1002,127 @@ test("createLiveVoiceController serializes overlapping screen-share starts and c
   assert.equal(pickedTracks[2].stops, 1);
   assert.ok(replaceCount >= 3);
 });
+
+test("createLiveVoiceController stops pending/queued captures synchronously during unresolved replaceTrack and isolates queues per call", async () => {
+  const scope1 = { hostId: "h-stall", roomId: "r-stall", participantId: "first" };
+  const scope2 = { hostId: "h-stall", roomId: "r-stall", participantId: "second" };
+  const makeTrack = () => {
+    const t = { kind: "video", stops: 0, stop() { t.stops++; }, addEventListener() {}, removeEventListener() {} };
+    return t;
+  };
+  const makeStream = (track) => ({ getVideoTracks: () => [track], getAudioTracks: () => [], getTracks: () => [track] });
+  const mic = { kind: "audio", enabled: true, stop() {} };
+
+  const pickedTracks = [];
+  let stallNext = true;
+  let enteredFirst;
+  let releaseFirst;
+  const firstEntered = new Promise((r) => { enteredFirst = r; });
+  const firstGate = new Promise((r) => { releaseFirst = r; });
+  const secondAttached = [];
+
+  const ctrl = createLiveVoiceController({
+    candidates: [],
+    bridge: () => ({ subscribe: () => () => {}, submit: async (t) => ({ requestId: t.requestId }), cancel: async () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({ sdp: "v=0\r\n", model: "gpt-live-1.2", voice: "verse", delegation: { type: "client" } }),
+    focus() {},
+    shareScreenOnStart: false,
+    getUserMedia: async () => ({ getAudioTracks: () => [mic], getVideoTracks: () => [], getTracks: () => [mic] }),
+    createAudio: () => ({ autoplay: false, pause() {}, play: async () => {}, srcObject: null }),
+    selectScreen: async () => {
+      const track = makeTrack();
+      pickedTracks.push(track);
+      return makeStream(track);
+    },
+    connect: async (_deps, scope) => ({
+      send() {},
+      close() {},
+      setMuted() {},
+      async setScreenTrack(track) {
+        if (scope.participantId === "first" && stallNext && track) {
+          stallNext = false;
+          enteredFirst();
+          await firstGate;
+          return;
+        }
+        if (scope.participantId === "second") {
+          secondAttached.push(track);
+        }
+      },
+    }),
+  });
+
+  // 1) Stalled replaceTrack on first call -> end() stops track immediately before settling.
+  await ctrl.start(scope1);
+  const firstShare = ctrl.startScreenShare();
+  await firstEntered;
+  assert.equal(pickedTracks[0].stops, 0);
+
+  await ctrl.end("hangup");
+  assert.equal(ctrl.getState().status, "off");
+  assert.equal(ctrl.getState().screenSharing, false);
+  assert.equal(pickedTracks[0].stops, 1);
+
+  // 2) Second call gets a separate replacement queue and completes immediately while first is still stalled.
+  await ctrl.start(scope2);
+  assert.equal(await ctrl.startScreenShare(), true);
+  assert.equal(ctrl.getState().screenSharing, true);
+  assert.equal(secondAttached.at(-1), pickedTracks[1]);
+
+  // 3) Settling the first call's stalled replaceTrack does not double-stop or affect the second call.
+  releaseFirst();
+  assert.equal(await firstShare, false);
+  assert.equal(pickedTracks[0].stops, 1);
+  assert.equal(pickedTracks[1].stops, 0);
+  assert.equal(ctrl.getState().screenSharing, true);
+
+  // 4) Stop + queued track during an unresolved replaceTrack stops both synchronously.
+  const scope3 = { hostId: "h-stall", roomId: "r-stall", participantId: "third" };
+  let enteredThird;
+  let releaseThird;
+  const thirdEntered = new Promise((r) => { enteredThird = r; });
+  const thirdGate = new Promise((r) => { releaseThird = r; });
+  const ctrl2 = createLiveVoiceController({
+    candidates: [],
+    bridge: () => ({ subscribe: () => () => {}, submit: async (t) => ({ requestId: t.requestId }), cancel: async () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({ sdp: "v=0\r\n", model: "gpt-live-1.2", voice: "verse", delegation: { type: "client" } }),
+    focus() {},
+    shareScreenOnStart: false,
+    getUserMedia: async () => ({ getAudioTracks: () => [mic], getVideoTracks: () => [], getTracks: () => [mic] }),
+    createAudio: () => ({ autoplay: false, pause() {}, play: async () => {}, srcObject: null }),
+    connect: async () => ({
+      send() {},
+      close() {},
+      setMuted() {},
+      async setScreenTrack(track) {
+        if (track) {
+          enteredThird();
+          await thirdGate;
+        }
+      },
+    }),
+  });
+
+  const tA = makeTrack();
+  const tB = makeTrack();
+  await ctrl2.start(scope3);
+  const opA = ctrl2.setScreenStream(makeStream(tA));
+  await thirdEntered;
+  const opB = ctrl2.setScreenStream(makeStream(tB));
+  const stopOp = ctrl2.stopScreenShare();
+
+  // Both in-flight and queued captures are stopped synchronously before thirdGate resolves.
+  assert.equal(tA.stops, 1);
+  assert.equal(tB.stops, 1);
+  assert.equal(ctrl2.getState().screenSharing, false);
+
+  releaseThird();
+  await Promise.all([opA, opB, stopOp]);
+  assert.equal(tA.stops, 1);
+  assert.equal(tB.stops, 1);
+
+  await ctrl.end("cleanup");
+  await ctrl2.end("cleanup");
+});

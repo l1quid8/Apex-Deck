@@ -63,13 +63,67 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
   let screenEndedHandler: (() => void) | undefined;
   let screenStartBusy = false;
   let screenOpGen = 0;
-  let screenReplaceChain: Promise<void> = Promise.resolve();
+  type ScreenSession = {
+    gen: number;
+    chain: Promise<void>;
+    pending: Set<MediaStream>;
+    active: MediaStream | undefined;
+  };
+  let screenSession: ScreenSession | undefined;
   let startedAt: number | undefined;
   let abortController: AbortController | undefined;
 
   const set = (patch: Partial<VoiceState>) => {
     state = { ...state, ...patch };
     listeners.forEach((fn) => fn());
+  };
+
+  const ensureScreenSession = (gen = callGen): ScreenSession => {
+    if (!screenSession || screenSession.gen !== gen) {
+      screenSession = { gen, chain: Promise.resolve(), pending: new Set(), active: undefined };
+    }
+    return screenSession;
+  };
+
+  const trackScreenStream = (session: ScreenSession, stream: MediaStream | null | undefined) => {
+    if (!stream || stream === session.active) return;
+    session.pending.add(stream);
+  };
+
+  const stopOwnedScreenStream = (session: ScreenSession, stream: MediaStream | null | undefined) => {
+    if (!stream) return;
+    const wasPending = session.pending.delete(stream);
+    let wasActive = false;
+    if (session.active === stream) {
+      session.active = undefined;
+      wasActive = true;
+      if (screenSession === session) {
+        detachScreenEnded();
+      }
+      if (screenStream === stream) {
+        screenStream = undefined;
+      }
+    }
+    if (wasPending || wasActive) {
+      stopStreamTracks(stream);
+    }
+  };
+
+  const stopAllScreenStreams = (session: ScreenSession) => {
+    detachScreenEnded();
+    const toStop = new Set<MediaStream>(session.pending);
+    if (session.active) toStop.add(session.active);
+    if (screenStream && (!screenSession || screenSession === session)) {
+      toStop.add(screenStream);
+    }
+    session.pending.clear();
+    session.active = undefined;
+    if (screenSession === session) {
+      screenStream = undefined;
+    }
+    for (const s of toStop) {
+      stopStreamTracks(s);
+    }
   };
 
   const detachScreenEnded = () => {
@@ -83,20 +137,29 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
   };
 
   const setScreenStream = (nextStream: MediaStream | null, expectedOpGen?: number) => {
+    const gen = callGen;
+    const opGen = expectedOpGen ?? screenOpGen;
+    const session = ensureScreenSession(gen);
+    const nextTrack = nextStream?.getVideoTracks()[0] ?? null;
+    const nextValid = nextTrack && nextStream ? nextStream : undefined;
+    if (nextValid) {
+      trackScreenStream(session, nextValid);
+    }
+
     const run = async () => {
-      const gen = callGen;
-      const isStale = () => gen !== callGen || (expectedOpGen !== undefined && expectedOpGen !== screenOpGen);
+      const isStale = () =>
+        gen !== callGen ||
+        screenSession !== session ||
+        opGen !== screenOpGen;
       if (isStale()) {
-        if (nextStream && nextStream !== screenStream) {
-          stopStreamTracks(nextStream);
+        if (nextValid) {
+          stopOwnedScreenStream(session, nextValid);
         }
         return;
       }
 
-      const prev = screenStream;
+      const prev = session.active;
       const prevTrack = prev?.getVideoTracks()[0] ?? null;
-      const nextTrack = nextStream?.getVideoTracks()[0] ?? null;
-      const nextValid = nextTrack && nextStream ? nextStream : undefined;
       let replaced = false;
 
       try {
@@ -105,43 +168,44 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
       } catch (err) {
         if (nextValid && nextValid !== prev) {
           // Start/switch failed: stop the failed new capture and restore previous share if still on this call.
-          stopStreamTracks(nextValid);
+          stopOwnedScreenStream(session, nextValid);
           if (!isStale()) {
+            session.active = prev;
             screenStream = prev;
             attachInitialScreenEnded(prevTrack, gen);
             set({ screenSharing: Boolean(prevTrack) });
           } else {
-            detachScreenEnded();
-            stopStreamTracks(prev);
-            if (screenStream === prev) screenStream = undefined;
+            stopOwnedScreenStream(session, prev);
           }
         } else {
           // Stop (nextStream === null) failed: still stop the displaced tracks so capture never leaks.
-          detachScreenEnded();
-          stopStreamTracks(prev);
-          if (screenStream === prev) screenStream = undefined;
-          if (gen === callGen) {
+          stopOwnedScreenStream(session, prev);
+          if (gen === callGen && screenSession === session) {
             set({ screenSharing: false });
           }
         }
         throw err;
       } finally {
         if (replaced && prev && prev !== nextValid) {
-          stopStreamTracks(prev);
+          stopOwnedScreenStream(session, prev);
         }
       }
 
       if (isStale()) {
-        if (nextValid) stopStreamTracks(nextValid);
+        if (nextValid) stopOwnedScreenStream(session, nextValid);
         return;
       }
+      if (nextValid) {
+        session.pending.delete(nextValid);
+      }
+      session.active = nextValid;
       screenStream = nextValid;
       attachInitialScreenEnded(nextTrack, gen);
       set({ screenSharing: Boolean(nextTrack) });
     };
 
-    const op = screenReplaceChain.then(run, run);
-    screenReplaceChain = op.catch(() => {});
+    const op = session.chain.then(run, run);
+    session.chain = op.catch(() => {});
     return op;
   };
 
@@ -158,7 +222,6 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
   };
 
   const cleanupMedia = () => {
-    detachScreenEnded();
     try { remoteAudio?.pause(); } catch {}
     if (remoteAudio) {
       try { (remoteAudio as { srcObject?: unknown }).srcObject = null; } catch {}
@@ -166,8 +229,15 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
     remoteAudio = undefined;
     stopStreamTracks(localStream);
     localStream = undefined;
-    stopStreamTracks(screenStream);
-    screenStream = undefined;
+    const endingSession = screenSession;
+    screenSession = undefined;
+    if (endingSession) {
+      stopAllScreenStreams(endingSession);
+    } else {
+      detachScreenEnded();
+      stopStreamTracks(screenStream);
+      screenStream = undefined;
+    }
   };
 
   const end = async (reason = "ended by user") => {
@@ -210,6 +280,7 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
     const callScope = nextScope;
     callId = thisCallId;
     scope = nextScope;
+    const session = ensureScreenSession(gen);
     startedAt = Date.now();
     set({ status: "warming", scope: nextScope, startedAt, muted: false, screenSharing: false, error: undefined });
 
@@ -252,11 +323,13 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
         }
         const initialTrack = pickedScreen?.getVideoTracks()[0] ?? null;
         if (initialTrack && pickedScreen) {
+          session.active = pickedScreen;
           screenStream = pickedScreen;
           attachInitialScreenEnded(initialTrack, gen);
         } else {
           stopStreamTracks(pickedScreen);
           pickedScreen = null;
+          session.active = undefined;
           screenStream = undefined;
         }
       }
@@ -402,6 +475,8 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
         stopStreamTracks(picked);
         return false;
       }
+      const session = ensureScreenSession(gen);
+      trackScreenStream(session, picked);
       await setScreenStream(picked, opGen);
       return gen === callGen && opGen === screenOpGen && Boolean(screenStream?.getVideoTracks()[0]);
     } finally {
@@ -417,8 +492,15 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
   const stopScreenShare = async (): Promise<void> => {
     screenOpGen++; // invalidate any pending startScreenShare
     screenStartBusy = false;
-    if (state.screenSharingStarting) {
-      set({ screenSharingStarting: false });
+    if (screenSession) {
+      stopAllScreenStreams(screenSession);
+    } else if (screenStream) {
+      detachScreenEnded();
+      stopStreamTracks(screenStream);
+      screenStream = undefined;
+    }
+    if (state.screenSharing || state.screenSharingStarting) {
+      set({ screenSharing: false, screenSharingStarting: false });
     }
     await setScreenStream(null);
   };
