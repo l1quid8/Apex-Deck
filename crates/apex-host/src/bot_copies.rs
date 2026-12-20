@@ -76,7 +76,9 @@ struct TempIndexGuard(PathBuf);
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(self.0.with_extension("lock"));
+        let mut lock = self.0.as_os_str().to_owned();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(lock);
     }
 }
 
@@ -212,11 +214,14 @@ pub(crate) fn untracked_args(root: &Path) -> Vec<&'static str> {
 // occupy a few MB on disk while Git has to read tens of GB of logical bytes.
 fn stage_copy(data: &Path, root: &Path, index: &Path) -> Result<(), String> {
     let env = [("GIT_INDEX_FILE", index.as_os_str())];
+    // run_git translates the index for its own calls. Direct commands must
+    // use the same spelling, including Windows verbatim paths.
+    let git_index = crate::assistant_git::external_path(index);
     let mut total = 0_u64;
     let mut additions = Vec::new();
     for tracked in [true, false] {
         let mut cmd = crate::project_process::git_command(data, root)?;
-        cmd.env("GIT_INDEX_FILE", crate::assistant_git::external_path(index).as_os_str());
+        cmd.env("GIT_INDEX_FILE", git_index.as_os_str());
         if tracked {
             cmd.args(["ls-files", "-z", "--cached"]);
         } else {
@@ -231,15 +236,25 @@ fn stage_copy(data: &Path, root: &Path, index: &Path) -> Result<(), String> {
             let path = Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(raw));
             #[cfg(not(unix))]
             let path = Path::new(std::str::from_utf8(raw).map_err(|_| "Invalid Git path")?);
+            if SHARED_SHORTCUT_PATHS.iter().any(|shared| path.starts_with(shared)) {
+                continue;
+            }
             let meta = match std::fs::symlink_metadata(root.join(path)) {
                 Ok(meta) => meta,
-                Err(e) if tracked && matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+                // A build can remove a temporary file mid-scan. Tracked
+                // deletions are still picked up by add -u below.
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
                 Err(e) => return Err(format!("Cannot inspect {}: {e}", path.display())),
             };
             if meta.is_file() {
                 total = total.saturating_add(meta.len());
                 if meta.len() > MAX_COPY_FILE as u64 || total > MAX_COPY_TOTAL {
-                    return Err(format!("Agent copy too large at {} (100 MiB per file, 2 GiB total). Move large assets outside the checkout or ignore untracked build output and retry.", path.display()));
+                    let help = if tracked {
+                        "Tracked files count toward this limit. Use a smaller checkout or work in the original folder."
+                    } else {
+                        "Move large assets outside the checkout or ignore untracked build output and retry."
+                    };
+                    return Err(format!("Agent copy too large at {} (100 MiB per file, 2 GiB total). {help}", path.display()));
                 }
             }
             if !tracked {
@@ -257,8 +272,8 @@ fn stage_copy(data: &Path, root: &Path, index: &Path) -> Result<(), String> {
     if !additions.is_empty() {
         let mut cmd = crate::project_process::git_command(data, root)?;
         if root.starts_with(data) || is_copy_work_path(root) { cmd.writable(root); }
-        cmd.env("GIT_INDEX_FILE", crate::assistant_git::external_path(index).as_os_str())
-            .args(["update-index", "--add", "--replace", "-z", "--stdin"]).input(&additions);
+        cmd.env("GIT_INDEX_FILE", git_index.as_os_str())
+            .args(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"]).input(&additions);
         let out = bounded_git(&mut cmd, "update-index", 64 << 10)?;
         if !out.status.success() {
             return Err(format!("Could not stage agent copy: {}", String::from_utf8_lossy(&out.stderr)));
@@ -1816,6 +1831,14 @@ mod tests {
         assert!(err.contains("huge.bin") && err.contains("ignore"), "{err}");
         assert!(!fs::read_dir(root.join(".git")).unwrap().flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with("apex-copy-index-")));
+    }
+
+    #[test]
+    fn tracked_oversized_edit_is_reported_instead_of_ignored() {
+        let (_tmp, root, data) = init_repo("large-edit");
+        fs::File::create(root.join("seed.txt")).unwrap().set_len(101 * 1024 * 1024).unwrap();
+        let err = snapshot_tree(&data, &root).unwrap_err();
+        assert!(err.contains("seed.txt") && err.contains("Tracked files"), "{err}");
     }
 
     #[test]
