@@ -110,6 +110,7 @@ export interface ItemMeta {
   routing: string;
   parts: WireParts;
   servers: string[];
+  skills?: string[];
 }
 export interface ParticipantMessage extends QueuedMessage {
   to: string[];
@@ -117,12 +118,13 @@ export interface ParticipantMessage extends QueuedMessage {
   resumedRecipients?: true;
   hostMessageId?: string;
   hostWireText?: string;
-  hostOptions?: { keepDefault?: boolean; interactiveAnswers?: boolean };
+  hostOptions?: { keepDefault?: boolean; interactiveAnswers?: boolean; skills?: string[] };
   failed?: boolean;
   oneOff?: true;
   routing?: string;
   parts?: WireParts;
   servers?: string[];
+  skills?: string[];
   refused?: string;
   failure?: string;
   unmade?: Admission;
@@ -140,6 +142,7 @@ export interface Admission {
   kind: TurnKind;
   routing: string;
   servers?: string[];
+  skills?: string[];
   to: string[] | null;
   label: string;
   keep: boolean;
@@ -211,6 +214,7 @@ export class ParticipantQueues {
     voice?: { requestId: string; canceled?: () => boolean },
     oneOff?: true,
     parts?: WireParts,
+    skills?: string[],
   ) => Promise<void>;
   private stop: (id?: string) => Promise<void>;
   private changed: (items: ParticipantMessage[]) => void;
@@ -230,6 +234,7 @@ export class ParticipantQueues {
       voice?: { requestId: string; canceled?: () => boolean },
       oneOff?: true,
       parts?: WireParts,
+      skills?: string[],
     ) => Promise<void>,
     stop: (id?: string) => Promise<void>,
     changed: (items: ParticipantMessage[]) => void,
@@ -438,6 +443,7 @@ export class ParticipantQueues {
       kind: "message",
       routing: meta?.routing ?? text,
       servers: meta?.servers,
+      skills: meta?.skills,
       to,
       label: meta?.parts.typed ?? text,
       keep: false,
@@ -453,6 +459,7 @@ export class ParticipantQueues {
       to: a.to ? [...a.to] : [],
       routing: a.routing,
       servers: a.servers,
+      ...(a.skills?.length ? { skills: [...a.skills] } : {}),
       unmade: a,
       ...(a.to ? { pinned: true, oneOff: true as const } : {}),
     };
@@ -993,6 +1000,7 @@ export class ParticipantQueues {
             item.voice,
             item.oneOff,
             item.parts,
+            item.skills ?? item.hostOptions?.skills,
           );
           this.setState(id, "posted");
           if (wholeRoom(item.kind)) {

@@ -98,6 +98,7 @@ pub mod runner;
 pub mod folder_trust;
 pub mod project_process;
 pub mod tool_inventory;
+pub mod skills;
 pub mod usage;
 pub mod finance;
 

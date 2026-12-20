@@ -21,6 +21,7 @@ interface Props {
   draft: string; onDraft(text: string): void; onClose(): void;
   onOpenChat(id: string): void;
   onOpenWork(source: ChatEntry, id: string, work?: ChatEntry): void;
+  onManageSkills?: () => void;
 }
 
 /** A chat's host chrome only. Transcript, actions, chips and composer are the real thread screen. */
@@ -55,10 +56,10 @@ export function TalkOnlyChat(props: Props) {
       return snapshot ? {snapshot,active:[],approvals:[]} : null;
     },
     remember:(state:RoomState)=>{ setBots(state.snapshot.participants); live.current.chats.remember(live.current.row,state.snapshot); },
-    send:text=>live.current.chats.send(live.current.row,text),
+    send:(text,skills)=>live.current.chats.send(live.current.row,text,skills),
     profile:id=>live.current.row.profiles[id] ?? live.current.profiles.find(p=>p.id===id)?.id,
   }) : null, [raw,key]);
-  const send = (text:string) => { live.current.chats.send(live.current.row,text); };
+  const send = (text:string, skills?: string[]) => { live.current.chats.send(live.current.row,text,skills); };
   const addBot = () => act(chats.profiles(row.hostId).then(list=>setAdding(list.filter(p=>p.ok && !bots.some(bot=>row.profiles[bot.id]===p.profile.id)))));
   const command = (action:ThreadMenuRequest) => setRequest({id:crypto.randomUUID(),action});
   const fork = async (title:string,upto:number | null) => {
@@ -117,7 +118,7 @@ export function TalkOnlyChat(props: Props) {
     {adding && <div className="desktop-chat-banner">{adding.length ? adding.map(item=><button key={item.profile.id} onClick={()=>{setAdding(null);act(chats.addBot(row,item.profile.id));}}>{item.profile.display_name}</button>) : 'No other saved agents on this machine.'}<button className="ghost" onClick={()=>setAdding(null)}>Cancel</button></div>}
     {problem && <p className="chat-problem" role="status">{problem}</p>}
     <div className="pane-body">{backend ? <ChatPane key={key} talkOnly attach pane={{id:row.id,kind:'chat',workspaceId:'',title:row.title}} cwd="" backend={backend}
-      chatDraft={props.draft} onChatDraft={props.onDraft} onChatSend={send} chatBlocked={blocked} chatReadOnly={!!row.promotedTo || !!ticket || moving} onChatAddBot={online?addBot:undefined} chatDelivery={delivery} onChatParticipants={setBots}
+      chatDraft={props.draft} onChatDraft={props.onDraft} onChatSend={send} onManageSkills={props.onManageSkills} chatBlocked={blocked} chatReadOnly={!!row.promotedTo || !!ticket || moving} onChatAddBot={online?addBot:undefined} chatDelivery={delivery} onChatParticipants={setBots}
       agents={props.agents} profiles={props.profiles} onProfilesChange={props.onProfilesChange} disabledProviders={settings.disabledProviders} focused onActivity={()=>{}} onStatus={(_id,s)=>setStatus(s.text)}
       reveal={props.reveal} onRevealed={props.onRevealed} onFork={fork} menuRequest={request} onMenuDone={()=>setRequest(undefined)} onCopy={text=>act(deckClipboard.writeText(text))}
       chipParts={settings.botChips} confirmSteer={settings.confirmSteer} landingTexture={settings.landingTexture} codeRunButtons={false} /> : <p role="status">The chat's machine is unavailable.</p>}</div>

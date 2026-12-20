@@ -85,6 +85,8 @@ import { applyQuestionEvent, formView, questionOnly, restoreQuestions, type Offe
 import { withAttachments } from "../attachments";
 import { loadTldr, saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "../tldr";
 import { appendToolToken } from "../composerMenu";
+import { deckSkillCategory, getDeckSkill, MAX_MESSAGE_SKILLS, searchDeckSkills } from "../deckSkills";
+import "../deck-skills.css";
 import { threadHistoryTexts } from "../composerHistory";
 import { useComposerHistory } from "../useComposerHistory";
 import { chooseOutcome, pickerMatches, pickerRows, workInRows, type PickerRow } from "../destinations";
@@ -233,7 +235,7 @@ async function machineNewThread(backend: PhoneHost["backend"]): Promise<RoomOpti
 }
 
 type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
-type Draft = { text: string; files: ComposerAttachment[] };
+type Draft = { text: string; files: ComposerAttachment[]; skills?: string[] };
 /** A message on its way, as it was in the box: its text and files, and the quotes with their Send to. */
 type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean };
 type Pending = { id: string; workspaceId: string; agents?: string[] };
@@ -306,7 +308,7 @@ type Browse = {
   start?: boolean;
 };
 
-const emptyDraft = (): Draft => ({ text: "", files: [] });
+const emptyDraft = (): Draft => ({ text: "", files: [], skills: [] });
 const ALFRED_START_SCREEN_KEY = "apex-deck.phone.alfred-start-screen";
 
 const words = (error: unknown) => String(error).replace(/^Error: /, "");
@@ -759,6 +761,7 @@ export function PhoneApp() {
   const [query, setQuery] = useState("");
   const [tools, setTools] = useState<ToolServer[] | null>(null);
   const [toolQuery, setToolQuery] = useState("");
+  const [toolTab, setToolTab] = useState<"skills" | "servers">("skills");
   const [browse, setBrowse] = useState<Browse | null>(null);
   const [room, setRoom] = useState<Room | null>(null);
   /** Per thread: who was working when its machine dropped, with what they had written. Kept until each reply lands,
@@ -1888,8 +1891,9 @@ export function PhoneApp() {
     };
     const sharedWork = () => !voiceRoomsRef.current.panes.some(pane => pane.id === paneId && pane.assistantTaskId && pane.hostId === hostId);
     const sharedDelivery = () => sharedWork() && !!host()?.supports("participant_holds_v1");
-    const postMessage = async (text: string, to: string[], voice?: { requestId: string }, item?: ParticipantMessage) => {
+    const postMessage = async (text: string, to: string[], voice?: { requestId: string }, item?: ParticipantMessage, skills?: string[]) => {
       const key = `${queueKey(hostId, paneId)}\u0000${text}`;
+      const chosenSkills = skills ?? item?.skills ?? item?.hostOptions?.skills;
       try {
         const api = backend();
         if (!item?.hostWireText && attachedImages(text).length) {
@@ -1908,11 +1912,11 @@ export function PhoneApp() {
         }
         if (item?.hostMessageId) {
           item.hostWireText ??= text;
-          const reply = await api.call<{ state: string; recipients?: string[] }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions });
+          const reply = await api.call<{ state: string; recipients?: string[] }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions, ...(chosenSkills?.length ? { skills: chosenSkills } : {}) });
           queuedDrafts.current.delete(key);
           return reply;
         }
-        await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1);
+        await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills);
       } catch (error) {
         if (item?.hostWireText && error instanceof Error && error.message === LOST) throw error;
         if (voice) { phoneVoice.failed(hostId,paneId,to[0],voice.requestId,error); throw error; }
@@ -1930,10 +1934,10 @@ export function PhoneApp() {
         const sticky = own ? queuedSticky(text, own.participants, own.policy, queue.items) : null;
         return sticky ?? backend().roomTargets(paneId, text);
       },
-      async (text, to, kind, hops, voice) => {
+      async (text, to, kind, hops, voice, _oneOff, _parts, skills) => {
         // Retry asks the bot again on the chat as it is, posting nothing, as on the desktop.
         if (kind === "turn") { await backend().roomTurn(paneId, to, hops ?? null); return; }
-        await postMessage(text, to, voice);
+        await postMessage(text, to, voice, undefined, skills);
       },
       (id) => backend().roomStop(paneId, id),
       (items) => setQueued((all) => ({ ...all, [queueKey(hostId, paneId)]: { items, paused: [...queue.paused], lost: queue.connectionPaused } })),
@@ -2523,10 +2527,13 @@ export function PhoneApp() {
       // The room picks who answers, as on the desktop: whoever is @named, or whoever was named last.
       // A bot still working gets it once it finishes; until then it waits on the phone as "Queued".
       // This resolves once the machine has it, or once it is queued; until then the box keeps it.
+      const sentSkills = [...(draft.skills ?? [])];
       const key = `${queueKey(host.machine.id, sentPane.id)}\u0000${body}`;
       const entry: QueuedDraft = { draft, quotes: sentQuotes, inBox: true, imageWarning: imageNotice?.text };
       queuedDrafts.current.set(key, entry);
-      try { await queueFor(sentPane.id, host.machine.id).send(body); }
+      try {
+        await queueFor(sentPane.id, host.machine.id).send(body, "message", sentSkills.length ? { routing: body, parts: { typed: draft.text, paths, tldr: tldrOf(sentBox) }, servers: [], skills: sentSkills } : undefined);
+      }
       catch (error) { queuedDrafts.current.delete(key); throw error; }
       finally { entry.inBox = false; }
       // Refused: it never left the box, and the notice says so.
@@ -2534,7 +2541,7 @@ export function PhoneApp() {
       // Clear only what was sent; anything typed, attached or quoted while it was sending stays.
       setDrafts((all) => {
         const now = all[sentBox] ?? emptyDraft();
-        return { ...all, [sentBox]: { text: now.text === draft.text ? "" : now.text, files: now.files.filter((file) => !draft.files.includes(file)) } };
+        return { ...all, [sentBox]: { text: now.text === draft.text ? "" : now.text, files: now.files.filter((file) => !draft.files.includes(file)), skills: (now.skills ?? []).filter((skillId) => !sentSkills.includes(skillId)) } };
       });
       if (sentQuotes.length) setQuotes((all) => ({ ...all, [sentBox]: (all[sentBox] ?? []).filter((quote) => !sentQuotes.includes(quote)) }));
       setNotice("");
@@ -2684,6 +2691,7 @@ export function PhoneApp() {
     if (next !== "tools" || !openLink) return;
     setTools(null);
     setToolQuery("");
+    setToolTab("skills");
     const host = phoneHost(openLink.id);
     if (!openPane || !host || openLink.status !== "online") { setTools([]); return; }
     Promise.all((room?.participants ?? []).map((participant) => host.backend.listToolServers(openPane.id, participant.id).catch(() => [] as ToolServer[])))
@@ -3531,7 +3539,7 @@ export function PhoneApp() {
   } : undefined;
   /** Every message a chat sends, typed or not, goes through the phone's outbox to the machine the chat
    *  lives on now. Null when it can't be sent, with the reason shown. */
-  function enqueueChat(row: ChatEntry, body: string, targets: string[]): { chatId: string; messageId: string } | null {
+  function enqueueChat(row: ChatEntry, body: string, targets: string[], skills: string[] = []): { chatId: string; messageId: string } | null {
     // Everything except an empty box stops a send; the box is checked by Send itself.
     if (chatGate.reason) { setNotice(chatGate.reason); return null; }
     const route = chatRoute(delivery.snapshot(), row.hostId, row.id);
@@ -3540,7 +3548,7 @@ export function PhoneApp() {
     const chatId = route.chatId;
     if (!delivery.snapshot().chats[chatId]) { setNotice(`Open this chat once while ${chatMachine(row.hostId).name} is connected, then send.`); return null; }
     if (promoteHolds(readPromoteTickets(localStorage), row.hostId, row.id, row.promotedTo)) { setNotice(row.promotedTo ? "This chat moved to a Work thread. Carry on there." : "This chat is moving to a Work thread. Finish the move or start over, then send."); return null; }
-    try { return { chatId, messageId: delivery.enqueue(chatId, body, targets) }; } catch (error) { setNotice(words(error)); return null; }
+    try { return { chatId, messageId: delivery.enqueue(chatId, body, targets, skills) }; } catch (error) { setNotice(words(error)); return null; }
   }
   /** Send from a chat: the message goes into the phone's outbox first, so the box can clear and nothing is lost. */
   function sendChat(row: ChatEntry) {
@@ -3551,12 +3559,13 @@ export function PhoneApp() {
     const parsed = parseComposer(sent.text.trim());
     if ("command" in parsed) { setNotice(chatCommandRefusal(parsed.command)); return; }
     const sentQuotes = quotes[id] ?? [];
+    const sentSkills = [...(sent.skills ?? [])];
     const body = withTldr(outgoingText(postable(sent.text), sentQuotes, roomFor(row)?.participants ?? []), tldrOf(id));
-    const queued = enqueueChat(row, body, []);
+    const queued = enqueueChat(row, body, [], sentSkills);
     if (!queued) return;
     const { chatId, messageId } = queued;
     stick(true);
-    setDrafts((all) => ({ ...all, [id]: { text: (all[id]?.text ?? "") === sent.text ? "" : all[id]?.text ?? "", files: [] } }));
+    setDrafts((all) => ({ ...all, [id]: { text: (all[id]?.text ?? "") === sent.text ? "" : all[id]?.text ?? "", files: [], skills: (all[id]?.skills ?? []).filter((skillId) => !sentSkills.includes(skillId)) } }));
     if (sentQuotes.length) setQuotes((all) => ({ ...all, [id]: (all[id] ?? []).filter((quote) => !sentQuotes.includes(quote)) }));
     setNotice("");
     // Optimistically preview a local title while the host commits the instant
@@ -3805,6 +3814,7 @@ export function PhoneApp() {
             onAnswerGoBack={answerGoBack}
             onDraft={(text) => openKey && setDrafts((all) => { const now = all[openKey] ?? emptyDraft(); return { ...all, [openKey]: { ...now, text } }; })}
             onRemoveFile={(id) => openKey && setDrafts((all) => { const now = all[openKey] ?? emptyDraft(); return { ...all, [openKey]: { ...now, files: now.files.filter((file) => file.id !== id) } }; })}
+            onRemoveSkill={(skillId) => openKey && setDrafts((all) => { const now = all[openKey] ?? emptyDraft(); return { ...all, [openKey]: { ...now, skills: (now.skills ?? []).filter((item) => item !== skillId) } }; })}
             onSend={() => { void send(); }}
             onDecide={decide}
             pictures={{
@@ -4220,20 +4230,76 @@ export function PhoneApp() {
                 onProject={() => openSheet("project")}
               />
             )}
-            {sheet === "tools" && (tools === null
-              ? <p className="ph-sheet-text">Looking for tools on {openLink.name}…</p>
-              : tools.length === 0
-                ? <p className="ph-sheet-text">{openLink.status !== "online" ? downLine(openLink) : !openPane ? "Tools show once the thread has started." : `No tools on ${openLink.name} for this thread.`}</p>
-                : <>
-                  {tools.length > 8 && <input className="ph-search" type="search" placeholder="Search tools…" value={toolQuery} onChange={(event) => setToolQuery(event.target.value)} aria-label="Search tools" />}
-                  {toolSearch(toolRows(tools), toolQuery).length === 0 && <p className="ph-sheet-text">No tools match “{toolQuery.trim()}”.</p>}
-                  {toolSearch(toolRows(tools), toolQuery).map((tool) => (
-                  <button key={tool.token} type="button" className="ph-srow" aria-label={`${tool.name}${tool.source ? `, from ${tool.source}` : ""}. Adds !${tool.token}`} onClick={() => { if (openKey) setDraft(openKey, { ...draft, text: appendToolToken(draft.text, tool.token) }); setSheet(null); }}>
-                    <span className="ph-srow-icon"><Plug size={18} /></span>
-                    <span className="ph-grow"><strong>{tool.name}{tool.source && <span className="ph-tool-source">· {tool.source}</span>}</strong><small className="ph-tool-token">!{tool.token}</small></span>
+            {sheet === "tools" && (() => {
+              const selectedSkills = draft.skills ?? [];
+              const atCap = selectedSkills.length >= MAX_MESSAGE_SKILLS;
+              const toggleSkill = (skillId: string) => {
+                if (!openKey) return;
+                setDrafts((all) => {
+                  const now = all[openKey] ?? emptyDraft();
+                  const cur = now.skills ?? [];
+                  const next = cur.includes(skillId)
+                    ? cur.filter((item) => item !== skillId)
+                    : cur.length >= MAX_MESSAGE_SKILLS ? cur : [...cur, skillId];
+                  return { ...all, [openKey]: { ...now, skills: next } };
+                });
+              };
+              const clearSkills = () => {
+                if (!openKey) return;
+                setDrafts((all) => {
+                  const now = all[openKey] ?? emptyDraft();
+                  return { ...all, [openKey]: { ...now, skills: [] } };
+                });
+              };
+              const matchedSkills = searchDeckSkills(toolQuery);
+              return <>
+                <div className="ph-tools-tabs" role="tablist" aria-label="Tools sections">
+                  <button type="button" role="tab" aria-selected={toolTab === "skills"} className={`ph-tools-tab${toolTab === "skills" ? " active" : ""}`} onClick={() => { setToolTab("skills"); setToolQuery(""); }}>
+                    Skills{selectedSkills.length > 0 && <span className="tools-tab-count">{selectedSkills.length}</span>}
                   </button>
-                  ))}
-                </>)}
+                  <button type="button" role="tab" aria-selected={toolTab === "servers"} className={`ph-tools-tab${toolTab === "servers" ? " active" : ""}`} onClick={() => { setToolTab("servers"); setToolQuery(""); }}>
+                    Servers{tools && tools.length > 0 && <span className="tools-tab-count">{tools.length}</span>}
+                  </button>
+                </div>
+                {toolTab === "skills" ? <>
+                  <input className="ph-search" type="search" placeholder="Search skills…" value={toolQuery} onChange={(event) => setToolQuery(event.target.value)} aria-label="Search skills" />
+                  {matchedSkills.length === 0 && <p className="ph-sheet-text">No skills match “{toolQuery.trim()}”.</p>}
+                  {matchedSkills.map((skill) => {
+                    const checked = selectedSkills.includes(skill.id);
+                    const blocked = !checked && atCap;
+                    return (
+                      <button key={skill.id} type="button" role="option" aria-selected={checked} disabled={blocked} className={`ph-srow${checked ? " checked" : ""}`} onClick={() => { if (!blocked) toggleSkill(skill.id); }}>
+                        <span className="ph-skill-check" aria-hidden="true">✓</span>
+                        <span className="ph-grow">
+                          <strong>{skill.title} <span className="ph-tool-source">· {deckSkillCategory(skill.id)}</span></strong>
+                          <small>{skill.description}</small>
+                        </span>
+                      </button>
+                    );
+                  })}
+                  <div className="ph-skills-foot">
+                    <span>{selectedSkills.length}/{MAX_MESSAGE_SKILLS} selected · clears on send</span>
+                    <span>
+                      {selectedSkills.length > 0 && <button type="button" className="ghost small" onClick={clearSkills}>Clear</button>}
+                      <button type="button" className="ghost small" onClick={() => setSheet(null)}>Done</button>
+                    </span>
+                  </div>
+                </> : (tools === null
+                  ? <p className="ph-sheet-text">Looking for tools on {openLink.name}…</p>
+                  : tools.length === 0
+                    ? <p className="ph-sheet-text">{openLink.status !== "online" ? downLine(openLink) : !openPane ? "Tools show once the thread has started." : `No tools on ${openLink.name} for this thread.`}</p>
+                    : <>
+                      {tools.length > 8 && <input className="ph-search" type="search" placeholder="Search tools…" value={toolQuery} onChange={(event) => setToolQuery(event.target.value)} aria-label="Search tools" />}
+                      {toolSearch(toolRows(tools), toolQuery).length === 0 && <p className="ph-sheet-text">No tools match “{toolQuery.trim()}”.</p>}
+                      {toolSearch(toolRows(tools), toolQuery).map((tool) => (
+                      <button key={tool.token} type="button" className="ph-srow" aria-label={`${tool.name}${tool.source ? `, from ${tool.source}` : ""}. Adds !${tool.token}`} onClick={() => { if (openKey) setDraft(openKey, { ...draft, text: appendToolToken(draft.text, tool.token) }); setSheet(null); }}>
+                        <span className="ph-srow-icon"><Plug size={18} /></span>
+                        <span className="ph-grow"><strong>{tool.name}{tool.source && <span className="ph-tool-source">· {tool.source}</span>}</strong><small className="ph-tool-token">!{tool.token}</small></span>
+                      </button>
+                      ))}
+                    </>)}
+              </>;
+            })()}
           </Sheet>
         )}
         {botPanel && openRoom && room === openRoom && openLink && (() => {
@@ -4948,7 +5014,7 @@ function ThreadView(props: {
   /** Each bot's context hairline and plan dot, for its pill. */
   meters: Record<string, PillMeter>;
   fork?: Pane["fork"]; approvalStays: boolean; other: LinkView | null; endRef: RefObject<HTMLDivElement | null>;
-  backLabel?: string; onBack(): void; onMenu(): void; onDraft(text: string): void; onRemoveFile(id: string): void; onScrolled(near: boolean): void; onResized(chat: HTMLElement): void;
+  backLabel?: string; onBack(): void; onMenu(): void; onDraft(text: string): void; onRemoveFile(id: string): void; onRemoveSkill(id: string): void; onScrolled(near: boolean): void; onResized(chat: HTMLElement): void;
   /** Where you were reading each thread, kept by the app so it outlives this screen. */
   places: Map<string, ReadingPlace>;
   sending: boolean; attaching: boolean; onSend(): void; onDecide(request: string, approve: boolean, always: boolean): Promise<void>; onRetry(): void;
@@ -5469,7 +5535,18 @@ function ThreadView(props: {
         {props.messages.flatMap((message,index)=>{
           const renderMessage=(message:Message)=>message.speaker.kind === "human" ? (
           <section key={message.seq} className="ph-said mine" data-seq={message.seq}>
-            <div className="ph-msg human"><p>{splitTldr(message.text).text}</p><PhonePictures paths={attachedImages(message.text)} read={readPicture(null)} blocked={props.pictures.blocked} /><PhoneMedia videos={attachedVideos(message.text)} audio={attachedAudio(message.text)} by={null} read={readMedia(null)} blocked={props.pictures.blocked} /><LinkedMedia text={splitTldr(message.text).text} onOpenLink={(url) => { if (/^https?:/i.test(url)) window.open(url, "_blank", "noopener"); }} /></div>
+            <div className="ph-msg human">
+              <p>{splitTldr(message.text).text}</p>
+              {(message.skills?.length ?? 0) > 0 && <div className="msg-skills" aria-label="Attached skills">
+                {message.skills!.map((skillId) => (
+                  <span key={skillId} className="msg-skill-pill" title={skillId}>{getDeckSkill(skillId)?.title ?? skillId}</span>
+                ))}
+              </div>}
+              {(message.droppedSkills?.length ?? 0) > 0 && <div className="msg-skills-dropped" role="status">
+                Unavailable skills skipped: {message.droppedSkills!.join(", ")}
+              </div>}
+              <PhonePictures paths={attachedImages(message.text)} read={readPicture(null)} blocked={props.pictures.blocked} /><PhoneMedia videos={attachedVideos(message.text)} audio={attachedAudio(message.text)} by={null} read={readMedia(null)} blocked={props.pictures.blocked} /><LinkedMedia text={splitTldr(message.text).text} onOpenLink={(url) => { if (/^https?:/i.test(url)) window.open(url, "_blank", "noopener"); }} />
+            </div>
             {props.interrupted?.[message.seq] && <PhoneInterruptedWorkReply key={JSON.stringify([props.link.id, props.paneId, message.seq])}
               name={person(props.interrupted[message.seq].participant).display_name} disabled={paused || !!props.stale || !!props.load}
               retry={() => props.onRetryInterrupted(message)} />}
@@ -5676,6 +5753,17 @@ function ThreadView(props: {
             ))}</div>
           </div>
         )}
+        {(props.draft.skills?.length ?? 0) > 0 && (
+          <div className="ph-skill-chips" role="list" aria-label="Selected skills for this message">
+            {props.draft.skills!.map((skillId) => {
+              const label = getDeckSkill(skillId)?.title ?? skillId;
+              return <span key={skillId} className="skill-chip" role="listitem">
+                <span className="skill-chip-name">{label}</span>
+                <button type="button" className="skill-chip-remove" aria-label={`Remove ${label} skill`} onClick={() => props.onRemoveSkill(skillId)}>×</button>
+              </span>;
+            })}
+          </div>
+        )}
         {props.draft.files.length > 0 && (
           <div className="ph-chips">
             {props.draft.files.map((file) => (
@@ -5709,9 +5797,9 @@ function ThreadView(props: {
           </div>
         )}
         {/* One row, as in Messages: + for files and tools, then the message box. */}
-        <PhoneComposerRow tools={!props.chat && <button type="button" className="ph-add" aria-label={props.draft.files.length > 0 ? `Add files or tools. ${props.draft.files.length} attached` : "Add files or tools"} onClick={props.onOpenComposer}>
+        <PhoneComposerRow tools={!props.chat && <button type="button" className="ph-add" aria-label={(props.draft.files.length + (props.draft.skills?.length ?? 0)) > 0 ? `Add files or tools. ${props.draft.files.length + (props.draft.skills?.length ?? 0)} attached` : "Add files or tools"} onClick={props.onOpenComposer}>
             <Plus size={22} />
-            {props.draft.files.length > 0 && <b className="ph-count">{props.draft.files.length}</b>}
+            {(props.draft.files.length + (props.draft.skills?.length ?? 0)) > 0 && <b className="ph-count">{props.draft.files.length + (props.draft.skills?.length ?? 0)}</b>}
           </button>} inputClassName={props.callSlot.live ? "ph-in-call" : ""}>
             <textarea ref={inputRef} aria-label={props.to ? `Message ${props.to}` : "Message this thread"} rows={1} value={props.draft.text}
               onPaste={(event) => {

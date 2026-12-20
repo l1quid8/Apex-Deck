@@ -160,7 +160,7 @@ export interface DesktopChats {
   updateBot(row: ChatEntry, saved: ParticipantConfig, change: ChatBotPatch): Promise<ParticipantConfig | null>;
   /** Keep the room's latest state in the outbox, so a relaunch can recover from it. */
   remember(row: ChatEntry, snapshot: RoomSnapshot): void;
-  send(row: ChatEntry, text: string): void;
+  send(row: ChatEntry, text: string, skills?: string[]): void;
   retry(row: ChatEntry, messageId: string): void;
   /** A folder on the chat's machine, from the same picker Add project uses. */
   pickFolder(hostId: string): Promise<string | null>;
@@ -369,7 +369,7 @@ export function useDesktopChats({ machines, backendOf, connectionOf, onError, st
         else delivery.cacheChat({ id, title: row.title, machine: { id: row.hostId, name: machineName(row.hostId) }, room: row.id, profiles: row.profiles, snapshot: chat });
       } catch (error) { live.current.onError(words(error)); }
     },
-    send(row, text) {
+    send(row, text, skills = []) {
       if (!delivery) throw new Error(deliveryRef.current?.problem ?? "Sending is paused.");
       const id = deliveryId({ hostId: row.hostId, room: row.id });
       if (!delivery.snapshot().chats[id]) throw new Error(`Open this chat once while ${machineName(row.hostId)} is connected, then send.`);
@@ -377,7 +377,7 @@ export function useDesktopChats({ machines, backendOf, connectionOf, onError, st
       if (held(row.hostId, row.id)) throw new Error(sendBlock(row, { id: row.hostId, name: machineName(row.hostId) }, true, true) ?? "This chat moved to a Work thread.");
       // A new human Send is explicit permission to leave this room's Trash hold.
       deliveryRef.current?.holds?.resume(row.hostId,row.id);
-      const messageId = delivery.enqueue(id, text, []);
+      const messageId = delivery.enqueue(id, text, [], skills);
       // Optimistically preview a local title while the host commits the instant
       // title and upgrades it to an AI short title via thread-catalog-changed.
       if (row.title === "New chat" && !row.titleExplicit) {

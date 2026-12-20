@@ -20,6 +20,7 @@ export interface ChatOutboxMessage {
   id: string;
   text: string;
   targets: string[];
+  skills?: string[];
   machine: ChatMachine;
   room: string;
   state: 'unsent' | 'uncertain' | 'delivered';
@@ -74,7 +75,7 @@ export interface ChatDeliveryStorage {
 }
 export interface ChatDeliveryRpc {
   exportRoom(machine: string, room: string): Promise<ChatDeliverySnapshot>;
-  post(machine: string, room: string, message: { clientMessageId: string; text: string; targets: string[] }): Promise<ChatReceipt>;
+  post(machine: string, room: string, message: { clientMessageId: string; text: string; targets: string[]; skills?: string[] }): Promise<ChatReceipt>;
   claim(machine: string, room: string, clientMessageId: string): Promise<ChatReceipt>;
   importRoom(machine: string, payload: { id: string; moveId: string; title: string; participants: ChatBotRequest[]; options?: RoomOptions; entries: ChatHistoryEntry[] }): Promise<{ id?: string; room: ChatDeliverySnapshot; skipped: { participant: string; reason: string }[] }>;
   mergeHistory(machine: string, room: string, entries: ChatHistoryEntry[]): Promise<{ added: number }>;
@@ -308,12 +309,12 @@ export class ChatDeliveryController {
       } else next.chats[input.id] = { id: input.id, title: input.title, machine: copy(input.machine), room: input.room, snapshot: normalized, outbox: [] };
     });
   }
-  enqueue(chatId: string, text: string, targets: string[] = []): string {
+  enqueue(chatId: string, text: string, targets: string[] = [], skills: string[] = []): string {
     if (!text.trim()) throw new Error('Message is empty');
     const chat = this.chat(chatId), id = this.id();
     this.update(next => {
       if (next.chats[chatId].outbox.some(message => message.id === id)) throw new Error('Message ID was reused');
-      next.chats[chatId].outbox.push({ id, text, targets: [...targets], machine: copy(chat.machine), room: chat.room, state: 'unsent', replySeqs: [], createdAt: this.now() });
+      next.chats[chatId].outbox.push({ id, text, targets: [...targets], ...(skills.length ? { skills: [...skills] } : {}), machine: copy(chat.machine), room: chat.room, state: 'unsent', replySeqs: [], createdAt: this.now() });
     });
     return id;
   }
@@ -327,7 +328,7 @@ export class ChatDeliveryController {
     this.update(next => { next.chats[chatId].outbox.find(message => message.id === id)!.state = 'uncertain'; });
     this.sending.add(sendingKey);
     try {
-      const result = receipt(await this.rpc.post(machine, room, { clientMessageId: id, text: item.text, targets: [...item.targets] }), id);
+      const result = receipt(await this.rpc.post(machine, room, { clientMessageId: id, text: item.text, targets: [...item.targets], ...(item.skills?.length ? { skills: [...item.skills] } : {}) }), id);
       this.applyReceipt(chatId, id, machine, room, result);
     } finally { this.sending.delete(sendingKey); }
   }

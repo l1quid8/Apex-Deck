@@ -15,6 +15,8 @@ pub struct HeldMessage {
     pub interactive_answers: Option<bool>,
     #[serde(default)]
     pub keep_default: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
 }
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +40,8 @@ struct HeldRequest {
     interactive_answers: Option<bool>,
     #[serde(default)]
     keep_default: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skills: Vec<String>,
 }
 
 impl HeldRequest {
@@ -47,6 +51,7 @@ impl HeldRequest {
             text_sha256: format!("{:x}", Sha256::digest(message.text.as_bytes())),
             interactive_answers: message.interactive_answers,
             keep_default: message.keep_default,
+            skills: crate::deck_skills::normalize_skills(&message.skills).valid,
         }
     }
 }
@@ -301,6 +306,7 @@ mod tests {
             text: text.into(),
             interactive_answers: None,
             keep_default: true,
+            skills: vec![],
         }
     }
 

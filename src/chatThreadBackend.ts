@@ -8,7 +8,7 @@ export interface ChatThreadRoute {
   cached(): RoomState | null;
   historyBlocked?(): string | null;
   remember(state: RoomState): void;
-  send(text: string): void;
+  send(text: string, skills?: string[]): void;
   profile(id: string): string | undefined;
 }
 
@@ -32,10 +32,12 @@ export function chatThreadBackend(backend: Backend, route: ChatThreadRoute): Bac
     route.remember(saved);
     return saved;
   };
-  const post = async (_room: string, text: string) => {
+  const post = async (_room: string, text: string, ...rest: unknown[]) => {
     const reason = route.blocked();
     if (reason) throw new Error(reason);
-    route.send(text);
+    const last = rest[rest.length - 1];
+    const skills = Array.isArray(last) && last.every(item => typeof item === 'string') ? last : undefined;
+    route.send(text, skills);
   };
   const overrides: Partial<Backend> = {
     roomState: state,

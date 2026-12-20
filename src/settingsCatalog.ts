@@ -164,7 +164,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'extension-list', section: 'extensions', label: 'Installed extensions', keywords: ['extensions','mods','plugin','status','purpose','commands','capabilities','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-list' },
   { id: 'extension-manage', section: 'extensions', label: 'Manage extension & permissions', keywords: ['add','reload','reinstall','remove','enable','options','file','folder','picker'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-manage', advanced: true },
   { id: 'extension-mcp', section: 'extensions', label: 'MCP servers add or remove', keywords: ['mcp','server','add','remove','tools','claude','codex','url','command','http','sse','by hand','manual'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-mcp' },
-  { id: 'extension-skills', section: 'extensions', label: 'Skills add or remove', keywords: ['skill','skills','folder','add','remove','SKILL.md','claude','codex','by hand','manual'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-mcp' },
+  { id: 'extension-skills', section: 'extensions', label: 'Deck skills library', keywords: ['skill','skills','library','instructions','prompts','tools','SKILL.md','design','engineering','quality'], scope: 'app', scopeLabel: SCOPE_LABEL.app, anchorId: 'extension-skills' },
 
   // Data & storage
   { id: 'storage-location', section: 'data', label: 'Saved work location', keywords: ['storage','saved','work','location','folder','data'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'storage-location' },

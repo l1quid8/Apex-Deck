@@ -4740,7 +4740,7 @@ mod tests {
                 drop(room);
                 f.host.call_with_client_capability_assuming_verified_ui_for_test(crate::Command::RoomPostTo {
                     respect_participant_holds: false, decision_key: None, id: child.clone(), text: "@null one more pass".into(), targets: vec![ParticipantId::new("null")],
-                    interactive_answers: None, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default,
+                    interactive_answers: None, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default, skills: vec![],
                 }, apex_core::GeneratedUiCapability::Verified).await.unwrap();
             });
             assert_eq!(wait_for(&f, &task.id).status, TaskStatus::ReadyForReview);
@@ -4772,8 +4772,8 @@ mod tests {
         ] {
             for kind in ["post", "post_to", "turn"] {
                 let command = match kind {
-                    "post" => crate::Command::RoomPost { id: child.clone(), text: "Continue with a calculator".into(), interactive_answers: answers, client_message_id: None },
-                    "post_to" => crate::Command::RoomPostTo { respect_participant_holds: false, decision_key: None, id: child.clone(), text: "Continue with a chart".into(), targets: vec![ParticipantId::new("null")], interactive_answers: answers, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default: false },
+                    "post" => crate::Command::RoomPost { id: child.clone(), text: "Continue with a calculator".into(), interactive_answers: answers, client_message_id: None, skills: vec![] },
+                    "post_to" => crate::Command::RoomPostTo { respect_participant_holds: false, decision_key: None, id: child.clone(), text: "Continue with a chart".into(), targets: vec![ParticipantId::new("null")], interactive_answers: answers, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default: false, skills: vec![] },
                     _ => crate::Command::RoomTurn { id: child.clone(), participants: vec![ParticipantId::new("null")], hops: Some(0), interactive_answers: answers },
                 };
                 f.runtime.block_on(f.host.call_with_client_capability_assuming_verified_ui_for_test(command, capability)).unwrap();

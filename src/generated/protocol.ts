@@ -251,6 +251,7 @@ export type ClientMessageRecord = {
 };
 
 export type ClientMessageRequest = {
+  skills?: Array<string>;
   targets: Array<ParticipantId>;
   textSha256: string;
   voice: boolean;
@@ -554,6 +555,7 @@ export type HeldMessage = {
   id: string;
   interactiveAnswers?: boolean | null;
   keepDefault?: boolean;
+  skills?: Array<string>;
   text: string;
 };
 
@@ -565,6 +567,7 @@ export type HeldRequest = {
   interactiveAnswers?: boolean | null;
   keepDefault?: boolean;
   participant: ParticipantId;
+  skills?: Array<string>;
   textSha256: string;
 };
 
@@ -630,6 +633,8 @@ export type Message = {
    */
   at?: number | null;
   clientMessageId?: string | null;
+  /** Unavailable skill IDs dropped when sending a queued or stale draft. */
+  droppedSkills?: Array<string>;
   /** Display label for a reply merged after the chat moved to another host. */
   lateReplyFrom?: string | null;
   origin?: MessageOrigin | null;
@@ -639,6 +644,8 @@ export type Message = {
   /** Position in the transcript, starting at 0. */
   seq: number;
   servers?: Array<string>;
+  /** Bundled Deck skill IDs applied to this human message's turn only. */
+  skills?: Array<string>;
   speaker: Speaker;
   text: string;
 };
@@ -2427,6 +2434,9 @@ export type Command = {
   };
   cmd: "refresh_tool_servers";
 } | {
+  args: Record<string, never>;
+  cmd: "skills_list";
+} | {
   args: {
     agent?: string | null;
     cols: number;
@@ -2847,6 +2857,7 @@ export type Command = {
     clientMessageId?: string | null;
     id: string;
     interactiveAnswers?: boolean | null;
+    skills?: Array<string>;
     text: string;
   };
   cmd: "room_post";
@@ -2906,6 +2917,7 @@ export type Command = {
     keepDefault?: boolean;
     maxBotHops?: number | null;
     respectParticipantHolds?: boolean;
+    skills?: Array<string>;
     targets: Array<ParticipantId>;
     text: string;
   };
@@ -2923,6 +2935,7 @@ export type Command = {
     keepDefault?: boolean;
     messageId: string;
     participant: ParticipantId;
+    skills?: Array<string>;
     text: string;
   };
   cmd: "room_hold_post";
@@ -5114,6 +5127,7 @@ export interface Commands {
     keepDefault?: boolean;
     messageId: string;
     participant: ParticipantId;
+    skills?: Array<string>;
     text: string;
   };
   room_hold_remove: {
@@ -5152,6 +5166,7 @@ export interface Commands {
     clientMessageId?: string | null;
     id: string;
     interactiveAnswers?: boolean | null;
+    skills?: Array<string>;
     text: string;
   };
   room_post_to: {
@@ -5163,6 +5178,7 @@ export interface Commands {
     keepDefault?: boolean;
     maxBotHops?: number | null;
     respectParticipantHolds?: boolean;
+    skills?: Array<string>;
     targets: Array<ParticipantId>;
     text: string;
   };
@@ -5311,6 +5327,7 @@ export interface Commands {
   settings_save: {
     settings: unknown;
   };
+  skills_list: Record<string, never>;
   startup_folders: Record<string, never>;
   task_delegate: {
     assignment: string;
