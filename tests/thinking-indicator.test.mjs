@@ -22,6 +22,7 @@ const {
   fitCanvas,
   geometry,
   inkAt,
+  logoGeometry,
   parseHex,
   readThinkingIndicator,
 } = motion;
@@ -99,8 +100,9 @@ test("sixteen starts give two full sets and never repeat back to back", () => {
     if (drawn.length) assert.notEqual(shape, drawn[drawn.length - 1]);
     drawn.push(shape);
   }
-  assert.equal(new Set(drawn.slice(0, 7)).size, 7);
-  assert.equal(new Set(drawn.slice(7, 14)).size, 7);
+  const size = THINKING_SHAPES.length;
+  assert.equal(new Set(drawn.slice(0, size)).size, size);
+  assert.equal(new Set(drawn.slice(size)).size, size);
 });
 
 // ---- Turn identity ----
@@ -159,6 +161,51 @@ function fakeCanvas() {
   };
   return { arcs, canvas: { width: 144, height: 144, getContext: () => ctx } };
 }
+
+test("the logo keeps its prompt upright and passes rim dots in front and behind", () => {
+  let front = false;
+  let back = false;
+  let min = Infinity;
+  let max = 0;
+  const base = logoGeometry(0.4).filter((dot) => dot[4]);
+  const baseScale = base[0][0] / (-23 / 75);
+  for (let m = 0; m < 1266; m++) {
+    const seconds = m / 60;
+    const pts = logoGeometry(seconds * 1.78 + 0.4);
+    const prompt = pts.filter((dot) => dot[4]);
+    assert.equal(prompt.length, 10);
+    const scale = prompt[0][0] / (-23 / 75);
+    assert.ok(scale >= 0.9399 && scale <= 1.0251);
+    prompt.forEach((dot, i) => {
+      assert.equal(dot[2], 0);
+      for (const axis of [0, 1]) assert.ok(Math.abs(dot[axis] / scale - base[i][axis] / baseScale) < 1e-9);
+    });
+    const circles = [];
+    const ctx = {
+      globalCompositeOperation: "source-over", globalAlpha: 1,
+      save() {}, restore() {}, setTransform() {}, clearRect() {}, beginPath() {}, fill() {},
+      arc(x, y, r) {
+        assert.ok(Math.max(Math.abs(x - 72), Math.abs(y - 72)) + r < 72);
+        if (this.globalCompositeOperation !== "destination-out") circles.push([x, y, r]);
+      },
+    };
+    drawShape({ width: 144, height: 144, getContext: () => ctx }, "apex-deck", seconds, "#ffffff");
+    assert.equal(circles.length, 50);
+    const start = pts.filter((dot) => !dot[4] && dot[2] <= 0).length;
+    const glyph = circles.slice(start, start + 10);
+    min = Math.min(min, glyph[0][2]);
+    max = Math.max(max, glyph[0][2]);
+    for (let i = 0; i < 50; i++) {
+      const [x, y, r] = circles[i];
+      if (glyph.some(([a, b, s]) => Math.hypot(x - a, y - b) < r + s)) {
+        if (i < start) back = true;
+        if (i >= start + 10) front = true;
+      }
+    }
+  }
+  assert.ok(front && back);
+  assert.ok(max - min > 0.9);
+});
 
 test("drawing stays inside the canvas for every shape", () => {
   THINKING_SHAPES.forEach((shape) => {

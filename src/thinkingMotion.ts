@@ -4,7 +4,7 @@
 // Time is in seconds and unbounded, so a long turn keeps moving smoothly. The
 // same drawing function serves the chat row and the settings preview.
 
-export const THINKING_SHAPES = ["sphere", "torus", "helix", "cube", "wave", "apex", "tetrahedron"] as const;
+export const THINKING_SHAPES = ["sphere", "torus", "helix", "cube", "wave", "apex", "tetrahedron", "apex-deck"] as const;
 export type ThinkingShape = (typeof THINKING_SHAPES)[number];
 
 /** What each shape is called in Settings. */
@@ -16,6 +16,7 @@ export const SHAPE_NAMES: Record<ThinkingShape, string> = {
   wave: "Wave",
   apex: "Apex",
   tetrahedron: "3D Triangle",
+  "apex-deck": "Apex-Deck",
 };
 
 /** First launch and Reset: a silver sphere, both modes off. */
@@ -138,8 +139,60 @@ export function clearThinking(): void {
 
 type Point = [number, number, number, number];
 
+/** A logo dot: position, glow, and whether it belongs to the upright prompt. */
+type LogoPoint = [number, number, number, number, boolean];
+
+/**
+ * The approved Apex-Deck mark: 40 rim dots turning around an upright, pulsing
+ * `>_`. Rim dots carry depth so the painter can put each one in front of or
+ * behind the prompt. Taken from the reference engine, which supersedes the
+ * earlier logo treatments.
+ */
+export function logoGeometry(a: number): LogoPoint[] {
+  const pts: LogoPoint[] = [];
+  const phase = (a - 0.4) / 1.78 * 2 * PI / 21.087;
+  const beat = 6 * phase;
+  const yaw = 3 * phase;
+  const elevation = 0.19;
+  const pulse = 0.5 + 0.5 * C(2 * beat - 0.9);
+  const emit = (X: number, Y: number, inner: boolean) => {
+    const x = (X - 123) / 75;
+    const y = (Y - 120) / 75;
+    if (inner) {
+      const scale = 0.94 + 0.085 * pulse;
+      pts.push([x * scale, y * scale, 0, pulse, true]);
+      return;
+    }
+    const q = beat - 2.6 * x - 2 * y;
+    const glow = (0.5 + 0.5 * C(q)) ** 3;
+    const r = 0.95 + 0.045 * C(2 * beat - 0.9) + 0.024 * S(q) + 0.018 * glow;
+    const depth = x * r * S(yaw);
+    const z = depth * C(elevation) - y * r * S(elevation);
+    pts.push([x * r * C(yaw), y * r * C(elevation) + depth * S(elevation), z, glow, false]);
+  };
+  const trace = (path: [number, number][], inner = false) => {
+    for (let j = 1; j < path.length; j++) {
+      const [x, y] = path[j - 1];
+      const [u, v] = path[j];
+      const count = Math.round(Math.hypot(u - x, v - y) / (inner ? 9 : 11));
+      for (let n = 0; n < count; n++) emit(x + (u - x) * n / count, y + (v - y) * n / count, inner);
+    }
+    if (inner) {
+      const last = path[path.length - 1];
+      emit(last[0], last[1], true);
+    }
+  };
+  // The diamond, then the two strokes of `>` and the underscore.
+  trace([[123, 45], [198, 120], [123, 195], [48, 120], [123, 45]]);
+  trace([[100, 104], [118, 122], [98, 143]], true);
+  trace([[125, 143], [146, 143]], true);
+  return pts.sort((one, two) => one[2] - two[2] || Number(one[4]) - Number(two[4]));
+}
+
 /** The dots for one shape at `a` seconds, back to front. */
 export function geometry(k: number, a: number): Point[] {
+  // The logo keeps its own geometry, which carries depth and a prompt flag.
+  if (k === 7) return logoGeometry(a).map(([x, y, z, glow]) => [x, y, z, glow] as Point);
   const pts: Point[] = [];
   const p = (x: number, y: number, z = 0) => pts.push([x, y, z, 0]);
   const phase = (a - 0.4) / 1.78 * 2 * PI / 21.087;
@@ -222,6 +275,37 @@ export function drawShape(canvas: HTMLCanvasElement, shape: ThinkingShape, secon
   ctx.setTransform(canvas.width / 144, 0, 0, canvas.height / 144, 0, 0);
   ctx.clearRect(0, 0, 144, 144);
   ctx.fillStyle = ink;
+  if (k === 7) {
+    // Far half, then the prompt, then the near half. Clearing only the pixels
+    // under each nearer dot keeps crossings readable in one colour.
+    const layers: [number, number, number, number][][] = [[], [], []];
+    for (const [x, y, z, glow, inner] of logoGeometry(seconds * 1.78 + 0.4)) {
+      const f = 1 / (1 - 0.235 * z);
+      const radius = inner ? 3.22 + 0.94 * glow : (3.18 + 0.92 * z + 0.88 * glow) * f;
+      const alpha = inner ? 0.68 + 0.3 * glow : Math.min(1, 0.53 + 0.38 * z + 0.27 * glow);
+      layers[inner ? 1 : z > 0 ? 2 : 0].push([72 + x * 60 * f, 72 + y * 60 * f, radius, alpha]);
+    }
+    layers.forEach((dots, index) => {
+      if (index) {
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.globalAlpha = 1;
+        for (const [x, y, r] of dots) {
+          ctx.beginPath();
+          ctx.arc(x, y, r + 1.55, 0, PI * 2);
+          ctx.fill();
+        }
+        ctx.globalCompositeOperation = "source-over";
+      }
+      for (const [x, y, r, alpha] of dots) {
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, PI * 2);
+        ctx.fill();
+      }
+    });
+    ctx.restore();
+    return;
+  }
   for (const [x, y, z, glow] of geometry(k < 0 ? 0 : k, seconds * 1.78 + 0.4)) {
     if (k === 0) {
       const front = (1 + z) * 0.5;
