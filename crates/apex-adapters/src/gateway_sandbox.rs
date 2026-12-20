@@ -330,10 +330,8 @@ impl Isolation {
                 if !is_oauth || !has_access {
                     return reject("ApexDriver subscription route requires a Muse OAuth subscription login");
                 }
-                if let Some(subs_active) = meta.get("subs_active") {
-                    if subs_active.as_bool() != Some(true) {
-                        return reject("ApexDriver subscription route requires an active Muse subscription");
-                    }
+                if meta.get("subs_active").and_then(|v| v.as_bool()) != Some(true) {
+                    return reject("ApexDriver subscription route requires an active Muse subscription");
                 }
                 match meta.get("api_base_url") {
                     None | Some(serde_json::Value::Null) => {}
@@ -342,10 +340,12 @@ impl Isolation {
                         return reject("ApexDriver subscription route rejected unverified Muse api_base_url override");
                     }
                 }
-                if let Some(expires_at) = meta.get("expires_at") {
-                    if !expires_at.is_null() && !is_fresh_expiry(expiry_unix_ms_aware(expires_at), now_unix()?) {
-                        return reject("ApexDriver subscription route requires a fresh Muse OAuth subscription login");
-                    }
+                let now = now_unix()?;
+                let fresh = meta
+                    .get("expires_at")
+                    .is_some_and(|exp| !exp.is_null() && is_fresh_expiry(expiry_unix_ms_aware(exp), now));
+                if !fresh {
+                    return reject("ApexDriver subscription route requires a fresh Muse OAuth subscription login");
                 }
                 Ok(())
             }
@@ -1403,6 +1403,28 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
             "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": false, "api_base_url": "https://example.invalid" } }
         }));
         assert!(iso.verify_subscription_auth(AgentTool::Muse).is_err());
+
+        // Switch from valid active profile to unknown status / missing expiry -> rejected.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": true } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_ok());
+
+        for unknown in [
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok" }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64 }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": null }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "subs_active": true }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "subs_active": true, "expires_at": null }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "subs_active": true, "expires_at": 1u64 }),
+        ] {
+            write(&iso, serde_json::json!({
+                "schema_version": 2,
+                "providers": { "meta": unknown }
+            }));
+            assert!(iso.verify_subscription_auth(AgentTool::Muse).is_err());
+        }
     }
 
     #[test]
