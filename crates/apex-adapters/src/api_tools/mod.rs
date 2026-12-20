@@ -1218,7 +1218,7 @@ done
         let servers = vec![mcp_client::ServerSpec { name: "apex-computer".into(), transport: mcp_client::Transport::Stdio {
             command: "sh".into(), args: vec!["-c".into(), script.into()], env: vec![],
         }}];
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full,
             can_read_images, approver: &NoApprover, progress: &progress, jobs: shell::Jobs::default(), servers, cwd: None, roots: tools.roots.clone() };
         turn.run(&call("mcp_call", json!({"server": "apex-computer", "tool": "get_app_state",
             "arguments": {"app": "com.apple.TextEdit", "window_id": "w-12"}}))).await.text
@@ -1271,7 +1271,7 @@ done
         let servers = vec![mcp_client::ServerSpec { name: server.into(), transport: mcp_client::Transport::Stdio {
             command: "sh".into(), args: vec!["-c".into(), script.into()], env: vec![],
         }}];
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images, approver: &answers,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images, approver: &answers,
             progress: &progress, jobs: shell::Jobs::default(), servers, cwd: None, roots: tools.roots.clone() };
         let result = turn.run(&call("mcp_call", json!({"server": server, "tool": tool,
             "arguments": {"text":"TYPED_SECRET", "app":"APP_SECRET", "snapshot":"SNAPSHOT_SECRET"}}))).await;
@@ -1385,7 +1385,7 @@ done
     async fn screenshot_is_refused_before_connecting_or_capturing() {
         let tools = ToolBox::new(&crate::BuildContext::default());
         let progress = |_: Progress<'_>| {};
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full,
             can_read_images: false, approver: &NoApprover, progress: &progress, jobs: shell::Jobs::default(),
             cwd: None, roots: tools.roots.clone(), servers: vec![mcp_client::ServerSpec {
                 name: "apex-computer".into(), transport: mcp_client::Transport::Unsupported("connection attempted".into())
@@ -1400,7 +1400,7 @@ done
         let tools = ToolBox::new(&crate::BuildContext::default());
         let steps = Mutex::new(Vec::new());
         let progress = |p: Progress<'_>| if let Progress::Work(step) = p { steps.lock().unwrap().push(step.clone()); };
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &NoApprover,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &NoApprover,
             progress: &progress, jobs: shell::Jobs::default(), cwd: None, roots: tools.roots.clone(),
             servers: vec![mcp_client::ServerSpec { name: "apex-computer".into(),
                 transport: mcp_client::Transport::Unsupported("SCREEN_SECRET TOKEN_SECRET".into()) }] };
@@ -1417,7 +1417,7 @@ done
         let tools = ToolBox::new(&crate::BuildContext::default());
         let steps = Mutex::new(Vec::new());
         let progress = |p: Progress<'_>| if let Progress::Work(step) = p { steps.lock().unwrap().push(step.clone()); };
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &NoApprover,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &NoApprover,
             progress: &progress, jobs: shell::Jobs::default(), servers: vec![], cwd: None, roots: tools.roots.clone() };
         let call = ToolCall { name: "mcp_call".into(), arguments: r#"{"server":"apex-computer","arguments":{"text":"TYPED_SECRET"},"broken":"#.into(), ..Default::default() };
         assert!(call.has_computer_content());
@@ -1440,7 +1440,7 @@ done
                 let steps = Mutex::new(Vec::new());
                 let progress = |p: Progress<'_>| if let Progress::Work(step) = p { steps.lock().unwrap().push(step.clone()); };
                 let answers = approver(Decision::Approve);
-                let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &answers,
+                let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &answers,
                     progress: &progress, jobs: shell::Jobs::default(), servers: vec![], cwd: None, roots: tools.roots.clone() };
                 let mut args = json!({"tool":"TOOL_SECRET", "arguments":{"text":"TYPED_SECRET", "credential":"TOKEN_SECRET"}});
                 if let Some(server) = &server { args["server"] = server.clone(); }
