@@ -89,6 +89,9 @@ protocol LiveBackend: AnyObject {
   /// §3.2 projection as a JSON object.
   /// `exempt`: the Island's rects (global top-left points); nothing under them is published.
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any]
+  /// Optional AX-only proposal followed by a native identity check and a
+  /// fresh projection. Only the first read may fall back to ordinary vision.
+  func observeEdit(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])?
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
@@ -115,6 +118,7 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  func observeEdit(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? { nil }
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
     try revalidate(view: view, ref: ref, exempt: exempt)
   }
@@ -232,12 +236,30 @@ final class LiveSession: @unchecked Sendable {
   private var fenceOpen = false
   private var generation: UInt64 = 0
   private var islandRects: [CGRect] = []
+  private var islandRevision: UInt64 = 0
   private var executing = false
   private var takeoverLatched = false
   // The model may still be working with the observed screen while no input
   // fence is open. A refresh for that plan cannot undo a person's takeover.
   private var watchingPlan: UInt64?
   private var interruptedPlan: UInt64?
+  private struct EditView {
+    let view, plan: UInt64
+    let kind, ref: String
+    let refreshed: Bool
+
+    func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
+      guard refreshed, let text, !text.isEmpty,
+        !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0)
+          || CharacterSet.newlines.contains($0) }) else { return false }
+      switch verb {
+      case .replaceField(let target, "v1"): return kind == "replace" && ref == target
+      case .typeText(nil, "v1"): return kind == "insert"
+      default: return false
+      }
+    }
+  }
+  private var editView: EditView?
   private var cueAction: String?
   private var cueSerial = 0
   private var releasing = false
@@ -408,6 +430,7 @@ final class LiveSession: @unchecked Sendable {
     }
     lock.lock()
     bound = false; observedFrame = nil; fenceOpen = false; approvedAction = nil
+    editView = nil
     watchingPlan = nil
     takeoverLatched = interruptedPlan == generation
     autopilotFence = false; navigation = nil; browserCue = false; armedReturn = nil; dependentReturn = nil
@@ -430,6 +453,11 @@ final class LiveSession: @unchecked Sendable {
       detail == "ax" || detail == "ax+safe-image-v1" else { return .end }
     let plan = Self.uint(p["planning_generation"])
     if p["planning_generation"] != nil, plan == nil || plan == 0 { return .end }
+    let editKind = p["exact_edit"] as? String, from = Self.uint(p["edit_from"])
+    if p["exact_edit"] != nil || p["edit_from"] != nil {
+      guard let editKind, ["insert","replace"].contains(editKind), plan != nil, p["crop"] == nil,
+        p["edit_from"] == nil || (from != nil && detail == "ax") else { return .end }
+    }
     var crop: [Int]?
     if let raw = p["crop"] {
       guard let a = raw as? [Int], a.count == 4, a[2] >= 1, a[3] >= 1, a.allSatisfy({ $0 >= 0 }) else { return .end }
@@ -446,6 +474,14 @@ final class LiveSession: @unchecked Sendable {
     guard plan.map({ $0 == generation }) ?? true, interruptedPlan != generation else {
       lock.unlock(); return .fail("stale")
     }
+    let previous = editView
+    if let from {
+      guard let previous, !previous.refreshed, previous.plan == plan, watchingPlan == plan,
+        previous.kind == editKind, previous.view == from, latestView == from,
+        !fenceOpen, approvedAction == nil, !takeoverLatched
+      else { lock.unlock(); return .fail("stale") }
+    }
+    editView = nil
     if let plan { watchingPlan = plan }
     latestView = view
     // An observation can itself take long enough to span a repaint. Only a successful
@@ -457,14 +493,28 @@ final class LiveSession: @unchecked Sendable {
     let exempt = islandRects
     lock.unlock()
     do {
-      let projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
+      let projection: [String:Any]
+      var edit: EditView?
+      if let editKind, let plan,
+        let (ref, read) = try backend.observeEdit(view: view, kind: editKind, from: from, exempt: exempt) {
+        guard LiveProposal.isRef(ref), read["image"] is NSNull, read["withheld"] is NSNull,
+          Self.uint(read["view"]) == view, from == nil || previous?.ref == ref
+        else { return .fail("stale") }
+        edit = EditView(view:view, plan:plan, kind:editKind, ref:ref, refreshed:from != nil)
+        projection = ["edit_kind":editKind,"edit_ref":ref,"observation":read]
+      } else {
+        guard from == nil else { return .fail("stale") }
+        projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
+      }
       guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine
       else { return .fail("too_large") }
       lock.lock()
       guard !stopping, !takeoverLatched, plan == nil || (plan == generation && plan == watchingPlan) else {
         lock.unlock(); return .fail("stale")
       }
-      observedFrame = frame
+      editView = edit
+      // A draft can only inform a proposal. No fence can turn it into input.
+      observedFrame = edit?.refreshed == false ? nil : frame
       lock.unlock()
       return .ok(projection)
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("capture_unavailable") }
@@ -487,7 +537,10 @@ final class LiveSession: @unchecked Sendable {
     var intent: UInt64?
     if let raw = p["intent_revision"] { guard let n = Self.uint(raw) else { return .end }; intent = n }
     lock.lock(); defer { lock.unlock() }
-    if let rects { islandRects = rects }
+    if let rects, rects != islandRects {
+      islandRects = rects
+      islandRevision &+= 1
+    }
     if rectsOnly { return .ok(["open": fenceOpen, "planning_generation": NSNumber(value: generation)]) }
     // Any non-rect fence invalidates a prepared browser action.
     navigation = nil
@@ -577,6 +630,11 @@ final class LiveSession: @unchecked Sendable {
     // Atomic admission: all five binding fields, fence, cue, takeover, approval, ledger. Then `executing`.
     lock.lock()
     guard !stopping, bound, navigation == nil else { lock.unlock(); return fail("refused", "not_allowed") }
+    if let edit = editView {
+      guard !arm, into == nil, edit.plan == generation, watchingPlan == generation,
+        edit.view == view, edit.permits(proposal.verb, text:text)
+      else { lock.unlock(); return fail("refused", "bad_proposal") }
+    }
     // With an exact revision from the fence, the binding must match it. Without one the helper cannot
     // know it, so it is a monotonic high-water mark: an older revision is stale, a newer one raises it.
     let intentStale = binding.intentRevision < maxIntent
@@ -628,6 +686,8 @@ final class LiveSession: @unchecked Sendable {
       lock.unlock(); return fail("stale", "frame_changed")
     }
     executing = true
+    let editorIsland = editView == nil ? nil : islandRevision
+    if editorIsland != nil { observedFrame = nil }
     let exempt = islandRects
     lock.unlock()
     defer {
@@ -670,7 +730,8 @@ final class LiveSession: @unchecked Sendable {
     let pg = binding.planningGeneration
     func gate() -> (open: Bool, frame: Frame) {
       lock.lock(); defer { lock.unlock() }
-      return (fenceOpen && generation == pg && !takeoverLatched && !stopping, latestFrame)
+      let covered = editorIsland.map { $0 != islandRevision } ?? false
+      return (fenceOpen && generation == pg && !takeoverLatched && !stopping && !covered, latestFrame)
     }
     do {
       // Revalidation can block. Check the frame again at dispatch, before any input.
@@ -757,7 +818,7 @@ final class LiveSession: @unchecked Sendable {
     lock.lock()
     // `end`/`revert` must always be allowed so a dial can be put back after a takeover.
     let closing = op == "end" || op == "revert"
-    let refused = !bound || stopping || cueAction != nil || executing || (takeoverLatched && !closing)
+    let refused = !bound || stopping || cueAction != nil || executing || ((takeoverLatched || editView != nil) && !closing)
     lock.unlock()
     if refused { return .fail("not_allowed") }
     do {

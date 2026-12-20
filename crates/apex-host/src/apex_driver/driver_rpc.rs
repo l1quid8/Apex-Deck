@@ -168,10 +168,20 @@ impl DriverRpc {
     }
 
     pub(super) async fn observe(&self, view: u64, image: bool, planning_generation: u64) -> Reply {
+        self.observe_for_edit(view, image, planning_generation, None, None).await
+    }
+
+    /// The helper may opt into a strictly native, single-field projection. A
+    /// second read names the draft view it must match and cannot use a picture.
+    pub(super) async fn observe_for_edit(&self, view: u64, image: bool, planning_generation: u64,
+        kind: Option<&str>, from: Option<u64>) -> Reply {
         // A previous signed helper accepted ax+image without the two secure
         // tree checks. Its strict parser rejects this new detail instead.
         let detail = if image { "ax+safe-image-v1" } else { "ax" };
-        self.call("driver/observe", json!({"view":view,"detail":detail,"planning_generation":planning_generation})).await
+        let mut params = json!({"view":view,"detail":detail,"planning_generation":planning_generation});
+        if let Some(kind) = kind { params["exact_edit"] = json!(kind); }
+        if let Some(from) = from { params["edit_from"] = json!(from); }
+        self.call("driver/observe", params).await
     }
 
     pub(super) async fn cue(&self, action_id: &str, pending: bool) -> Reply {

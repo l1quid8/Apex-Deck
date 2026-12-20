@@ -1,0 +1,115 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import XCTest
+import SpikeCore
+@testable import SpikeApp
+
+final class LiveEditSceneTests: XCTestCase {
+  private let frame = CGRect(x:10, y:90, width:600, height:430)
+  private let box = CGRect(x:30, y:260, width:200, height:90)
+  private func scene(_ change: String = "") -> LiveEditScene<Int>? {
+    var field = LiveNode(role:"AXTextArea", label:"Draft", value:"a🟠", frame:box, handle:2, focused:true)
+    var label = LiveNode(role:"AXHeading", label:"Project", frame:box.offsetBy(dx:0, dy:-90), handle:3)
+    var selection = NSRange(location:3, length:0)
+    switch change {
+    case "identity": field.handle = 4
+    case "heading": label.label = "Personal"
+    case "title": field.titleRead = "Another room"
+    case "secure": field.subrole = "AXSecureTextField"
+    case "value": field.value = "a🟡"
+    case "missing": field.value = nil
+    case "focus": field.focused = false
+    case "enabled", "writable": field.enabledRead = nil
+    case "disabled": field.enabledRead = false
+    case "moved": field.frame = box.offsetBy(dx:1,dy:0)
+    case "selection": selection = NSRange(location:1,length:2)
+    case "surrogate": selection = NSRange(location:2,length:0)
+    case "overflow": selection = NSRange(location:1,length:Int.max)
+    default: break
+    }
+    let meta = LiveEditAttributes(values:[],actions:[])
+    let group = LiveEditAttributes(values:[.text(Array((change == "group" ? "B" : "A").utf16))],actions:[])
+    let tree: LiveEditScene<Int>.Tree = [(1,"AXWindow","",0,meta),
+      (5,change == "hidden" ? "AXTextField" : "AXGroup","",1,group),(field.handle,field.role,field.subrole,2,meta)]
+    return LiveEditScene(window:1, id:change == "window" ? 5 : 9, frame:frame, title:"Task",
+      epoch:change == "activity" ? 8 : 7, tree:tree,
+      nodes:change == "ambiguous" ? [label,field,field] : [label,field], selection:selection,
+      complete:change != "truncated", writableWithoutEnabled:change == "writable" || change == "disabled")
+  }
+
+  func testFreshEditRequiresExactNativeIdentityAndRawState() throws {
+    let source = try XCTUnwrap(scene())
+    XCTAssertTrue(source.matches(try XCTUnwrap(scene()), same: ==))
+    for fault in ["identity","heading","title","value","moved","selection","window","activity","group"] {
+      XCTAssertFalse(source.matches(try XCTUnwrap(scene(fault)), same: ==), fault)
+    }
+    XCTAssertNotNil(scene("writable"))
+    for fault in ["truncated","secure","enabled","disabled","missing","focus","ambiguous","hidden","surrogate","overflow"] {
+      XCTAssertNil(scene(fault), fault)
+    }
+  }
+
+  func testOnlyUnsupportedEnabledWithAllThreeWritablePropertiesCanQualify() {
+    for status: AXError in [.success,.cannotComplete,.noValue,.invalidUIElement,.attributeUnsupported] {
+      for count in 0...3 {
+        let writable = LiveEditScene<Int>.writableWithoutEnabled(status:status, settable:{ index in index < count })
+        XCTAssertEqual(writable, status == .attributeUnsupported && count == 3)
+      }
+    }
+  }
+
+  func testEveryNativeBatchStartsFromTheApprovedValueAndSelection() {
+    func state(_ text: String, _ selection: [Int]) -> LiveHelperBackend.BatchState {
+      .init(exact:LiveExact(role:"AXTextArea", subrole:"", label:"Editor", value:text,
+        enabled:true, title:nil, description:nil), selection:selection)
+    }
+    let base = state("a🟡!",[1,2])
+    let prefix = Array("🟣".utf16)
+    XCTAssertTrue(LiveHelperBackend.nativeBatchHolds(base, base, sent:[]))
+    XCTAssertFalse(LiveHelperBackend.nativeBatchHolds(base, state("a🟡!",[3,0]), sent:[]))
+    XCTAssertFalse(LiveHelperBackend.nativeBatchHolds(base, state("a🟢!",[1,2]), sent:[]))
+    XCTAssertTrue(LiveHelperBackend.nativeBatchHolds(base, state("a🟣!",[3,0]), sent:prefix))
+    XCTAssertFalse(LiveHelperBackend.nativeBatchHolds(base, state("a🟣new!",[3,3]), sent:prefix))
+    XCTAssertFalse(LiveHelperBackend.nativeBatchHolds(base, state("a🟣!",[1,0]), sent:prefix))
+  }
+
+  func testDocumentEvidenceCannotCoverTimeoutOtherOwnerOrNamedEdits() throws {
+    func proof(_ url: String = "file:///tmp/page.txt", operation: String = "insert", role: String = "AXTextArea",
+      parent: String = "AXScrollArea", status: AXError = .failure, writable: Bool = true) -> [UInt8]? {
+      LiveEditDocument.identity(URL(string:url),operation:operation,role:role,parent:parent,
+        description:status,writable:writable)
+    }
+    XCTAssertNotNil(proof())
+    XCTAssertNotEqual(proof(),proof("file:///tmp/another.txt"))
+    for url in ["https://example.test/page", "file://other.test/tmp/page", "file:///tmp/page?q=1"] {
+      XCTAssertNil(proof(url))
+    }
+    XCTAssertNil(proof(operation:"replace"))
+    XCTAssertNil(proof(role:"AXTextField"))
+    XCTAssertNil(proof(parent:"AXWebArea"))
+    XCTAssertNil(proof(writable:false))
+    for status: AXError in [.success,.noValue,.cannotComplete,.invalidUIElement,.attributeUnsupported] {
+      XCTAssertNil(proof(status:status))
+    }
+  }
+
+  func testOnlyTheFocusedDocumentDescriptionCanHaveTheExpectedReadError() throws {
+    let failure = LiveEditAttributes(values:[.absent(AXError.failure.rawValue)],actions:[])
+    let plain = LiveEditAttributes(values:[],actions:[])
+    func read(_ change: String = "") -> LiveEditScene<Int>? {
+      var field = LiveNode(role:"AXTextArea", label:"", value:"", frame:box, handle:2, focused:true)
+      field.enabledRead = nil
+      let tree: LiveEditScene<Int>.Tree = [(1, "AXWindow", "", 0, change == "additional" ? failure : plain),
+        (4,change == "web" ? "AXWebArea" : "AXScrollArea","",1,plain),
+        (2,"AXTextArea","",2,change == "nowReadable" ? plain : failure)]
+      return LiveEditScene(window:1, id:9, frame:frame, title:"Task", epoch:1, tree:tree,
+        nodes:[field], selection:NSRange(location:0,length:0), complete:true, writableWithoutEnabled:true,
+        document: change == "noFile" ? nil : Array((change == "another" ? "file:///b" : "file:///a").utf8))
+    }
+    let source = try XCTUnwrap(read())
+    XCTAssertTrue(source.matches(try XCTUnwrap(read()),same: ==))
+    XCTAssertFalse(source.matches(try XCTUnwrap(read("another")),same: ==))
+    for fault in ["noFile", "additional", "web", "nowReadable"] { XCTAssertNil(read(fault),fault) }
+  }
+}
+#endif

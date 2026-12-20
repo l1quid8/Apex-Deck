@@ -1371,6 +1371,89 @@ mod live {
         assert!(!methods.iter().any(|m| m == "driver/act"));
     }
 
+    fn exact_edit_helper(fault: &'static str) -> Arc<Reply> {
+        Arc::new(move |m, p| {
+            if m != "driver/observe" || p.get("exact_edit").is_none() {
+                return default_reply(m, p);
+            }
+            let view = p["view"].as_u64().unwrap();
+            let mut obs = observation(view);
+            obs["elements"][1]["value"] = json!("prior");
+            if view > 1 {
+                assert_eq!(p["edit_from"], 1);
+                assert_eq!(p["detail"], "ax");
+                match fault {
+                    "image" => obs["image"] = json!({"format":"jpeg","base64":"AQID"}),
+                    "draft" => obs["elements"][1]["value"] = json!("oops"),
+                    "heading" => obs["elements"][0]["label"] = json!("Red adapter"),
+                    "ref" => return Some(json!({"observation":obs,"edit_kind":p["exact_edit"],"edit_ref":"e1"})),
+                    "kind" => return Some(json!({"observation":obs,"edit_kind":"insert","edit_ref":"e2"})),
+                    "unknown" => return Some(json!({"observation":obs,"edit_kind":p["exact_edit"],"edit_ref":"e2","initial":"ok"})),
+                    "fallback" => return Some(obs),
+                    "extra" => {
+                        let mut other = obs["elements"][1].clone();
+                        other["ref"] = json!("e3");
+                        obs["elements"].as_array_mut().unwrap().push(other);
+                    }
+                    _ => {}
+                }
+            }
+            Some(json!({"observation":obs,"edit_kind":p["exact_edit"],"edit_ref":"e2"}))
+        })
+    }
+
+    #[tokio::test]
+    async fn exact_edit_uses_only_an_equivalent_fresh_view_after_a_repaint() {
+        for (kind, request) in [("replace", "type hello into Note without submitting"), ("insert", "Type “hello”")] {
+            let hold = Arc::new(tokio::sync::Semaphore::new(0));
+            let d = holding_decider(move |_, r| {
+                assert!(!r.allow_image && r.observation.image.is_none());
+                Ok(if kind == "replace" { replace_field(view_of(r), "e2", "v1") }
+                    else { type_text(view_of(r), None, "v1") })
+            }, hold.clone());
+            let mut r = rig(d.clone(), Level::Supervised, true, exact_edit_helper(""), with_vision(true)).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            // Establish a bound stream before the repaint. A new stream
+            // generation is always a cancellation, even for native edits.
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":1}}));
+            sleep(Duration::from_millis(50)).await;
+            goal(&mut r.app, request).await;
+            timeout(Duration::from_secs(2), async {
+                while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
+            }).await.unwrap();
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":2}}));
+            sleep(Duration::from_millis(90)).await;
+            hold.add_permits(3);
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(r.count("driver/observe"), 2);
+            assert_eq!(r.count("driver/act"), 1);
+            let log = r.log.lock().unwrap();
+            let read = log.iter().find(|(m, _)| m == "driver/observe").unwrap();
+            assert_eq!(read.1["exact_edit"], kind);
+            let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+            assert_eq!(act["binding"]["view"], 2);
+            assert_eq!(act["proposal"]["view"], 2);
+            assert_ne!(act["arm"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_edit_refuses_changed_or_unproven_refresh_before_approval() {
+        for fault in ["draft", "heading", "image", "ref", "fallback", "extra", "kind", "unknown"] {
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d, Level::Supervised, true, exact_edit_helper(fault), with_vision(true)).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "type hello into Note without submitting").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), 0, "{fault}");
+            assert_eq!(r.count("driver/cue"), 0, "{fault}");
+            assert_eq!(r.count("driver/observe"), 2, "{fault}");
+        }
+    }
+
     /// A frame notice that lands while the model is thinking makes its answer stale: the request is
     /// dropped where it stands (its answer is never waited for), the window is observed again, and
     /// only the newer answer can be used. A notice is not an observation by itself: the extra look

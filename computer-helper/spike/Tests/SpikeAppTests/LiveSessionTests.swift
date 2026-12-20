@@ -39,6 +39,11 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   }
   /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
   var projection: ((UInt64) -> [String: Any])?
+  var exactField: String?
+  func observeEdit(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
+    guard let exactField else { return nil }
+    return (exactField, ["view": view, "image": NSNull(), "withheld": NSNull()])
+  }
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] {
     projection?(view) ?? ["view": view, "withheld": NSNull()]
   }
@@ -1265,6 +1270,74 @@ final class LiveSessionTests: XCTestCase {
 
   private func watching(_ view: Int, _ generation: Int) -> [String: Any]? {
     call("driver/observe", ["view":view, "detail":"ax", "planning_generation":generation])
+  }
+
+  private func readEdit(_ view: Int, _ kind: String = "replace", from: Int? = nil) -> [String: Any]? {
+    var params: [String:Any] = ["view":view, "detail":"ax", "planning_generation":1, "exact_edit":kind]
+    if let from { params["edit_from"] = from }
+    return call("driver/observe", params)
+  }
+
+  private func beginEdit(_ kind: String = "replace") {
+    call("driver/fence", ["open":false, "planning_generation":1])
+    call("driver/target")
+    backend.exactField = "e2"
+    XCTAssertEqual(result(readEdit(1, kind))["edit_ref"] as? String, "e2")
+  }
+
+  func testExactEditFirstProjectionCannotAct() {
+    beginEdit()
+    call("driver/fence", ["open":true, "planning_generation":1])
+    let p: [String:Any] = ["verb":"replace_field","value":"v1","view":1,"ref":"e2"]
+    XCTAssertNotEqual(act(p, value:"x")["status"] as? String, "verified")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testExactEditOnlyFreshBoundNonSubmittingVerbCanAct() {
+    for fault in ["verb", "ref", "arm", "value", "line", "frame", "good", "insert"] {
+      setUp()
+      let kind = fault == "insert" ? "insert" : "replace"
+      beginEdit(kind)
+      backend.repaint?(1,1)
+      XCTAssertEqual(result(readEdit(2, kind, from:1))["edit_ref"] as? String, "e2")
+      call("driver/fence", ["open":true,"planning_generation":1])
+      var p: [String:Any] = ["verb":"replace_field","value":"v1","view":2,"ref":"e2"]
+      switch fault {
+      case "verb", "insert": p = ["verb":"type_text","value":"v1","view":2]
+      case "ref": p["ref"] = "e1"
+      case "value": p["value"] = "v2"
+      case "frame": backend.repaint?(1,2)
+      default: break
+      }
+      let receipt = act(p, value:fault == "line" ? "x\n" : "x", view:2, arm:fault == "arm")
+      let expected = fault == "good" || fault == "insert"
+      XCTAssertEqual(backend.delivered.count, expected ? 1 : 0, fault)
+      if fault == "frame" { expectFrameStale(receipt) }
+    }
+  }
+
+  func testExactEditCannotFallBackAfterInference() {
+    beginEdit()
+    backend.exactField = nil
+    XCTAssertNil(readEdit(2, from:1)?["result"])
+    XCTAssertNil(readEdit(3, from:1)?["result"])
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testExactEditMovingIslandDuringRevalidationCannotPost() {
+    beginEdit()
+    XCTAssertNotNil(readEdit(2, from:1)?["result"])
+    call("driver/fence", ["open":true,"planning_generation":1])
+    approve(action1)
+    backend.duringRevalidation = { [weak self] in
+      guard let self else { return }
+      self.live.receive(self.line("driver/fence", ["island_rects":[[0,0,300,240]]]))
+    }
+    let proposal: [String:Any] = ["verb":"replace_field","value":"v1","view":2,"ref":"e2"]
+    live.receive(line("driver/act", ["binding":binding(view:2),"proposal":proposal,"value":"x"]))
+    drain()
+    XCTAssertEqual(backend.refChecks, 1)
+    XCTAssertTrue(backend.delivered.isEmpty)
   }
 
   func testPlanningInputCancelsInferenceWithoutOpeningTheFence() {

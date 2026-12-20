@@ -20,6 +20,7 @@ final class LiveProjector {
     let nodes: [LiveNode<AXUIElement>]
     let ax: LiveAXRead<AXUIElement>
     var imageSafe = false
+    var editTree: LiveEditScene<AXUIElement>.Tree?
   }
 
   /// Check the unfiltered tree, including nodes that won't fit the 400-element projection.
@@ -35,8 +36,11 @@ final class LiveProjector {
   }
 
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
-  func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5, checkImage: Bool = false, requireWebArea: Bool = false) -> Read {
+  func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5, checkImage: Bool = false,
+    requireWebArea: Bool = false, forEdit: Bool = false) -> Read {
     var nodes: [LiveNode<AXUIElement>] = []
+    var editTree: LiveEditScene<AXUIElement>.Tree = []
+    var remainingUnits = 200_000
     var visited = 0
     var scan = ImageScan()
     let key = "axDeadline"
@@ -70,6 +74,12 @@ final class LiveProjector {
       let role = string(e, kAXRoleAttribute) ?? ""
       let subrole = checkImage ? imageAttribute(e, kAXSubroleAttribute) as? String : nil
       if checkImage { scan.visit(role, subrole ?? "") }
+      if forEdit {
+        guard scan.safe, !role.isEmpty, visited <= LiveObservationBuilder.maxElements,
+          let attributes = LiveEditAttributes.read(e,remaining:&remainingUnits)
+        else { scan.incomplete(); return }
+        editTree.append((e, role, subrole ?? "", depth, attributes))
+      }
       let zone = Self.zone(role: role, inherited: inherited, element: e)
       if depth > 0, LiveObservationBuilder.allowedRoles.contains(role) || role == "AXSecureTextField",
         let f = rect(e), f.intersects(frame) {
@@ -94,6 +104,7 @@ final class LiveProjector {
     }
     walk(window, depth: 0, zone: .body, area: .outside)
     // At most `maxElements`, most useful first (focus, sheets, toolbar, sidebar, enabled controls), in reading order.
+    let complete = forEdit && checkImage && editTree.count == visited && nodes.count <= LiveObservationBuilder.maxElements
     nodes = LiveObservationBuilder.prioritize(nodes)
 
     let projected = nodes
@@ -101,7 +112,7 @@ final class LiveProjector {
     let ax = LiveAXRead(windowID: windowID, frame: rect(window) ?? frame, elements: Array(projected),
                         childSurfaces: Self.childSurfaces(window))
     return Read(nodes: nodes, ax: ax, imageSafe: checkImage && scan.permitsImage(requireWebArea: requireWebArea) && ax.childSurfaces == 0
-      && ProcessInfo.processInfo.systemUptime < deadline)
+      && ProcessInfo.processInfo.systemUptime < deadline, editTree: complete ? editTree : nil)
   }
 
   /// Which region of the window `e` starts, so its descendants rank accordingly. A sheet stays a sheet.

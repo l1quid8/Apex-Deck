@@ -1,0 +1,161 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import SpikeCore
+
+/// A focused local document can have a writable text area whose optional
+/// description consistently returns AXError.failure. A file identity and a
+/// matching error on a separate read are required for that case alone.
+enum LiveEditDocument {
+  static func identity(_ url: URL?, operation: String, role: String, parent: String,
+    description: AXError, writable: Bool) -> [UInt8]? {
+    guard operation == "insert", role == "AXTextArea", parent == "AXScrollArea", writable,
+      description == .failure, let url, url.isFileURL, url.path.hasPrefix("/"),
+      url.host?.isEmpty != false, url.user == nil, url.password == nil, url.port == nil,
+      url.fragment == nil, url.query == nil, !url.lastPathComponent.isEmpty else { return nil }
+    return Array(url.absoluteString.utf8)
+  }
+
+  static func read(_ field: AXUIElement, window: AXUIElement, operation: String) -> [UInt8]? {
+    guard operation == "insert", let parent = element(field,kAXParentAttribute),
+      same(element(field,kAXWindowAttribute),window),
+      let document = attr(window,kAXDocumentAttribute) else { return nil }
+    let url = (document as? URL) ?? (document as? String).flatMap(URL.init(string:))
+    var ignored: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(field,kAXDescriptionAttribute as CFString,&ignored)
+    return identity(url, operation:operation, role:string(field,kAXRoleAttribute) ?? "",
+      parent:string(parent,kAXRoleAttribute) ?? "", description:status,
+      writable:LiveHelperBackend.writableWithoutEnabled(field))
+  }
+}
+
+/// The projection omits containers, clipped controls and offscreen nodes.
+/// They can still identify a recipient or a changed window. Retain their
+/// native state only within this pending edit, never in the model payload.
+struct LiveEditAttributes: Equatable {
+  enum Value: Equatable {
+    case absent(Int32), text([UInt16]), number(String), point(CGPoint), size(CGSize), range(Int,Int)
+  }
+  let values: [Value]
+  let actions: [String]
+
+  static func read(_ element: AXUIElement, remaining: inout Int) -> Self? {
+    let keys = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXEnabledAttribute,
+      kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXPlaceholderValueAttribute]
+    var result: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(element,keys as CFArray,[],&result) == .success,
+      let items = result as? [AnyObject], items.count == keys.count else { return nil }
+    var values: [Value] = []
+    for item in items {
+      if let text = item as? String {
+        guard text.utf16.count <= remaining else { return nil }
+        remaining -= text.utf16.count
+        values.append(.text(Array(text.utf16)))
+      } else if let number = item as? NSNumber {
+        values.append(.number(number.stringValue))
+      } else if CFGetTypeID(item) == AXValueGetTypeID() {
+        let value = item as! AXValue
+        switch AXValueGetType(value) {
+        case .axError:
+          var error = AXError.failure
+          guard AXValueGetValue(value,.axError,&error), error == .attributeUnsupported || error == .noValue
+            || (error == .failure && keys[values.count] == kAXDescriptionAttribute)
+          else { return nil }
+          values.append(.absent(error.rawValue))
+        case .cgPoint:
+          var point = CGPoint.zero
+          guard AXValueGetValue(value,.cgPoint,&point), point.x.isFinite, point.y.isFinite else { return nil }
+          values.append(.point(point))
+        case .cgSize:
+          var size = CGSize.zero
+          guard AXValueGetValue(value,.cgSize,&size), size.width.isFinite, size.height.isFinite else { return nil }
+          values.append(.size(size))
+        case .cfRange:
+          var range = CFRange()
+          guard AXValueGetValue(value,.cfRange,&range) else { return nil }
+          values.append(.range(range.location,range.length))
+        default: return nil
+        }
+      } else { return nil }
+    }
+    var names: CFArray?
+    guard AXUIElementCopyActionNames(element,&names) == .success, let actions = names as? [String] else { return nil }
+    return Self(values:values,actions:actions)
+  }
+}
+
+/// Kept inside the helper. Never derive edit authority from cleaned strings,
+/// numbered refs, or the apparent similarity of two pictures.
+struct LiveEditScene<H> {
+  typealias Tree = [(handle:H, role:String, subrole:String, depth:Int, attributes:LiveEditAttributes)]
+  let window: H
+  let id: CGWindowID
+  let frame: CGRect
+  let title: [UInt16]
+  let epoch: UInt64
+  let tree: Tree
+  let nodes: [LiveNode<H>]
+  let selection: NSRange
+  let field: LiveNode<H>
+  let document: [UInt8]?
+
+  /// Some native editors do not implement AXEnabled. An unreadable result,
+  /// a disabled field, or only one writable property is insufficient.
+  static func writableWithoutEnabled(status: AXError, settable: (Int) -> Bool) -> Bool {
+    status == .attributeUnsupported && (0..<3).allSatisfy(settable)
+  }
+
+  init?(window: H, id: CGWindowID, frame: CGRect, title: String, epoch: UInt64, tree: Tree,
+    nodes: [LiveNode<H>], selection: NSRange, complete: Bool, writableWithoutEnabled: Bool = false,
+    document: [UInt8]? = nil) {
+    let failures = tree.filter { $0.attributes.values.contains(.absent(AXError.failure.rawValue)) }
+    if !failures.isEmpty || document != nil {
+      guard document != nil, writableWithoutEnabled, failures.count == 1, failures.first?.role == "AXTextArea",
+        !tree.contains(where:{ $0.role == "AXWebArea" }) else { return nil }
+    }
+    let fields = nodes.filter { ActionCheck.textRoles.contains($0.role) }
+    guard complete, !tree.isEmpty, !frame.isEmpty, !nodes.isEmpty,
+      tree.filter({ ActionCheck.textRoles.contains($0.role) }).count == 1,
+      nodes.count <= LiveObservationBuilder.maxElements,
+      nodes.allSatisfy({ $0.recognized == nil && !Policy.protectedRole($0.role, $0.subrole) }),
+      fields.count == 1, let field = fields.first, field.focused,
+      ["AXTextField", "AXTextArea"].contains(field.role),
+      nodes.filter({ $0.focused }).count == 1, field.enabled,
+      field.enabledRead == true || (field.enabledRead == nil && writableWithoutEnabled),
+      let bounds = field.frame, !bounds.isEmpty, frame.contains(bounds),
+      let value = field.value, selection.location >= 0, selection.length >= 0,
+      selection.location <= value.utf16.count, selection.length <= value.utf16.count - selection.location,
+      let range = Range(selection, in:value), NSRange(range, in:value) == selection,
+      value.indices.contains(range.lowerBound) || range.lowerBound == value.endIndex,
+      value.indices.contains(range.upperBound) || range.upperBound == value.endIndex
+    else { return nil }
+    self.window = window
+    self.id = id
+    self.frame = frame
+    self.title = Array(title.utf16)
+    self.epoch = epoch
+    self.tree = tree
+    self.nodes = nodes
+    self.selection = selection
+    self.field = field
+    self.document = document
+  }
+
+  func matches(_ other: Self, same: (H,H) -> Bool) -> Bool {
+    guard id == other.id, same(window,other.window), frame == other.frame, title == other.title, document == other.document,
+      epoch == other.epoch, selection == other.selection, tree.count == other.tree.count,
+      nodes.count == other.nodes.count else { return false }
+    for (a,b) in zip(tree,other.tree) {
+      guard same(a.handle,b.handle), a.role == b.role, a.subrole == b.subrole,
+        a.depth == b.depth, a.attributes == b.attributes else { return false }
+    }
+    func exact(_ n: LiveNode<H>) -> LiveExact {
+      LiveExact(role:n.role, subrole:n.subrole, label:n.label, value:n.value, enabled:n.enabledRead,
+        title:n.titleRead, description:n.descriptionRead)
+    }
+    return zip(nodes,other.nodes).allSatisfy { a,b in
+      same(a.handle,b.handle) && a.frame == b.frame && a.focused == b.focused && a.enabled == b.enabled
+        && a.actions == b.actions && exact(a) == exact(b)
+    }
+  }
+}
+#endif

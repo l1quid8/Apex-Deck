@@ -2,6 +2,7 @@
 //! (supervised) cue → approval → one act → receipt → next observation.
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
+mod native_edit;
 mod progress;
 
 use super::activity::{code, Activity};
@@ -1309,6 +1310,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let goal = local_goal.clone().or(goal);
         let scrolling = goal.as_ref().is_some_and(progress::latest_message);
         let cursor_only = goal.as_ref().is_some_and(Goal::cursor_only);
+        let native_request = goal.as_ref().filter(|_| !acted && local_goal.is_none())
+            .and_then(native_edit::Kind::for_goal);
         let search_tail = goal.as_ref().and_then(progress::search_tail).map(str::to_owned);
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
@@ -1367,7 +1370,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
 
-        let (view, frame_before) = {
+        let (mut view, mut frame_before) = {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen {
                 return None;
@@ -1378,13 +1381,18 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         // Only a model that passed the click-by-pixel test at qualification is sent a screenshot.
         let mut allow_image = vision;
-        let observed = run.rpc.observe(view, allow_image, gen).await;
+        let observed = run.rpc.observe_for_edit(view, allow_image, gen,
+            native_request.map(native_edit::Kind::name), None).await;
         run.alive(gen)?;
         let observed_code = match &observed {
             Ok(_) => "ok".to_string(),
             Err(e) => rpc_code(e),
         };
-        let observation = observed.ok().and_then(|v| parse_observation(v, view));
+        let (observation, draft) = match observed.ok().and_then(|v| native_edit::Draft::read(v, view, native_request)) {
+            Some((o, draft)) => (Some(o), draft),
+            None => (None, None),
+        };
+        if draft.is_some() { allow_image = false; }
         run.deps.activity.log("observe", json!({"view":view,"rpc":observed_code,"parsed":observation.is_some(),
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
@@ -1528,7 +1536,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "steer", "query_unverifiable",
                 "Use up to 120 characters with no spaces at either end so I can check the search");
         }
-        let proposal = if let Some(progress::Search::Submit { button, .. }) = &search {
+        let mut proposal = if let Some(progress::Search::Submit { button, .. }) = &search {
             // The explicit query has been verified. The only permitted action is
             // a click on this fresh ref, subject to the same approval as any click.
             run.deps.activity.log("search_submit", json!({"step":step}));
@@ -1547,7 +1555,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             // once the budget is spent and the window moves again, ask instead of acting on a
             // picture already known to be out of date.
             let current = run.rpc.frame();
-            let decided = if current != frame_before {
+            // A qualified native draft has no screenshot or OCR. A repaint
+            // alone cannot change its input, but it still needs a new bound
+            // view before any approval. A different window always cancels.
+            let invalidated = |now: (u64, u64)| now.0 != frame_before.0
+                || (draft.is_none() && now.1 != frame_before.1);
+            let decided = if invalidated(current) {
                 // An observation can itself straddle a repaint. Do not send that image.
                 run.deps.activity.log("frame_stale", json!({"step":step,"from":frame_before.1,
                     "to":current.1,"kept":stale_frames,"dropped":true,"before_request":true}));
@@ -1570,7 +1583,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     loop {
                         tokio::time::sleep(Duration::from_millis(30)).await;
                         let now = run.rpc.frame();
-                        if now != frame_before {
+                        if invalidated(now) {
                             return now;
                         }
                     }
@@ -1590,7 +1603,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 match answer {
                     Some(answer) => {
                         let now = run.rpc.frame();
-                        if now != frame_before {
+                        if invalidated(now) {
                             run.deps.activity.log("frame_stale", json!({"step":step,
                                 "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true,
                                 "on_arrival":true}));
@@ -1659,6 +1672,34 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             if !matches!(&proposal.verb, Verb::ReplaceField { target, .. } if target == expected) {
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm the requested field");
             }
+        }
+        if let Some(draft) = draft {
+            if !draft.allows(&proposal.verb) {
+                return run.end(gen, "steer", "field_mismatch", "I couldn't confirm a single edit in the focused field");
+            }
+            let fresh = {
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen || core.intent_revision != rev { return None; }
+                let next = core.next_view;
+                core.next_view += 1;
+                next
+            };
+            let baseline = run.rpc.frame();
+            let response = run.rpc.observe_for_edit(fresh, false, gen, Some(draft.kind.name()), Some(view)).await;
+            run.alive(gen)?;
+            let matched = baseline.0 == frame_before.0 && baseline == run.rpc.frame()
+                && response.ok().is_some_and(|v| draft.matches(v, fresh, &observation));
+            run.deps.activity.log("edit_refresh", json!({"view":fresh,"matched":matched,
+                "repainted":frame_before.1 != baseline.1}));
+            if !matched {
+                return run.end(gen, "steer", "field_changed", "I couldn't verify the same field and selection, so I stopped");
+            }
+            // No approval or effect has been issued for the draft. Everything
+            // downstream uses the newly minted view and the ordinary frame guard.
+            proposal.view = fresh;
+            observation.view = fresh;
+            view = fresh;
+            frame_before = baseline;
         }
         // A request read whole allows exactly its steps, in order, each once, and nothing else; whether a step went
         // in is the helper's proof on its receipt (see `step_gate`).
