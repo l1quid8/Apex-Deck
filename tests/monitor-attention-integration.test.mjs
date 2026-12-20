@@ -588,6 +588,7 @@ const approvals = await import('../src/approvals.ts');
 const sidebarModel = await import('../src/sidebarModel.ts');
 const hostSession = await import('../src/hostSession.ts');
 const hostFacts = await import('../src/hostFacts.ts');
+const subThreads = await import('../src/subThreads.ts');
 
 function stubComponent(name) { const component = function StubComponent() { return null; }; component.displayName = name; return component; }
 
@@ -652,6 +653,7 @@ function realSidebar() {
     flagLabel: attention.label, workspaceFlag: attention.workspaceFlag,
     workspaceHost: hostSession.workspaceHost,
     ageWords: sidebarModel.ageWords, hostTints: sidebarModel.hostTints, projectGroups: sidebarModel.projectGroups, sidebarSections: sidebarModel.sidebarSections, twinPath: sidebarModel.twinPath,
+    cleanParentId: subThreads.cleanParentId, projectSubThreads: subThreads.projectSubThreads, readSubThreadFolds: subThreads.readSubThreadFolds, subThreadKey: subThreads.subThreadKey, writeSubThreadFolds: subThreads.writeSubThreadFolds,
     dotState: hostFacts.dotState,
     DOT_WORDS: hostFacts.DOT_WORDS, DeckIcon: stubComponent('DeckIcon'),
     MenuList: stubComponent('MenuList'), HoverCard: stubComponent('HoverCard'), ProjectCard: stubComponent('ProjectCard'), ThreadCard: stubComponent('ThreadCard'),

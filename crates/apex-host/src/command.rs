@@ -1714,8 +1714,11 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 299);
+        assert_eq!(names.len(), 302);
         for name in [
+            "room_delete_preview",
+            "sub_thread_create",
+            "linked_thread_query",
             "usage_snapshot",
             "usage_plan_reset",
             "finance_snapshot",
