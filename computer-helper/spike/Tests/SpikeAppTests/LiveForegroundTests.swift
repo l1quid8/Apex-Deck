@@ -43,6 +43,39 @@ final class LiveForegroundTests: XCTestCase {
     XCTAssertFalse(LiveForeground.isCandidate(cursor,at:CGPoint(x:350,y:50)))
   }
 
+  func testSeveralSystemSpritesCanExistButOnlyTheStationaryOneAtTheSpotIsSkipped() {
+    let others = (0..<4).map { index in
+      Row(number:110+index,pid:cursor.pid,layer:cursor.layer,alpha:1,
+        frame:CGRect(x:index < 2 ? 720 : 805,y:55,width:28,height:28))
+    }
+    let rows = [cursor] + others + [target]
+    XCTAssertEqual(top(rows),target.number)
+    XCTAssertEqual(top(rows,again:others.reversed() + [cursor,target]),target.number)
+    XCTAssertNotEqual(top(rows,authentic:false),target.number)
+    XCTAssertNotEqual(top(rows,moved:true),target.number)
+    XCTAssertNotEqual(top(rows,again:[cursor,target]),target.number)
+    XCTAssertNotEqual(top([cursor,target],again:rows),target.number)
+    for mode in ["duplicate","otherPID","moving","spoof","transparent","oversized","nan","intersects","underneath"] {
+      var wrong = rows
+      switch mode {
+      case "duplicate": wrong[1].number = cursor.number
+      case "otherPID": wrong[1].pid += 1
+      case "moving": wrong[1].frame.origin.y += 1
+      case "spoof": wrong[1].number = target.number
+      case "transparent": wrong[1].alpha = 0
+      case "oversized": wrong[1].frame.size.width = 90
+      case "nan": wrong[1].frame.origin.y = .nan
+      case "intersects": wrong[1].frame = cursor.frame.offsetBy(dx:16,dy:0)
+      default: wrong[1].frame = cursor.frame
+      }
+      XCTAssertNotEqual(top(rows,again:wrong),target.number,mode)
+      if mode != "moving" { XCTAssertNotEqual(top(wrong),target.number,mode) }
+    }
+    let cover = Row(number:99,pid:11,layer:10,alpha:1,frame:cursor.frame)
+    XCTAssertNotEqual(top(rows,again:[cursor,cover]+others+[target]),target.number)
+    XCTAssertNotEqual(top([cursor,cover]+others+[target]),target.number)
+  }
+
   func testUnderlyingOverlayRemainsBlockingBeforeAndAfterIdentityCheck() {
     var overlay = target
     overlay.number = 59
