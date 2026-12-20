@@ -203,6 +203,87 @@ impl Isolation {
         self
     }
 
+    /// Enforce that the staged credential inside this private sandbox is a
+    /// subscription/OAuth login (never API-key mode, missing, or unreadable).
+    /// Used by ApexDriver's subscription-only transport so shared gateway API
+    /// mode stays untouched for other callers.
+    pub(crate) fn verify_subscription_auth(&self, tool: AgentTool) -> Result<(), ParticipantError> {
+        let reject = |msg: &str| Err(failed(msg));
+        let read_json = |relative: &str| -> Result<serde_json::Value, ParticipantError> {
+            let bytes = std::fs::read(self.root.dir.join(relative))
+                .map_err(|_| failed("subscription sign-in is missing or unreadable"))?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| failed("subscription sign-in is invalid JSON"))
+        };
+        match tool {
+            AgentTool::Codex => {
+                let doc = read_json("home/.codex/auth.json")?;
+                let has_api_key = doc["OPENAI_API_KEY"]
+                    .as_str()
+                    .is_some_and(|k| !k.trim().is_empty());
+                let is_chatgpt = doc["auth_mode"].as_str() == Some("chatgpt");
+                let has_access = doc["tokens"]["access_token"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty());
+                if has_api_key || !is_chatgpt || !has_access {
+                    return reject("ApexDriver subscription route requires a ChatGPT subscription login, not API-key mode");
+                }
+                Ok(())
+            }
+            AgentTool::Muse => {
+                let doc = read_json("config/muse/auth.json")?;
+                let meta = &doc["providers"]["meta"];
+                let is_oauth = meta["mechanism"].as_str() == Some("oauth");
+                let has_access = meta["access_token"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty());
+                if !is_oauth || !has_access {
+                    return reject("ApexDriver subscription route requires a Muse OAuth subscription login");
+                }
+                Ok(())
+            }
+            AgentTool::Gemini => {
+                if let Ok(doc) = read_json("home/.gemini/antigravity-cli/antigravity-oauth-token") {
+                    if doc["token"]["access_token"]
+                        .as_str()
+                        .is_some_and(|t| !t.trim().is_empty())
+                    {
+                        return Ok(());
+                    }
+                    return reject("ApexDriver subscription route requires a valid Antigravity OAuth login");
+                }
+                let doc = read_json("home/.gemini/oauth_creds.json")?;
+                if doc["access_token"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty())
+                {
+                    return Ok(());
+                }
+                reject("ApexDriver subscription route requires a Gemini OAuth subscription login")
+            }
+            AgentTool::Grok => {
+                fn has_oauth_token(v: &serde_json::Value) -> bool {
+                    match v {
+                        serde_json::Value::Object(map) => {
+                            let direct = ["access_token", "key"]
+                                .into_iter()
+                                .any(|k| map.get(k).and_then(|s| s.as_str()).is_some_and(|s| !s.trim().is_empty()));
+                            direct || map.values().any(has_oauth_token)
+                        }
+                        serde_json::Value::Array(items) => items.iter().any(has_oauth_token),
+                        _ => false,
+                    }
+                }
+                let doc = read_json("config/grok/auth.json")?;
+                if !has_oauth_token(&doc) {
+                    return reject("ApexDriver subscription route requires a Grok OAuth subscription login");
+                }
+                Ok(())
+            }
+            AgentTool::ClaudeCode => Ok(()),
+        }
+    }
+
     fn write(&self, relative: &str, value: &str) -> Result<(), ParticipantError> {
         let target = self.root.dir.join(relative);
         std::fs::create_dir_all(target.parent().unwrap())

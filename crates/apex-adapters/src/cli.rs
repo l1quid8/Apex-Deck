@@ -158,6 +158,21 @@ impl CliParticipant {
         self
     }
 
+    /// Reuse a pre-staged, verified `Isolation` sandbox without re-staging
+    /// credentials (avoids TOCTOU between verification and spawn).
+    pub(crate) fn with_isolation(
+        mut self,
+        isolation: std::sync::Arc<crate::gateway_sandbox::Isolation>,
+    ) -> Self {
+        self.cwd = None;
+        self.codex_hook = None;
+        self.temp = None;
+        self.isolation = Some(isolation);
+        self.cargo_target_dir = None;
+        self.deck = None;
+        self
+    }
+
     /// A tool-free turn that uses the person's own provider login on Linux,
     /// as every turn does on a Mac. Claude skips the jail, relying on the same
     /// protocol-level tool refusal as on a Mac; the other agents already run

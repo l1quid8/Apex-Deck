@@ -584,6 +584,12 @@ fn stage_subscription_image(
     Ok(Some(img_path))
 }
 
+fn has_claude_api_key_env(get_var: impl Fn(&str) -> Option<String>) -> bool {
+    ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+        .into_iter()
+        .any(|name| get_var(name).is_some_and(|v| !v.trim().is_empty()))
+}
+
 impl Transport for SubscriptionTransport {
     fn post<'a>(
         &'a self,
@@ -599,6 +605,35 @@ impl Transport for SubscriptionTransport {
             let system = body["system"].as_str().ok_or(DecisionError::Transport)?;
             let mut user_content = body["user_text"].as_str().ok_or(DecisionError::Transport)?.to_string();
 
+            let backend = Backend::Agent { tool, model: Some(model) };
+
+            // Enforce subscription-only auth against the actual staged login
+            // (never API-key mode, missing, or unreadable). The same verified
+            // `Isolation` instance is passed directly to `CliParticipant` so
+            // credentials cannot swap between check and spawn.
+            let verified_isolation = if tool == AgentTool::ClaudeCode {
+                if has_claude_api_key_env(|k| std::env::var(k).ok()) {
+                    return Err(DecisionError::Transport);
+                }
+                None
+            } else {
+                let iso_backend = backend.clone();
+                let iso_path = path.clone();
+                let isolation = tokio::task::spawn_blocking(move || {
+                    let iso = crate::gateway_sandbox::Isolation::new_with_path_for_agy(
+                        &iso_backend,
+                        iso_path.as_deref(),
+                        false,
+                    )?;
+                    iso.verify_subscription_auth(tool)?;
+                    Ok::<_, apex_core::ParticipantError>(iso)
+                })
+                .await
+                .map_err(|_| DecisionError::Transport)?
+                .map_err(|_| DecisionError::Transport)?;
+                Some(std::sync::Arc::new(isolation))
+            };
+
             let scratch = create_private_temp_dir()?;
             let _guard = TempDirGuard(scratch.clone());
 
@@ -613,7 +648,7 @@ impl Transport for SubscriptionTransport {
                 can_read_images: false,
                 id: ParticipantId::new("apex-driver-subscription"),
                 display_name: "ApexDriver".into(),
-                backend: Backend::Agent { tool, model: Some(model) },
+                backend,
                 persona: String::new(),
                 access: Access::Read,
                 effort: None,
@@ -629,9 +664,12 @@ impl Transport for SubscriptionTransport {
                 attachment_roots,
                 ..Default::default()
             };
-            let participant = crate::CliParticipant::new(config)
+            let mut participant = crate::CliParticipant::new(config)
                 .with_context(&context)
                 .with_tools_disabled();
+            if let Some(isolation) = verified_isolation {
+                participant = participant.with_isolation(isolation);
+            }
             let request = TurnRequest {
                 system: system.to_string(),
                 turns: vec![ViewTurn {
@@ -1071,5 +1109,162 @@ mod tests {
         let _ = std::fs::remove_dir_all(&missing);
         let image_val = json!({"mime": "image/png", "base64": "AAAA"});
         assert_eq!(stage_subscription_image(&missing, &image_val).unwrap_err(), DecisionError::Transport);
+    }
+
+    #[test]
+    fn claude_api_key_env_detection() {
+        assert!(!has_claude_api_key_env(|_| None));
+        assert!(!has_claude_api_key_env(|_| Some("   ".into())));
+        assert!(has_claude_api_key_env(|k| (k == "ANTHROPIC_API_KEY").then(|| "sk-test".into())));
+        assert!(has_claude_api_key_env(|k| (k == "ANTHROPIC_AUTH_TOKEN").then(|| "tok-test".into())));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscription_transport_enforces_chatgpt_auth_and_blocks_mode_switch() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let dir = create_private_temp_dir().unwrap();
+        let _dir_guard = TempDirGuard(dir.clone());
+        let bin_dir = dir.join("bin");
+        let codex_home = dir.join("codex-home");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&codex_home).unwrap();
+
+        let codex_bin = bin_dir.join("codex");
+        let script = r#"#!/bin/sh
+case " $* " in *" mcp list --json "*) echo '[]'; exit 0;; esac
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo '{"id":0,"result":{}}';;
+    *'"plugin/list"'*) echo "{\"id\":$id,\"result\":{}}";;
+    *'"mcpServerStatus/list"'*) echo "{\"id\":$id,\"result\":{\"data\":[]}}";;
+    *'"thread/start"'*)
+      case "$line" in *'"model":"gpt-6.1-terra"'*) ;; *) exit 2;; esac
+      if grep -q 'offline-test-placeholder' "$HOME/.codex/auth.json" 2>/dev/null; then
+        echo '{"id":1,"result":{"thread":{"id":"T"}}}'
+      elif grep -q '"auth_mode":"chatgpt"' "$HOME/.codex/auth.json" 2>/dev/null; then
+        echo '{"id":1,"result":{"thread":{"id":"T"}}}'
+      else
+        exit 3
+      fi;;
+    *'"turn/start"'*)
+      case "$line" in *'"type":"image"'*'data:image/png;base64,iVBORw0KGgpmaXh0dXJl'*) ;; *) exit 4;; esac
+      if grep -q 'offline-test-placeholder' "$HOME/.codex/auth.json" 2>/dev/null; then
+        msg="api-mode-leaked"
+      else
+        msg="ok-chatgpt"
+      fi
+      echo "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"u1\"}}}"
+      echo "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"T\",\"turnId\":\"u1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m1\",\"text\":\"$msg\"}}}"
+      echo '{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"u1","status":"completed"}}}';;
+    *'"account/rateLimits/read"'*) echo "{\"id\":$id,\"result\":{}}";;
+  esac
+done
+"#;
+        std::fs::write(&codex_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&codex_bin).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&codex_bin, perms).unwrap();
+
+        let prev_codex_home = std::env::var_os("CODEX_HOME");
+        std::env::set_var("CODEX_HOME", &codex_home);
+        let _env_guard = EnvGuard { key: "CODEX_HOME", prev: prev_codex_home };
+
+        let path = format!("{}:/bin:/usr/bin", bin_dir.display());
+        let transport = SubscriptionTransport::new(Some(path));
+        let body = json!({
+            "system": "offline",
+            "user_text": "offline",
+            "model": "gpt-6.1-terra",
+            "image": {
+                "mime": "image/png",
+                "base64": "iVBORw0KGgpmaXh0dXJl"
+            }
+        });
+        let auth_path = codex_home.join("auth.json");
+
+        // 1. Missing auth file -> fail closed.
+        assert_eq!(
+            transport.post("subscription://codex/subscription", None, &body).await.unwrap_err(),
+            DecisionError::Transport
+        );
+
+        // 2. Staged API-key mode -> fail closed (never returns "api-mode-leaked").
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&json!({
+                "auth_mode": "apikey",
+                "OPENAI_API_KEY": "offline-test-placeholder"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            transport.post("subscription://codex/subscription", None, &body).await.unwrap_err(),
+            DecisionError::Transport
+        );
+
+        // 3. Valid ChatGPT subscription mode (unexpired JWT) -> succeeds with model pin & image.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&json!({ "exp": now + 3600 })).unwrap());
+        let jwt = format!("header.{claims}.sig");
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&json!({
+                "auth_mode": "chatgpt",
+                "OPENAI_API_KEY": null,
+                "tokens": {
+                    "access_token": jwt,
+                    "id_token": "id-tok",
+                    "account_id": "acct-1",
+                    "refresh_token": "canonical-refresh"
+                },
+                "last_refresh": "2026-12-20T00:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (status, bytes) = transport
+            .post("subscription://codex/subscription", None, &body)
+            .await
+            .expect("valid ChatGPT subscription login should succeed");
+        assert_eq!(status, 200);
+        assert_eq!(String::from_utf8_lossy(&bytes), "ok-chatgpt");
+
+        // 4. Switch from subscription to API-key mode after qualification ->
+        //    dispatch must refuse immediately.
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&json!({
+                "auth_mode": "apikey",
+                "OPENAI_API_KEY": "offline-test-placeholder"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            transport.post("subscription://codex/subscription", None, &body).await.unwrap_err(),
+            DecisionError::Transport
+        );
     }
 }
