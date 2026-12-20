@@ -6,6 +6,8 @@ dist/
 release/
 staging/
 dist-phone/
+# Built by scripts/build-iroh-mobile-android.sh
+android/app/src/main/jniLibs/
 build/DerivedData/
 err*.txt
 __pycache__/
