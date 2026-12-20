@@ -1223,4 +1223,100 @@ mod review_tests {
         drop(host);
         let _ = std::fs::remove_dir_all(data);
     }
+
+    #[tokio::test]
+    async fn ending_paused_runner_preserves_unrelated_approval() {
+        let (data, host, started) = test_host("end-paused-approval");
+        let start = {
+            let service = host.runner_service.lock().unwrap();
+            match service
+                .start(
+                    RunnerStartInput {
+                        id: "r".into(),
+                        request_id: "start".into(),
+                        expected_room_revision: None,
+                        runner: RunnerStartPayload {
+                            schema_version: 1,
+                            kind: RunnerKind::Goal,
+                            objective: Some("Finish work".into()),
+                            prompt: None,
+                            interval_seconds: None,
+                            workers: vec!["w".into()],
+                            checker: None,
+                            limits: RunnerLimits::default_limits(),
+                            checks: vec![],
+                        },
+                    },
+                    started,
+                )
+                .unwrap()
+            {
+                RunnerMutation::Applied(s) => s,
+                other => panic!("start failed: {other:?}"),
+            }
+        };
+        let paused = match host
+            .runner_service
+            .lock()
+            .unwrap()
+            .action(
+                RunnerActionInput {
+                    id: "r".into(),
+                    runner_id: start.id.clone(),
+                    expected_revision: start.revision,
+                    request_id: "pause".into(),
+                    action: RunnerActionPayload {
+                        action: "pause".into(),
+                        interval_seconds: None,
+                        limits: None,
+                    },
+                },
+                started + 100,
+            )
+            .unwrap()
+        {
+            RunnerMutation::Applied(s) => s,
+            other => panic!("pause failed: {other:?}"),
+        };
+        assert_eq!(paused.phase, RunnerPhase::Paused);
+        assert!(paused.in_flight.is_none());
+
+        let handle = host.handle("r").unwrap();
+        let (req_id, rx) = handle.approvals.open_for(ParticipantId::new("w"));
+
+        host.room_runner_action(RunnerActionInput {
+            id: "r".into(),
+            runner_id: paused.id.clone(),
+            expected_revision: paused.revision,
+            request_id: "end".into(),
+            action: RunnerActionPayload {
+                action: "end".into(),
+                interval_seconds: None,
+                limits: None,
+            },
+        })
+        .await
+        .unwrap();
+
+        let after = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("r")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.phase, RunnerPhase::Ended);
+        assert_eq!(
+            handle.approvals.waiting(),
+            1,
+            "ending a paused runner must not reject an unrelated pending approval"
+        );
+        assert!(handle
+            .approvals
+            .resolve(&req_id, apex_core::Decision::Approve));
+        let _ = rx.await;
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
 }

@@ -2652,13 +2652,36 @@ impl Host {
         let previous = self.runner_service.lock().unwrap().state(&room)?;
         let res = self.runner_service.lock().unwrap().action(input, now_ms)?;
         if matches!(res, crate::runner::service::RunnerMutation::Applied(_)) {
-            if matches!(action.as_str(), "pause" | "end")
-                || matches!(&res,crate::runner::service::RunnerMutation::Applied(s) if s.phase==crate::runner::RunnerPhase::Paused && previous.as_ref().is_some_and(|p| p.phase != crate::runner::RunnerPhase::Paused || p.in_flight.is_some()))
+            let previous_owns_turn = previous.as_ref().is_some_and(|p| {
+                p.in_flight.is_some()
+                    || matches!(
+                        p.phase,
+                        crate::runner::RunnerPhase::Running | crate::runner::RunnerPhase::Waiting
+                    )
+            });
+            let transitioned_to_paused = matches!(
+                &res,
+                crate::runner::service::RunnerMutation::Applied(s)
+                    if s.phase == crate::runner::RunnerPhase::Paused
+            ) && previous.as_ref().is_some_and(|p| {
+                p.phase != crate::runner::RunnerPhase::Paused || p.in_flight.is_some()
+            });
+            if previous_owns_turn
+                && (matches!(action.as_str(), "pause" | "end") || transitioned_to_paused)
             {
                 if let Ok(handle) = self.handle(&room) {
                     handle.runtime.stop(None);
                     if action == "end" {
                         handle.approvals.reject_all();
+                    }
+                }
+            } else if action == "end" {
+                if let Some(req_id) = previous
+                    .as_ref()
+                    .and_then(|p| p.pending_request_id.as_deref())
+                {
+                    if let Ok(handle) = self.handle(&room) {
+                        handle.approvals.resolve(req_id, apex_core::Decision::Reject);
                     }
                 }
             }
