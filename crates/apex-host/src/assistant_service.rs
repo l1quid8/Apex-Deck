@@ -3508,7 +3508,7 @@ mod tests {
         use std::io::{Read, Write};
         let f = fixture();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let base_url = format!("http://{}/image-worker/v1", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0; 8192];

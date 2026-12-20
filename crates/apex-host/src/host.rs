@@ -10588,7 +10588,7 @@ done
         use std::io::{Read, Write};
         // A stand-in model server that answers every request with one model.
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}/v1", server.local_addr().unwrap());
+        let base = format!("http://{}/saved-agent/v1", server.local_addr().unwrap());
         std::thread::spawn(move || {
             for stream in server.incoming().flatten() {
                 let mut stream = stream;

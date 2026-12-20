@@ -647,6 +647,8 @@ const attentionRows = nav => {
 
 function realSidebar() {
   return mountComponent('Sidebar.tsx', 'ProjectSidebar', {
+    // These attention fixtures have no shared topic histories.
+    topicRows: (items, _lookup, _load, render) => items.map(render),
     shortcutList,
     assistantIdentityKey,assistantAppearance,Avatar:stubComponent('Avatar'),createAssistantAvatarApi:()=>undefined,AssistantTeamRow:stubComponent('AssistantTeamRow'),assistantStatus,
     flagLabel: attention.label, workspaceFlag: attention.workspaceFlag,
