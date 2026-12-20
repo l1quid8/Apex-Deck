@@ -1475,6 +1475,34 @@ mod live {
     }
 
     #[tokio::test]
+    async fn approved_native_edit_survives_only_repaints_in_the_same_capture() {
+        for (kind, request) in [("replace", "type hello into Note without submitting"),
+            ("insert", "Type “hello”"), ("newline", "Press Return")] {
+            for stream in [2, 1] {
+                let d = decider(move |_, r| Ok(match kind {
+                    "replace" => replace_field(view_of(r), "e2", "v1"),
+                    "insert" => type_text(view_of(r), None, "v1"),
+                    _ => press_key(view_of(r), "return"),
+                }), false);
+                let mut r = rig(d, Level::Supervised, true, exact_edit_helper(""), with_vision(true)).await;
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                    "params":{"session":r.app.session,"generation":1,"revision":1}}));
+                sleep(Duration::from_millis(40)).await;
+                goal(&mut r.app, request).await;
+                let confirm = r.app.until(is_confirm).await.pop().unwrap();
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                    "params":{"session":r.app.session,"generation":stream,"revision":2}}));
+                sleep(Duration::from_millis(50)).await;
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed",
+                    "params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+                r.app.goal_over().await;
+                assert_eq!(r.count("driver/observe"), 2);
+                assert_eq!(r.count("driver/act"), usize::from(stream == 1 && kind != "newline"), "{kind} {stream}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn exact_document_return_needs_a_second_proof_and_only_one_bare_key() {
         for mode in ["ok","modifier","other","draft","fallback"] {
             let d = decider(move |_,r| Ok(press_key(view_of(r),match mode {

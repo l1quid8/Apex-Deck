@@ -13,6 +13,10 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    pub(super) fn rechecks_native_state(self) -> bool {
+        matches!(self, Self::Insert | Self::Replace | Self::Pause)
+    }
+
     pub(super) fn for_goal(goal: &Goal) -> Option<Self> {
         if goal.handles.is_empty()
             && goal.field.is_none()
@@ -145,23 +149,26 @@ impl Draft {
     }
 }
 
-/// This may refresh the enqueue revision only for the one-click, AX-only
-/// Pause proved by the helper. Never use it for an image or a generic click.
-pub(super) struct Player {
+/// Single-use binding to the newly projected AX view. The helper rechecks
+/// the live capture, exact responder and selection or player at delivery.
+pub(super) struct Refreshed {
     view: u64,
-    target: String,
+    draft: Draft,
+    literal: Option<String>,
 }
 
-impl Player {
-    pub(super) fn bound(draft: &Draft, view: u64) -> Option<Self> {
-        (draft.kind == Kind::Pause).then(|| Self {
-            view,
-            target: draft.field.clone(),
-        })
+impl Refreshed {
+    pub(super) fn bind(draft: Draft, view: u64, literal: Option<&String>) -> Option<Self> {
+        if !draft.kind.rechecks_native_state()
+            || (draft.kind == Kind::Pause) != literal.is_none()
+        {
+            return None;
+        }
+        Some(Self { view, draft, literal: literal.cloned() })
     }
 
-    pub(super) fn matches(&self, view: u64, verb: &Verb) -> bool {
-        view == self.view && matches!(verb,Verb::Click{ target } if *target == self.target)
+    pub(super) fn matches(&self, view: u64, verb: &Verb, value: Option<&str>) -> bool {
+        view == self.view && self.draft.allows(verb) && self.literal.as_deref() == value
     }
 }
 

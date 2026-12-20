@@ -1714,7 +1714,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm the requested field");
             }
         }
-        let mut player = None;
+        let mut refreshed = None;
         if let Some(draft) = draft {
             let pause = draft.kind == native_action::Kind::Pause;
             if pause && !(browser && matches!(&selection,Some(progress::Selection::Playback{pause:true,..}))) {
@@ -1735,7 +1735,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             let response = run.rpc.observe_for_action(fresh, false, gen, Some(draft.kind.name()), Some(view)).await;
             run.alive(gen)?;
             let current = run.rpc.frame();
-            let matched = baseline.0 == frame_before.0 && baseline.0 == current.0 && (pause || baseline == current)
+            let matched = baseline.0 == frame_before.0 && baseline.0 == current.0
+                && (draft.kind.rechecks_native_state() || baseline == current)
                 && response.ok().is_some_and(|v| draft.matches(v, fresh, &observation));
             run.deps.activity.log("native_refresh", json!({"view":fresh,"matched":matched,
                 "repainted":frame_before.1 != baseline.1}));
@@ -1744,9 +1745,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "field_changed", "I couldn't verify the same field and selection, so I stopped");
             }
             // No approval or effect has been issued for the draft. Everything
-            // downstream uses the newly minted view. Pause also pins the
-            // native control through dispatch while video pixels advance.
-            player = native_action::Player::bound(&draft,fresh);
+            // downstream uses the newly minted view and exact action.
+            refreshed = native_action::Refreshed::bind(draft, fresh, handles.get("v1"));
             proposal.view = fresh;
             observation.view = fresh;
             view = fresh;
@@ -1996,7 +1996,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             core.pending_step = step_act;
             core.pending_scroll = scroll_act;
         }
-        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm, frame_before, player).await;
+        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
@@ -2678,7 +2678,7 @@ async fn confirm_and_act(
     submit_into: Option<&str>,
     arm: bool,
     frame_before: (u64, u64),
-    player: Option<native_action::Player>,
+    refreshed: Option<native_action::Refreshed>,
 ) -> Option<Receipt> {
     let wire = act_json(proposal)?;
     // Only the Host's own Return names a field (`into`, outside the model's proposal grammar): the helper sends it
@@ -2801,8 +2801,8 @@ async fn confirm_and_act(
         // No await or logging between the last generation/frame checks and enqueue.
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None; }
-        let frame = match player {
-            Some(control) if control.matches(view,&proposal.verb) && !arm && value.is_none() && submit_into.is_none() => {
+        let frame = match refreshed {
+            Some(proof) if proof.matches(view, &proposal.verb, value) && !arm && submit_into.is_none() => {
                 let current = run.rpc.frame();
                 if current.0 == frame_before.0 { current } else { frame_before }
             }

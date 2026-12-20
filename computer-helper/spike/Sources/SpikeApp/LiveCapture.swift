@@ -29,6 +29,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   /// Counts material repaints of the bound window. The Host discards a planner answer that was
   /// decided on an older picture, so this is only ever read through the notice below.
   private var frameRevision: UInt64 = 0
+  private var continuityRevision: UInt64 = 0
   /// Which binding this capture is. A new capture restarts `frameRevision` at zero, so the Host
   /// would ignore every low revision of a new window after a high one (review of 805f34df). A
   /// notice therefore carries its generation, and a new binding's capture starts one on.
@@ -109,7 +110,19 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     return revs.snapshot(at: ProcessInfo.processInfo.systemUptime)
   }
 
+  /// A material repaint need not change native AX state. A lost, expired
+  /// or resized stream always retires the previous native observation.
+  var continuity: UInt64? {
+    lock.lock(); defer { lock.unlock() }
+    guard !stopped, latest != nil else { return nil }
+    switch revs.snapshot(at: ProcessInfo.processInfo.systemUptime).state {
+    case .live, .idle: return continuityRevision
+    default: return nil
+    }
+  }
+
   private func clearEvidenceLocked() {
+    continuityRevision &+= 1
     latest = nil
     geometry = nil
     decisionFrames = DecisionFrames()

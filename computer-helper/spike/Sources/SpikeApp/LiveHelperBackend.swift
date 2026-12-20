@@ -197,6 +197,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var target: WindowTarget?
   private var capture: LiveCapture?
   private var captureStarted = false
+  var captureContinuity: UInt64? { captureStarted ? capture?.continuity : nil }
   /// Called on the capture queue for each material repaint, already bound to the session's notice. It carries the
   /// capture's generation as well as its revision: a new capture starts counting again from one (review of 805f34df).
   private var onFrame: (@Sendable (UInt64, UInt64) -> Void)?

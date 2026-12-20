@@ -5,6 +5,7 @@ import XCTest
 @testable import SpikeApp
 
 final class FakeBackend: LiveBackend, @unchecked Sendable {
+  var captureContinuity: UInt64? = 9
   var repaint: (@Sendable (UInt64, UInt64) -> Void)?
   var duringRevalidation: (() -> Void)?
   var beforeEffect: (() -> Void)?
@@ -56,7 +57,11 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var exempt = [CGRect]()
   var aborts = 0, closes = 0
   var windowChecks = 0, refChecks = 0
-  func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { windowChecks += 1; if let revalidateError { throw revalidateError } }
+  func revalidateWindow(view: UInt64, exempt: [CGRect]) throws {
+    windowChecks += 1
+    duringRevalidation?()
+    if let revalidateError { throw revalidateError }
+  }
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {
     refChecks += 1; self.exempt = exempt
     duringRevalidation?()
@@ -1358,13 +1363,46 @@ final class LiveSessionTests: XCTestCase {
       case "verb", "insert": p = ["verb":"type_text","value":"v1","view":2]
       case "ref": p["ref"] = "e1"
       case "value": p["value"] = "v2"
-      case "frame": backend.repaint?(1,2)
+      case "frame": backend.repaint?(2,2)
       default: break
       }
       let receipt = act(p, value:fault == "line" ? "x\n" : "x", view:2, arm:fault == "arm")
       let expected = fault == "good" || fault == "insert"
       XCTAssertEqual(backend.delivered.count, expected ? 1 : 0, fault)
       if fault == "frame" { expectFrameStale(receipt) }
+    }
+  }
+
+  func testNativeEditNeedsOneUnbrokenStreamThroughLastGate() {
+    for kind in ["insert", "replace"] {
+      for fault in ["paint", "beforeRefresh", "duringCheck", "duringDelivery", "gone", "takeover"] {
+        setUp()
+        backend.repaint?(3, 1)
+        beginEdit(kind)
+        if fault == "beforeRefresh" { backend.captureContinuity = 10 }
+        let refreshed = readEdit(2, kind, from: 1)
+        if fault == "beforeRefresh" {
+          XCTAssertNil(refreshed?["result"])
+          continue
+        }
+        XCTAssertNotNil(refreshed?["result"])
+        call("driver/fence", ["open":true,"planning_generation":1])
+        backend.repaint?(3, 2)
+        backend.duringRevalidation = { [unowned self] in
+          if fault == "duringCheck" { self.backend.captureContinuity = 10 }
+          if fault == "takeover" { self.live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:500,y:500))) }
+          self.backend.repaint?(3, 3)
+        }
+        backend.beforeEffect = { [unowned self] in
+          if fault == "duringDelivery" { self.backend.captureContinuity = 10 }
+          if fault == "gone" { self.backend.captureContinuity = nil }
+          self.backend.repaint?(3, 4)
+        }
+        var p: [String:Any] = ["verb":"type_text","value":"v1","view":2]
+        if kind == "replace" { p["verb"] = "replace_field"; p["ref"] = "e2" }
+        _ = act(p, value:"A", view:2)
+        XCTAssertEqual(backend.delivered.count, fault == "paint" ? 1 : 0, kind + " " + fault)
+      }
     }
   }
 

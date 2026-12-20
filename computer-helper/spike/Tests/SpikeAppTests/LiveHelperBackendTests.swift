@@ -258,7 +258,9 @@ final class LiveHelperBackendTests: XCTestCase {
       info[.dirtyRects] = []
     }
     send(quiet, 1)
+    let original = try XCTUnwrap(capture.continuity)
     send(large, 2)  // Same aspect ratio and thumbnail grid.
+    XCTAssertNotEqual(capture.continuity, original)
     info[.scaleFactor] = 2.0
     send(large, 3)
     info[.contentScale] = 0.75
@@ -283,9 +285,12 @@ final class LiveHelperBackendTests: XCTestCase {
       capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
       let ticks = mach_absolute_time()
       capture.receive(.complete, attachments: [.displayTime: ticks], pixels: quiet)
+      let beforeLoss = try XCTUnwrap(capture.continuity)
       capture.receive(.idle, attachments: [:], pixels: nil)
+      XCTAssertEqual(beforeLoss, capture.continuity)
       XCTAssertEqual(revisions.withLock { $0 }, [1])
       capture.receive(status, attachments: [:], pixels: nil)
+      XCTAssertNil(capture.continuity)
       XCTAssertEqual(revisions.withLock { $0 }, [1, 2])
       capture.receive(.complete, attachments: [.displayTime: ticks], pixels: quiet)
       XCTAssertNil(capture.freeze()?.sample)
@@ -294,7 +299,25 @@ final class LiveHelperBackendTests: XCTestCase {
       capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
       XCTAssertEqual(revisions.withLock { $0 }, status == .stopped ? [1, 2] : [1, 2, 3])
       XCTAssertEqual(capture.envelopeSnapshot()?.frameCount, status == .stopped ? nil : 1)
+      XCTAssertNotEqual(beforeLoss, capture.continuity)
     }
+  }
+
+  func testNativeContinuitySurvivesRepaintButExpiresWithTheCapture() throws {
+    let capture = LiveCapture(windowID: 0)
+    XCTAssertNil(capture.continuity)
+    let dark = try thumbnailSample(patch: 0, grey: 40)
+    let light = try thumbnailSample(patch: 0, grey: 210)
+    capture.receive(.complete, attachments: [.displayTime:mach_absolute_time()], pixels: dark)
+    let prior = try XCTUnwrap(capture.continuity)
+    capture.receive(.complete, attachments: [.displayTime:mach_absolute_time()], pixels: light)
+    XCTAssertEqual(capture.continuity, prior)
+    capture.checkSilence(at: ProcessInfo.processInfo.systemUptime + LiveRevisions.failureAfter + 1)
+    XCTAssertNil(capture.continuity)
+    capture.receive(.complete, attachments: [.displayTime:mach_absolute_time()], pixels: light)
+    XCTAssertNotEqual(try XCTUnwrap(capture.continuity), prior)
+    capture.stop()
+    XCTAssertNil(capture.continuity)
   }
 
   func testSilentStreamExpiresOnceUnlessAnIdleReportKeepsItCurrent() throws {

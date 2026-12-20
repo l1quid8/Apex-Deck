@@ -78,6 +78,7 @@ struct LiveNotDelivered: Error { let code: String }
 /// Every method runs on the session's serial action queue, except `abortDial` and `close`, which
 /// must be cheap, lock-protected and free of AX/IO (they run on tap callbacks and the registry).
 protocol LiveBackend: AnyObject {
+  var captureContinuity: UInt64? { get }
   func bindTarget() throws -> LiveTargetInfo
   /// Binds the hinted app's window instead of whatever is in front. Called once per goal.
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo
@@ -120,6 +121,7 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  var captureContinuity: UInt64? { nil }
   func takeMatchingTitle(id:String,view:UInt64) -> Bool { false }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? { nil }
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
@@ -251,7 +253,11 @@ final class LiveSession: @unchecked Sendable {
     let view, plan: UInt64
     let kind, ref: String
     let refreshed: Bool
-    let capture: UInt64
+    let capture, continuity: UInt64
+
+    var rechecksNativeState: Bool {
+      refreshed && ["insert", "replace", "pause"].contains(kind)
+    }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
       if kind == "pause" {
@@ -496,8 +502,10 @@ final class LiveSession: @unchecked Sendable {
       lock.unlock(); return .fail("stale")
     }
     let previous = nativeView
+    let continuity = nativeKind == nil ? nil : backend.captureContinuity
     if let from {
       guard let previous, !previous.refreshed, previous.plan == plan, watchingPlan == plan,
+        previous.continuity == continuity,
         previous.kind == nativeKind, previous.view == from, latestView == from, previous.capture == latestFrame.generation,
         !fenceOpen, approvedAction == nil, !takeoverLatched
       else { lock.unlock(); return .fail("stale") }
@@ -521,7 +529,9 @@ final class LiveSession: @unchecked Sendable {
         guard LiveProposal.isRef(ref), read["image"] is NSNull, read["withheld"] is NSNull,
           Self.uint(read["view"]) == view, from == nil || previous?.ref == ref
         else { return .fail("stale") }
-        edit = NativeView(view:view, plan:plan, kind:nativeKind, ref:ref, refreshed:from != nil,capture:frame.generation)
+        guard let continuity, continuity == backend.captureContinuity else { return .fail("stale") }
+        edit = NativeView(view:view, plan:plan, kind:nativeKind, ref:ref, refreshed:from != nil,
+          capture:frame.generation, continuity:continuity)
         projection = ["native_kind":nativeKind,"native_ref":ref,"observation":read]
       } else {
         // A missing or ambiguous player is never a reason to target pixels.
@@ -703,11 +713,16 @@ final class LiveSession: @unchecked Sendable {
     // Speech, model output and screen text cannot approve: only the key capture's ⌘↵ for THIS action (or the owner's Autopilot fence).
     guard approved else { lock.unlock(); return fail("refused", "not_approved") }
     guard ledger.record(id) else { lock.unlock(); return fail("refused", "action_replayed") }
-    // A native pause proposal has no pixels and can only call the single
-    // revalidated player control below. A capture replacement always stops it.
-    let nativePause = nativeView?.kind == "pause"
+    // Only a fresh, single-use AX proposal gets a native state check in
+    // place of pixel equality. Capture loss or replacement is always stale.
+    let native = nativeView
+    func continuous() -> Bool {
+      guard let native else { return true }
+      return backend.captureContinuity == native.continuity
+    }
     func holds(_ expected: Frame, _ live: Frame) -> Bool {
-      expected.generation == live.generation && (nativePause || expected.revision == live.revision)
+      expected.generation == live.generation && continuous()
+        && (native?.rechecksNativeState == true || expected.revision == live.revision)
     }
     guard let decisionFrame = observedFrame, holds(decisionFrame,latestFrame) else {
       fenceOpen = false
@@ -770,7 +785,8 @@ final class LiveSession: @unchecked Sendable {
       let changed = try backend.deliver(act, view: view, id: id) { sent in
         let current = gate()
         guard current.open else { throw LiveNotDelivered(code: "fence_closed") }
-        guard sent || holds(decisionFrame,current.frame) else { throw LiveNotDelivered(code: "frame_changed") }
+        guard sent ? (native == nil || (continuous() && decisionFrame.generation == current.frame.generation))
+                   : holds(decisionFrame,current.frame) else { throw LiveNotDelivered(code: "frame_changed") }
       }
       switch changed {
       case .some(true):
