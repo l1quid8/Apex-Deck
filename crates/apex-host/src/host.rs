@@ -2649,10 +2649,11 @@ impl Host {
             return serde_json::to_value(crate::runner::service::RunnerMutation::Applied(receipt))
                 .map_err(|e| e.to_string());
         }
+        let previous = self.runner_service.lock().unwrap().state(&room)?;
         let res = self.runner_service.lock().unwrap().action(input, now_ms)?;
         if matches!(res, crate::runner::service::RunnerMutation::Applied(_)) {
             if matches!(action.as_str(), "pause" | "end")
-                || matches!(&res,crate::runner::service::RunnerMutation::Applied(s) if s.phase==crate::runner::RunnerPhase::Paused)
+                || matches!(&res,crate::runner::service::RunnerMutation::Applied(s) if s.phase==crate::runner::RunnerPhase::Paused && previous.as_ref().is_some_and(|p| p.phase != crate::runner::RunnerPhase::Paused || p.in_flight.is_some()))
             {
                 if let Ok(handle) = self.handle(&room) {
                     handle.runtime.stop(None);
@@ -2668,11 +2669,18 @@ impl Host {
                 }
             }
             // A pause that came from a limit leaves one quiet line saying which
-            // guard it hit. Human pauses are already obvious from the reply.
+            // guard it hit — only when transitioning into that limit pause, so
+            // editing a paused loop's interval never posts a second copy.
             if action != "end" {
                 if let crate::runner::service::RunnerMutation::Applied(snapshot) = &res {
+                    let was_same_limit = previous.as_ref().is_some_and(|p| {
+                        p.phase == crate::runner::RunnerPhase::Paused
+                            && p.reason == crate::runner::RunnerReason::Limit
+                            && p.limit_kind == snapshot.limit_kind
+                    });
                     let hit = snapshot.phase == crate::runner::RunnerPhase::Paused
-                        && snapshot.reason == crate::runner::RunnerReason::Limit;
+                        && snapshot.reason == crate::runner::RunnerReason::Limit
+                        && !was_same_limit;
                     if hit {
                         if let Ok(handle) = self.handle(&room) {
                             let note = runner_runtime::check_in_note(snapshot);

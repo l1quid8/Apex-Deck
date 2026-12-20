@@ -592,3 +592,65 @@ fn a_seven_day_loop_survives_a_restart() {
     );
     assert!(limit_reached(&loaded, 1_000 + 7 * 24 * 3600 * 1000 + 1));
 }
+
+#[test]
+fn raising_a_hard_cap_clears_limit_reason_and_resets_window_before_check() {
+    let fixture = Fixture::new("raise-hard-cap");
+    let service = fixture.service();
+    let limits = RunnerLimits {
+        max_turns: Some(1),
+        max_cost_micros: Some(10_000),
+        ..RunnerLimits::default_limits()
+    };
+    let snap = start(&service, RunnerKind::Goal, limits, 1_000);
+    let (key, _) = reserve(&service, &snap, 1_100);
+    // Hit both the turn check-in window and the hard cost cap.
+    service
+        .finish_attempt("r", &key, working_report(), None, Some(20_000), 1_200)
+        .unwrap();
+    service.pause_limit("r", 1_300).unwrap();
+    let paused = service.state("r").unwrap().unwrap();
+    assert_eq!(paused.phase, RunnerPhase::Paused);
+    assert_eq!(paused.reason, RunnerReason::Limit);
+    assert_eq!(paused.limit_kind, Some(RunnerLimitKind::Cost));
+    assert_eq!(paused.window_turns, 1);
+
+    let raised = RunnerLimits {
+        max_turns: Some(1),
+        max_cost_micros: Some(100_000),
+        ..RunnerLimits::default_limits()
+    };
+    let edited = match service
+        .action(
+            RunnerActionInput {
+                id: "r".into(),
+                runner_id: paused.id.clone(),
+                expected_revision: paused.revision,
+                request_id: "raise-cap".into(),
+                action: RunnerActionPayload {
+                    action: "update_limits".into(),
+                    interval_seconds: None,
+                    limits: Some(raised),
+                },
+            },
+            2_000,
+        )
+        .unwrap()
+    {
+        RunnerMutation::Applied(s) => s,
+        other => panic!("update_limits did not apply: {other:?}"),
+    };
+    assert_eq!(edited.limit_kind, None);
+    assert_eq!(
+        edited.reason,
+        RunnerReason::Human,
+        "clearing limit_kind must also clear stale reason=limit so Resume is enabled"
+    );
+    assert_eq!(
+        edited.window_turns, 0,
+        "renewed window must be reset before evaluating limits"
+    );
+    let resumed = act(&service, &edited, "resume", None, 2_100).unwrap();
+    assert_eq!(resumed.phase, RunnerPhase::Running);
+    assert_eq!(resumed.reason, RunnerReason::None);
+}

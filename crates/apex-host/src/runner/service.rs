@@ -295,9 +295,11 @@ impl RunnerService {
                 new_limits.validate_for_kind(&existing.kind)?;
                 let mut snap = existing.clone();
                 snap.limits = new_limits;
-                // A changed window starts now, so the renewed deadline counts
-                // from this edit rather than from the original start.
+                // A changed window starts now, so the renewed deadline and turn
+                // window both count from this edit rather than the original start.
                 snap.deadline_at = now_ms.saturating_add(snap.limits.lifetime_ms);
+                snap.window_started_at = now_ms;
+                snap.window_turns = 0;
                 snap.revision += 1;
                 if let Some(kind) = snap.reached_limit_kind(now_ms) {
                     snap.phase = RunnerPhase::Paused;
@@ -308,8 +310,9 @@ impl RunnerService {
                     snap.next_run_at = None;
                 } else {
                     snap.limit_kind = None;
-                    snap.window_started_at = now_ms;
-                    snap.window_turns = 0;
+                    if snap.phase == RunnerPhase::Paused && snap.reason == RunnerReason::Limit {
+                        snap.reason = RunnerReason::Human;
+                    }
                 }
                 match self.store.commit(
                     snap.clone(),

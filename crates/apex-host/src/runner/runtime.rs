@@ -189,6 +189,12 @@ impl Host {
         if snapshot.is_terminal() {
             return Ok(false);
         }
+        // A paused runner with nothing in flight is parked on the human. Do not
+        // evaluate limits or touch the room's runtime/approvals while it sits
+        // paused, or an expired deadline could interrupt unrelated chat.
+        if snapshot.phase == RunnerPhase::Paused && snapshot.in_flight.is_none() {
+            return Ok(true);
+        }
         if limit_reached(&snapshot, time) {
             // Spend and call caps are walls. Turns and elapsed time are only a
             // check-in, so resume can extend the window and carry on.
@@ -196,13 +202,16 @@ impl Host {
                 .reached_limit_kind(time)
                 .unwrap_or(RunnerLimitKind::CheckIn);
             if snapshot.reason != RunnerReason::Limit || snapshot.limit_kind != Some(kind) {
+                let was_in_flight = snapshot.in_flight.is_some();
                 self.runner_service
                     .lock()
                     .unwrap()
                     .pause_limit(room, time)?;
-                if let Ok(handle) = self.handle(room) {
-                    handle.runtime.stop(None);
-                    handle.approvals.reject_all();
+                if was_in_flight {
+                    if let Ok(handle) = self.handle(room) {
+                        handle.runtime.stop(None);
+                        handle.approvals.reject_all();
+                    }
                 }
                 // One line per automatic pause, and only on the tick that caused
                 // it: the guard below stops a parked run posting again every
@@ -387,7 +396,8 @@ impl Host {
             cancelled_at = self.runner_cancelled(room,&key) => {
                 // Invalidators already canceled their own work before accepting
                 // a human/replacement batch. Never stop that newer batch here.
-                self.expire_runner_attempt(room,&handle,&key,worker,cancelled_at)?;
+                self.expire_runner_attempt(room, &handle, &key, worker, cancelled_at)
+                    .await?;
                 run.await;
             }
         }
@@ -601,7 +611,7 @@ impl Host {
                     let before = handle.room.lock().await.transcript().len();
                     let run = handle.runtime.run(batch, sink);
                     tokio::pin!(run);
-                    tokio::select! {_= &mut run=>{},cancelled_at=self.runner_cancelled(room,key)=>{self.expire_runner_attempt(room,handle,key,checker,cancelled_at)?;run.await;}}
+                    tokio::select! {_= &mut run=>{},cancelled_at=self.runner_cancelled(room,key)=>{self.expire_runner_attempt(room,handle,key,checker,cancelled_at).await?;run.await;}}
                     let reply = {
                         let r = handle.room.lock().await;
                         r.transcript().iter().skip(before).rev().find(|m|matches!(&m.speaker,apex_core::Speaker::Bot(id) if id.as_str()==checker)).map(|m|m.text.clone()).unwrap_or_default()
@@ -628,7 +638,7 @@ impl Host {
         ))
     }
 
-    fn expire_runner_attempt(
+    async fn expire_runner_attempt(
         &self,
         room: &str,
         handle: &RoomHandle,
@@ -636,20 +646,30 @@ impl Host {
         worker: &str,
         time: u64,
     ) -> Result<(), String> {
-        let service = self.runner_service.lock().unwrap();
-        let current = service.state(room)?;
-        if current.as_ref().is_some_and(|s| {
-            s.id == key.runner_id
-                && s.generation == key.generation
-                && s.in_flight.as_deref() == Some(key.attempt_id.as_str())
-                && !s.is_terminal()
-                && time >= s.deadline_at
-        }) {
-            // A run that outlived its check-in window is a soft pause, not a
-            // failed run: resume extends the window.
-            service.pause_limit(room, time)?;
-            handle.runtime.stop(Some(&ParticipantId::new(worker)));
-            handle.approvals.reject_for(&ParticipantId::new(worker));
+        let paused = {
+            let service = self.runner_service.lock().unwrap();
+            let current = service.state(room)?;
+            if current.as_ref().is_some_and(|s| {
+                s.id == key.runner_id
+                    && s.generation == key.generation
+                    && s.in_flight.as_deref() == Some(key.attempt_id.as_str())
+                    && !s.is_terminal()
+                    && time >= s.deadline_at
+            }) {
+                // A run that outlived its check-in window is a soft pause, not a
+                // failed run: resume extends the window.
+                service.pause_limit(room, time)?;
+                handle.runtime.stop(Some(&ParticipantId::new(worker)));
+                handle.approvals.reject_for(&ParticipantId::new(worker));
+                service.state(room)?
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = paused {
+            self.runner_note(room, handle, &check_in_note(&snapshot))
+                .await?;
+            self.runner_changed(room);
         }
         Ok(())
     }
@@ -921,6 +941,283 @@ mod checker_tests {
                 .unwrap()
                 .phase,
             RunnerPhase::Paused
+        );
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::runner::scheduler::RunnerWake;
+    use apex_core::Participant;
+
+    fn test_host(name: &str) -> (std::path::PathBuf, Arc<Host>, u64) {
+        let started = now();
+        let data = std::env::temp_dir().join(format!(
+            "apex-runner-review-{name}-{}-{}",
+            std::process::id(),
+            started
+        ));
+        let _ = std::fs::remove_dir_all(&data);
+        let host = Host::new(
+            HostPaths {
+                data: data.clone(),
+                downloads: None,
+            },
+            tokio::runtime::Handle::current(),
+        );
+        let worker = apex_core::testing::ScriptedParticipant::new("w", &[])
+            .config()
+            .clone();
+        host.room_create("r".into(), vec![worker], RoomOptions::default(), None)
+            .unwrap();
+        (data, host, started)
+    }
+
+    #[tokio::test]
+    async fn paused_runner_past_deadline_does_not_reject_unrelated_approvals_or_note() {
+        let (data, host, started) = test_host("paused-deadline");
+        let start = {
+            let service = host.runner_service.lock().unwrap();
+            match service
+                .start(
+                    RunnerStartInput {
+                        id: "r".into(),
+                        request_id: "start".into(),
+                        expected_room_revision: None,
+                        runner: RunnerStartPayload {
+                            schema_version: 1,
+                            kind: RunnerKind::Goal,
+                            objective: Some("Check".into()),
+                            prompt: None,
+                            interval_seconds: None,
+                            workers: vec!["w".into()],
+                            checker: None,
+                            limits: RunnerLimits::default_limits(),
+                            checks: vec![],
+                        },
+                    },
+                    started,
+                )
+                .unwrap()
+            {
+                RunnerMutation::Applied(s) => s,
+                other => panic!("start failed: {other:?}"),
+            }
+        };
+        let paused = match host
+            .runner_service
+            .lock()
+            .unwrap()
+            .action(
+                RunnerActionInput {
+                    id: "r".into(),
+                    runner_id: start.id.clone(),
+                    expected_revision: start.revision,
+                    request_id: "pause".into(),
+                    action: RunnerActionPayload {
+                        action: "pause".into(),
+                        interval_seconds: None,
+                        limits: None,
+                    },
+                },
+                started + 100,
+            )
+            .unwrap()
+        {
+            RunnerMutation::Applied(s) => s,
+            other => panic!("pause failed: {other:?}"),
+        };
+        assert_eq!(paused.phase, RunnerPhase::Paused);
+        assert_eq!(paused.reason, RunnerReason::Human);
+
+        let handle = host.handle("r").unwrap();
+        let (req_id, rx) = handle.approvals.open_for(ParticipantId::new("w"));
+        // Tick well past the runner's deadline while it is paused.
+        let keep_going = host
+            .runner_tick("r", paused.deadline_at + 60_000)
+            .await
+            .unwrap();
+        assert!(keep_going);
+        let after = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("r")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.phase, RunnerPhase::Paused);
+        assert_eq!(after.reason, RunnerReason::Human);
+        assert_eq!(after.limit_kind, None);
+        assert_eq!(
+            handle.approvals.waiting(),
+            1,
+            "unrelated pending approval must remain open"
+        );
+        assert!(
+            handle
+                .room
+                .lock()
+                .await
+                .transcript()
+                .iter()
+                .all(|m| !m.text.contains("checked in") && !m.text.contains("guard")),
+            "paused runner must not post a check-in note"
+        );
+        assert!(handle
+            .approvals
+            .resolve(&req_id, apex_core::Decision::Approve));
+        let _ = rx.await;
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn expire_runner_attempt_posts_one_check_in_note() {
+        let (data, host, started) = test_host("expire-note");
+        let (reserved, key) = {
+            let service = host.runner_service.lock().unwrap();
+            service
+                .start(
+                    RunnerStartInput {
+                        id: "r".into(),
+                        request_id: "start".into(),
+                        expected_room_revision: None,
+                        runner: RunnerStartPayload {
+                            schema_version: 1,
+                            kind: RunnerKind::Goal,
+                            objective: Some("Check".into()),
+                            prompt: None,
+                            interval_seconds: None,
+                            workers: vec!["w".into()],
+                            checker: None,
+                            limits: RunnerLimits::default_limits(),
+                            checks: vec![],
+                        },
+                    },
+                    started,
+                )
+                .unwrap();
+            let dispatch = service
+                .reconcile("r", RunnerWake::Timer, started)
+                .unwrap()
+                .unwrap();
+            (
+                service.reserve_dispatch(&dispatch, started).unwrap(),
+                dispatch.key,
+            )
+        };
+        let handle = host.handle("r").unwrap();
+        let past = reserved.deadline_at + 1_000;
+        host.expire_runner_attempt("r", &handle, &key, "w", past)
+            .await
+            .unwrap();
+        // Calling again must be a no-op and must not duplicate the note.
+        host.expire_runner_attempt("r", &handle, &key, "w", past + 1_000)
+            .await
+            .unwrap();
+        let state = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("r")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.phase, RunnerPhase::Paused);
+        assert_eq!(state.reason, RunnerReason::Limit);
+        let notes: Vec<_> = handle
+            .room
+            .lock()
+            .await
+            .transcript()
+            .iter()
+            .filter(|m| m.text.contains("checked in"))
+            .map(|m| m.text.clone())
+            .collect();
+        assert_eq!(notes.len(), 1, "expected exactly one check-in note: {notes:?}");
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn update_interval_on_limit_paused_loop_does_not_duplicate_note() {
+        let (data, host, started) = test_host("interval-no-dup");
+        let start = {
+            let service = host.runner_service.lock().unwrap();
+            match service
+                .start(
+                    RunnerStartInput {
+                        id: "r".into(),
+                        request_id: "start".into(),
+                        expected_room_revision: None,
+                        runner: RunnerStartPayload {
+                            schema_version: 1,
+                            kind: RunnerKind::Loop,
+                            objective: None,
+                            prompt: Some("Watch CI".into()),
+                            interval_seconds: Some(600),
+                            workers: vec!["w".into()],
+                            checker: None,
+                            limits: RunnerLimits::default_loop_limits(),
+                            checks: vec![],
+                        },
+                    },
+                    started,
+                )
+                .unwrap()
+            {
+                RunnerMutation::Applied(s) => s,
+                other => panic!("start failed: {other:?}"),
+            }
+        };
+        // Trigger a limit pause via runner_tick past the loop deadline.
+        host.runner_tick("r", start.deadline_at + 1_000)
+            .await
+            .unwrap();
+        let paused = host
+            .runner_service
+            .lock()
+            .unwrap()
+            .state("r")
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.phase, RunnerPhase::Paused);
+        assert_eq!(paused.reason, RunnerReason::Limit);
+
+        // Editing the interval while limit-paused must not post a second note.
+        host.room_runner_action(RunnerActionInput {
+            id: "r".into(),
+            runner_id: paused.id.clone(),
+            expected_revision: paused.revision,
+            request_id: "edit-interval".into(),
+            action: RunnerActionPayload {
+                action: "update_interval".into(),
+                interval_seconds: Some(120),
+                limits: None,
+            },
+        })
+        .await
+        .unwrap();
+
+        let handle = host.handle("r").unwrap();
+        let notes: Vec<_> = handle
+            .room
+            .lock()
+            .await
+            .transcript()
+            .iter()
+            .filter(|m| m.text.contains("checked in"))
+            .map(|m| m.text.clone())
+            .collect();
+        assert_eq!(
+            notes.len(),
+            1,
+            "update_interval must not duplicate the check-in note: {notes:?}"
         );
         host.shutdown();
         drop(host);
