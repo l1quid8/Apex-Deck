@@ -53,6 +53,36 @@ final class LiveEditSceneTests: XCTestCase {
       complete:change != "truncated", writableWithoutEnabled:change == "writable" || change == "disabled")
   }
 
+  private func namedField(focused: Bool, change: String = "", replacement: Bool = true) -> LiveEditScene<Int>? {
+    let button = LiveNode(role:change == "menu" ? "AXMenuItem" : "AXButton",
+      label:change == "context" ? "Other" : "Team", frame:box.offsetBy(dx:0,dy:-110),
+      handle:change == "responder" ? 9 : 5, focused:!focused)
+    var field = LiveNode(role:"AXTextArea", label:change == "unlabelled" ? "" : "Message",
+      value:change == "value" ? "new" : "old", frame:box, handle:2, focused:focused)
+    if change == "secure" { field.subrole = "AXSecureTextField" }
+    let meta = LiveEditAttributes(values:[],actions:[])
+    let tree: LiveEditScene<Int>.Tree = [(1,"AXWindow","",0,meta),(button.handle,button.role,"",1,meta),
+      (2,"AXTextArea",field.subrole,1,meta),(3,change == "extra" ? "AXTextArea" : "AXGroup","",1,meta)]
+    return LiveEditScene(window:1,id:9,frame:frame,title:"Window",epoch:7,tree:tree,
+      nodes:[button,field],selection:NSRange(location:change == "caret" ? 0 : 3,length:0),complete:true,
+      namedReplacement:replacement)
+  }
+
+  func testUnfocusedNamedReplacementMustEstablishTheSameFieldFirst() throws {
+    let before = try XCTUnwrap(namedField(focused:false))
+    XCTAssertFalse(before.field.focused)
+    XCTAssertFalse(before.matches(try XCTUnwrap(namedField(focused:true)),same: ==))
+    XCTAssertTrue(before.matches(try XCTUnwrap(namedField(focused:true)),afterFocusing:true,same: ==))
+    XCTAssertFalse(before.matches(before,afterFocusing:true,same: ==))
+    XCTAssertNil(namedField(focused:false,replacement:false))
+    for bad in ["menu","secure","unlabelled","extra"] {
+      XCTAssertNil(namedField(focused:false,change:bad),bad)
+    }
+    for change in ["context","responder","caret","value"] {
+      XCTAssertFalse(before.matches(try XCTUnwrap(namedField(focused:true,change:change)),afterFocusing:true,same: ==),change)
+    }
+  }
+
   func testFreshEditRequiresExactNativeIdentityAndRawState() throws {
     let source = try XCTUnwrap(scene())
     XCTAssertTrue(source.matches(try XCTUnwrap(scene()), same: ==))
@@ -62,6 +92,21 @@ final class LiveEditSceneTests: XCTestCase {
     XCTAssertNotNil(scene("writable"))
     for fault in ["truncated","secure","enabled","disabled","missing","focus","ambiguous","hidden","surrogate","overflow"] {
       XCTAssertNil(scene(fault), fault)
+    }
+  }
+
+  func testOnlyBeforePlanningCanAContainerSettleAndOnlyWithinThreeReads() throws {
+    let first = try XCTUnwrap(scene())
+    func initial(_ changes: [String]) -> LiveEditScene<Int>? {
+      var it = changes.makeIterator()
+      return LiveEditScene.initial(first,scene:{ $0 }, read:{ it.next().flatMap(self.scene) },same: ==)
+    }
+    XCTAssertNotNil(initial([""]))
+    XCTAssertNil(initial(["group"]))
+    XCTAssertNotNil(initial(["group","group"]))
+    XCTAssertNil(initial(["group","",""]))
+    for change in ["identity","heading","title","value","moved","selection","window","activity","truncated"] {
+      XCTAssertNil(initial([change,change]),change)
     }
   }
 

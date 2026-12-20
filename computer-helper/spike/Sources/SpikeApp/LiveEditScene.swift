@@ -159,7 +159,7 @@ struct LiveEditScene<H> {
 
   init?(window: H, id: CGWindowID, frame: CGRect, title: String, epoch: UInt64, tree: Tree,
     nodes: [LiveNode<H>], selection: NSRange, complete: Bool, writableWithoutEnabled: Bool = false,
-    document: [UInt8]? = nil) {
+    document: [UInt8]? = nil, namedReplacement: Bool = false) {
     let failures = tree.filter { $0.attributes.values.contains(.absent(AXError.failure.rawValue)) }
     if !failures.isEmpty || document != nil {
       guard document != nil, writableWithoutEnabled, failures.count == 1, failures.first?.role == "AXTextArea",
@@ -170,13 +170,23 @@ struct LiveEditScene<H> {
       tree.filter({ ActionCheck.textRoles.contains($0.role) }).count == 1,
       nodes.count <= LiveObservationBuilder.maxElements,
       nodes.allSatisfy({ $0.recognized == nil && !Policy.protectedRole($0.role, $0.subrole) }),
-      fields.count == 1, let field = fields.first, field.focused,
+      fields.count == 1, let field = fields.first,
       ["AXTextField", "AXTextArea"].contains(field.role),
       nodes.filter({ $0.focused }).count == 1, field.enabled,
       field.enabledRead == true || (field.enabledRead == nil && writableWithoutEnabled),
       let bounds = field.frame, !bounds.isEmpty, frame.contains(bounds),
       let value = field.value, LiveFocusedEdit.validSelection(selection,in:value)
     else { return nil }
+    if !field.focused {
+      // Only an explicit replacement may request focus. The original
+      // responder must also have a stable identity in this exact window.
+      guard namedReplacement, document == nil, field.enabledRead == true,
+        !field.label.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+        let owner = nodes.first(where: { $0.focused }), owner.role == "AXButton",
+        owner.enabledRead == true, let bounds = owner.frame, !bounds.isEmpty,
+        frame.contains(bounds), !tree.contains(where: { ["AXSheet","AXPopover","AXMenu"].contains($0.role) })
+      else { return nil }
+    }
     self.window = window
     self.id = id
     self.frame = frame
@@ -189,20 +199,38 @@ struct LiveEditScene<H> {
     self.document = document
   }
 
-  func matches(_ other: Self, same: (H,H) -> Bool) -> Bool {
-    guard id == other.id, same(window,other.window), frame == other.frame, title == other.title, document == other.document,
-      epoch == other.epoch, selection == other.selection, tree.count == other.tree.count,
-      nodes.count == other.nodes.count else { return false }
-    for (a,b) in zip(tree,other.tree) {
-      guard same(a.handle,b.handle), a.role == b.role, a.subrole == b.subrole,
-        a.depth == b.depth, a.attributes == b.attributes else { return false }
+  /// Before the first projection only, a lazy container may materialize.
+  /// Require two equal complete reads within three tries. Neither a
+  /// different field nor any visible change may become the new baseline.
+  static func initial<T>(_ first: T, scene: (T) -> Self, read: () -> T?, same: (H,H) -> Bool) -> T? {
+    guard let second = read() else { return nil }
+    if scene(first).matches(scene(second),same:same) { return second }
+    guard scene(first).sameProjection(scene(second),afterFocusing:false,same:same),
+      let third = read(), scene(second).matches(scene(third),same:same) else { return nil }
+    return third
+  }
+
+  func matches(_ other: Self, afterFocusing: Bool = false, same: (H,H) -> Bool) -> Bool {
+    guard sameProjection(other,afterFocusing:afterFocusing,same:same), tree.count == other.tree.count else { return false }
+    return zip(tree,other.tree).allSatisfy { a,b in
+      same(a.handle,b.handle) && a.role == b.role && a.subrole == b.subrole
+        && a.depth == b.depth && a.attributes == b.attributes
     }
+  }
+
+  private func sameProjection(_ other: Self, afterFocusing: Bool, same: (H,H) -> Bool) -> Bool {
+    if afterFocusing {
+      guard !field.focused, other.field.focused, same(field.handle,other.field.handle) else { return false }
+    }
+    guard id == other.id, same(window,other.window), frame == other.frame, title == other.title, document == other.document,
+      epoch == other.epoch, selection == other.selection,
+      nodes.count == other.nodes.count else { return false }
     func exact(_ n: LiveNode<H>) -> LiveExact {
       LiveExact(role:n.role, subrole:n.subrole, label:n.label, value:n.value, enabled:n.enabledRead,
         title:n.titleRead, description:n.descriptionRead)
     }
     return zip(nodes,other.nodes).allSatisfy { a,b in
-      same(a.handle,b.handle) && a.frame == b.frame && a.focused == b.focused && a.enabled == b.enabled
+      same(a.handle,b.handle) && a.frame == b.frame && (afterFocusing || a.focused == b.focused) && a.enabled == b.enabled
         && a.actions == b.actions && exact(a) == exact(b)
     }
   }
