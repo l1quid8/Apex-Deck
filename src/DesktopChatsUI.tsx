@@ -22,6 +22,7 @@ const words = (error: unknown) => error instanceof Error ? error.message : Strin
 
 // ---- The rail ---------------------------------------------------------------------------------
 
+import { topicRows } from "./TopicHistory";
 function ChatRow({ row, chats, open, onOpen }: { row: ChatEntry; chats: DesktopChats; open: boolean; onOpen(): void }) {
   const dot = useDot(chats.connectionOf(row.hostId), row.hostId === "local");
   const name = chats.machineName(row.hostId);
@@ -48,7 +49,7 @@ export function ChatRail({ chats, openKey, onOpen, onNew }: { chats: DesktopChat
     </div>
     {open && <>
       {chats.rows.length === 0 && <p className="muted rail-empty">No chats yet.</p>}
-      {chats.rows.map((row) => <ChatRow key={deliveryId({ hostId: row.hostId, room: row.id })} row={row} chats={chats} open={openKey === deliveryId({ hostId: row.hostId, room: row.id })} onOpen={() => onOpen(row)} />)}
+      {topicRows(chats.rows, row => row, async (host, id) => chats.backendOf(host)!.call("room_state", { id }), (row) => <ChatRow key={deliveryId({ hostId: row.hostId, room: row.id })} row={row} chats={chats} open={openKey === deliveryId({ hostId: row.hostId, room: row.id })} onOpen={() => onOpen(row)} />, onOpen)}
       {chats.archived.length > 0 && <button type="button" className="ghost chat-archived-toggle" aria-expanded={showArchived} onClick={() => setShowArchived((was) => !was)}>
         Archived chats ({chats.archived.length})
       </button>}

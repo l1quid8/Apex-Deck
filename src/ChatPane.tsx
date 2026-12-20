@@ -205,6 +205,7 @@ interface Props {
   talkOnly?: boolean;
   chatDraft?: string;
   onChatDraft?: (text: string) => void;
+  topicDestination?: import("./topicChat").TopicDestination;
   onChatSend?: (text: string) => void;
   chatBlocked?: string | null;
   chatReadOnly?: boolean;
@@ -645,7 +646,10 @@ function AgentTile({ name, seed, color, picked, onToggle }: { name: string; seed
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
-export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
+import { routeQuestion } from "./topicChat";
+import { differentTopic } from "./threadTopics";
+
+export function ChatPane({ topicDestination, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -3096,9 +3100,33 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     return () => onSendApi(pane.id, null);
   }, [onSendApi, pane.id, backend, canPickAgent, turnQueue, profileMode, talkOnly, providerCatalog, participants, queued, lastMessage?.seq, options.policy]);
 
+  const topicSource = useRef("");
+  topicSource.current = visible && ready && !busy && !running && !chatReadOnly && !chatBlocked &&
+    !turnQueue.active && !turnQueue.items.length && !planOn && !runnerMode && !attached.length &&
+    !replies.length && !questionState[pane.id]?.questions.length && !Object.values(asks).some(a => a.length) && participants.length === 1 && !multiWaiting && !multiBlocked
+    ? JSON.stringify([pane.id, participants[0].id, text]) : "";
+  useEffect(() => () => { topicSource.current = ""; }, []);
+
   const send = async (steer = false) => {
     if (admittingOwn.current || (dock?.since && Date.now() - dock.since < 600)) return;
     if (!ready || chatReadOnly || chatBlocked || draftImageNotice?.blocked) return;
+    const source = topicSource.current;
+    if (source && topicDestination && !steer && !profileMode &&
+        differentTopic(pane.title, messagesOf(entries), text)) {
+      admittingOwn.current = true;
+      setOwnSending(true);
+      try {
+        if (await routeQuestion(topicDestination, participants[0].id, withTldr(postable(text.trim()), tldr),
+          () => topicSource.current === source,
+          () => { setText(""); if (talkOnly) onChatDraft?.(""); })) return;
+      } catch (error) {
+        notify(String(error), "error");
+        return;
+      } finally {
+        admittingOwn.current = false;
+        setOwnSending(false);
+      }
+    }
     if (talkOnly && onChatSend) {
       const body = text.trim();
       if (!body) return;

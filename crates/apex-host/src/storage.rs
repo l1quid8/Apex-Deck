@@ -186,6 +186,8 @@ fn crash_here(_: PromoteCrash) -> Result<(), String> { Ok(()) }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatListEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_title: Option<String>,
     #[serde(default)]
     pub metadata_revision: u64,
     #[serde(default)]
@@ -1665,7 +1667,15 @@ impl Store {
                     Err(_) => None,
                 }
             });
+            let topic_title = crate::thread_topics::confirmed_title(
+                &title,
+                saved.snapshot.transcript.iter().rev()
+                    .filter(|m| matches!(m.speaker, apex_core::Speaker::Human))
+                    .take(12)
+                    .map(|m| crate::thread_titles::extract_prompt_text(&m.text)),
+            );
             out.push(ChatListEntry {
+                topic_title,
                 metadata_revision: meta.metadata_revision,
                 title_explicit,
                 working_phrases: meta.working_phrases,

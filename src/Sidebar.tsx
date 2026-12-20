@@ -23,7 +23,10 @@ import { shortcutList } from "./shortcuts";
 // Mac's folders and servers' folders in host groups. App owns the data and the actions; this
 // draws them and keeps the rail's own menus and hover cards.
 
+import { topicRows, type HistoryLoader } from "./TopicHistory";
 export interface ProjectSidebarProps {
+  topicFor?(pane: Pane): import("./chatCatalog").ChatEntry | null;
+  loadHistory?: HistoryLoader;
   assistants?: PersonalAssistantSummary[];
   assistantStatusFor?: (ref:AssistantRef) => AssistantStatus;
   selectedAssistant?: AssistantRef | null;
@@ -194,6 +197,12 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
     if (target) reorder(workspace, target, direction === "down");
   };
 
+  const rows = (items: Pane[], where: "pinned" | "project" | "recent") => {
+    const render = (p: Pane) => row(p, where);
+    if (!props.loadHistory || section !== "threads") return items.map(render);
+    return topicRows(items, p => p.unread || props.attention[p.id] || ["working", "needs_input", "failed"].includes(props.statusOf(p))
+      ? null : props.topicFor?.(p), props.loadHistory, render, props.onOpenPane);
+  };
   const row = (pane: Pane, where: "pinned" | "project" | "recent") => {
     const flat = where !== "project";
     const workspace = workspaces.find((w) => w.id === pane.workspaceId);
@@ -325,7 +334,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
               onClick={() => props.onNewIn(workspace)}><Glyph name="newIn" size={14} /></button>}
           </span>
         </div>
-        {!folded && (own.length > 0 ? own.map((p) => row(p, "project")) : (section === "code" || section === "threads") ? <div className="no-threads">{section === "code" ? "No terminals" : "No threads"}</div> : null)}
+        {!folded && (own.length > 0 ? rows(own, "project") : (section === "code" || section === "threads") ? <div className="no-threads">{section === "code" ? "No terminals" : "No threads"}</div> : null)}
       </div>
     );
   };
@@ -378,7 +387,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
       {!props.assistants?.length && <p className="assistant-team-empty">{props.rosterProblem ?? 'No assistants yet.'}</p>}
       {lists.pinned.length > 0 && <>
         <div className="rail-sec" data-sec="pinned">Pinned</div>
-        {lists.pinned.map((pane) => row(pane, "pinned"))}
+        {rows(lists.pinned, "pinned")}
       </>}
       {props.chats}
       <div className="rail-sec" data-sec="projects">
@@ -404,7 +413,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
       <span className="project-order-status" role="status">{moveStatus}</span>
       {lists.recents.length > 0 && <>
         <div className="rail-sec" data-sec="recents">Recents</div>
-        {lists.recents.map((pane) => row(pane, "recent"))}
+        {rows(lists.recents, "recent")}
       </>}
       {lists.archived.length > 0 && (
         <div className="rail-foot">

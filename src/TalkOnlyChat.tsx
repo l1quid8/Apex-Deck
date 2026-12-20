@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
+import { desktopDestination } from "./topicChat";
 import { ChatPane, type ThreadMenuRequest } from './ChatPane';
 import { ThreadName } from './ThreadName';
 import { MenuList, type MenuEntry } from './Menu';
@@ -117,6 +118,7 @@ export function TalkOnlyChat(props: Props) {
     {adding && <div className="desktop-chat-banner">{adding.length ? adding.map(item=><button key={item.profile.id} onClick={()=>{setAdding(null);act(chats.addBot(row,item.profile.id));}}>{item.profile.display_name}</button>) : 'No other saved agents on this machine.'}<button className="ghost" onClick={()=>setAdding(null)}>Cancel</button></div>}
     {problem && <p className="chat-problem" role="status">{problem}</p>}
     <div className="pane-body">{backend ? <ChatPane key={key} talkOnly attach pane={{id:row.id,kind:'chat',workspaceId:'',title:row.title}} cwd="" backend={backend}
+      topicDestination={desktopDestination(chats,row.hostId,row,next => props.onOpenChat(next.id))}
       chatDraft={props.draft} onChatDraft={props.onDraft} onChatSend={send} chatBlocked={blocked} chatReadOnly={!!row.promotedTo || !!ticket || moving} onChatAddBot={online?addBot:undefined} chatDelivery={delivery} onChatParticipants={setBots}
       agents={props.agents} profiles={props.profiles} onProfilesChange={props.onProfilesChange} disabledProviders={settings.disabledProviders} focused onActivity={()=>{}} onStatus={(_id,s)=>setStatus(s.text)}
       reveal={props.reveal} onRevealed={props.onRevealed} onFork={fork} menuRequest={request} onMenuDone={()=>setRequest(undefined)} onCopy={text=>act(deckClipboard.writeText(text))}

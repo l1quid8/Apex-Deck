@@ -121,6 +121,7 @@ pub use apex_core::{ClientCapabilities, GeneratedUiCapability};
 
 mod next_steps;
 pub(crate) mod thread_titles;
+pub(crate) mod thread_topics;
 pub mod reply_suggestions;
 pub mod ship_relay;
 mod ship_adopt;

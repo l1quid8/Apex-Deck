@@ -10,7 +10,10 @@ import { ChevronRight, Pin, Plus } from "./icons";
 import { machineThreadKey } from "./chatRoutes";
 import { archivedLine, foldChoice, DOT_WORDS, machineGroups, machineNote, recentFirst, strongestDot, threadState, type MachineNote, type ThreadState } from "./threadListRules";
 
+import { topicRows, type HistoryLoader } from "../TopicHistory";
 export interface ThreadListProps {
+  topicFor?(pane: Pane): import("../chatCatalog").ChatEntry | null;
+  loadHistory?: HistoryLoader;
   sections: SidebarSections;
   workspaces: Workspace[];
   links: LinkView[];
@@ -69,7 +72,7 @@ function Dot({ state, said }: { state: ThreadState["dot"]; said: boolean }) {
   return said ? <i className={`ph-tl-dot ${state}`} aria-hidden="true" /> : <i className={`ph-tl-dot ${state}`} role="img" aria-label={DOT_WORDS[state]} />;
 }
 
-export function ThreadList({ sections, workspaces, links, folded, draft, waiting, busy, nameOf, loaded, covered, now, machineIcon, onToggle, onOpen, onNew, onPick, onThreadMenu, onProjectMenu, onMachines, onRetry, archived, onArchived, chats, fromChats = [] }: ThreadListProps) {
+export function ThreadList({ topicFor, loadHistory, sections, workspaces, links, folded, draft, waiting, busy, nameOf, loaded, covered, now, machineIcon, onToggle, onOpen, onNew, onPick, onThreadMenu, onProjectMenu, onMachines, onRetry, archived, onArchived, chats, fromChats = [] }: ThreadListProps) {
   const press = useLongPress();
   const workspaceOf = (pane: Pane) => workspaces.find((item) => item.id === pane.workspaceId);
   const linkOf = (hostId: string) => links.find((link) => link.id === hostId) ?? null;
@@ -87,6 +90,11 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
   };
 
   // Inside its project a row only adds what's happening; in Pinned and Recent it also says where.
+  const rows = (items: Pane[], inside: boolean) => {
+    const render = (p: Pane) => threadRow(p, inside);
+    return loadHistory ? topicRows(items, p => stateOf(p).dot ? null : topicFor?.(p),
+      loadHistory, render, p => onOpen(p.id)) : items.map(render);
+  };
   const threadRow = (pane: Pane, inside: boolean) => {
     const state = stateOf(pane);
     const workspace = workspaceOf(pane);
@@ -134,7 +142,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
                 <span className="ph-tl-l1"><span className="ph-tl-name">{drafting.text.trim().split("\n")[0].slice(0, 40) || "New thread"}</span><span className="ph-tl-age">Draft</span></span>
               </button>
             )}
-            {threads.map((pane) => threadRow(pane, true))}
+            {rows(threads, true)}
             {threads.length === 0 && !drafting && <p className="ph-tl-none">No threads yet</p>}
           </div>
         )}
@@ -184,8 +192,8 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
     <main className="ph-content ph-tl" inert={covered}>
       {chats}
       {none && <div className="ph-tl-empty"><strong>No threads yet</strong><p>{onPick ? "Pick a project to start one." : "Threads started on your Mac show up here."}</p>{onPick && <button type="button" className="primary ph-wide" onClick={onPick}>New thread</button>}</div>}
-      {sections.pinned.length > 0 && <>{sectionHeading("section:pinned", "Pinned", sections.pinned)}{!foldChoice(folded, "section:pinned") && sections.pinned.map((pane) => threadRow(pane, false))}</>}
-      {recent.length > 0 && <>{sectionHeading("section:recent", "Recent", recent)}{!foldChoice(folded, "section:recent") && recent.map((pane) => threadRow(pane, false))}</>}
+      {sections.pinned.length > 0 && <>{sectionHeading("section:pinned", "Pinned", sections.pinned)}{!foldChoice(folded, "section:pinned") && rows(sections.pinned, false)}</>}
+      {recent.length > 0 && <>{sectionHeading("section:recent", "Recent", recent)}{!foldChoice(folded, "section:recent") && rows(recent, false)}</>}
       {groups.map((group) => {
         const note = machineNote(group.link);
         return (

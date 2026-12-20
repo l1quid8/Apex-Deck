@@ -16,6 +16,7 @@ export interface ChatEntry {
   archived: boolean;
   metadataRevision?: number;
   titleExplicit?: boolean;
+  topicTitle?: string;
   workingPhrases?: string[];
   archiveExplicit?: boolean;
   /** Recoverable host-owned Trash; absent means available. */
@@ -72,6 +73,7 @@ function entry(hostId: string, raw: unknown): ChatEntry | null {
   return {
     hostId,
     id: raw.id,
+    ...(typeof raw.topicTitle === "string" && raw.topicTitle === raw.title ? {topicTitle: raw.topicTitle} : {}),
     kind: raw.kind,
     ...(workingPhrases.length ? { workingPhrases } : {}),
     title: typeof raw.title === "string" && raw.title.trim() ? raw.title : raw.kind === "chat" ? "New chat" : "Work thread",

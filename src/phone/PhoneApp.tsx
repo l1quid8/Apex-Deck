@@ -121,6 +121,8 @@ import { PairSheet } from "./PairSheet";
 import { PhoneLibrary } from "./PhoneLibrary";
 import { ComposerPanel, type ComposerAttachment } from "./ComposerPanel";
 import { composerPlanDisabledReason, readCapturedFiles, readClipboardFiles, setPlanBeforeContinuation } from "./composerPanelModel";
+import { routeQuestion } from "../topicChat";
+import { differentTopic } from "../threadTopics";
 import { ThreadList } from "./ThreadList";
 import { chatOutboxRows, chatRights, chatRoute, machineThreadKey, pickOpenPane, projectChats, threadKey, type ChatRights } from "./chatRoutes";
 import { parseAbandon, promoteHolds, promoteKey, promoteRequest, readPromoteTickets, settleForPromote, withoutTicket, writePromoteTickets } from "../chatPromote.ts";
@@ -1593,6 +1595,9 @@ export function PhoneApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openPane?.id, openPane?.hostId, openHostId]);
   async function startChat(hostId: string, profiles: string[]) {
+    openChatRow(await createTopicChat(hostId, profiles));
+  }
+  async function createTopicChat(hostId: string, profiles: string[]) {
     const host = phoneHost(hostId);
     if (!host) throw new Error("That machine isn't paired with this phone.");
     const id = `chat-${crypto.randomUUID()}`;
@@ -1601,7 +1606,8 @@ export function PhoneApp() {
     setCatalog((current) => rememberLast(row ? withRoom(current, hostId, host.machine.name, row) : current, hostId, profiles));
     delivery.cacheChat({ id: chatIdFor(hostId, id), title: "New chat", machine: { id: hostId, name: host.machine.name }, room: id, profiles: row?.profiles ?? {}, snapshot: { ...snapshot, kind: "chat" } });
     refreshChats(hostId).catch(() => {});
-    openChatRow({ hostId, id });
+    if (!row) throw new Error("The machine did not confirm the new chat.");
+    return row;
   }
   /** Start a talk-only chat with `promptDraft` prefilled in the composer (never auto-sent). */
   async function askAgentFromFinance(hostId: string, promptDraft: string) {
@@ -2421,8 +2427,49 @@ export function PhoneApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room?.messages.length, room?.approvals.length, shownKey, streamed]);
 
+  const topicSource = useRef("");
+  const sourceRoom = room && room.id === openPane?.id && room.hostId === openHostId ? room : null;
+  const topicDraft = openKey && draftFor(openKey);
+  const queueId = queueKey(openHostId, openId ?? "");
+  topicSource.current = sourceRoom && !sourceRoom.stale && sourceRoom.configs.length === 1 &&
+    !sourceRoom.plan && !sourceRoom.asks.questions.length && !sourceRoom.approvals.length && !Object.keys(sourceRoom.working).length &&
+    !busy[queueId]?.length && !queued[queueId]?.items.length && !readingRef.current &&
+    !quotedNow.length && topicDraft && !topicDraft.files.length && !viewingPending &&
+    chatMachine(openHostId).chats && chatMachine(openHostId).status === "online"
+      ? JSON.stringify([openHostId, openId, sourceRoom.configs[0].id, topicDraft.text]) : "";
+  useEffect(() => () => { topicSource.current = ""; }, []);
+
   async function send() {
     const id = openId;
+    if (sendingRef.current) return;
+    const source = topicSource.current;
+    if (source && sourceRoom && openPane && openKey && topicDraft && (openChat ? chatGate.enabled : sendGate.enabled) &&
+        !imageNotice?.blocked && !chatState.chats[chatIdFor(openHostId, openPane.id)]?.outbox.length &&
+        differentTopic(openPane.title, sourceRoom.messages, topicDraft.text)) {
+      sendingRef.current = true;
+      setSending(true);
+      try {
+        if (await routeQuestion({
+          saved: findRoom(catalog, openHostId, openPane.id)?.profiles ?? {},
+          profiles: () => chatProfilesOn(openHostId),
+          create: profile => createTopicChat(openHostId, [profile]),
+          send: (row, body) => {
+            const target = chatIdFor(row.hostId, row.id);
+            const message = delivery.enqueue(target, body, []);
+            delivery.send(target, message).catch(error => setNotice(words(error)));
+          },
+          open: openChatRow,
+        }, sourceRoom.configs[0].id, withTldr(postable(topicDraft.text), tldrOf(openKey)),
+        () => topicSource.current === source && screenRef.current.shown,
+        () => setDrafts(all => ({...all, [openKey]: emptyDraft()})))) return;
+      } catch (error) {
+        setNotice(words(error));
+        return;
+      } finally {
+        sendingRef.current = false;
+        setSending(false);
+      }
+    }
     if (openChat) { sendChat(openChat); return; }
     if (!id || !openWorkspace || !openLink || sendingRef.current) return;
     if (readingRef.current > 0) { setNotice("Wait for the file to finish attaching."); return; }
@@ -3448,7 +3495,8 @@ export function PhoneApp() {
   const outboxOf = (row: ChatEntry) => chatState.chats[chatIdFor(row.hostId, row.id)]?.outbox ?? [];
   const listedChats = chatRows(chatView, chatsArchived);
   const showChats = listedChats.rows.length > 0 || listedChats.archivedCount > 0 || chatMachines.some((item) => item.chats);
-  const chatList = showChats ? <ChatRows rows={listedChats.rows} archivedCount={listedChats.archivedCount} showArchived={chatsArchived} folded={chatsFolded} now={Date.now()}
+  const loadHistory = async (host: string, id: string) => phoneHost(host)!.backend.call<RoomState>("room_state", { id });
+  const chatList = showChats ? <ChatRows loadHistory={loadHistory} rows={listedChats.rows} archivedCount={listedChats.archivedCount} showArchived={chatsArchived} folded={chatsFolded} now={Date.now()}
     machines={chatMachines} machineIcon={machineIcon}
     waiting={(row) => outboxOf(row).filter((item) => item.state !== "delivered").length} working={(row) => busy[queueKey(row.hostId, row.id)]?.length ?? 0}
     onFold={() => setChatsFolded((now) => !now)} onOpen={openChatRow} onMenu={(row) => { setOpenId(null); setChatSheet({ kind: "menu", hostId: row.hostId, id: row.id }); }}
@@ -3850,6 +3898,12 @@ export function PhoneApp() {
           </MediaPinContext.Provider>
         ) : tab === "threads" ? (
           <ThreadList
+            loadHistory={loadHistory}
+            topicFor={pane => {
+              const host = linkOfPane(pane)?.id;
+              const row = host ? findRoom(catalog, host, pane.id) : null;
+              return row?.kind === "work" && row.title === pane.title ? row : null;
+            }}
             chats={chatList}
             fromChats={fromChats}
             sections={sections}

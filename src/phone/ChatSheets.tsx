@@ -27,7 +27,9 @@ function Dot({ status }: { status: LinkView["status"] }) {
 
 // ---- The Chats list --------------------------------------------------------------------------
 
+import { topicRows, type HistoryLoader } from "../TopicHistory";
 export function ChatRows(props: {
+  loadHistory: HistoryLoader;
   rows: ChatEntry[]; archivedCount: number; showArchived: boolean; folded: boolean; now: number;
   machines: ChatMachineView[]; machineIcon(hostId: string, size?: number): ReactNode;
   /** Messages still on the phone for a chat, and how many bots are answering in it. */
@@ -44,7 +46,7 @@ export function ChatRows(props: {
           <span className="ph-tl-chev"><ChevronRight size={15} /></span>
         </button>
       </div>
-      {!props.folded && props.rows.map((row) => {
+      {!props.folded && topicRows(props.rows, row => props.waiting(row) || props.working(row) ? null : row, props.loadHistory, (row) => {
         const where = machine(row.hostId);
         const waiting = props.waiting(row);
         const busy = props.working(row) > 0;
@@ -64,7 +66,7 @@ export function ChatRows(props: {
             </span>
           </button>
         );
-      })}
+      }, props.onOpen)}
       {!props.folded && props.rows.length === 0 && <p className="ph-tl-none">No chats yet. Tap + to start one.</p>}
       {!props.folded && props.archivedCount > 0 && <button type="button" className="ph-tl-archived" onClick={props.onArchived}>{props.showArchived ? "Hide archived" : `Show ${props.archivedCount} archived`}</button>}
     </section>
