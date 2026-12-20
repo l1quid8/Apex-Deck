@@ -56,6 +56,13 @@ export type LiveDelegationRequest = {
 export type LiveDelegationOutcome = {
   approved: boolean;
   verifiedByHost?: boolean;
+  /** Explicit ApexDriver Host verification receipt bound to the delegation and host. */
+  verificationReceipt?: {
+    delegationId: string;
+    hostId: string;
+    verifiedAt?: number;
+    proof?: string;
+  };
   result?: unknown;
   reason?: string;
   /** Which OpenAI Live event carries the reply back to the session. Defaults to "commentary". */
@@ -139,6 +146,49 @@ export function sdpHasH264Video(sdp: string): boolean {
   return false;
 }
 
+type TranscriptDeltaEntry = {
+  text: string;
+  startMs?: number;
+  endMs?: number;
+  seq: number;
+};
+
+const MAX_TRANSCRIPT_DELTAS = 500;
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Extracts and orders unconsumed caller transcript deltas up to `offsetMs`.
+ * Returns the combined utterance text and the highest sequence number consumed.
+ */
+export function correlateTranscriptDeltas(
+  deltas: readonly TranscriptDeltaEntry[],
+  offsetMs: number | undefined,
+  afterSeq: number,
+): { transcript: string; consumedSeq: number } {
+  const candidates = deltas.filter((d) => {
+    if (d.seq <= afterSeq) return false;
+    if (offsetMs !== undefined && d.startMs !== undefined) {
+      return d.startMs <= offsetMs;
+    }
+    return true;
+  });
+  if (candidates.length === 0) {
+    return { transcript: "", consumedSeq: afterSeq };
+  }
+  candidates.sort((a, b) => {
+    const aStart = a.startMs ?? Number.POSITIVE_INFINITY;
+    const bStart = b.startMs ?? Number.POSITIVE_INFINITY;
+    if (aStart !== bStart) return aStart - bStart;
+    return a.seq - b.seq;
+  });
+  const transcript = candidates.map((c) => c.text).join("").trim();
+  const consumedSeq = candidates.reduce((max, c) => (c.seq > max ? c.seq : max), afterSeq);
+  return { transcript, consumedSeq };
+}
+
 /**
  * Parses an incoming data-channel event into a client delegation request ONLY
  * when it is the documented `session.delegation.created` event with
@@ -181,8 +231,41 @@ export function parseDelegationEvent(
   };
 }
 
-function formatDelegationContent(outcome: LiveDelegationOutcome): string {
-  const accepted = outcome.approved === true && outcome.verifiedByHost === true;
+/**
+ * Returns true when a delegation request includes actual task context
+ * (either an explicit `delegation.reason` or correlated caller transcript text),
+ * never bare app-state metadata alone.
+ */
+export function hasDelegationTaskContext(
+  event: Record<string, unknown>,
+  transcript: string,
+): boolean {
+  const nested = event.delegation;
+  const reason =
+    nested && typeof nested === "object" && !Array.isArray(nested)
+      ? (nested as Record<string, unknown>).reason
+      : undefined;
+  return (typeof reason === "string" && reason.trim().length > 0) || transcript.trim().length > 0;
+}
+
+export function hasMatchingVerificationReceipt(
+  delegationId: string,
+  outcome: LiveDelegationOutcome,
+  expectedHostId?: string,
+): boolean {
+  const receipt = outcome.verificationReceipt;
+  if (!receipt || typeof receipt !== "object") return false;
+  if (receipt.delegationId !== delegationId) return false;
+  if (typeof receipt.hostId !== "string" || !receipt.hostId.trim()) return false;
+  if (expectedHostId !== undefined && receipt.hostId !== expectedHostId) return false;
+  return true;
+}
+
+function formatDelegationContent(delegationId: string, outcome: LiveDelegationOutcome): string {
+  const accepted =
+    outcome.approved === true &&
+    outcome.verifiedByHost === true &&
+    hasMatchingVerificationReceipt(delegationId, outcome);
   if (!accepted) {
     return outcome.reason?.trim() || "Delegated request denied: ApexDriver Host verification required.";
   }
@@ -202,7 +285,8 @@ function formatDelegationContent(outcome: LiveDelegationOutcome): string {
 /**
  * Builds the `session.commentary.append` or `session.thinking.append` event
  * correlated via `delegation_id`. Never emits `delegation.result`, and never
- * reports success unless ApexDriver Host actually approved and verified it.
+ * reports success unless ApexDriver Host actually approved and verified it
+ * with a matching verification receipt.
  */
 export function buildDelegationResultEvent(
   delegationId: string,
@@ -213,7 +297,7 @@ export function buildDelegationResultEvent(
   return {
     type,
     delegation_id: delegationId,
-    content: formatDelegationContent(outcome),
+    content: formatDelegationContent(delegationId, outcome),
   };
 }
 
@@ -248,7 +332,9 @@ export async function connectLive(
   let screenTransceiver: RTCRtpTransceiver | null = null;
   let dc: RTCDataChannel | null = null;
   const seenDelegationIds = new Set<string>();
-  let lastTranscript = "";
+  const transcriptDeltas: TranscriptDeltaEntry[] = [];
+  let transcriptSeq = 0;
+  let lastConsumedSeq = 0;
 
   const micStream = media.stream();
   if (micStream) {
@@ -299,45 +385,45 @@ export async function connectLive(
       return;
     }
 
-    if (typeof parsed.transcript === "string" && parsed.transcript.trim()) {
-      lastTranscript = parsed.transcript.trim();
+    if (
+      parsed.type === "session.input_transcript.delta" &&
+      typeof parsed.delta === "string" &&
+      parsed.delta.length > 0
+    ) {
+      transcriptDeltas.push({
+        text: parsed.delta,
+        startMs: finiteNumber(parsed.start_ms),
+        endMs: finiteNumber(parsed.end_ms),
+        seq: ++transcriptSeq,
+      });
+      if (transcriptDeltas.length > MAX_TRANSCRIPT_DELTAS) {
+        transcriptDeltas.splice(0, transcriptDeltas.length - MAX_TRANSCRIPT_DELTAS);
+      }
+      events.onEvent({ ...parsed, type: parsed.type });
+      return;
     }
 
-    const delegation = parseDelegationEvent(parsed, {
-      transcript: lastTranscript,
-      appState: `host=${scope.hostId},room=${scope.roomId},participant=${scope.participantId}`,
-    });
-    if (delegation) {
-      if (seenDelegationIds.has(delegation.delegationId)) {
-        return;
-      }
-      seenDelegationIds.add(delegation.delegationId);
-      events.onEvent({ type: "delegation.received", delegation });
-      if (!deps.onDelegation) {
-        // Never auto-execute desktop actions outside ApexDriver Host verification.
-        sendEvent(
-          buildDelegationResultEvent(delegation.delegationId, {
-            approved: false,
-            verifiedByHost: false,
-            reason: "No ApexDriver Host verifier attached; delegated request refused.",
-          }),
-        );
-        return;
-      }
-      void deps
-        .onDelegation(delegation)
-        .then((outcome) => {
-          if (closed) return;
-          sendEvent(buildDelegationResultEvent(delegation.delegationId, outcome));
-          events.onEvent({
-            type: "delegation.resolved",
-            delegationId: delegation.delegationId,
-            outcome,
-          });
-        })
-        .catch((err) => {
-          if (closed) return;
-          const reason = err instanceof Error ? err.message : String(err);
+    if (parsed.type === "session.delegation.created") {
+      const offsetMs = finiteNumber(parsed.offset_ms);
+      const { transcript, consumedSeq } = correlateTranscriptDeltas(
+        transcriptDeltas,
+        offsetMs,
+        lastConsumedSeq,
+      );
+      const delegation = parseDelegationEvent(parsed, {
+        transcript,
+        appState: `host=${scope.hostId},room=${scope.roomId},participant=${scope.participantId}`,
+      });
+      if (delegation) {
+        if (seenDelegationIds.has(delegation.delegationId)) {
+          return;
+        }
+        seenDelegationIds.add(delegation.delegationId);
+        lastConsumedSeq = consumedSeq;
+
+        if (!hasDelegationTaskContext(parsed, transcript)) {
+          const reason =
+            "Delegated request refused: insufficient utterance context to determine the requested task.";
           sendEvent(
             buildDelegationResultEvent(delegation.delegationId, {
               approved: false,
@@ -345,8 +431,50 @@ export async function connectLive(
               reason,
             }),
           );
-        });
-      return;
+          events.onEvent({
+            type: "delegation.refused",
+            delegationId: delegation.delegationId,
+            reason,
+          });
+          return;
+        }
+
+        events.onEvent({ type: "delegation.received", delegation });
+        if (!deps.onDelegation) {
+          // Never auto-execute desktop actions outside ApexDriver Host verification.
+          sendEvent(
+            buildDelegationResultEvent(delegation.delegationId, {
+              approved: false,
+              verifiedByHost: false,
+              reason: "No ApexDriver Host verifier attached; delegated request refused.",
+            }),
+          );
+          return;
+        }
+        void deps
+          .onDelegation(delegation)
+          .then((outcome) => {
+            if (closed) return;
+            sendEvent(buildDelegationResultEvent(delegation.delegationId, outcome));
+            events.onEvent({
+              type: "delegation.resolved",
+              delegationId: delegation.delegationId,
+              outcome,
+            });
+          })
+          .catch((err) => {
+            if (closed) return;
+            const reason = err instanceof Error ? err.message : String(err);
+            sendEvent(
+              buildDelegationResultEvent(delegation.delegationId, {
+                approved: false,
+                verifiedByHost: false,
+                reason,
+              }),
+            );
+          });
+        return;
+      }
     }
 
     if (typeof parsed.type === "string") {

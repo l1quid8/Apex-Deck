@@ -4,7 +4,6 @@ import { connectLocalVoice } from "./localClient.ts";
 import { DEFAULT_SILENCE_MS, defaultVoiceOf, readVoiceSettings, voiceFor } from "./settings.ts";
 import { publishPlaybackLevel } from "./playbackLevel.ts";
 import type {
-  BridgeEvent,
   CallEngine,
   CallScope,
   ThreadVoiceBridge,
@@ -18,10 +17,11 @@ import { joinVoiceEngines } from "./engineController.ts";
 import { mintForScope } from "./realtimeMint.ts";
 import { mintMetaForScope } from "./metaMint.ts";
 import { exchangeLiveForScope, type LiveExchangeArgs } from "./liveMint.ts";
-import type {
-  LiveDelegationOutcome,
-  LiveDelegationRequest,
-  LiveSessionExchangeResult,
+import {
+  hasMatchingVerificationReceipt,
+  type LiveDelegationOutcome,
+  type LiveDelegationRequest,
+  type LiveSessionExchangeResult,
 } from "./liveClient.ts";
 import { getSpeech } from "../personalSpeech.ts";
 
@@ -176,7 +176,7 @@ async function selectDisplayScreen(): Promise<MediaStream | null> {
   return navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
 }
 
-function handleLiveDelegation(
+async function handleLiveDelegation(
   req: LiveDelegationRequest,
   scope: CallScope,
   meta?: LiveDelegationMeta,
@@ -185,125 +185,42 @@ function handleLiveDelegation(
   try {
     entry = lookup(scope);
   } catch (err) {
-    return Promise.resolve({
+    return {
       approved: false,
       verifiedByHost: false,
       reason: err instanceof Error ? err.message : "The call thread is no longer open",
-    });
+    };
   }
 
-  if (entry.onDelegation) {
-    return entry.onDelegation(req, scope, meta);
-  }
-
-  const bridge = entry.bridge(scope.participantId);
-  if (typeof bridge?.submit !== "function") {
-    return Promise.resolve({
+  // Never route unverified desktop delegation requests through a general chat/agent queue.
+  // An explicit ApexDriver Host verifier must be registered for the thread.
+  if (!entry.onDelegation) {
+    return {
       approved: false,
       verifiedByHost: false,
-      reason: "Thread voice bridge cannot verify delegated requests.",
-    });
+      reason: "Delegated request refused: no explicit ApexDriver Host verifier is registered for this thread.",
+    };
   }
+
   if (meta?.signal.aborted) {
-    return Promise.resolve({
+    return {
       approved: false,
       verifiedByHost: false,
       reason: "Call ended before delegation could execute.",
-    });
+    };
   }
 
-  return new Promise<LiveDelegationOutcome>((resolve) => {
-    let settled = false;
-    let requestId: string | undefined;
-    let unsubscribe: (() => void) | undefined;
-    const chunks: string[] = [];
-
-    const finish = (outcome: LiveDelegationOutcome) => {
-      if (settled) return;
-      settled = true;
-      meta?.signal.removeEventListener("abort", onAbort);
-      try { unsubscribe?.(); } catch {}
-      resolve(outcome);
-    };
-
-    const onAbort = () => {
-      if (requestId && typeof bridge.cancel === "function") {
-        void bridge.cancel(requestId).catch(() => {});
-      }
-      finish({
+  const outcome = await entry.onDelegation(req, scope, meta);
+  if (outcome.approved === true && outcome.verifiedByHost === true) {
+    if (!hasMatchingVerificationReceipt(req.delegationId, outcome, scope.hostId)) {
+      return {
         approved: false,
         verifiedByHost: false,
-        reason: "Call ended while delegation was in flight.",
-      });
-    };
-
-    const handleEvent = (ev: BridgeEvent) => {
-      if (settled) return;
-      if (requestId && ev.requestId !== requestId) return;
-      if (!requestId && ev.requestId !== req.delegationId) return;
-      if (
-        ev.scope &&
-        (ev.scope.hostId !== scope.hostId ||
-          ev.scope.roomId !== scope.roomId ||
-          ev.scope.participantId !== scope.participantId)
-      ) {
-        return;
-      }
-      if (ev.type === "text" && ev.text) {
-        chunks.push(ev.text);
-      } else if (ev.type === "done") {
-        finish({
-          approved: true,
-          verifiedByHost: true,
-          result: ev.text || chunks.join("").trim() || "Verified by ApexDriver Host.",
-        });
-      } else if (ev.type === "failed" || ev.type === "canceled") {
-        finish({
-          approved: false,
-          verifiedByHost: true,
-          reason: ev.text || `Delegated request ${ev.type}.`,
-        });
-      }
-    };
-
-    meta?.signal.addEventListener("abort", onAbort, { once: true });
-    if (typeof bridge.subscribe === "function") {
-      unsubscribe = bridge.subscribe(handleEvent);
+        reason: "Delegated request refused: missing or mismatched ApexDriver Host verification receipt.",
+      };
     }
-
-    void bridge
-      .submit({
-        callId: meta?.callId ?? req.delegationId,
-        generation: meta?.generation ?? 0,
-        utteranceId: req.delegationId,
-        requestId: req.delegationId,
-        scope,
-        text: req.context || "Delegated client request",
-      })
-      .then((res) => {
-        if (settled) {
-          if (res?.requestId && typeof bridge.cancel === "function") {
-            void bridge.cancel(res.requestId).catch(() => {});
-          }
-          return;
-        }
-        requestId = res?.requestId;
-        if (typeof bridge.subscribe !== "function") {
-          finish({
-            approved: false,
-            verifiedByHost: false,
-            reason: "Thread voice bridge has no event subscription for verification.",
-          });
-        }
-      })
-      .catch((err) => {
-        finish({
-          approved: false,
-          verifiedByHost: false,
-          reason: err instanceof Error ? err.message : String(err),
-        });
-      });
-  });
+  }
+  return outcome;
 }
 
 const liveController = createLiveVoiceController({

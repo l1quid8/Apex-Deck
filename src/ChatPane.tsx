@@ -1965,6 +1965,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   },[backend,pane.id,voiceHost]);
   useEffect(()=>{
     if(profileMode || talkOnly)return;
+    // Ordinary thread bridges handle chat turns only; do NOT register them as
+    // GPT-Live-1.2 delegation verifiers. Desktop delegation stays refused
+    // unless an explicit ApexDriver Host verifier (`onDelegation`) is attached.
     registerVoiceThread(scopeKey({hostId:voiceHost,roomId:pane.id}),{
       candidates:voiceCandidates,settings:voiceConfig,save:s=>voiceLive.current.onVoiceSettings?.(s),focus:()=>voiceLive.current.onVoiceFocus?.(pane.id),
       realtimeSession: (args) => backend.call<{ client_secret: string; expires_at?: number; model: string; voice: string }>("voice_realtime_session", args),

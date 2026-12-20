@@ -36,6 +36,22 @@ export function isTrustedUiPermissionRequest({ isDeckWindow, contentsUrl, detail
   return true;
 }
 
+/** Whether a `setDisplayMediaRequestHandler` request on the default Electron
+ *  session came from a trusted Deck main frame with an explicit user gesture.
+ *  Blocks subframes, unknown origins, non-gesture requests, and audio loopback. */
+export function isTrustedDisplayMediaRequest({ isDeckWindow, contentsUrl, request, uiOrigins }) {
+  if (!isDeckWindow) return false;
+  if (!request || request.userGesture !== true) return false;
+  if (request.audioRequested === true) return false;
+  if (request.videoRequested === false) return false;
+  if (request.frame) {
+    if (request.frame.parent != null) return false;
+    if (!uiOrigins.has(originOf(request.frame.url))) return false;
+  }
+  if (!uiOrigins.has(originOf(contentsUrl))) return false;
+  return true;
+}
+
 /** Synchronous permission check handler for the default Electron session.
  *  All subframe / third-party origin permission checks are denied. */
 export function allowPermissionCheck({ isDeckWindow, contentsUrl, permission, requestingOrigin, details, uiOrigins }) {

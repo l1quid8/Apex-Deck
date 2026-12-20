@@ -81,24 +81,51 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
 
   const setScreenStream = async (nextStream: MediaStream | null) => {
     const prev = screenStream;
-    detachScreenEnded();
-    const track = nextStream?.getVideoTracks()[0] ?? null;
-    screenStream = track && nextStream ? nextStream : undefined;
+    const prevTrack = prev?.getVideoTracks()[0] ?? null;
+    const nextTrack = nextStream?.getVideoTracks()[0] ?? null;
+    const nextValid = nextTrack && nextStream ? nextStream : undefined;
     const gen = callGen;
-    if (track && typeof track.addEventListener === "function") {
-      const onEnded = () => {
-        if (gen !== callGen || screenEndedTrack !== track) return;
-        void setScreenStream(null);
-      };
-      screenEndedTrack = track;
-      screenEndedHandler = onEnded;
-      track.addEventListener("ended", onEnded);
+    let replaced = false;
+
+    try {
+      await pcClient?.setScreenTrack(nextTrack, nextValid ?? null);
+      replaced = true;
+    } catch (err) {
+      if (nextValid && nextValid !== prev) {
+        // Start/switch failed: stop the failed new capture and restore previous share if still on this call.
+        stopStreamTracks(nextValid);
+        if (gen === callGen) {
+          screenStream = prev;
+          attachInitialScreenEnded(prevTrack, gen);
+          set({ screenSharing: Boolean(prevTrack) });
+        } else {
+          detachScreenEnded();
+          stopStreamTracks(prev);
+          if (screenStream === prev) screenStream = undefined;
+        }
+      } else {
+        // Stop (nextStream === null) failed: still stop the displaced tracks so capture never leaks.
+        detachScreenEnded();
+        stopStreamTracks(prev);
+        if (screenStream === prev) screenStream = undefined;
+        if (gen === callGen) {
+          set({ screenSharing: false });
+        }
+      }
+      throw err;
+    } finally {
+      if (replaced && prev && prev !== nextValid) {
+        stopStreamTracks(prev);
+      }
     }
-    await pcClient?.setScreenTrack(track, screenStream ?? null);
-    if (prev && prev !== nextStream) stopStreamTracks(prev);
-    if (gen === callGen) {
-      set({ screenSharing: Boolean(track) });
+
+    if (gen !== callGen) {
+      if (nextValid) stopStreamTracks(nextValid);
+      return;
     }
+    screenStream = nextValid;
+    attachInitialScreenEnded(nextTrack, gen);
+    set({ screenSharing: Boolean(nextTrack) });
   };
 
   const attachInitialScreenEnded = (track: MediaStreamTrack | null, gen: number) => {
@@ -360,12 +387,17 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
 
   const switchAgent = async (next: CallScope) => {
     if (!callId) return start(next);
-    if (scope && scope.hostId === next.hostId && scope.roomId === next.roomId) {
-      scope = next;
-      set({ scope: next });
+    if (
+      scope &&
+      scope.hostId === next.hostId &&
+      scope.roomId === next.roomId &&
+      scope.participantId === next.participantId
+    ) {
       deps.focus(next);
       return;
     }
+    // Always start a new call generation on host, room, or participant changes
+    // so in-flight delegations and prior data-channel events are invalidated.
     await end("switch");
     await start(next);
   };

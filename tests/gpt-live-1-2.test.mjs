@@ -13,10 +13,14 @@ import {
   buildDelegationResultEvent,
   buildLiveSessionConfig,
   connectLive,
+  correlateTranscriptDeltas,
+  hasMatchingVerificationReceipt,
   parseDelegationEvent,
   sdpHasH264Video,
   sortCodecsPreferH264,
 } from "../src/voice/liveClient.ts";
+import { isTrustedDisplayMediaRequest } from "../desktop/embedSecurity.mjs";
+import { registerVoiceThread, scopeKey, unregisterVoiceThread, voiceController } from "../src/voice/coordinator.ts";
 import { joinVoiceEngines } from "../src/voice/engineController.ts";
 import { createLiveVoiceController } from "../src/voice/liveController.ts";
 
@@ -182,6 +186,22 @@ test("buildDelegationResultEvent emits session.commentary.append or session.thin
   assert.equal(unverified.delegation_id, "del_1");
   assert.match(String(unverified.content), /verification required/i);
 
+  const missingReceipt = buildDelegationResultEvent("del_1b", {
+    approved: true,
+    verifiedByHost: true,
+    result: "ok",
+  });
+  assert.equal(missingReceipt.type, "session.commentary.append");
+  assert.match(String(missingReceipt.content), /verification required/i);
+
+  const wrongReceipt = buildDelegationResultEvent("del_1c", {
+    approved: true,
+    verifiedByHost: true,
+    verificationReceipt: { delegationId: "other", hostId: "h1" },
+    result: "ok",
+  });
+  assert.match(String(wrongReceipt.content), /verification required/i);
+
   const denied = buildDelegationResultEvent("del_2", {
     approved: false,
     verifiedByHost: true,
@@ -196,6 +216,7 @@ test("buildDelegationResultEvent emits session.commentary.append or session.thin
     {
       approved: true,
       verifiedByHost: true,
+      verificationReceipt: { delegationId: "del_3", hostId: "h1", proof: "sig" },
       result: { clicked: true },
     },
     "thinking",
@@ -430,7 +451,12 @@ test("connectLive delegation: allowed, denied, duplicate ID, and dropped after c
         onDelegation: (req) => {
           calls.push(req.delegationId);
           if (req.delegationId === "d-allow") {
-            return Promise.resolve({ approved: true, verifiedByHost: true, result: "window focused" });
+            return Promise.resolve({
+              approved: true,
+              verifiedByHost: true,
+              verificationReceipt: { delegationId: "d-allow", hostId: "h1", proof: "ok" },
+              result: "window focused",
+            });
           }
           if (req.delegationId === "d-deny") {
             return Promise.resolve({ approved: false, verifiedByHost: true, reason: "blocked by policy" });
@@ -450,16 +476,30 @@ test("connectLive delegation: allowed, denied, duplicate ID, and dropped after c
 
     dc.onopen();
 
+    // Insufficient context (no transcript delta and no reason): refused without calling onDelegation.
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", offset_ms: 100, delegation: { id: "d-empty", target: "client" } }) });
     // Allowed + duplicate ID (only executed and replied once).
-    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "d-allow", target: "client" } }) });
-    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "d-allow", target: "client" } }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.input_transcript.delta", delta: "Focus ", start_ms: 120, end_ms: 200 }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.input_transcript.delta", delta: "the editor", start_ms: 200, end_ms: 400 }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", offset_ms: 500, delegation: { id: "d-allow", target: "client" } }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", offset_ms: 500, delegation: { id: "d-allow", target: "client" } }) });
     // Denied.
-    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "d-deny", target: "client" } }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.input_transcript.delta", delta: "Delete file", start_ms: 600, end_ms: 800 }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", offset_ms: 900, delegation: { id: "d-deny", target: "client" } }) });
     // In-flight when call closes.
-    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "d-late", target: "client" } }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.input_transcript.delta", delta: "Late task", start_ms: 950, end_ms: 1100 }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", offset_ms: 1200, delegation: { id: "d-late", target: "client" } }) });
 
     await new Promise((r) => setImmediate(r));
     assert.deepEqual(calls, ["d-allow", "d-deny", "d-late"]);
+    const emptyReplies = sent.filter((e) => e.delegation_id === "d-empty");
+    assert.equal(emptyReplies.length, 1);
+    assert.match(String(emptyReplies[0].content), /insufficient utterance context/i);
+    assert.ok(emitted.some((e) => e.type === "delegation.refused" && e.delegationId === "d-empty"));
+
+    const allowReceived = emitted.find((e) => e.type === "delegation.received" && e.delegation.delegationId === "d-allow");
+    assert.match(allowReceived.delegation.context, /Transcript: Focus the editor/);
+
     const allowReplies = sent.filter((e) => e.delegation_id === "d-allow");
     assert.equal(allowReplies.length, 1);
     assert.equal(allowReplies[0].type, "session.commentary.append");
@@ -471,7 +511,12 @@ test("connectLive delegation: allowed, denied, duplicate ID, and dropped after c
 
     // Close call before d-late resolves -> stale reply and event must be dropped.
     client.close("ended");
-    resolveLate({ approved: true, verifiedByHost: true, result: "stale" });
+    resolveLate({
+      approved: true,
+      verifiedByHost: true,
+      verificationReceipt: { delegationId: "d-late", hostId: "h1" },
+      result: "stale",
+    });
     await new Promise((r) => setImmediate(r));
     assert.equal(sent.filter((e) => e.delegation_id === "d-late").length, 0);
     assert.equal(emitted.filter((e) => e.type === "delegation.resolved" && e.delegationId === "d-late").length, 0);
@@ -548,4 +593,304 @@ test("createLiveVoiceController binds delegation to original scope and drops res
   assert.deepEqual(resB, { approved: true, verifiedByHost: true, result: "ok B" });
 
   await controller.end("cleanup");
+});
+
+test("correlateTranscriptDeltas orders deltas by start_ms and respects offset_ms and afterSeq", () => {
+  const deltas = [
+    { text: "Find a ", startMs: 0, endMs: 400, seq: 1 },
+    { text: "jacket", startMs: 600, endMs: 900, seq: 3 },
+    { text: "blue ", startMs: 400, endMs: 600, seq: 2 },
+    { text: "later speech", startMs: 1500, endMs: 2000, seq: 4 },
+  ];
+  const first = correlateTranscriptDeltas(deltas, 1000, 0);
+  assert.equal(first.transcript, "Find a blue jacket");
+  assert.equal(first.consumedSeq, 3);
+
+  const second = correlateTranscriptDeltas(deltas, 2200, first.consumedSeq);
+  assert.equal(second.transcript, "later speech");
+  assert.equal(second.consumedSeq, 4);
+});
+
+test("same-room participant switch starts a new call generation and invalidates old work", async () => {
+  const firstScope = { hostId: "h1", roomId: "same-room", participantId: "first" };
+  const secondScope = { hostId: "h1", roomId: "same-room", participantId: "second" };
+  const seen = [];
+  const pending = [];
+  const handlers = new Map();
+  let closeCount = 0;
+
+  const controller = createLiveVoiceController({
+    candidates: () => [],
+    bridge: () => ({ submit: async () => ({ requestId: "1" }), cancel: async () => {}, subscribe: () => () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({
+      sdp: "v=0\r\n",
+      model: "gpt-live-1.2",
+      voice: "verse",
+      delegation: { type: "client" },
+    }),
+    focus: () => {},
+    getUserMedia: async () => fakeStream([fakeTrack("audio")]),
+    onDelegation: (req, scope, meta) => {
+      seen.push({ id: req.delegationId, participantId: scope.participantId, gen: meta?.generation, callId: meta?.callId });
+      return new Promise((resolve) => pending.push({ resolve, signal: meta?.signal }));
+    },
+    connect: async (deps, scope) => {
+      handlers.set(scope.participantId, deps.onDelegation);
+      return {
+        send() {},
+        close() { closeCount++; },
+        setMuted() {},
+        setScreenTrack: async () => {},
+      };
+    },
+  });
+
+  await controller.start(firstScope);
+  const staleCall = handlers.get("first")({
+    delegationId: "del-first",
+    target: "client",
+    context: "Transcript: Open notes",
+    raw: {},
+  });
+
+  await controller.switchAgent(secondScope);
+  assert.equal(closeCount, 1);
+  assert.equal(pending[0].signal.aborted, true);
+  pending[0].resolve({
+    approved: true,
+    verifiedByHost: true,
+    verificationReceipt: { delegationId: "del-first", hostId: "h1" },
+    result: "stale",
+  });
+  await assert.rejects(staleCall, /call ended/i);
+
+  const nextCall = handlers.get("second")({
+    delegationId: "del-second",
+    target: "client",
+    context: "Transcript: Check status",
+    raw: {},
+  });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].participantId, "second");
+  assert.notEqual(seen[0].gen, seen[1].gen);
+  assert.notEqual(seen[0].callId, seen[1].callId);
+  pending[1].resolve({
+    approved: true,
+    verifiedByHost: true,
+    verificationReceipt: { delegationId: "del-second", hostId: "h1" },
+    result: "ok",
+  });
+  assert.equal((await nextCall).result, "ok");
+
+  await controller.end("cleanup");
+});
+
+test("createLiveVoiceController cleans up tracks on both stop rejection and start rejection", async () => {
+  const scope = { hostId: "h1", roomId: "r1", participantId: "p1" };
+  const micTrack = fakeTrack("audio");
+  const firstTrack = fakeTrack("video");
+  const secondTrack = fakeTrack("video");
+  let failReplace = false;
+  let pickerImpl = async () => fakeStream([firstTrack]);
+
+  const controller = createLiveVoiceController({
+    candidates: () => [],
+    bridge: () => ({ submit: async () => ({ requestId: "1" }), cancel: async () => {}, subscribe: () => () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({
+      sdp: "v=0\r\n",
+      model: "gpt-live-1.2",
+      voice: "verse",
+      delegation: { type: "client" },
+    }),
+    focus: () => {},
+    getUserMedia: async () => fakeStream([micTrack]),
+    selectScreen: () => pickerImpl(),
+    shareScreenOnStart: false,
+    connect: async () => ({
+      send() {},
+      close() {},
+      setMuted() {},
+      async setScreenTrack() {
+        if (failReplace) throw new Error("replaceTrack rejected");
+      },
+    }),
+  });
+
+  await controller.start(scope);
+  assert.equal(await controller.startScreenShare(), true);
+  assert.equal(controller.getState().screenSharing, true);
+
+  // Start/replace rejection: failed new track is stopped, previous active share stays intact.
+  failReplace = true;
+  pickerImpl = async () => fakeStream([secondTrack]);
+  await assert.rejects(() => controller.startScreenShare(), /replaceTrack rejected/);
+  assert.equal(secondTrack.stopped, true);
+  assert.equal(firstTrack.stopped, false);
+  assert.equal(controller.getState().screenSharing, true);
+
+  // Stop rejection: displaced track is still stopped and screenSharing becomes false.
+  await assert.rejects(() => controller.stopScreenShare(), /replaceTrack rejected/);
+  assert.equal(firstTrack.stopped, true);
+  assert.equal(controller.getState().screenSharing, false);
+
+  await controller.end("cleanup");
+  assert.equal(micTrack.stopped, true);
+});
+
+test("coordinator refuses desktop delegation without explicit Host verifier or matching receipt", async () => {
+  const originalPC = globalThis.RTCPeerConnection;
+  const originalNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let dc;
+  const sent = [];
+  const bridgeTasks = [];
+  const scope = { hostId: "h-coord", roomId: "r-coord", participantId: "p1" };
+  const mic = fakeTrack("audio");
+
+  Object.defineProperty(globalThis, "navigator", {
+    value: { mediaDevices: { getUserMedia: async () => fakeStream([mic]) } },
+    configurable: true,
+  });
+  globalThis.RTCPeerConnection = class {
+    addTrack() {}
+    addTransceiver() { return { sender: { replaceTrack: async () => {} } }; }
+    createDataChannel() {
+      dc = { readyState: "open", send: (x) => sent.push(JSON.parse(x)), close() {} };
+      return dc;
+    }
+    async createOffer() { return { sdp: "v=0\r\n" }; }
+    async setLocalDescription() {}
+    async setRemoteDescription() {}
+    close() {}
+  };
+
+  try {
+    // Case 1: ordinary thread bridge only (no onDelegation Host verifier).
+    registerVoiceThread(scopeKey(scope), {
+      settings: readVoiceSettings({ engine: "live" }),
+      candidates: [],
+      save() {},
+      focus() {},
+      liveSession: async () => ({ sdp: "v=0\r\n", model: "gpt-live-1.2", voice: "verse", delegation: { type: "client" } }),
+      bridge: (id) => ({
+        subscribe: () => () => {},
+        submit: async (t) => { bridgeTasks.push({ id, text: t.text }); return { requestId: t.requestId }; },
+      }),
+    });
+
+    await voiceController.start(scope);
+    dc.onopen();
+    dc.onmessage({ data: JSON.stringify({ type: "session.input_transcript.delta", delta: "Click submit", start_ms: 0, end_ms: 500 }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", offset_ms: 600, delegation: { id: "d-no-host", target: "client" } }) });
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(bridgeTasks.length, 0);
+    const noHostReply = sent.find((e) => e.delegation_id === "d-no-host");
+    assert.ok(noHostReply);
+    assert.match(String(noHostReply.content), /no explicit ApexDriver Host verifier/i);
+
+    await voiceController.end("between");
+
+    // Case 2: explicit onDelegation returns approved+verifiedByHost without a matching receipt.
+    registerVoiceThread(scopeKey(scope), {
+      settings: readVoiceSettings({ engine: "live" }),
+      candidates: [],
+      save() {},
+      focus() {},
+      liveSession: async () => ({ sdp: "v=0\r\n", model: "gpt-live-1.2", voice: "verse", delegation: { type: "client" } }),
+      bridge: () => ({ subscribe: () => () => {}, submit: async (t) => ({ requestId: t.requestId }) }),
+      onDelegation: async () => ({
+        approved: true,
+        verifiedByHost: true,
+        verificationReceipt: { delegationId: "wrong-id", hostId: "h-coord" },
+        result: "claimed success",
+      }),
+    });
+
+    await voiceController.start(scope);
+    dc.onopen();
+    dc.onmessage({ data: JSON.stringify({ type: "session.input_transcript.delta", delta: "Click cancel", start_ms: 0, end_ms: 500 }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", offset_ms: 600, delegation: { id: "d-bad-receipt", target: "client" } }) });
+    await new Promise((r) => setImmediate(r));
+
+    const badReceiptReply = sent.find((e) => e.delegation_id === "d-bad-receipt");
+    assert.ok(badReceiptReply);
+    assert.match(String(badReceiptReply.content), /missing or mismatched ApexDriver Host verification receipt/i);
+
+    assert.equal(
+      hasMatchingVerificationReceipt(
+        "d-good",
+        { approved: true, verifiedByHost: true, verificationReceipt: { delegationId: "d-good", hostId: "h-coord" } },
+        "h-coord",
+      ),
+      true,
+    );
+    await voiceController.end("done");
+  } finally {
+    unregisterVoiceThread(scopeKey(scope));
+    globalThis.RTCPeerConnection = originalPC;
+    if (originalNav) Object.defineProperty(globalThis, "navigator", originalNav);
+  }
+});
+
+test("isTrustedDisplayMediaRequest gates display media to trusted Deck main-frame gestures without audio", () => {
+  const uiOrigins = new Set(["app://apex-deck"]);
+  const mainFrame = { parent: null, url: "app://apex-deck/index.html" };
+  const subFrame = { parent: mainFrame, url: "app://apex-deck/embed.html" };
+
+  assert.equal(
+    isTrustedDisplayMediaRequest({
+      isDeckWindow: true,
+      contentsUrl: "app://apex-deck/index.html",
+      request: { frame: mainFrame, userGesture: true, videoRequested: true, audioRequested: false },
+      uiOrigins,
+    }),
+    true,
+  );
+  assert.equal(
+    isTrustedDisplayMediaRequest({
+      isDeckWindow: false,
+      contentsUrl: "app://apex-deck/index.html",
+      request: { frame: mainFrame, userGesture: true, videoRequested: true, audioRequested: false },
+      uiOrigins,
+    }),
+    false,
+  );
+  assert.equal(
+    isTrustedDisplayMediaRequest({
+      isDeckWindow: true,
+      contentsUrl: "app://apex-deck/index.html",
+      request: { frame: mainFrame, userGesture: false, videoRequested: true, audioRequested: false },
+      uiOrigins,
+    }),
+    false,
+  );
+  assert.equal(
+    isTrustedDisplayMediaRequest({
+      isDeckWindow: true,
+      contentsUrl: "app://apex-deck/index.html",
+      request: { frame: subFrame, userGesture: true, videoRequested: true, audioRequested: false },
+      uiOrigins,
+    }),
+    false,
+  );
+  assert.equal(
+    isTrustedDisplayMediaRequest({
+      isDeckWindow: true,
+      contentsUrl: "app://apex-deck/index.html",
+      request: { frame: mainFrame, userGesture: true, videoRequested: true, audioRequested: true },
+      uiOrigins,
+    }),
+    false,
+  );
+  assert.equal(
+    isTrustedDisplayMediaRequest({
+      isDeckWindow: true,
+      contentsUrl: "https://evil.example/",
+      request: { frame: { parent: null, url: "https://evil.example/" }, userGesture: true, videoRequested: true, audioRequested: false },
+      uiOrigins,
+    }),
+    false,
+  );
 });
