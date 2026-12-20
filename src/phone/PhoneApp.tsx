@@ -4450,7 +4450,7 @@ export function PhoneApp() {
         )}
         {menu?.kind === "project" && menuProject && (() => {
           const link = hostOf(menuProject);
-          const count = panes.filter((pane) => pane.workspaceId === menuProject.id && pane.kind === "chat" && !pane.archived).length;
+          const count = panes.filter((pane) => pane.workspaceId === menuProject.id && pane.kind === "chat" && !pane.archived && !pane.parentId).length;
           return (
             <Sheet title={menuProject.name} onClose={() => setMenu(null)}>
               <div className="ph-card">
@@ -4522,6 +4522,14 @@ export function PhoneApp() {
             <MenuRow label="Close chat" detail="Closes its window. Stays in Threads" onClick={() => closeThread(threadKey({ id: sheetChat.id, hostId: sheetChat.hostId }, sheetChat.hostId))} />
             <MenuRow label="Agents" detail={`${sheetChat.bots.length} in this chat`} onClick={() => setChatSheet({ kind: "bots", hostId: sheetChat.hostId, id: sheetChat.id })} />
             {sheetRights?.post ? <>
+              <MenuRow label="New sub-thread" detail={sheetChat.parentId ? "1-level max" : "Separate thread under this chat"} disabled={Boolean(sheetChat.parentId)} onClick={() => {
+                if (sheetChat.parentId) return;
+                const row = sheetChat;
+                const host = hostsRef.current.get(row.hostId);
+                if (!host) { setNotice("Connect to this machine first."); return; }
+                const id = crypto.randomUUID();
+                host.call("sub_thread_create", { parent_id: row.id, id }).then(() => { setChatSheet(null); void refreshChats(row.hostId); }, (error) => setNotice(words(error)));
+              }} />
               <MenuRow label="Where this chat runs" detail={chatMachine(sheetChat.hostId).name} onClick={() => setChatSheet({ kind: "where", hostId: sheetChat.hostId, id: sheetChat.id })} />
               {!sheetChat.promotedTo && <MenuRow label="Move to a Work thread…" onClick={() => setChatSheet({ kind: "move", hostId: sheetChat.hostId, id: sheetChat.id })} />}
               <MenuRow label="Rename…" onClick={() => setChatSheet({ kind: "rename", hostId: sheetChat.hostId, id: sheetChat.id, text: sheetChat.title })} />
@@ -4541,6 +4549,14 @@ export function PhoneApp() {
             <MenuRow label="Close thread" detail="Closes its window. Stays in Threads" onClick={() => closeThread(threadKey({ id: sheetChat.id, hostId: sheetChat.hostId }, sheetChat.hostId))} />
             {sheetChat.promotedFrom && findRoom(chatView, sheetChat.hostId, sheetChat.promotedFrom) && <MenuRow label="Open the chat it came from" onClick={() => openChatRow({ hostId: sheetChat.hostId, id: sheetChat.promotedFrom! })} />}
             {sheetRights?.post ? <>
+              <MenuRow label="New sub-thread" detail={sheetChat.parentId ? "1-level max" : "Separate thread under this thread"} disabled={Boolean(sheetChat.parentId)} onClick={() => {
+                if (sheetChat.parentId) return;
+                const row = sheetChat;
+                const host = hostsRef.current.get(row.hostId);
+                if (!host) { setNotice("Connect to this machine first."); return; }
+                const id = crypto.randomUUID();
+                host.call("sub_thread_create", { parent_id: row.id, id }).then(() => { setChatSheet(null); void refreshChats(row.hostId); }, (error) => setNotice(words(error)));
+              }} />
               <MenuRow label="Rename…" onClick={() => setChatSheet({ kind: "rename", hostId: sheetChat.hostId, id: sheetChat.id, text: sheetChat.title })} />
               <MenuRow label={sheetChat.archived ? "Unarchive" : "Archive"} danger={!sheetChat.archived} onClick={() => {
                 const row = sheetChat;

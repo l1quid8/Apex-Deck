@@ -83,6 +83,8 @@ pub fn command_needs(command: &Command) -> Need {
         | FinanceSync { .. } | FinanceItemUnlink { .. } => Need::Paired,
 
         ChatCreate { .. } => Need::Paired,
+        SubThreadCreate { .. } => Need::Paired,
+        LinkedThreadQuery { .. } => Need::Paired,
         ChatImport { .. } => Need::Paired,
         ChatUpdateMeta { .. } => Need::Paired,
         ChatAddParticipant { .. } => Need::Paired,
@@ -109,6 +111,7 @@ pub fn command_needs(command: &Command) -> Need {
 
         RoomMount { .. } => Need::Paired,
         RoomDelete { .. } => Need::Paired,
+        RoomDeletePreview { .. } => Need::Paired,
         RoomSetTrashed { .. } => Need::Paired,
         RoomUpdateParticipant { .. } => Need::Paired,
         RoomApplyAccess { .. } => Need::Paired,
@@ -284,6 +287,9 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         MonitorWatchSave { .. } => Raises,
         // Proven NOT to raise (see comments above)
         ChatCreate { .. } => None,
+        SubThreadCreate { .. } => None,
+        LinkedThreadQuery { .. } => None,
+        RoomDeletePreview { .. } => None,
         ChatAddParticipant { .. } => None,
         ChatUpdateParticipant { .. } => None,
         ChatImport { .. } => None,
@@ -717,6 +723,8 @@ pub(crate) mod tests {
             ("backend_stop", true, json!({"bootId":"b"})),
             ("chat_list", true, json!({})),
             ("chat_create", true, json!({ "id": "mine", "participants": [], "options": options })),
+            ("sub_thread_create", true, json!({ "parent_id": "parent", "id": "child" })),
+            ("linked_thread_query", true, json!({ "source_id": "parent", "target_id": "child", "question": "What did we decide?" })),
             ("chat_import", true, json!({ "id": "mine", "moveId": "move-1", "participants": [], "entries": [], "options": options })),
             ("chat_update_meta", true, json!({ "id": "mine", "title": "Hi" })),
             ("chat_add_participant", true, json!({ "id": "mine", "participant": { "profile": "null" } })),
@@ -746,6 +754,7 @@ pub(crate) mod tests {
             ("save_attachment", true, json!({ "room": "mine", "name": "a", "data": "" })),
             ("room_mount", true, json!({ "id": "mine", "cwd": "/repo" })),
             ("room_delete", true, json!({ "id": "mine" })),
+            ("room_delete_preview", true, json!({ "id": "mine" })),
             ("room_update_participant", true, json!({ "id": "mine", "participant": participant })),
             ("room_add_participant", true, json!({ "id": "mine", "participant": participant })),
             ("room_remove_participant", true, json!({ "id": "mine", "participant": "null" })),

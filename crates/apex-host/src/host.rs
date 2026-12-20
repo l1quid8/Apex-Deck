@@ -1411,13 +1411,230 @@ impl Host {
         self.room_set_trashed_checked(id.to_owned(), true, Some(revision), Some(signature)).map(|_| ())
     }
 
+    /// Create an explicit one-level sub-thread under an existing live root room.
+    /// Copies no history, sessions, drafts, attachments, or temporary grants.
+    pub fn sub_thread_create(
+        self: &Arc<Self>,
+        parent_id: String,
+        id: String,
+        title: Option<String>,
+    ) -> Result<RoomSnapshot, String> {
+        let digest = crate::sub_threads::create_request_digest(&parent_id, &id, title.as_deref());
+        let (parent_saved, parent_meta_opt, existing_snapshot) = {
+            let _lifecycle = self.room_lifecycle.lock().unwrap();
+            let parent_deleted = self.store.deleted_threads()?.contains(&parent_id);
+            let parent_saved = self.store.room(&parent_id)?;
+            let parent_meta = self.store.chat_meta(&parent_id)?;
+            crate::sub_threads::validate_create_parent(
+                &parent_id,
+                &id,
+                parent_meta.as_ref(),
+                parent_saved.is_some(),
+                parent_deleted,
+                parent_saved.as_ref().map(|s| s.snapshot.kind),
+            )?;
+            let parent_saved = parent_saved.ok_or("Parent thread is unavailable.")?;
+            if self.store.deleted_threads()?.contains(&id) {
+                return Err("That sub-thread id is already deleted.".into());
+            }
+            if let Some(existing) = self.store.room(&id)? {
+                let existing_meta = self.store.chat_meta(&id)?;
+                if existing_meta.as_ref().and_then(|m| m.parent_id.as_deref()) == Some(parent_id.as_str())
+                    && existing_meta.as_ref().and_then(|m| m.sub_thread_create_digest.as_deref())
+                        == Some(digest.as_str())
+                {
+                    (parent_saved, parent_meta, Some(existing.snapshot))
+                } else {
+                    return Err("A thread with that id already exists.".into());
+                }
+            } else {
+                (parent_saved, parent_meta, None)
+            }
+        };
+        if let Some(snapshot) = existing_snapshot {
+            return Ok(snapshot);
+        }
+        let _ = parent_meta_opt;
+        // Start with an empty child using parent's eligible participants and normal defaults.
+        let options = apex_core::RoomOptions::default();
+        let cwd = if parent_saved.snapshot.kind == apex_core::RoomKind::Work {
+            parent_saved.cwd.clone()
+        } else {
+            None
+        };
+        let participants = parent_saved.snapshot.participants.clone();
+        let snapshot = self.room_open_with_kind(
+            id.clone(),
+            parent_saved.snapshot.kind,
+            participants,
+            options,
+            cwd,
+            false,
+            false,
+            None,
+        )?;
+        let now = now_millis();
+        self.store.update_chat_meta(&id, |meta| {
+            meta.parent_id = Some(parent_id.clone());
+            meta.sub_thread_create_digest = Some(digest.clone());
+            if let Some(t) = title.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                meta.title = t.to_string();
+                meta.title_managed = true;
+                meta.title_auto = false;
+            } else if meta.title.trim().is_empty() {
+                meta.title = "New sub-thread".to_string();
+            }
+            if meta.updated_at == 0 {
+                meta.updated_at = now;
+            }
+        })?;
+        self.emit(HostEvent::ThreadCatalogChanged {});
+        Ok(snapshot)
+    }
+
+    /// Host-derived confirmation preview for permanently deleting a room and its sub-threads.
+    pub fn room_delete_preview(&self, id: String) -> Result<crate::sub_threads::SubThreadDeletePreview, String> {
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        let metas = self.store.chat_metas_held()?;
+        let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+        if deleted.contains(&id) || (self.store.room(&id)?.is_none() && !metas.contains_key(&id)) {
+            return Err("Thread unavailable.".into());
+        }
+        Ok(crate::sub_threads::plan_family_delete(&id, &metas, &deleted))
+    }
+
+    /// Read-only linked-thread query between a direct parent and child.
+    /// Never delivers a message, wakes an agent, or mutates target state.
+    pub fn linked_thread_query(
+        &self,
+        source_id: String,
+        target_id: String,
+        question: String,
+    ) -> Result<crate::sub_threads::LinkedThreadQueryResult, String> {
+        let metas = self.store.chat_metas_held()?;
+        let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+        let Some(direction) = crate::sub_threads::direct_link_direction(&source_id, &target_id, &metas, &deleted) else {
+            return Ok(crate::sub_threads::LinkedThreadQueryResult {
+                target_id,
+                target_title: "Unavailable".into(),
+                direction: None,
+                status: crate::sub_threads::LinkedThreadQueryStatus::Unavailable,
+                excerpts: Vec::new(),
+                cited_message_ids: Vec::new(),
+                cited_count: 0,
+                latest_cited_at: None,
+                partial: false,
+                note: Some("Source unavailable.".into()),
+            });
+        };
+        let target_title = metas
+            .get(&target_id)
+            .map(|m| m.title.clone())
+            .unwrap_or_else(|| "New chat".into());
+        let Some(saved) = self.store.room(&target_id)? else {
+            return Ok(crate::sub_threads::LinkedThreadQueryResult {
+                target_id,
+                target_title: crate::sub_threads::sanitize_manifest_title(&target_title),
+                direction: Some(direction),
+                status: crate::sub_threads::LinkedThreadQueryStatus::Unavailable,
+                excerpts: Vec::new(),
+                cited_message_ids: Vec::new(),
+                cited_count: 0,
+                latest_cited_at: None,
+                partial: false,
+                note: Some("Source unavailable.".into()),
+            });
+        };
+        Ok(crate::sub_threads::search_messages_for_evidence(
+            &target_id,
+            &target_title,
+            direction,
+            &saved.snapshot.transcript,
+            &question,
+        ))
+    }
+
     fn room_set_trashed_checked(&self, id: String, trashed: bool, expected: Option<u64>, created_room: Option<&str>) -> Result<crate::storage::ChatRoomMeta, String> {
         let _lifecycle=self.room_lifecycle.lock().unwrap();
         let handle=self.handle(&id).ok();
         let _action=match &handle {Some(h)=>Some(h.checkout_action.try_write().map_err(|_|"Wait for the current room action to finish.")?),None=>None};
         if self.store.room(&id)?.is_none() {return Err("Thread unavailable.".into())}
         if handle.as_ref().is_some_and(|h|h.runtime.busy() || h.has_pending_human_waits()) {return Err("Stop work and resolve outstanding requests before moving this thread to Trash.".into())}
-        let meta = self.store.update_chat_meta_checked(&id,expected,created_room,|meta| {if trashed {meta.trashed_at=Some(meta.trashed_at.unwrap_or_else(now_millis));} else {meta.trashed_at=None;}meta.updated_at=meta.updated_at.max(now_millis());})?;
+        let metas = self.store.chat_metas_held()?;
+        let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+        let mut restore_archived_override: Option<bool> = None;
+        let mut trash_children: Vec<(String, bool)> = Vec::new();
+        let mut restore_children: Vec<(String, bool)> = Vec::new();
+        if trashed {
+            let plan = crate::sub_threads::plan_parent_trash(&id, &metas, &deleted);
+            for (child_id, _) in &plan.target_children {
+                if let Ok(ch) = self.handle(child_id) {
+                    if ch.runtime.busy() || ch.has_pending_human_waits() {
+                        return Err("Stop work and resolve outstanding requests in sub-threads before moving this thread to Trash.".into());
+                    }
+                }
+            }
+            trash_children = plan.target_children;
+        } else {
+            // If restoring a child, require the parent to be restored first.
+            if metas.get(&id).and_then(|m| m.parent_id.as_deref()).is_some() {
+                let parent_archived = crate::sub_threads::check_child_restore(&id, &metas, &deleted)?;
+                if parent_archived {
+                    restore_archived_override = Some(true);
+                }
+            }
+            let plan = crate::sub_threads::plan_parent_restore(&id, &metas, &deleted);
+            restore_children = plan.target_children;
+        }
+        let now = now_millis();
+        let meta = self.store.update_chat_meta_checked(&id,expected,created_room,|meta| {
+            if trashed {
+                meta.trashed_at=Some(meta.trashed_at.unwrap_or(now));
+                // Independent child trash clears parent trash provenance.
+                if meta.parent_id.is_some() {
+                    meta.trash_by_parent = None;
+                    meta.trash_prior_archived = None;
+                }
+            } else {
+                meta.trashed_at=None;
+                meta.trash_by_parent = None;
+                meta.trash_prior_archived = None;
+                if let Some(arch) = restore_archived_override {
+                    meta.archived = arch;
+                }
+            }
+            meta.updated_at=meta.updated_at.max(now);
+        })?;
+        if trashed {
+            for (child_id, prior_archived) in trash_children {
+                let _ = self.store.try_update_chat_meta(&child_id, |cm| {
+                    if cm.trashed_at.is_some() { return false; }
+                    cm.trashed_at = Some(now);
+                    cm.trash_by_parent = Some(id.clone());
+                    cm.trash_prior_archived = Some(prior_archived);
+                    cm.updated_at = cm.updated_at.max(now);
+                    true
+                });
+                if let Ok(ch) = self.handle(&child_id) {
+                    ch.context.retire_sessions(None);
+                }
+                self.command_wake.cancel(&child_id, None);
+            }
+        } else {
+            for (child_id, prior_archived) in restore_children {
+                let _ = self.store.try_update_chat_meta(&child_id, |cm| {
+                    if cm.trashed_at.is_none() || cm.trash_by_parent.as_deref() != Some(id.as_str()) {
+                        return false;
+                    }
+                    cm.trashed_at = None;
+                    cm.archived = prior_archived;
+                    cm.trash_by_parent = None;
+                    cm.trash_prior_archived = None;
+                    cm.updated_at = cm.updated_at.max(now);
+                    true
+                });
+            }
+        }
         if trashed { if let Some(handle) = &handle { handle.context.retire_sessions(None); } }
         if trashed {
             self.command_wake.cancel(&id, None);
@@ -1443,6 +1660,15 @@ impl Host {
         if self.store.room(&id)?.is_none() && !self.rooms.lock().unwrap().contains_key(&id) {
             return Err(format!("no group chat with id {id}"));
         }
+        let metas = self.store.chat_metas_held()?;
+        let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+        if moved_to.as_ref().is_some_and(|m| m.is_some()) {
+            let is_child = metas.get(&id).and_then(|m| m.parent_id.as_deref()).is_some();
+            let has_children = !crate::sub_threads::direct_children(&id, &metas, &deleted).is_empty();
+            if is_child || has_children {
+                return Err("Linked sub-threads cannot be moved separately in v1.".into());
+            }
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -1457,14 +1683,50 @@ impl Host {
             if let Some(a) = archived {
                 meta.archive_managed=true;
                 meta.archived = a;
+                // Manual archive/unarchive on a child overrides parent provenance.
+                if meta.parent_id.is_some() {
+                    meta.archive_by_parent = None;
+                }
             }
             if let Some(m) = moved_to {
                 meta.moved_to = m;
             }
             meta.updated_at = meta.updated_at.max(now);
         })?;
-        if archived == Some(true) {
-            self.command_wake.cancel(&id, None);
+        match archived {
+            Some(true) => {
+                let plan = crate::sub_threads::plan_parent_archive(&id, &metas, &deleted);
+                for child_id in plan.target_child_ids {
+                    let _ = self.store.try_update_chat_meta(&child_id, |cm| {
+                        if cm.trashed_at.is_some() || cm.archived { return false; }
+                        cm.archived = true;
+                        cm.archive_managed = true;
+                        cm.archive_by_parent = Some(id.clone());
+                        cm.updated_at = cm.updated_at.max(now);
+                        true
+                    });
+                    self.command_wake.cancel(&child_id, None);
+                }
+                self.command_wake.cancel(&id, None);
+            }
+            Some(false) => {
+                let plan = crate::sub_threads::plan_parent_unarchive(&id, &metas, &deleted);
+                for child_id in plan.target_child_ids {
+                    let _ = self.store.try_update_chat_meta(&child_id, |cm| {
+                        if cm.trashed_at.is_some()
+                            || !cm.archived
+                            || cm.archive_by_parent.as_deref() != Some(id.as_str())
+                        {
+                            return false;
+                        }
+                        cm.archived = false;
+                        cm.archive_by_parent = None;
+                        cm.updated_at = cm.updated_at.max(now);
+                        true
+                    });
+                }
+            }
+            None => {}
         }
         self.emit(HostEvent::ThreadCatalogChanged {});
         Ok(meta)
@@ -4303,7 +4565,46 @@ impl Host {
 
     /// Explicit deletion waits for a task's exact worker attempt before removing its saved room.
     pub async fn room_delete_owned(self: &Arc<Self>, id: String) -> Result<(), String> {
-        self.room_delete_owned_checked(id,&||Ok(None)).await
+        self.room_delete_owned_confirmed(id, None).await
+    }
+
+    /// Family-safe permanent deletion: when `id` has direct sub-threads, a fresh
+    /// matching `confirmation_token` from `room_delete_preview` is required.
+    pub async fn room_delete_owned_confirmed(
+        self: &Arc<Self>,
+        id: String,
+        confirmation_token: Option<String>,
+    ) -> Result<(), String> {
+        let member_ids = {
+            let _lifecycle = self.room_lifecycle.lock().unwrap();
+            let metas = self.store.chat_metas_held()?;
+            let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+            let preview = crate::sub_threads::plan_family_delete(&id, &metas, &deleted);
+            if preview.count > 0 {
+                match confirmation_token.as_deref() {
+                    Some(tok) if tok == preview.token => preview.member_ids,
+                    Some(_) => {
+                        return Err(
+                            "The sub-threads under this thread changed. Please review and confirm deletion again."
+                                .into(),
+                        );
+                    }
+                    None => {
+                        return Err(format!(
+                            "Confirm deletion of {} sub-thread{} before deleting this thread.",
+                            preview.count,
+                            if preview.count == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        for child_id in member_ids {
+            self.room_delete_owned_checked(child_id, &|| Ok(None)).await?;
+        }
+        self.room_delete_owned_checked(id, &|| Ok(None)).await
     }
     pub(crate) async fn room_delete_owned_checked(self:&Arc<Self>,id:String,check:&(dyn Fn()->Result<Option<std::sync::MutexGuard<'static,()>>,String> + Send + Sync))->Result<(),String> {
         drop(check()?);

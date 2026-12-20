@@ -84,8 +84,9 @@ export function reconcileWorkPanes(panes: Pane[], workspaces: readonly Workspace
     const workspaceId=project?.id??pane.workspaceId;
     const mount=project ? row.cwd && row.cwd !== project.path ? row.cwd : undefined : pane.mount;
     const activeAt = Math.max(pane.activeAt ?? 0, row.updatedAt) || pane.activeAt;
-    if(activeAt===pane.activeAt&&title===pane.title&&archived===pane.archived&&closed===pane.closed&&workspaceId===pane.workspaceId&&mount===pane.mount&&pane.hostMetadataRevision===row.metadataRevision)return [pane];
-    changed=true;return [{...pane,title,archived,closed,workspaceId,mount,activeAt,hostMetadataRevision:row.metadataRevision}];
+    const parentId = row.parentId;
+    if(activeAt===pane.activeAt&&title===pane.title&&archived===pane.archived&&closed===pane.closed&&workspaceId===pane.workspaceId&&mount===pane.mount&&parentId===pane.parentId&&pane.hostMetadataRevision===row.metadataRevision)return [pane];
+    changed=true;return [{...pane,title,archived,closed,workspaceId,mount,activeAt,parentId,hostMetadataRevision:row.metadataRevision}];
   });
   for(const [host,list]of Object.entries(catalog.hosts)){
     if(!online(host)||list.listedAt===undefined)continue;
@@ -93,7 +94,7 @@ export function reconcileWorkPanes(panes: Pane[], workspaces: readonly Workspace
       if(row.kind!=='work'||!row.cwd||row.cwdAvailable===false||row.trashedAt||list.deletedThreads?.includes(row.id)||next.some(p=>p.id===row.id))continue;
       const workspace=workspaces.find(w=>workspaceHost(w)===host&&w.path===projectPath(list,row.projectCwd??row.cwd!));
       if(!workspace)continue;
-      next.push({id:row.id,workspaceId:workspace.id,...(row.cwd !== workspace.path && {mount:row.cwd}),kind:'chat',title:row.title,activeAt:row.updatedAt || undefined,closed:true,archived:row.archived||undefined,hostMetadataRevision:row.metadataRevision});changed=true;
+      next.push({id:row.id,workspaceId:workspace.id,...(row.cwd !== workspace.path && {mount:row.cwd}),kind:'chat',title:row.title,activeAt:row.updatedAt || undefined,closed:true,archived:row.archived||undefined,hostMetadataRevision:row.metadataRevision,...(row.parentId ? {parentId:row.parentId} : {})});changed=true;
     }
   }
   return changed?next:panes;

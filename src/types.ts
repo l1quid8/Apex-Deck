@@ -311,6 +311,8 @@ export interface Pane {
   /** The seq of the newest message you saw at the bottom of this thread, or
    *  -1 after /clear. Missing in sessions saved before it existed: no divider. */
   lastSeenSeq?: number;
+  /** Explicit one-level parent thread ID (omitted for top-level roots). */
+  parentId?: string;
   /** A thread put away: closed, and listed only under Archived. */
   archived?: true;
   /** Marked unread; cleared when the thread is opened. */

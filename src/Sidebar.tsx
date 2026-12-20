@@ -9,6 +9,7 @@ import { label as flagLabel, workspaceFlag, type Signal } from "./attention";
 import { workspaceHost } from "./hostSession.ts";
 import type { HostConnectionStore } from "./hostConnections";
 import { ageWords, hostTints, projectGroups, sidebarSections, twinPath, type ProjectBlock } from "./sidebarModel.ts";
+import { cleanParentId, projectSubThreads, readSubThreadFolds, subThreadKey, writeSubThreadFolds } from "./subThreads.ts";
 import { DOT_WORDS, dotState, LOCAL_HOST_NAME } from "./hostFacts.ts";
 import { useReviewAttention } from "./reviewQueue";
 import { MenuList, type MenuAnchor, type MenuEntry } from "./Menu";
@@ -155,6 +156,16 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
   const [menu, setMenu] = useState<OpenMenu | null>(null);
   const [projectsOpen, setProjectsOpen] = useState(true);
   const [collapsedHosts, setCollapsedHosts] = useState<ReadonlySet<string>>(new Set());
+  const [collapsedParents, setCollapsedParents] = useState<ReadonlySet<string>>(() => readSubThreadFolds());
+  const toggleParentFold = (key: string) => {
+    setCollapsedParents((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      writeSubThreadFolds(next);
+      return next;
+    });
+  };
   const [dragging, setDragging] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; after: boolean } | null>(null);
   const dragSource = useRef<string | null>(null);
@@ -194,7 +205,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
     if (target) reorder(workspace, target, direction === "down");
   };
 
-  const row = (pane: Pane, where: "pinned" | "project" | "recent") => {
+  const row = (pane: Pane, where: "pinned" | "project" | "recent", sub?: { isChild?: boolean; childCount?: number; foldKey?: string; folded?: boolean; hasChildAttention?: boolean }) => {
     const flat = where !== "project";
     const workspace = workspaces.find((w) => w.id === pane.workspaceId);
     const hostId = workspace ? workspaceHost(workspace) : "local";
@@ -207,13 +218,15 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
     const title = <ThreadName className="pane-row-title" title={pane.title} onRename={(name) => props.onRenamePane(pane.id, name)} renameRequest={where === "recent" ? undefined : props.paneRename[pane.id]} label={kindName} />;
     return (
       <div role="button" tabIndex={0} key={`${where}:${pane.id}`} data-pane-row={pane.id}
+        data-sub-thread={sub?.isChild ? "true" : undefined}
         draggable={pane.kind === "chat" && !!workspace}
+        style={sub?.isChild ? { paddingLeft: 26 } : undefined}
         onDragStart={(event) => {
           if (pane.kind !== "chat" || !workspace) return;
           event.dataTransfer.effectAllowed = "copy";
           event.dataTransfer.setData("application/x-apex-agent-source", JSON.stringify({ workspaceId: workspace.id, hostId, cwd: workspace.path, kind: "thread", sourceId: pane.id }));
         }}
-        className={["pane-row", flat && "flat", pane.id === props.focusedPane && !pane.closed && "focused", pane.closed && "closed", !pane.closed && "on-canvas", pane.unread && "unread", lit && "lit"].filter(Boolean).join(" ")}
+        className={["pane-row", flat && "flat", sub?.isChild && "sub-thread-row", pane.id === props.focusedPane && !pane.closed && "focused", pane.closed && "closed", !pane.closed && "on-canvas", pane.unread && "unread", lit && "lit"].filter(Boolean).join(" ")}
         title={pane.closed ? "Closed. Click to open it again." : undefined}
         onClick={() => props.onOpenPane(pane)}
         onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); open({ kind: "pane", id: pane.id, anchor: { x: event.clientX, y: event.clientY }, opener: more(event.currentTarget) }); }}
@@ -228,7 +241,30 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
         }}
         onMouseEnter={(event) => { marquee(event.currentTarget); if (pane.kind === "chat") hover.enter("thread", pane.id, event.currentTarget); }}
         onMouseLeave={hover.leave}>
-        <span className={`dot ${status}`} title={status} />
+        {sub?.childCount && sub.foldKey ? (
+          <button
+            type="button"
+            className="sub-thread-toggle"
+            aria-expanded={!sub.folded}
+            aria-label={`${sub.folded ? "Show" : "Hide"} sub-threads of ${pane.title}`}
+            style={{ background: "none", border: "none", padding: "0 2px 0 0", color: "inherit", opacity: 0.72, cursor: "pointer", display: "inline-flex", alignItems: "center", flexShrink: 0 }}
+            onClick={(event) => { event.stopPropagation(); toggleParentFold(sub.foldKey!); }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                event.stopPropagation();
+                toggleParentFold(sub.foldKey!);
+              }
+            }}>
+            <span aria-hidden="true" style={{ fontSize: 10, lineHeight: 1 }}>{sub.folded ? "▸" : "▾"}</span>
+          </button>
+        ) : null}
+        {sub?.isChild && (
+          <svg aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" style={{ opacity: 0.72, flexShrink: 0, marginRight: 2 }}>
+            <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
+          </svg>
+        )}
+        <span className={`dot ${sub?.folded && sub?.hasChildAttention && status === "idle" ? "needs" : status}`} title={status} />
         {pane.kind === "chat" ? <span className="pane-row-clip">{title}</span> : title}
         {program && <span className="program-title">· {program}</span>}
         {flag && <span className={`flag ${flag.kind}`} title={flag.note}>{flagLabel(flag.kind)}</span>}
@@ -325,7 +361,25 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
               onClick={() => props.onNewIn(workspace)}><Glyph name="newIn" size={14} /></button>}
           </span>
         </div>
-        {!folded && (own.length > 0 ? own.map((p) => row(p, "project")) : (section === "code" || section === "threads") ? <div className="no-threads">{section === "code" ? "No terminals" : "No threads"}</div> : null)}
+        {!folded && (own.length > 0 ? (() => {
+          const projected = projectSubThreads(own.map((p) => ({ ...p, hostId })));
+          const out: ReactNode[] = [];
+          for (const group of projected.groups) {
+            const fKey = subThreadKey(hostId, group.root.id);
+            const isCollapsed = collapsedParents.has(fKey);
+            const hasChildAttention = group.children.some((c) => Boolean(props.attention[c.id]) || c.unread);
+            out.push(row(group.root, "project", group.children.length > 0 ? { childCount: group.children.length, foldKey: fKey, folded: isCollapsed, hasChildAttention } : undefined));
+            if (!isCollapsed) {
+              for (const child of group.children) {
+                out.push(row(child, "project", { isChild: true }));
+              }
+            }
+          }
+          for (const orphan of projected.orphans) {
+            out.push(row(orphan, "project", { isChild: true }));
+          }
+          return out;
+        })() : (section === "code" || section === "threads") ? <div className="no-threads">{section === "code" ? "No terminals" : "No threads"}</div> : null)}
       </div>
     );
   };
@@ -354,7 +408,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
       if (!w) return null;
       const hostId = workspaceHost(w);
       const remote = hostId !== "local";
-      const threads = panes.filter((p) => p.workspaceId === w.id && p.kind === "chat" && !p.archived && !deleting.has(p.id)).length;
+      const threads = panes.filter((p) => p.workspaceId === w.id && p.kind === "chat" && !p.archived && !deleting.has(p.id) && !cleanParentId(p.id, p.parentId)).length;
       return frame(<ProjectCard name={w.name} path={w.path} remote={remote} hostName={hostName(hostId)} tint={tints.get(hostId) ?? ""} threads={threads}
         pinned={!!w.pinned} store={remote ? storeOf(hostId) : undefined} folder={<ProjectFolder tint={remote ? tints.get(hostId) : undefined} size={14} />}
         onPin={() => props.onProjectPin(w)} onRetry={() => storeOf(hostId)?.retryNow()} onConnect={() => { try { backend.machines?.get(hostId); } catch { /* removed meanwhile */ } }} />);

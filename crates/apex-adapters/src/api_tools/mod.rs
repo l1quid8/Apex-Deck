@@ -41,6 +41,16 @@ const COMMAND_MAX: Duration = Duration::from_secs(600);
 /// Longest an MCP call may take, unless it asks for less.
 const MCP_DEFAULT: Duration = Duration::from_secs(120);
 
+/// Read-only hook supplied by the host for turn-scoped linked sub-thread lookups.
+/// Defaults to `None` on callers without an authorized linked-thread manifest.
+#[allow(dead_code)]
+pub trait LinkedThreadReader: Send + Sync {
+    /// Delimited, untrusted metadata-only manifest instructions for the current room.
+    fn manifest_instructions(&self) -> Option<String>;
+    /// Execute one bounded, read-only query against a directly linked thread.
+    fn query(&self, target_id: &str, question: &str) -> Result<String, String>;
+}
+
 /// What a bot's tools work with. Lives as long as the bot: its MCP servers
 /// keep running between replies.
 pub(crate) struct ToolBox {
@@ -58,6 +68,8 @@ pub(crate) struct ToolBox {
     /// decides from the turn's live access whether it gets the socket.
     pub deck: Option<crate::DeckEnv>,
     pub bot_name: String,
+    /// Optional host-supplied read-only linked sub-thread query hook.
+    pub linked_threads: Option<std::sync::Arc<dyn LinkedThreadReader>>,
 }
 
 impl ToolBox {
@@ -92,6 +104,7 @@ impl ToolBox {
             computer_only: false,
             deck: None,
             bot_name: String::new(),
+            linked_threads: None,
         }
     }
 }
@@ -182,6 +195,8 @@ pub(crate) struct Turn<'a> {
     /// declined or the access level forbids it. Code Mode reads it to tell
     /// a refused child from one that failed.
     refused: std::sync::atomic::AtomicBool,
+    /// Counts `query_linked_thread` invocations during this turn (max 2).
+    linked_query_calls: std::sync::atomic::AtomicUsize,
 }
 
 /// Whether a call may go ahead.
@@ -210,7 +225,7 @@ impl<'a> Turn<'a> {
             progress(Progress::ToolServers(&menu));
         }
         let roots = tools.roots.clone();
-        Self { tools, access, plan, own, can_read_images: false, trusted_computer: false, approver, progress, jobs: shell::Jobs::default(), servers, cwd: None, roots, refused: Default::default() }
+        Self { tools, access, plan, own, can_read_images: false, trusted_computer: false, approver, progress, jobs: shell::Jobs::default(), servers, cwd: None, roots, refused: Default::default(), linked_query_calls: Default::default() }
     }
 
     /// Deck's command line when this turn may use all of it right now: a
@@ -296,6 +311,11 @@ impl<'a> Turn<'a> {
         if self.tools.code_mode_policy.enabled() {
             out.push_str("For a multi-file task, deck_code_mode can batch file calls and filter intermediate results before they enter your context. Write one short plan: a single forEach call covers any number of files. It runs up to four independent reads at a time, with ordered writes, per-child permissions and batch-only retention. Metrics are bytes, not tokens.\n");
         }
+        if let Some(manifest) = self.tools.linked_threads.as_ref().and_then(|r| r.manifest_instructions()) {
+            out.push('\n');
+            out.push_str(&manifest);
+            out.push('\n');
+        }
         out
     }
 
@@ -311,6 +331,19 @@ impl<'a> Turn<'a> {
         }
         if self.tools.computer_only {
             definitions.retain(|t| matches!(t["function"]["name"].as_str(), Some("mcp_list_tools" | "mcp_call")));
+        }
+        if self.tools.linked_threads.as_ref().and_then(|r| r.manifest_instructions()).is_some() {
+            definitions.push(tool(
+                "query_linked_thread",
+                "Read-only lookup in a directly linked parent or sub-thread from the authorized manifest. Only call when the user explicitly asks to check that linked thread. Never sends messages or wakes agents.",
+                object(
+                    json!({
+                        "target_id": { "type": "string", "description": "Exact target room id from <linked-threads-manifest>." },
+                        "question": { "type": "string", "description": "Specific question to search for (max 1000 chars)." }
+                    }),
+                    &["target_id", "question"],
+                ),
+            ));
         }
         definitions
     }
@@ -563,6 +596,36 @@ impl<'a> Turn<'a> {
         }
         let s = |key: &str| args[key].as_str().unwrap_or("").to_string();
         match call.name.as_str() {
+            "query_linked_thread" => {
+                let target_id = s("target_id");
+                let question = s("question");
+                let step = self.step(call, StepKind::Tool, "Check linked thread", &target_id);
+                let Some(reader) = self.tools.linked_threads.clone() else {
+                    return (step, Err("Linked-thread lookup is unavailable for this conversation.".into()));
+                };
+                if question.trim().is_empty() {
+                    return (step, Err("A question is required for query_linked_thread.".into()));
+                }
+                if question.chars().count() > 1_000 {
+                    return (step, Err("Question exceeds the 1,000-character limit.".into()));
+                }
+                let count = self.linked_query_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if count >= 2 {
+                    return (step, Err("Reached the limit of 2 linked-thread lookups per turn.".into()));
+                }
+                (self.progress)(Progress::Work(&step));
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    tokio::task::spawn_blocking(move || reader.query(&target_id, &question)),
+                ).await;
+                let outcome = match result {
+                    Ok(Ok(Ok(text))) => Ok(Done::text(text)),
+                    Ok(Ok(Err(e))) => Err(e),
+                    Ok(Err(e)) => Err(format!("Linked-thread lookup failed: {e}")),
+                    Err(_) => Err("Linked-thread lookup timed out.".into()),
+                };
+                return (step, outcome);
+            }
             "deck_code_mode" => {
                 let step = self.step(call, StepKind::Tool, "Run Code Mode batch", "Bounded file-tool plan");
                 let policy = self.tools.code_mode_policy.clone();

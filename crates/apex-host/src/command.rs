@@ -197,7 +197,10 @@ pub enum Command {
     ApiKeyStatus { names: Vec<String> },
     ApiKeySave { name: String, key: String },
     ApiKeyRemove { name: String },
-    RoomDelete { id: String },
+    RoomDelete { id: String, #[serde(default, skip_serializing_if = "Option::is_none")] confirmation_token: Option<String> },
+    RoomDeletePreview { id: String },
+    SubThreadCreate { parent_id: String, id: String, #[serde(default)] title: Option<String> },
+    LinkedThreadQuery { source_id: String, target_id: String, question: String },
     StartupFolders {},
     AgentsDetect {},
     ListToolServers { room: String, agent: String },
@@ -514,7 +517,7 @@ impl Command {
             // Artifacts
             ArtifactsLoad { .. } | ArtifactsSave { .. } | AnswersLoad { .. } | AnswerSave { .. } | ArtifactExport { .. } => Policy::OPEN,
             // Room
-            RoomSteps { .. } | RoomDelete { .. } | ListToolServers { .. } | ToolInventory { .. } | RoomDiff { .. } | RoomGitStatus { .. } | RoomGitAction { .. } | RoomState { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } | PersonalShipOffers { .. }
+            RoomSteps { .. } | RoomDelete { .. } | RoomDeletePreview { .. } | ListToolServers { .. } | ToolInventory { .. } | RoomDiff { .. } | RoomGitStatus { .. } | RoomGitAction { .. } | RoomState { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } | PersonalShipOffers { .. }
             | RoomTargets { .. } | RoomRefreshPlans { .. } | RoomApplyAccess { .. } | RoomPostTo { .. } | PostCapabilities { .. } | VoiceCapabilities { .. }
             | RoomHoldPause { .. } | RoomHoldPost { .. } | RoomHoldResume { .. } | RoomHoldEdit { .. } | RoomHoldRemove { .. }
             | RoomStopRequest { .. } | RoomTurn { .. } | RoomStop { .. } | RoomClear { .. } | RoomRewind { .. } | RoomRevertPlan { .. } | RoomRevert { .. }
@@ -564,7 +567,7 @@ impl Command {
             ExportThread { .. } | CopyAttachment { .. } | GenerateImage { .. } | ReadAttachment { .. } | ImportReplyImage { .. } | LibraryList { .. }
             | LibraryRemove { .. } | LibraryRename { .. } => Policy::OPEN,
             // Chat
-            ChatProfiles { .. } | ChatList { .. } | ChatCreate { .. } | ChatUpdateMeta { .. } | ChatAddParticipant { .. } | ChatUpdateParticipant { .. }
+            ChatProfiles { .. } | ChatList { .. } | ChatCreate { .. } | SubThreadCreate { .. } | LinkedThreadQuery { .. } | ChatUpdateMeta { .. } | ChatAddParticipant { .. } | ChatUpdateParticipant { .. }
             | ChatRemoveParticipant { .. } | ChatImport { .. } | ChatMessageClaim { .. } | ChatMergeHistory { .. } | ChatPromoteAbandon { .. } => Policy::OPEN,
             // Quit
             QuitHeard { .. } | QuitApp { .. } => Policy::OPEN,
@@ -1138,7 +1141,10 @@ impl Host {
             ApiKeyStatus { names } => reply(blocking(move || Ok(apex_adapters::keys::status(&names))).await?),
             ApiKeySave { name, key } => reply(blocking(move || apex_adapters::keys::save(&name, &key)).await?),
             ApiKeyRemove { name } => reply(blocking(move || apex_adapters::keys::remove(&name)).await?),
-            RoomDelete { id } => reply(self.room_delete_owned(id).await?),
+            RoomDelete { id, confirmation_token } => reply(self.room_delete_owned_confirmed(id, confirmation_token).await?),
+            RoomDeletePreview { id } => reply(self.room_delete_preview(id)?),
+            SubThreadCreate { parent_id, id, title } => reply(self.sub_thread_create(parent_id, id, title)?),
+            LinkedThreadQuery { source_id, target_id, question } => reply(self.linked_thread_query(source_id, target_id, question)?),
             StartupFolders {} => reply(self.startup_folders()),
             AgentsDetect {} => reply(self.agents_detect()),
             ListToolServers { room, agent } => reply(self.list_tool_servers(room, agent).await?),

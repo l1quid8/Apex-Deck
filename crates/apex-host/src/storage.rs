@@ -156,6 +156,22 @@ pub struct ChatRoomMeta {
     /// a copy's alias ("claude-2"), so moving a chat needs both.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub profiles: std::collections::BTreeMap<String, String>,
+    /// Explicit one-level parent room ID. Never inferred from titles or folders,
+    /// and never mutated by generic metadata updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Host-private provenance: set to the parent ID when archived by a parent archive cascade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_by_parent: Option<String>,
+    /// Host-private provenance: set to the parent ID when trashed by a parent trash cascade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_by_parent: Option<String>,
+    /// Host-private provenance: exact `archived` flag before a parent trash cascade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_prior_archived: Option<bool>,
+    /// Host-private idempotency digest for `sub_thread_create` retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_thread_create_digest: Option<String>,
 }
 
 /// The Work room a chat is being moved into, saved before that room exists.
@@ -216,6 +232,9 @@ pub struct ChatListEntry {
     /// Bot id to saved profile id, as in `ChatRoomMeta::profiles`.
     #[serde(default)]
     pub profiles: std::collections::BTreeMap<String, String>,
+    /// Explicit one-level parent room ID (omitted for top-level roots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 /// The folders a paired phone may turn a chat into a Work thread inside. Only
@@ -1503,7 +1522,7 @@ impl Store {
         Ok(())
     }
 
-    fn chat_metas_held(&self) -> Result< std::collections::BTreeMap<String, ChatRoomMeta>, String> {
+    pub(crate) fn chat_metas_held(&self) -> Result< std::collections::BTreeMap<String, ChatRoomMeta>, String> {
         Ok(self.read(&self.root.join("chat-meta-v1.json"))?.unwrap_or_default())
     }
 
@@ -1665,6 +1684,7 @@ impl Store {
                     Err(_) => None,
                 }
             });
+            let parent_id = crate::sub_threads::clean_parent_id(&id, meta.parent_id.as_deref());
             out.push(ChatListEntry {
                 metadata_revision: meta.metadata_revision,
                 title_explicit,
@@ -1685,6 +1705,7 @@ impl Store {
                 promoted_to: meta.promoted_to,
                 moved_to: meta.moved_to,
                 profiles,
+                parent_id,
             });
         }
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));

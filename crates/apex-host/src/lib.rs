@@ -36,6 +36,7 @@ pub mod print_grants;
 pub mod pty;
 pub mod reply_images;
 pub mod storage;
+pub mod sub_threads;
 pub mod assistant_service;
 pub mod assistant_overview;
 pub mod assistant_git;

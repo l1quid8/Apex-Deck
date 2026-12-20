@@ -263,7 +263,7 @@ export interface Backend extends ArtifactUpdateStore {
   /** Restore all eligible hidden messages; report those sealed by /compact. */
   roomCurateUndo(id: string): Promise<CurationUndo>;
   roomClose(id: string): Promise<void>;
-  roomDelete(id: string): Promise<void>;
+  roomDelete(id: string, confirmationToken?: string): Promise<void>;
   onRoomEvent(cb: (room: string, event: RoomEvent) => void): Promise<Unlisten>;
   /** Show on the app's icon how many panes need you or failed (Ready is left out). With `nudge`,
    *  also draw the eye to the icon once, for when the app is in the background. */

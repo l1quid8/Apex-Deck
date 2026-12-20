@@ -78,6 +78,7 @@ import { hostLabel } from "./previewAddress";
 import { CodeReview } from "./CodeReview";
 import { getReviewAttention, reviewUnavailable } from "./reviewQueue";
 import { copyMenuItems, paneMenuItems, projectMenuItems, type CopyKind, type PaneMenuAction, type ProjectMenuAction } from "./paneMenu";
+import { cleanParentId, formatDeleteFamilyTitle, readSubThreadFolds, SUB_THREADS_CAPABILITY, subThreadKey, writeSubThreadFolds, type SubThreadDeletePreview } from "./subThreads.ts";
 import { ProjectSidebar } from "./Sidebar";
 import { ConnectionDialog, type ConnectionMode } from "./ConnectionDialog";
 import { MenuList, type MenuAnchor, type MenuEntry } from "./Menu";
@@ -1623,29 +1624,98 @@ export function App() {
     else end();
   };
 
+  /** Create an explicit one-level sub-thread under `parent`. */
+  const createSubThread = async (parent: Pane) => {
+    const { hostId } = hostOfPane(parent);
+    if (cleanParentId(parent.id, parent.parentId)) {
+      toast("Sub-threads are limited to one level deep (1-level max).");
+      return;
+    }
+    if (offlineHost(hostId)) {
+      toast("Connect to this machine first.");
+      return;
+    }
+    const backend = backendFor(parent);
+    if (backend.supports?.(SUB_THREADS_CAPABILITY) !== true) {
+      toast("This machine doesn't support sub-threads yet.");
+      return;
+    }
+    const id = crypto.randomUUID();
+    try {
+      await backend.call("sub_thread_create", { parent_id: parent.id, id });
+      // Expand parent fold so the new child is visible immediately.
+      const folds = readSubThreadFolds();
+      const fKey = subThreadKey(hostId, parent.id);
+      if (folds.delete(fKey)) writeSubThreadFolds(folds);
+      const child: Pane = {
+        id,
+        workspaceId: parent.workspaceId,
+        kind: "chat",
+        title: "New sub-thread",
+        parentId: parent.id,
+        activeAt: Date.now(),
+      };
+      setPanes((list) => (list.some((p) => p.id === id) ? list : [...list, child]));
+      focusPane(child);
+      void chats.refresh(hostId).catch(() => {});
+    } catch (error) {
+      toast(`Could not create sub-thread: ${String(error)}`);
+    }
+  };
+
   /** Delete a thread once the undo time runs out. Quitting before then keeps it. */
   const deleteThread = (pane: Pane) => {
-    setQuestion({
-      title: `Delete ${pane.title}?`,
-      body: "Its messages, pins and temp files are removed. This can't be undone after a few seconds.",
-      action: "Delete thread",
-      onConfirm: () => {
-        setDeleting((set) => new Set(set).add(pane.id));
-        takeOff(pane.id);
-        setUndoable({ id: pane.id, title: pane.title });
-        deleteTimers.current.set(pane.id, setTimeout(async () => {
-          deleteTimers.current.delete(pane.id);
-          try {
-            await backendFor(pane).roomDelete(pane.id);
-            setPanes((list) => list.filter((p) => p.id !== pane.id));
-          } catch (error) {
-            setStorageError(`Could not delete ${pane.title}: ${String(error)}`);
-          }
-          setDeleting((set) => { const next = new Set(set); next.delete(pane.id); return next; });
-          setUndoable((u) => (u?.id === pane.id ? null : u));
-        }, UNDO_MS));
-      },
-    });
+    void (async () => {
+      const backend = backendFor(pane);
+      let preview: SubThreadDeletePreview | null = null;
+      if (pane.kind === "chat" && backend.supports?.(SUB_THREADS_CAPABILITY) === true) {
+        try {
+          preview = await backend.call<SubThreadDeletePreview>("room_delete_preview", { id: pane.id });
+        } catch {
+          preview = null;
+        }
+      }
+      const childCount = preview?.count ?? 0;
+      const memberIds = preview?.memberIds ?? [];
+      const token = preview?.token;
+      const title = formatDeleteFamilyTitle(pane.title, childCount);
+      const body = childCount > 0
+        ? `Its messages, ${childCount} sub-thread${childCount === 1 ? "" : "s"}, pins and temp files are removed. This can't be undone after a few seconds.`
+        : "Its messages, pins and temp files are removed. This can't be undone after a few seconds.";
+      setQuestion({
+        title,
+        body,
+        action: childCount > 0 ? "Delete family" : "Delete thread",
+        onConfirm: () => {
+          setDeleting((set) => {
+            const next = new Set(set);
+            next.add(pane.id);
+            for (const cid of memberIds) next.add(cid);
+            return next;
+          });
+          takeOff(pane.id);
+          for (const cid of memberIds) takeOff(cid);
+          setUndoable({ id: pane.id, title: pane.title });
+          deleteTimers.current.set(pane.id, setTimeout(async () => {
+            deleteTimers.current.delete(pane.id);
+            try {
+              await backend.roomDelete(pane.id, token);
+              const removed = new Set([pane.id, ...memberIds]);
+              setPanes((list) => list.filter((p) => !removed.has(p.id)));
+            } catch (error) {
+              setStorageError(`Could not delete ${pane.title}: ${String(error)}`);
+            }
+            setDeleting((set) => {
+              const next = new Set(set);
+              next.delete(pane.id);
+              for (const cid of memberIds) next.delete(cid);
+              return next;
+            });
+            setUndoable((u) => (u?.id === pane.id ? null : u));
+          }, UNDO_MS));
+        },
+      });
+    })();
   };
 
   /** Delete a task's worker chat. The task and its result stay in Tasks; the host marks the chat deleted so it can't come back. */
@@ -2075,6 +2145,7 @@ export function App() {
     } else if (action === "copy_address") {
       if (pane.url) void copyText(pane.url).then((ok) => toast(ok ? "Copied the address." : "Couldn't reach the clipboard, so nothing was copied."));
     } else if (action === "close") closePane(pane.id);
+    else if (action === "new_sub_thread") void createSubThread(pane);
     else if (action === "fork" || action === "export" || action === "share_pdf") {
       if (pane.closed) focusPane(pane);
       const id = `${++menuSeq.current}`;
@@ -2116,10 +2187,16 @@ export function App() {
     }
     const { workspace, hostId } = hostOfPane(pane);
     const found = agentsOn(hostId);
-    const items = paneMenuItems(pane.kind, { running: isRunning(runs[pane.id]), installed: toolInstalled(pane.agent, found), tool: toolName(pane.agent, found), folder: workspace?.path ?? "" }, { address: pane.url ?? "" }, { pinned: pane.pinned, unread: pane.unread, mac: isMac });
+    const isChild = Boolean(cleanParentId(pane.id, pane.parentId));
+    const subThreadDisabledReason = offlineHost(hostId)
+      ? "Connect to this machine first."
+      : backendFor(pane).supports?.(SUB_THREADS_CAPABILITY) === false
+        ? "This machine doesn't support sub-threads yet."
+        : undefined;
+    const items = paneMenuItems(pane.kind, { running: isRunning(runs[pane.id]), installed: toolInstalled(pane.agent, found), tool: toolName(pane.agent, found), folder: workspace?.path ?? "" }, { address: pane.url ?? "" }, { pinned: pane.pinned, unread: pane.unread, mac: isMac, isSubThread: isChild, subThreadDisabledReason });
     const ssh = hostId === "local" ? undefined : hostList.find((h) => h.id === hostId)?.ssh;
     const entries: MenuEntry[] = items.map((item) => ({
-      key: item.action, label: item.label, disabled: item.disabled, reason: item.reason, danger: item.danger, separated: item.separated, keys: item.keys,
+      key: item.action, label: item.label, disabled: item.disabled, reason: item.reason, danger: item.danger, separated: item.separated, keys: item.keys ?? item.hint,
       submenu: item.action === "project" ? projectEntries(pane)
         : item.submenu ? copyMenuItems({ hasReply: !!threadStatus[pane.id]?.hasReply, path: folderCopyText(chatFolder(pane, workspace), ssh), id: pane.id })
           .map((c) => ({ key: c.kind, label: c.label, side: c.side, disabled: c.disabled, reason: c.reason, onSelect: () => copyFromThread(pane, c.kind) })) : undefined,

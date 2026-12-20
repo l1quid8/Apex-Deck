@@ -32,6 +32,8 @@ export interface ChatEntry {
   movedTo: { host: string; room: string } | null;
   /** Bot id in this chat → the saved profile it was made from. */
   profiles: Record<string, string>;
+  /** Explicit one-level parent room ID (omitted for top-level roots). */
+  parentId?: string;
 }
 export interface ChatCatalog {
   version: 1;
@@ -68,6 +70,8 @@ function entry(hostId: string, raw: unknown): ChatEntry | null {
     (line): line is string => typeof line === "string" && /^[\p{Alphabetic} '’-]{1,36}…$/u.test(line) && /\p{L}/u.test(line),
   ) : [];
   const moved = record(raw.movedTo) && text(raw.movedTo.host) && text(raw.movedTo.room) ? { host: raw.movedTo.host as string, room: raw.movedTo.room as string } : null;
+  const rawParent = typeof raw.parentId === "string" ? raw.parentId.trim() : "";
+  const parentId = rawParent && rawParent !== raw.id && rawParent.length <= 160 ? rawParent : undefined;
   const profiles = record(raw.profiles) ? Object.fromEntries(Object.entries(raw.profiles).filter((pair): pair is [string, string] => typeof pair[1] === "string" && pair[1].length > 0)) : {};
   return {
     hostId,
@@ -90,6 +94,7 @@ function entry(hostId: string, raw: unknown): ChatEntry | null {
     promotedTo: text(raw.promotedTo),
     movedTo: moved,
     profiles,
+    ...(parentId ? { parentId } : {}),
   };
 }
 
