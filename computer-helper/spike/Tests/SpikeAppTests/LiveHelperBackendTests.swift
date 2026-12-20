@@ -971,6 +971,86 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertNil(x("pw", role: "AXTextField", subrole: "AXSecureTextField", value: "hunter2").value)
   }
 
+  /// Primitive review of fdd8a5af: the named list "Messages" (3) sits in scroll area 2, titled "Conversation A", which
+  /// takes its wheel events and owns its bar. The list held while the area was renamed, disabled or swapped for area 7,
+  /// and the wheel events and the proof carried on. The area is bound with the list and must hold too.
+  func testAListsScrollAreaIsBoundWithIt() {
+    func area(_ title: String, enabled: Bool? = true, role: String = "AXScrollArea") -> LiveExact {
+      LiveExact(role: role, subrole: "", label: title, value: nil, enabled: enabled, title: title, description: nil)
+    }
+    let boundA = (handle: 2, exact: area("Conversation A"))
+    func holds(_ bound: (handle: Int, exact: LiveExact)?, owner: Int = 3, now: LiveExact?, parentOf3: Int = 2) -> Bool {
+      let parentNow = { (e: Int) -> Int? in e == 3 ? parentOf3 : self.parent(e) }
+      return LiveHelperBackend.areaHolds(owner: owner, bound: bound, area: {
+        LiveHelperBackend.scrollOwner(from: $0, roles: LiveHelperBackend.wheelOwnerRoles, role: self.role, parent: parentNow)
+      }, read: { _ in now }, same: ==)
+    }
+    XCTAssertTrue(holds(boundA, now: area("Conversation A")))
+    XCTAssertFalse(holds(boundA, now: area("Conversation B")), "renamed")
+    XCTAssertFalse(holds(boundA, now: area("Conversation A", enabled: false)), "disabled")
+    XCTAssertFalse(holds(boundA, now: area("Conversation A", enabled: nil)), "enabled stopped reading")
+    XCTAssertFalse(holds(boundA, now: area("Conversation A", role: "")), "role unreadable")
+    XCTAssertFalse(holds(boundA, now: nil))
+    XCTAssertFalse(holds(boundA, now: area("Conversation A"), parentOf3: 7), "the list moved to another area")
+    XCTAssertFalse(holds(boundA, now: area("Conversation A"), parentOf3: 1), "the list left its area")
+    // The direct path: an owner that is itself a scroll area binds nothing more, and nothing more appears.
+    XCTAssertTrue(holds(nil, owner: 2, now: nil))
+    XCTAssertTrue(holds(nil, now: nil, parentOf3: 1), "a list in no area stays in none")
+    XCTAssertFalse(holds(nil, now: area("Conversation A")), "a list bound in no area now sits in one")
+    XCTAssertFalse(holds((handle: 3, exact: area("Messages", role: "AXList")), now: nil), "the owner is not its own area")
+  }
+
+  /// Primitive review of fdd8a5af, the five cases as wheel events: a three-step scroll of the list "Messages" in area 2
+  /// ("Conversation A"). The guard runs before the pointer moves and before every wheel event (`aimWheel`), and the
+  /// proof's bar sample is read only while it holds on both sides (`boundPosition`).
+  func testAChangedAreaStopsTheWheelAndItsProof() {
+    struct World { var title = "Conversation A"; var enabled: Bool? = true; var parentOf3 = 2; var bar = 0.25 }
+    let list = LiveExact(role: "AXList", subrole: "", label: "Messages", value: nil, enabled: true, title: "Messages",
+      description: nil)
+    func run(_ change: (Int, inout World) -> Void) -> (posts: Int, sample: Double?) {
+      var world = World()
+      let boundArea = (handle: 2, exact: LiveExact(role: "AXScrollArea", subrole: "", label: world.title, value: nil,
+        enabled: world.enabled, title: world.title, description: nil))
+      let guardHolds = { () -> Bool in
+        LiveHelperBackend.ownerHolds(list, now: list) && LiveHelperBackend.areaHolds(owner: 3, bound: boundArea, area: {
+          LiveHelperBackend.scrollOwner(from: $0, roles: LiveHelperBackend.wheelOwnerRoles, role: self.role,
+            parent: { e in e == 3 ? world.parentOf3 : self.parent(e) })
+        }, read: { e in
+          e == 2 ? LiveExact(role: "AXScrollArea", subrole: "", label: world.title, value: nil, enabled: world.enabled,
+            title: world.title, description: nil)
+            : LiveExact(role: "AXScrollArea", subrole: "", label: "Other", value: nil, enabled: true, title: "Other",
+              description: nil)
+        }, same: ==)
+      }
+      // Call 0 is before the pointer moves; the change hook runs after each call and after each post.
+      var posts = 0
+      for call in 0...3 {
+        guard guardHolds() else { break }
+        change(call * 2, &world)
+        if call == 0 { continue }
+        guard guardHolds() else { break }
+        posts += 1
+        change(call * 2 + 1, &world)
+      }
+      let sample = LiveHelperBackend.ownedPosition(holds: guardHolds, read: { world.bar })
+      return (posts, sample)
+    }
+    // During the pointer's move (after call 0): no wheel event.
+    XCTAssertEqual(run { at, w in if at == 0 { w.title = "Conversation B" } }.posts, 0)
+    // After the first wheel event: renamed, disabled, or the list moved to area 7. Stop after one.
+    XCTAssertEqual(run { at, w in if at == 3 { w.title = "Conversation B" } }.posts, 1)
+    XCTAssertEqual(run { at, w in if at == 3 { w.enabled = false } }.posts, 1)
+    XCTAssertEqual(run { at, w in if at == 3 { w.parentOf3 = 7 } }.posts, 1)
+    // Right after the third: the reused area renamed and its bar moved. No sample, so the scroll is unconfirmed.
+    let late = run { at, w in if at == 7 { w.title = "Conversation B"; w.bar = 0.75 } }
+    XCTAssertEqual(late.posts, 3)
+    XCTAssertNil(late.sample)
+    // Unchanged, the bar moved: three wheel events and a sample.
+    let moved = run { at, w in if at == 7 { w.bar = 0.75 } }
+    XCTAssertEqual(moved.posts, 3)
+    XCTAssertEqual(moved.sample, 0.75)
+  }
+
   /// Primitive review of c83f2a78: every wheel event reaches the scroller fixed before the pointer moved.
   func testEveryWheelRouteKeepsItsScroller() {
     // A button or a pixel binds to its nearest scroll area.

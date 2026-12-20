@@ -186,6 +186,12 @@ public struct ViewTable<H> {
     guard let e = entries[ref] else { throw Refusal("unknown_ref") }
     return e
   }
+  /// The element itself (never a line of text read off it) as `view` showed it, or nil if that view didn't project it.
+  /// Any other view is `stale`.
+  public func entry(for handle: H, view: UInt64, same: (H, H) -> Bool) throws -> LiveEntry<H>? {
+    guard view == self.view, self.view != 0 else { throw Refusal("stale") }
+    return entries.values.first { $0.recognized == nil && same($0.handle, handle) }
+  }
 }
 
 public enum LiveObservationBuilder {

@@ -615,6 +615,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     return now.sameKind(bound) && LiveExact.enabledHolds(bound.enabled, now.enabled)
   }
 
+  /// A named list or table sits in a scroll area that is a separate element: that area takes the wheel events and owns
+  /// the bar the proof reads, so it is bound with the owner (primitive review of fdd8a5af: the list "Messages" kept its
+  /// name while its area went from "Conversation A" to "Conversation B", was disabled, or was swapped for another, and
+  /// the wheel events and the proof carried on). Holds only while the nearest scroll area at or above the owner (`area`)
+  /// is still the bound one and reads as it was bound (`ownerHolds`: whole name, role, enabled state). Bound with no
+  /// separate area (the owner is a scroll area, or none sits above it), there must still be none.
+  static func areaHolds<E>(owner: E, bound: (handle: E, exact: LiveExact)?, area: (E) -> E?, read: (E) -> LiveExact?,
+    same: (E, E) -> Bool) -> Bool {
+    let now = area(owner)
+    guard let bound else { return now.map { same($0, owner) } ?? true }
+    guard let now, same(now, bound.handle), !same(now, owner) else { return false }
+    return ownerHolds(bound.exact, now: read(now))
+  }
+
   /// A scroll's proof sample: where the bound bar stands, read only while the owner reads as it was bound
   /// (`ownerHolds`) both right before and right after the read. A list switched from "Conversation A" to
   /// "Conversation B" right after the last wheel event, with the same area and bar moving, proved the earlier
@@ -1081,6 +1095,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // ab9f59fb candidate). A list renamed from "Conversation A" to "Conversation B" when the pointer moved or after the
     // first wheel event took the rest (primitive review of the 011479e5 candidate).
     var wheelOwnerExact: LiveExact?
+    // The scroll area the owner sits in when that is a separate element, as it read when the scroll was aimed (and as
+    // the view showed it, when it did): `areaHolds`. nil for an owner that is itself a scroll area.
+    var wheelArea: (handle: AXUIElement, exact: LiveExact)?
     // The path from the pointer up to the owner when the scroll was aimed, each element with its role then.
     var wheelPath = [(AXUIElement, String)]()
     // The scroll area, axis and scroll bar a scroll's proof reads, fixed before the first sample (primitive review of
@@ -1099,17 +1116,27 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       if case .scroll = act, let entry, Self.containerRoles.contains(entry.role) { return true }
       return false
     }()
-    // The bound bar's position, only while the owner still reads as it was bound (`ownedPosition`).
+    // The nearest scroll area at or above an element.
+    let enclosingArea: (AXUIElement) -> AXUIElement? = {
+      Self.scrollOwner(from: $0, roles: Self.wheelOwnerRoles, role: role, parent: parent)
+    }
+    // The one guard for delivery and proof: the owner reads as it was bound, and so does the area it sits in.
+    func wheelBound() -> Bool {
+      guard let owner = wheelOwner else { return false }
+      return Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(owner).exact)
+        && Self.areaHolds(owner: owner, bound: wheelArea, area: enclosingArea, read: { Self.liveRead($0).exact },
+          same: { CFEqual($0, $1) })
+    }
+    // The bound bar's position, only while the owner and its area still read as they were bound (`ownedPosition`).
     func boundPosition() -> Double? {
       guard let bound = scrollBar else { return nil }
-      return Self.ownedPosition(holds: { Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(bound.owner).exact) },
-        read: { self.scrollPosition(bound) })
+      return Self.ownedPosition(holds: wheelBound, read: { self.scrollPosition(bound) })
     }
     func aimWheel() throws {
       guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
       guard Self.wheelOwnerHolds(owner: owner, ownerRole: wheelOwnerRole, container: containerScroll, chain: wheelPath,
         hit: self.hitElement(point, pid: pid), role: role, parent: parent, same: { CFEqual($0, $1) }),
-        Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(owner).exact)
+        wheelBound()
       else { throw LiveNotDelivered(code: "target_changed") }
     }
     do {
@@ -1168,6 +1195,19 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             if containerScroll { guard Self.ownerHolds(entry?.exact, now: ownerRead.exact) else { throw LiveNotDelivered(code: "target_changed") } }
             wheelOwnerRole = ownerRead.exact.role
             wheelOwnerExact = ownerRead.exact
+            // The area a named list sits in, bound whether or not it has a bar the proof can read; as the view showed
+            // it when the view did, never as it reads after the look.
+            if let area = enclosingArea(owner), !CFEqual(area, owner) {
+              let areaRead = Self.liveRead(area)
+              guard areaRead.readable else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+              guard areaRead.exact.enabled != false else { throw LiveNotDelivered(code: "disabled") }
+              let seen: LiveEntry<AXUIElement>?
+              do { seen = try self.table.entry(for: area, view: view, same: { CFEqual($0, $1) }) }
+              catch { throw LiveNotDelivered(code: "stale") }
+              if let seen { guard Self.ownerHolds(seen.exact, now: areaRead.exact) else { throw LiveNotDelivered(code: "target_changed") } }
+              wheelArea = (area, areaRead.exact)
+            }
+            guard wheelBound() else { throw LiveNotDelivered(code: "target_changed") }
             if let direction = scrollDirection { scrollBar = self.scrollBar(owner, direction: direction) }
           default: break
           }

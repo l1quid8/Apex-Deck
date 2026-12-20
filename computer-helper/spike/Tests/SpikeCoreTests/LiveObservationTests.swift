@@ -127,6 +127,17 @@ final class LiveObservationTests: XCTestCase {
     XCTAssertThrowsError(try t.resolve(ref: "e1", view: 6))
   }
 
+  /// A scroll binds the area its list sits in as the view showed it (primitive review of fdd8a5af).
+  func testViewTableFindsAnElementByHandleInItsOwnViewOnly() throws {
+    var t = ViewTable<Int>()
+    let area = LiveEntry(handle: 2, role: "AXScrollArea", frame: frame)
+    XCTAssertThrowsError(try t.entry(for: 2, view: 0, same: ==))
+    try t.install(view: 5, geometry: nil, entries: ["e1": area, "e2": LiveEntry(handle: 3, role: "AXList", frame: frame)])
+    XCTAssertEqual(try t.entry(for: 2, view: 5, same: ==)?.role, "AXScrollArea")
+    XCTAssertNil(try t.entry(for: 7, view: 5, same: ==), "not projected")
+    XCTAssertThrowsError(try t.entry(for: 2, view: 4, same: ==)) { XCTAssertEqual(($0 as? Refusal)?.code, "stale") }
+  }
+
   func testImageEncodedAndNeverNullWhenGiven() throws {
     let (obs, _) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(), nodes: [LiveNode<Int>](), image: LiveImage(base64: "QQ=="))
     let json = String(data: try JSONEncoder().encode(obs), encoding: .utf8)!
