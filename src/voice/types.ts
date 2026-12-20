@@ -64,6 +64,8 @@ export type VoiceState = {
   muted: boolean;
   /** True when a consented screen-share video track is actively attached to the call. */
   screenSharing?: boolean;
+  /** True while a consented screen-share picker or track replacement is starting. */
+  screenSharingStarting?: boolean;
   semantic?: boolean;
   error?: string;
   voices: string[];

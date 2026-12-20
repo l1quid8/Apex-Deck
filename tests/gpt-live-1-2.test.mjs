@@ -894,3 +894,111 @@ test("isTrustedDisplayMediaRequest gates display media to trusted Deck main-fram
     false,
   );
 });
+
+test("createLiveVoiceController serializes overlapping screen-share starts and cleans up losing/invalidated tracks", async () => {
+  const scope = { hostId: "h-share", roomId: "r-share", participantId: "p-share" };
+  const makeTrack = () => {
+    const t = { kind: "video", stops: 0, stop() { t.stops++; }, addEventListener() {}, removeEventListener() {} };
+    return t;
+  };
+  const makeStream = (track) => ({ getVideoTracks: () => [track], getAudioTracks: () => [], getTracks: () => [track] });
+  const mic = { kind: "audio", enabled: true, stop() {} };
+
+  let resolvePicker;
+  let pickerCalls = 0;
+  const pickedTracks = [];
+  let resolveReplace;
+  let replaceCount = 0;
+
+  const ctrl = createLiveVoiceController({
+    candidates: [],
+    bridge: () => ({ subscribe: () => () => {}, submit: async (t) => ({ requestId: t.requestId }), cancel: async () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({ sdp: "v=0\r\n", model: "gpt-live-1.2", voice: "verse", delegation: { type: "client" } }),
+    focus() {},
+    shareScreenOnStart: false,
+    getUserMedia: async () => ({ getAudioTracks: () => [mic], getVideoTracks: () => [], getTracks: () => [mic] }),
+    createAudio: () => ({ autoplay: false, pause() {}, play: async () => {}, srcObject: null }),
+    selectScreen: () => {
+      pickerCalls++;
+      return new Promise((res) => {
+        resolvePicker = () => {
+          const track = makeTrack();
+          pickedTracks.push(track);
+          res(makeStream(track));
+        };
+      });
+    },
+    connect: async (_deps, _scope, events) => {
+      void events;
+      return {
+        send() {},
+        close() {},
+        setMuted() {},
+        setScreenTrack: async () => {
+          replaceCount++;
+          if (resolveReplace) {
+            const p = new Promise((r) => { resolveReplace.done = r; });
+            resolveReplace.started?.();
+            await p;
+          }
+        },
+      };
+    },
+  });
+
+  await ctrl.start(scope);
+
+  // 1) Overlapping startScreenShare: second call rejected while first picker is open.
+  const firstStart = ctrl.startScreenShare();
+  assert.equal(ctrl.getState().screenSharingStarting, true);
+  const secondStart = ctrl.startScreenShare();
+  assert.equal(await secondStart, false);
+  assert.equal(pickerCalls, 1);
+
+  resolvePicker();
+  assert.equal(await firstStart, true);
+  assert.equal(ctrl.getState().screenSharing, true);
+  assert.equal(ctrl.getState().screenSharingStarting, false);
+
+  await ctrl.stopScreenShare();
+  assert.equal(pickedTracks[0].stops, 1);
+  assert.equal(ctrl.getState().screenSharing, false);
+
+  // 2) Overlapping direct setScreenStream with delayed replaceTrack: first track is stopped when replaced.
+  const trackA = makeTrack();
+  const trackB = makeTrack();
+  resolveReplace = {};
+  const startedA = new Promise((r) => { resolveReplace.started = r; });
+  const setA = ctrl.setScreenStream(makeStream(trackA));
+  await startedA;
+  const setB = ctrl.setScreenStream(makeStream(trackB));
+  resolveReplace.done();
+  resolveReplace = null;
+  await Promise.all([setA, setB]);
+  assert.equal(trackA.stops, 1);
+  assert.equal(trackB.stops, 0);
+  assert.equal(ctrl.getState().screenSharing, true);
+
+  await ctrl.stopScreenShare();
+  assert.equal(trackB.stops, 1);
+  assert.equal(ctrl.getState().screenSharing, false);
+
+  // 3) stopScreenShare during pending picker invalidates start and stops the picked track immediately.
+  const pendingStop = ctrl.startScreenShare();
+  assert.equal(ctrl.getState().screenSharingStarting, true);
+  await ctrl.stopScreenShare();
+  assert.equal(ctrl.getState().screenSharingStarting, false);
+  resolvePicker();
+  assert.equal(await pendingStop, false);
+  assert.equal(pickedTracks[1].stops, 1);
+  assert.equal(ctrl.getState().screenSharing, false);
+
+  // 4) end() during pending picker invalidates start and stops the picked track immediately.
+  const pendingEnd = ctrl.startScreenShare();
+  await ctrl.end("done");
+  resolvePicker();
+  assert.equal(await pendingEnd, false);
+  assert.equal(pickedTracks[2].stops, 1);
+  assert.ok(replaceCount >= 3);
+});

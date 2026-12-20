@@ -61,6 +61,9 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
   let screenStream: MediaStream | undefined;
   let screenEndedTrack: MediaStreamTrack | undefined;
   let screenEndedHandler: (() => void) | undefined;
+  let screenStartBusy = false;
+  let screenOpGen = 0;
+  let screenReplaceChain: Promise<void> = Promise.resolve();
   let startedAt: number | undefined;
   let abortController: AbortController | undefined;
 
@@ -79,53 +82,67 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
     screenEndedHandler = undefined;
   };
 
-  const setScreenStream = async (nextStream: MediaStream | null) => {
-    const prev = screenStream;
-    const prevTrack = prev?.getVideoTracks()[0] ?? null;
-    const nextTrack = nextStream?.getVideoTracks()[0] ?? null;
-    const nextValid = nextTrack && nextStream ? nextStream : undefined;
-    const gen = callGen;
-    let replaced = false;
+  const setScreenStream = (nextStream: MediaStream | null, expectedOpGen?: number) => {
+    const run = async () => {
+      const gen = callGen;
+      const isStale = () => gen !== callGen || (expectedOpGen !== undefined && expectedOpGen !== screenOpGen);
+      if (isStale()) {
+        if (nextStream && nextStream !== screenStream) {
+          stopStreamTracks(nextStream);
+        }
+        return;
+      }
 
-    try {
-      await pcClient?.setScreenTrack(nextTrack, nextValid ?? null);
-      replaced = true;
-    } catch (err) {
-      if (nextValid && nextValid !== prev) {
-        // Start/switch failed: stop the failed new capture and restore previous share if still on this call.
-        stopStreamTracks(nextValid);
-        if (gen === callGen) {
-          screenStream = prev;
-          attachInitialScreenEnded(prevTrack, gen);
-          set({ screenSharing: Boolean(prevTrack) });
+      const prev = screenStream;
+      const prevTrack = prev?.getVideoTracks()[0] ?? null;
+      const nextTrack = nextStream?.getVideoTracks()[0] ?? null;
+      const nextValid = nextTrack && nextStream ? nextStream : undefined;
+      let replaced = false;
+
+      try {
+        await pcClient?.setScreenTrack(nextTrack, nextValid ?? null);
+        replaced = true;
+      } catch (err) {
+        if (nextValid && nextValid !== prev) {
+          // Start/switch failed: stop the failed new capture and restore previous share if still on this call.
+          stopStreamTracks(nextValid);
+          if (!isStale()) {
+            screenStream = prev;
+            attachInitialScreenEnded(prevTrack, gen);
+            set({ screenSharing: Boolean(prevTrack) });
+          } else {
+            detachScreenEnded();
+            stopStreamTracks(prev);
+            if (screenStream === prev) screenStream = undefined;
+          }
         } else {
+          // Stop (nextStream === null) failed: still stop the displaced tracks so capture never leaks.
           detachScreenEnded();
           stopStreamTracks(prev);
           if (screenStream === prev) screenStream = undefined;
+          if (gen === callGen) {
+            set({ screenSharing: false });
+          }
         }
-      } else {
-        // Stop (nextStream === null) failed: still stop the displaced tracks so capture never leaks.
-        detachScreenEnded();
-        stopStreamTracks(prev);
-        if (screenStream === prev) screenStream = undefined;
-        if (gen === callGen) {
-          set({ screenSharing: false });
+        throw err;
+      } finally {
+        if (replaced && prev && prev !== nextValid) {
+          stopStreamTracks(prev);
         }
       }
-      throw err;
-    } finally {
-      if (replaced && prev && prev !== nextValid) {
-        stopStreamTracks(prev);
-      }
-    }
 
-    if (gen !== callGen) {
-      if (nextValid) stopStreamTracks(nextValid);
-      return;
-    }
-    screenStream = nextValid;
-    attachInitialScreenEnded(nextTrack, gen);
-    set({ screenSharing: Boolean(nextTrack) });
+      if (isStale()) {
+        if (nextValid) stopStreamTracks(nextValid);
+        return;
+      }
+      screenStream = nextValid;
+      attachInitialScreenEnded(nextTrack, gen);
+      set({ screenSharing: Boolean(nextTrack) });
+    };
+
+    const op = screenReplaceChain.then(run, run);
+    screenReplaceChain = op.catch(() => {});
+    return op;
   };
 
   const attachInitialScreenEnded = (track: MediaStreamTrack | null, gen: number) => {
@@ -155,6 +172,8 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
 
   const end = async (reason = "ended by user") => {
     callGen++; // invalidate any pending startup or in-flight delegation
+    screenOpGen++; // invalidate any pending screen-share start
+    screenStartBusy = false;
     try { abortController?.abort(); } catch {}
     abortController = undefined;
     callId = "";
@@ -170,6 +189,7 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
       startedAt: undefined,
       muted: false,
       screenSharing: false,
+      screenSharingStarting: false,
       candidates: undefined,
       threadQuery: undefined,
       error: undefined,
@@ -361,27 +381,45 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
   const startScreenShare = async (): Promise<boolean> => {
     if (!callId || !pcClient || state.status === "off") return false;
     if (!deps.selectScreen) return false;
+    if (screenStartBusy) return false;
     const gen = callGen;
+    const opGen = ++screenOpGen;
+    screenStartBusy = true;
+    set({ screenSharingStarting: true });
     let picked: MediaStream | null = null;
     try {
-      picked = await deps.selectScreen();
-    } catch (err) {
-      if (isScreenDeclinedError(err)) {
+      try {
+        picked = await deps.selectScreen();
+      } catch (err) {
+        if (isScreenDeclinedError(err)) {
+          return false;
+        }
+        throw err;
+      }
+      if (!picked) return false;
+      const track = picked.getVideoTracks()[0];
+      if (!track || gen !== callGen || opGen !== screenOpGen || !callId || !pcClient) {
+        stopStreamTracks(picked);
         return false;
       }
-      throw err;
+      await setScreenStream(picked, opGen);
+      return gen === callGen && opGen === screenOpGen && Boolean(screenStream?.getVideoTracks()[0]);
+    } finally {
+      if (opGen === screenOpGen) {
+        screenStartBusy = false;
+        if (gen === callGen && state.screenSharingStarting) {
+          set({ screenSharingStarting: false });
+        }
+      }
     }
-    if (!picked) return false;
-    const track = picked.getVideoTracks()[0];
-    if (!track || gen !== callGen || !callId || !pcClient) {
-      stopStreamTracks(picked);
-      return false;
-    }
-    await setScreenStream(picked);
-    return gen === callGen && Boolean(screenStream?.getVideoTracks()[0]);
   };
 
   const stopScreenShare = async (): Promise<void> => {
+    screenOpGen++; // invalidate any pending startScreenShare
+    screenStartBusy = false;
+    if (state.screenSharingStarting) {
+      set({ screenSharingStarting: false });
+    }
     await setScreenStream(null);
   };
 
