@@ -176,17 +176,38 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var target: WindowTarget?
   private var capture: LiveCapture?
   private var captureStarted = false
+  /// Called on the capture queue for each material repaint, already bound to the session's notice. It carries the
+  /// capture's generation as well as its revision: a new capture starts counting again from one (review of 805f34df).
+  private var onFrame: (@Sendable (UInt64, UInt64) -> Void)?
+  /// Which capture this binding is, handed to the new `LiveCapture`. Only ever counts up, so a late notice from the
+  /// window before it is told apart from the current one.
+  private var frameGeneration: UInt64 = 0
   private var appName = ""
   private var observedWindowFrame = CGRect.zero
   private var lastTitle = ""
   private var lastElementCount = -1
   /// Set by `revalidate`, used by `deliver` for the same ref in the same view.
-  private var resolved: (view: UInt64, ref: String, point: CGPoint)?
+  private var resolved: (view: UInt64, ref: String, point: CGPoint, entry: LiveEntry<AXUIElement>?)?
+  /// What the last `deliver` left for a Return right after it. One use: every `deliver` takes it, so only the act
+  /// right after the edit can be its Return (`pressKeyIn`, or a plain Return).
+  private var lastEdit: PriorEdit<AXUIElement>?
+  /// What held keyboard focus in the target app when `view` was observed. A standalone Return goes only while that
+  /// same element still holds it (primitive review of c83f2a78: focus moved to another field after the look and the
+  /// Return followed it).
+  /// `state` is how it read then (role, label, value, enabled, selection), kept in the helper: keys that name no field
+  /// go only while it still reads the same (primitive review of 0a262acf).
+  private var observedFocus: (view: UInt64, element: AXUIElement?, state: FocusState?)?
+  /// The screenshot the model was shown for `view`, kept so a click on one of its pixels can be re-checked against
+  /// the screen. Only set when the image was actually published; cleared by the next observe and `releaseTarget`.
+  private var frozen: (view: UInt64, sample: FrozenSample)?
   private let dials = DialSlot()
   private var searchBinding: LiveSearchBinding?
   /// UCU's switch for Electron apps and Chromium browsers (Deck, Slack, VS Code, Brave...): their page
   /// is invisible to accessibility until it is on. Shared with UCU so the two never fight over an app.
   private let pages: DriverPageAccess?
+
+  /// Wired by `Server` to the session's `driver/frame` notice, so the backend needs no session handle.
+  func onFrameChange(_ handler: @escaping @Sendable (UInt64, UInt64) -> Void) { onFrame = handler }
 
   init(activity: ActivityTap?, electron: ElectronAccess? = nil) {
     self.activity = activity
@@ -267,7 +288,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     capture?.stop(); capture = nil; captureStarted = false
     if let listener { activity?.remove(listener); self.listener = nil }
     latch.stop()
-    target = nil; resolved = nil; lastElementCount = -1
+    target = nil; resolved = nil; frozen = nil; observedFocus = nil; lastElementCount = -1
     table = ViewTable<AXUIElement>()
   }
 
@@ -309,7 +330,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     latch.setTarget(row.pid); latch.start()
     listener = activity?.add(latch)
     // Capture is optional: without Screen Recording the AX-only projection still works.
-    let capture = LiveCapture(windowID: CGWindowID(row.windowID))
+    frameGeneration &+= 1
+    let capture = LiveCapture(windowID: CGWindowID(row.windowID), generation: frameGeneration)
+    capture.onFrameChange = onFrame
     self.capture = capture
     let started = DispatchSemaphore(value: 0)
     var ok = false
@@ -336,7 +359,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     #if APEX_DRIVER_PRACTICE
     try PracticeHelper.check(t)
     #endif
-    let wantImage = detail == "ax+image"
+    self.frozen = nil
+    let wantImage = detail == "ax+safe-image-v1"
     let state = windowState(t.windowID)
     let live = !t.app.isTerminated && windowNumber(t.window) == t.windowID && rect(t.window) != nil
     var withheld: LiveWithheld?
@@ -353,26 +377,53 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       if !Self.near(frame, observedWindowFrame) { capture.noteScene(.geometry) }
       if t.title != lastTitle { capture.noteScene(.identity); lastTitle = t.title }
       observedWindowFrame = frame
-      read = projector.read(window: t.window, windowID: t.windowID, frame: frame)
+      // ElectronAccess may have found a page in a different window of this app.
+      // A toolbar alone cannot rule out a password field on our page.
+      let needsPage = wantImage && ElectronAccess.bundled(t.app)
+      read = projector.read(window: t.window, windowID: t.windowID, frame: frame,
+        checkImage: wantImage, requireWebArea: needsPage)
       if read.ax.elements.count != lastElementCount, lastElementCount >= 0 { capture.noteScene(.axStructure) }
       lastElementCount = read.ax.elements.count
       if windowFullyCovered(t.windowID) {
         withheld = .occluded
-      } else if wantImage || (Self.readsText && captureStarted) {
+      } else if wantImage {
+        // Never publish the cached stream buffer. It may predate the first AX
+        // check or contain child windows. Capture only the bound window now.
+        if #available(macOS 14.0, *), read.imageSafe, captureStarted,
+          !BackgroundSupport.isMinimized(t.window),
+          let image = capture.captureRegion(CGRect(origin: .zero, size: frame.size),
+            windowSize: frame.size, timeout: 1, maxEdge: LiveProjector.longEdge) {
+          let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
+            checkImage: true, requireWebArea: needsPage)
+          withheld = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: state.bounds ?? frame,
+            after: after.ax, same: Self.identical)
+          if withheld == nil, after.imageSafe, windowNumber(t.window) == t.windowID,
+            windowState(t.windowID).onScreen, !windowFullyCovered(t.windowID) {
+            let revisions = capture.revisions
+            frozen = FrozenSample(image: image, windowFrame: frame, scale: CGFloat(image.width) / frame.width,
+              sample: revisions.sample, scene: revisions.scene)
+            if Self.readsText {
+              read = withText(read, width: image.width, height: image.height, windowFrame: frame, window: t,
+                exempt: exempt) { LiveTextRecognizer.recognize(image, budget: 0.7) }
+            }
+          }
+        }
+      }
+      // Words come off the stream frame whenever no image was published (a plain step, or an image withheld as unsafe).
+      if frozen == nil, withheld != .occluded, Self.readsText && captureStarted {
         capture.noteWindow(frame: state.bounds ?? frame, visible: state.onScreen && !BackgroundSupport.isMinimized(t.window))
-        // One frame per step: the image for `ax+image`, and the words on it for every step.
-        if captureStarted, let shot = capture.freezeWithPixels() {
+        if let shot = capture.freezeWithPixels() {
           // Coherence: AX before capture, the frozen sample, and an AX re-read after it.
           let after = projector.read(window: t.window, windowID: t.windowID, frame: frame)
           let verdict = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: shot.sample.windowFrame, after: after.ax,
             same: Self.identical)
-          if wantImage { frozen = shot.sample; withheld = verdict }
           // Words join only a coherent read; otherwise this step is the plain accessibility one.
-          if Self.readsText, verdict == nil {
-            read = withText(read, pixels: shot.pixels, windowFrame: shot.sample.windowFrame, window: t, exempt: exempt)
+          if verdict == nil {
+            read = withText(read, width: CVPixelBufferGetWidth(shot.pixels), height: CVPixelBufferGetHeight(shot.pixels),
+              windowFrame: shot.sample.windowFrame, window: t, exempt: exempt) {
+                LiveTextRecognizer.recognize(shot.pixels, budget: 0.7)
+              }
           }
-        } else if wantImage {
-          withheld = .captureUnavailable
         }
       }
     }
@@ -381,6 +432,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       frozen: frozen, wantImage: wantImage, withheld: withheld, table: &table)
     searchBinding = LiveSearchBinding(observation)
     resolved = nil
+    let focus = focusedElement(t)
+    observedFocus = (view, focus, focus.flatMap { focusState($0) })
+    if let frozen, observation.image != nil { self.frozen = (view, frozen) }
     guard let data = try? JSONEncoder().encode(observation),
       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw Refusal("capture_unavailable") }
     return object
@@ -396,14 +450,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Lines of text the frame shows and the accessibility tree leaves out, each backed by the element under it in
   /// the bound window. Never throws: on any trouble (recognition slow or failing, a buffer whose shape no longer
   /// matches the window) the read is returned unchanged.
-  private func withText(_ read: LiveProjector.Read, pixels: CVPixelBuffer, windowFrame: CGRect, window t: WindowTarget,
-    exempt: [CGRect]) -> LiveProjector.Read {
+  private func withText(_ read: LiveProjector.Read, width: Int, height: Int, windowFrame: CGRect, window t: WindowTarget,
+    exempt: [CGRect], recognize: () -> Result<[RecognizedLine], RecognizeError>) -> LiveProjector.Read {
     let room = LiveObservationBuilder.maxElements - read.nodes.count
-    let width = Double(CVPixelBufferGetWidth(pixels)), height = Double(CVPixelBufferGetHeight(pixels))
     guard room > 0, windowFrame.width >= 1, windowFrame.height >= 1, width >= 1, height >= 1 else { return read }
     let aspect = Double(windowFrame.width / windowFrame.height)
-    guard abs(width / height - aspect) <= 0.02 * aspect,
-      case .success(let found) = LiveTextRecognizer.recognize(pixels, budget: 0.7) else { return read }
+    guard abs(Double(width) / Double(height) - aspect) <= 0.02 * aspect,
+      case .success(let found) = recognize() else { return read }
     let lines = found.map { LiveTextLine(text: LiveText.clean($0.text), box: LiveTextMerge.globalBox($0.box, windowFrame: windowFrame)) }
     let chosen = LiveTextMerge.select(lines, nodes: read.nodes, windowFrame: windowFrame, exempt: exempt, room: room)
     guard !chosen.isEmpty else { return read }
@@ -416,25 +469,33 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         guard let backed = backing(line, root: root, window: t.window) else { continue }
         var node = LiveNode(role: "AXStaticText", label: line.text, frame: line.box, actions: ["AXPress"], handle: backed.element)
         node.recognized = LiveRecognized(point: CGPoint(x: line.box.midX, y: line.box.midY), box: line.box,
-          text: LiveTextMerge.key(line.text), backingRole: backed.role, backingFrame: backed.frame, backingSignature: backed.signature)
+          text: LiveTextMerge.key(line.text), backingRole: backed.role, backingFrame: backed.frame, backingSignature: backed.signature,
+          backingExact: backed.exact)
         nodes.append(node)
       }
     }
-    return LiveProjector.Read(nodes: nodes, ax: read.ax)
+    return LiveProjector.Read(nodes: nodes, ax: read.ax, imageSafe: read.imageSafe)
   }
 
   /// The element under the line's centre, when it belongs to the bound window, holds that point, and is
   /// neither protected nor secure.
   private func backing(_ line: LiveTextLine, root: AXUIElement, window: AXUIElement)
-    -> (element: AXUIElement, role: String, frame: CGRect, signature: String)? {
-    let centre = CGPoint(x: line.box.midX, y: line.box.midY)
+    -> (element: AXUIElement, role: String, frame: CGRect, signature: String, exact: LiveExact)? {
+    try? elementUnder(CGPoint(x: line.box.midX, y: line.box.midY), root: root, window: window)
+  }
+
+  /// Pid-rooted hit test (the root is the app, so our own cursor overlay can never be what is found). The element
+  /// must belong to `window`, hold the point, and be neither protected nor secure. Fails closed on an AX timeout.
+  private func elementUnder(_ point: CGPoint, root: AXUIElement, window: AXUIElement) throws
+    -> (element: AXUIElement, role: String, frame: CGRect, signature: String, exact: LiveExact) {
     var found: AXUIElement?
     AXUIElementSetMessagingTimeout(root, 0.1)
-    guard AXUIElementCopyElementAtPosition(root, Float(centre.x), Float(centre.y), &found) == .success, let e = found,
-      let frame = rect(e), frame.insetBy(dx: -1, dy: -1).contains(centre) else { return nil }
+    guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &found) == .success, let e = found,
+      let frame = rect(e), frame.insetBy(dx: -1, dy: -1).contains(point) else { throw Refusal("hit_test_failed") }
     let live = Self.liveRead(e)
-    guard !Policy.protectedRole(live.rawRole, live.subrole), !live.secure, belongs(e, to: window) else { return nil }
-    return (e, live.role, frame, live.signature)
+    try LiveClickAt.admit(LiveClickAt.Hit(inBoundWindow: belongs(e, to: window), role: live.rawRole, subrole: live.subrole,
+      secure: live.secure))
+    return (e, live.role, frame, live.signature, live.exact)
   }
 
   /// `e` sits in `window` itself: its AXWindow, or else an ancestor within 64 levels (web pages run deep).
@@ -449,17 +510,48 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     return false
   }
 
-  /// Role, enabled state and signature of a live element, exactly as `revalidate` compares them.
-  static func liveRead(_ e: AXUIElement) -> (role: String, rawRole: String, subrole: String, enabled: Bool, secure: Bool, signature: String) {
+  /// Role, enabled state and signature of a live element, exactly as `revalidate` compares them. `readable` is false
+  /// when its role can't be read: then nothing else read here is evidence (primitive review of 0a262acf: failed reads
+  /// became empty values and an assumed "enabled", and that difference passed as a click's effect).
+  /// `exact` is the whole read (`LiveExact`), the enabled state as read and never assumed (primitive review of the
+  /// ab9f59fb candidate); `enabled` keeps the projection's display default.
+  static func liveRead(_ e: AXUIElement) -> (role: String, rawRole: String, subrole: String, enabled: Bool, secure: Bool,
+    signature: String, readable: Bool, exact: LiveExact) {
     let subrole = string(e, kAXSubroleAttribute) ?? ""
-    let rawRole = string(e, kAXRoleAttribute) ?? ""
-    let enabled = (attr(e, kAXEnabledAttribute) as? Bool) ?? true
+    let readRole = string(e, kAXRoleAttribute)
+    let rawRole = readRole ?? ""
+    let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
+    let enabled = enabledRead ?? true
     let secure = subrole == "AXSecureTextField" || rawRole == "AXSecureTextField"
-    let label = string(e, kAXTitleAttribute).flatMap { $0.isEmpty ? nil : $0 } ?? string(e, kAXDescriptionAttribute) ?? ""
-    let signature = LiveEntry<AXUIElement>.signature(label: label, value: secure ? nil : LiveProjector.valueText(e),
-                                                    enabled: enabled, secure: secure)
-    return (rawRole == "AXSecureTextField" ? "AXTextField" : rawRole, rawRole, subrole, enabled, secure, signature)
+    let title = string(e, kAXTitleAttribute), description = string(e, kAXDescriptionAttribute)
+    let label = title.flatMap { $0.isEmpty ? nil : $0 } ?? description ?? ""
+    let value = secure ? nil : LiveProjector.valueText(e)
+    let signature = LiveEntry<AXUIElement>.signature(label: label, value: value, enabled: enabled, secure: secure)
+    return (rawRole == "AXSecureTextField" ? "AXTextField" : rawRole, rawRole, subrole, enabled, secure, signature,
+      readRole.map { !$0.isEmpty } ?? false,
+      LiveExact(role: rawRole, subrole: subrole, label: label, value: value, enabled: enabledRead, title: title,
+        description: description))
   }
+
+  /// The element reads now exactly as it was approved (`LiveExact`), its role readable and not disabled. Nothing
+  /// approved, or nothing readable now, never holds.
+  static func exactHolds(_ approved: LiveExact?, _ now: LiveExact?) -> Bool {
+    guard let approved, let now, !now.role.isEmpty else { return false }
+    return now == approved && LiveExact.enabledHolds(approved.enabled, now.enabled)
+  }
+
+  /// The element's own attributes for a click's proof (`ActionCheck.targetChanged`), one reading each: role, subrole,
+  /// title, description, value (whole, never cleaned or cut) and enabled. nil when its role can't be read.
+  static func liveState(_ e: AXUIElement) -> [String?]? {
+    guard let role = string(e, kAXRoleAttribute), !role.isEmpty else { return nil }
+    let secure = role == "AXSecureTextField" || string(e, kAXSubroleAttribute) == "AXSecureTextField"
+    let enabled = (attr(e, kAXEnabledAttribute) as? Bool).map { $0 ? "1" : "0" }
+    return [role, string(e, kAXSubroleAttribute), string(e, kAXTitleAttribute), string(e, kAXDescriptionAttribute),
+      secure ? nil : LiveProjector.valueText(e), enabled]
+  }
+
+  /// The element's whole value, UTF-16 unit by unit (as `LiveEntry.value`), or nil if it can't be read.
+  static func valueUnits(_ e: AXUIElement) -> [UInt16]? { LiveProjector.valueText(e).map { Array($0.utf16) } }
 
   /// Right before a click on a word read off the frame: the same words must still be at that spot in a capture
   /// taken now. A scroll can swap a title under an unchanged container, which no accessibility check sees.
@@ -475,6 +567,266 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         && LiveTextMerge.sameText(line.text, rec.text)
     }
     guard same else { throw Refusal("content_changed") }
+  }
+
+  // MARK: primitive proofs (primitive review of c83f2a78)
+
+  /// A scroller a wheel event is consumed by. A list or table may sit inside a page without scrolling it, so routes
+  /// that name no container bind to the nearest true scroll area.
+  static let wheelOwnerRoles: Set<String> = ["AXScrollArea"]
+  static let containerRoles: Set<String> = ["AXScrollArea", "AXList", "AXTable", "AXOutline"]
+
+  /// The first element from `hit` upward whose role is one of `roles`, within 64 levels (web pages run deep).
+  static func scrollOwner<E>(from hit: E?, roles: Set<String>, role: (E) -> String?, parent: (E) -> E?) -> E? {
+    var current = hit
+    for _ in 0..<64 {
+      guard let node = current else { return nil }
+      if let r = role(node), roles.contains(r) { return node }
+      current = parent(node)
+    }
+    return nil
+  }
+
+  /// Before every wheel event: the scroller under the pointer is the one captured before the pointer moved. For a
+  /// named container, that container is the first scroller above the hit (a nested list or editor takes the wheel
+  /// first, so it refuses); for any other route, the nearest scroll area is the same one.
+  /// Anything that can take a wheel event before the owner: a scroller, a list, an editor.
+  static let wheelConsumerRoles: Set<String> = containerRoles.union(["AXTextArea", "AXSecureTextField"])
+
+  /// `chain` is the path from the element under the pointer up to the owner, read before the pointer moved: those
+  /// were there when the scroll was aimed. Any other potential consumer now between the pointer and the owner refuses
+  /// (primitive review of 9b2760b5: an editor or list that appeared under the pointer took the later wheel events).
+  /// A named container passes no chain: nothing nested in it may sit between.
+  /// The owner must still read as the role it had when the scroll was aimed, and every element between the pointer
+  /// and it must have a readable role (primitive review of 0a262acf: an owner that lost its role or became an editor,
+  /// and a child whose role couldn't be read, still took the later wheel events).
+  /// An element on that path must still read as the role it had then (primitive review of the ab9f59fb candidate: a
+  /// button on the path that became an editor or a list took the later wheel events).
+  static func wheelOwnerHolds<E>(owner: E, ownerRole: String, container: Bool, chain: [(E, String)] = [], hit: E?,
+    role: (E) -> String?, parent: (E) -> E?, same: (E, E) -> Bool) -> Bool {
+    var current = hit
+    for _ in 0..<64 {
+      guard let node = current, let r = role(node), !r.isEmpty else { return false }
+      if same(node, owner) { return r == ownerRole }
+      if let held = chain.first(where: { same($0.0, node) }) {
+        if held.1 != r { return false }
+      } else if wheelConsumerRoles.contains(r) {
+        return false
+      }
+      current = parent(node)
+    }
+    return false
+  }
+
+  /// Before every wheel event: the scroll owner still reads as it was bound, apart from its value (its contents and
+  /// scroll position are free to move): role, subrole, label, title, description and enabled state each as read then,
+  /// never disabled. Nothing bound, or nothing readable now, never holds.
+  static func ownerHolds(_ bound: LiveExact?, now: LiveExact?) -> Bool {
+    guard let bound, let now, !now.role.isEmpty else { return false }
+    return now.sameKind(bound) && LiveExact.enabledHolds(bound.enabled, now.enabled)
+  }
+
+  /// The nearest scroll area above `owner` (never `owner` itself), every role on the way up read. None is known only
+  /// once the walk reaches `top`, the window the view was read from (where `LiveArea.outside` starts). A parent that
+  /// doesn't read, a role that doesn't read, a path that ends anywhere else or runs past 64 levels is unknown: a failed
+  /// or timed-out AXParent read comes back nil, and a list moved into area B whose parent stopped reading took all three
+  /// wheel events as "still in no area" (primitive review of c2429927). The area's state is left for `areaHolds`.
+  static func areaAbove<E>(_ owner: E, top: E, role: (E) -> String?, parent: (E) -> E?,
+    same: (E, E) -> Bool) -> (handle: E?, known: Bool) {
+    var current = parent(owner)
+    for _ in 0..<64 {
+      guard let node = current, let r = role(node), !r.isEmpty else { return (nil, false) }
+      if same(node, top) { return (nil, true) }
+      if r == "AXScrollArea" { return (node, true) }
+      current = parent(node)
+    }
+    return (nil, false)
+  }
+
+  /// A named list, table or outline sits in a scroll area that is a separate element: that area takes the wheel events
+  /// and owns the bar the proof reads, so it is bound with the owner (primitive review of fdd8a5af). The binding is the
+  /// area the view recorded (`LiveEntry.area`), never one found later (primitive review of 6359e2bc: the list moved from
+  /// "Conversation A" to "Conversation B" between the look and the scroll, and B was bound). Holds only while the
+  /// nearest scroll area above the owner (`areaAbove`) is still that one and reads as it was then (`ownerHolds`: whole
+  /// name, role, enabled state); recorded with none above it, the walk up must still reach the window without one.
+  /// Unknown never holds.
+  static func areaHolds<E>(bound: LiveArea<E>, now: (handle: E?, known: Bool), read: (E) -> LiveExact?,
+    same: (E, E) -> Bool) -> Bool {
+    guard now.known else { return false }
+    switch bound {
+    case .outside: return now.handle == nil
+    case .area(let handle, let exact):
+      guard let found = now.handle, same(found, handle) else { return false }
+      return ownerHolds(exact, now: read(found))
+    case .unknown: return false
+    }
+  }
+
+  /// When a named list, table or outline is aimed at: the area the view recorded for it (`LiveEntry.area`) must be
+  /// known, readable and not disabled now, and still be the one it sits in (`areaHolds`). Returns it as the binding
+  /// every wheel event and every bar sample then checks.
+  static func bindArea<E>(recorded: LiveArea<E>?, owner: E, top: E, role: (E) -> String?, parent: (E) -> E?,
+    read: (E) -> LiveExact?, same: (E, E) -> Bool) throws -> LiveArea<E> {
+    guard let recorded else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+    switch recorded {
+    case .unknown: throw LiveNotDelivered(code: "scroll_owner_unknown")
+    case .outside: break
+    case .area(let handle, _):
+      guard let now = read(handle), !now.role.isEmpty else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+      guard now.enabled != false else { throw LiveNotDelivered(code: "disabled") }
+    }
+    guard areaHolds(bound: recorded, now: areaAbove(owner, top: top, role: role, parent: parent, same: same), read: read,
+      same: same)
+    else { throw LiveNotDelivered(code: "target_changed") }
+    return recorded
+  }
+
+  /// A scroll's proof sample: where the bound bar stands, read only while the owner reads as it was bound
+  /// (`ownerHolds`) both right before and right after the read. A list switched from "Conversation A" to
+  /// "Conversation B" right after the last wheel event, with the same area and bar moving, proved the earlier
+  /// conversation's scroll (primitive review of 94d1cfe1); an owner that changed or stopped reading gives no sample.
+  static func ownedPosition(holds: () -> Bool, read: () -> Double?) -> Double? {
+    guard holds(), let value = read(), holds() else { return nil }
+    return value
+  }
+
+  /// The path from `hit` up to and including `owner` (empty if `owner` is not above it).
+  static func wheelChain<E>(from hit: E?, to owner: E, parent: (E) -> E?, same: (E, E) -> Bool) -> [E] {
+    var chain = [E]()
+    var current = hit
+    for _ in 0..<64 {
+      guard let node = current else { return [] }
+      chain.append(node)
+      if same(node, owner) { return chain }
+      current = parent(node)
+    }
+    return []
+  }
+
+  /// At mouse-down: the element under the pointer is the target itself or a passive part of it (its label, an
+  /// image), never another control nested in it or laid over it. A part whose role can't be read could be anything,
+  /// so it refuses too (primitive review of 0a262acf: an unreadable child over the button took the press).
+  static func pressLandsOn<E>(_ target: E, hit: E?, role: (E) -> String?, parent: (E) -> E?, same: (E, E) -> Bool) -> Bool {
+    var current = hit
+    for _ in 0..<64 {
+      guard let node = current else { return false }
+      if same(node, target) { return true }
+      guard let r = role(node), !r.isEmpty, !LiveObservationBuilder.actionableRoles.contains(r), r != "AXSecureTextField"
+      else { return false }
+      current = parent(node)
+    }
+    return false
+  }
+
+  /// A Return that names no field (`press_key`). Never a downgrade: right after an edit it must pass that edit's own
+  /// record (`returnMayGo`), so `edited` is checked by the caller first. Otherwise it goes only while the element that
+  /// held focus when the screen was observed still holds it, in the bound window, unprotected. A focus the app
+  /// doesn't report is not one the Return can be bound to. Returns a refusal code, or nil to let it go.
+  /// Focus is read again after the slower window and role reads, and must still be that element (primitive review of
+  /// 9b2760b5: focus moved to a password field during them and the Return followed it).
+  /// The same rule binds every key that names no field (primitive review of 0a262acf: a minus went to another field,
+  /// a password field or nowhere known after approval), and the element must still read as it did when observed:
+  /// role, label, value, enabled and selection (`unchanged`; a draft that replaced the text, a relabelled control or a
+  /// new role after the look stops it).
+  static func standaloneReturnRefusal<E>(observed: E?, focused: () -> E?, same: (E, E) -> Bool, protected: (E) -> Bool,
+    inWindow: (E) -> Bool, unchanged: (E) -> Bool) -> String? {
+    guard let observed, let first = focused() else { return "focus_unknown" }
+    guard same(observed, first), inWindow(first) else { return "field_focus_changed" }
+    if protected(first) { return "protected_field" }
+    guard unchanged(first) else { return "field_value_changed" }
+    guard let again = focused(), same(again, observed) else { return "field_focus_changed" }
+    return nil
+  }
+
+  /// What the focused element read as when the screen was observed: the drift check for keys that name no field.
+  /// `value` is the whole value, UTF-16 unit by unit, never the signature's cleaned first 120 characters (primitive
+  /// review of the 0a262acf candidate: a draft whose end changed, or whose line break moved, still matched).
+  /// `exact` holds the whole label and value and the enabled state as read (primitive review of the ab9f59fb candidate).
+  struct FocusState: Equatable {
+    let exact: LiveExact
+    let selection: [Int]?
+    let editable: Bool
+  }
+
+  /// The focused element's state now, or nil if its role can't be read (then nothing about it is known).
+  private func focusState(_ e: AXUIElement) -> FocusState? {
+    let live = Self.liveRead(e)
+    guard live.readable else { return nil }
+    let selection = selectedRange(e).map { [$0.location, $0.length] }
+    return FocusState(exact: live.exact, selection: selection, editable: editable(e))
+  }
+
+  /// `e` reads exactly as `observed` did. Nothing observed, or nothing readable now, is never unchanged; nor is a field
+  /// that takes text whose value couldn't be read (a missing value is not an empty draft).
+  private func focusUnchanged(_ e: AXUIElement, _ observed: FocusState?) -> Bool {
+    guard let observed, let now = focusState(e) else { return false }
+    return Self.focusSame(observed, now)
+  }
+
+  static func focusSame(_ observed: FocusState, _ now: FocusState) -> Bool {
+    now == observed && (!observed.editable || observed.exact.value != nil)
+      && LiveExact.enabledHolds(observed.exact.enabled, now.exact.enabled)
+  }
+
+  /// A typing batch's destination, read right before the batch: the field exactly (`LiveExact`, its value included)
+  /// and its selection.
+  struct BatchState: Equatable {
+    let exact: LiveExact
+    let selection: [Int]?
+  }
+
+  /// Before every typing batch after the first (primitive review of the ab9f59fb candidate: a draft or a selection the
+  /// app put in place after the first batch, a disabled field and a relabelled one all took the rest of the text): the
+  /// field is still the kind it was before the first batch (role, subrole, whole label, enabled state as read, never
+  /// disabled) and holds what that batch's text left there. With the caret known, the text before the caret is
+  /// exactly what was there plus what went out, the caret sits right after it, and the text after any selection the
+  /// app made from the caret (an inline completion, which the next batch replaces) is exactly what came after the
+  /// first batch's selection. With no caret known, only that text added at the end. A value that stopped reading never
+  /// holds; one that never read leaves only the field's kind to check.
+  static func batchHolds(_ base: BatchState, _ now: BatchState, sent: [UInt16]) -> Bool {
+    guard !now.exact.role.isEmpty, now.exact.sameKind(base.exact),
+      LiveExact.enabledHolds(base.exact.enabled, now.exact.enabled) else { return false }
+    guard let was = base.exact.value else { return true }
+    guard let text = now.exact.value else { return false }
+    guard let sel = base.selection else {
+      return text == was + sent && (now.selection == nil || now.selection == [text.count, 0])
+    }
+    guard sel.count == 2, sel[0] >= 0, sel[1] >= 0, sel[0] + sel[1] <= was.count,
+      let at = now.selection, at.count == 2 else { return false }
+    let caret = sel[0] + sent.count
+    guard at[0] == caret, at[1] >= 0, caret + at[1] <= text.count else { return false }
+    return Array(text[..<caret]) == Array(was[..<sel[0]]) + sent
+      && Array(text[(caret + at[1])...]) == Array(was[(sel[0] + sel[1])...])
+  }
+
+  /// `e` right before a typing batch, or nil if its role can't be read.
+  private func batchState(_ e: AXUIElement) -> BatchState? {
+    let live = Self.liveRead(e)
+    guard live.readable else { return nil }
+    return BatchState(exact: live.exact, selection: selectedRange(e).map { [$0.location, $0.length] })
+  }
+
+  /// What kind of effect an act's verification must find (`ActionCheck.confirmed`).
+  static func effectKind(_ act: LiveAct) -> ActionCheck.EffectKind {
+    switch act {
+    case .click, .clickAt: return .click
+    case .scroll, .scrollAt: return .scroll
+    case .replace, .typeText, .typeTextAt: return .text
+    case .pressKey, .pressKeyIn: return .key
+    }
+  }
+
+  private func protectedElement(_ e: AXUIElement) -> Bool {
+    let live = Self.liveRead(e)
+    return live.secure || Policy.protectedRole(live.rawRole, live.subrole)
+  }
+
+  private func hitElement(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
+    var found: AXUIElement?
+    let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, 0.1)
+    guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &found) == .success else { return nil }
+    return found
   }
 
   // MARK: revalidate
@@ -527,10 +879,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     switch LiveVerifier.revalidate(entry, live: read, exempt: exempt, same: Self.identical) {
     case .failure(let refusal): throw refusal
     case .success(let ok):
+      // Exactly as projected, not just the signature's cleaned first 120 characters (primitive review of the ab9f59fb
+      // candidate: a draft's end or line break changed, or its enabled state stopped reading, and it still passed).
+      guard live.readable, Self.exactHolds(entry.exact, live.exact) else { throw Refusal("content_changed") }
       // Hit-test: the point we would click must still land on this element, not on something over it.
       guard hit(ok.point, is: entry.handle, pid: t.app.processIdentifier) else { throw Refusal("occluded") }
       if let rec = entry.recognized { try recheck(rec, windowFrame: windowFrame) }
-      resolved = (view, ref, ok.point)
+      resolved = (view, ref, ok.point, nil)
     }
   }
 
@@ -540,6 +895,63 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     else { throw Refusal("target_gone") }
     guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
     resolved = nil
+  }
+
+  /// A click, scroll or type_text on a pixel of the screenshot the model was shown (docs/apexdriver/click-anywhere.md).
+  /// Refuses unless the window is alive and unmoved, `view` is the last one observed with a published screenshot,
+  /// the pixel maps inside the window and clear of the Island, the element under it is the bound window's and not
+  /// protected, and the pixels around it still match that screenshot. On success `resolved` holds a synthetic entry
+  /// backed by that element, with the spot as `recognized`, so `deliver` runs the same paths as a word on the frame.
+  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws {
+    resolved = nil
+    guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID, let windowFrame = rect(t.window)
+    else { throw Refusal("target_gone") }
+    guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
+    guard let shot = frozen else { throw Refusal("no_screenshot") }
+    guard shot.view == view, table.view == view, let geometry = table.geometry else { throw Refusal("stale") }
+    let point = try LiveClickAt.map(at, geometry: geometry, view: view, window: windowFrame, exempt: exempt)
+    let hit = try elementUnder(point, root: AXUIElementCreateApplication(t.app.processIdentifier), window: t.window)
+    guard #available(macOS 14.0, *), let capture else { throw Refusal("capture_unavailable") }
+    try LiveClickAt.recheck(frozen: shot.sample.image, geometry: geometry, point: point, view: view,
+      capture: { global in
+        capture.captureRegion(global.offsetBy(dx: -geometry.windowFrame.minX, dy: -geometry.windowFrame.minY),
+          windowSize: geometry.windowFrame.size, timeout: 0.5)
+      },
+      pause: { Thread.sleep(forTimeInterval: $0) })
+    let spot = LiveRecognized(point: point, box: CGRect(x: point.x - 1, y: point.y - 1, width: 2, height: 2), text: "",
+      backingRole: hit.role, backingFrame: hit.frame, backingSignature: hit.signature, backingExact: hit.exact)
+    let entry = LiveEntry(handle: hit.element, role: hit.role, frame: hit.frame, signature: hit.signature, recognized: spot,
+      exact: hit.exact)
+    resolved = (view, LiveClickAt.pseudoRef(at), point, entry)
+  }
+
+  /// The pixels around `point` still match the screenshot the model was shown for `view`.
+  private func pixelsStill(view: UInt64, point: CGPoint) throws {
+    guard let shot = frozen, shot.view == view, table.view == view, let geometry = table.geometry else { throw Refusal("stale") }
+    guard #available(macOS 14.0, *), let capture else { throw Refusal("capture_unavailable") }
+    try LiveClickAt.recheck(frozen: shot.sample.image, geometry: geometry, point: point, view: view,
+      capture: { global in
+        capture.captureRegion(global.offsetBy(dx: -geometry.windowFrame.minX, dy: -geometry.windowFrame.minY),
+          windowSize: geometry.windowFrame.size, timeout: 0.5)
+      },
+      pause: { Thread.sleep(forTimeInterval: $0) })
+  }
+
+  /// What `deliver` acts on: the table's entry for a ref, the synthetic entry `revalidateAt` stored for a pixel
+  /// (never a table lookup), nothing for a keyboard act. A mismatch with what was just revalidated is `stale`.
+  static func spot(for act: LiveAct, view: UInt64, resolved: (view: UInt64, ref: String, point: CGPoint, entry: LiveEntry<AXUIElement>?)?,
+    lookup: (String) throws -> LiveEntry<AXUIElement>) throws -> (entry: LiveEntry<AXUIElement>?, point: CGPoint) {
+    if let ref = act.ref {
+      guard let r = resolved, r.view == view, r.ref == ref else { throw LiveNotDelivered(code: "stale") }
+      return (try lookup(ref), r.point)
+    }
+    if let at = act.at {
+      guard let r = resolved, r.view == view, r.ref == LiveClickAt.pseudoRef(at), let entry = r.entry
+      else { throw LiveNotDelivered(code: "stale") }
+      return (entry, r.point)
+    }
+    guard resolved == nil else { throw LiveNotDelivered(code: "stale") }
+    return (nil, .zero)
   }
 
   // MARK: deliver
@@ -562,18 +974,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
+    let edit = lastEdit
+    lastEdit = nil
     guard let t = target else { throw LiveNotDelivered(code: "stale") }
     // Keyboard acts may name no element; everything else (and a targeted type_text) needs the
     // ref `revalidate` just resolved, in this view.
-    var entry: LiveEntry<AXUIElement>?
-    var point = CGPoint.zero
-    if let ref = act.ref {
-      guard let r = resolved, r.view == view, r.ref == ref else { throw LiveNotDelivered(code: "stale") }
-      entry = try table.resolve(ref: ref, view: view)
-      point = r.point
-    } else if resolved != nil {
-      throw LiveNotDelivered(code: "stale")
-    }
+    let (entry, point) = try Self.spot(for: act, view: view, resolved: resolved) { try self.table.resolve(ref: $0, view: view) }
+    // A screenshot pixel: window z-order must hand the point to the bound window before every press.
+    let pixel: CGPoint? = act.at == nil ? nil : point
     #if APEX_DRIVER_PRACTICE
     try PracticeHelper.check(t)
     guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
@@ -589,8 +997,34 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // Set by `goingOut` right before the first click, wheel event, key or text write could reach the app, including
     // a click made only to focus a field. From then on nothing thrown is "not delivered" (`settled`).
     var sent = false
+    // The same instant, for the visual check. `dispatch` runs before `act`, and `act` still has to move and settle
+    // the pointer, so its stamp can predate the first event by the whole hover delay.
+    var dispatchedAt: Double?
     // Where a type_text with a ref must type, fixed when its field took focus.
     var keyTarget: KeyTarget<AXUIElement>?
+    // The element a type_text's keys were checked against, once they went.
+    var typedInto: AXUIElement?
+    // The field an edit or a key goes into and what it was (`FieldKind`), read before its first event and before the
+    // checks that hold it to what was approved: the only baseline a Return after it is checked against. What it reads
+    // afterwards never becomes that baseline (primitive review of 9c8bb0f3: "To Amber" became "To Blue" on the last
+    // text event, the key or the click, and the record taken afterwards held "To Blue", so the Return went there).
+    var destination: (element: AXUIElement, kind: FieldKind)?
+    // The text a typing act must leave in place of the selection (`ActionCheck.typedExactly`).
+    let typed: String? = {
+      switch act {
+      case .replace(_, let text), .typeText(_, let text), .typeTextAt(_, let text): return text
+      default: return nil
+      }
+    }()
+    // A key with no modifier that types a character: its edit is exactly that character (primitive review of
+    // 0a262acf: an unrelated draft replacing the field counted as the minus key's edit and armed the Return).
+    let keyChar: String? = {
+      if case .pressKey(let keys) = act, !LiveSession.isReturn(keys) { return LiveKeys.typedCharacter(keys) }
+      return nil
+    }()
+    let expected = typed ?? keyChar
+    // What held focus when this view was observed, and how it read then.
+    let observed = observedFocus.flatMap { $0.view == view ? $0 : nil }
     // Stop, a takeover or the input latch. Checked on every pass of a wait.
     func stillOpen() throws {
       try guardOpen()
@@ -600,8 +1034,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       if case .scroll = act, let entry, Self.scrollRoles.contains(entry.role) {
         var hit: AXUIElement?
         let root = AXUIElementCreateApplication(t.app.processIdentifier)
+        // An enabled state read when the list was projected must still read (primitive review of the ab9f59fb
+        // candidate: losing it is never permission).
         guard let frame = rect(entry.handle), Self.near(frame, entry.frame),
-          (attr(entry.handle, kAXEnabledAttribute) as? Bool) != false,
+          LiveExact.enabledHolds(entry.exact?.enabled, attr(entry.handle, kAXEnabledAttribute) as? Bool),
           AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success
         else { throw LiveNotDelivered(code: "target_changed") }
         try Self.checkScrollOwner(entry.handle, expectedRole: entry.role, hit: hit,
@@ -623,11 +1059,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               self.belongs(field.handle, to: t.window), let frame = rect(field.handle),
               Self.near(frame, field.frame), self.hit(point, is: button.handle, pid: t.app.processIdentifier)
         else { return nil }
+        // Both exactly as projected: whole label and value, enabled state as read (primitive review of the ab9f59fb
+        // candidate: the signature's first 120 characters and an assumed "enabled" let a changed control pass).
         let control = Self.liveRead(button.handle)
         let live = Self.liveRead(field.handle)
-        guard control.enabled, control.role == button.role, control.signature == button.signature,
-              !live.secure, !Policy.protectedRole(live.rawRole, live.subrole), live.enabled,
-              live.role == field.role, live.signature == field.signature else { return nil }
+        guard control.readable, control.role == button.role, Self.exactHolds(button.exact, control.exact),
+              live.readable, !live.secure, !Policy.protectedRole(live.rawRole, live.subrole),
+              live.role == field.role, Self.exactHolds(field.exact, live.exact) else { return nil }
         // The projection may be cleaned or truncated. Compare the entire raw value.
         return LiveProjector.valueText(field.handle)
       }
@@ -644,9 +1082,123 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
+      // The first event, not the last: a frame captured before it cannot be the act's effect.
+      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
+    }
+    // `goingOut` for every click or wheel event, including a click made only to focus a field: in the foreground
+    // (and always on a screenshot pixel) the first window at the point, past our cursor overlay, must be the bound
+    // window, so a floating window over it never takes the press. The window list read can be slow, so Stop, a
+    // takeover and the latch are checked again after it (review of 7c911d70). Refusing here, before `sent`, posts nothing.
+    // `hold` is the act's fast target proof (a hit test), run once more last, after the window list read: a control can
+    // take the point during any slower read (primitive review of 0a262acf).
+    func goingPress(_ mode: DeliveryMode, at spot: CGPoint, aim: () throws -> Void, hold: () throws -> Void) throws {
+      // The act's own target proof first (slow AX and pixel reads), then the usual last checks after it.
+      try aim()
+      try Self.lastCheck(mode, stillOpen: stillOpen,
+        targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+      if mode == .foreground || pixel != nil {
+        do { try Input.requireTopWindow(at: pixel ?? spot, windowID: t.windowID) } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
+        try stillOpen()
+      }
+      try hold()
+      // The window list and hit reads are slow: the front app is read again after them, with Stop and a takeover
+      // around it (primitive review of the 0a262acf candidate: another app came forward during the window read).
+      try Self.lastCheck(mode, stillOpen: stillOpen,
+        targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+      sent = true
+      // The instant the press really goes: this is the last thing before mouse-down or the first
+      // wheel event, after the pointer has moved and settled. `dispatch`'s own stamp was taken
+      // before that move, so a hover repaint could otherwise be read as the click's effect
+      // (review of 805f34df).
+      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
+    }
+    let pid = t.app.processIdentifier
+    let role: (AXUIElement) -> String? = { string($0, kAXRoleAttribute) }
+    let parent: (AXUIElement) -> AXUIElement? = { element($0, kAXParentAttribute) }
+    // At mouse-down (after the pointer moved and hovered): the exact control approved is under the pointer, reading
+    // as it did, and for a screenshot pixel the pixels there still match (primitive review of c83f2a78: a swapped,
+    // relabelled, disabled or nested button, or a protected field under a pixel, still got mouse-down).
+    // The approved control (or a passive part of it) is what the pointer is over now.
+    func landed() throws {
+      guard let entry else { throw LiveNotDelivered(code: "stale") }
+      guard Self.pressLandsOn(entry.handle, hit: self.hitElement(point, pid: pid), role: role, parent: parent,
+        same: { CFEqual($0, $1) }) else { throw LiveNotDelivered(code: "target_changed") }
+    }
+    // What the clicked control read as at mouse-down: the baseline its effect is judged from, never the state before
+    // the pointer moved (primitive review of the ab9f59fb candidate: a hover that changed the label counted as the
+    // click's effect).
+    var pressState: [String?]?
+    func aimClick() throws {
+      guard let entry else { throw LiveNotDelivered(code: "stale") }
+      try landed()
+      // Exactly as approved: role, subrole, whole label and value, and the enabled state as read (primitive review of
+      // the ab9f59fb candidate: a label changed past its first 120 characters or in a line break, or an enabled state
+      // that stopped reading, still got mouse-down).
+      let live = Self.liveRead(entry.handle)
+      guard live.readable, live.role == entry.role, !live.secure, !Policy.protectedRole(live.rawRole, live.subrole),
+        Self.exactHolds(entry.exact, live.exact)
+      else { throw LiveNotDelivered(code: "target_changed") }
+      do {
+        if act.at != nil { try self.pixelsStill(view: view, point: point) }
+        else if let rec = entry.recognized, let frame = rect(t.window) { try self.recheck(rec, windowFrame: frame) }
+      } catch let e as LiveNotDelivered { throw e } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
+      // The reads above are slow; another control can take the point meanwhile (primitive review of 0a262acf).
+      try landed()
+      pressState = Self.liveState(entry.handle)
+      guard pressState != nil else { throw LiveNotDelivered(code: "target_changed") }
+    }
+    // The scroller every wheel event must reach, fixed before the pointer moves (primitive review of c83f2a78: a
+    // scroll at a button or a pixel reached a different list after the hover or the first wheel event).
+    var wheelOwner: AXUIElement?
+    // The owner's role when the scroll was aimed: it must still read so at every wheel event.
+    var wheelOwnerRole = ""
+    // The owner exactly as it read when the scroll was aimed, apart from its value (`ownerHolds`): role, subrole, whole
+    // title, description and label, and an enabled state that read then must still read (primitive review of the
+    // ab9f59fb candidate). A list renamed from "Conversation A" to "Conversation B" when the pointer moved or after the
+    // first wheel event took the rest (primitive review of the 011479e5 candidate).
+    var wheelOwnerExact: LiveExact?
+    // The scroll area a named list, table or outline sat in when the view read it (`bindArea`, `areaHolds`). nil only
+    // for an owner that is itself a scroll area.
+    var wheelArea: LiveArea<AXUIElement>?
+    // The path from the pointer up to the owner when the scroll was aimed, each element with its role then.
+    var wheelPath = [(AXUIElement, String)]()
+    // The scroll area, axis and scroll bar a scroll's proof reads, fixed before the first sample (primitive review of
+    // the 0a262acf candidate: each sample found its own area and bar, so a list moved to another area, or bars swapped,
+    // read as movement).
+    var scrollBar: ScrollBar?
+    // Where the bound bar stood right before the first wheel event (nil: not read, so no proof).
+    var wheelBase: Double?
+    let scrollDirection: String? = {
+      switch act {
+      case .scroll(_, let direction, _), .scrollAt(_, let direction, _): return direction
+      default: return nil
+      }
+    }()
+    let containerScroll: Bool = {
+      if case .scroll = act, let entry, Self.containerRoles.contains(entry.role) { return true }
+      return false
+    }()
+    // The one guard for delivery and proof: the owner reads as it was bound, and so does the area it sits in.
+    func wheelBound() -> Bool {
+      guard let owner = wheelOwner, Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(owner).exact) else { return false }
+      guard let bound = wheelArea else { return wheelOwnerExact?.role == "AXScrollArea" }
+      return Self.areaHolds(bound: bound, now: Self.areaAbove(owner, top: t.window, role: role, parent: parent,
+        same: { CFEqual($0, $1) }), read: { Self.liveRead($0).exact }, same: { CFEqual($0, $1) })
+    }
+    // The bound bar's position, only while the owner and its area still read as they were bound (`ownedPosition`).
+    func boundPosition() -> Double? {
+      guard let bound = scrollBar else { return nil }
+      return Self.ownedPosition(holds: wheelBound, read: { self.scrollPosition(bound) })
+    }
+    func aimWheel() throws {
+      guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+      guard Self.wheelOwnerHolds(owner: owner, ownerRole: wheelOwnerRole, container: containerScroll, chain: wheelPath,
+        hit: self.hitElement(point, pid: pid), role: role, parent: parent, same: { CFEqual($0, $1) }),
+        wheelBound()
+      else { throw LiveNotDelivered(code: "target_changed") }
     }
     do {
-      let (before, after, _) = try ActionCheck.run(targetPID: t.app.processIdentifier, background: false,
+      let (sampled, after, strayFront) = try ActionCheck.run(targetPID: t.app.processIdentifier, background: false,
         validate: {
           try guardOpen(); try self.latch.check(id); try self.ax.verify(t)
           if let entry { guard Self.near(rect(entry.handle) ?? .zero, entry.frame) else { throw Refusal("moved") } }
@@ -664,13 +1216,61 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         },
         prepare: {
           try guardOpen()
-          if case .replace = act, let entry { try self.focusField(entry.handle, window: t) }
+          if case .replace = act, let entry {
+            // Read before `focusField` holds it to the approved field, so this is what was approved.
+            destination = self.fieldKind(entry.handle).flatMap { $0.agrees(entry.exact) ? (entry.handle, $0) : nil }
+            try self.focusField(entry.handle, approved: entry.exact, window: t)
+          }
           if case .typeText(let ref, _) = act {
             keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
-              mode: delivery, goingOut: { try goingOut(delivery) })
+              mode: delivery, goingOut: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
+          }
+          if case .typeTextAt = act {
+            keyTarget = try self.prepareTyping(entry: entry, point: point, window: t, input: input, id: id,
+              mode: delivery, goingOut: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
+          }
+          switch act {
+          case .scroll, .scrollAt:
+            if containerScroll, let entry { wheelOwner = entry.handle }
+            else {
+              let hit = self.hitElement(point, pid: pid)
+              wheelOwner = Self.scrollOwner(from: hit, roles: Self.wheelOwnerRoles, role: role, parent: parent)
+              if let owner = wheelOwner {
+                let chain = Self.wheelChain(from: hit, to: owner, parent: parent, same: { CFEqual($0, $1) })
+                wheelPath = chain.map { ($0, role($0) ?? "") }
+                // An editor already under the pointer, below the owner, scrolls itself and would take the wheel first;
+                // every role on the way must read, since each must still read the same at every wheel event.
+                guard !wheelPath.isEmpty, !wheelPath.contains(where: { $0.1.isEmpty }), !wheelPath.dropLast().contains(where: {
+                  ["AXTextArea", "AXSecureTextField"].contains($0.1) })
+                else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+              }
+            }
+            guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+            let ownerRead = Self.liveRead(owner)
+            guard ownerRead.readable else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+            guard ownerRead.exact.enabled != false else { throw LiveNotDelivered(code: "disabled") }
+            // A named list is bound as it was approved, never as it reads after the look.
+            if containerScroll { guard Self.ownerHolds(entry?.exact, now: ownerRead.exact) else { throw LiveNotDelivered(code: "target_changed") } }
+            wheelOwnerRole = ownerRead.exact.role
+            wheelOwnerExact = ownerRead.exact
+            // A named list, table or outline: the area the view recorded it in, bound whether or not it has a bar the
+            // proof can read, never the one it sits in after the look.
+            if ownerRead.exact.role != "AXScrollArea" {
+              guard containerScroll, let entry, entry.recognized == nil else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+              wheelArea = try Self.bindArea(recorded: entry.area, owner: owner, top: t.window, role: role, parent: parent,
+                read: { Self.liveRead($0).exact }, same: { CFEqual($0, $1) })
+            }
+            guard wheelBound() else { throw LiveNotDelivered(code: "target_changed") }
+            if let direction = scrollDirection { scrollBar = self.scrollBar(owner, direction: direction) }
+          default: break
           }
         },
-        observe: { self.thumbnailView(t, id: id) },
+        observe: {
+          var view = self.thumbnailView(t, id: id)
+          if let entry { view.targetState = Self.liveState(entry.handle) }
+          if scrollBar != nil { view.targetScroll = boundPosition() }
+          return view
+        },
         act: {
           acting = true
           watch = AXChangeWatch(pid: t.app.processIdentifier)
@@ -680,41 +1280,187 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
           #endif
           switch act {
-          case .click:
+          case .click, .clickAt:
             do {
               try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
-                beforePost: { try goingOut(delivery) })
+                beforePost: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
-          case .scroll(_, let direction, let steps):
+          case .scroll(_, let direction, let steps), .scrollAt(_, let direction, let steps):
+            // `Input.scroll` calls this before the pointer moves, then before each wheel event. The bound bar is read
+            // once in the second call, after the move and its pause and before the first wheel event's last checks:
+            // that is the scroll's only baseline (primitive review of 9c8bb0f3: a bar that moved on the pointer's move
+            // alone, with every wheel event doing nothing, verified the scroll).
+            var calls = 0
             do {
               try input.scroll(at: point, direction: direction, amount: steps, target: t, id: id, mode: delivery,
-                beforePost: { try goingOut(delivery) })
+                beforePost: {
+                  calls += 1
+                  if calls == 2, scrollBar != nil { wheelBase = boundPosition() }
+                  try goingPress(delivery, at: point, aim: aimWheel, hold: aimWheel)
+                })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
           case .replace(_, let text):
-            guard let entry else { throw LiveNotDelivered(code: "stale") }
-            try self.replace(text, field: entry.handle, window: t, id: id, input: input, guardOpen: guardOpen,
-              goingOut: { try goingOut(delivery) })
-          case .typeText(_, let text):
-            try self.typeText(text, into: keyTarget, window: t, id: id, input: input, mode: delivery,
-              stillOpen: stillOpen, goingOut: goingOut)
+            guard let entry, let approved = entry.exact else { throw LiveNotDelivered(code: "stale") }
+            try self.replace(text, field: entry.handle, approved: approved, window: t, id: id, input: input,
+              guardOpen: guardOpen, goingOut: { try goingOut(delivery) })
+          case .typeText(_, let text), .typeTextAt(_, let text):
+            let typing = try self.typeText(text, into: keyTarget, named: entry,
+              observed: observed?.element, observedState: observed?.state, window: t, id: id,
+              input: input, mode: delivery, stillOpen: stillOpen, goingOut: goingOut)
+            typedInto = typing.field
+            if let field = typing.field, let kind = typing.kind { destination = (field, kind) }
+          case .pressKey(let keys) where LiveSession.isReturn(keys):
+            // A Return that names no field is bound like one that does, never looser (primitive review of c83f2a78).
+            // Right after an edit it is that edit's Return: the same checks as `pressKeyIn`. Otherwise only into the
+            // element that held focus when the screen was observed, still holding it, in this window, unprotected.
+            let front: () -> Bool = {
+              delivery == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+            }
+            switch edit {
+            case .unproven:
+              // The act before it typed or pressed a key, and where that went couldn't be proven: no Return follows
+              // it (primitive review of 9b2760b5: it went into whatever field held focus next).
+              throw LiveNotDelivered(code: "submit_unarmed")
+            case .record(let edit):
+              guard edit.windowID == t.windowID else { throw LiveNotDelivered(code: "submit_unarmed") }
+              try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+                try Self.returnMayGo(edit, value: { string(edit.field, kAXValueAttribute) },
+                  selection: { selectedRange(edit.field).map { [$0.location, $0.length] } }, stillOpen: stillOpen,
+                  focused: { focusedElement(t) }, frontmost: front, go: { try goingOut(delivery) }, same: { CFEqual($0, $1) },
+                  protected: { self.protectedElement($0) }, inWindow: { self.belongs($0, to: t.window) },
+                  kind: { self.fieldKind($0) })
+              })
+            case nil:
+              try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+                if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
+                  same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
+                  inWindow: { self.belongs($0, to: t.window) },
+                  unchanged: { self.focusUnchanged($0, observed?.state) }) { throw LiveNotDelivered(code: code) }
+                try goingOut(delivery)
+              })
+            }
           case .pressKey(let keys):
-            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: { try goingOut(delivery) })
+            // Any other key that names no field goes under the same binding as a plain Return: only into what held
+            // focus when the screen was observed, still holding it in this window, unprotected and reading as it did
+            // (primitive review of 0a262acf: a minus went to another field, a password field or an unknown focus).
+            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+              // Read before the check that holds it to what was observed, so this is what was approved.
+              let kind = observed?.element.flatMap { self.fieldKind($0) }.flatMap { $0.agrees(observed?.state?.exact) ? $0 : nil }
+              if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
+                same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
+                inWindow: { self.belongs($0, to: t.window) },
+                unchanged: { self.focusUnchanged($0, observed?.state) }) { throw LiveNotDelivered(code: code) }
+              if let field = observed?.element, let kind { destination = (field, kind) }
+              try goingOut(delivery)
+            })
+          case .pressKeyIn(_, let keys):
+            // Only into the field the previous act replaced: the same native element (a fresh view's ref is a new
+            // name, never proof of identity), in the same window, still holding exactly the typed text, and itself
+            // holding focus, unprotected, with the app in front. Checked last before the key.
+            guard let entry else { throw LiveNotDelivered(code: "stale") }
+            guard case .record(let edit) = edit, Self.sameEdit(edit, field: entry.handle, windowID: t.windowID, same: { CFEqual($0, $1) })
+            else { throw LiveNotDelivered(code: "submit_unarmed") }
+            // Exactly that element must hold focus now: no wait for it to come back, and nothing inside it (review
+            // of e3d9064b: focus could leave and return during a 0.5 s wait while the draft changed underneath, and
+            // a focused child could take the key). The text is read again last, right before the key's own checks.
+            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+              try Self.returnMayGo(edit, value: { string(edit.field, kAXValueAttribute) },
+                selection: { selectedRange(edit.field).map { [$0.location, $0.length] } }, stillOpen: stillOpen,
+                focused: { focusedElement(t) },
+                frontmost: { delivery == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier },
+                go: { try goingOut(delivery) }, same: { CFEqual($0, $1) },
+                protected: { Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") },
+                inWindow: { self.belongs($0, to: t.window) }, kind: { self.fieldKind($0) })
+            })
           }
         },
+        // The instant the input really goes out: the last check, then one clock read. A frame
+        // captured before this cannot be the action's effect (review of 9c8bb0f3). `sent` is put
+        // back so `act` still marks delivery itself and a refusal before the post stays a refusal.
+        dispatch: {
+          try goingOut(delivery)
+          sent = false
+          return ProcessInfo.processInfo.systemUptime
+        },
+        // The instant the first event really went, recorded by `goingOut` inside `act`.
+        dispatched: { dispatchedAt },
         wait: { seconds in if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } },
         now: { ProcessInfo.processInfo.systemUptime },
         // Stream-backed reference and after-samples when the bound stream is delivering; otherwise
         // (nil) the one-shot behaviour is unchanged.
         envelope: captureStarted ? { self.capture?.envelopeSnapshot() } : nil,
-        streamAfter: captureStarted ? { time in self.capture?.latestFrame(after: time) } : nil)
-      return ActionCheck.changed(before, after)
+        streamAfter: captureStarted ? { time in self.capture?.latestFrame(after: time) } : nil,
+        settled: expected.map { text in { ActionCheck.typedExactly($0, $1, typed: text) } })
+      // A click's effect is judged from the control as it read at mouse-down (`pressState`), never from before the
+      // pointer moved and hovered (primitive review of the ab9f59fb candidate). No mouse-down read, no baseline.
+      var before = sampled
+      if Self.effectKind(act) == .click { before.targetState = pressState }
+      if Self.effectKind(act) == .scroll { before.targetScroll = wheelBase }
+      // Only the act's own effect verifies it; an unrelated change or another app in front never does.
+      let verdict = ActionCheck.confirmed(Self.effectKind(act), before: before, after: after, strayFront: strayFront,
+        typed: expected)
+      if case .replace(_, let text) = act, let entry {
+        // The replacement settled with the caret right after the text (`ApexDriver.replace`).
+        lastEdit = record(entry.handle, was: destination, windowID: t.windowID, text: text, selection: [text.utf16.count, 0])
+      } else if LiveSession.armable(act) || act.isTyping {
+        // Typing or a key: a Return right after it goes only into the field this act was verified in, in the bound
+        // window, while it still holds exactly the text the verifying sample saw there. That text is the sample's own,
+        // never read again (primitive review of the 9b2760b5 candidate: a draft that replaced it a moment later was
+        // recorded instead), and it is exactly the expected edit: the typed text, or the one character a key types.
+        // A key whose edit can't be predicted (Backspace, Tab, a combo) proves no destination (primitive review of
+        // 0a262acf), so no Return follows it.
+        let field = typedInto ?? focusedElement(t)
+        if verdict == true, let expected, ActionCheck.typedExactly(before, after, typed: expected),
+          after.windowID == t.windowID, let text = after.focusedText, let field,
+          Int(bitPattern: UInt(CFHash(field))) == after.focusedElement, self.belongs(field, to: t.window) {
+          lastEdit = record(field, was: destination, windowID: t.windowID, text: text, selection: after.selection)
+        } else {
+          lastEdit = .unproven
+        }
+      } else if Self.effectKind(act) == .click {
+        // A click is never a Return's destination (primitive review of 9c8bb0f3). Its proof is a change in the clicked
+        // control's own attributes, and a field whose label, role or state changed is not known to be the field that
+        // was approved: the one proof that the click worked is the one that it is unsafe to submit into.
+        lastEdit = .unproven
+      }
+      return verdict
     } catch {
+      if LiveSession.armable(act) || act.isTyping || Self.effectKind(act) == .click { lastEdit = .unproven }
       throw Self.settled(error, sent: sent, acting: acting)
     }
+  }
+
+  /// The scroll area a scroll's proof reads, its axis and that axis's scroll bar, bound once before the first sample.
+  struct ScrollBar {
+    let owner: AXUIElement
+    let area: AXUIElement
+    let attribute: String
+    let bar: AXUIElement
+    let forward: Bool
+  }
+
+  /// The scroll area at or above `owner` and its scroll bar on the axis of `direction`, or nil if there is none: the
+  /// scroll is then not checked.
+  private func scrollBar(_ owner: AXUIElement, direction: String) -> ScrollBar? {
+    guard let area = Self.scrollOwner(from: owner, roles: Self.wheelOwnerRoles, role: { string($0, kAXRoleAttribute) },
+      parent: { element($0, kAXParentAttribute) }) else { return nil }
+    let attribute = direction == "up" || direction == "down" ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
+    guard let bar = element(area, attribute) else { return nil }
+    return ScrollBar(owner: owner, area: area, attribute: attribute, bar: bar, forward: direction == "down" || direction == "right")
+  }
+
+  /// Where the bound scroll bar stands, signed so that the scroll's direction is larger. Only while the owner still sits
+  /// in the same area and that area's bar on the same axis is still the same bar; anything else reads nil (no proof).
+  private func scrollPosition(_ b: ScrollBar) -> Double? {
+    guard let area = Self.scrollOwner(from: b.owner, roles: Self.wheelOwnerRoles, role: { string($0, kAXRoleAttribute) },
+      parent: { element($0, kAXParentAttribute) }), CFEqual(area, b.area),
+      let bar = element(area, b.attribute), CFEqual(bar, b.bar),
+      let value = (attr(bar, kAXValueAttribute) as? NSNumber)?.doubleValue, value.isFinite else { return nil }
+    return b.forward ? value : -value
   }
 
   /// What an error thrown while delivering means for the receipt. Once a click, wheel event, key or text write may
@@ -749,6 +1495,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let role = string(entry.handle, kAXRoleAttribute) ?? ""
     let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
     guard !Policy.protectedRole(role, subrole) else { throw Refusal("protected_field") }
+    // An editable destination is proven before anything is focused or clicked (primitive review of 0a262acf: typing
+    // aimed at a button or a link clicked it first). A named element must itself take text; a word or a pixel must sit
+    // in something that does, with no other control (a button, a link) between it and that field.
+    guard Self.typingSpot(entry.handle, named: entry.recognized == nil, role: { string($0, kAXRoleAttribute) },
+      parent: { element($0, kAXParentAttribute) }, editable: { self.editable($0) })
+    else { throw Refusal("not_a_text_field") }
     if entry.recognized == nil {
       var settable: DarwinBoolean = false
       if AXUIElementIsAttributeSettable(entry.handle, kAXFocusedAttribute as CFString, &settable) == .success, settable.boolValue,
@@ -759,10 +1511,29 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: mode, beforePost: goingOut)
     Thread.sleep(forTimeInterval: 0.1)
     guard let focused = focusedElement(t) else { throw Refusal("not_a_text_field") }
-    let named = entry.recognized == nil && within(focused, entry.handle)
-    guard named || Self.clickedInto(point, focused: rect(focused), editable: editable(focused),
-      inWindow: belongs(focused, to: t.window)) else { throw Refusal("not_a_text_field") }
+    // The field that took focus is the one aimed at (primitive review of 9b2760b5: another field took the click).
+    // A named element: focus is it or inside it. A word or pixel: an editable field of this window holding the
+    // point, that is the element under the point or contains it, or sits inside it.
+    let onTarget = entry.recognized == nil ? within(focused, entry.handle)
+      : (within(focused, entry.handle) || within(entry.handle, focused))
+        && Self.clickedInto(point, focused: rect(focused), editable: editable(focused), inWindow: belongs(focused, to: t.window))
+    guard onTarget else { throw Refusal("not_a_text_field") }
     return .field(focused)
+  }
+
+  /// Where typing may be aimed. A named element (`named`) must itself be editable. A word read off the frame or a
+  /// pixel is backed by whatever is under it: walking up from there, an editable element must come before any other
+  /// control, and every role on the way must be readable.
+  static func typingSpot<E>(_ e: E, named: Bool, role: (E) -> String?, parent: (E) -> E?, editable: (E) -> Bool) -> Bool {
+    if named { return editable(e) }
+    var current: E? = e
+    for _ in 0..<16 {
+      guard let node = current, let r = role(node), !r.isEmpty else { return false }
+      if editable(node) { return true }
+      if LiveObservationBuilder.actionableRoles.contains(r) || r == "AXSecureTextField" { return false }
+      current = parent(node)
+    }
+    return false
   }
 
   /// `e` is `container`, or sits inside it.
@@ -776,21 +1547,125 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     return false
   }
 
+  /// What a Return right after an act may rely on: the field that act changed and what it left there, or nothing
+  /// proven (a Return refuses).
+  enum PriorEdit<Element> {
+    case record(SubmitRecord<Element>)
+    case unproven
+  }
+
+  /// A verified replacement the Host's Return may follow (`pressKeyIn`).
+  /// `kind` is what the field was when the edit was proven: a Return goes only while it still is (primitive review of
+  /// the 0a262acf candidate: the same element, window and text, now a button or disabled, still took the Return).
+  /// `selection` is the caret the edit was proven with: a Return goes only while it is still there (primitive review of
+  /// the ab9f59fb candidate: a select-all after the edit still took the Return).
+  struct SubmitRecord<Element> {
+    let field: Element
+    let windowID: CGWindowID
+    let text: String
+    let kind: FieldKind
+    let selection: [Int]
+  }
+
+  /// A field's role, subrole, enabled state (nil when it can't be read) and whether it takes text.
+  /// `title` and `description` whole: a relabelled field is not known to be the same destination (primitive review of
+  /// the ab9f59fb candidate: "To Amber" became "To Blue" after the edit and the Return still went).
+  struct FieldKind: Equatable {
+    let role: String
+    let subrole: String
+    let enabled: Bool?
+    let editable: Bool
+    var title: String? = nil
+    var description: String? = nil
+    /// A Return may rely on it: it takes text and isn't disabled.
+    var takesReturn: Bool { editable && enabled != false && !role.isEmpty }
+    /// It reads as `approved` did when the screen was observed: role, subrole, whole title and description, and the
+    /// enabled state as read. A baseline read after approval is never one of its own (primitive review of the 011479e5
+    /// candidate: the description changed after the look and before the act, and that new one became the baseline).
+    func agrees(_ approved: LiveExact?) -> Bool {
+      guard let approved else { return false }
+      return role == approved.role && subrole == approved.subrole && enabled == approved.enabled
+        && title.map { Array($0.utf16) } == approved.title && description.map { Array($0.utf16) } == approved.description
+    }
+  }
+
+  /// `e`'s kind now, or nil if its role can't be read.
+  private func fieldKind(_ e: AXUIElement) -> FieldKind? {
+    guard let role = string(e, kAXRoleAttribute), !role.isEmpty else { return nil }
+    return FieldKind(role: role, subrole: string(e, kAXSubroleAttribute) ?? "", enabled: attr(e, kAXEnabledAttribute) as? Bool,
+      editable: editable(e), title: string(e, kAXTitleAttribute), description: string(e, kAXDescriptionAttribute))
+  }
+
+  /// A record of a proven edit in `e`, or `.unproven` when the caret the edit left is unknown, or `e` is not exactly the
+  /// field the act went into reading exactly as it did before (`was`, `Self.keptKind`).
+  private func record(_ e: AXUIElement, was: (element: AXUIElement, kind: FieldKind)?, windowID: CGWindowID, text: String,
+    selection: [Int]?) -> PriorEdit<AXUIElement> {
+    guard let was, CFEqual(was.element, e), let kind = Self.keptKind(was.kind, now: fieldKind(e)),
+      let selection, selection.count == 2 else { return .unproven }
+    return .record(SubmitRecord(field: e, windowID: windowID, text: text, kind: kind, selection: selection))
+  }
+
+  /// The baseline a Return may rely on: the field's kind from before the act (`before`), and only while it reads the
+  /// same now: role, subrole, whole title and description, enabled state as read, still taking text. A field
+  /// relabelled, retitled or changed during the act never becomes the baseline (primitive review of 9c8bb0f3).
+  static func keptKind(_ before: FieldKind, now: FieldKind?) -> FieldKind? {
+    guard before.takesReturn, let now, now == before else { return nil }
+    return before
+  }
+
+  /// The Return's field is the one just edited: the same native element in the same window.
+  static func sameEdit<E>(_ edit: SubmitRecord<E>, field: E, windowID: CGWindowID, same: (E, E) -> Bool) -> Bool {
+    edit.windowID == windowID && same(edit.field, field)
+  }
+
+  /// Right before the Host's Return (`pressKeyIn`): the edited element itself holds focus now (not something inside
+  /// it, and no waiting for focus to come back), unprotected, its app in front, nothing stopped; then it still holds
+  /// exactly the typed text; then focus is read again (still that element, unprotected); and `go` (the key's own
+  /// final check: Stop, takeover, app in front) runs last.
+  /// The field must also still sit in the bound window (`inWindow`, primitive review of the 9b2760b5 candidate: the
+  /// app's focused window can be another one of its windows).
+  /// It must still be the kind of field it was when the edit was proven (`kind`: role, subrole, enabled, taking text).
+  /// The caret must still be where the edit left it (`selection`).
+  static func returnMayGo<E>(_ edit: SubmitRecord<E>, value: () -> String?, selection: () -> [Int]?,
+    stillOpen: () throws -> Void, focused: () -> E?, frontmost: () -> Bool, go: () throws -> Void, same: (E, E) -> Bool,
+    protected: (E) -> Bool, inWindow: (E) -> Bool, kind: (E) -> FieldKind?) throws {
+    _ = try awaitKeys(.field(edit.field), wait: 0, stillOpen: stillOpen, focused: focused, frontmost: frontmost,
+      go: { _ in
+        guard stillTyped(value(), edit.text), selection() == edit.selection else {
+          throw LiveNotDelivered(code: "field_value_changed")
+        }
+        // The value read can take up to 100 ms, and focus can move inside the app meanwhile (to a password field,
+        // say) while the old element still answers with the typed text (review of ca416569). Focus is read again
+        // after it: the same element, unprotected, and the same element once more after the role reads. Separate
+        // AX calls can't be atomic; this narrows the gap to the key's own last check.
+        guard let now = focused(), same(now, edit.field), !protected(now), inWindow(now) else {
+          throw LiveNotDelivered(code: "field_focus_changed")
+        }
+        guard edit.kind.takesReturn, kind(now) == edit.kind else { throw LiveNotDelivered(code: "field_changed") }
+        guard let again = focused(), same(again, edit.field) else { throw LiveNotDelivered(code: "field_focus_changed") }
+        try go()
+      }, same: same, within: { _, _ in false }, protected: protected, now: { 0 }, sleep: { _ in })
+  }
+
+  /// The edited field still holds exactly the typed text, compared UTF-16 unit by unit (as `ApexDriver.State.matches`).
+  static func stillTyped(_ value: String?, _ typed: String) -> Bool {
+    guard let value else { return false }
+    return value.utf16.elementsEqual(typed.utf16)
+  }
+
   /// Where a type_text's keys must land, fixed before the first key (review of a40dba3c).
   enum KeyTarget<Element> {
     /// The named element took AXFocused: focus on it or anything inside it. The first key pins the exact element.
     case named(Element)
-    /// Focus went in with a click and was checked: this element exactly.
+    /// This element exactly: the field a click put focus in, or with no field named, the one that held focus when
+    /// the screen was observed.
     case field(Element)
-    /// No field named: whatever held focus when typing began (nil when the app doesn't say).
-    case cursor(Element?)
 
-    /// The element the keys were checked against; nil until a named element's focus is seen, or if the app doesn't say.
+    /// The element the keys were checked against; nil until a named element's focus is seen.
     var element: Element? {
       switch self {
       case .named: return nil
       case .field(let e): return e
-      case .cursor(let e): return e
       }
     }
   }
@@ -810,12 +1685,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     case .field(let e):
       guard let focused, same(focused, e) else { return nil }
       return target
-    case .cursor(let e):
-      switch (focused, e) {
-      case (nil, nil): return target
-      case (let f?, let c?) where same(f, c): return target
-      default: return nil
-      }
     }
   }
 
@@ -825,15 +1694,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// take a busy app's whole AX timeout (review of 5a770b59): what the reads approved is used only if nothing stopped
   /// and no other app came forward in the meantime. Throws `field_focus_changed` if focus never comes right.
   static func awaitKeys<E>(_ target: KeyTarget<E>, wait: Double, stillOpen: () throws -> Void, focused: () -> E?,
-    frontmost: () -> Bool, go: () throws -> Void, same: (E, E) -> Bool, within: (E, E) -> Bool, protected: (E) -> Bool,
+    frontmost: () -> Bool, go: (E) throws -> Void, same: (E, E) -> Bool, within: (E, E) -> Bool, protected: (E) -> Bool,
     now: () -> Double, sleep: (Double) -> Void) throws -> KeyTarget<E> {
     let deadline = now() + wait
     while true {
       try stillOpen()
       let focus = focused()
+      // Focus is read again after keysMayGo's role and front reads and must not have moved (primitive review of the
+      // 9b2760b5 candidate: it moved to a password field during them and the batch went there). Unknown focus never
+      // takes keys.
       if let next = keysMayGo(to: target, focused: focus, frontmost: frontmost(), same: same, within: within,
-        protected: protected) {
-        try go()
+        protected: protected), let first = focus, let again = focused(), same(again, first) {
+        try go(first)
         return next
       }
       guard now() < deadline else { throw LiveNotDelivered(code: "field_focus_changed") }
@@ -843,13 +1715,33 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// `awaitKeys` against the live app. Before the first key it allows 0.5 s, since a named element's AXFocused can
   /// land a moment later (Chromium moves focus asynchronously); later, 0.2 s for a busy app's slow answer.
+  /// Every batch: the focused element must take text (primitive review of 0a262acf: keys went on into a button that
+  /// held focus). `batch` runs before every batch (`first` for the first), on the element focus was pinned to, after
+  /// the focus reads and before the key's last check: what was approved before the first, what the batches so far
+  /// left there before the others (primitive review of the ab9f59fb candidate). Its reads are slow, so focus is read
+  /// once more after it and must still be that element, taking text and unprotected (primitive review of the 0a262acf
+  /// candidate: focus moved to a password field during the drift's selection read and the first batch followed it).
   private func checkKeys(_ target: KeyTarget<AXUIElement>, window t: WindowTarget, mode: DeliveryMode, first: Bool,
+    batch: (AXUIElement, Bool) throws -> Void = { _, _ in },
     stillOpen: () throws -> Void, goingOut: (DeliveryMode) throws -> Void) throws -> KeyTarget<AXUIElement> {
-    try Self.awaitKeys(target, wait: first ? 0.5 : 0.2, stillOpen: stillOpen, focused: { focusedElement(t) },
+    let refuses: (AXUIElement) -> Bool = {
+      Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") || !self.editable($0)
+    }
+    return try Self.awaitKeys(target, wait: first ? 0.5 : 0.2, stillOpen: stillOpen, focused: { focusedElement(t) },
       frontmost: { mode == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier },
-      go: { try goingOut(mode) }, same: { CFEqual($0, $1) }, within: within,
-      protected: { Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") },
+      go: { pinned in
+        try batch(pinned, first)
+        try Self.pinnedAfter(pinned, focused: { self.focusedElement(t) }, same: { CFEqual($0, $1) }, refuses: refuses)
+        try goingOut(mode)
+      }, same: { CFEqual($0, $1) }, within: within, protected: refuses,
       now: { ProcessInfo.processInfo.systemUptime }, sleep: { Thread.sleep(forTimeInterval: $0) })
+  }
+
+  /// After slow reads, before keys: focus is still exactly `pinned`, which still takes text and isn't protected, and
+  /// focus is read once more after those role reads.
+  static func pinnedAfter<E>(_ pinned: E, focused: () -> E?, same: (E, E) -> Bool, refuses: (E) -> Bool) throws {
+    guard let now = focused(), same(now, pinned), !refuses(now), let again = focused(), same(again, pinned)
+    else { throw LiveNotDelivered(code: "field_focus_changed") }
   }
 
   /// After a click on a word read off the frame: focus went into the field under the click. The focused element
@@ -874,32 +1766,87 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// UCU's own typing (Unicode key events to the target app; a newline is Return, a tab is Tab).
   /// Text is never replaced. Only if no event was posted and the keyboard route is unavailable does a
   /// text area take the text through AXSelectedText at the caret.
-  private func typeText(_ text: String, into prepared: KeyTarget<AXUIElement>?, window t: WindowTarget, id: String,
-    input: Input, mode: DeliveryMode, stillOpen: () throws -> Void, goingOut: (DeliveryMode) throws -> Void) throws {
+  /// With no field named, the keys go only into `observed`, the element that held focus when the screen was observed,
+  /// and only while it sits in the bound window (primitive review of the 9b2760b5 candidate: focus moved to another
+  /// field, or another window of the app, after approval and the keys followed it). Returns the element the keys
+  /// were checked against.
+  /// Before the first key, nothing may have changed the destination since it was approved (primitive review of
+  /// 0a262acf: an empty editor gained another draft after approval, and the typing was appended to it). With no field
+  /// named, the observed focus must still read as it did when observed (role, label, value, enabled, selection). A
+  /// named element that itself holds focus must still read as approved.
+  private func typeText(_ text: String, into prepared: KeyTarget<AXUIElement>?, named: LiveEntry<AXUIElement>?,
+    observed: AXUIElement?, observedState: FocusState?,
+    window t: WindowTarget, id: String, input: Input, mode: DeliveryMode, stillOpen: () throws -> Void,
+    goingOut: (DeliveryMode) throws -> Void) throws -> (field: AXUIElement?, kind: FieldKind?) {
     let focused = focusedElement(t)
     if let focused {
       let role = string(focused, kAXRoleAttribute) ?? "", subrole = string(focused, kAXSubroleAttribute) ?? ""
       guard !Policy.protectedRole(role, subrole) else { throw LiveNotDelivered(code: "protected_field") }
     }
-    var keys = prepared ?? .cursor(focused)
+    var keys: KeyTarget<AXUIElement>
+    if let prepared { keys = prepared } else {
+      guard let observed else { throw LiveNotDelivered(code: "focus_unknown") }
+      guard belongs(observed, to: t.window) else { throw LiveNotDelivered(code: "field_focus_changed") }
+      keys = .field(observed)
+    }
+    // The field as the first batch found it, and the units sent since.
+    var base: BatchState?
+    var sent = [UInt16]()
+    // The field as it read before the first batch's checks: a Return after the typing relies on nothing else.
+    var kind: FieldKind?
+    let batch: (AXUIElement, Bool) throws -> Void = { focus, first in
+      if first {
+        // Only a field with an approved reading may become a Return's baseline: the observed focus, or the named field
+        // itself holding focus. Anything else typed into (a word, a pixel, a field inside the named one) never arms one.
+        let approved = prepared == nil ? observedState?.exact
+          : named.flatMap { $0.recognized == nil && CFEqual(focus, $0.handle) ? $0.exact : nil }
+        kind = self.fieldKind(focus).flatMap { $0.agrees(approved) ? $0 : nil }
+      }
+      if first, prepared == nil {
+        guard let observed, CFEqual(focus, observed), self.focusUnchanged(focus, observedState)
+        else { throw LiveNotDelivered(code: "field_value_changed") }
+      } else if first, let named, named.recognized == nil, CFEqual(focus, named.handle) {
+        // Exactly as projected: the whole label and value and the enabled state as read (primitive review of the
+        // 0a262acf candidate and of the ab9f59fb candidate).
+        let live = Self.liveRead(focus)
+        guard live.readable, named.exact?.value != nil, Self.exactHolds(named.exact, live.exact)
+        else { throw LiveNotDelivered(code: "field_value_changed") }
+      }
+      guard let now = self.batchState(focus) else { throw LiveNotDelivered(code: "field_value_changed") }
+      if let base {
+        guard Self.batchHolds(base, now, sent: sent) else { throw LiveNotDelivered(code: "field_value_changed") }
+      } else {
+        guard LiveExact.enabledHolds(nil, now.exact.enabled) else { throw LiveNotDelivered(code: "field_value_changed") }
+        base = now
+      }
+    }
     var attempted = 0
     do {
-      try input.type(text, target: t, id: id, mode: mode, beforePost: {
-        keys = try self.checkKeys(keys, window: t, mode: mode, first: attempted == 0, stillOpen: stillOpen, goingOut: goingOut)
+      try input.type(text, target: t, id: id, mode: mode, beforePost: { pending in
+        // A key is its own step, never part of typed text.
+        guard !pending.contains(10), !pending.contains(9), !pending.contains(13) else {
+          throw LiveNotDelivered(code: "invalid_arguments")
+        }
+        keys = try self.checkKeys(keys, window: t, mode: mode, first: attempted == 0, batch: batch, stillOpen: stillOpen,
+          goingOut: goingOut)
         attempted += 1
+        sent += pending
       })
     } catch let e as Refusal where attempted == 0 && Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
       // No key was sent. Fall back to the caret of a text area, which is an insert, not a replace, and only into
       // the element the keys were fixed to. No key goes out, so the app need not be in front; Stop and a takeover
       // are still checked last, right before the write.
-      let checked = try checkKeys(keys, window: t, mode: .background, first: true, stillOpen: stillOpen, goingOut: { _ in })
+      let checked = try checkKeys(keys, window: t, mode: .background, first: true, batch: batch, stillOpen: stillOpen,
+        goingOut: { _ in })
       guard let field = checked.element, ActionCheck.textRoles.contains(string(field, kAXRoleAttribute) ?? ""),
         selectedTextSettable(field)
       else { throw LiveNotDelivered(code: Self.shortCode(e)) }
       try goingOut(.background)
       guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success
       else { throw LiveNotDelivered(code: "selected_text_failed") }
+      return (field, kind)
     }
+    return (keys.element, kind)
   }
 
   private func selectedTextSettable(_ field: AXUIElement) -> Bool {
@@ -918,27 +1865,45 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   // MARK: replace_field (foreground)
 
-  private func focusField(_ field: AXUIElement, window t: WindowTarget) throws {
+  /// The field must read exactly as approved (`approved`: whole label and value, enabled state as read) before it is
+  /// focused and again once focus lands, and only that approved text is selected (primitive review of the ab9f59fb
+  /// candidate: a draft whose end or line break changed, or one the app restored when focus landed, was selected and
+  /// replaced as if it were the approved one, and a field that turned secure on focus was typed into).
+  private func focusField(_ field: AXUIElement, approved: LiveExact?, window t: WindowTarget) throws {
     let role = string(field, kAXRoleAttribute) ?? ""
     guard ActionCheck.textRoles.contains(role) else { throw Refusal("not_a_text_field") }
-    guard attr(field, kAXEnabledAttribute) as? Bool != false else { throw Refusal("disabled") }
+    guard let approved, approved.value != nil else { throw Refusal("field_not_readable") }
+    guard fieldHolds(field, approved, value: true) else { throw Refusal("field_changed") }
     var settable: DarwinBoolean = false
     guard AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue
     else { throw Refusal("field_not_editable") }
     let result = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     guard result == .success else { throw Refusal("field_focus_failed") }
-    guard let original = string(field, kAXValueAttribute) else { throw Refusal("field_not_readable") }
+    guard fieldHolds(field, approved, value: true), let original = string(field, kAXValueAttribute),
+      Array(original.utf16) == approved.value else { throw Refusal("field_changed") }
     var range = CFRange(location: 0, length: original.utf16.count)
     guard let selection = AXValueCreate(.cfRange, &range),
       AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, selection) == .success
     else { throw Refusal("selection_failed") }
   }
 
-  private func replace(_ text: String, field: AXUIElement, window t: WindowTarget, id: String, input: Input,
-    guardOpen: () throws -> Void, goingOut: () throws -> Void) throws {
+  /// `field` reads as `approved` apart from its value (or, with `value`, exactly): the same role, subrole, whole label
+  /// and enabled state as read, never disabled, not secure or protected, and still taking text.
+  private func fieldHolds(_ field: AXUIElement, _ approved: LiveExact, value: Bool) -> Bool {
+    let live = Self.liveRead(field)
+    guard live.readable, !live.secure, !Policy.protectedRole(live.rawRole, live.subrole), editable(field) else { return false }
+    return value ? Self.exactHolds(approved, live.exact)
+      : live.exact.sameKind(approved) && LiveExact.enabledHolds(approved.enabled, live.exact.enabled)
+  }
+
+  private func replace(_ text: String, field: AXUIElement, approved: LiveExact, window t: WindowTarget, id: String,
+    input: Input, guardOpen: () throws -> Void, goingOut: () throws -> Void) throws {
     // Second, independent check of the text (the helper's own ApexDriver rules); no Return is ever sent.
     let driver = try ApexDriver(["snapshot": "live", "element": 1, "text": text])
-    guard let original = string(field, kAXValueAttribute) else { throw Refusal("field_not_readable") }
+    // The text being replaced is the approved one, never whatever the field holds now (primitive review of the
+    // ab9f59fb candidate); `ApexDriver.replace` checks it is still there, wholly selected, before the first batch.
+    guard let original = string(field, kAXValueAttribute), let want = approved.value, Array(original.utf16) == want
+    else { throw Refusal("field_changed") }
     let root = AXUIElementCreateApplication(t.app.processIdentifier)
     func inspect() throws -> ApexDriver.State {
       try guardOpen(); try self.latch.check(id)
@@ -950,6 +1915,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       _ = try driver.replace(original: original, inspect: inspect, post: { key, expected in
         guard case .text(let units) = key else { throw Refusal("return_not_allowed") }
         try expected.validateDispatch(inspect())
+        // Every batch: still the approved kind of field, taking text, enabled, not secure or protected.
+        guard self.fieldHolds(field, approved, value: false) else { throw Refusal("field_changed") }
         guard same(element(root, kAXFocusedUIElementAttribute), field),
           NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
         else { throw Refusal("field_focus_changed") }

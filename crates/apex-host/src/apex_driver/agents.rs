@@ -429,6 +429,7 @@ mod tests {
             level: "supervised".into(),
             base_url: "https://api.venice.ai/api/v1".into(),
             verified_at: 100,
+            vision: false,
         };
 
         let (agents, targets) = load_driver_agents(
@@ -512,6 +513,7 @@ mod tests {
             level: "supervised".into(),
             base_url: "https://api.venice.ai/api/v1".into(),
             verified_at: 100,
+            vision: false,
         };
 
         let (agents, targets) = load_driver_agents(&[padded.clone()], &[qual], |k| k == "VENICE_API_KEY");

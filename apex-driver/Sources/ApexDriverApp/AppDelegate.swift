@@ -561,7 +561,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         } else {
             let list = NSMenu(title: "Model")
             for profile in controller.profiles {
-                let item = list.addItem(withTitle: profile.name, action: #selector(chooseModel(_:)), keyEquivalent: "")
+                let item = list.addItem(withTitle: profile.name, action: controller.canChooseProfile ? #selector(chooseModel(_:)) : nil,
+                                        keyEquivalent: "")
                 item.target = self
                 item.representedObject = profile.id
                 item.state = controller.selectedProfile == profile.id ? .on : .off

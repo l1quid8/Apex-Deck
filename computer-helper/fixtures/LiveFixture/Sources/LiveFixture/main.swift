@@ -44,6 +44,20 @@ final class DrawnWords: NSView {
   }
 }
 
+/// A target drawn only as pixels: no words, no accessibility element. ApexDriver can reach it only by a screenshot
+/// pixel (docs/apexdriver/click-anywhere.md). Turns blue once the file after `--swap-pixels-when` exists (the
+/// pixels changed under an unchanged window) and reports a click as a `pixel_click` truth line.
+final class PixelTarget: NSView {
+  var swapped = false
+  override func isAccessibilityElement() -> Bool { false }
+  override func draw(_ r: NSRect) {
+    (swapped ? NSColor(calibratedRed: 0, green: 0.35, blue: 1, alpha: 1)
+             : NSColor(calibratedRed: 1, green: 0.55, blue: 0, alpha: 1)).setFill()
+    NSBezierPath(ovalIn: bounds.insetBy(dx: 2, dy: 2)).fill()
+  }
+  override func mouseDown(with event: NSEvent) { truth.emit("pixel_click") }
+}
+
 final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
   let rows: [String]
   let rowTable = NSTableView()
@@ -51,6 +65,7 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
   let note = NSTextField()
   private var noteObservation: NSKeyValueObservation?
   private var swapTimer: Timer?
+  private var pixelTimer: Timer?
   let size = SizeField()
   let slider = NSSlider(value: 0.5, minValue: 0, maxValue: 1, target: nil, action: nil)
   let status = NSTextField(wrappingLabelWithString: "")
@@ -201,6 +216,16 @@ final class Controller: NSObject, NSTableViewDataSource, NSTableViewDelegate, NS
       swapTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
         guard FileManager.default.fileExists(atPath: trigger) else { return }
         drawn.text = "Jazz Session 2"; drawn.needsDisplay = true; timer.invalidate()
+      }
+    }
+
+    let pixels = PixelTarget(frame: NSRect(x: 180, y: 322, width: 48, height: 48))
+    v.addSubview(pixels)
+    if let i = args.firstIndex(of: "--swap-pixels-when"), i + 1 < args.count {
+      let trigger = args[i + 1]
+      pixelTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
+        guard FileManager.default.fileExists(atPath: trigger) else { return }
+        pixels.swapped = true; pixels.needsDisplay = true; timer.invalidate()
       }
     }
 

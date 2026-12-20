@@ -9,7 +9,12 @@ pub(crate) struct Capabilities { pub decide: bool, pub supervised: bool, pub aut
 // deny_unknown_fields: a document with extra keys is malformed ⇒ all false.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct Doc { decide: bool, supervised: bool, #[serde(default)] autopilot: bool, voice_local: bool, voice_cloud: bool }
+struct Doc { decide: bool, supervised: bool, #[serde(default)] autopilot: bool, 
+    // The retired Venice-only screenshot switch. Still read (and ignored) so an older file is not
+    // "malformed"; never written back.
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)] venice_screenshots: Option<serde_json::Value>,
+    voice_local: bool, voice_cloud: bool }
 
 fn path(data: &Path) -> PathBuf { data.join("driver-capabilities.json") }
 
@@ -71,6 +76,23 @@ mod tests {
     use super::*;
 
     fn on(c: Capabilities) -> [bool; 4] { [c.decide, c.supervised, c.voice_local, c.voice_cloud] }
+
+    /// The old Venice-only switch is gone: a file that still carries it reads as before (not
+    /// malformed), the key grants nothing, and it is dropped on the next write.
+    #[test]
+    fn the_retired_screenshot_switch_is_ignored_and_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        crate::authority_file::write(&path(data),
+            br#"{"decide":true,"supervised":true,"autopilot":false,"venice_screenshots":[1,6,3],"voice_local":false,"voice_cloud":false}"#).unwrap();
+        let c = current(data);
+        assert!(c.decide && c.supervised);
+        assert!(!set(data, "venice_screenshots", true), "no such capability any more");
+        assert!(set(data, "voice_cloud", true));
+        let text = String::from_utf8(crate::authority_file::read(&path(data)).unwrap()).unwrap();
+        assert!(!text.contains("venice_screenshots"), "{text}");
+        assert!(current(data).voice_cloud);
+    }
 
     #[test]
     fn missing_is_all_false() {

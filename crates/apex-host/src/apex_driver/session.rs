@@ -237,6 +237,15 @@ impl Goal {
             return None;
         }
         let command = wrapped.unwrap_or(body).trim();
+        // A word of the person's own spelled like a quote's handle ("click V1 then … “Delete”") would read as that
+        // quote: refused before anything (review of c83f2a78).
+        let (clean, values) = super::protocol::extract_literals(command);
+        let handle_like = clean.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 1 && w.starts_with(['v', 'V']) && w[1..].chars().all(|c| c.is_ascii_digit()))
+            .count();
+        if handle_like != values.len() {
+            return None;
+        }
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
             if verb.eq_ignore_ascii_case("type") {
                 if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
@@ -290,6 +299,11 @@ impl Goal {
                 };
                 let value = value.trim_end();
                 if value.is_empty() || value.encode_utf16().count() > 4000 {
+                    return None;
+                }
+                // Unquoted text that names sending or a Return is instructions, not text: "type hello but do not
+                // submit and press Enter" never types "hello but do not submit" (review of c83f2a78).
+                if super::decision::dictation_sends(value) {
                     return None;
                 }
                 let text = if after.is_empty() { "Type v1".to_string() } else { format!("Type v1, then {after}") };
@@ -525,7 +539,7 @@ impl Goal {
         const PLACES: [&str; 4] = [" into ", " in ", " on ", " inside "];
         // The box's name ends where a next step starts: one of these, then one of `NEXT`.
         const JOINERS: [&str; 7] = [", and then ", " and then ", ", then ", " then ", ", and ", " and ", ", "];
-        const NEXT: [&str; 7] = ["press", "hit", "send", "submit", "click", "tap", "search"];
+        const NEXT: [&str; 8] = ["press", "hit", "send", "submit", "click", "tap", "search", "please"];
         let body = rest.trim_end();
         let body = body.strip_suffix('.').unwrap_or(body).trim_end();
         // ASCII lowercasing keeps byte lengths, so offsets found in `lower` are valid in `body`.
@@ -619,6 +633,76 @@ pub(super) struct Core {
     pub target_failure: Option<String>,
     /// How long a cue waits for ⌘↵ (a field so tests can shorten it).
     pub cue_window: Duration,
+    /// The helper's `driver/frame` notice: the binding it was about, and that binding's own count, when the bound
+    /// window materially repainted. A model answer that lands after a notice about the same binding was decided on
+    /// an older picture. The binding is part of it because a rebind starts counting from one again (review of
+    /// 805f34df): a new window's first notice is generation 2, revision 1, and still counts.
+    pub frame_generation: u64,
+    pub frame_revision: u64,
+    /// The Return after this goal's named edit (`decision::submit`). Kept across Continue; only a new goal resets it.
+    pub submit: Submit,
+    /// Steps of a request read whole (`decision::Request::Steps`) seen to go in. Only a new goal resets it.
+    pub steps_done: usize,
+    /// The next of those steps was sent and not seen to go in: nothing more goes in this goal, Continue included.
+    pub step_tried: bool,
+    /// The act being confirmed is that next step, marked tried the moment it is sent.
+    pub pending_step: bool,
+    /// An act of this goal went in, or may have, and its effect wasn't proven: the goal never ends as "All done".
+    /// Kept across Continue; only a new goal resets it (primitive review of 94d1cfe1: Continue after an uncertain
+    /// scroll started with this cleared, then Finish said "All done").
+    pub unproven: bool,
+    /// A scroll of this goal went in, or may have, unproven: no other scroll goes in this goal, Continue included
+    /// (primitive review of 94d1cfe1: Continue after an uncertain scroll sent a second one).
+    pub blind_scroll: bool,
+    /// The act being confirmed is a scroll (set right before `confirm_and_act`, like `pending_step`).
+    pub pending_scroll: bool,
+    /// An act was sent and its receipt not yet settled: `Some(scroll)`. Set the moment it goes, so an act whose receipt
+    /// never came (a takeover, Stop or timeout meanwhile) counts as unproven in the next generation (`fold_sent`).
+    pub sent: Option<bool>,
+}
+
+impl Core {
+    /// Marks the pending step tried and the act sent and unproven: called right before its act goes to the helper.
+    pub(super) fn spend_pending(&mut self) {
+        if std::mem::take(&mut self.pending_step) {
+            self.step_tried = true;
+        }
+        self.fold_sent();
+        self.sent = Some(std::mem::take(&mut self.pending_scroll));
+    }
+
+    /// An act sent with no receipt settled for it went in as far as anyone knows, unproven.
+    pub(super) fn fold_sent(&mut self) {
+        if let Some(scroll) = self.sent.take() {
+            self.unproven = true;
+            self.blind_scroll |= scroll;
+        }
+    }
+
+    /// Settles the act just sent from its receipt: anything short of a verified effect leaves it unproven, and a
+    /// scroll short of one blocks every later scroll in the goal.
+    pub(super) fn settle_sent(&mut self, scroll: bool, confirmed: bool, delivered: bool) {
+        self.sent = None;
+        if !confirmed && delivered {
+            self.unproven = true;
+        }
+        if scroll && !confirmed {
+            self.blind_scroll = true;
+        }
+    }
+}
+
+/// Whether this goal may still send the Return into the box it just typed into.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(super) enum Submit {
+    /// No named edit yet in this goal.
+    #[default]
+    None,
+    /// A verified named edit of this box (label, role, the text typed): its one Return may go, through the
+    /// helper's own record of that edit.
+    Armed(String, String, String),
+    /// That Return has been tried (whatever came of it). No Return of any kind goes again in this goal.
+    Spent,
 }
 
 impl Core {
@@ -642,6 +726,16 @@ impl Core {
             voice: "off".into(),
             target_failure: None,
             cue_window: CUE_WINDOW,
+            submit: Submit::None,
+            steps_done: 0,
+            step_tried: false,
+            pending_step: false,
+            unproven: false,
+            blind_scroll: false,
+            pending_scroll: false,
+            sent: None,
+            frame_generation: 0,
+            frame_revision: 0,
         }
     }
 
