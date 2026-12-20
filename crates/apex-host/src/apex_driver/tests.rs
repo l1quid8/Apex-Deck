@@ -433,6 +433,9 @@ mod live {
         goals: StdMutex<Vec<String>>,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
         block: bool,
+        /// When set, every decision waits for a permit before it answers, so a notice can land
+        /// mid-thought.
+        hold: Option<Arc<tokio::sync::Semaphore>>,
     }
     impl Decider for FakeDecider {
         fn decide<'a>(&'a self, _c: &'a DecisionConfig, request: DecisionRequest, mut cancel: watch::Receiver<bool>)
@@ -440,6 +443,9 @@ mod live {
             Box::pin(async move {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
                 self.goals.lock().unwrap().push(request.goal.clone());
+                if let Some(hold) = &self.hold {
+                    let _ = hold.acquire().await;
+                }
                 if self.block {
                     let _ = cancel.wait_for(|c| *c).await;
                     self.cancelled.store(true, Ordering::SeqCst);
@@ -453,7 +459,14 @@ mod live {
         r.observation.view
     }
     fn decider(script: impl Fn(usize, &DecisionRequest) -> Result<Proposal, DecisionError> + Send + Sync + 'static, block: bool) -> Arc<FakeDecider> {
-        Arc::new(FakeDecider { script: Box::new(script), calls: 0.into(), goals: Default::default(), cancelled: Default::default(), block })
+        Arc::new(FakeDecider { script: Box::new(script), calls: 0.into(), goals: Default::default(), cancelled: Default::default(), block, hold: None })
+    }
+    fn holding_decider(
+        script: impl Fn(usize, &DecisionRequest) -> Result<Proposal, DecisionError> + Send + Sync + 'static,
+        hold: Arc<tokio::sync::Semaphore>,
+    ) -> Arc<FakeDecider> {
+        Arc::new(FakeDecider { script: Box::new(script), calls: 0.into(), goals: Default::default(),
+            cancelled: Default::default(), block: false, hold: Some(hold) })
     }
     fn click_then_finish(n: usize, r: &DecisionRequest) -> Result<Proposal, DecisionError> {
         let view = view_of(r);
@@ -1333,6 +1346,60 @@ mod live {
         assert!(timeout(Duration::from_secs(2), r.task).await.unwrap().unwrap().is_some());
         assert!(methods.iter().any(|m| m == "driver/stop"));
         assert!(!methods.iter().any(|m| m == "driver/act"));
+    }
+
+    /// A frame notice that lands while the model is thinking makes its answer stale: the answer
+    /// is dropped, the window is observed again, and only the newer answer can be used. A notice
+    /// is not an observation by itself (no new view until the loop decides to look).
+    #[tokio::test]
+    async fn a_frame_change_during_inference_discards_the_answer_and_observes_again() {
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let d = holding_decider(always_click, hold.clone());
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
+        }).await.unwrap();
+        assert_eq!(r.count("driver/observe"), 1);
+        // The window repainted while the model was thinking. Nothing is observed on the notice.
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame","params":{"session":r.app.session,"revision":1}}));
+        sleep(Duration::from_millis(80)).await;
+        assert_eq!(r.count("driver/observe"), 1, "a notice must not publish a view");
+        hold.add_permits(1);
+        timeout(Duration::from_secs(2), async {
+            while r.count("driver/observe") < 2 { sleep(Duration::from_millis(10)).await }
+        }).await.expect("the stale answer is thrown away and the window is looked at again");
+        hold.add_permits(1);
+        r.app.until(is_confirm).await;
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 2, "exactly one answer was thrown away");
+        assert_eq!(r.count("driver/act"), 0, "nothing is sent before approval");
+    }
+
+    /// The same notice arriving before the model is asked is not stale: it is already in the
+    /// picture, so no answer is thrown away.
+    #[tokio::test]
+    async fn a_frame_change_before_the_request_does_not_discard_the_answer() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame","params":{"session":r.app.session,"revision":1}}));
+        goal(&mut r.app, "press it").await;
+        r.app.until(is_confirm).await;
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r.count("driver/observe"), 1);
+    }
+
+    /// A window that never stops repainting must still get to act: the discards are bounded.
+    #[tokio::test]
+    async fn a_constantly_repainting_window_still_gets_one_answer_used() {
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        for revision in 1..=20u64 {
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame","params":{"session":r.app.session,"revision":revision}}));
+            sleep(Duration::from_millis(5)).await;
+        }
+        // Past the bound the newest answer is used rather than looping forever.
+        timeout(Duration::from_secs(3), r.app.until(is_confirm)).await.expect("a decision is reached");
+        assert!(r.decider.calls.load(Ordering::SeqCst) <= 5, "bounded retries");
     }
 
     #[tokio::test]

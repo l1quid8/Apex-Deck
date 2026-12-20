@@ -22,6 +22,8 @@ use super::screenshots;
 const MAX_STEPS: usize = 12;
 /// Autopilot acts without a per-action OK, so a real task needs more room.
 const MAX_STEPS_AUTOPILOT: usize = 60;
+/// Answers discarded because the window repainted under them, before one is used anyway.
+const MAX_STALE_FRAMES: usize = 3;
 
 // The shared types, the adapter and the capability store are the real ones.
 pub(super) use apex_adapters::live_decision::{
@@ -1203,6 +1205,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         core.fold_sent();
     }
+    // Answers thrown away because the window moved while the model was thinking. Bounded, so a
+    // constantly repainting window still gets to act.
+    let mut stale_frames = 0;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
@@ -1310,14 +1315,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
 
-        let view = {
+        let (view, frame_before) = {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen {
                 return None;
             }
             let view = core.next_view;
             core.next_view += 1;
-            view
+            (view, core.frame_revision)
         };
         // Only a model that passed the click-by-pixel test at qualification is sent a screenshot.
         let mut allow_image = vision;
@@ -1496,8 +1501,21 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 cancel.clone(),
             ).await;
             run.alive(gen)?;
-        run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
-            "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
+            // The bound window repainted while the model was thinking: its answer describes a
+            // picture that no longer exists. Throw the answer away and look again rather than
+            // act on it. Bounded; past the limit the newest answer is used and the helper's own
+            // checks still run before anything goes in.
+            let frame_now = run.core.lock().unwrap().frame_revision;
+            if frame_now != frame_before {
+                run.deps.activity.log("frame_stale", json!({"step":step,"from":frame_before,"to":frame_now,"kept":stale_frames}));
+                if stale_frames < MAX_STALE_FRAMES {
+                    stale_frames += 1;
+                    continue;
+                }
+            }
+            stale_frames = 0;
+            run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
+                "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
             "outcome":outcome_code(&decided),"status":match &decided { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
             match decided {
                 Ok(decision) => {

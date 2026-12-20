@@ -586,6 +586,16 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     ctx.say(phase_event("held"));
                 }
                 Some(Note::Confirmed { action_id, approved }) => ctx.confirmed(&action_id, approved),
+                Some(Note::Frame(revision)) => {
+                    // Only the counter moves. A notice is not an observation: it never publishes a
+                    // view, never clears a takeover and never touches the fence. The newest
+                    // revision wins, so a burst that arrives out of order can't go backwards.
+                    let mut core = ctx.core.lock().unwrap();
+                    if revision > core.frame_revision {
+                        core.frame_revision = revision;
+                        activity.log("note", json!({"kind":"frame","revision":revision}));
+                    }
+                }
             },
             _ = &mut deadline => {
                 // One-shot: an elapsed `Sleep` stays ready, so looping here would starve

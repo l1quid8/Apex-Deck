@@ -23,6 +23,12 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   private let ciContext = CIContext(options: [.cacheIntermediates: false])
   /// Recent small greyscale frames on the one-shot thumbnail grid (bounded: `Envelope.maxFrames`).
   private var envelope = ChangeEvidence.Envelope()
+  /// Counts material repaints of the bound window. The Host discards a planner answer that was
+  /// decided on an older picture, so this is only ever read through the notice below.
+  private var frameRevision: UInt64 = 0
+  private var lastThumbnail: [UInt8]?
+  /// Called on the capture queue with each new revision. Coalesced: one call per frame that moved.
+  var onFrameChange: (@Sendable (UInt64) -> Void)?
 
   init(windowID: CGWindowID) { self.windowID = windowID }
 
@@ -90,21 +96,35 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       if skip { return }
       small = thumbnail(of: pixels)
     }
-    lock.lock(); defer { lock.unlock() }
-    guard !stopped else { return }
+    lock.lock()
+    guard !stopped else { lock.unlock(); return }
+    var notice: UInt64?
     switch status {
     case .complete:
-      guard let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
+      guard let pixels = CMSampleBufferGetImageBuffer(buffer) else { lock.unlock(); return }
       if let small { envelope.add(small, at: now) }
       let dirty = attachments[.dirtyRects] as? [Any]
-      revs.noteFrame(at: now, changed: dirty == nil || !(dirty?.isEmpty ?? true))
+      let changed = dirty == nil || !(dirty?.isEmpty ?? true)
+      revs.noteFrame(at: now, changed: changed)
       latest = pixels  // supersedes (and releases) the previous buffer
       if let s = attachments[.scaleFactor] as? Double, s >= 1 { scale = CGFloat(s) }
+      // Only a frame that actually moved counts: a static window repaints without changing, and
+      // a notice per repaint would restart the planner for nothing. An unknown dirty rect is a
+      // change, because guessing "no" would hide real movement.
+      if changed, let small, small != lastThumbnail {
+        lastThumbnail = small
+        frameRevision &+= 1
+        notice = frameRevision
+      }
     case .idle:
       revs.noteIdleReport(at: now)
     default:
       break  // blank/suspended/started/stopped carry no usable picture
     }
+    lock.unlock()
+    // Off the lock: the notice only enqueues a write. Coalescing happens on the Host side, which
+    // keeps the newest revision, so a burst can't outrun it.
+    if let notice { onFrameChange?(notice) }
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -226,6 +246,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     let s = stream
     stream = nil; latest = nil; filter = nil
     envelope = ChangeEvidence.Envelope()
+    lastThumbnail = nil
     lock.unlock()
     s?.stopCapture { _ in }
   }

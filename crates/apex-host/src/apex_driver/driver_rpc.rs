@@ -27,6 +27,9 @@ pub(super) enum RpcError {
 pub(super) enum Note {
     Takeover(String),
     Confirmed { action_id: String, approved: bool },
+    /// The bound window materially repainted. `revision` is the helper's own increasing count, so a
+    /// notice that arrives out of order can't move it backwards.
+    Frame(u64),
     Ended,
 }
 
@@ -308,6 +311,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
             Some("driver/confirmed") => match (params["action_id"].as_str(), params["approved"].as_bool()) {
                 (Some(id), Some(approved)) => Note::Confirmed { action_id: id.into(), approved },
                 _ => break,
+            },
+            // Additive: a helper that never sends it still works, and one that does must count up.
+            Some("driver/frame") => match params["revision"].as_u64() {
+                Some(revision) => Note::Frame(revision),
+                None => break,
             },
             _ => break,
         };

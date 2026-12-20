@@ -633,6 +633,9 @@ pub(super) struct Core {
     pub target_failure: Option<String>,
     /// How long a cue waits for ⌘↵ (a field so tests can shorten it).
     pub cue_window: Duration,
+    /// Bumped by the helper's `driver/frame` notice when the bound window materially repainted.
+    /// A model answer that lands after a bump was decided on an older picture.
+    pub frame_revision: u64,
     /// The Return after this goal's named edit (`decision::submit`). Kept across Continue; only a new goal resets it.
     pub submit: Submit,
     /// Steps of a request read whole (`decision::Request::Steps`) seen to go in. Only a new goal resets it.
@@ -728,6 +731,7 @@ impl Core {
             blind_scroll: false,
             pending_scroll: false,
             sent: None,
+            frame_revision: 0,
         }
     }
 
