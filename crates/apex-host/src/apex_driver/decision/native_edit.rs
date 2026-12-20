@@ -8,10 +8,26 @@ use apex_core::computer_live::is_element_ref;
 pub(super) enum Kind {
     Replace,
     Insert,
+    Newline,
 }
 
 impl Kind {
     pub(super) fn for_goal(goal: &Goal) -> Option<Self> {
+        // A synonym for Send can also parse to Return. Only a standalone
+        // instruction that explicitly names the key is a document edit.
+        if goal.handles.is_empty()
+            && goal.field.is_none()
+            && goal.then.is_none()
+            && goal
+                .text
+                .to_ascii_lowercase()
+                .split_whitespace()
+                .any(super::names_return)
+            && matches!(super::read_request(&goal.text,&goal.handles),super::Request::Steps(s)
+                if matches!(s.as_slice(),[super::Step::Return(key)] if key == "return"))
+        {
+            return Some(Self::Newline);
+        }
         let text = goal.handles.get("v1")?;
         if goal.then.is_some()
             || goal.handles.len() != 1
@@ -34,6 +50,7 @@ impl Kind {
         match self {
             Self::Replace => "replace",
             Self::Insert => "insert",
+            Self::Newline => "newline",
         }
     }
 }
@@ -64,6 +81,7 @@ impl Draft {
             || obs.withheld.is_some()
             || fields.next().is_some()
             || !matches!(e.role.as_str(), "AXTextField" | "AXTextArea")
+            || (kind == Kind::Newline && e.role != "AXTextArea")
             || !e.enabled
             || e.value.is_none()
             || e.element_ref != field
@@ -82,6 +100,7 @@ impl Draft {
 
     pub(super) fn allows(&self, verb: &Verb) -> bool {
         match (self.kind, verb) {
+            (Kind::Newline, Verb::PressKey { keys }) => keys == "return",
             (Kind::Replace, Verb::ReplaceField { target, value }) => {
                 target == &self.field && value == "v1"
             }
@@ -102,5 +121,30 @@ impl Draft {
         };
         fresh.view = original.view;
         proof.field == self.field && fresh == *original
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_key_excludes_send_and_composed_or_modified_keys() {
+        let admitted =
+            |text| Goal::parse(text).as_ref().and_then(Kind::for_goal) == Some(Kind::Newline);
+        for text in ["Press Return", "press Enter."] {
+            assert!(admitted(text), "{text}");
+        }
+        for text in [
+            "send",
+            "submit",
+            "send the message",
+            "press Shift+Return",
+            "press Return twice",
+            "type “test” and press return",
+            "press return then click Send",
+        ] {
+            assert!(!admitted(text), "{text}");
+        }
     }
 }

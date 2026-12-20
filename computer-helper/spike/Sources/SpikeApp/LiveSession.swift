@@ -251,6 +251,10 @@ final class LiveSession: @unchecked Sendable {
     let refreshed: Bool
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
+      if kind == "newline" {
+        guard refreshed, text == nil, case .pressKey("return") = verb else { return false }
+        return true
+      }
       guard refreshed, let text, !text.isEmpty,
         !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0)
           || CharacterSet.newlines.contains($0) }) else { return false }
@@ -457,7 +461,7 @@ final class LiveSession: @unchecked Sendable {
     if p["planning_generation"] != nil, plan == nil || plan == 0 { return .end }
     let editKind = p["exact_edit"] as? String, from = Self.uint(p["edit_from"])
     if p["exact_edit"] != nil || p["edit_from"] != nil {
-      guard let editKind, ["insert","replace"].contains(editKind), plan != nil, p["crop"] == nil,
+      guard let editKind, ["insert","replace","newline"].contains(editKind), plan != nil, p["crop"] == nil,
         p["edit_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?

@@ -38,9 +38,30 @@ enum LiveFocusedEdit {
 /// description consistently returns AXError.failure. A file identity and a
 /// matching error on a separate read are required for that case alone.
 enum LiveEditDocument {
+  static func acceptsReturn(window: AXUIElement, field: AXUIElement) -> Bool {
+    func absent(_ element: AXUIElement, _ name: String, unsupported: Bool = false) -> Bool {
+      var result: CFTypeRef?
+      let status = AXUIElementCopyAttributeValue(element,name as CFString,&result)
+      return status == .noValue || (unsupported && status == .attributeUnsupported)
+    }
+    return string(window,kAXSubroleAttribute) == "AXStandardWindow"
+      && attr(window,kAXMainAttribute) as? Bool == true && attr(window,kAXModalAttribute) as? Bool == false
+      && absent(window,kAXDefaultButtonAttribute) && absent(window,kAXCancelButtonAttribute)
+      && absent(window,"AXSheets",unsupported:true) && absent(field,"AXMarkedTextRange",unsupported:true)
+      && absent(field,kAXExpandedAttribute,unsupported:true) && string(field,kAXSelectedTextAttribute) == ""
+  }
+
+  static func newlineMatches(_ value: String, selection: NSRange, after: ApexDriver.State) -> Bool {
+    guard selection.length == 0, LiveFocusedEdit.validSelection(selection,in:value) else { return false }
+    var expected = Array(value.utf16)
+    expected.insert(10,at:selection.location)
+    return after.selection == NSRange(location:selection.location + 1,length:0)
+      && after.value.utf16.elementsEqual(expected)
+  }
+
   static func identity(_ url: URL?, operation: String, role: String, parent: String,
     description: AXError, writable: Bool) -> [UInt8]? {
-    guard operation == "insert", role == "AXTextArea", parent == "AXScrollArea", writable,
+    guard ["insert","newline"].contains(operation), role == "AXTextArea", parent == "AXScrollArea", writable,
       description == .failure, let url, url.isFileURL, url.path.hasPrefix("/"),
       url.host?.isEmpty != false, url.user == nil, url.password == nil, url.port == nil,
       url.fragment == nil, url.query == nil, !url.lastPathComponent.isEmpty else { return nil }
@@ -48,7 +69,7 @@ enum LiveEditDocument {
   }
 
   static func read(_ field: AXUIElement, window: AXUIElement, operation: String) -> [UInt8]? {
-    guard operation == "insert", let parent = element(field,kAXParentAttribute),
+    guard ["insert","newline"].contains(operation), let parent = element(field,kAXParentAttribute),
       same(element(field,kAXWindowAttribute),window),
       let document = attr(window,kAXDocumentAttribute) else { return nil }
     let url = (document as? URL) ?? (document as? String).flatMap(URL.init(string:))

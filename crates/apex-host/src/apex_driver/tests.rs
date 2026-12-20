@@ -1379,6 +1379,9 @@ mod live {
             let view = p["view"].as_u64().unwrap();
             let mut obs = observation(view);
             obs["elements"][1]["value"] = json!("prior");
+            if p["exact_edit"] == "newline" {
+                obs["elements"][1]["role"] = json!("AXTextArea");
+            }
             if view > 1 {
                 assert_eq!(p["edit_from"], 1);
                 assert_eq!(p["detail"], "ax");
@@ -1437,6 +1440,30 @@ mod live {
             assert_eq!(act["binding"]["view"], 2);
             assert_eq!(act["proposal"]["view"], 2);
             assert_ne!(act["arm"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_document_return_needs_a_second_proof_and_only_one_bare_key() {
+        for mode in ["ok","modifier","other","draft","fallback"] {
+            let d = decider(move |_,r| Ok(press_key(view_of(r),match mode {
+                "modifier" => "shift+return","other" => "tab",_ => "return",
+            })),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,exact_edit_helper(mode),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,"Press Return").await;
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+            assert_eq!(r.count("driver/act"),usize::from(mode=="ok"),"{mode}");
+            let log = r.log.lock().unwrap();
+            let reads: Vec<_> = log.iter().filter(|(m,_)| m=="driver/observe").collect();
+            assert_eq!(reads[0].1["exact_edit"],"newline");
+            if mode=="ok" {
+                assert_eq!(reads.len(),2);
+                let act = &log.iter().find(|(m,_)|m=="driver/act").unwrap().1;
+                assert_eq!(act["proposal"],json!({"verb":"press_key","keys":"return","view":2}));
+                assert_ne!(act["arm"],true);
+            }
         }
     }
 

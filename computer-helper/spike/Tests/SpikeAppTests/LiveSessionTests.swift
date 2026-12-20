@@ -1345,6 +1345,22 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertTrue(backend.delivered.isEmpty)
   }
 
+  func testDocumentReturnAdmitsOnlyTheRecheckedStandaloneKey() {
+    for fault in ["draft","arm","other","chord","text","frame","ok"] {
+      setUp()
+      beginEdit("newline")
+      let view = fault == "draft" ? 1 : 2
+      if view == 2 { XCTAssertEqual(result(readEdit(2,"newline",from:1))["edit_ref"] as? String,"e2") }
+      call("driver/fence",["open":true,"planning_generation":1])
+      if fault == "frame" { backend.repaint?(1,2) }
+      let keys = fault == "chord" ? "shift+return" : fault == "other" ? "tab" : "return"
+      let key: [String:Any] = ["verb":"press_key","keys":keys,"view":view]
+      let proposal = fault == "text" ? ["verb":"type_text","value":"v1","view":view] as [String:Any] : key
+      _ = act(proposal,value:fault == "text" ? "line" : nil,view:view,arm:fault == "arm")
+      XCTAssertEqual(backend.delivered.count,fault == "ok" ? 1 : 0,fault)
+    }
+  }
+
   func testExactEditMovingIslandDuringRevalidationCannotPost() {
     beginEdit()
     XCTAssertNotNil(readEdit(2, from:1)?["result"])

@@ -445,14 +445,24 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard let tree = read.editTree, read.ax.frame == frame,
       let scene = EditScene(window:t.window, id:t.windowID, frame:frame, title:title, epoch:state.0,
         tree:tree, nodes:read.nodes, selection:NSRange(location:range[0],length:range[1]), complete:read.imageSafe,
-        writableWithoutEnabled:kind == "insert" && before.exact.enabled == nil && Self.writableWithoutEnabled(focus),
+        writableWithoutEnabled:kind != "replace" && before.exact.enabled == nil && Self.writableWithoutEnabled(focus),
         document:LiveEditDocument.read(focus,window:t.window,operation:kind)),
       CFEqual(scene.field.handle, focus), ownsEditor(scene,window:t,exempt:exempt),
       focusUnchanged(focus,before),
       before.exact == LiveExact(role:scene.field.role, subrole:scene.field.subrole, label:scene.field.label,
         value:scene.field.value, enabled:scene.field.enabledRead, title:scene.field.titleRead,
         description:scene.field.descriptionRead) else { return nil }
+    if kind == "newline" && !canReturn(scene,in:t) { return nil }
     return (scene,read,before)
+  }
+
+  private func canReturn(_ scene: EditScene, in t: WindowTarget) -> Bool {
+    guard scene.document != nil, scene.selection.length == 0, scene.field.role == "AXTextArea",
+      !scene.tree.contains(where:{ ["AXSheet","AXPopover","AXMenu","AXWebArea","AXList","AXTable","AXOutline"].contains($0.role) }),
+      !ax.browser(t.app), !ElectronAccess.bundled(t.app),
+      LiveEditDocument.acceptsReturn(window:t.window,field:scene.field.handle),
+      let state = LiveFocusedEdit.read(scene.field.handle), let approved = scene.field.value else { return false }
+    return state.matches(approved,scene.selection)
   }
 
   func observeEdit(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
@@ -1265,6 +1275,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // A key with no modifier that types a character: its edit is exactly that character (primitive review of
     // 0a262acf: an unrelated draft replacing the field counted as the minus key's edit and armed the Return).
     let keyChar: String? = {
+      if case .pressKey("return") = act, nativeEdit?.kind == "newline" { return "\n" }
       if case .pressKey(let keys) = act, !LiveSession.isReturn(keys) { return LiveKeys.typedCharacter(keys) }
       return nil
     }()
@@ -1589,6 +1600,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                   same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
                   inWindow: { self.belongs($0, to: t.window) },
                   unchanged: { self.focusUnchanged($0, observed?.state) }) { throw LiveNotDelivered(code: code) }
+                if let edit = self.nativeEdit {
+                  guard edit.kind == "newline", keys == "return",
+                    self.ownsEditor(edit.scene,window:t,exempt:edit.exempt), self.canReturn(edit.scene,in:t)
+                  else { throw LiveNotDelivered(code:"field_focus_changed") }
+                }
                 try goingOut(delivery)
               })
             }
@@ -1649,6 +1665,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // Only the act's own effect verifies it; an unrelated change or another app in front never does.
       let verdict = ActionCheck.confirmed(Self.effectKind(act), before: before, after: after, strayFront: strayFront,
         typed: expected)
+      if let edit = nativeEdit, edit.kind == "newline" {
+        lastEdit = .unproven
+        guard verdict == true, let old = edit.scene.field.value,
+          let doc = edit.scene.document, let field = focusedElement(t), CFEqual(field,edit.scene.field.handle),
+          LiveEditDocument.read(field,window:t.window,operation:"newline") == doc,
+          let state = LiveFocusedEdit.read(field),
+          LiveEditDocument.newlineMatches(old,selection:edit.scene.selection,after:state) else { return nil }
+        try stillOpen()
+        return true
+      }
       if case .replace(_, let text) = act, let entry {
         // The replacement settled with the caret right after the text (`ApexDriver.replace`).
         lastEdit = record(entry.handle, was: destination, windowID: t.windowID, text: text, selection: [text.utf16.count, 0])

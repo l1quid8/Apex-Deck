@@ -96,6 +96,7 @@ final class LiveEditSceneTests: XCTestCase {
         description:status,writable:writable)
     }
     XCTAssertNotNil(proof())
+    XCTAssertNotNil(proof(operation:"newline"))
     XCTAssertNotEqual(proof(),proof("file:///tmp/another.txt"))
     for url in ["https://example.test/page", "file://other.test/tmp/page", "file:///tmp/page?q=1"] {
       XCTAssertNil(proof(url))
@@ -107,6 +108,19 @@ final class LiveEditSceneTests: XCTestCase {
     for status: AXError in [.success,.noValue,.cannotComplete,.invalidUIElement,.attributeUnsupported] {
       XCTAssertNil(proof(status:status))
     }
+  }
+
+  func testReturnIsOnlyANewlineAtTheUnchangedCollapsedCaret() {
+    func holds(_ text: String, _ caret: Int, _ selection: NSRange = NSRange(location:3,length:0)) -> Bool {
+      LiveEditDocument.newlineMatches("a🟠b",selection:selection,
+        after:.init(value:text,selection:NSRange(location:caret,length:0)))
+    }
+    XCTAssertTrue(holds("a🟠\nb",4))
+    XCTAssertFalse(holds("a🟠\nb",3))
+    XCTAssertFalse(holds("a🟠b\n",5))
+    XCTAssertFalse(holds("a🟠\n",4,NSRange(location:3,length:1)))
+    XCTAssertFalse(holds("a🟠\nb",4,NSRange(location:2,length:0)))
+    XCTAssertFalse(holds("",0))
   }
 
   func testOnlyTheFocusedDocumentDescriptionCanHaveTheExpectedReadError() throws {
