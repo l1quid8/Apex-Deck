@@ -6,7 +6,14 @@ import SpikeCore
 /// field reference is supplied by a model. Compare literals as UTF-16,
 /// since Swift String equality also accepts different encodings of a glyph.
 struct LiveDocumentOperation: Equatable {
-  enum Kind: String { case newLine = "new_line", replace, select }
+  enum Kind: String { case newLine = "new_line", replace, select, undo, save }
+  var menu: LiveDocumentMenu.Command? {
+    switch kind {
+    case .undo: return .undo
+    case .save: return .save
+    default: return nil
+    }
+  }
   let kind: Kind
   let find: [UInt16]
   let text: [UInt16]
@@ -22,6 +29,11 @@ struct LiveDocumentOperation: Equatable {
     }
     self.kind = kind
     switch kind {
+    case .undo, .save:
+      guard fields.count == 1 else { return nil }
+      self.find = []
+      self.text = []
+      self.ordinal = 0
     case .newLine:
       guard fields.count == 2, let text = literal("text") else { return nil }
       self.find = []
@@ -45,7 +57,7 @@ struct LiveDocumentOperation: Equatable {
   /// Deliberately bounded. Never normalize the file or split a grapheme.
   /// An overlapping match gives two plausible ways of counting occurrences.
   func resolve(value: String, selection: NSRange) -> LiveDocumentPlan? {
-    guard selection.length == 0, value.utf16.count <= 8192,
+    guard menu == nil, selection.length == 0, value.utf16.count <= 8192,
       LiveFocusedEdit.validSelection(selection,in:value) else { return nil }
     let units = Array(value.utf16)
     let range: NSRange, insert: [UInt16]

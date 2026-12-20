@@ -1405,11 +1405,13 @@ mod live {
     #[tokio::test]
     async fn document_commands_require_two_equivalent_reads_and_one_native_act() {
         for (request, operation) in [
+            ("Undo the last edit.", json!({"kind":"undo"})),
+            ("Save this document.", json!({"kind":"save"})),
             ("Add “Next topic” on a new line below.", json!({"kind":"new_line","text":"Next topic"})),
             ("Replace “Tuesday” with “Friday”.", json!({"kind":"replace","find":"Tuesday","text":"Friday"})),
             ("Find “résumé” and select its second occurrence.", json!({"kind":"select","find":"résumé","ordinal":2})),
         ] {
-            for mode in ["ok", "ref", "extra", "fallback", "uncertain", "missing"] {
+            for mode in ["ok", "ref", "extra", "fallback", "uncertain", "missing", "invoked"] {
                 let d = decider(|_,r| Ok(finish(view_of(r))), false);
                 let helper: Arc<Reply> = Arc::new(move |m,p| {
                     if m == "driver/observe" && p["native_action"] == "document" && mode != "fallback" {
@@ -1424,13 +1426,25 @@ mod live {
                     let mut reply = default_reply(m,p)?;
                     if m == "driver/act" { reply["detail"] = json!("changed"); }
                     if m == "driver/act" && mode == "uncertain" { reply["status"] = json!("uncertain"); }
+                    if m == "driver/act" && mode == "invoked" {
+                        reply["status"] = json!("not_checked");
+                        reply["detail"] = json!("not_checked");
+                    }
                     Some(reply)
                 });
                 let mut r = rig(d.clone(), Level::Supervised, true, helper, with_vision(true)).await;
                 r.autopilot.store(true, Ordering::SeqCst);
                 goal(&mut r.app, request).await;
-                r.app.goal_over().await;
-                let deliver = matches!(mode, "ok" | "uncertain");
+                let done = r.app.goal_over().await;
+                let deliver = matches!(mode, "ok" | "uncertain" | "invoked");
+                if deliver && matches!(operation["kind"].as_str(),Some("undo" | "save")) {
+                    let sentence = last_text(&done);
+                    assert!(sentence.contains("couldn't verify"),"{request} {mode} {sentence}");
+                    assert_eq!(sentence.contains("requested"),mode == "invoked","{sentence}");
+                    assert!(r.core.lock().unwrap().goal.is_none());
+                    r.app.send("continue",json!({})).await;
+                    r.app.until(|v|v["phase"]=="ready").await;
+                }
                 assert_eq!(d.calls.load(Ordering::SeqCst), 0, "{request} {mode}");
                 assert_eq!(r.count("driver/act"), usize::from(deliver), "{mode}");
                 assert_eq!(r.count("driver/observe"), if mode == "fallback" { 1 } else { 2 });

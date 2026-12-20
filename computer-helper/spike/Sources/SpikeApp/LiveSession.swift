@@ -95,7 +95,7 @@ protocol LiveBackend: AnyObject {
   /// Optional AX-only proposal followed by a native identity check and a
   /// fresh projection. Only the first read may fall back to ordinary vision.
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])?
-  func documentReady(_ operation: LiveDocumentOperation, view: UInt64) -> Bool
+  func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
@@ -124,7 +124,7 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
-  func documentReady(_ operation: LiveDocumentOperation, view: UInt64) -> Bool { false }
+  func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { false }
   func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws {
     try check()
     try revalidate(view:view,ref:ref,exempt:exempt)
@@ -545,7 +545,7 @@ final class LiveSession: @unchecked Sendable {
         else { return .fail("stale") }
         guard let continuity, continuity == backend.captureContinuity else { return .fail("stale") }
         if let document {
-          guard backend.documentReady(document,view:view) else { return .fail("stale") }
+          guard backend.documentReady(document,view:view,from:from) else { return .fail("stale") }
           projection = ["native_kind":nativeKind,"native_ref":ref,"view":view]
         } else {
           projection = ["native_kind":nativeKind,"native_ref":ref,"observation":read]

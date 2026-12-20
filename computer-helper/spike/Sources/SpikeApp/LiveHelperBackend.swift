@@ -221,6 +221,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var observedFocus: (view: UInt64, element: AXUIElement?, state: FocusState?)?
   private typealias EditScene = LiveEditScene<AXUIElement>
   private var nativeEdit: (view: UInt64, scene: EditScene, kind: String, exempt: [CGRect])?
+  private var documentMenu: (view: UInt64, menu: LiveDocumentMenu, refreshed: Bool)?
   private typealias Player = LivePlayer<AXUIElement>
   private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect], pause: Bool)
   private var nativePlayer: PlayerView?
@@ -339,6 +340,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Drops the previous binding (capture, input latch, tap listener) before a new goal binds its own.
   private func releaseTarget() {
     nativeEdit = nil
+    documentMenu = nil
     nativePlayer = nil
     pageTracker.reset()
     webView = nil
@@ -620,6 +622,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     #else
     let previous = nativeEdit
     let priorPlayer = nativePlayer
+    if kind != "document" || from == nil || documentMenu?.view != from { documentMenu = nil }
     nativePlayer = nil
     nativeEdit = nil
     if kind == "pause" || kind == "resume" {
@@ -667,6 +670,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] {
     nativeEdit = nil
+    documentMenu = nil
     nativePlayer = nil
     webView = nil
     matchedTitle = nil
@@ -2693,15 +2697,31 @@ extension LiveHelperBackend {
     return (edit.scene,plan)
   }
 
-  func documentReady(_ operation: LiveDocumentOperation, view: UInt64) -> Bool {
+  func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool {
     guard let t = target else { return false }
+    if let command = operation.menu {
+      guard let edit = nativeEdit, edit.kind == "document", edit.view == view,
+        canReturn(edit.scene,in:t),
+        let menu = LiveDocumentMenu.read(command,owner:t.app.processIdentifier,window:t.window)
+      else { return false }
+      if let from {
+        guard let previous = documentMenu, !previous.refreshed, previous.view == from, previous.menu.matches(menu)
+        else { return false }
+      }
+      documentMenu = (view,menu,from != nil)
+      return true
+    }
     return documentPlan(operation,view:view,in:t) != nil
   }
 
   private func applyDocument(_ operation: LiveDocumentOperation, view: UInt64, id: String,
     checkDelivery: (Bool) throws -> Void) throws -> Bool? {
-    guard let t = target, let edit = nativeEdit, let (scene,plan) = documentPlan(operation,view:view,in:t),
-      let value = scene.field.value else { throw LiveNotDelivered(code:"target_changed") }
+    guard let t = target, let edit = nativeEdit, edit.kind == "document", edit.view == view,
+      let value = edit.scene.field.value, canReturn(edit.scene,in:t)
+    else { throw LiveNotDelivered(code:"target_changed") }
+    let scene = edit.scene
+    let approved = documentMenu
+    documentMenu = nil
     nativeEdit = nil
     let field = scene.field.handle
     let attempt = LiveDocumentAttempt()
@@ -2724,6 +2744,29 @@ extension LiveHelperBackend {
       try attempt.set(gate:gate) { AXUIElementSetAttributeValue(field,key as CFString,object) }
     }
     do {
+      if let command = operation.menu {
+        try gate()
+        guard let approved, approved.refreshed, approved.view == view, approved.menu.command == command
+        else { throw Refusal("target_changed") }
+        guard let current: LiveDocumentMenu = try LiveDocumentMenu.resolve(checkDocument:{
+          try check(value,scene.selection)
+        }, refresh:{
+          let current = LiveDocumentMenu.read(command,owner:t.app.processIdentifier,window:t.window)
+          return approved.menu.matches(current) ? current : nil
+        }, stillFocused:{
+          same(self.focusedElement(t),field) && LiveEditDocument.read(field,window:t.window,operation:"document") == scene.document
+            && LiveEditDocument.quiet(window:t.window,field:field)
+            && LiveFocusedEdit.read(field)?.matches(value,scene.selection) == true
+        }, ready:{ $0.readyToPress() }) else { throw Refusal("target_changed") }
+        try attempt.set(gate:gate) {
+          AXUIElementPerformAction(current.item,kAXPressAction as CFString)
+        }
+        // A successful AXPress does not prove a historical buffer or an
+        // on-disk write. Consume the one effect without claiming either.
+        return nil
+      }
+      guard let plan = operation.resolve(value:value,selection:scene.selection)
+        else { throw Refusal("target_changed") }
       return try plan.apply(check:{ range in
         if range.length > 0 {
           // Only our selection may differ, even when it is the final effect.

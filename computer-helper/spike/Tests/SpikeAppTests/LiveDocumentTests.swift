@@ -21,6 +21,67 @@ final class LiveDocumentTests: XCTestCase {
     }
   }
 
+  func testDocumentMenuOperationsCannotTargetTextOrTakeArguments() {
+    for kind in ["undo", "save"] {
+      let operation = LiveDocumentOperation(["kind":kind])
+      XCTAssertNotNil(operation)
+      XCTAssertNil(operation?.resolve(value:"scratch",selection:NSRange(location:7,length:0)))
+      for key in ["path", "text", "shortcut", "target", "find", "ordinal", "menu"] {
+        XCTAssertNil(LiveDocumentOperation(["kind":kind,key:"elsewhere"]))
+      }
+    }
+    for kind in ["save_as","redo","undo_all","save_all"] {
+      XCTAssertNil(LiveDocumentOperation(["kind":kind]))
+    }
+  }
+
+  func testOnlyOneExactEnabledCommandWithItsStandardShortcutCanBePressed() {
+    for command: LiveDocumentMenu.Command in [.undo,.save] {
+      typealias Item = LiveDocumentMenu.Command.Item
+      func item(_ name: String?, _ key: String?, modifiers: Int? = 0, enabled: Bool = true, press: Bool = true) -> Item {
+        Item(name:name,key:key,modifiers:modifiers,enabled:enabled,press:press)
+      }
+      let title = command.title, key = command.key
+      let expected = item(title,key)
+      let alternate = item(command == .save ? "Save As…" : "Redo",key,modifiers:1)
+      XCTAssertEqual(command.index(in:[alternate,expected]),1)
+      XCTAssertNil(command.index(in:[]))
+      XCTAssertNil(command.index(in:[expected,expected]))
+      XCTAssertNil(command.index(in:[expected,item("Other",key)]))
+      XCTAssertNil(command.index(in:[expected,item(nil,key,modifiers:nil)]))
+      for wrong in [alternate,item(title,nil),item("Other",key),item("Undo",key),item("Save…",key),
+          item(title,"A"),item(title,key,modifiers:1),item(title,key,modifiers:nil),
+          item(title,key,enabled:false),item(title,key,press:false)] {
+        XCTAssertNil(command.index(in:[wrong]))
+      }
+    }
+  }
+
+  func testUnreachableMenuSiblingAndChangesDuringDocumentCheckAreRefused() {
+    for failure: AXError in [.failure,.cannotComplete,.invalidUIElement,.apiDisabled] {
+      XCTAssertNil(LiveDocumentMenu.metadata(status:failure,value:nil))
+    }
+    XCTAssertNil(LiveDocumentMenu.metadata(status:.success,value:NSNumber(value:true)))
+    XCTAssertEqual(LiveDocumentMenu.metadata(status:.noValue,value:nil),"")
+    XCTAssertEqual(LiveDocumentMenu.metadata(status:.attributeUnsupported,value:nil),"")
+    let command = LiveDocumentMenu.Command.undo
+    let approved = LiveDocumentMenu.Command.Item(name:"Undo Typing",key:"Z",modifiers:0,enabled:true,press:true)
+    for change in ["name","chord","duplicate","focus","identity","late","none"] {
+      var records = [approved], handle = 1
+      let target = LiveDocumentMenu.resolve(checkDocument:{
+        if change == "name" { records[0] = .init(name:"Undo Paste",key:"Z",modifiers:0,enabled:true,press:true) }
+        if change == "chord" { records[0] = .init(name:"Undo Typing",key:"X",modifiers:0,enabled:true,press:true) }
+        if change == "duplicate" { records.append(approved) }
+        if change == "identity" { handle += 1 }
+      }, refresh:{ command.index(in:records) == 0 && handle == 1 ? handle : nil },
+        stillFocused:{
+          if change == "late" { records[0] = .init(name:"Undo Paste",key:"Z",modifiers:0,enabled:true,press:true) }
+          return change != "focus"
+        },ready:{ $0 == 1 && command.index(in:records) == 0 })
+      XCTAssertEqual(target,change == "none" ? 1 : nil)
+    }
+  }
+
   func testAmbiguousOverlapsOrPartialGraphemesNeverBecomeRanges() {
     let replace = ["kind":"replace","find":"cat","text":"🦊"]
     XCTAssertNil(plan(replace,"cat cat"))

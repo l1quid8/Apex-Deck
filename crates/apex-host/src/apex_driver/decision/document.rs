@@ -10,6 +10,8 @@ pub(super) enum Operation<'a> {
     NewLine(&'a str),
     Replace(&'a str, &'a str),
     Select(&'a str, u32),
+    Undo,
+    Save,
 }
 
 impl Operation<'_> {
@@ -18,6 +20,8 @@ impl Operation<'_> {
             Self::NewLine(text) => json!({"kind":"new_line","text":text}),
             Self::Replace(find, text) => json!({"kind":"replace","find":find,"text":text}),
             Self::Select(find, n) => json!({"kind":"select","find":find,"ordinal":n}),
+            Self::Undo => json!({"kind":"undo"}),
+            Self::Save => json!({"kind":"save"}),
         }
     }
 
@@ -26,6 +30,8 @@ impl Operation<'_> {
             Self::NewLine(text) => format!("Add “{text}” on a new line at the end of this document?"),
             Self::Replace(find, text) => format!("Replace “{find}” with “{text}” in this document?"),
             Self::Select(find, n) => format!("Select occurrence {n} of “{find}” in this document?"),
+            Self::Undo => "Ask the focused document to undo its last typing edit?".into(),
+            Self::Save => "Save the focused document at its current location?".into(),
         }
     }
 }
@@ -60,6 +66,14 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         }).ok_or(())
     };
     let op = match words.as_slice() {
+        ["undo"] | ["undo", "the", "last", "edit" | "change"]
+            if goal.handles.is_empty() => Operation::Undo,
+        ["save"] | ["save", "this" | "the", "document" | "file"]
+            if goal.handles.is_empty() => Operation::Save,
+        // A named destination, extra action or conditional is outside the
+        // focused editor's authority. Never pass these through as a shortcut.
+        ["undo", ..] | ["save", "this" | "the", "document" | "file", ..] |
+        ["save", "as" | "all", ..] => return Err(()),
         ["add" | "append" | "insert", "v1", "on", "a", "new", "line"] |
         ["add" | "append" | "insert", "v1", "on", "a", "new", "line", "below"]
             if goal.handles.len() == 1 => Operation::NewLine(literal("v1")?),
@@ -113,6 +127,7 @@ pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Ope
         Some(view)
     };
     let operation = op.wire();
+    let menu = matches!(op, Operation::Undo | Operation::Save);
     let initial = next()?;
     let frame = run.rpc.frame();
     let draft = run.rpc.observe_document(initial,gen,&operation,None).await.ok();
@@ -120,6 +135,9 @@ pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Ope
     let field = draft.as_ref().and_then(|v| reference(v,initial));
     run.deps.activity.log("observe",json!({"view":initial,"parsed":field.is_some()}));
     if field.is_none() {
+        if menu {
+            return run.end(gen,"steer","document_unavailable","I couldn't confirm that command in a focused local document");
+        }
         return run.end(gen,"steer","document_unavailable","I couldn't identify the requested range in a focused local document");
     }
     let view = next()?;
@@ -136,9 +154,15 @@ pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Ope
     }
     let bound = Ready { view, operation };
     let selecting = matches!(op,Operation::Select(..));
-    let doing = if selecting { "Selecting text" } else { "Editing the document" };
+    let doing = match op {
+        Operation::Select(..) => "Selecting text",
+        Operation::Undo => "Requesting Undo",
+        Operation::Save => "Requesting Save",
+        _ => "Editing the document",
+    };
     let receipt = confirm_and_act(run,gen,view,Dispatch::Document(&bound),doing,&op.question(),None,None,false,current,None).await?;
-    let confirmed = receipt.status == ReceiptStatus::Verified && receipt.effects == 1 && receipt.detail == "changed";
+    // A menu dispatch cannot prove the prior undo buffer or the bytes on disk.
+    let confirmed = !menu && receipt.status == ReceiptStatus::Verified && receipt.effects == 1 && receipt.detail == "changed";
     {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None; }
@@ -148,6 +172,13 @@ pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Ope
     if confirmed {
         let done = if selecting { "Selected the requested occurrence" } else { "Updated the document" };
         return run.end(gen,"status","document_verified",done);
+    }
+    if menu && receipt.status == ReceiptStatus::NotChecked && receipt.effects == 1 && receipt.detail == "not_checked" {
+        let message = match op {
+            Operation::Undo => "I requested Undo once. I couldn't verify which edit the app reversed.",
+            _ => "I requested Save once. I couldn't verify the file on disk.",
+        };
+        return run.end(gen,"warn","document_unverified",message);
     }
     run.end(gen,"warn","document_unverified","I couldn't verify the document, so I stopped")
 }
@@ -171,6 +202,18 @@ mod tests {
         for other in ["Replace the mail field with “Hi”","Type “Hello”","Find “a word”",
                       "Replace the selection with “yes”", "Press Return"] {
             assert!(parse(&Goal::parse(other).unwrap()).unwrap().is_none(),"{other}");
+        }
+    }
+
+    #[test]
+    fn menu_commands_only_accept_one_unqualified_action() {
+        for text in ["Undo the last edit.", "Undo", "Save this document.", "Save the file"] {
+            let goal = Goal::parse(text).unwrap();
+            assert!(matches!(parse(&goal),Ok(Some(Operation::Undo | Operation::Save))),"{text}");
+        }
+        for text in ["Undo twice", "Undo the last edit and save", "Undo in the other window",
+                     "Save this document as “new”", "Save all", "Save the file if ready", "Save as “other”"] {
+            assert!(Goal::parse(text).is_none_or(|g|parse(&g).is_err()),"{text}");
         }
     }
 }

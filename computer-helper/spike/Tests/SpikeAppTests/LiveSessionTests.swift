@@ -47,7 +47,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
   var projection: ((UInt64) -> [String: Any])?
   var exactField: String?
-  func documentReady(_ operation: LiveDocumentOperation, view: UInt64) -> Bool { exactField != nil }
+  func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { exactField != nil }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
     guard let exactField else { return nil }
     return (exactField, ["view": view, "image": NSNull(), "withheld": NSNull()])
@@ -1436,15 +1436,18 @@ final class LiveSessionTests: XCTestCase {
   }
 
   func testDocumentActRequiresTheSameOperationFromDraftThroughApproval() {
+    checkDocumentAct(["kind":"replace","find":"Lunch","text":"Café"],other:["kind":"replace","find":"Lunch","text":"Cafe\u{301}"])
+    checkDocumentAct(["kind":"save"],other:["kind":"undo"])
+    checkDocumentAct(["kind":"undo"],other:["kind":"save"])
+  }
+
+  private func checkDocumentAct(_ op: [String:String], other: [String:String]) {
     for mode in ["ok","noField","changed","injected","other","noApproval","arm","stale","takeover","replay",
       "autopilot","revoked","wrongIntent"] {
       setUp()
       call("driver/fence", ["open":false,"planning_generation":1])
       call("driver/target")
       if mode != "noField" { backend.exactField = "e2" }
-      let op = ["kind":"replace","find":"Lunch","text":"Café"]
-      var other = op
-      other["text"] = "Cafe\u{301}"
       var read: [String:Any] = ["view":1,"detail":"ax","planning_generation":1,
         "native_action":"document","document":op]
       let draft = result(call("driver/observe",read))
