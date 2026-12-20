@@ -245,7 +245,6 @@ pub struct Host {
     pub(crate) agent_instances: agent_instances::AgentInstances,
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
-    pub(crate) skills: crate::skills::SkillsSubsystem,
     pub(crate) finance: Arc<crate::finance::Finance>,
     /// When the worker loop next looks for Sendblue texts.
     pub(crate) sendblue: crate::personal_sendblue::Schedule,
@@ -406,13 +405,11 @@ impl Host {
         let runner_service = Arc::new(Mutex::new(crate::runner::service::RunnerService::new(paths.data.clone())));
         let computer = crate::computer::Computer::new(&paths.data);
         let tool_inventory = crate::tool_inventory::ToolInventoryStore::load(&paths.data);
-        let skills = crate::skills::SkillsSubsystem::new();
         let finance = crate::finance::Finance::new(paths.data.clone());
         apply_user_identity(&store.settings().ok().flatten().unwrap_or_default());
         apex_adapters::set_code_mode_enabled(&paths.data,
             store.settings().ok().flatten().as_ref().and_then(|s| s["apexCodeMode"].as_str()) != Some("off"));
         let host = Arc::new(Host {
-            skills,
             maintenance,
             triage: Default::default(),
             review_requests: crate::triage_review_ledger::ReviewLedger::new(&paths.data),
@@ -2078,10 +2075,6 @@ impl Host {
         self.prepare_post_with_skills(id, handle, text, vec![], targets, false).await
     }
 
-    pub(crate) async fn prepare_post_keeping_default(self: &Arc<Self>, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
-        self.prepare_post_with_skills(id, handle, text, vec![], targets, keep_default).await
-    }
-
     pub(crate) async fn prepare_post_with_skills(self: &Arc<Self>, id: &str, handle: &RoomHandle, text: &str, skills: Vec<String>, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
         self.refuse_moved_chat(id)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
@@ -2351,7 +2344,7 @@ impl Host {
     }
 
     pub(crate) async fn room_post_with_skills(self: &Arc<Self>, id: String, text: String, skills: Vec<String>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability) -> Result<(), String> {
-        if self.assistant_continue_thread(&id, Some(text.clone()), vec![], None, answers, capability).await? { return Ok(()); }
+        if self.assistant_continue_thread_with_skills(&id, Some(text.clone()), skills.clone(), vec![], None, answers, capability).await? { return Ok(()); }
         let gate = self.runner_gate(&id);
         let guard = gate.lock().await;
         let handle = self.handle(&id)?;
@@ -2383,7 +2376,7 @@ impl Host {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn room_post_to_with_skills(self: &Arc<Self>, id: String, text: String, skills: Vec<String>, targets: Vec<ParticipantId>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool, respect_participant_holds: bool) -> Result<(), String> {
-        if self.assistant_continue_thread_keeping_default(&id, Some(text.clone()), targets.clone(), answers, capability, keep_default).await? { return Ok(()); }
+        if self.assistant_continue_thread_keeping_default_with_skills(&id, Some(text.clone()), skills.clone(), targets.clone(), answers, capability, keep_default).await? { return Ok(()); }
         let gate = self.runner_gate(&id);
         let guard = gate.lock().await;
         let handle = self.handle(&id)?;

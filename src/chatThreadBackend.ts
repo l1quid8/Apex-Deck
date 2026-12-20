@@ -32,11 +32,9 @@ export function chatThreadBackend(backend: Backend, route: ChatThreadRoute): Bac
     route.remember(saved);
     return saved;
   };
-  const post = async (_room: string, text: string, ...rest: unknown[]) => {
+  const guardSend = (text: string, skills?: string[]) => {
     const reason = route.blocked();
     if (reason) throw new Error(reason);
-    const last = rest[rest.length - 1];
-    const skills = Array.isArray(last) && last.every(item => typeof item === 'string') ? last : undefined;
     route.send(text, skills);
   };
   const overrides: Partial<Backend> = {
@@ -71,8 +69,8 @@ export function chatThreadBackend(backend: Backend, route: ChatThreadRoute): Bac
       writable();
       await backend.call('chat_remove_participant', {id:route.room, participant});
     },
-    roomPost: post,
-    roomPostTo: post,
+    roomPost: async (_room, text, _interactiveAnswers, skills) => { guardSend(text, skills); },
+    roomPostTo: async (_room, text, _targets, _interactiveAnswers, _voice, _keepDefault, _respectParticipantHolds, skills) => { guardSend(text, skills); },
     // A move waits for active replies to finish; stopping them must remain possible.
     roomStop: async (room, participant) => {
       connected();

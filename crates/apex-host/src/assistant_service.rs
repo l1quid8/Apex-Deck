@@ -1272,14 +1272,28 @@ impl Host {
         answers: Option<bool>,
         capability: apex_core::GeneratedUiCapability,
     ) -> Result<bool, String> {
-        self.assistant_continue_thread_keeping_default(id, text, targets, answers, capability, false).await
+        self.assistant_continue_thread_keeping_default_with_skills(id, text, vec![], targets, answers, capability, false).await
     }
 
-    pub(crate) async fn assistant_continue_thread_keeping_default(
-        self: &Arc<Self>, id: &str, text: Option<String>, targets: Vec<ParticipantId>,
+    pub(crate) async fn assistant_continue_thread_with_skills(
+        self: &Arc<Self>,
+        id: &str,
+        text: Option<String>,
+        skills: Vec<String>,
+        targets: Vec<ParticipantId>,
+        _hops: Option<usize>,
+        answers: Option<bool>,
+        capability: apex_core::GeneratedUiCapability,
+    ) -> Result<bool, String> {
+        self.assistant_continue_thread_keeping_default_with_skills(id, text, skills, targets, answers, capability, false).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn assistant_continue_thread_keeping_default_with_skills(
+        self: &Arc<Self>, id: &str, text: Option<String>, skills: Vec<String>, targets: Vec<ParticipantId>,
         answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool,
     ) -> Result<bool, String> {
-        self.continue_thread_expected_with_answer_guidance(id, text, targets, None, answers, capability, keep_default).await
+        self.continue_thread_expected_with_answer_guidance(id, text, skills, targets, None, answers, capability, keep_default).await
     }
 
     async fn continue_thread_expected(
@@ -1289,13 +1303,15 @@ impl Host {
         targets: Vec<ParticipantId>,
         expected_revision: Option<u64>,
     ) -> Result<bool, String> {
-        self.continue_thread_expected_with_answer_guidance(id, text, targets, expected_revision, None, apex_core::GeneratedUiCapability::Unsupported, false).await
+        self.continue_thread_expected_with_answer_guidance(id, text, vec![], targets, expected_revision, None, apex_core::GeneratedUiCapability::Unsupported, false).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn continue_thread_expected_with_answer_guidance(
         self: &Arc<Self>,
         id: &str,
         text: Option<String>,
+        skills: Vec<String>,
         targets: Vec<ParticipantId>,
         expected_revision: Option<u64>,
         answers: Option<bool>,
@@ -1477,7 +1493,7 @@ impl Host {
             for note in notes.iter().filter_map(Value::as_str) { content.push_str(&format!("\n\nAdditional human note for this task:\n{note}")); }
         }
         let batch = match self
-            .prepare_post_keeping_default(id, &handle, &content, Some(selected), keep_default)
+            .prepare_post_with_skills(id, &handle, &content, skills, Some(selected), keep_default)
             .await
         {
             Ok(batch) => batch.with_answer_guidance(answers, capability),
@@ -4747,6 +4763,56 @@ mod tests {
             let saved = f.host.store().room(&child).unwrap().unwrap().snapshot;
             assert_eq!(saved.last_targets, if keep_default { vec![] } else { vec![ParticipantId::new("null")] });
             assert_eq!(bot.requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn assistant_owned_continuations_inject_picked_skills_into_worker_turn() {
+        for use_post_to in [false, true] {
+            let f = fixture();
+            let task = approve_into_parent(&f, "skills-continuation", TaskMode::ReadOnly);
+            let child = task.execution_thread_id.clone().unwrap();
+            let bot = Arc::new(apex_core::testing::ScriptedParticipant::new("null", &["done"]));
+            f.runtime.block_on(async {
+                let handle = f.host.handle(&child).unwrap();
+                let mut room = handle.room.lock().await;
+                let snapshot = room.snapshot();
+                *room = apex_core::Room::restore(vec![bot.clone()], snapshot);
+                drop(room);
+                let cmd = if use_post_to {
+                    crate::Command::RoomPostTo {
+                        respect_participant_holds: false,
+                        decision_key: None,
+                        id: child.clone(),
+                        text: "@null review layout".into(),
+                        targets: vec![ParticipantId::new("null")],
+                        interactive_answers: None,
+                        client_turn_id: None,
+                        max_bot_hops: None,
+                        client_message_id: None,
+                        keep_default: false,
+                        skills: vec!["ui-101".into(), "stale-skill".into()],
+                    }
+                } else {
+                    crate::Command::RoomPost {
+                        id: child.clone(),
+                        text: "@null review layout".into(),
+                        interactive_answers: None,
+                        client_message_id: None,
+                        skills: vec!["ui-101".into(), "stale-skill".into()],
+                    }
+                };
+                f.host.call_with_client_capability_assuming_verified_ui_for_test(cmd, apex_core::GeneratedUiCapability::Verified).await.unwrap();
+            });
+            assert_eq!(wait_for(&f, &task.id).status, TaskStatus::ReadyForReview);
+            let requests = bot.requests();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].notes.contains("Deck Skill: UI 101 (ui-101)"));
+            assert!(!requests[0].notes.contains("stale-skill"));
+            let saved = f.host.store().room(&child).unwrap().unwrap().snapshot;
+            let human_msg = saved.transcript.iter().rev().find(|m| m.speaker == apex_core::Speaker::Human).unwrap();
+            assert_eq!(human_msg.skills, vec!["ui-101"]);
+            assert_eq!(human_msg.dropped_skills, vec!["stale-skill"]);
         }
     }
 

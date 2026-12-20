@@ -2434,9 +2434,6 @@ export type Command = {
   };
   cmd: "refresh_tool_servers";
 } | {
-  args: Record<string, never>;
-  cmd: "skills_list";
-} | {
   args: {
     agent?: string | null;
     cols: number;
@@ -5327,7 +5324,6 @@ export interface Commands {
   settings_save: {
     settings: unknown;
   };
-  skills_list: Record<string, never>;
   startup_folders: Record<string, never>;
   task_delegate: {
     assignment: string;

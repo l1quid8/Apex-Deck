@@ -70,7 +70,7 @@ import { Fragment, type CSSProperties, type ReactNode, useCallback, useEffect, u
 
 import { ComposerMenu, type ComposerMenuHandle } from "./ComposerTools";
 import { appendToolToken, findTrigger, insertAt } from "./composerMenu";
-import { getDeckSkill, MAX_MESSAGE_SKILLS } from "./deckSkills";
+import { deckSkillCategory, getDeckSkill, MAX_MESSAGE_SKILLS } from "./deckSkills";
 
 export const INSERT_COMPOSER_EVENT = "deck:insert-composer";
 import { createPortal } from "react-dom";
@@ -1909,7 +1909,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     async (message): Promise<string[]> => stickyFor(message, turnQueue.items) ?? current.current.roomTargets(pane.id, message),
     async (message, to, kind, hops, voice, oneOff, parts, skills) => {
       if (!voice) return dispatch.current(message, to, kind, hops, oneOff, parts, skills);
-      try { await current.current.roomPostTo(pane.id, message, to, false, {client_turn_id:voice.requestId,max_bot_hops:0}); }
+      try { await current.current.roomPostTo(pane.id, message, to, false, {client_turn_id:voice.requestId,max_bot_hops:0}, undefined, undefined, skills?.length ? skills : undefined); }
       catch(error) { voiceBridges.current.get(to[0])?.fail(voice.requestId,error); throw error; }
     },
     id => current.current.roomStop(pane.id, id),
@@ -4298,12 +4298,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
               <div className="bubble human">
                 <RichText text={splitTldr(entry.message.text).text} onOpen={openTarget} />
                 {(entry.message.skills?.length ?? 0) > 0 && <div className="msg-skills" aria-label="Attached skills">
-                  {entry.message.skills!.map((skillId) => (
-                    <span key={skillId} className="msg-skill-pill" title={skillId}>{getDeckSkill(skillId)?.title ?? skillId}</span>
-                  ))}
+                  {entry.message.skills!.map((skillId) => {
+                    const skill = getDeckSkill(skillId);
+                    return <span key={skillId} className="msg-skill-pill" title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : skillId}>{skill?.title ?? skillId}</span>;
+                  })}
                 </div>}
                 {(entry.message.droppedSkills?.length ?? 0) > 0 && <div className="msg-skills-dropped" role="status">
-                  Unavailable skills skipped: {entry.message.droppedSkills!.join(", ")}
+                  Skills skipped: {entry.message.droppedSkills!.join(", ")}
                 </div>}
                 {interruptedReplies[entry.message.seq] && <InterruptedReply
                   key={JSON.stringify([pane.id, backend.host?.id, entry.message.seq, entry.message.text])}
@@ -4311,7 +4312,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   disabled={!ready || chatReadOnly || !participants.some(p => p.id === interruptedReplies[entry.message.seq].participant)}
                   retry={() => {
                     const receipt = interruptedReplies[entry.message.seq];
-                    return turnQueue.sendTo(entry.message.text, [receipt.participant], undefined, receipt);
+                    return turnQueue.sendTo(entry.message.text, [receipt.participant], undefined, {
+                      ...receipt,
+                      ...(entry.message.skills?.length ? { skills: entry.message.skills } : {}),
+                    });
                   }}
                   onError={error => notify(String(error), "error")} />}
                 <AttachedMedia images={attachedImages(entry.message.text)} videos={attachedVideos(entry.message.text)} audio={attachedAudio(entry.message.text)} read={backend.readAttachment} onOpen={(path) => openTarget(path, true)} onLoad={() => settle.current()} />
@@ -4634,8 +4638,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         {!talkOnly && <VoiceCallBar settings={voiceConfig} candidates={voiceCandidates} who={voiceWho} />}
         {selectedSkills.length > 0 && <div className="skill-chips" role="list" aria-label="Selected skills for this message">
           {selectedSkills.map((skillId) => {
-            const label = getDeckSkill(skillId)?.title ?? skillId;
-            return <span className="skill-chip" role="listitem" key={skillId}>
+            const skill = getDeckSkill(skillId);
+            const label = skill?.title ?? skillId;
+            return <span className="skill-chip" role="listitem" key={skillId} title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : label}>
               <span className="skill-chip-name">{label}</span>
               <button type="button" className="skill-chip-remove" aria-label={`Remove ${label} skill`} onClick={() => toggleSkill(skillId)}>×</button>
             </span>;

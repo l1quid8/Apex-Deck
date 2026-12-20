@@ -3527,9 +3527,9 @@ export function PhoneApp() {
     onTakeBack: (id) => {
       const key = openKey;
       if (!key) return;
-      let text: string;
-      try { text = delivery.takeBack(openChatId, id); } catch (error) { setNotice(words(error)); return; }
-      setDrafts((all) => ({ ...all, [key]: giveBack(all[key] ?? emptyDraft(), { text: splitTldr(text).text, files: [] }) }));
+      let taken: { text: string; skills: string[] };
+      try { taken = delivery.takeBack(openChatId, id); } catch (error) { setNotice(words(error)); return; }
+      setDrafts((all) => ({ ...all, [key]: giveBack(all[key] ?? emptyDraft(), { text: splitTldr(taken.text).text, files: [], ...(taken.skills.length ? { skills: taken.skills } : {}) }) }));
     },
     onSendAnyway: (id) => {
       if (anywayAsk !== id) { setAnywayAsk(id); return; }
@@ -3745,7 +3745,9 @@ export function PhoneApp() {
               if (!receipt || !openPane || openRoom?.stale || openLink.status !== "online") throw new Error("Reconnect to retry this reply.");
               const queue = queueFor(openPane.id, openLink.id);
               const id = await queue.sendTo(message.text, [receipt.participant], undefined, {
-                keepDefault: receipt.keepDefault, interactiveAnswers: receipt.interactiveAnswers,
+                keepDefault: receipt.keepDefault,
+                interactiveAnswers: receipt.interactiveAnswers,
+                ...(message.skills?.length ? { skills: message.skills } : {}),
               });
               if (queue.status(id) === "removed") throw new Error("The message could not be sent. Check the thread notice before retrying.");
             }}
@@ -5538,12 +5540,13 @@ function ThreadView(props: {
             <div className="ph-msg human">
               <p>{splitTldr(message.text).text}</p>
               {(message.skills?.length ?? 0) > 0 && <div className="msg-skills" aria-label="Attached skills">
-                {message.skills!.map((skillId) => (
-                  <span key={skillId} className="msg-skill-pill" title={skillId}>{getDeckSkill(skillId)?.title ?? skillId}</span>
-                ))}
+                {message.skills!.map((skillId) => {
+                  const skill = getDeckSkill(skillId);
+                  return <span key={skillId} className="msg-skill-pill" title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : skillId}>{skill?.title ?? skillId}</span>;
+                })}
               </div>}
               {(message.droppedSkills?.length ?? 0) > 0 && <div className="msg-skills-dropped" role="status">
-                Unavailable skills skipped: {message.droppedSkills!.join(", ")}
+                Skills skipped: {message.droppedSkills!.join(", ")}
               </div>}
               <PhonePictures paths={attachedImages(message.text)} read={readPicture(null)} blocked={props.pictures.blocked} /><PhoneMedia videos={attachedVideos(message.text)} audio={attachedAudio(message.text)} by={null} read={readMedia(null)} blocked={props.pictures.blocked} /><LinkedMedia text={splitTldr(message.text).text} onOpenLink={(url) => { if (/^https?:/i.test(url)) window.open(url, "_blank", "noopener"); }} />
             </div>
@@ -5756,8 +5759,9 @@ function ThreadView(props: {
         {(props.draft.skills?.length ?? 0) > 0 && (
           <div className="ph-skill-chips" role="list" aria-label="Selected skills for this message">
             {props.draft.skills!.map((skillId) => {
-              const label = getDeckSkill(skillId)?.title ?? skillId;
-              return <span key={skillId} className="skill-chip" role="listitem">
+              const skill = getDeckSkill(skillId);
+              const label = skill?.title ?? skillId;
+              return <span key={skillId} className="skill-chip" role="listitem" title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : label}>
                 <span className="skill-chip-name">{label}</span>
                 <button type="button" className="skill-chip-remove" aria-label={`Remove ${label} skill`} onClick={() => props.onRemoveSkill(skillId)}>×</button>
               </span>;

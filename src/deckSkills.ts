@@ -61,6 +61,8 @@ export function searchDeckSkills(query = ""): DeckSkill[] {
   }).map(skill => ({ ...skill }));
 }
 
+// Intentionally expects single-line `name: <id>` frontmatter so the client bundle stays
+// free of a YAML parser; folded or multi-line `name:` shapes are deliberately unsupported.
 function hasExactSkillName(frontmatter: string, id: string): boolean {
   const nameLines = frontmatter.split("\n").filter(line => /^\s*name\s*:/.test(line));
   if (nameLines.length !== 1) return false;

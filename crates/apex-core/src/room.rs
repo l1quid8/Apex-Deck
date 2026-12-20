@@ -1358,7 +1358,9 @@ impl Room {
         let servers = if speaker == Speaker::Human { crate::server_request::parse_server_requests(&text) } else { vec![] };
         let (skills, dropped_skills) = if speaker == Speaker::Human {
             let normalized = crate::deck_skills::normalize_skills(&skills);
-            (normalized.valid, normalized.dropped_unknown)
+            let mut dropped = normalized.dropped_unknown;
+            dropped.extend(normalized.truncated);
+            (normalized.valid, dropped)
         } else {
             (vec![], vec![])
         };
@@ -2641,6 +2643,29 @@ mod approver_tests {
         ).unwrap();
         assert_eq!(posted.skills, vec!["ui-101"]);
         assert_eq!(posted.dropped_skills, vec!["removed-skill"]);
+
+        // Overflow past MAX_MESSAGE_SKILLS is surfaced in dropped_skills rather than silently lost.
+        let ten: Vec<String> = crate::deck_skills::BUNDLED_SKILLS.iter().take(10).map(|s| s.id.to_string()).collect();
+        let capped = room.accept_post_with_skills(
+            Speaker::Human,
+            "@a overflow check",
+            ten.clone(),
+            vec![a.clone()],
+            false,
+            &save,
+        ).unwrap();
+        assert_eq!(capped.skills, ten[..crate::deck_skills::MAX_MESSAGE_SKILLS]);
+        assert_eq!(capped.dropped_skills, ten[crate::deck_skills::MAX_MESSAGE_SKILLS..]);
+
+        // Re-post the single-skill message so the turn/retry checks below inspect it.
+        room.accept_post_with_skills(
+            Speaker::Human,
+            "@a redesign the header again",
+            vec!["ui-101".into(), "removed-skill".into(), "ui-101".into()],
+            vec![a.clone()],
+            false,
+            &save,
+        ).unwrap();
 
         // First turn and same-turn retry both derive notes from the human message's skills.
         let (_, req1) = room.request_for(&a).unwrap();

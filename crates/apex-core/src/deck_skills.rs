@@ -23,7 +23,7 @@ pub struct SkillSummary {
 pub struct NormalizedSkills {
     pub valid: Vec<String>,
     pub dropped_unknown: Vec<String>,
-    pub truncated: usize,
+    pub truncated: Vec<String>,
 }
 
 pub fn list_skills() -> Vec<SkillSummary> {
@@ -57,7 +57,7 @@ pub fn normalize_skills(skills: &[String]) -> NormalizedSkills {
                 if out.valid.len() < MAX_MESSAGE_SKILLS {
                     out.valid.push(bundled.id.to_string());
                 } else {
-                    out.truncated += 1;
+                    out.truncated.push(bundled.id.to_string());
                 }
             }
         } else if seen_unknown.insert(id.to_string()) {
@@ -117,7 +117,8 @@ mod tests {
         assert_eq!(normalized.valid.len(), MAX_MESSAGE_SKILLS);
         assert_eq!(normalized.valid[0], "ui-101");
         assert_eq!(normalized.dropped_unknown, vec!["removed-skill"]);
-        assert_eq!(normalized.truncated, BUNDLED_SKILLS.len() - MAX_MESSAGE_SKILLS);
+        assert_eq!(normalized.truncated.len(), BUNDLED_SKILLS.len() - MAX_MESSAGE_SKILLS);
+        assert!(normalized.truncated.iter().all(|id| !normalized.valid.contains(id)));
     }
 
     #[test]

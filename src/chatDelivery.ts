@@ -161,6 +161,7 @@ function assertState(value: unknown): asserts value is ChatDeliveryState {
       if (!item.id || !item.machine?.id || !item.room || typeof item.text !== 'string' || !Array.isArray(item.targets) || !Array.isArray(item.replySeqs)
         || !['unsent', 'uncertain', 'delivered'].includes(item.state) || (item.accepted !== undefined && !states.includes(item.accepted))
         || (item.fenceClaimed !== undefined && typeof item.fenceClaimed !== 'boolean')
+        || (item.skills !== undefined && (!Array.isArray(item.skills) || item.skills.some(skill => typeof skill !== 'string')))
         || item.targets.some(target => typeof target !== 'string') || item.replySeqs.some(seq => !Number.isSafeInteger(seq))) throw new Error('Invalid saved outbox');
     }
   }
@@ -334,11 +335,11 @@ export class ChatDeliveryController {
   }
   /** Take a message that never left the phone back out of the outbox, for the box to hold again.
    *  Only an unsent one: anything that may have reached a machine stays, so it can't be answered unseen. */
-  takeBack(chatId: string, id: string): string {
+  takeBack(chatId: string, id: string): { text: string; skills: string[] } {
     const item = this.outbox(chatId, id);
     if (item.state !== 'unsent' || this.sending.has(JSON.stringify([item.machine.id, item.room, id]))) throw new Error('This message may already have been sent, so it stays.');
     this.update(next => { next.chats[chatId].outbox = next.chats[chatId].outbox.filter(message => message.id !== id); });
-    return item.text;
+    return { text: item.text, skills: [...(item.skills ?? [])] };
   }
   async flush(chatId: string): Promise<void> {
     for (const item of [...this.chat(chatId).outbox]) if (item.state === 'unsent') await this.send(chatId, item.id);
@@ -559,7 +560,7 @@ export class ChatDeliveryController {
   async retry(chatId: string, messageId: string): Promise<string> {
     const original = this.outbox(chatId, messageId);
     if (original.accepted !== 'interrupted' && original.accepted !== 'fenced') throw new Error('Only a stopped or fenced message can be retried');
-    const id = this.enqueue(chatId, original.text, original.targets);
+    const id = this.enqueue(chatId, original.text, original.targets, original.skills ?? []);
     this.update(next => { next.chats[chatId].outbox.find(item => item.id === id)!.retryOf = messageId; });
     await this.send(chatId, id); return id;
   }
@@ -567,7 +568,7 @@ export class ChatDeliveryController {
     if (acknowledgement.acknowledgeDuplicateRisk !== true) throw new Error('Acknowledge the risk of a duplicate answer before sending anyway');
     const original = this.outbox(chatId, messageId);
     if (original.state !== 'uncertain' && original.accepted !== 'running') throw new Error('This message does not have an uncertain answer');
-    const id = this.enqueue(chatId, original.text, original.targets);
+    const id = this.enqueue(chatId, original.text, original.targets, original.skills ?? []);
     this.update(next => { const item = next.chats[chatId].outbox.find(item => item.id === id)!; item.retryOf = messageId; item.duplicateRiskAcknowledged = true; });
     await this.send(chatId, id); return id;
   }

@@ -43,10 +43,9 @@ mod tests {
         runtime.block_on(async {
             *host.handle("r").unwrap().room.lock().await = Room::new(vec![bot.clone()], RoomOptions::default());
 
-            let listed = host.call(Command::from_json(json!({"cmd": "skills_list", "args": {}})).unwrap()).await.unwrap();
-            let arr = listed.as_array().unwrap();
-            assert_eq!(arr.len(), 15);
-            assert!(arr.iter().any(|item| item["id"] == "ui-101"));
+            let listed = super::SkillsSubsystem::new().list();
+            assert_eq!(listed.len(), 15);
+            assert!(listed.iter().any(|item| item.id == "ui-101"));
 
             let post = Command::from_json(json!({
                 "cmd": "room_post",
