@@ -2073,12 +2073,21 @@ mod live {
             assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
                 "That wasn't the step you named before Return, so I didn't do it", "{said}");
         }
+        // The first step is checked on its own even when a step follows the Return (review of 7f4ac432).
+        let d = decider(|n, r| Ok(match n { 0 => press_key(view_of(r), "tab"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "press - then Enter, then click OK").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new());
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
+            "That wasn't the step you named before Return, so I didn't do it");
         // In a longer request the steps on the way are the model's, so a wrong step there still goes, but never
         // unlocks the Return.
         let d = decider(|n, r| Ok(match n { 0 => press_key(view_of(r), "tab"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
         let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
         r.autopilot.store(true, Ordering::SeqCst);
-        goal(&mut r.app, "press - then Enter, then click OK").await;
+        goal(&mut r.app, "in this box, press - then Enter").await;
         let seen = r.app.goal_over().await;
         assert_eq!(keys_sent(&r), vec![json!("tab")]);
         assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
@@ -2144,7 +2153,7 @@ mod live {
             let seen = r.app.goal_over().await;
             assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new(), "{status}");
             assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
-                "I couldn't confirm the step before Return went in, so I didn't press it", "{status}");
+                "I couldn't confirm that went in, so I didn't press Return", "{status}");
         }
         // Uncertain, then Continue: still no Return.
         let reply = Arc::new(|m: &str, p: &serde_json::Value| {
@@ -2274,6 +2283,171 @@ mod live {
             .map(|(_, p)| p["proposal"]["keys"].clone()).collect()
     }
 
+    /// Every act's verb and, for keys, the combo: "return", "tab", "click", "type".
+    fn acts_sent(r: &Rig) -> Vec<String> {
+        r.log.lock().unwrap().iter().filter(|(m, _)| m == "driver/act")
+            .map(|(_, p)| match p["proposal"]["verb"].as_str().unwrap() {
+                "press_key" => p["proposal"]["keys"].as_str().unwrap().to_string(),
+                "type_text" => "type".into(),
+                v => v.to_string(),
+            }).collect()
+    }
+
+    #[tokio::test]
+    async fn words_after_a_named_return_end_the_request_or_name_its_one_next_step() {
+        // Review of 7f4ac432: an unrecognized suffix turned off both the end on Return and the first-step check.
+        let plan = |steps: Vec<Proposal>| {
+            let steps = Arc::new(steps);
+            decider(move |n, r| Ok(match steps.get(n) {
+                Some(p) => { let mut p = p.clone(); p.view = view_of(r); p }
+                None => finish(view_of(r)),
+            }), false)
+        };
+        let ret = || press_key(1, "return");
+        for (said, steps, acts, says) in [
+            ("press Enter only", vec![ret(), click(1, "e1")], vec!["return"], "Pressed Return"),
+            ("press Enter once", vec![ret(), press_key(1, "backspace")], vec!["return"], "Pressed Return"),
+            ("press Enter and stop", vec![ret(), press_key(1, "tab")], vec!["return"], "Pressed Return"),
+            ("press Enter but don't click anything", vec![ret(), click(1, "e1")], vec!["return"], "Pressed Return"),
+            ("press Enter for me", vec![ret(), click(1, "e1")], vec!["return"], "Pressed Return"),
+            ("press minus then Enter for me", vec![press_key(1, "tab"), press_key(1, "minus"), ret()], vec![],
+                "That wasn't the step you named before Return, so I didn't do it"),
+            ("type “hello” and press Enter for me", vec![press_key(1, "tab"), type_text(1, None, "v1"), ret()], vec![],
+                "That wasn't the step you named before Return, so I didn't do it"),
+            ("press minus then Enter for me", vec![press_key(1, "minus"), ret(), press_key(1, "tab")], vec!["minus", "return"], "Pressed Return"),
+            // One step named after it: exactly that step, once, and the request ends on it.
+            ("press Enter then press Tab", vec![ret(), press_key(1, "backspace")], vec!["return"],
+                "That wasn't the step you asked for after Return, so I didn't do it"),
+            ("press Enter then press Tab", vec![ret(), finish(1)], vec!["return"], "I didn't do the step after Return, so that isn't done"),
+            ("press Enter then press Tab", vec![ret(), press_key(1, "tab"), press_key(1, "tab")], vec!["return", "tab"], "All done"),
+            ("press Enter then press Tab", vec![press_key(1, "tab"), ret()], vec![], "Return was next, so I didn't do anything else"),
+            // Anything the Host can't bind to one step: nothing at all.
+            ("press Enter twice", vec![ret(), ret()], vec![], ""),
+            ("press Enter then press Tab and click OK", vec![ret(), press_key(1, "tab")], vec![], ""),
+            ("press Enter but don't click anything, then press Tab", vec![ret(), press_key(1, "tab")], vec![], ""),
+        ] {
+            let mut r = rig(plan(steps), Level::Supervised, true, default(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(acts_sent(&r), acts, "{said}");
+            let says = if says.is_empty() { "I couldn't tell exactly what you want after Return, so I didn't do anything. Ask for one step after it, like press enter then press tab" } else { says };
+            assert_eq!(last_text(&seen), says, "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_step_before_a_named_return_goes_once_and_must_be_verified() {
+        // Review of 7f4ac432: an unverified first step was retried, and the second, verified one unlocked Return.
+        let blue = Arc::new(|m: &str, p: &serde_json::Value| -> Option<serde_json::Value> {
+            let mut a = default_reply(m, p)?;
+            if m == "driver/observe" {
+                a["elements"] = json!([{"ref":"b0","role":"AXButton","label":"Blue","enabled":true,"frame":[1,1,5,5],"value":null,"actions":["press"]}]);
+            }
+            if m == "driver/act" && p["binding"]["view"] == 1 { a["status"] = json!("not_checked"); }
+            Some(a)
+        });
+        for (said, first, status) in [("type “hello” and press Enter", type_text(1, None, "v1"), "not_checked"),
+            ("type “hello” and press Enter", type_text(1, None, "v1"), "no_visible_change"),
+            ("press minus then Enter", press_key(1, "minus"), "no_visible_change"),
+            ("click Blue and press Enter", click(1, "b0"), "not_checked")] {
+            let first = Arc::new(first);
+            let f = first.clone();
+            let d = decider(move |n, r| Ok(match n {
+                0 | 1 => { let mut p = (*f).clone(); p.view = view_of(r); p }
+                2 => press_key(view_of(r), "return"),
+                _ => finish(view_of(r)),
+            }), false);
+            let reply: Arc<Reply> = if said.starts_with("click") { blue.clone() } else {
+                Arc::new(move |m: &str, p: &serde_json::Value| {
+                    let mut a = default_reply(m, p)?;
+                    if m == "driver/act" && p["binding"]["view"] == 1 { a["status"] = json!(status); }
+                    Some(a)
+                })
+            };
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), 1, "{said} {status}: the step went once, nothing after");
+            assert_eq!(last_text(&seen), "I couldn't confirm that went in, so I didn't press Return", "{said} {status}");
+        }
+        // Uncertain, then Continue: the step is not repeated and Return never goes.
+        for (said, first) in [("type “hello” and press Enter", type_text(1, None, "v1")), ("press minus then Enter", press_key(1, "minus"))] {
+            let first = Arc::new(first);
+            let f = first.clone();
+            let d = decider(move |n, r| Ok(match n {
+                0 | 1 => { let mut p = (*f).clone(); p.view = view_of(r); p }
+                _ => press_key(view_of(r), "return"),
+            }), false);
+            let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/act" && p["binding"]["view"] == 1 { a["status"] = json!("uncertain"); }
+                Some(a)
+            });
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            r.app.until(|v| v["phase"] == "held").await;
+            r.app.send("continue", json!({})).await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), 1, "{said}");
+            assert_eq!(last_text(&seen), "I couldn't confirm the step before Return went in, so I didn't do anything more", "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_return_interrupted_before_approval_is_not_reported_pressed() {
+        // Review of 7f4ac432: takeover before approval, then Continue, said "I already pressed Return for that".
+        for how in ["takeover", "pause"] {
+            let d = decider(|_, r| Ok(press_key(view_of(r), "return")), false);
+            let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+            goal(&mut r.app, "press Enter").await;
+            r.app.until(is_confirm).await;
+            if how == "takeover" {
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
+                r.app.until(|v| v["phase"] == "held").await;
+            } else {
+                r.app.send("pause", json!({})).await;
+                r.app.until(|v| v["phase"] == "paused").await;
+                r.app.send("resume", json!({})).await;
+                r.app.until(|v| v["state"] == "ready").await;
+            }
+            assert_eq!(r.count("driver/act"), 0, "{how}");
+            r.app.send("continue", json!({})).await;
+            // Nothing went, so the Return is asked for again rather than reported done.
+            let seen = r.app.until(|v| is_confirm(v) || v["phase"] == "ready" && v.get("state").is_none()).await;
+            let second = seen.last().unwrap().clone();
+            if how == "pause" {
+                // Pause ends the goal: Continue starts nothing, and nothing claims a Return went.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(r.count("driver/act"), 0);
+                assert!(!r.app.lines.iter().any(|v| v.to_string().contains("already pressed")), "{:?}", r.app.lines);
+                continue;
+            }
+            assert!(is_confirm(&second), "{how}: {seen:?}");
+            assert_eq!(r.count("driver/act"), 0, "{how}");
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,
+                "action_id":second["action_id"],"approved":true}}));
+            let seen = r.app.goal_over().await;
+            assert_eq!(acts_sent(&r), vec!["return"], "{how}");
+            assert_eq!(last_text(&seen), "Pressed Return", "{how}");
+        }
+        // A zero-effect receipt never says it went.
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            let mut a = default_reply(m, p)?;
+            if m == "driver/act" { a["effects"] = json!(0); }
+            Some(a)
+        });
+        let d = decider(|_, r| Ok(press_key(view_of(r), "return")), false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "press Enter").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(r.count("driver/act"), 1);
+        assert_eq!(last_text(&seen), "I couldn't confirm Return went in, so I stopped");
+    }
+
     #[tokio::test]
     async fn a_named_modified_return_binds_the_planner_with_or_without_a_named_box() {
         // Review of 0a6cd613: with no named box, or with spoken spellings, a planner's plain Return was admitted.
@@ -2296,9 +2470,9 @@ mod live {
 
     #[tokio::test]
     async fn the_same_modifiers_in_any_order_are_the_same_chord_and_still_go_once() {
-        for (said, planned, sent) in [("press shift+cmd+return twice", "cmd+shift+return", "cmd+shift+return"),
-            ("press cmd+shift+return twice", "shift+cmd+return", "cmd+shift+return"),
-            ("press fn+shift+return twice", "fn+shift+return", "shift+fn+return")] {
+        for (said, planned, sent) in [("press shift+cmd+return", "cmd+shift+return", "cmd+shift+return"),
+            ("press cmd+shift+return", "shift+cmd+return", "cmd+shift+return"),
+            ("press fn+shift+return", "fn+shift+return", "shift+fn+return")] {
             let d = decider(move |n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 | 2 => press_key(view_of(r), planned), _ => finish(view_of(r)) }), false);
             let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
@@ -2332,7 +2506,9 @@ mod live {
         goal(&mut r.app, "type hello into Note and then press shift+return twice").await;
         let seen = r.app.goal_over().await;
         assert_eq!(return_acts(&r), 0);
-        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Typed, but that wasn't the key you asked for, so I didn't press it");
+        // "twice" can't be one Return: only the named edit goes, then nothing (review of 7f4ac432).
+        assert_eq!(r.count("driver/act"), 1);
+        assert!(seen.last().unwrap()["message"]["spans"][0]["text"].as_str().unwrap().starts_with("I couldn't tell exactly what you want after Return"));
     }
 
     #[tokio::test]

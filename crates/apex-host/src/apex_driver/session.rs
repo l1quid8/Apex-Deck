@@ -407,14 +407,41 @@ pub(super) struct Core {
     pub cue_window: Duration,
     /// The Return after this goal's named edit (`decision::submit`). Kept across Continue; only a new goal resets it.
     pub submit: Submit,
-    /// The one Return the person's words named for this goal has been proposed (review of 3e875f5f: "press enter"
-    /// went twice at the cursor, Continue included). Only a new goal resets it.
+    /// The one Return the person's words named for this goal was sent to the helper (review of 3e875f5f: "press
+    /// enter" went twice at the cursor, Continue included; review of 7f4ac432: set only once sent, so a takeover
+    /// before approval never reports it pressed). Only a new goal resets it.
     pub return_spent: bool,
+    /// The step named before that Return was sent: it goes once, verified or not (review of 7f4ac432).
+    pub prior_spent: bool,
+    /// The one step named after that Return was sent: the request is over.
+    pub tail_spent: bool,
+    /// Which of those marks the act being confirmed sets, at the moment it is sent.
+    pub pending_spend: Option<Spend>,
     /// Acts delivered since the goal began or since its last verified named edit: a Return named after another
     /// step ("press - then enter") may go only once something has gone in between.
     pub acts_since_edit: u32,
     /// The act last delivered since then, for a Return bound to the step named before it.
     pub last_act: Option<super::decision::Done>,
+}
+
+/// A one-use step of a request that names a Return, marked spent when its act is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Spend {
+    Prior,
+    Return,
+    Tail,
+}
+
+impl Core {
+    /// Marks the pending one-use step spent: called right before its act goes to the helper.
+    pub(super) fn spend_pending(&mut self) {
+        match self.pending_spend.take() {
+            Some(Spend::Prior) => self.prior_spent = true,
+            Some(Spend::Return) => self.return_spent = true,
+            Some(Spend::Tail) => self.tail_spent = true,
+            None => {}
+        }
+    }
 }
 
 /// Whether this goal may still send the Return into the box it just typed into.
@@ -453,6 +480,9 @@ impl Core {
             cue_window: CUE_WINDOW,
             submit: Submit::None,
             return_spent: false,
+            prior_spent: false,
+            tail_spent: false,
+            pending_spend: None,
             acts_since_edit: 0,
             last_act: None,
         }
