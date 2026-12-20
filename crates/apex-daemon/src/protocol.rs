@@ -698,6 +698,37 @@ where
                             }
                             continue;
                         }
+                        let maybe_live = match &request {
+                            crate::voice::session::VoiceRequest::VoiceLiveSession { sdp, model, voice, instructions, tools, room: _, participant: _ } => {
+                                Some((sdp.clone(), model.clone(), voice.clone(), instructions.clone(), tools.clone()))
+                            }
+                            _ => None,
+                        };
+                        if let Some((sdp, model, voice_name, instructions, tools)) = maybe_live {
+                            let unknown = matches!(&request, crate::voice::session::VoiceRequest::VoiceLiveSession { room, .. }
+                                if room.strip_prefix("assistant:").is_some_and(|assistant| daemon.host.personal_get(assistant).is_err()));
+                            // GPT-Live-1.2 SDP exchange – never log key or SDP body.
+                            let api_key = crate::voice::live::lookup_key();
+                            let result = match api_key {
+                                _ if unknown => Err("This assistant isn't on this machine.".to_string()),
+                                None => Err(format!("Missing OpenAI API key. {}", crate::voice::live::SUBSCRIPTION_REJECTED_HINT)),
+                                Some(key) => {
+                                    let args = crate::voice::live::LiveSessionArgs { sdp, model, voice: voice_name, instructions, tools };
+                                    match crate::voice::live::create_session(&key, args, None).await {
+                                        Ok(session) => Ok(serde_json::to_value(session).unwrap()),
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                            };
+                            let frame = match result {
+                                Ok(v) => json!({"id":id,"ok":v}).to_string(),
+                                Err(e) => refusal(json!(id), e),
+                            };
+                            if let Err(stop) = send(&mut output, &mut guard, frame).await {
+                                return stop.into();
+                            }
+                            continue;
+                        }
                         let maybe_meta = match &request {
                             crate::voice::session::VoiceRequest::VoiceMetaSession { model, room: _, participant: _ } => Some(model.clone()),
                             _ => None,
@@ -768,6 +799,7 @@ where
                             }
                             crate::voice::session::VoiceRequest::VoiceRealtimeSession { .. } => unreachable!("realtime handled above"),
                             crate::voice::session::VoiceRequest::VoiceMetaSession { .. } => unreachable!("meta handled above"),
+                            crate::voice::session::VoiceRequest::VoiceLiveSession { .. } => unreachable!("live handled above"),
                         };
                         let frame = match result {
                             Ok(v) => json!({"id":id,"ok":v}).to_string(),
@@ -1184,7 +1216,7 @@ fn read_request(text: &str) -> Result<(u64, Request), String> {
     }
     if value["cmd"]
         .as_str()
-        .is_some_and(|c| c.starts_with("voice_server_") || c.starts_with("voice_realtime_") || c.starts_with("voice_meta_"))
+        .is_some_and(|c| c.starts_with("voice_server_") || c.starts_with("voice_realtime_") || c.starts_with("voice_meta_") || c.starts_with("voice_live_"))
     {
         return serde_json::from_value(value)
             .map(|r| (id, Request::Voice(r)))
@@ -2567,6 +2599,12 @@ mod tests {
         let (id3, req3) = read_request(frame3).expect("should parse");
         assert_eq!(id3, 3);
         assert!(matches!(req3, Request::Voice(crate::voice::session::VoiceRequest::VoiceMetaSession { .. })), "expected VoiceMetaSession");
+
+        // GPT-Live-1.2 session must route to VoiceRequest::VoiceLiveSession
+        let frame4 = r#"{"id":4,"cmd":"voice_live_session","args":{"room":"r","sdp":"v=0\r\n","model":"gpt-live-1.2"}}"#;
+        let (id4, req4) = read_request(frame4).expect("should parse");
+        assert_eq!(id4, 4);
+        assert!(matches!(req4, Request::Voice(crate::voice::session::VoiceRequest::VoiceLiveSession { .. })), "expected VoiceLiveSession");
     }
 
     #[test]

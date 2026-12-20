@@ -3844,6 +3844,17 @@ export type VoiceRequest = {
     room: string;
   };
   cmd: "voice_meta_session";
+} | {
+  args: {
+    instructions?: string | null;
+    model?: string | null;
+    participant?: string | null;
+    room: string;
+    sdp: string;
+    tools?: Array<unknown> | null;
+    voice?: string | null;
+  };
+  cmd: "voice_live_session";
 };
 
 /**
@@ -5349,6 +5360,15 @@ export interface Commands {
   };
   usage_snapshot: Record<string, never>;
   voice_capabilities: Record<string, never>;
+  voice_live_session: {
+    instructions?: string | null;
+    model?: string | null;
+    participant?: string | null;
+    room: string;
+    sdp: string;
+    tools?: Array<unknown> | null;
+    voice?: string | null;
+  };
   voice_meta_session: {
     model?: string | null;
     participant?: string | null;
