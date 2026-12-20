@@ -1466,22 +1466,10 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub const OPEN: Policy = Policy {
-        provenance: false,
-        linux_cli: false,
-    };
-    pub const PROTECTED: Policy = Policy {
-        provenance: true,
-        linux_cli: false,
-    };
-    pub const OPEN_TERMINAL: Policy = Policy {
-        provenance: false,
-        linux_cli: true,
-    };
-    pub const PROTECTED_TERMINAL: Policy = Policy {
-        provenance: true,
-        linux_cli: true,
-    };
+    pub const OPEN: Policy = Policy { provenance: false, linux_cli: false };
+    pub const PROTECTED: Policy = Policy { provenance: true, linux_cli: false };
+    pub const OPEN_TERMINAL: Policy = Policy { provenance: false, linux_cli: true };
+    pub const PROTECTED_TERMINAL: Policy = Policy { provenance: true, linux_cli: true };
 }
 
 impl Command {
