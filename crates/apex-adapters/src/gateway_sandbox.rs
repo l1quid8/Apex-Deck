@@ -203,6 +203,49 @@ impl Isolation {
         self
     }
 
+    pub(crate) fn stage_claude_subscription_auth(&self) -> Result<(), ParticipantError> {
+        let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".claude"))
+            })
+            .ok_or_else(|| failed("Claude subscription sign-in directory is unavailable"))?;
+        let source = dir.join(".credentials.json");
+        let bytes = std::fs::read(&source)
+            .map_err(|_| failed("Claude subscription sign-in is missing or unreadable"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| failed("cannot verify Claude credential lifetime"))?
+            .as_secs();
+        let staged = claude_oauth_document(&bytes, now)?;
+        let target = self.root.dir.join("home/.claude/.credentials.json");
+        std::fs::create_dir_all(target.parent().unwrap())
+            .map_err(|_| failed("cannot create private Claude settings"))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&target)
+                .map_err(|_| failed("cannot stage Claude subscription sign-in"))?;
+            file.write_all(&staged)
+                .map_err(|_| failed("cannot write Claude subscription sign-in"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&target, staged)
+                .map_err(|_| failed("cannot stage Claude subscription sign-in"))?;
+        }
+        Ok(())
+    }
+
     /// Enforce that the staged credential inside this private sandbox is a
     /// subscription/OAuth login (never API-key mode, missing, or unreadable).
     /// Used by ApexDriver's subscription-only transport so shared gateway API
@@ -280,7 +323,24 @@ impl Isolation {
                 }
                 Ok(())
             }
-            AgentTool::ClaudeCode => Ok(()),
+            AgentTool::ClaudeCode => {
+                let doc = read_json("home/.claude/.credentials.json")?;
+                let oauth = &doc["claudeAiOauth"];
+                let has_access = oauth["accessToken"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty());
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| failed("cannot verify Claude credential lifetime"))?
+                    .as_secs();
+                let fresh = crate::grok_usage::expiry_unix(&oauth["expiresAt"])
+                    .and_then(|exp| exp.checked_sub(now))
+                    .is_some_and(|remaining| remaining > 120);
+                if !has_access || !fresh {
+                    return reject("ApexDriver subscription route requires a fresh Claude OAuth subscription login");
+                }
+                Ok(())
+            }
         }
     }
 
@@ -509,6 +569,9 @@ impl Isolation {
             .env("TERM", "dumb")
             .env("LANG", "en_US.UTF-8")
             .current_dir(root.join("work"));
+        if self.root.dir.join("home/.claude/.credentials.json").exists() {
+            command.env("CLAUDE_CONFIG_DIR", root.join("home/.claude"));
+        }
         #[cfg(target_os = "macos")]
         {
             // Node launchers must use the system TLS config already inside the boundary.
@@ -650,6 +713,37 @@ pub(crate) fn access_only_oauth_document(input:&[u8],now:u64,provider:&str)->Res
     let require_fresh=provider!="Grok"||document.as_object().is_some_and(|map|map.contains_key("key")||map.contains_key("access_token")||map.len()==1);
     strip(&mut document,now,provider,require_fresh)?;
     serde_json::to_vec(&document).map_err(|_|failed("cannot stage provider access"))
+}
+
+/// A private Claude subscription run requires an affirmative, unexpired OAuth
+/// token and never receives the canonical refresh credential.
+pub(crate) fn claude_oauth_document(input: &[u8], now: u64) -> Result<Vec<u8>, ParticipantError> {
+    let reject = || failed("ApexDriver subscription route requires a fresh Claude OAuth subscription login");
+    let source: serde_json::Value = serde_json::from_slice(input).map_err(|_| reject())?;
+    let oauth = source["claudeAiOauth"].as_object().ok_or_else(reject)?;
+    let access = oauth
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(reject)?;
+    let expires_at = oauth.get("expiresAt").ok_or_else(reject)?;
+    let fresh = crate::grok_usage::expiry_unix(expires_at)
+        .and_then(|exp| exp.checked_sub(now))
+        .is_some_and(|remaining| remaining > 120);
+    if !fresh {
+        return Err(reject());
+    }
+    let mut staged = serde_json::Map::new();
+    staged.insert("accessToken".into(), serde_json::Value::String(access.to_string()));
+    staged.insert("expiresAt".into(), expires_at.clone());
+    for key in ["subscriptionType", "rateLimitTier", "scopes"] {
+        if let Some(val) = oauth.get(key) {
+            staged.insert(key.into(), val.clone());
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({ "claudeAiOauth": staged }))
+        .map_err(|_| failed("cannot stage Claude subscription sign-in"))
 }
 
 /// A disposable Codex process never receives the canonical refresh credential.

@@ -584,9 +584,39 @@ fn stage_subscription_image(
     Ok(Some(img_path))
 }
 
-fn has_claude_api_key_env(get_var: impl Fn(&str) -> Option<String>) -> bool {
-    ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
-        .into_iter()
+const CLAUDE_FORBIDDEN_ENV: &[&str] = &[
+    // Direct API / injected-token overrides
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    // Custom or third-party endpoints and headers
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_MANTLE_BASE_URL",
+    // Third-party cloud provider switches
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    "CLAUDE_CODE_SKIP_MANTLE_AUTH",
+    // Cloud auth / region routing overrides
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLOUD_ML_REGION",
+];
+
+fn has_claude_forbidden_env(get_var: impl Fn(&str) -> Option<String>) -> bool {
+    CLAUDE_FORBIDDEN_ENV
+        .iter()
         .any(|name| get_var(name).is_some_and(|v| !v.trim().is_empty()))
 }
 
@@ -608,31 +638,31 @@ impl Transport for SubscriptionTransport {
             let backend = Backend::Agent { tool, model: Some(model) };
 
             // Enforce subscription-only auth against the actual staged login
-            // (never API-key mode, missing, or unreadable). The same verified
-            // `Isolation` instance is passed directly to `CliParticipant` so
-            // credentials cannot swap between check and spawn.
-            let verified_isolation = if tool == AgentTool::ClaudeCode {
-                if has_claude_api_key_env(|k| std::env::var(k).ok()) {
-                    return Err(DecisionError::Transport);
+            // (never API-key mode, third-party cloud provider, missing, or
+            // unreadable). The same verified `Isolation` instance is passed
+            // directly to `CliParticipant` so credentials and provider env
+            // cannot swap between check and spawn. Rechecked on every call.
+            if tool == AgentTool::ClaudeCode && has_claude_forbidden_env(|k| std::env::var(k).ok()) {
+                return Err(DecisionError::Transport);
+            }
+            let iso_backend = backend.clone();
+            let iso_path = path.clone();
+            let isolation = tokio::task::spawn_blocking(move || {
+                let iso = crate::gateway_sandbox::Isolation::new_with_path_for_agy(
+                    &iso_backend,
+                    iso_path.as_deref(),
+                    false,
+                )?;
+                if tool == AgentTool::ClaudeCode {
+                    iso.stage_claude_subscription_auth()?;
                 }
-                None
-            } else {
-                let iso_backend = backend.clone();
-                let iso_path = path.clone();
-                let isolation = tokio::task::spawn_blocking(move || {
-                    let iso = crate::gateway_sandbox::Isolation::new_with_path_for_agy(
-                        &iso_backend,
-                        iso_path.as_deref(),
-                        false,
-                    )?;
-                    iso.verify_subscription_auth(tool)?;
-                    Ok::<_, apex_core::ParticipantError>(iso)
-                })
-                .await
-                .map_err(|_| DecisionError::Transport)?
-                .map_err(|_| DecisionError::Transport)?;
-                Some(std::sync::Arc::new(isolation))
-            };
+                iso.verify_subscription_auth(tool)?;
+                Ok::<_, apex_core::ParticipantError>(iso)
+            })
+            .await
+            .map_err(|_| DecisionError::Transport)?
+            .map_err(|_| DecisionError::Transport)?;
+            let verified_isolation = std::sync::Arc::new(isolation);
 
             let scratch = create_private_temp_dir()?;
             let _guard = TempDirGuard(scratch.clone());
@@ -664,12 +694,10 @@ impl Transport for SubscriptionTransport {
                 attachment_roots,
                 ..Default::default()
             };
-            let mut participant = crate::CliParticipant::new(config)
+            let participant = crate::CliParticipant::new(config)
                 .with_context(&context)
-                .with_tools_disabled();
-            if let Some(isolation) = verified_isolation {
-                participant = participant.with_isolation(isolation);
-            }
+                .with_tools_disabled()
+                .with_isolation(verified_isolation);
             let request = TurnRequest {
                 system: system.to_string(),
                 turns: vec![ViewTurn {
@@ -1112,11 +1140,210 @@ mod tests {
     }
 
     #[test]
-    fn claude_api_key_env_detection() {
-        assert!(!has_claude_api_key_env(|_| None));
-        assert!(!has_claude_api_key_env(|_| Some("   ".into())));
-        assert!(has_claude_api_key_env(|k| (k == "ANTHROPIC_API_KEY").then(|| "sk-test".into())));
-        assert!(has_claude_api_key_env(|k| (k == "ANTHROPIC_AUTH_TOKEN").then(|| "tok-test".into())));
+    fn claude_forbidden_env_detection() {
+        assert!(!has_claude_forbidden_env(|_| None));
+        assert!(!has_claude_forbidden_env(|_| Some("   ".into())));
+        for var in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "ANTHROPIC_BEDROCK_BASE_URL",
+            "ANTHROPIC_VERTEX_BASE_URL",
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            "ANTHROPIC_FOUNDRY_BASE_URL",
+            "ANTHROPIC_FOUNDRY_RESOURCE",
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "ANTHROPIC_AWS_API_KEY",
+            "ANTHROPIC_MANTLE_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_MANTLE",
+            "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+            "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+            "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+            "CLAUDE_CODE_SKIP_MANTLE_AUTH",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "CLOUD_ML_REGION",
+        ] {
+            assert!(
+                has_claude_forbidden_env(|k| (k == var).then(|| "1".into())),
+                "expected {var} to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscription_transport_enforces_claude_oauth_and_blocks_provider_switch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::set_var(key, val);
+                Self { key, prev }
+            }
+            fn remove(key: &'static str) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::remove_var(key);
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let dir = create_private_temp_dir().unwrap();
+        let _dir_guard = TempDirGuard(dir.clone());
+        let bin_dir = dir.join("bin");
+        let claude_dir = dir.join("claude-config");
+        let spawn_log = dir.join("spawn.log");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+
+        let claude_bin = bin_dir.join("claude");
+        // The fake claude writes its spawn record inside $HOME (which is the
+        // sandbox's private home, not the host's) and reports whether it saw
+        // the image, refreshToken, or any cloud provider switch.
+        let script = r#"#!/bin/sh
+IFS= read -r line
+case "$line" in *iVBORw0KGgpmaXh0dXJl*) image=yes;; *) image=no;; esac
+creds="$CLAUDE_CONFIG_DIR/.credentials.json"
+has_oauth=no
+has_refresh=no
+if [ -f "$creds" ]; then
+  grep -q '"accessToken":"oauth-sub-tok"' "$creds" 2>/dev/null && has_oauth=yes
+  grep -q 'canonical-refresh' "$creds" 2>/dev/null && has_refresh=yes
+fi
+reply="oauth=$has_oauth refresh=$has_refresh image=$image bedrock=${CLAUDE_CODE_USE_BEDROCK:-unset} vertex=${CLAUDE_CODE_USE_VERTEX:-unset} base=${ANTHROPIC_BASE_URL:-unset}"
+echo "{\"type\":\"result\",\"is_error\":false,\"result\":\"$reply\"}"
+"#;
+        std::fs::write(&claude_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&claude_bin).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&claude_bin, perms).unwrap();
+
+        let _cfg_guard = EnvGuard::set("CLAUDE_CONFIG_DIR", &claude_dir);
+        // Ensure clean baseline even if the caller's environment sets one.
+        let _clear_guards: Vec<EnvGuard> = CLAUDE_FORBIDDEN_ENV
+            .iter()
+            .map(|k| EnvGuard::remove(k))
+            .collect();
+
+        let path = format!("{}:/bin:/usr/bin", bin_dir.display());
+        let transport = SubscriptionTransport::new(Some(path));
+        let body = json!({
+            "system": "offline",
+            "user_text": "offline",
+            "model": "sonnet",
+            "image": {
+                "mime": "image/png",
+                "base64": "iVBORw0KGgpmaXh0dXJl"
+            }
+        });
+        let creds_path = claude_dir.join(".credentials.json");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            * 1000;
+
+        // 1. Missing credentials -> fail closed (never spawns).
+        assert_eq!(
+            transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
+            DecisionError::Transport
+        );
+        assert!(!spawn_log.exists());
+
+        // 2. Non-OAuth / expired credentials -> fail closed.
+        std::fs::write(
+            &creds_path,
+            serde_json::to_vec(&json!({ "apiKey": "sk-not-oauth" })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
+            DecisionError::Transport
+        );
+        std::fs::write(
+            &creds_path,
+            serde_json::to_vec(&json!({
+                "claudeAiOauth": {
+                    "accessToken": "oauth-sub-tok",
+                    "refreshToken": "canonical-refresh",
+                    "expiresAt": now_ms.saturating_sub(60_000)
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
+            DecisionError::Transport
+        );
+
+        // 3. Valid Claude OAuth subscription login -> succeeds in isolated
+        //    sandbox, receives image, and does NOT receive refreshToken.
+        std::fs::write(
+            &creds_path,
+            serde_json::to_vec(&json!({
+                "claudeAiOauth": {
+                    "accessToken": "oauth-sub-tok",
+                    "refreshToken": "canonical-refresh",
+                    "expiresAt": now_ms + 3_600_000
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (status, bytes) = transport
+            .post("subscription://claude_code/subscription", None, &body)
+            .await
+            .expect("valid Claude OAuth login should succeed");
+        assert_eq!(status, 200);
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            "oauth=yes refresh=no image=yes bedrock=unset vertex=unset base=unset"
+        );
+
+        // 4. Switching to a third-party cloud route or endpoint override after
+        //    qualification -> refused immediately on the next invocation.
+        for (var, val) in [
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("CLAUDE_CODE_USE_VERTEX", "1"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+            ("ANTHROPIC_BASE_URL", "https://third-party.invalid"),
+            ("ANTHROPIC_API_KEY", "sk-offline"),
+            ("ANTHROPIC_AUTH_TOKEN", "tok-offline"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "env-tok-offline"),
+            ("AWS_BEARER_TOKEN_BEDROCK", "aws-offline"),
+        ] {
+            let _override_guard = EnvGuard::set(var, val);
+            assert_eq!(
+                transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
+                DecisionError::Transport,
+                "expected {var} override to be refused"
+            );
+        }
+
+        // 5. Removing OAuth credentials after qualification -> refused immediately.
+        std::fs::remove_file(&creds_path).unwrap();
+        assert_eq!(
+            transport.post("subscription://claude_code/subscription", None, &body).await.unwrap_err(),
+            DecisionError::Transport
+        );
     }
 
     #[cfg(unix)]
