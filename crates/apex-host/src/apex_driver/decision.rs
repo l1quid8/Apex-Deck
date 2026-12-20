@@ -297,6 +297,16 @@ pub(super) struct BackRequest {
     bundle: String,
 }
 
+/// Only a browser search with an ordinal follow-up reads page revisions.
+/// Bind both clicks after approval without retaining an address.
+pub(super) struct SearchPage {
+    app: String,
+    bundle: String,
+    submit_view: u64,
+    baseline: std::sync::OnceLock<u32>,
+    results: std::sync::OnceLock<u32>,
+}
+
 pub(super) struct Run {
     pub rpc: Arc<DriverRpc>,
     pub core: Shared,
@@ -309,6 +319,7 @@ pub(super) struct Run {
     /// Set once for an explicit Back in this generation. An ordinary shortcut
     /// in an editor must never trigger a page read.
     pub back: std::sync::OnceLock<BackRequest>,
+    pub search_page: std::sync::OnceLock<SearchPage>,
 }
 
 impl Run {
@@ -565,7 +576,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     // still-live generation owns its remaining steps.
     let mut local_goal: Option<Goal> = None;
     let mut edited_search: Option<(progress::Form, String)> = None;
-    let mut previous_results: Option<Vec<String>> = None;
+    let mut previous_results: Option<progress::Results> = None;
     let mut confirmation: Option<progress::Confirmation> = None;
     let mut waited_for_player = false;
     let mut unchanged_scrolls = 0;
@@ -677,7 +688,27 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             };
         }
         let browser = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
-        let selection = if field.is_some() || then.is_some() { None } else {
+        let selection = if let Some(results) = &mut previous_results {
+            let request = run.search_page.get()?;
+            let page = run.rpc.page().await;
+            run.alive(gen)?;
+            let revision = page.ok().filter(|p| p["loaded"] == true).as_ref().and_then(page_revision);
+            if observation.app != request.app || run.core.lock().unwrap().target_bundle.as_ref() != Some(&request.bundle)
+                || !revision.zip(request.baseline.get()).is_some_and(|(r, before)| r > *before
+                    && *request.results.get_or_init(|| r) == r)
+            {
+                return run.end(gen, "steer", "search_page_changed", "I couldn't verify the new results page");
+            }
+            match results.observe(&observation) {
+                Ok(None) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    run.alive(gen)?;
+                    continue;
+                }
+                Ok(Some(target)) => Some(progress::Selection::Ordinal { target }),
+                Err(()) => return run.end(gen, "steer", "results_unclear", "I couldn't confirm the order of the results"),
+            }
+        } else if field.is_some() || then.is_some() { None } else {
             match progress::Selection::resolve(&goal_text, &handles, &observation, browser) {
                 Ok(step) => step,
                 Err(why) => return run.end(gen, "steer", "selection_missing", why),
@@ -711,6 +742,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
 
         let asked = std::time::Instant::now();
+        // Reject an unprovable follow-up before editing the original field.
+        if let Some(tail) = search_tail.as_deref().filter(|tail| !tail.is_empty()) {
+            if !browser || progress::result_position(tail).is_none() {
+                return run.end(gen, "steer", "results_unavailable", "I need a browser and a position from first to fifth");
+            }
+        }
         let search = if let Some((form, tail)) = &edited_search {
             let submit = local_goal.as_ref()
                 .and_then(|goal| progress::Search::after_edit(goal, &observation, form, tail));
@@ -798,14 +835,13 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
 
-        if selection.as_ref().is_some_and(|step| !step.permits(&observation, &proposal.verb)) {
+        if selection.as_ref().is_some_and(|step| !step.permits(&proposal.verb)) {
             return run.end(gen, "steer", "selection_mismatch", "I couldn't confirm that action");
         }
         if scrolling && !progress::scroll_step(&proposal.verb, &observation) {
             return run.end(gen, "steer", "scroll_mismatch", "I couldn't confirm where to scroll");
         }
-        if search.as_ref().is_some_and(|step| !step.permits(&proposal.verb))
-            || previous_results.as_ref().is_some_and(|old| !progress::result_action(&observation, old, &proposal.verb)) {
+        if search.as_ref().is_some_and(|step| !step.permits(&proposal.verb)) {
             return run.end(gen, "steer", "search_mismatch", "I couldn't confirm the next search step");
         }
         if cursor_only && !matches!(&proposal.verb, Verb::TypeText { target: None, value } if value == "v1") {
@@ -933,6 +969,17 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "element_disabled", &disabled_sentence(plain_label(&element.label), what));
             }
         }
+        if let Some(progress::Search::Submit { tail, .. }) = &search {
+            if !tail.is_empty() {
+                let bundle = run.core.lock().unwrap().target_bundle.clone();
+                let Some((bundle, results)) = bundle.filter(|_| browser).zip(progress::Results::new(&observation, tail)) else {
+                    return run.end(gen, "steer", "results_unavailable", "I couldn't verify the browser search");
+                };
+                run.search_page.set(SearchPage { app: observation.app.clone(), bundle, submit_view: view,
+                    baseline: Default::default(), results: Default::default() }).ok()?;
+                previous_results = Some(results);
+            }
+        }
         if selection.is_some() || matches!(search, Some(progress::Search::Edit { .. })) {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen { return None; }
@@ -987,6 +1034,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         return run.end(gen, "status", "typed", "Typed without submitting");
                     }
                     if matches!(step, progress::Selection::Ordinal { .. }) {
+                        if previous_results.is_some() {
+                            return run.end(gen, "status", "result_clicked", "Clicked the result");
+                        }
                         return run.end(gen, "status", "link_clicked", "Clicked a link");
                     }
                     if matches!(step, progress::Selection::Play { .. }) {
@@ -1004,8 +1054,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         return run.end(gen, "status", "search_sent", "Clicked Search"),
                     progress::Search::Submit { tail, .. } => {
                         edited_search = None;
-                        previous_results = Some(progress::result_labels(&observation));
-                        local_goal = Some(Goal { text: format!("Search was submitted. Wait for the results, then {tail}. Use click with a new result ref. Omit pixel coordinates."),
+                        local_goal = Some(Goal { text: format!("Search was submitted. {tail}. Use only the new result ref."),
                             handles: Default::default(), field: None, then: None });
                     }
                 }
@@ -1018,11 +1067,6 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if cursor_only =>
                 return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the text"),
-            ReceiptStatus::Verified if previous_results.is_some() && matches!(proposal.verb, Verb::Click { .. }) && receipt.effects == 1 =>
-                return run.end(gen, "status", "result_clicked", "Clicked the result"),
-            ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange
-                if previous_results.is_some() && matches!(proposal.verb, Verb::Click { .. }) =>
-                return run.end(gen, "warn", "result_unverified", "I couldn't verify that click, so I stopped"),
             ReceiptStatus::Verified => unchanged_scrolls = 0,
             ReceiptStatus::NotChecked => {}
             ReceiptStatus::NoVisibleChange => {
@@ -1502,6 +1546,25 @@ async fn confirm_and_act(
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "fence_failed", "I couldn't start that");
         return None;
+    }
+    if let Some(request) = run.search_page.get() {
+        let page = run.rpc.page().await;
+        run.alive(gen)?;
+        let caps = (run.deps.caps)();
+        let verified = matches!(proposal.verb, Verb::Click { .. })
+            && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+            && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
+            && page.ok().filter(|p| p["loaded"] == true).as_ref().and_then(page_revision).is_some_and(|r| {
+                if view == request.submit_view { request.baseline.set(r).is_ok() }
+                else { request.results.get() == Some(&r) }
+            });
+        if !verified {
+            let _ = run.rpc.fence(false, gen, rev).await;
+            run.alive(gen)?;
+            run.core.lock().unwrap().acting = false;
+            run.end(gen, "warn", "search_unavailable", "I couldn't verify the page, so I didn't click");
+            return None;
+        }
     }
     let back = if let Some(request) = run.back.get() {
         // The approval wait may have outlasted the page. Read the baseline

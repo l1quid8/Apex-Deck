@@ -118,9 +118,10 @@ pub(super) enum Search {
 
 impl Search {
     pub(super) fn start(tail: String, obs: &Observation) -> Result<Option<Self>, ()> {
-        // No named controls at all: keep the general planner (e.g. open a browser first).
+        // A simple search can still need the general planner (open a browser
+        // first). An ordinal follow-up must never escape the result guard.
         if !obs.elements.iter().any(|e| search_box(e) || search_button(e)) {
-            return Ok(None);
+            return if tail.is_empty() { Ok(None) } else { Err(()) };
         }
         let field = unique(obs, search_box).filter(|e| e.enabled).ok_or(())?;
         // The empty form's button can be disabled until the first edit.
@@ -158,20 +159,41 @@ fn result_item(e: &Element) -> bool {
     matches!(e.role.as_str(), "AXLink" | "AXRow" | "AXCell" | "AXListItem") && !e.label.trim().is_empty()
 }
 
-pub(super) fn result_labels(obs: &Observation) -> Vec<String> {
-    obs.elements.iter().filter(|e| result_item(e)).map(|e| e.label.clone()).collect()
+pub(super) struct Results {
+    old: Vec<String>,
+    position: usize,
+    // Compare the whole prefix, not just the last link. A late insert can
+    // change an ordinal even when the target itself stays put.
+    prefix: Option<Vec<Element>>,
 }
 
-/// Do not click an item from the pre-submit view when the old list is still on screen.
-pub(super) fn result_action(obs: &Observation, old: &[String], verb: &Verb) -> bool {
-    match verb {
-        Verb::Click { target } => find_element(obs, target).is_some_and(|e| result_item(e) && !old.contains(&e.label)),
-        Verb::Ask { .. }
-        | Verb::Stop { .. }
-        | Verb::Wait { .. }
-        | Verb::Scroll { .. } => true,
-        _ => false,
+impl Results {
+    pub(super) fn new(obs: &Observation, tail: &str) -> Option<Self> {
+        let position = result_position(tail)?;
+        let old = obs.elements.iter().filter(|e| result_item(e)).map(|e| e.label.clone()).collect();
+        Some(Self { old, position, prefix: None })
     }
+
+    pub(super) fn observe(&mut self, obs: &Observation) -> Result<Option<String>, ()> {
+        let rows = ordered_rows(obs, self.position).ok_or(())?;
+        if rows.iter().any(|e| self.old.iter().any(|old| same_name(old, &e.label))) {
+            return Err(());
+        }
+        if let Some(before) = &self.prefix {
+            if before != &rows { return Err(()); }
+            return Ok(Some(rows[self.position].element_ref.clone()));
+        }
+        self.prefix = Some(rows);
+        Ok(None)
+    }
+}
+
+pub(super) fn result_position(tail: &str) -> Option<usize> {
+    ordinal(tail.split_whitespace().nth(2)?)
+}
+
+fn ordinal(word: &str) -> Option<usize> {
+    ["first", "second", "third", "fourth", "fifth"].iter().position(|w| word.eq_ignore_ascii_case(w))
 }
 
 /// Narrow one-action requests. The planner still decides and the helper still
@@ -182,7 +204,7 @@ pub(super) enum Selection {
     Switch { target: String, name: String },
     Play { target: String },
     Draft { target: String, value: String },
-    Ordinal { position: usize },
+    Ordinal { target: String },
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -228,41 +250,70 @@ fn title_matches(obs: &Observation, link: &Element, title: &str) -> bool {
     })
 }
 
-/// A list of linked titles often exposes the title as a child and additional
-/// metadata in the link's accessible name. Use the visible rows to check an
-/// ordinal, without interpreting the site's metadata or navigation labels.
-fn ordered_link(obs: &Observation, target: &str, position: usize) -> bool {
-    let Some(chosen) = find_element(obs, target) else { return false };
-    if !chosen.enabled || chosen.role != "AXLink" || !action(chosen) || chosen.label.trim().is_empty()
-        || !is_element_ref(target) || obs.elements.iter().filter(|e| e.element_ref == target).count() != 1 {
-        return false;
-    }
-    let header = unique(obs, search_box).map_or(0, |e| e.frame[1].saturating_add(e.frame[3]));
-    let mut rows = obs.elements.iter().filter(|link| {
-        let [x, y, w, h] = link.frame.map(i128::from);
-        link.role == "AXLink" && w > 0 && h > 0 && y >= i128::from(header)
-            && obs.elements.iter().any(|child| {
-                let [l, t, width, height] = child.frame.map(i128::from);
-                matches!(child.role.as_str(), "AXHeading" | "AXStaticText")
-                    && width > 0 && height > 0 && l >= x && t >= y && l + width <= x + w && t + height <= y + h
-                    && !child.label.trim().is_empty()
-                    && (child.role == "AXHeading" || link.label.strip_prefix(&child.label)
-                        .is_some_and(|suffix| suffix.starts_with(' ') && !suffix.trim().is_empty()))
-            })
-    }).collect::<Vec<_>>();
-    if rows.is_empty() {
-        // Some helpers expose no child text. Leave the visual choice to the
-        // planner, but don't allow a link in the page header.
-        return chosen.frame[1] >= header && chosen.frame[2] > 0 && chosen.frame[3] > 0;
-    }
+fn ad_label(label: &str) -> bool {
+    let text = label.trim().trim_end_matches('·').trim_end().to_ascii_lowercase();
+    ["ad", "advertisement", "sponsored", "promoted"].iter().any(|word| {
+        text.strip_prefix(word).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '·', '•']))
+    })
+}
+
+fn promotion(obs: &Observation, row: &Element) -> bool {
+    let [x, y, w, h] = row.frame.map(i128::from);
+    obs.elements.iter().any(|badge| {
+        let [l, t, bw, bh] = badge.frame.map(i128::from);
+        if bw <= 0 || bh <= 0 || l >= x + w || l + bw <= x || t + bh <= y - h || t >= y + 4 * h {
+            return false;
+        }
+        let text = if badge.label.trim().is_empty() { badge.value.as_deref().unwrap_or("") } else { &badge.label };
+        (matches!(badge.role.as_str(), "AXStaticText" | "AXLink" | "AXHeading") && ad_label(text))
+            || (t >= y && t + bh <= y + h && ["visit site", "learn more", "shop now", "install", "watch"]
+                .iter().any(|s| same_name(s, text)))
+    })
+}
+
+fn title_row(obs: &Observation, link: &Element) -> bool {
+    let [x, y, w, h] = link.frame.map(i128::from);
+    if link.role != "AXLink" || w <= 0 || h <= 0 || link.label.trim().is_empty() { return false; }
+    obs.elements.iter().any(|child| {
+        if !matches!(child.role.as_str(), "AXHeading" | "AXStaticText") { return false; }
+        let [l, t, width, height] = child.frame.map(i128::from);
+        let title = if child.label.trim().is_empty() { child.value.as_deref().unwrap_or("") } else { &child.label };
+        let Some(suffix) = link.label.trim().strip_prefix(title.trim()) else { return false };
+        !title.trim().is_empty() && width > 0 && height > 0 && l >= x && t >= y
+            && l + width <= x + w && t + height <= y + h
+            && ((child.role == "AXHeading" && suffix.is_empty())
+                || (suffix.starts_with(char::is_whitespace) && !suffix.trim().is_empty()))
+    })
+}
+
+/// No arbitrary anchor fallback. The projection is flat, so a nearby ad
+/// badge is cause to refuse an ambiguous title, never to promote a later row.
+fn ordered_rows(obs: &Observation, position: usize) -> Option<Vec<Element>> {
+    let mut rows = obs.elements.iter().filter(|e| title_row(obs, e) && !ad_label(&e.label))
+        .collect::<Vec<_>>();
     rows.sort_by_key(|e| e.frame[1]);
-    // Overlapping rows and multiple columns don't establish reading order.
-    if rows.windows(2).any(|r| {
-        let [x, y, w, h] = r[0].frame.map(i128::from);
-        let [l, t, width, _] = r[1].frame.map(i128::from);
-        y + h > t || l + width <= x || x + w <= l
-    }) { return false; }
-    rows.get(position).is_some_and(|row| row.element_ref == target)
+    if rows.len() <= position { return None; }
+    let mut bottom = if obs.elements.iter().any(search_box) {
+        let header = unique(obs, search_box)?;
+        header.frame[1].checked_add(header.frame[3])?.max(0)
+    } else { 0 };
+    let [width, height] = obs.image_size.map(i64::from);
+    let (mut left, mut right) = (0, width);
+    for (index, row) in rows.iter().enumerate() {
+        let [x, y, w, h] = row.frame;
+        left = left.max(x);
+        right = right.min(x.checked_add(w)?);
+        if y < bottom || left >= right { return None; }
+        bottom = y.checked_add(h)?;
+        if index > position { continue; }
+        if x < 0 || x + w > width || bottom > height || !row.enabled || !action(row)
+            || !is_element_ref(&row.element_ref)
+            || obs.elements.iter().filter(|e| e.element_ref == row.element_ref).count() != 1
+            || rows.iter().filter(|e| same_name(&e.label, &row.label)).count() != 1
+            || promotion(obs, row)
+        { return None; }
+    }
+    Some(rows.into_iter().take(position + 1).cloned().collect())
 }
 
 fn nearby_credit(link: &Element, credit: &Element, name: &str) -> bool {
@@ -315,10 +366,12 @@ impl Selection {
                 return Ok(Some(Self::Back));
             }
             let words: Vec<_> = request.split_whitespace().collect();
-            if let ["play", "the", ordinal, "video"] = words.as_slice() {
+            if let ["play", "the", word, "video"] = words.as_slice() {
                 if browser {
-                    if let Some(position) = ["first", "second", "third", "fourth", "fifth"].iter().position(|v| v == ordinal) {
-                        return Ok(Some(Self::Ordinal { position }));
+                    if *word == "last" { return Err("I can't verify the end of the list"); }
+                    if let Some(position) = ordinal(word) {
+                        let rows = ordered_rows(obs, position).ok_or("I couldn't confirm the order of the results")?;
+                        return Ok(Some(Self::Ordinal { target: rows[position].element_ref.clone() }));
                     }
                 }
             }
@@ -384,18 +437,17 @@ impl Selection {
                 let request = goal.replacen("v1", &format!("the item at ref {target}"), 1);
                 format!("{request}. Its exact title was matched locally. Verify the creator, then click ref {target} once. Omit coordinates. Otherwise ask.")
             }
-            Self::Ordinal { .. } => format!("{goal}. Choose the matching video link by ref. Skip ads and playlists."),
+            Self::Ordinal { target } => format!("{goal}. Verify that ref {target} is the requested result. If it is an ad, a playlist or unclear, ask. Otherwise click that ref once."),
         }
     }
 
-    pub(super) fn permits(&self, obs: &Observation, verb: &Verb) -> bool {
+    pub(super) fn permits(&self, verb: &Verb) -> bool {
         match (self, verb) {
             (_, Verb::Ask { .. } | Verb::Stop { .. } | Verb::Wait { .. }) => true,
             (Self::Back, Verb::PressKey { keys }) => keys == "cmd+leftbracket",
             (Self::Draft { target, value }, Verb::ReplaceField { target: t, value: v }) => t == target && v == value,
-            (Self::Switch { target, .. } | Self::Play { target } | Self::Playback { target, .. },
+            (Self::Switch { target, .. } | Self::Play { target } | Self::Playback { target, .. } | Self::Ordinal { target },
                 Verb::Click { target: proposed }) => target == proposed,
-            (Self::Ordinal { position }, Verb::Click { target }) => ordered_link(obs, target, *position),
             _ => false,
         }
     }

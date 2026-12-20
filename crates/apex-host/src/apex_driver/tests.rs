@@ -1268,7 +1268,9 @@ mod live {
     }
 
     fn search_reply(mode: &'static str) -> Arc<Reply> {
+        let browser = selection_reply("ok");
         Arc::new(move |m: &str, p: &serde_json::Value| {
+            if matches!(m, "driver/page" | "driver/target") { return browser(m, p); }
             let mut result = default_reply(m, p)?;
             if m == "driver/observe" {
                 result["elements"][0]["label"] = json!("Search");
@@ -1294,10 +1296,15 @@ mod live {
                         "result" | "old" | "send" => {
                             let mut link = result["elements"][0].clone();
                             link["ref"] = json!("e9");
+                            link["frame"] = json!([10, 25, 60, 10]);
                             link["role"] = if mode == "send" { json!("AXButton") } else { json!("AXLink") };
                             link["label"] = if mode == "send" { json!("Send") }
                                 else if mode == "old" || p["view"] == 2 { json!("Old") } else { json!("New song") };
-                            result["elements"].as_array_mut().unwrap().push(link);
+                            let mut title = link.clone();
+                            title["ref"] = json!("e10");
+                            title["role"] = json!("AXHeading");
+                            title["actions"] = json!([]);
+                            result["elements"].as_array_mut().unwrap().extend([link, title]);
                         }
                         "role" => result["elements"][1]["role"] = json!("AXSearchField"),
                         "disabled" => result["elements"][0]["enabled"] = json!(false),
@@ -1712,7 +1719,7 @@ mod live {
 
     #[tokio::test]
     async fn video_ordinals_check_the_visible_list_and_ignore_the_helpers_ref_order() {
-        for mode in ["ok", "nav", "first", "overlap", "column", "duplicate", "disabled"] {
+        for mode in ["ok", "nav", "first", "overlap", "column", "duplicate", "disabled", "clipped", "no_rows", "header", "ad_astra"] {
             let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
                 let mut a = default_reply(m, p)?;
                 if m == "driver/target" { a["bundle_id"] = json!("com.apple.Safari"); }
@@ -1729,6 +1736,16 @@ mod live {
                         "column" => { for i in [1, 4] { a["elements"][i]["frame"][0] = json!(60); } }
                         "duplicate" => a["elements"][0]["ref"] = json!("e2"),
                         "disabled" => a["elements"][1]["enabled"] = json!(false),
+                        "clipped" => a["image_size"] = json!([100, 55]),
+                        "no_rows" => a["elements"].as_array_mut().unwrap().truncate(3),
+                        "header" => {
+                            a["elements"][0]["role"] = json!("AXSearchField");
+                            a["elements"][0]["frame"] = json!([10, 0, 80, 25]);
+                        }
+                        "ad_astra" => {
+                            a["elements"][2]["label"] = json!("Ad Astra 2:00");
+                            a["elements"][3]["label"] = json!("Ad Astra");
+                        }
                         _ => {}
                     }
                 }
@@ -1739,9 +1756,9 @@ mod live {
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, "Play the second video").await;
             let done = r.app.goal_over().await;
-            assert_eq!(last_text(&done) == "Clicked a link", mode == "ok", "{mode}");
-            assert_eq!(r.count("driver/act"), usize::from(mode == "ok"), "{mode}");
-            assert_eq!(d.goals.lock().unwrap().len(), 1);
+            assert_eq!(last_text(&done) == "Clicked a link", matches!(mode, "ok" | "ad_astra"), "{mode}");
+            assert_eq!(r.count("driver/act"), usize::from(matches!(mode, "ok" | "ad_astra")), "{mode}");
+            assert_eq!(d.goals.lock().unwrap().len(), usize::from(matches!(mode, "ok" | "nav" | "first" | "ad_astra")));
         }
     }
 
@@ -1931,11 +1948,122 @@ mod live {
                 r.app.goal_over().await;
             }
             assert_eq!(r.count("driver/act"), if mode == "result" { 3 } else { 2 }, "{mode}");
-            let expected = if matches!(mode, "uncertain" | "not_checked" | "no_visible_change") { 1 } else { 2 };
+            let expected = if mode == "result" { 2 } else { 1 };
             assert_eq!(d.goals.lock().unwrap().len(), expected, "{mode}");
             if expected == 2 {
                 let prompts = d.goals.lock().unwrap();
                 assert!(prompts[1].contains("new result ref") && !prompts[1].contains("jazz trio"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn search_result_checks_the_requested_row_on_the_fresh_view() {
+        for (mode, ordinal, target, allowed) in [
+            ("ok", "first video", "e4", true), ("ok", "second video", "e3", true),
+            ("ok", "first video", "e3", false), ("ok", "second video", "e4", false),
+            ("ok", "last video", "e3", false), ("ok", "first result", "e3", false),
+            ("ok", "first video", "e9", false), ("ok", "first video", "e10", false),
+            ("old", "first video", "e4", false), ("duplicate", "first video", "e4", false),
+            ("disabled", "first video", "e4", false), ("no_press", "first video", "e4", false),
+            ("disabled", "first video", "e3", false), ("ad_only", "first video", "e9", false),
+            ("ad_only", "first result", "e10", false), ("ad_only", "first result", "e9", false),
+            ("no_titles", "first video", "e4", false), ("overlap", "first video", "e4", false),
+            ("sponsored", "first video", "e4", false), ("switched", "first video", "e4", false),
+        ] {
+            let init = search_reply("ok");
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = init(m, p)?;
+                if m != "driver/observe" { return Some(a); }
+                if mode == "old" && p["view"] == 2 {
+                    a["elements"].as_array_mut().unwrap().push(json!({"ref":"e6","role":"AXLink",
+                        "label":"  RED  2:00 ","enabled":true,"frame":[10,30,70,10],"actions":["press"]}));
+                }
+                if p["view"].as_u64()? >= 3 {
+                    a["elements"] = json!([
+                        {"ref":"e9","role":"AXLink","label":"Ad: Concert 1:00","enabled":true,"frame":[10,5,70,10],"actions":["press"]},
+                        {"ref":"e10","role":"AXLink","label":"Visit site","enabled":true,"frame":[10,16,70,10],"actions":["press"]},
+                        {"ref":"e11","role":"AXHeading","label":"Ad: Concert","enabled":true,"frame":[10,5,45,9],"actions":[]},
+                        {"ref":"e3","role":"AXLink","label":"Blue 3:00","enabled":true,"frame":[10,75,70,10],"actions":["press"]},
+                        {"ref":"e4","role":"AXLink","label":"Red 2:00","enabled":true,"frame":[10,40,70,10],"actions":["press"]},
+                        {"ref":"e5","role":"AXStaticText","label":"Red","enabled":true,"frame":[10,40,40,9],"actions":[]},
+                        {"ref":"e6","role":"AXHeading","label":"Blue","enabled":true,"frame":[10,75,40,9],"actions":[]}
+                    ]);
+                    let rows = a["elements"].as_array_mut().unwrap();
+                    match mode {
+                        "ad_only" => rows.truncate(3),
+                        "no_titles" => rows.truncate(5),
+                        "duplicate" => rows[1]["ref"] = json!("e4"),
+                        "disabled" => rows[4]["enabled"] = json!(false),
+                        "no_press" => rows[4]["actions"] = json!([]),
+                        "overlap" => for i in [3, 6] { rows[i]["frame"][1] = json!(43); },
+                        "sponsored" => rows.push(json!({"ref":"e12","role":"AXStaticText","label":"Sponsored",
+                            "enabled":true,"frame":[12,51,30,8],"actions":[]})),
+                        "switched" => a["app"] = json!("Other app"),
+                        _ => {}
+                    }
+                }
+                Some(a)
+            });
+            let d = decider(move |n, r| Ok(if n == 0 { replace_field(view_of(r), "e2", "v1") }
+                else { click(view_of(r), target) }), false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, &format!("Search for jazz trio and play the {ordinal}")).await;
+            let done = r.app.goal_over().await;
+            let expected = if ordinal.starts_with("last") { 0 } else { 2 + usize::from(allowed) };
+            assert_eq!(r.count("driver/act"), expected, "{mode} {ordinal} {target}");
+            assert_eq!(last_text(&done) == "Clicked the result", allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn search_order_cannot_be_changed_by_a_scroll_or_a_late_page_update() {
+        use apex_core::computer_live::Direction;
+        for mode in ["down", "up", "wrong", "enter", "stale", "loading", "moved", "new_page", "native", "no_form"] {
+            let init = search_reply("result");
+            let pages = AtomicUsize::new(0);
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = init(m, p)?;
+                if m == "driver/page" {
+                    let n = pages.fetch_add(1, Ordering::SeqCst);
+                    match mode {
+                        "stale" => a["revision"] = json!(2),
+                        "loading" if n > 0 => a["loaded"] = json!(false),
+                        "new_page" if n == 3 => a["revision"] = json!(4),
+                        _ => {}
+                    }
+                }
+                if mode == "native" && m == "driver/target" { a["bundle_id"] = json!("com.apple.Music"); }
+                if mode == "no_form" && m == "driver/observe" { return default_reply(m, p); }
+                if m == "driver/observe" && p["view"].as_u64()? >= 3 {
+                    if mode == "moved" && p["view"] == 4 {
+                        for i in [2, 3] { a["elements"][i]["frame"][1] = json!(40); }
+                    }
+                    a["elements"].as_array_mut().unwrap().push(json!({"ref":"e5","role":"AXList",
+                        "label":"Results","enabled":true,"frame":[0,20,100,80],"actions":[]}));
+                }
+                Some(a)
+            });
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                if n == 0 { return Ok(replace_field(v, "e2", "v1")); }
+                Ok(match mode {
+                    "down" | "up" => prop(v, Verb::Scroll { target: "e5".into(), steps: 2,
+                        direction: if mode == "up" { Direction::Up } else { Direction::Down } }),
+                    "wrong" => click(v, "e8"),
+                    "enter" => press_key(v, "return"),
+                    _ => click(v, "e9"),
+                })
+            }, false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Search for jazz trio and open the first result").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), if matches!(mode, "native" | "no_form") { 0 } else { 2 }, "{mode}");
+            if mode == "new_page" {
+                assert_eq!(r.count("driver/page"), 4);
+                assert_eq!(r.log.lock().unwrap().iter().rev().find(|(m,_)| m == "driver/fence").unwrap().1["open"], false);
             }
         }
     }
