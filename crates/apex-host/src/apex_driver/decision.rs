@@ -26,8 +26,10 @@ const MAX_STEPS_AUTOPILOT: usize = 60;
 // The shared types, the adapter and the capability store are the real ones.
 pub(super) use apex_adapters::live_decision::{
     decide_with_path as adapter_decide_with_path, Decision, DecisionConfig, DecisionError,
-    DecisionRequest, ProposalError, Route, ADAPTER_VERSION, SCHEMA_VERSION,
+    DecisionRequest, ProposalError, Route,
 };
+#[cfg(test)]
+pub(super) use apex_adapters::live_decision::{ADAPTER_VERSION, SCHEMA_VERSION};
 pub(super) use apex_adapters::live_qualify::{load_records, QualRecord};
 pub(super) use apex_core::computer_live::{
     profile_id, AskReason, Direction, Element, Observation, Proposal, Receipt, ReceiptStatus, StopReason, Target, Verb,
@@ -226,8 +228,7 @@ impl Deps {
 pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<Resolved> {
     // Profile IDs span versions, and older records can precede a fresh qualification.
     let record = records.iter().find(|r| {
-        r.adapter_version == ADAPTER_VERSION
-            && r.schema_version == SCHEMA_VERSION
+        r.current_version()
             && profile_id(&r.provider_id, &r.origin, &r.route, &r.model) == id
     })?;
     // The id covers `origin`; the call goes to `base_url`. They must agree, or editing
@@ -269,7 +270,7 @@ pub(super) fn profiles_from_records(records: &[QualRecord]) -> Vec<Value> {
     records
         .iter()
         .filter(|r| matches!(r.level.as_str(), "preview" | "supervised"))
-        .filter(|r| r.adapter_version == ADAPTER_VERSION && r.schema_version == SCHEMA_VERSION)
+        .filter(|r| r.current_version())
         .filter(|r| !r.model.trim().is_empty())
         .filter(|r| !(r.route == "subscription" && r.model.trim().eq_ignore_ascii_case("default")))
         .take(32)
