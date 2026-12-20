@@ -28,6 +28,53 @@ fn failed(message: &str) -> ParticipantError {
     ParticipantError::Failed(format!("Gateway isolation: {message}"))
 }
 
+fn now_unix() -> Result<u64, ParticipantError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| failed("cannot verify credential lifetime"))
+        .map(|d| d.as_secs())
+}
+
+fn is_fresh_expiry(expiry_unix: Option<u64>, now: u64) -> bool {
+    expiry_unix
+        .and_then(|exp| exp.checked_sub(now))
+        .is_some_and(|remaining| remaining > 120)
+}
+
+fn expiry_unix_ms_aware(value: &serde_json::Value) -> Option<u64> {
+    if let Some(text) = value.as_str() {
+        return crate::claude_usage::unix_seconds(text);
+    }
+    let n = value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64))?;
+    Some(if n >= 1_000_000_000_000 { n / 1000 } else { n })
+}
+
+fn gemini_expiry_unix(value: &serde_json::Value) -> Option<u64> {
+    if let Some(text) = value.as_str() {
+        return crate::claude_usage::unix_seconds(text);
+    }
+    let n = value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64))?;
+    // Gemini's oauth_creds.json stores expiry_date in Unix milliseconds.
+    Some(n / 1000)
+}
+
+fn is_allowed_muse_base_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.port().is_none_or(|port| port == 443)
+        && url.host_str().is_some_and(|host| host.eq_ignore_ascii_case("api.meta.ai"))
+}
+
 pub(crate) const GROK_REQUIREMENTS: &str = "allowed_mcp_servers = []\nallow_managed_mcp_servers_only = true\n";
 pub(crate) const GROK_CONFIG: &str = "[cli]\nuse_leader = false\nauto_update = false\n[compat.claude]\nmcps = false\n[compat.cursor]\nmcps = false\n[managed_mcps]\nenabled = false\ngateway_tools_enabled = false\n";
 
@@ -283,43 +330,73 @@ impl Isolation {
                 if !is_oauth || !has_access {
                     return reject("ApexDriver subscription route requires a Muse OAuth subscription login");
                 }
+                if let Some(subs_active) = meta.get("subs_active") {
+                    if subs_active.as_bool() != Some(true) {
+                        return reject("ApexDriver subscription route requires an active Muse subscription");
+                    }
+                }
+                match meta.get("api_base_url") {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::String(url)) if is_allowed_muse_base_url(url) => {}
+                    _ => {
+                        return reject("ApexDriver subscription route rejected unverified Muse api_base_url override");
+                    }
+                }
+                if let Some(expires_at) = meta.get("expires_at") {
+                    if !expires_at.is_null() && !is_fresh_expiry(expiry_unix_ms_aware(expires_at), now_unix()?) {
+                        return reject("ApexDriver subscription route requires a fresh Muse OAuth subscription login");
+                    }
+                }
                 Ok(())
             }
             AgentTool::Gemini => {
+                let now = now_unix()?;
                 if let Ok(doc) = read_json("home/.gemini/antigravity-cli/antigravity-oauth-token") {
-                    if doc["token"]["access_token"]
+                    let has_access = doc["token"]["access_token"]
                         .as_str()
-                        .is_some_and(|t| !t.trim().is_empty())
-                    {
+                        .is_some_and(|t| !t.trim().is_empty());
+                    let fresh = is_fresh_expiry(expiry_unix_ms_aware(&doc["token"]["expiry"]), now);
+                    if has_access && fresh {
                         return Ok(());
                     }
                     return reject("ApexDriver subscription route requires a valid Antigravity OAuth login");
                 }
                 let doc = read_json("home/.gemini/oauth_creds.json")?;
-                if doc["access_token"]
+                let has_access = doc["access_token"]
                     .as_str()
-                    .is_some_and(|t| !t.trim().is_empty())
-                {
+                    .is_some_and(|t| !t.trim().is_empty());
+                let fresh = is_fresh_expiry(gemini_expiry_unix(&doc["expiry_date"]), now);
+                if has_access && fresh {
                     return Ok(());
                 }
-                reject("ApexDriver subscription route requires a Gemini OAuth subscription login")
+                reject("ApexDriver subscription route requires a fresh Gemini OAuth subscription login")
             }
             AgentTool::Grok => {
-                fn has_oauth_token(v: &serde_json::Value) -> bool {
-                    match v {
-                        serde_json::Value::Object(map) => {
-                            let direct = ["access_token", "key"]
-                                .into_iter()
-                                .any(|k| map.get(k).and_then(|s| s.as_str()).is_some_and(|s| !s.trim().is_empty()));
-                            direct || map.values().any(has_oauth_token)
-                        }
-                        serde_json::Value::Array(items) => items.iter().any(has_oauth_token),
-                        _ => false,
-                    }
-                }
+                let now = now_unix()?;
                 let doc = read_json("config/grok/auth.json")?;
-                if !has_oauth_token(&doc) {
-                    return reject("ApexDriver subscription route requires a Grok OAuth subscription login");
+                let entries: Vec<&serde_json::Value> =
+                    if doc.get("key").is_some() || doc.get("access_token").is_some() {
+                        vec![&doc]
+                    } else {
+                        doc.as_object()
+                            .map(|map| map.values().filter(|value| value.is_object()).collect())
+                            .unwrap_or_default()
+                    };
+                let valid = entries.into_iter().any(|entry| {
+                    let has_token = ["access_token", "key"].into_iter().any(|k| {
+                        entry
+                            .get(k)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
+                    let fresh = entry
+                        .get("expires_at")
+                        .and_then(expiry_unix_ms_aware)
+                        .is_some_and(|exp| is_fresh_expiry(Some(exp), now));
+                    has_token && fresh
+                });
+                if !valid {
+                    return reject("ApexDriver subscription route requires a fresh Grok OAuth subscription login");
                 }
                 Ok(())
             }
@@ -329,13 +406,8 @@ impl Isolation {
                 let has_access = oauth["accessToken"]
                     .as_str()
                     .is_some_and(|t| !t.trim().is_empty());
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| failed("cannot verify Claude credential lifetime"))?
-                    .as_secs();
-                let fresh = crate::grok_usage::expiry_unix(&oauth["expiresAt"])
-                    .and_then(|exp| exp.checked_sub(now))
-                    .is_some_and(|remaining| remaining > 120);
+                let now = now_unix()?;
+                let fresh = is_fresh_expiry(crate::grok_usage::expiry_unix(&oauth["expiresAt"]), now);
                 if !has_access || !fresh {
                     return reject("ApexDriver subscription route requires a fresh Claude OAuth subscription login");
                 }
@@ -1286,5 +1358,103 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
                 "profile must not allow the other channel's helper socket:\n{profile}"
             );
         }
+    }
+
+    #[test]
+    fn verify_subscription_auth_muse_rejects_inactive_and_unverified_base_url() {
+        let write = |iso: &Isolation, doc: serde_json::Value| {
+            let target = iso.root.dir.join("config/muse/auth.json");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+        let iso = Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap();
+
+        // Active with no override -> ok.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": true } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_ok());
+
+        // Active with verified provider destination -> ok.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": true, "api_base_url": "https://api.meta.ai/v1" } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_ok());
+
+        // Explicitly inactive -> rejected.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": false } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_err());
+
+        // Active with unverified api_base_url override -> rejected.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": true, "api_base_url": "https://example.invalid" } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_err());
+
+        // Both inactive and unverified override -> rejected.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": false, "api_base_url": "https://example.invalid" } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_err());
+    }
+
+    #[test]
+    fn verify_subscription_auth_grok_validates_session_structure_and_expiry() {
+        let write = |iso: &Isolation, doc: serde_json::Value| {
+            let target = iso.root.dir.join("config/grok/auth.json");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+        let iso = Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap();
+
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"metadata": {"settings": [{"key": "not-a-login"}]}}),
+            serde_json::json!({"access_token": "stale", "expires_at": 1000000000u64}),
+            serde_json::json!({"key": "undated"}),
+            serde_json::json!({"key": "bad-exp", "expires_at": "not-a-date"}),
+        ] {
+            write(&iso, bad.clone());
+            assert!(iso.verify_subscription_auth(AgentTool::Grok).is_err(), "expected reject for {bad}");
+        }
+
+        write(&iso, serde_json::json!({"key": "mock", "expires_at": 4102444800u64}));
+        assert!(iso.verify_subscription_auth(AgentTool::Grok).is_ok());
+
+        // Map with an expired entry and a fresh entry -> ok.
+        write(&iso, serde_json::json!({
+            "old": {"key": "expired", "expires_at": 1000000000u64},
+            "current": {"access_token": "fresh", "expires_at": 4102444800u64}
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Grok).is_ok());
+    }
+
+    #[test]
+    fn verify_subscription_auth_gemini_checks_access_lifetime_independently() {
+        let write = |iso: &Isolation, doc: serde_json::Value| {
+            let target = iso.root.dir.join("home/.gemini/oauth_creds.json");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+        let iso = Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap();
+
+        // Expired at exact 1_000_000_000_000 ms boundary with no refresh token -> rejected.
+        write(&iso, serde_json::json!({"access_token": "offline-test-placeholder", "expiry_date": 1000000000000u64}));
+        assert!(iso.verify_subscription_auth(AgentTool::Gemini).is_err());
+
+        // Missing expiry_date -> rejected.
+        write(&iso, serde_json::json!({"access_token": "offline-test-placeholder"}));
+        assert!(iso.verify_subscription_auth(AgentTool::Gemini).is_err());
+
+        // Future expiry_date -> accepted.
+        write(&iso, serde_json::json!({"access_token": "offline-test-placeholder", "expiry_date": 4102444800000u64}));
+        assert!(iso.verify_subscription_auth(AgentTool::Gemini).is_ok());
     }
 }

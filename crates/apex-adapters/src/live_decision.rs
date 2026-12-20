@@ -1494,4 +1494,263 @@ done
             DecisionError::Transport
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscription_transport_enforces_muse_active_and_endpoint_and_blocks_switch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let dir = create_private_temp_dir().unwrap();
+        let _dir_guard = TempDirGuard(dir.clone());
+        let bin_dir = dir.join("bin");
+        let auth_path = dir.join("muse-auth.json");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let muse_bin = bin_dir.join("muse");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}';;
+    *'"session/start"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"session":{"sessionId":"s"}}}';;
+    *'"turn/start"'*)
+      case "$line" in *'iVBORw0KGgpmaXh0dXJl'*) ;; *) exit 4;; esac
+      echo '{"method":"item/started","params":{"item":{"kind":"agentMessage","itemId":"i"}}}'
+      echo '{"method":"item/completed","params":{"item":{"kind":"agentMessage","itemId":"i","text":"ok-muse"}}}'
+      echo '{"method":"turn/completed","params":{"terminal":"completed"}}'
+      exit 0;;
+  esac
+done
+"#;
+        std::fs::write(&muse_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&muse_bin).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&muse_bin, perms).unwrap();
+
+        let prev = std::env::var_os("MUSE_AUTH_PATH");
+        std::env::set_var("MUSE_AUTH_PATH", &auth_path);
+        let _env_guard = EnvGuard { key: "MUSE_AUTH_PATH", prev };
+
+        let path = format!("{}:/bin:/usr/bin", bin_dir.display());
+        let transport = SubscriptionTransport::new(Some(path));
+        let body = json!({
+            "system": "offline",
+            "user_text": "offline",
+            "model": "muse-spark-1.3",
+            "image": { "mime": "image/png", "base64": "iVBORw0KGgpmaXh0dXJl" }
+        });
+
+        let write_profile = |extra: Value| {
+            let mut meta = json!({
+                "storage": "file",
+                "mechanism": "oauth",
+                "access_token": "offline-test-placeholder",
+                "expires_at": 4102444800u64,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                meta[k] = v.clone();
+            }
+            std::fs::write(
+                &auth_path,
+                serde_json::to_vec(&json!({ "schema_version": 2, "providers": { "meta": meta } })).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // Valid active profile -> succeeds.
+        write_profile(json!({ "subs_active": true }));
+        let (status, bytes) = transport
+            .post("subscription://muse/subscription", None, &body)
+            .await
+            .expect("valid Muse profile should succeed");
+        assert_eq!(status, 200);
+        assert_eq!(String::from_utf8_lossy(&bytes), "ok-muse");
+
+        // Post-qualification switches -> refused immediately without starting muse.
+        for bad_extra in [
+            json!({ "subs_active": false }),
+            json!({ "subs_active": true, "api_base_url": "https://example.invalid" }),
+            json!({ "subs_active": false, "api_base_url": "https://example.invalid" }),
+        ] {
+            write_profile(bad_extra.clone());
+            assert_eq!(
+                transport.post("subscription://muse/subscription", None, &body).await.unwrap_err(),
+                DecisionError::Transport,
+                "expected Muse profile {bad_extra} to be refused"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscription_transport_enforces_grok_session_and_expiry_and_blocks_switch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let dir = create_private_temp_dir().unwrap();
+        let _dir_guard = TempDirGuard(dir.clone());
+        let bin_dir = dir.join("bin");
+        let grok_home = dir.join("grok-home");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&grok_home).unwrap();
+
+        let grok_bin = bin_dir.join("grok");
+        let script = r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--prompt-file" ]; then
+    grep -q 'iVBORw0KGgpmaXh0dXJl' "$2" || exit 11
+    echo '{"type":"result","is_error":false,"result":"ok-grok"}'
+    exit 0
+  fi
+  shift
+done
+exit 12
+"#;
+        std::fs::write(&grok_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&grok_bin).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&grok_bin, perms).unwrap();
+
+        let prev = std::env::var_os("GROK_HOME");
+        std::env::set_var("GROK_HOME", &grok_home);
+        let _env_guard = EnvGuard { key: "GROK_HOME", prev };
+
+        let path = format!("{}:/bin:/usr/bin", bin_dir.display());
+        let transport = SubscriptionTransport::new(Some(path));
+        let body = json!({
+            "system": "offline",
+            "user_text": "offline",
+            "model": "grok-4.7",
+            "image": { "mime": "image/png", "base64": "iVBORw0KGgpmaXh0dXJl" }
+        });
+        let auth_path = grok_home.join("auth.json");
+
+        // Valid unexpired session -> succeeds.
+        std::fs::write(&auth_path, r#"{"key":"mock","expires_at":4102444800}"#).unwrap();
+        let (status, bytes) = transport
+            .post("subscription://grok/subscription", None, &body)
+            .await
+            .expect("valid Grok session should succeed");
+        assert_eq!(status, 200);
+        assert_eq!(String::from_utf8_lossy(&bytes), "ok-grok");
+
+        // Post-qualification switches -> refused immediately without starting grok.
+        for bad in [
+            r#"{}"#,
+            r#"{"metadata":{"settings":[{"key":"not-a-login"}]}}"#,
+            r#"{"access_token":"stale","expires_at":1000000000}"#,
+        ] {
+            std::fs::write(&auth_path, bad).unwrap();
+            assert_eq!(
+                transport.post("subscription://grok/subscription", None, &body).await.unwrap_err(),
+                DecisionError::Transport,
+                "expected Grok auth {bad} to be refused"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscription_transport_enforces_gemini_expiry_and_blocks_switch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let dir = create_private_temp_dir().unwrap();
+        let _dir_guard = TempDirGuard(dir.clone());
+        let bin_dir = dir.join("bin");
+        let gemini_dir = dir.join(".gemini");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&gemini_dir).unwrap();
+
+        let gemini_bin = bin_dir.join("gemini");
+        let script = r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--include-directories" ]; then
+    grep -q 'fixture' "$2/image-0.png" || exit 11
+    echo 'ok-gemini'
+    exit 0
+  fi
+  shift
+done
+exit 12
+"#;
+        std::fs::write(&gemini_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&gemini_bin).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&gemini_bin, perms).unwrap();
+
+        let prev = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let _env_guard = EnvGuard { key: "HOME", prev };
+
+        let path = format!("{}:/bin:/usr/bin", bin_dir.display());
+        let transport = SubscriptionTransport::new(Some(path));
+        let body = json!({
+            "system": "offline",
+            "user_text": "offline",
+            "model": "gemini-fixture",
+            "image": { "mime": "image/png", "base64": "iVBORw0KGgpmaXh0dXJl" }
+        });
+        let creds_path = gemini_dir.join("oauth_creds.json");
+
+        // Fresh OAuth token -> succeeds.
+        std::fs::write(
+            &creds_path,
+            r#"{"access_token":"offline-test-placeholder","expiry_date":4102444800000}"#,
+        )
+        .unwrap();
+        let (status, bytes) = transport
+            .post("subscription://gemini/subscription", None, &body)
+            .await
+            .expect("valid Gemini OAuth login should succeed");
+        assert_eq!(status, 200);
+        assert_eq!(String::from_utf8_lossy(&bytes), "ok-gemini");
+
+        // Switch to expired OAuth token (no refresh token) -> refused immediately.
+        std::fs::write(
+            &creds_path,
+            r#"{"access_token":"offline-test-placeholder","expiry_date":1000000000000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            transport.post("subscription://gemini/subscription", None, &body).await.unwrap_err(),
+            DecisionError::Transport
+        );
+    }
 }
