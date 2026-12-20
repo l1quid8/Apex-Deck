@@ -1342,7 +1342,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let cursor_only = replaces_selection || goal.as_ref().is_some_and(Goal::cursor_only);
         let native_request = goal.as_ref().filter(|_| !acted && local_goal.is_none())
             .and_then(native_action::Kind::for_goal)
-            .filter(|kind| *kind != native_action::Kind::Pause
+            .filter(|kind| kind.playback().is_none()
                 || run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle));
         let search_request = match goal.as_ref().map(progress::search_request).transpose() {
             Ok(request) => request.flatten(),
@@ -1733,12 +1733,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         let mut refreshed = None;
         if let Some(draft) = draft {
-            let pause = draft.kind == native_action::Kind::Pause;
-            if pause && !(browser && matches!(&selection,Some(progress::Selection::Playback{pause:true,..}))) {
-                return run.end(gen,"steer","player_changed","I couldn't verify the same player");
+            let playback = draft.kind.playback();
+            if let Some(expected) = playback {
+                if !browser || !matches!(&selection,Some(progress::Selection::Playback{pause,..}) if *pause == expected) {
+                    return run.end(gen,"steer","player_changed","I couldn't verify the same player");
+                }
             }
             if !draft.allows(&proposal.verb) {
-                if pause { return run.end(gen,"steer","player_changed","I couldn't confirm the Pause control"); }
+                if playback.is_some() { return run.end(gen,"steer","player_changed","I couldn't confirm the playback control"); }
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm a single edit in the focused field");
             }
             let fresh = {
@@ -1758,7 +1760,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             run.deps.activity.log("native_refresh", json!({"view":fresh,"matched":matched,
                 "repainted":frame_before.1 != baseline.1}));
             if !matched {
-                if pause { return run.end(gen,"steer","player_changed","The player changed, so I stopped"); }
+                if playback.is_some() { return run.end(gen,"steer","player_changed","The player changed, so I stopped"); }
                 return run.end(gen, "steer", "field_changed", "I couldn't verify the same field and selection, so I stopped");
             }
             // No approval or effect has been issued for the draft. Everything

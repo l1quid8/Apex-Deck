@@ -1,4 +1,4 @@
-//! A single edit or Pause can be proposed from Accessibility alone. The proposal
+//! A single edit or playback toggle can use Accessibility alone. The proposal
 //! cannot authorize input. Require a new helper view with identical native
 //! identity, selection and projection before presenting anything for approval.
 use super::{is_text_box, parse_observation, Goal, Observation, Value, Verb};
@@ -11,20 +11,27 @@ pub(super) enum Kind {
     Selection,
     Newline,
     Pause,
+    Resume,
 }
 
 impl Kind {
     pub(super) fn rechecks_native_state(self) -> bool {
-        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Pause)
+        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Pause | Self::Resume)
+    }
+
+    pub(super) fn playback(self) -> Option<bool> {
+        match self {
+            Self::Pause => Some(true),
+            Self::Resume => Some(false),
+            _ => None,
+        }
     }
 
     pub(super) fn for_goal(goal: &Goal) -> Option<Self> {
-        if goal.handles.is_empty()
-            && goal.field.is_none()
-            && goal.then.is_none()
-            && super::progress::playback_request(&goal.text) == Some(true)
-        {
-            return Some(Self::Pause);
+        if goal.handles.is_empty() && goal.field.is_none() && goal.then.is_none() {
+            if let Some(pause) = super::progress::playback_request(&goal.text) {
+                return Some(if pause { Self::Pause } else { Self::Resume });
+            }
         }
         // A synonym for Send can also parse to Return. Only a standalone
         // instruction that explicitly names the key is a document edit.
@@ -69,6 +76,7 @@ impl Kind {
             Self::Selection => "selection",
             Self::Newline => "newline",
             Self::Pause => "pause",
+            Self::Resume => "resume",
         }
     }
 }
@@ -85,7 +93,7 @@ impl Draft {
         requested: Option<Kind>,
     ) -> Option<(Observation, Option<Self>)> {
         if raw.get("native_kind").is_none() {
-            if requested == Some(Kind::Selection) {
+            if requested == Some(Kind::Selection) || requested.and_then(Kind::playback).is_some() {
                 return None;
             }
             return parse_observation(raw, view).map(|o| (o, None));
@@ -96,8 +104,8 @@ impl Draft {
         }
         let field = raw["native_ref"].as_str()?.to_owned();
         let obs = parse_observation(raw["observation"].clone(), view)?;
-        if kind == Kind::Pause {
-            let button = super::progress::player_button(&obs, true)?;
+        if let Some(pause) = kind.playback() {
+            let button = super::progress::player_button(&obs, pause)?;
             if obs.image.is_some()
                 || obs.withheld.is_some()
                 || obs.elements.len() != 1
@@ -132,7 +140,7 @@ impl Draft {
 
     pub(super) fn allows(&self, verb: &Verb) -> bool {
         match (self.kind, verb) {
-            (Kind::Pause, Verb::Click { target }) => target == &self.field,
+            (Kind::Pause | Kind::Resume, Verb::Click { target }) => target == &self.field,
             (Kind::Newline, Verb::PressKey { keys }) => keys == "return",
             (Kind::Replace, Verb::ReplaceField { target, value }) => {
                 target == &self.field && value == "v1"
@@ -168,7 +176,7 @@ pub(super) struct Refreshed {
 impl Refreshed {
     pub(super) fn bind(draft: Draft, view: u64, literal: Option<&String>) -> Option<Self> {
         if !draft.kind.rechecks_native_state()
-            || (draft.kind == Kind::Pause) != literal.is_none()
+            || draft.kind.playback().is_some() != literal.is_none()
         {
             return None;
         }

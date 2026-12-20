@@ -1505,18 +1505,20 @@ final class LiveSessionTests: XCTestCase {
     var observed = false
     backend.projection = { view in observed = true; return ["view":view,"withheld":NSNull()] }
     XCTAssertNil(readEdit(1,"pause")?["result"])
+    XCTAssertNil(readEdit(2,"resume")?["result"])
     XCTAssertFalse(observed)
     XCTAssertTrue(backend.delivered.isEmpty)
   }
 
-  func testNativePauseRequiresOneFreshBoundButtonAndTheSameCapture() {
+  func testNativePlaybackRequiresOneFreshBoundButtonAndTheSameCapture() {
+    for kind in ["pause","resume"] {
     for fault in ["draft","ref","generic","arm","capture","reacquire","covered","takeover","ok"] {
       setUp()
       backend.repaint?(3,1)
-      beginEdit("pause")
+      beginEdit(kind)
       backend.repaint?(3,2)
       let view = fault == "draft" ? 1 : 2
-      if view == 2 { XCTAssertEqual(result(readEdit(2,"pause",from:1))["native_ref"] as? String,"e2") }
+      if view == 2 { XCTAssertEqual(result(readEdit(2,kind,from:1))["native_ref"] as? String,"e2") }
       call("driver/fence",["open":true,"planning_generation":1])
       backend.repaint?(fault == "capture" ? 4 : 3,3)
       backend.duringRevalidation = { [unowned self] in
@@ -1528,6 +1530,7 @@ final class LiveSessionTests: XCTestCase {
       let key: [String:Any] = ["verb":"press_key","keys":"space","view":view]
       _ = act(fault == "generic" ? key : click,view:view,arm:fault == "arm")
       XCTAssertEqual(backend.delivered.count,fault == "ok" ? 1 : 0,fault)
+    }
     }
   }
 

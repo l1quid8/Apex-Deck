@@ -61,6 +61,43 @@ struct LivePlayer<H: Equatable> {
       && (advance ? next.position > position : next.position >= position) && next.position < duration
   }
 
+  /// A Play button at a moving position can be buffering or belong to a
+  /// different item. Require the same paused position through the last read.
+  func paused(since start: Double, open: () -> Bool, read: () -> Self?,
+    wait: (Double) -> Void = { Thread.sleep(forTimeInterval:$0) }) -> Self? {
+    guard position == start, open(), let before = read(), matches(before,advance:false),
+      before.position == start, open() else { return nil }
+    wait(0.3)
+    guard open(), let after = read(), before.matches(after,advance:false),
+      after.position == start, open() else { return nil }
+    return after
+  }
+
+  /// Require the opposite control on the same player, plus actual progress
+  /// after Play or a stationary position across a full clock tick after Pause.
+  /// Every poll is read-only. A failed sample never restarts the proof.
+  func confirmed(pause: Bool, open: () -> Bool, opposite: () -> Self?,
+    now: () -> Double = { ProcessInfo.processInfo.systemUptime },
+    wait: (Double) -> Void = { Thread.sleep(forTimeInterval:$0) }) -> Bool {
+    let started = now(), deadline = started + 2.6
+    var previous: Self?
+    var stable = started
+    for _ in 0..<20 {
+      guard open(), now() < deadline, let current = opposite(), open(), now() < deadline,
+        matches(current,advance:false,afterPress:true),
+        previous?.matches(current,advance:false) != false else { return false }
+      if let previous {
+        if pause {
+          guard previous.position == current.position else { return false }
+          if now() - stable >= 1.1 { return true }
+        } else if current.position > position { return true }
+      } else { stable = now() }
+      previous = current
+      wait(0.15)
+    }
+    return false
+  }
+
   /// Poll state only while the same approved control is under the pointer.
   /// There is no retry of a press, missing player or failed ownership proof.
   func waitForMotion(since start: Double, open: () -> Bool, read: () -> Self?,

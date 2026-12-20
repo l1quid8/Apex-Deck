@@ -43,6 +43,39 @@ final class LivePlayerTests: XCTestCase {
         groups:path,playerFrame:box,playerName:[65],duration:end,position:time)
     }
     let initial = sample()
+    XCTAssertNotNil(initial.paused(since:10,open:{true},read:{initial},wait:{ _ in }))
+    XCTAssertNil(initial.paused(since:9,open:{true},read:{initial},wait:{ _ in }))
+    for fault in ["control","advanced","closed","lost"] {
+      var waiting = false
+      XCTAssertNil(initial.paused(since:10,open:{ !(waiting && fault == "closed") },read:{
+        guard waiting else { return initial }
+        switch fault {
+        case "control": return sample(slider:3)
+        case "advanced": return sample(time:10.5)
+        case "lost": return nil
+        default: return initial
+        }
+      },wait:{ _ in waiting = true }),fault)
+    }
+    for pause in [true,false] {
+      for mode in ["ok","wrongMotion","lost","switched","cancelled","restart","end","changedFocus","stalledRead"] {
+        var clock = 0.0, count = 0
+        let ok = initial.confirmed(pause:pause,open:{ mode != "cancelled" || count < 2 },opposite:{
+          count += 1
+          if count == 1 { return sample(focus:1) }
+          if mode == "lost" { return nil }
+          if mode == "stalledRead" { clock += 3 }
+          if mode == "changedFocus" { return sample(time:pause ? 10 : 11,focus:8) }
+          if mode == "switched" { return sample(time:pause ? 10 : 11,slider:4,focus:1) }
+          if mode == "restart" { return sample(time:1,focus:1) }
+          if mode == "end" { return sample(time:60,focus:1) }
+          let moving = pause == (mode == "wrongMotion")
+          return sample(time:moving && clock >= 0.4 ? 11 : 10,focus:1)
+        },now:{clock},wait:{ clock += $0 })
+        XCTAssertEqual(ok,mode=="ok","\(pause) \(mode)")
+        if ok { XCTAssertGreaterThanOrEqual(clock,pause ? 1.1 : 0.4) }
+      }
+    }
     for fault in ["late","lost","changed","interrupted","static"] {
       var elapsed = 0.0, reads = 0
       let result = initial.waitForMotion(since:10,open:{ fault != "interrupted" || reads < 2 },

@@ -222,7 +222,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private typealias EditScene = LiveEditScene<AXUIElement>
   private var nativeEdit: (view: UInt64, scene: EditScene, kind: String, exempt: [CGRect])?
   private typealias Player = LivePlayer<AXUIElement>
-  private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect])
+  private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect], pause: Bool)
   private var nativePlayer: PlayerView?
   /// The screenshot the model was shown for `view`, kept so a click on one of its pixels can be re-checked against
   /// the screen. Only set when the image was actually published; cleared by the next observe and `releaseTarget`.
@@ -570,10 +570,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func observePlayer(_ t: WindowTarget, view: UInt64, from: UInt64?, exempt: [CGRect],
-    previous: PlayerView?) throws -> (String,[String:Any])? {
-    guard let capture, let (player,read) = readPlayer(t,exempt:exempt) else { return nil }
+    previous: PlayerView?, pause: Bool) throws -> (String,[String:Any])? {
+    guard let capture, let (player,read) = readPlayer(t,exempt:exempt,pause:pause) else { return nil }
     if let from {
-      guard let previous, previous.view == from, previous.scene.matches(player,advance:false)
+      guard let previous, previous.view == from, previous.pause == pause, previous.scene.matches(player,advance:false),
+        pause || player.position == previous.start
         else { throw Refusal("stale") }
     }
     var fresh = ViewTable<AXUIElement>()
@@ -589,22 +590,26 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     observedWindowFrame = t.frame
     observedFocus = nil
     searchBinding = nil
-    nativePlayer = (view,player,previous?.scene.position ?? player.position,exempt)
+    nativePlayer = (view,player,from == nil ? player.position : previous?.start ?? player.position,exempt,pause)
     return (button.ref,projection)
   }
 
   /// Some players stop updating the accessible position while their controls
   /// are hidden. Hover is part of the already approved click. Never send a
-  /// down event unless that exact player has advanced since the first read.
+  /// down event unless that exact player has advanced (Pause) or held the
+  /// original position with an unchanged Play control (Resume).
   private func checkPlayer(_ t: WindowTarget, view: UInt64, exempt: [CGRect], afterHover: Bool,
     open: () -> Bool = { true }) throws {
     guard let approved = nativePlayer else { return }
     guard approved.view == view else { throw Refusal("stale") }
-    func read() -> Player? { readPlayer(t,exempt:exempt)?.0 }
-    let next = afterHover ? approved.scene.waitForMotion(since:approved.start,open:open,read:read) : read()
-    guard let now = next, approved.scene.matches(now,advance:false)
+    func read() -> Player? { readPlayer(t,exempt:exempt,pause:approved.pause)?.0 }
+    let next: Player?
+    if !afterHover { next = read() }
+    else if approved.pause { next = approved.scene.waitForMotion(since:approved.start,open:open,read:read) }
+    else { next = approved.scene.paused(since:approved.start,open:open,read:read) }
+    guard let now = next, approved.scene.matches(now,advance:false), approved.pause || now.position == approved.start
     else { throw Refusal("target_changed") }
-    nativePlayer = (view,now,approved.start,exempt)
+    nativePlayer = (view,now,approved.start,exempt,approved.pause)
   }
 
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
@@ -617,9 +622,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let priorPlayer = nativePlayer
     nativePlayer = nil
     nativeEdit = nil
-    if kind == "pause" {
+    if kind == "pause" || kind == "resume" {
       guard let t = target, captureStarted else { return nil }
-      return try observePlayer(t,view:view,from:from,exempt:exempt,previous:priorPlayer)
+      return try observePlayer(t,view:view,from:from,exempt:exempt,previous:priorPlayer,pause:kind == "pause")
     }
     guard let t = target, let capture, captureStarted,
       let first = readEditor(t,kind:kind,exempt:exempt) else { return nil }
@@ -1601,7 +1606,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard let entry else { throw LiveNotDelivered(code: "stale") }
       if let player = self.nativePlayer {
         guard case .click = act, entry.handle == player.scene.button,
-          self.ownsPlayer(player.scene,window:t,exempt:player.exempt,pause:true),
+          self.ownsPlayer(player.scene,window:t,exempt:player.exempt,pause:player.pause),
           Self.exactHolds(entry.exact,Self.liveRead(entry.handle).exact),
           same(self.hitElement(point,pid:pid),entry.handle)
         else { throw LiveNotDelivered(code:"target_changed") }
@@ -1931,9 +1936,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         lastEdit = .unproven
         guard case .click = act, verdict == true, sent, dispatchedAt != nil, strayFront == nil,
           before.windowID == t.windowID, after.windowID == t.windowID,
-          before.frontPID == pid, after.frontPID == pid, player.scene.position > player.start,
-          let (now,_) = readPlayer(t,exempt:player.exempt,pause:false),
-          player.scene.matches(now,advance:false,afterPress:true) else { return nil }
+          before.frontPID == pid, after.frontPID == pid,
+          player.pause ? player.scene.position > player.start : player.scene.position == player.start,
+          player.scene.confirmed(pause:player.pause,open:{ (try? stillOpen()) != nil },
+            opposite:{ self.readPlayer(t,exempt:player.exempt,pause:!player.pause)?.0 }) else { return nil }
         try stillOpen()
         return true
       }

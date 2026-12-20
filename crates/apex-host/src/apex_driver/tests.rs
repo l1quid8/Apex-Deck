@@ -2406,24 +2406,26 @@ mod live {
     }
 
     #[tokio::test]
-    async fn native_pause_rechecks_the_button_without_any_pixel_or_coordinate_authority() {
-        for mode in ["ok","label","missing","extra","moved","wrong","browser","stream"] {
+    async fn native_playback_rechecks_the_button_without_pixels_or_coordinate_authority() {
+        for (mode,pause) in ["ok","label","missing","extra","moved","wrong","browser","stream","generic"]
+            .into_iter().flat_map(|mode| [true,false].map(|pause| (mode,pause))) {
+            let kind = if pause { "pause" } else { "resume" };
             let reply: Arc<Reply> = Arc::new(move |m,p| {
                 let mut a = default_reply(m,p)?;
                 if m == "driver/target" && mode != "browser" { a["bundle_id"] = json!("com.apple.Safari"); }
                 if m == "driver/observe" {
                     let refreshed = p["view"] == 2;
                     a["elements"].as_array_mut().unwrap().truncate(1);
-                    a["elements"][0]["label"] = json!("Pause (z)");
-                    if p["view"] == 3 || (refreshed && mode == "label") { a["elements"][0]["label"] = json!("Play (z)"); }
+                    let changed = p["view"] == 3 || (refreshed && mode == "label");
+                    a["elements"][0]["label"] = json!(if pause != changed { "Pause (z)" } else { "Play (z)" });
                     if refreshed && mode == "moved" { a["elements"][0]["frame"][1] = json!(50); }
                     if refreshed && mode == "extra" {
                         let mut copy = a["elements"][0].clone();
                         copy["ref"] = json!("e2");
                         a["elements"].as_array_mut().unwrap().push(copy);
                     }
-                    if p["view"] != 3 && !(refreshed && mode == "missing") {
-                        return Some(json!({"observation":a,"native_kind":"pause","native_ref":"e1"}));
+                    if p["view"] != 3 && mode != "generic" && !(refreshed && mode == "missing") {
+                        return Some(json!({"observation":a,"native_kind":kind,"native_ref":"e1"}));
                     }
                 }
                 Some(a)
@@ -2438,8 +2440,8 @@ mod live {
             r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
                 "params":{"session":r.app.session,"generation":1,"revision":1}}));
             sleep(Duration::from_millis(50)).await;
-            goal(&mut r.app,"Pause the video.").await;
-            if mode != "browser" {
+            goal(&mut r.app,if pause { "Pause the video." } else { "Resume playback." }).await;
+            if !matches!(mode,"browser"|"generic") {
                 timeout(Duration::from_secs(2),async {
                     while d.calls.load(Ordering::SeqCst)==0 { sleep(Duration::from_millis(10)).await; }
                 }).await.unwrap_or_else(|_|panic!("missing decision for {mode}"));
@@ -2453,11 +2455,12 @@ mod live {
             hold.add_permits(2);
             let done = r.app.goal_over().await;
             assert_eq!(r.count("driver/act"),usize::from(mode=="ok"),"{mode}: {:?}",last_text(&done));
-            assert_eq!(last_text(&done).contains("button now says Play"),mode=="ok");
+            assert_eq!(last_text(&done).contains(if pause { "button now says Play" } else { "button now says Pause" }),mode=="ok");
+            if mode == "generic" { assert_eq!(d.calls.load(Ordering::SeqCst),0); }
             if mode=="ok" {
                 let log = r.log.lock().unwrap();
                 let views: Vec<_> = log.iter().filter(|(m,_)|m=="driver/observe").collect();
-                assert_eq!(views[0].1["native_action"],"pause");
+                assert_eq!(views[0].1["native_action"],kind);
                 assert_eq!(views[1].1["native_from"],1);
                 assert_eq!(views[1].1["detail"],"ax");
                 assert_eq!(views.len(),3);

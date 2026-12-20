@@ -265,11 +265,11 @@ final class LiveSession: @unchecked Sendable {
     let document: LiveDocumentOperation?
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "selection", "pause", "document"].contains(kind)
+      refreshed && ["insert", "replace", "selection", "pause", "resume", "document"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
-      if kind == "pause" {
+      if kind == "pause" || kind == "resume" {
         guard refreshed, text == nil, case .click(let target) = verb else { return false }
         return target == ref
       }
@@ -496,7 +496,7 @@ final class LiveSession: @unchecked Sendable {
         p.count == (from == nil ? 6 : 7) else { return .end }
     }
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","selection","newline","pause","document"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","selection","newline","pause","resume","document"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?
@@ -554,7 +554,8 @@ final class LiveSession: @unchecked Sendable {
           capture:frame.generation, continuity:continuity, document:document)
       } else {
         // An ambiguous selection or player never grants pixel authority.
-        guard from == nil, nativeKind != "pause", nativeKind != "selection", document == nil else { return .fail("stale") }
+        guard from == nil, !["pause","resume","selection"].contains(nativeKind ?? ""), document == nil
+        else { return .fail("stale") }
         projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       }
       guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine
