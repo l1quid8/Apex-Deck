@@ -1,4 +1,4 @@
-// The thinking indicator: seven pulsating particle shapes drawn on a small
+// The thinking indicator: eight pulsating particle shapes drawn on a small
 // canvas. Ported from the supplied reference engine and kept dependency-free.
 //
 // Time is in seconds and unbounded, so a long turn keeps moving smoothly. The
@@ -73,7 +73,8 @@ const C = Math.cos;
 
 /** The colour at `t` seconds, eased per channel through the stops. */
 export function inkAt(t: number): string {
-  const n = (t % (CYCLE_STEP_SECONDS * CYCLE_COLORS.length)) / CYCLE_STEP_SECONDS;
+  // The first animation frame can be timestamped just before the effect starts.
+  const n = (Math.max(0, t) % (CYCLE_STEP_SECONDS * CYCLE_COLORS.length)) / CYCLE_STEP_SECONDS;
   const i = Math.floor(n);
   const f = (1 - C(PI * (n - i))) / 2;
   const channel = (stop: number, at: number) => parseInt(CYCLE_COLORS[stop % CYCLE_COLORS.length].slice(at, at + 2), 16);
@@ -110,31 +111,48 @@ export function createShapeBag(random: () => number = Math.random): () => Thinki
 /** One session-wide bag, shared by every thread on this client. */
 const sessionBag = createShapeBag();
 
-/** The shape each running turn was given, so a re-render never redraws a new one. */
-const assigned = new Map<string, ThinkingShape>();
+// A working row can disappear for a question, a tool label or a tab switch.
+// Keep mounted turns pinned and only a bounded history of detached shapes.
+// A detached entry holds no canvases, timers, preferences or thread content.
+const assigned = new Map<string, { shape: ThinkingShape; mounts: number }>();
+const recent = new Map<string, ThinkingShape>();
+const MAX_RECENT_TURNS = 256;
 
-/** The shape for a turn: drawn once when the turn starts, reused after. */
-export function beginThinking(runKey: string, prefs: ThinkingIndicator): ThinkingShape {
+/** Acquire one mounted view of the turn. Only the first view draws from the bag. */
+export function beginThinking(runKey: string, prefs: Pick<ThinkingIndicator, "shape" | "random">): ThinkingShape {
   const known = assigned.get(runKey);
-  if (known) return known;
-  const shape = prefs.random ? sessionBag() : prefs.shape;
-  assigned.set(runKey, shape);
+  if (known) {
+    known.mounts++;
+    return known.shape;
+  }
+  const shape = recent.get(runKey) ?? (prefs.random ? sessionBag() : prefs.shape);
+  recent.delete(runKey);
+  assigned.set(runKey, { shape, mounts: 1 });
   return shape;
 }
 
-/** The shape already given to a turn, if any. */
+/** A view went away. Another view or a later remount may still need this shape. */
+export function suspendThinking(runKey: string): void {
+  const entry = assigned.get(runKey);
+  if (!entry || --entry.mounts > 0) return;
+  assigned.delete(runKey);
+  recent.set(runKey, entry.shape);
+  if (recent.size > MAX_RECENT_TURNS) recent.delete(recent.keys().next().value!);
+}
+
 export function thinkingShapeFor(runKey: string): ThinkingShape | undefined {
-  return assigned.get(runKey);
+  return assigned.get(runKey)?.shape ?? recent.get(runKey);
 }
 
 /** A turn finished, was cancelled or failed. */
 export function endThinking(runKey: string): void {
   assigned.delete(runKey);
+  recent.delete(runKey);
 }
 
-/** Forget every assignment, for tests and for a fresh client session. */
 export function clearThinking(): void {
   assigned.clear();
+  recent.clear();
 }
 
 type Point = [number, number, number, number];
