@@ -1181,7 +1181,6 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut previous_results: Option<progress::Results> = None;
     let mut confirmation: Option<progress::Confirmation> = None;
     let mut waited_for_player = false;
-    let mut unchanged_scrolls = 0;
     let mut retried_scroll = false;
     let mut last_receipt: Option<Receipt> = None;
     // Set once an act is sent; `last_receipt` can't tell, as each decision takes it.
@@ -1193,13 +1192,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     // An act whose effect the helper couldn't confirm: the goal never ends as "All done" after it (primitive review of
     // 0a262acf: typing aimed at a button, or two blind scrolls, then Finish, said "All done").
     let mut unconfirmed = false;
-    // The area a scroll the helper couldn't confirm went into, and what it showed then. Another scroll goes only once
-    // that same area shows something new, never blind into the same view (primitive review of 0a262acf). Only a
-    // confirmed scroll clears it: a click or a key in between never does, and a change elsewhere on the screen (a
-    // clock, a badge) is not progress (primitive review of the 0a262acf candidate).
-    // What counts as new is the same content moved the way it was scrolled (`scrolled_on`), never a reordered list,
-    // contents that vanished or a label changing in place (primitive review of the ab9f59fb candidate).
-    let mut blind_scroll: Option<([i64; 4], Direction, Vec<AreaItem>)> = None;
+    // A scroll the helper couldn't confirm. No other scroll follows it in this goal: only the helper's own proof (the
+    // bound scroll bar moving the way it was scrolled) lets scrolling go on. The Host reading progress off the screen
+    // was routed around in four reviews running (0a262acf, ab9f59fb, 9c8bb0f3 and the 011479e5 candidate: a clock, a
+    // reordered or relabelled list, a list moved whole or replaced, and an unrelated control moving in it).
+    let mut blind_scroll = false;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
@@ -1272,6 +1269,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         // The only acts this request allows, in order, when its words were read whole.
         let steps = match request { Request::Steps(s) => Some(s), _ => None };
+        if steps.as_deref().is_some_and(click_then_return) {
+            return click_return(run, gen);
+        }
         // After a named edit, a next step that sends is one clear Return, or one step and then the Return; decided
         // before the box is touched (reviews of 26332ff5 and 36583478: "…and press [Enter] twice" or "…and send it
         // only after I confirm" replaced the text first). A prohibition or condition there stops it too: the box is
@@ -1284,6 +1284,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             let read = read_request(t, &handles);
             let then_steps = match &read { Request::Steps(s) => s.as_slice(), _ => &[] };
             match (&read, then_steps) {
+                // Refused before the box is touched, as on its own.
+                _ if click_then_return(then_steps) => return click_return(run, gen),
                 (_, [Step::Click(names)]) => then_click = Some(names.clone()),
                 (_, [Step::Return(chord)]) => host_return = Some(chord.clone()),
                 // One step then the Return ("…and press - then enter"), or one step that sends: a goal of its own
@@ -1716,13 +1718,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         // This step is a scroll (not `scrolling`, which says the request is a scroll to the latest message).
         let scroll_act = matches!(&proposal.verb, Verb::Scroll { .. } | Verb::ScrollAt { .. });
-        if scroll_act && blind_scroll.as_ref().is_some_and(|(area, way, was)| !scrolled_on(was, &area_items(&observation, *area), *way)) {
+        if scroll_act && blind_scroll {
             run.deps.activity.log("notice", json!({"code":"scroll_no_progress"}));
-            return run.end(gen, "steer", "scroll_no_progress", "Scrolling didn't show anything new, so I stopped");
+            return run.end(gen, "steer", "scroll_no_progress", "I couldn't confirm the last scroll moved anything, so I stopped");
         }
-        // The area this scroll goes into, as the screen shows it now. A scroll with no area found leaves none, so if it
-        // isn't confirmed nothing proves the next one moves anything: it stops.
-        let scroll_area = scroll_act.then(|| scrolled_area(&observation, &proposal.verb)).flatten();
         if let Some(progress::Search::Submit { tail, .. }) = &search {
             if !tail.is_empty() {
                 let bundle = run.core.lock().unwrap().target_bundle.clone();
@@ -1763,13 +1762,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // A step of a request read whole that a Return follows arms the helper the same way (primitive review of
         // 9b2760b5): the Return then goes only into the very field that step changed, still holding what it left
         // there, with real input in between ending the goal.
-        // A click a Return follows arms it too (primitive review of the 0a262acf candidate: real input between the
-        // verified click and the Return was no takeover).
+        // A click never does: no Return follows one (`click_then_return`).
         let feeds_return = steps.as_ref().is_some_and(|s| {
             let done = run.core.lock().unwrap().steps_done;
             matches!(s.get(done + 1), Some(Step::Return(_)))
                 && matches!((s.get(done), &proposal.verb), (Some(Step::Typed(_)), Verb::TypeText { target: None, .. })
-                    | (Some(Step::Key(_)), Verb::PressKey { .. }) | (Some(Step::Click(_)), Verb::Click { .. }))
+                    | (Some(Step::Key(_)), Verb::PressKey { .. }))
         });
         let arm = (bound_field.is_some() && then.is_some()) || feeds_return;
         // Past `step_gate`, an act of a request read whole is its next step: spent the moment it is sent, never
@@ -1795,15 +1793,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if !confirmed && (receipt.effects >= 1 || receipt.status == ReceiptStatus::Verified) {
             unconfirmed = true;
         }
-        if scroll_act {
-            blind_scroll = if confirmed { None } else {
-                let area = scroll_area.unwrap_or([0; 4]);
-                let way = match &proposal.verb {
-                    Verb::Scroll { direction, .. } | Verb::ScrollAt { direction, .. } => *direction,
-                    _ => Direction::Down,
-                };
-                Some((area, way, area_items(&observation, area)))
-            };
+        if scroll_act && !confirmed {
+            blind_scroll = true;
         }
         // A step of a request read whole counts only on the helper's verified receipt with an effect: nothing else
         // (not checked, no visible change, uncertain) is success or lets the next step go, and nothing is retried.
@@ -1913,15 +1904,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if cursor_only =>
                 return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the text"),
-            ReceiptStatus::Verified => unchanged_scrolls = 0,
-            ReceiptStatus::NotChecked => {}
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked => {}
+            // A scroll after this one is stopped before it goes (`blind_scroll`).
             ReceiptStatus::NoVisibleChange => {
-                if scrolling {
-                    unchanged_scrolls += 1;
-                    if unchanged_scrolls >= 2 {
-                        return run.end(gen, "warn", "scroll_stalled", "The view stopped moving, so I stopped scrolling");
-                    }
-                }
                 run.deps.activity.log("notice", json!({"code":"no_visible_change"}));
                 run.emit(shelf_event("status", "That didn't seem to change anything"));
             }
@@ -1934,69 +1919,25 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     run.end(gen, "steer", "step_limit", "I've taken a lot of steps — tell me what to do next")
 }
 
+/// A Return straight after a click. Nothing can prove where it would go (primitive review of 9c8bb0f3): a click is
+/// confirmed only by a change in the clicked control itself, and a field whose name, role or state changed is not the
+/// field that was approved. Such a request is refused before anything is sent.
+fn click_then_return(steps: &[Step]) -> bool {
+    steps.windows(2).any(|w| matches!(w, [Step::Click(_), Step::Return(_)]))
+}
+
+fn click_return(run: &Run, gen: u64) -> Option<()> {
+    run.deps.activity.log("notice", json!({"code":"click_return"}));
+    run.end(gen, "steer", "click_return",
+        "I can't press Return right after a click, because I can't confirm where it would go, so I didn't do anything. Type something and press enter instead, like type “hi” and press enter")
+}
+
 /// Controls that never take typed text. Typing aimed at one is refused before anything is asked.
 const NOT_TEXT_ROLES: &[&str] = &[
     "AXButton", "AXLink", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXSlider",
     "AXIncrementor", "AXStepper", "AXDisclosureTriangle", "AXMenuItem", "AXSegmentedControl", "AXColorWell", "AXTab",
     "AXImage", "AXScrollArea", "AXList", "AXTable", "AXOutline", "AXRow", "AXCell",
 ];
-
-/// Roles a scroll moves the contents of.
-const SCROLL_AREA_ROLES: &[&str] = &["AXScrollArea", "AXList", "AXTable", "AXOutline", "AXWebArea"];
-
-/// Where a scroll goes: a named scroll target's own frame, or for a point, the smallest scrolling area holding it.
-/// `None` when neither is on the screen.
-fn scrolled_area(o: &Observation, verb: &Verb) -> Option<[i64; 4]> {
-    match verb {
-        Verb::Scroll { target, .. } => find_element(o, target).map(|e| e.frame),
-        Verb::ScrollAt { at, .. } => o.elements.iter()
-            .filter(|e| SCROLL_AREA_ROLES.contains(&e.role.as_str()) && holds(e.frame, [at[0] as i64, at[1] as i64]))
-            .min_by_key(|e| e.frame[2].max(0) * e.frame[3].max(0))
-            .map(|e| e.frame),
-        _ => None,
-    }
-}
-
-fn holds(f: [i64; 4], p: [i64; 2]) -> bool {
-    f[2] > 0 && f[3] > 0 && (f[0]..f[0] + f[2]).contains(&p[0]) && (f[1]..f[1] + f[3]).contains(&p[1])
-}
-
-/// One element shown inside a scrolled area: its role, name, value and place.
-pub(crate) type AreaItem = (String, String, Option<String>, [i64; 4]);
-
-/// What one area shows: every element centred inside it, other than the area itself. An empty area (`[0; 4]`) holds
-/// nothing.
-pub(crate) fn area_items(o: &Observation, area: [i64; 4]) -> Vec<AreaItem> {
-    o.elements.iter()
-        .filter(|e| e.frame != area && holds(area, [e.frame[0] + e.frame[2] / 2, e.frame[1] + e.frame[3] / 2]))
-        .map(|e| (e.role.clone(), e.label.clone(), e.value.clone(), e.frame))
-        .collect()
-}
-
-/// The area's contents moved the way it was scrolled: some element named the same (role, label, value, each found
-/// exactly once before and now) sits higher after a scroll down, or lower after a scroll up, with the same size, and
-/// none of them moved the other way. A list read in another order, contents that vanished or a label changing in
-/// place is no movement (primitive review of the ab9f59fb candidate: each let a second blind scroll go).
-pub(crate) fn scrolled_on(before: &[AreaItem], now: &[AreaItem], way: Direction) -> bool {
-    let once = |items: &[AreaItem], item: &AreaItem| {
-        let mut same = items.iter().filter(|i| i.0 == item.0 && i.1 == item.1 && i.2 == item.2);
-        match (same.next(), same.next()) { (Some(only), None) => Some(only.3), _ => None }
-    };
-    let mut forward = false;
-    for item in before.iter().filter(|i| !i.1.is_empty() || i.2.as_deref().is_some_and(|v| !v.is_empty())) {
-        let (Some(was), Some(is)) = (once(before, item), once(now, item)) else { continue };
-        if was[2] != is[2] || was[3] != is[3] || was[0] != is[0] {
-            continue;
-        }
-        let moved = is[1] - was[1];
-        let toward = if way == Direction::Down { moved < 0 } else { moved > 0 };
-        if moved != 0 && !toward {
-            return false;
-        }
-        forward |= toward;
-    }
-    forward
-}
 
 /// The Return after a verified direct edit ("…and press enter"). The goal is already spent (`confirm_and_act`
 /// cleared it before the edit), so Continue after an uncertain Return never sends a second one. A fresh look must

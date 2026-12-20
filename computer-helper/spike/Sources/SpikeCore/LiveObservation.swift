@@ -75,17 +75,26 @@ public struct LiveExact: Equatable {
   public let role: String
   public let subrole: String
   public let label: [UInt16]
+  /// The title and the description each whole, as read (nil when unreadable): the label shows only one of them, and a
+  /// field titled "Message" whose description went from "To Amber" to "To Blue" kept its label (primitive review of the
+  /// 011479e5 candidate: the Return still went).
+  public let title: [UInt16]?
+  public let description: [UInt16]?
   public let value: [UInt16]?
   public let enabled: Bool?
-  public init(role: String, subrole: String, label: String, value: String?, enabled: Bool?) {
+  public init(role: String, subrole: String, label: String, value: String?, enabled: Bool?, title: String?,
+              description: String?) {
     let secure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
     self.role = role; self.subrole = subrole; self.label = Array(label.utf16)
+    self.title = title.map { Array($0.utf16) }; self.description = description.map { Array($0.utf16) }
     self.value = secure ? nil : value.map { Array($0.utf16) }; self.enabled = enabled
   }
 
-  /// The same element, apart from its value: role, subrole, label and enabled state, each as read both times.
+  /// The same element, apart from its value: role, subrole, label, title, description and enabled state, each as read
+  /// both times.
   public func sameKind(_ other: LiveExact) -> Bool {
-    role == other.role && subrole == other.subrole && label == other.label && enabled == other.enabled
+    role == other.role && subrole == other.subrole && label == other.label && title == other.title
+      && description == other.description && enabled == other.enabled
   }
 
   /// A later read may act on it: its role reads, it isn't disabled, and an enabled state read before still reads
@@ -109,6 +118,9 @@ public struct LiveNode<H> {
   public var enabled: Bool
   /// The enabled state exactly as read: nil when it couldn't be (`enabled` then shows true).
   public var enabledRead: Bool?
+  /// The title and the description each exactly as read, nil when unreadable (`LiveExact.title`, `.description`).
+  public var titleRead: String?
+  public var descriptionRead: String?
   public var frame: CGRect?
   public var actions: [String]
   public var handle: H
@@ -246,7 +258,8 @@ public enum LiveObservationBuilder {
       } ?? LiveEntry(handle: n.handle, role: role, frame: f,
                      signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure),
                      value: secure ? nil : n.value.map { Array($0.utf16) },
-                     exact: LiveExact(role: n.role, subrole: n.subrole, label: n.label, value: n.value, enabled: n.enabledRead))
+                     exact: LiveExact(role: n.role, subrole: n.subrole, label: n.label, value: n.value, enabled: n.enabledRead,
+                                       title: n.titleRead, description: n.descriptionRead))
     }
     return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
                             elements: out, image: image, withheld: nil), table)

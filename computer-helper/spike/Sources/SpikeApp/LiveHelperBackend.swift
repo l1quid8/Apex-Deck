@@ -512,12 +512,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
     let enabled = enabledRead ?? true
     let secure = subrole == "AXSecureTextField" || rawRole == "AXSecureTextField"
-    let label = string(e, kAXTitleAttribute).flatMap { $0.isEmpty ? nil : $0 } ?? string(e, kAXDescriptionAttribute) ?? ""
+    let title = string(e, kAXTitleAttribute), description = string(e, kAXDescriptionAttribute)
+    let label = title.flatMap { $0.isEmpty ? nil : $0 } ?? description ?? ""
     let value = secure ? nil : LiveProjector.valueText(e)
     let signature = LiveEntry<AXUIElement>.signature(label: label, value: value, enabled: enabled, secure: secure)
     return (rawRole == "AXSecureTextField" ? "AXTextField" : rawRole, rawRole, subrole, enabled, secure, signature,
       readRole.map { !$0.isEmpty } ?? false,
-      LiveExact(role: rawRole, subrole: subrole, label: label, value: value, enabled: enabledRead))
+      LiveExact(role: rawRole, subrole: subrole, label: label, value: value, enabled: enabledRead, title: title,
+        description: description))
   }
 
   /// The element reads now exactly as it was approved (`LiveExact`), its role readable and not disabled. Nothing
@@ -603,6 +605,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       current = parent(node)
     }
     return false
+  }
+
+  /// Before every wheel event: the scroll owner still reads as it was bound, apart from its value (its contents and
+  /// scroll position are free to move): role, subrole, label, title, description and enabled state each as read then,
+  /// never disabled. Nothing bound, or nothing readable now, never holds.
+  static func ownerHolds(_ bound: LiveExact?, now: LiveExact?) -> Bool {
+    guard let bound, let now, !now.role.isEmpty else { return false }
+    return now.sameKind(bound) && LiveExact.enabledHolds(bound.enabled, now.enabled)
   }
 
   /// The path from `hit` up to and including `owner` (empty if `owner` is not above it).
@@ -916,6 +926,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var keyTarget: KeyTarget<AXUIElement>?
     // The element a type_text's keys were checked against, once they went.
     var typedInto: AXUIElement?
+    // The field an edit or a key goes into and what it was (`FieldKind`), read before its first event and before the
+    // checks that hold it to what was approved: the only baseline a Return after it is checked against. What it reads
+    // afterwards never becomes that baseline (primitive review of 9c8bb0f3: "To Amber" became "To Blue" on the last
+    // text event, the key or the click, and the record taken afterwards held "To Blue", so the Return went there).
+    var destination: (element: AXUIElement, kind: FieldKind)?
     // The text a typing act must leave in place of the selection (`ActionCheck.typedExactly`).
     let typed: String? = {
       switch act {
@@ -1052,15 +1067,19 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var wheelOwner: AXUIElement?
     // The owner's role when the scroll was aimed: it must still read so at every wheel event.
     var wheelOwnerRole = ""
-    // The owner's enabled state when the scroll was aimed: one read then must still read (primitive review of the
-    // ab9f59fb candidate: an enabled state that stopped reading let the later wheel events go).
-    var wheelOwnerEnabled: Bool?
+    // The owner exactly as it read when the scroll was aimed, apart from its value (`ownerHolds`): role, subrole, whole
+    // title, description and label, and an enabled state that read then must still read (primitive review of the
+    // ab9f59fb candidate). A list renamed from "Conversation A" to "Conversation B" when the pointer moved or after the
+    // first wheel event took the rest (primitive review of the 011479e5 candidate).
+    var wheelOwnerExact: LiveExact?
     // The path from the pointer up to the owner when the scroll was aimed, each element with its role then.
     var wheelPath = [(AXUIElement, String)]()
     // The scroll area, axis and scroll bar a scroll's proof reads, fixed before the first sample (primitive review of
     // the 0a262acf candidate: each sample found its own area and bar, so a list moved to another area, or bars swapped,
     // read as movement).
     var scrollBar: ScrollBar?
+    // Where the bound bar stood right before the first wheel event (nil: not read, so no proof).
+    var wheelBase: Double?
     let scrollDirection: String? = {
       switch act {
       case .scroll(_, let direction, _), .scrollAt(_, let direction, _): return direction
@@ -1075,7 +1094,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
       guard Self.wheelOwnerHolds(owner: owner, ownerRole: wheelOwnerRole, container: containerScroll, chain: wheelPath,
         hit: self.hitElement(point, pid: pid), role: role, parent: parent, same: { CFEqual($0, $1) }),
-        LiveExact.enabledHolds(wheelOwnerEnabled, attr(owner, kAXEnabledAttribute) as? Bool)
+        Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(owner).exact)
       else { throw LiveNotDelivered(code: "target_changed") }
     }
     do {
@@ -1097,7 +1116,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         },
         prepare: {
           try guardOpen()
-          if case .replace = act, let entry { try self.focusField(entry.handle, approved: entry.exact, window: t) }
+          if case .replace = act, let entry {
+            // Read before `focusField` holds it to the approved field, so this is what was approved.
+            destination = self.fieldKind(entry.handle).flatMap { $0.agrees(entry.exact) ? (entry.handle, $0) : nil }
+            try self.focusField(entry.handle, approved: entry.exact, window: t)
+          }
           if case .typeText(let ref, _) = act {
             keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
               mode: delivery, goingOut: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
@@ -1122,11 +1145,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                 else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
               }
             }
-            guard let owner = wheelOwner, let ownerRole = role(owner), !ownerRole.isEmpty
-            else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
-            wheelOwnerRole = ownerRole
-            wheelOwnerEnabled = attr(owner, kAXEnabledAttribute) as? Bool
-            guard wheelOwnerEnabled != false else { throw LiveNotDelivered(code: "disabled") }
+            guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+            let ownerRead = Self.liveRead(owner)
+            guard ownerRead.readable else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+            guard ownerRead.exact.enabled != false else { throw LiveNotDelivered(code: "disabled") }
+            // A named list is bound as it was approved, never as it reads after the look.
+            if containerScroll { guard Self.ownerHolds(entry?.exact, now: ownerRead.exact) else { throw LiveNotDelivered(code: "target_changed") } }
+            wheelOwnerRole = ownerRead.exact.role
+            wheelOwnerExact = ownerRead.exact
             if let direction = scrollDirection { scrollBar = self.scrollBar(owner, direction: direction) }
           default: break
           }
@@ -1154,9 +1180,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
           case .scroll(_, let direction, let steps), .scrollAt(_, let direction, let steps):
+            // `Input.scroll` calls this before the pointer moves, then before each wheel event. The bound bar is read
+            // once in the second call, after the move and its pause and before the first wheel event's last checks:
+            // that is the scroll's only baseline (primitive review of 9c8bb0f3: a bar that moved on the pointer's move
+            // alone, with every wheel event doing nothing, verified the scroll).
+            var calls = 0
             do {
               try input.scroll(at: point, direction: direction, amount: steps, target: t, id: id, mode: delivery,
-                beforePost: { try goingPress(delivery, at: point, aim: aimWheel, hold: aimWheel) })
+                beforePost: {
+                  calls += 1
+                  if calls == 2, let bound = scrollBar { wheelBase = self.scrollPosition(bound) }
+                  try goingPress(delivery, at: point, aim: aimWheel, hold: aimWheel)
+                })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
@@ -1165,9 +1200,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             try self.replace(text, field: entry.handle, approved: approved, window: t, id: id, input: input,
               guardOpen: guardOpen, goingOut: { try goingOut(delivery) })
           case .typeText(_, let text), .typeTextAt(_, let text):
-            typedInto = try self.typeText(text, into: keyTarget, named: entry,
+            let typing = try self.typeText(text, into: keyTarget, named: entry,
               observed: observed?.element, observedState: observed?.state, window: t, id: id,
               input: input, mode: delivery, stillOpen: stillOpen, goingOut: goingOut)
+            typedInto = typing.field
+            if let field = typing.field, let kind = typing.kind { destination = (field, kind) }
           case .pressKey(let keys) where LiveSession.isReturn(keys):
             // A Return that names no field is bound like one that does, never looser (primitive review of c83f2a78).
             // Right after an edit it is that edit's Return: the same checks as `pressKeyIn`. Otherwise only into the
@@ -1203,10 +1240,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             // focus when the screen was observed, still holding it in this window, unprotected and reading as it did
             // (primitive review of 0a262acf: a minus went to another field, a password field or an unknown focus).
             try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+              // Read before the check that holds it to what was observed, so this is what was approved.
+              let kind = observed?.element.flatMap { self.fieldKind($0) }.flatMap { $0.agrees(observed?.state?.exact) ? $0 : nil }
               if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
                 same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
                 inWindow: { self.belongs($0, to: t.window) },
                 unchanged: { self.focusUnchanged($0, observed?.state) }) { throw LiveNotDelivered(code: code) }
+              if let field = observed?.element, let kind { destination = (field, kind) }
               try goingOut(delivery)
             })
           case .pressKeyIn(_, let keys):
@@ -1241,12 +1281,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // pointer moved and hovered (primitive review of the ab9f59fb candidate). No mouse-down read, no baseline.
       var before = sampled
       if Self.effectKind(act) == .click { before.targetState = pressState }
+      if Self.effectKind(act) == .scroll { before.targetScroll = wheelBase }
       // Only the act's own effect verifies it; an unrelated change or another app in front never does.
       let verdict = ActionCheck.confirmed(Self.effectKind(act), before: before, after: after, strayFront: strayFront,
         typed: expected)
       if case .replace(_, let text) = act, let entry {
         // The replacement settled with the caret right after the text (`ApexDriver.replace`).
-        lastEdit = record(entry.handle, windowID: t.windowID, text: text, selection: [text.utf16.count, 0])
+        lastEdit = record(entry.handle, was: destination, windowID: t.windowID, text: text, selection: [text.utf16.count, 0])
       } else if LiveSession.armable(act) || act.isTyping {
         // Typing or a key: a Return right after it goes only into the field this act was verified in, in the bound
         // window, while it still holds exactly the text the verifying sample saw there. That text is the sample's own,
@@ -1258,34 +1299,21 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         if verdict == true, let expected, ActionCheck.typedExactly(before, after, typed: expected),
           after.windowID == t.windowID, let text = after.focusedText, let field,
           Int(bitPattern: UInt(CFHash(field))) == after.focusedElement, self.belongs(field, to: t.window) {
-          lastEdit = record(field, windowID: t.windowID, text: text, selection: after.selection)
+          lastEdit = record(field, was: destination, windowID: t.windowID, text: text, selection: after.selection)
         } else {
           lastEdit = .unproven
         }
-      } else if case .click = act, let entry {
-        lastEdit = clickDestination(entry, verified: verdict == true, window: t)
-      } else if case .clickAt = act, let entry {
-        lastEdit = clickDestination(entry, verified: verdict == true, window: t)
+      } else if Self.effectKind(act) == .click {
+        // A click is never a Return's destination (primitive review of 9c8bb0f3). Its proof is a change in the clicked
+        // control's own attributes, and a field whose label, role or state changed is not known to be the field that
+        // was approved: the one proof that the click worked is the one that it is unsafe to submit into.
+        lastEdit = .unproven
       }
       return verdict
     } catch {
       if LiveSession.armable(act) || act.isTyping || Self.effectKind(act) == .click { lastEdit = .unproven }
       throw Self.settled(error, sent: sent, acting: acting)
     }
-  }
-
-  /// What a Return right after a click may rely on (primitive review of 0a262acf: a click that moved focus elsewhere
-  /// let the next Return go there). Only a verified click that left keyboard focus on exactly the clicked element, in
-  /// the bound window, taking text, enabled and unprotected, still holding exactly the value it was approved with, is a
-  /// destination (primitive review of the 0a262acf candidate: a draft that appeared during the click was recorded,
-  /// and focus inside the clicked element had no approved contents to compare). Anything else proves none, and the
-  /// next Return refuses.
-  private func clickDestination(_ clicked: LiveEntry<AXUIElement>, verified: Bool, window t: WindowTarget) -> PriorEdit<AXUIElement> {
-    guard verified, clicked.recognized == nil, let approved = clicked.value, let focused = focusedElement(t),
-      CFEqual(focused, clicked.handle), belongs(focused, to: t.window), !protectedElement(focused),
-      let text = string(focused, kAXValueAttribute), Array(text.utf16) == approved else { return .unproven }
-    return record(focused, windowID: t.windowID, text: text,
-      selection: selectedRange(focused).map { [$0.location, $0.length] })
   }
 
   /// The scroll area a scroll's proof reads, its axis and that axis's scroll bar, bound once before the first sample.
@@ -1433,6 +1461,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var description: String? = nil
     /// A Return may rely on it: it takes text and isn't disabled.
     var takesReturn: Bool { editable && enabled != false && !role.isEmpty }
+    /// It reads as `approved` did when the screen was observed: role, subrole, whole title and description, and the
+    /// enabled state as read. A baseline read after approval is never one of its own (primitive review of the 011479e5
+    /// candidate: the description changed after the look and before the act, and that new one became the baseline).
+    func agrees(_ approved: LiveExact?) -> Bool {
+      guard let approved else { return false }
+      return role == approved.role && subrole == approved.subrole && enabled == approved.enabled
+        && title.map { Array($0.utf16) } == approved.title && description.map { Array($0.utf16) } == approved.description
+    }
   }
 
   /// `e`'s kind now, or nil if its role can't be read.
@@ -1442,11 +1478,21 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       editable: editable(e), title: string(e, kAXTitleAttribute), description: string(e, kAXDescriptionAttribute))
   }
 
-  /// A record of a proven edit in `e`, or `.unproven` when what `e` is can't be read, it takes no Return, or the caret
-  /// the edit left is unknown.
-  private func record(_ e: AXUIElement, windowID: CGWindowID, text: String, selection: [Int]?) -> PriorEdit<AXUIElement> {
-    guard let kind = fieldKind(e), kind.takesReturn, let selection, selection.count == 2 else { return .unproven }
+  /// A record of a proven edit in `e`, or `.unproven` when the caret the edit left is unknown, or `e` is not exactly the
+  /// field the act went into reading exactly as it did before (`was`, `Self.keptKind`).
+  private func record(_ e: AXUIElement, was: (element: AXUIElement, kind: FieldKind)?, windowID: CGWindowID, text: String,
+    selection: [Int]?) -> PriorEdit<AXUIElement> {
+    guard let was, CFEqual(was.element, e), let kind = Self.keptKind(was.kind, now: fieldKind(e)),
+      let selection, selection.count == 2 else { return .unproven }
     return .record(SubmitRecord(field: e, windowID: windowID, text: text, kind: kind, selection: selection))
+  }
+
+  /// The baseline a Return may rely on: the field's kind from before the act (`before`), and only while it reads the
+  /// same now: role, subrole, whole title and description, enabled state as read, still taking text. A field
+  /// relabelled, retitled or changed during the act never becomes the baseline (primitive review of 9c8bb0f3).
+  static func keptKind(_ before: FieldKind, now: FieldKind?) -> FieldKind? {
+    guard before.takesReturn, let now, now == before else { return nil }
+    return before
   }
 
   /// The Return's field is the one just edited: the same native element in the same window.
@@ -1613,7 +1659,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private func typeText(_ text: String, into prepared: KeyTarget<AXUIElement>?, named: LiveEntry<AXUIElement>?,
     observed: AXUIElement?, observedState: FocusState?,
     window t: WindowTarget, id: String, input: Input, mode: DeliveryMode, stillOpen: () throws -> Void,
-    goingOut: (DeliveryMode) throws -> Void) throws -> AXUIElement? {
+    goingOut: (DeliveryMode) throws -> Void) throws -> (field: AXUIElement?, kind: FieldKind?) {
     let focused = focusedElement(t)
     if let focused {
       let role = string(focused, kAXRoleAttribute) ?? "", subrole = string(focused, kAXSubroleAttribute) ?? ""
@@ -1628,7 +1674,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // The field as the first batch found it, and the units sent since.
     var base: BatchState?
     var sent = [UInt16]()
+    // The field as it read before the first batch's checks: a Return after the typing relies on nothing else.
+    var kind: FieldKind?
     let batch: (AXUIElement, Bool) throws -> Void = { focus, first in
+      if first {
+        // Only a field with an approved reading may become a Return's baseline: the observed focus, or the named field
+        // itself holding focus. Anything else typed into (a word, a pixel, a field inside the named one) never arms one.
+        let approved = prepared == nil ? observedState?.exact
+          : named.flatMap { $0.recognized == nil && CFEqual(focus, $0.handle) ? $0.exact : nil }
+        kind = self.fieldKind(focus).flatMap { $0.agrees(approved) ? $0 : nil }
+      }
       if first, prepared == nil {
         guard let observed, CFEqual(focus, observed), self.focusUnchanged(focus, observedState)
         else { throw LiveNotDelivered(code: "field_value_changed") }
@@ -1671,9 +1726,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try goingOut(.background)
       guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success
       else { throw LiveNotDelivered(code: "selected_text_failed") }
-      return field
+      return (field, kind)
     }
-    return keys.element
+    return (keys.element, kind)
   }
 
   private func selectedTextSettable(_ field: AXUIElement) -> Bool {

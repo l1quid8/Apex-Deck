@@ -437,6 +437,74 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertTrue(LiveHelperBackend.stillTyped("caf\u{E9}", "caf\u{E9}"))
   }
 
+  /// Primitive review of 9c8bb0f3: the field read "To Amber" before the act and "To Blue" after it (on the last text
+  /// event, the key or the click). The record taken afterwards held "To Blue", so the Return went to the relabelled
+  /// field. Only the kind from before the act is a baseline, and only while the field still reads exactly that.
+  func testOnlyTheFieldAsItWasBeforeTheActIsAReturnsBaseline() {
+    let amber = LiveHelperBackend.FieldKind(role: "AXTextArea", subrole: "", enabled: true, editable: true, title: "To Amber")
+    XCTAssertEqual(LiveHelperBackend.keptKind(amber, now: amber), amber)
+    for now: LiveHelperBackend.FieldKind? in [
+      .init(role: "AXTextArea", subrole: "", enabled: true, editable: true, title: "To Blue"),
+      .init(role: "AXTextArea", subrole: "", enabled: true, editable: true, title: "To Amber", description: "Blue"),
+      .init(role: "AXTextArea", subrole: "", enabled: true, editable: true),
+      .init(role: "AXTextField", subrole: "", enabled: true, editable: true, title: "To Amber"),
+      .init(role: "AXTextArea", subrole: "AXSearchField", enabled: true, editable: true, title: "To Amber"),
+      .init(role: "AXTextArea", subrole: "", enabled: nil, editable: true, title: "To Amber"),
+      .init(role: "AXTextArea", subrole: "", enabled: true, editable: false, title: "To Amber"),
+      nil,
+    ] {
+      XCTAssertNil(LiveHelperBackend.keptKind(amber, now: now), "\(String(describing: now))")
+    }
+    // A field that took no Return before the act never becomes one by changing during it.
+    let disabled = LiveHelperBackend.FieldKind(role: "AXTextArea", subrole: "", enabled: false, editable: true, title: "To Amber")
+    XCTAssertNil(LiveHelperBackend.keptKind(disabled, now: disabled))
+    XCTAssertNil(LiveHelperBackend.keptKind(disabled, now: amber))
+  }
+
+  /// Primitive review of the 011479e5 candidate: the field was titled "Message" and described "To Amber" when the screen
+  /// was observed; only the description changed to "To Blue" before the act, and the kind read then became the
+  /// baseline. A baseline must read as the approved field did, title and description each whole.
+  func testAReturnsBaselineReadsAsTheApprovedField() {
+    func x(title: String?, description: String?, enabled: Bool? = true, role: String = "AXTextArea") -> LiveExact {
+      LiveExact(role: role, subrole: "", label: title ?? description ?? "", value: "", enabled: enabled, title: title,
+        description: description)
+    }
+    func k(title: String?, description: String?) -> LiveHelperBackend.FieldKind {
+      .init(role: "AXTextArea", subrole: "", enabled: true, editable: true, title: title, description: description)
+    }
+    let approved = x(title: "Message", description: "To Amber")
+    XCTAssertTrue(k(title: "Message", description: "To Amber").agrees(approved))
+    XCTAssertFalse(k(title: "Message", description: "To Blue").agrees(approved))
+    XCTAssertFalse(k(title: "Message", description: nil).agrees(approved))
+    XCTAssertFalse(k(title: "Message ", description: "To Amber").agrees(approved))
+    XCTAssertFalse(k(title: "Message", description: "To Amber").agrees(x(title: "Message", description: "To Amber", enabled: nil)))
+    XCTAssertFalse(k(title: "Message", description: "To Amber").agrees(x(title: "Message", description: "To Amber",
+      role: "AXTextField")))
+    XCTAssertFalse(k(title: "Message", description: "To Amber").agrees(nil), "nothing approved")
+  }
+
+  /// Primitive review of the 011479e5 candidate: the bound list was renamed from "Conversation A" to "Conversation B"
+  /// when the pointer moved or after the first wheel event, with its handle, role and frame unchanged, and took the
+  /// rest. Its whole name must hold before every wheel event; its contents and scroll position may move.
+  func testAScrollOwnerKeepsItsWholeNameBetweenWheelEvents() {
+    func list(_ title: String?, description: String? = nil, value: String? = nil, enabled: Bool? = true,
+      role: String = "AXList") -> LiveExact {
+      LiveExact(role: role, subrole: "", label: title ?? description ?? "", value: value, enabled: enabled, title: title,
+        description: description)
+    }
+    let bound = list("Conversation A", value: "0")
+    XCTAssertTrue(LiveHelperBackend.ownerHolds(bound, now: list("Conversation A", value: "0")))
+    XCTAssertTrue(LiveHelperBackend.ownerHolds(bound, now: list("Conversation A", value: "40")), "its contents move")
+    XCTAssertFalse(LiveHelperBackend.ownerHolds(bound, now: list("Conversation B", value: "0")))
+    XCTAssertFalse(LiveHelperBackend.ownerHolds(bound, now: list("Conversation A", description: "Archived", value: "0")))
+    XCTAssertFalse(LiveHelperBackend.ownerHolds(bound, now: list("Conversation A", enabled: false)))
+    XCTAssertFalse(LiveHelperBackend.ownerHolds(bound, now: list("Conversation A", enabled: nil)), "enabled stopped reading")
+    XCTAssertFalse(LiveHelperBackend.ownerHolds(bound, now: list("Conversation A", role: "AXScrollArea")))
+    XCTAssertFalse(LiveHelperBackend.ownerHolds(bound, now: list("Conversation A", role: "")), "role unreadable")
+    XCTAssertFalse(LiveHelperBackend.ownerHolds(nil, now: bound), "nothing bound")
+    XCTAssertFalse(LiveHelperBackend.ownerHolds(bound, now: nil))
+  }
+
   /// Review of ca416569: the value read can take 100 ms, and focus can move inside the app meanwhile (to another
   /// field or a password field) while the edited element still answers "hello". Focus is read again after the value
   /// and after the role check; any move, a protected element or no answer sends nothing.
@@ -494,9 +562,9 @@ final class LiveHelperBackendTests: XCTestCase {
   /// couldn't be read counted as empty. The whole value is compared, UTF-16 unit by unit.
   func testTheDriftCheckComparesTheWholeDraft() {
     func state(_ value: String?, editable: Bool = true, selection: [Int]? = [123, 0], label: String = "Note",
-      enabled: Bool? = true) -> LiveHelperBackend.FocusState {
-      .init(exact: LiveExact(role: "AXTextArea", subrole: "", label: label, value: value, enabled: enabled),
-        selection: selection, editable: editable)
+      enabled: Bool? = true, description: String? = nil) -> LiveHelperBackend.FocusState {
+      .init(exact: LiveExact(role: "AXTextArea", subrole: "", label: label, value: value, enabled: enabled, title: label,
+        description: description), selection: selection, editable: editable)
     }
     let long = String(repeating: "a", count: 120)
     XCTAssertTrue(LiveHelperBackend.focusSame(state(long + "one"), state(long + "one")))
@@ -513,6 +581,10 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertFalse(LiveHelperBackend.focusSame(state("x"), state("x", enabled: nil)), "enabled stopped reading")
     XCTAssertFalse(LiveHelperBackend.focusSame(state("x", enabled: false), state("x", enabled: false)))
     XCTAssertTrue(LiveHelperBackend.focusSame(state("x", enabled: nil), state("x", enabled: nil)))
+    // Primitive review of the 011479e5 candidate: titled "Message", only the description changed.
+    XCTAssertFalse(LiveHelperBackend.focusSame(state("x", label: "Message", description: "To Amber"),
+      state("x", label: "Message", description: "To Blue")))
+    XCTAssertFalse(LiveHelperBackend.focusSame(state("x", description: "To Amber"), state("x", description: nil)))
   }
 
   /// Primitive review of the ab9f59fb candidate: after the first batch of a long text, a different draft, a selection
@@ -521,7 +593,8 @@ final class LiveHelperBackendTests: XCTestCase {
   func testEveryLaterBatchNeedsWhatTheEarlierOnesLeft() {
     typealias S = LiveHelperBackend.BatchState
     func s(_ value: String?, _ selection: [Int]?, label: String = "Note", enabled: Bool? = true, role: String = "AXTextArea") -> S {
-      S(exact: LiveExact(role: role, subrole: "", label: label, value: value, enabled: enabled), selection: selection)
+      S(exact: LiveExact(role: role, subrole: "", label: label, value: value, enabled: enabled, title: label, description: nil),
+        selection: selection)
     }
     let sent = Array("12345678901234567890".utf16)
     let base = s("", [0, 0])
@@ -845,7 +918,7 @@ final class LiveHelperBackendTests: XCTestCase {
   /// is not enabled.
   func testATargetHoldsOnlyIfItReadsExactlyAsApproved() {
     func x(_ label: String, role: String = "AXButton", subrole: String = "", value: String? = nil, enabled: Bool? = true) -> LiveExact {
-      LiveExact(role: role, subrole: subrole, label: label, value: value, enabled: enabled)
+      LiveExact(role: role, subrole: subrole, label: label, value: value, enabled: enabled, title: label, description: nil)
     }
     let long = String(repeating: "a", count: 120)
     XCTAssertTrue(LiveHelperBackend.exactHolds(x("Send"), x("Send")))

@@ -1701,9 +1701,9 @@ mod live {
     #[tokio::test]
     async fn scroll_goal_stops_when_stalled_and_cannot_authorize_other_actions() {
         use apex_core::computer_live::Direction;
-        // The conversation's messages move up a little with every look ("stuck" and "alternate"), so an unconfirmed
-        // scroll may be followed by another and #305's stall count is what stops it. With nothing moving ("frozen") the
-        // first unconfirmed scroll is the last (#320, primitive review of the ab9f59fb candidate).
+        // The conversation's messages move up a little with every look ("stuck" and "alternate"). That is no proof: the
+        // first scroll the helper couldn't confirm is the last, whatever moved (#320, primitive review of the 011479e5
+        // candidate), as with nothing moving ("frozen").
         for mode in ["stuck", "alternate", "frozen", "press", "click", "up", "oversize", "ok"] {
             let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
                 let mut result = conversation_reply(m, p)?;
@@ -1735,7 +1735,7 @@ mod live {
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, "Scroll to the latest message").await;
             let done = r.app.goal_over().await;
-            assert_eq!(r.count("driver/act"), match mode { "ok" | "frozen" => 1, "stuck" => 2, "alternate" => 4, _ => 0 }, "{mode}");
+            assert_eq!(r.count("driver/act"), match mode { "ok" | "frozen" | "stuck" | "alternate" => 1, _ => 0 }, "{mode}");
             assert_eq!(last_text(&done) == "All done", mode == "ok");
         }
     }
@@ -2650,14 +2650,16 @@ mod live {
         let mut wrong: Vec<String> = Vec::new();
         for (name, command, steps, first, second, want) in [
             ("prior_now", "click Pay Now and press Enter", "click return", "Pay", "Pay Now", ""),
-            ("prior_now_exact", "click Pay Now and press Enter", "exact return", "Pay", "Pay Now", "e3 return"),
+            // A Return straight after a click is refused before anything goes (primitive review of 9c8bb0f3); the
+            // exact names are still held to after a Return ("tail_*").
+            ("prior_now_exact", "click Pay Now and press Enter", "exact return", "Pay", "Pay Now", ""),
             ("prior_next", "click Delete Next and press Enter", "click return", "Delete", "Delete Next", ""),
             ("prior_key", "click Delete Key and press Enter", "click return", "Delete", "Delete Key", ""),
             ("prior_press", "click Print Press and press Enter", "click return", "Print", "Print Press", ""),
             ("prior_plus", "click Remove + and press Enter", "click return", "Remove", "Remove +", ""),
             ("prior_double", "click Pay Now then hit Enter", "click return", "Pay", "Pay Now", ""),
-            ("prior_control", "click Pay Now and press Enter", "click return", "Pay Now", "Other", "e1 return"),
-            ("prior_plain", "click Pay and press Enter", "click return", "Pay", "Pay Now", "e1 return"),
+            ("prior_control", "click Pay Now and press Enter", "click return", "Pay Now", "Other", ""),
+            ("prior_plain", "click Pay and press Enter", "click return", "Pay", "Pay Now", ""),
             ("tail_now", "press Enter then click Pay Now", "click return", "Pay", "Pay Now", ""),
             ("tail_exact", "press Enter then click Pay Now", "return exact", "Pay", "Pay Now", "return e3"),
             ("tail_the", "press Enter then click The Archive", "return click", "Archive", "The Archive", "return"),
@@ -2720,7 +2722,7 @@ mod live {
             ("cond_typedlater", "type “hello” and press Enter but not until I confirm", "type return", "", "", ""),
             ("cond_newline", "press Enter without sending the message", "return", "", "", ""),
             ("prior_just", "click Buy Now and then press Enter", "click return", "Buy", "Buy Now", ""),
-            ("prior_match", "click Buy Now and then press Enter", "exact return", "Buy", "Buy Now", "e3 return"),
+            ("prior_match", "click Buy Now and then press Enter", "exact return", "Buy", "Buy Now", ""),
             ("tail_just", "press Enter then just click Buy Now", "return click", "Buy", "Buy Now", "return"),
             ("tail_please", "press Enter then please click Delete for Me", "return click", "Delete", "Delete for Me", "return"),
             ("tail_please_exact", "press Enter then please click Delete for Me", "return exact", "Delete", "Delete for Me", "return e3"),
@@ -3062,6 +3064,7 @@ mod live {
     }
 
     const UNCLEAR: &str = "I couldn't tell exactly what to do around Return, so I didn't do anything. Ask for one step and Return, like type “hi” and press enter";
+    const CLICK_RETURN: &str = "I can't press Return right after a click, because I can't confirm where it would go, so I didn't do anything. Type something and press enter instead, like type “hi” and press enter";
 
     /// A request's shape, compactly: "free", "draft", "unclear", or its steps ("key:minus>return",
     /// "return>click:ok", "typed:v1>shift+return"; a click lists every reading of its name with "|").
@@ -3407,9 +3410,10 @@ mod live {
     }
 
     #[tokio::test]
-    async fn only_the_exact_named_control_unlocks_the_return_after_a_click() {
-        // Review of f2fa1fd7: "click Blue" accepted "Blue adapter". A partial or shared name is refused before the
-        // click; the one control named exactly "Blue" lets the Return follow, once.
+    async fn a_return_after_a_click_is_refused_before_the_click() {
+        // Review of f2fa1fd7: "click Blue" accepted "Blue adapter". Primitive review of 9c8bb0f3: nothing proves where
+        // a Return after a click goes, so "click Blue and press enter" sends nothing at all, even with exactly one
+        // control named "Blue" on screen.
         let screen = |labels: &'static [&'static str]| Arc::new(move |m: &str, p: &serde_json::Value| {
             let mut a = default_reply(m, p)?;
             if m == "driver/observe" {
@@ -3420,13 +3424,14 @@ mod live {
             Some(a)
         });
         for (labels, acts, keys) in [(&["Blue adapter"][..], 0, vec![]), (&["Delete Blue"][..], 0, vec![]),
-            (&["Blue", "Blue"][..], 0, vec![]), (&["Blue", "Red"][..], 2, vec![json!("return")])] {
+            (&["Blue", "Blue"][..], 0, vec![]), (&["Blue", "Red"][..], 0, vec![])] {
             let d = decider(|n, r| Ok(match n { 0 => click(view_of(r), "b0"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
             let mut r = rig(d, Level::Supervised, true, screen(labels), |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, "click Blue and press enter").await;
-            r.app.goal_over().await;
+            let seen = r.app.goal_over().await;
             assert_eq!((r.count("driver/act"), keys_sent(&r)), (acts, keys), "{labels:?}");
+            assert_eq!(last_text(&seen), CLICK_RETURN, "{labels:?}");
         }
     }
 
@@ -3576,18 +3581,10 @@ mod live {
     #[tokio::test]
     async fn the_step_before_a_named_return_goes_once_and_must_be_verified() {
         // Review of 7f4ac432: an unverified first step was retried, and the second, verified one unlocked Return.
-        let blue = Arc::new(|m: &str, p: &serde_json::Value| -> Option<serde_json::Value> {
-            let mut a = default_reply(m, p)?;
-            if m == "driver/observe" {
-                a["elements"] = json!([{"ref":"b0","role":"AXButton","label":"Blue","enabled":true,"frame":[1,1,5,5],"value":null,"actions":["press"]}]);
-            }
-            if m == "driver/act" && p["binding"]["view"] == 1 { a["status"] = json!("not_checked"); }
-            Some(a)
-        });
+        // (A click before a Return is refused before it goes: `a_return_after_a_click_is_refused_before_the_click`.)
         for (said, first, status) in [("type “hello” and press Enter", type_text(1, None, "v1"), "not_checked"),
             ("type “hello” and press Enter", type_text(1, None, "v1"), "no_visible_change"),
-            ("press minus then Enter", press_key(1, "minus"), "no_visible_change"),
-            ("click Blue and press Enter", click(1, "b0"), "not_checked")] {
+            ("press minus then Enter", press_key(1, "minus"), "no_visible_change")] {
             let first = Arc::new(first);
             let f = first.clone();
             let d = decider(move |n, r| Ok(match n {
@@ -3595,13 +3592,11 @@ mod live {
                 2 => press_key(view_of(r), "return"),
                 _ => finish(view_of(r)),
             }), false);
-            let reply: Arc<Reply> = if said.starts_with("click") { blue.clone() } else {
-                Arc::new(move |m: &str, p: &serde_json::Value| {
-                    let mut a = default_reply(m, p)?;
-                    if m == "driver/act" && p["binding"]["view"] == 1 { a["status"] = json!(status); }
-                    Some(a)
-                })
-            };
+            let reply: Arc<Reply> = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/act" && p["binding"]["view"] == 1 { a["status"] = json!(status); }
+                Some(a)
+            });
             let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, said).await;
@@ -3896,8 +3891,8 @@ mod live {
             ("type", "not_checked", vec!["type"], "I stopped there, but I couldn't confirm every step went in"),
             ("type", "no_visible_change", vec!["type"], "I stopped there, but I couldn't confirm every step went in"),
             ("type", "verified", vec!["type"], "All done"),
-            ("scroll", "not_checked", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
-            ("scroll", "no_visible_change", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
+            ("scroll", "not_checked", vec!["scroll"], "I couldn't confirm the last scroll moved anything, so I stopped"),
+            ("scroll", "no_visible_change", vec!["scroll"], "I couldn't confirm the last scroll moved anything, so I stopped"),
             ("scroll", "verified", vec!["scroll", "scroll"], "All done"),
             ("scroll-once", "not_checked", vec!["scroll"], "I stopped there, but I couldn't confirm every step went in"),
         ] {
@@ -3934,20 +3929,20 @@ mod live {
     }
 
     #[tokio::test]
-    async fn a_scroll_the_helper_could_not_confirm_needs_progress_in_its_own_area() {
-        // Primitive review of the 0a262acf candidate: after an unconfirmed scroll, a clock changing elsewhere on the
-        // screen, or an unverified click in between, let a second blind scroll go. Only the scrolled area showing
-        // something new does now, and only a confirmed scroll clears the guard.
+    async fn no_scroll_follows_one_the_helper_could_not_confirm() {
+        // Primitive reviews of 0a262acf, ab9f59fb, 9c8bb0f3 and the 011479e5 candidate: after an unconfirmed scroll, a
+        // clock elsewhere, a click in between, a reordered or relabelled list, a list moved whole or replaced, and an
+        // unrelated control moving inside it each let a second scroll go. Now nothing the screen shows does: only the
+        // helper's own proof of the scroll ("verified") lets another go, whatever moved in between.
         use crate::apex_driver::decision::Direction;
-        for (case, acts, says) in [
-            ("clock", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
-            ("click_between", vec!["scroll", "click"], "Scrolling didn't show anything new, so I stopped"),
-            ("moved", vec!["scroll", "scroll"], "I stopped there, but I couldn't confirm every step went in"),
-            // Primitive review of the ab9f59fb candidate: none of these is the list moving the way it was scrolled.
-            ("wrong_way", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
-            ("reverse", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
-            ("hidden", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
-            ("label", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
+        let stopped = "I couldn't confirm the last scroll moved anything, so I stopped";
+        for (case, status, acts, says) in [
+            ("clock", "not_checked", vec!["scroll"], stopped),
+            ("click_between", "not_checked", vec!["scroll", "click"], stopped),
+            ("rows_moved", "not_checked", vec!["scroll"], stopped),
+            ("floating_button", "no_visible_change", vec!["scroll"], stopped),
+            ("other_list", "no_visible_change", vec!["scroll"], stopped),
+            ("confirmed", "verified", vec!["scroll", "scroll"], "All done"),
         ] {
             let reply: Arc<Reply> = Arc::new(move |m, p| {
                 let mut a = default_reply(m, p)?;
@@ -3957,22 +3952,18 @@ mod live {
                     a["elements"][0]["frame"] = json!([0, 0, 50, 50]);
                     a["elements"].as_array_mut().unwrap().push(json!({"ref":"e3","role":"AXButton",
                         "label":format!("10:0{view}"),"enabled":true,"frame":[60,60,5,5],"value":null,"actions":["press"]}));
-                    let second = json!({"ref":"e4","role":"AXStaticText","label":"Second","enabled":true,
-                        "frame":[1,30,5,5],"value":null,"actions":[]});
-                    if ["reverse", "hidden", "label"].contains(&case) { a["elements"].as_array_mut().unwrap().push(second); }
-                    let later = view > 1;
                     match case {
-                        "moved" => a["elements"][1]["frame"] = json!([1, 20 - view, 5, 5]),
-                        "wrong_way" => a["elements"][1]["frame"] = json!([1, 9 + view, 5, 5]),
-                        "reverse" if later => a["elements"].as_array_mut().unwrap().swap(1, 3),
-                        "hidden" if later => { a["elements"].as_array_mut().unwrap().retain(|e| e["ref"] != "e2" && e["ref"] != "e4"); }
-                        "label" if later => a["elements"][1]["label"] = json!("Updated badge"),
+                        // The list's own rows moving the scrolled way is no proof either: the helper's is the only one.
+                        "rows_moved" => a["elements"][1]["frame"] = json!([1, 20 - view, 5, 5]),
+                        "floating_button" => a["elements"][2]["frame"] = json!([10, 40 - view, 5, 5]),
+                        "other_list" if view > 1 => a["elements"][0]["label"] = json!("Conversation B"),
                         _ => {}
                     }
                 }
                 if m == "driver/act" && p["proposal"]["verb"] == "scroll" {
-                    a["status"] = json!("not_checked");
-                    a["detail"] = json!("not_checked");
+                    a["status"] = json!(status);
+                    a["detail"] = json!(status);
+                    if status == "verified" { a["effects"] = json!(1); }
                 }
                 Some(a)
             });
@@ -3994,39 +3985,11 @@ mod live {
         }
     }
 
-    #[test]
-    fn only_content_moving_the_way_it_was_scrolled_is_progress() {
-        // Primitive review of the ab9f59fb candidate: a list read in another order, contents that vanished and a badge
-        // relabelled in place each let a second blind scroll go. Only the same content moving the scrolled way counts.
-        use crate::apex_driver::decision::{area_items, scrolled_on, Direction, Observation};
-        let at = |elements: serde_json::Value| -> Observation {
-            let mut o = observation(1);
-            o["elements"] = elements;
-            serde_json::from_value(o).unwrap()
-        };
-        let item = |label: &str, y: i64| json!({"ref":"e9","role":"AXStaticText","label":label,"enabled":true,
-            "frame":[10, y, 30, 10],"value":null,"actions":[]});
-        let list = json!({"ref":"e1","role":"AXList","label":"","enabled":true,"frame":[0,0,90,80],"value":null,"actions":[]});
-        let area = [0, 0, 90, 80];
-        let before = area_items(&at(json!([list, item("One", 20), item("Two", 50)])), area);
-        let now = |els: serde_json::Value| area_items(&at(els), area);
-        assert!(scrolled_on(&before, &now(json!([list, item("One", 10), item("Two", 40)])), Direction::Down));
-        assert!(scrolled_on(&before, &now(json!([list, item("Two", 20), item("Three", 50)])), Direction::Down));
-        assert!(!scrolled_on(&before, &now(json!([list, item("One", 30), item("Two", 60)])), Direction::Down));
-        assert!(scrolled_on(&before, &now(json!([list, item("One", 30), item("Two", 60)])), Direction::Up));
-        assert!(!scrolled_on(&before, &now(json!([list, item("Two", 50), item("One", 20)])), Direction::Down), "reordered");
-        assert!(!scrolled_on(&before, &now(json!([list])), Direction::Down), "vanished");
-        assert!(!scrolled_on(&before, &now(json!([list, item("Badge", 20), item("Two", 50)])), Direction::Down), "relabelled");
-        assert!(!scrolled_on(&before, &now(json!([list, item("One", 10), item("Two", 60)])), Direction::Down), "split");
-        assert!(!scrolled_on(&before, &now(json!([list, item("One", 10), item("One", 40)])), Direction::Down), "ambiguous");
-        assert!(!scrolled_on(&[], &now(json!([list, item("One", 10)])), Direction::Down), "no area");
-        assert!(area_items(&at(json!([list, item("One", 20)])), [0; 4]).is_empty());
-    }
-
     #[tokio::test]
-    async fn a_click_a_return_follows_arms_it() {
-        // Primitive review of the 0a262acf candidate: the click before a named Return went with no arm flag, so real
-        // input between the click and the Return was no takeover. The click is the Return's armed step now.
+    async fn no_click_is_armed_for_a_return() {
+        // Primitive review of 9c8bb0f3: a click is confirmed by a change in the clicked control itself, so it never
+        // proves the field a Return would go into. "click Pay Now and press Enter" sends nothing and arms nothing,
+        // and "press Enter then click Pay Now" never arms its click either.
         let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
             let mut a = default_reply(m, p)?;
             if m == "driver/observe" {
@@ -4039,20 +4002,25 @@ mod live {
             }
             Some(a)
         });
-        let d = decider(|n, r| {
-            let v = view_of(r);
-            Ok(match n { 0 => click(v, "e3"), 1 => press_key(v, "return"), _ => finish(v) })
-        }, false);
-        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
-        r.autopilot.store(true, Ordering::SeqCst);
-        goal(&mut r.app, "click Pay Now and press Enter").await;
-        r.app.goal_over().await;
-        let log = r.log.lock().unwrap();
-        let acts: Vec<&serde_json::Value> = log.iter().filter(|(m, _)| m == "driver/act").map(|(_, p)| p).collect();
-        assert_eq!(acts.len(), 2, "{acts:?}");
-        assert_eq!(acts[0]["proposal"]["verb"], "click");
-        assert_eq!(acts[0]["arm"], true, "{:?}", acts[0]);
-        assert!(acts[1].get("arm").is_none(), "{:?}", acts[1]);
+        for (said, first, want) in [("click Pay Now and press Enter", "click", 0), ("press Enter then click Pay Now", "return", 2)] {
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                Ok(match (n, first) {
+                    (0, "click") | (1, "return") => click(v, "e3"),
+                    (0, _) | (1, _) => press_key(v, "return"),
+                    _ => finish(v),
+                })
+            }, false);
+            let mut r = rig(d, Level::Supervised, true, reply.clone(), |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            let seen = r.app.goal_over().await;
+            let log = r.log.lock().unwrap();
+            let acts: Vec<&serde_json::Value> = log.iter().filter(|(m, _)| m == "driver/act").map(|(_, p)| p).collect();
+            assert_eq!(acts.len(), want, "{said}: {acts:?}");
+            assert!(acts.iter().all(|a| a.get("arm").is_none()), "{said}: {acts:?}");
+            if want == 0 { assert_eq!(last_text(&seen), CLICK_RETURN, "{said}"); }
+        }
     }
 
     #[tokio::test]
@@ -4851,19 +4819,22 @@ mod live {
             ("Click “Send”", "exact return", "Send", "Delete", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
             ("Click Save and Send", "click return", "Save", "Save and Send", &[], UNCLEAR),
             ("Click “Save and Send”", "click return", "Save", "Save and Send", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
-            ("Click “$10” and press Enter", "click return", "€10", "Other", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
-            ("Click “C++” then press Enter", "click return", "C#", "Other", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
-            ("Click “Pay +” then press Enter", "click return", "Pay", "Other", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
+            // A Return straight after a click: refused before anything goes (primitive review of 9c8bb0f3).
+            ("Click “$10” and press Enter", "click return", "$10", "Other", &[], CLICK_RETURN),
+            ("Click “C++” then press Enter", "click return", "C++", "Other", &[], CLICK_RETURN),
+            ("Type hello into Note and click Send and press Enter", "replace click return", "Send", "Other", &[], CLICK_RETURN),
             ("Press Enter then click “$10”", "return click", "€10", "Other", &["return"], "I couldn't find exactly the one control you named, so I didn't click it"),
+            ("Press Enter then click “C++”", "return click", "C#", "Other", &["return"], "I couldn't find exactly the one control you named, so I didn't click it"),
+            ("Press Enter then click “Pay +”", "return click", "Pay", "Other", &["return"], "I couldn't find exactly the one control you named, so I didn't click it"),
             ("Click V1 then press Enter then type “Delete”", "exact return type", "Delete", "V1", &[], "Try Type “your text” into Field Name"),
-            ("Click Pay then press Enter", "scroll scroll click return", "Pay", "Cancel", &[], "That wasn't exactly the step you asked for, so I didn't do it"),
+            ("Click Pay then press Enter", "scroll scroll click return", "Pay", "Cancel", &[], CLICK_RETURN),
             ("Type hello but do not submit and press Enter", "type return", "Send", "Delete", &[], "Try Type “your text” into Field Name"),
             ("Type hello and send it only after I approve", "type return", "Send", "Delete", &[], "Try Type “your text” into Field Name"),
             // What still goes: exactly the steps named, then nothing.
             ("Click Send", "click click return", "Send", "Delete", &["e1"], "All done"),
-            ("Click “$10” and press Enter", "click return", "$10", "Other", &["e1", "return"], "Pressed Return"),
-            ("Click “C++” then press Enter", "click return", "C++", "Other", &["e1", "return"], "Pressed Return"),
-            ("Click “Save and Send” then press Enter", "exact return", "Save", "Save and Send", &["e3", "return"], "Pressed Return"),
+            ("Press Enter then click “$10”", "return click", "$10", "Other", &["return", "e1"], "All done"),
+            ("Press Enter then click “C++”", "return click", "C++", "Other", &["return", "e1"], "All done"),
+            ("Press Enter then click “Save and Send”", "return exact", "Save", "Save and Send", &["return", "e3"], "All done"),
             ("Type “Only send it after I confirm” and press Enter", "type return", "Send", "Other", &["type_text", "return"], "Pressed Return"),
             ("Type hello into Note and click Send", "replace click click", "Send", "Other", &["e2", "e1"], "All done"),
         ];

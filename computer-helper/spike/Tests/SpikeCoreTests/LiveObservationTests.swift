@@ -28,7 +28,8 @@ final class LiveObservationTests: XCTestCase {
     let (obs, table) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(),
       nodes: [unknown, secure, field], image: nil)
     XCTAssertEqual(obs.elements[0].label.count, 120)
-    XCTAssertEqual(table["e1"]?.exact, LiveExact(role: "AXButton", subrole: "", label: long, value: nil, enabled: nil))
+    XCTAssertEqual(table["e1"]?.exact, LiveExact(role: "AXButton", subrole: "", label: long, value: nil, enabled: nil,
+      title: nil, description: nil))
     XCTAssertEqual(obs.elements[0].enabled, true, "shown as enabled, kept as unread")
     XCTAssertNil(table["e2"]?.exact?.value)
     XCTAssertEqual(table["e3"]?.exact?.value, Array(long.utf16))

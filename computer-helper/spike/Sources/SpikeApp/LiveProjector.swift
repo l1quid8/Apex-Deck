@@ -73,13 +73,14 @@ final class LiveProjector {
       if depth > 0, LiveObservationBuilder.allowedRoles.contains(role) || role == "AXSecureTextField",
         let f = rect(e), f.intersects(frame) {
         let value = checkImage && Policy.protectedRole(role, subrole ?? "") ? nil : Self.valueText(e)
-        let label = string(e, kAXTitleAttribute).flatMap { $0.isEmpty ? nil : $0 }
-          ?? string(e, kAXDescriptionAttribute) ?? ""
+        let title = string(e, kAXTitleAttribute), description = string(e, kAXDescriptionAttribute)
+        let label = title.flatMap { $0.isEmpty ? nil : $0 } ?? description ?? ""
         let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
         var node = LiveNode(role: role, subrole: checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? ""), label: label,
                             value: value, enabled: enabledRead ?? true, frame: f, actions: actions(e), handle: e,
                             zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
         node.enabledRead = enabledRead
+        node.titleRead = title; node.descriptionRead = description
         nodes.append(node)
       }
       let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
