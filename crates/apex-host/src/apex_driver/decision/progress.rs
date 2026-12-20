@@ -249,7 +249,7 @@ fn player_label(label: &str) -> Option<bool> {
     match name { "pause" => Some(true), "play" => Some(false), _ => None }
 }
 
-fn player_button(obs: &Observation, pause: bool) -> Option<&Element> {
+pub(super) fn player_button(obs: &Observation, pause: bool) -> Option<&Element> {
     // Count disabled and conflicting matches too. The button only has meaning
     // when the observation identifies one player in one unambiguous state.
     let e = unique(obs, |e| player_label(&e.label).is_some())?;
@@ -374,16 +374,19 @@ fn draft_parts(request: &str) -> Option<(&str, &str)> {
     None
 }
 
+pub(super) fn playback_request(text: &str) -> Option<bool> {
+    match text.trim().trim_end_matches('.').to_ascii_lowercase().as_str() {
+        "pause playback" | "pause the video" | "pause this video" | "pause the audio" => Some(true),
+        "resume playback" | "resume the video" | "resume this video" | "resume the audio" => Some(false),
+        _ => None,
+    }
+}
+
 impl Selection {
     pub(super) fn resolve(text: &str, handles: &std::collections::HashMap<String, String>, obs: &Observation, browser: bool) -> Result<Option<Self>, &'static str> {
         let request = text.trim().trim_end_matches('.').to_ascii_lowercase();
         if handles.is_empty() {
-            let pause = match request.as_str() {
-                "pause playback" | "pause the video" | "pause this video" | "pause the audio" => Some(true),
-                "resume playback" | "resume the video" | "resume this video" | "resume the audio" => Some(false),
-                _ => None,
-            };
-            if let Some(pause) = pause {
+            if let Some(pause) = playback_request(&request) {
                 let button = player_button(obs, pause).ok_or("I couldn't identify a single playback control")?;
                 return Ok(Some(Self::Playback { target: button.element_ref.clone(), pause }));
             }

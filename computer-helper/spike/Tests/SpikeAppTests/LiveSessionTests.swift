@@ -40,7 +40,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
   var projection: ((UInt64) -> [String: Any])?
   var exactField: String?
-  func observeEdit(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
+  func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
     guard let exactField else { return nil }
     return (exactField, ["view": view, "image": NSNull(), "withheld": NSNull()])
   }
@@ -1294,8 +1294,8 @@ final class LiveSessionTests: XCTestCase {
   }
 
   private func readEdit(_ view: Int, _ kind: String = "replace", from: Int? = nil) -> [String: Any]? {
-    var params: [String:Any] = ["view":view, "detail":"ax", "planning_generation":1, "exact_edit":kind]
-    if let from { params["edit_from"] = from }
+    var params: [String:Any] = ["view":view, "detail":"ax", "planning_generation":1, "native_action":kind]
+    if let from { params["native_from"] = from }
     return call("driver/observe", params)
   }
 
@@ -1303,7 +1303,7 @@ final class LiveSessionTests: XCTestCase {
     call("driver/fence", ["open":false, "planning_generation":1])
     call("driver/target")
     backend.exactField = "e2"
-    XCTAssertEqual(result(readEdit(1, kind))["edit_ref"] as? String, "e2")
+    XCTAssertEqual(result(readEdit(1, kind))["native_ref"] as? String, "e2")
   }
 
   func testExactEditFirstProjectionCannotAct() {
@@ -1318,9 +1318,10 @@ final class LiveSessionTests: XCTestCase {
     for fault in ["verb", "ref", "arm", "value", "line", "frame", "good", "insert"] {
       setUp()
       let kind = fault == "insert" ? "insert" : "replace"
+      backend.repaint?(1,0)
       beginEdit(kind)
       backend.repaint?(1,1)
-      XCTAssertEqual(result(readEdit(2, kind, from:1))["edit_ref"] as? String, "e2")
+      XCTAssertEqual(result(readEdit(2, kind, from:1))["native_ref"] as? String, "e2")
       call("driver/fence", ["open":true,"planning_generation":1])
       var p: [String:Any] = ["verb":"replace_field","value":"v1","view":2,"ref":"e2"]
       switch fault {
@@ -1350,13 +1351,46 @@ final class LiveSessionTests: XCTestCase {
       setUp()
       beginEdit("newline")
       let view = fault == "draft" ? 1 : 2
-      if view == 2 { XCTAssertEqual(result(readEdit(2,"newline",from:1))["edit_ref"] as? String,"e2") }
+      if view == 2 { XCTAssertEqual(result(readEdit(2,"newline",from:1))["native_ref"] as? String,"e2") }
       call("driver/fence",["open":true,"planning_generation":1])
       if fault == "frame" { backend.repaint?(1,2) }
       let keys = fault == "chord" ? "shift+return" : fault == "other" ? "tab" : "return"
       let key: [String:Any] = ["verb":"press_key","keys":keys,"view":view]
       let proposal = fault == "text" ? ["verb":"type_text","value":"v1","view":view] as [String:Any] : key
       _ = act(proposal,value:fault == "text" ? "line" : nil,view:view,arm:fault == "arm")
+      XCTAssertEqual(backend.delivered.count,fault == "ok" ? 1 : 0,fault)
+    }
+  }
+
+  func testMissingNativePlayerCannotFallBackToPixels() {
+    call("driver/fence", ["open":false, "planning_generation":1])
+    call("driver/target")
+    backend.exactField = nil
+    var observed = false
+    backend.projection = { view in observed = true; return ["view":view,"withheld":NSNull()] }
+    XCTAssertNil(readEdit(1,"pause")?["result"])
+    XCTAssertFalse(observed)
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testNativePauseRequiresOneFreshBoundButtonAndTheSameCapture() {
+    for fault in ["draft","ref","generic","arm","capture","reacquire","covered","takeover","ok"] {
+      setUp()
+      backend.repaint?(3,1)
+      beginEdit("pause")
+      backend.repaint?(3,2)
+      let view = fault == "draft" ? 1 : 2
+      if view == 2 { XCTAssertEqual(result(readEdit(2,"pause",from:1))["native_ref"] as? String,"e2") }
+      call("driver/fence",["open":true,"planning_generation":1])
+      backend.repaint?(fault == "capture" ? 4 : 3,3)
+      backend.duringRevalidation = { [unowned self] in
+        self.backend.repaint?(fault == "reacquire" ? 4 : 3,4)
+        if fault == "takeover" { self.live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:500,y:500))) }
+        if fault == "covered" { self.live.receive(self.line("driver/fence",["island_rects":[[0,0,300,240]]])) }
+      }
+      let click: [String:Any] = ["verb":"click","view":view,"ref":fault == "ref" ? "e1" : "e2"]
+      let key: [String:Any] = ["verb":"press_key","keys":"space","view":view]
+      _ = act(fault == "generic" ? key : click,view:view,arm:fault == "arm")
       XCTAssertEqual(backend.delivered.count,fault == "ok" ? 1 : 0,fault)
     }
   }
@@ -1374,6 +1408,14 @@ final class LiveSessionTests: XCTestCase {
     live.receive(line("driver/act", ["binding":binding(view:2),"proposal":proposal,"value":"x"]))
     drain()
     XCTAssertEqual(backend.refChecks, 1)
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testNativeActionNeverSurvivesAStreamReplacement() {
+    backend.repaint?(1,9)
+    beginEdit()
+    backend.repaint?(2,1)
+    XCTAssertNil(readEdit(2,from:1)?["result"])
     XCTAssertTrue(backend.delivered.isEmpty)
   }
 

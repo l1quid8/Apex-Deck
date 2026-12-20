@@ -1,4 +1,4 @@
-//! A single edit can be proposed from Accessibility alone. The proposal
+//! A single edit or Pause can be proposed from Accessibility alone. The proposal
 //! cannot authorize input. Require a new helper view with identical native
 //! identity, selection and projection before presenting anything for approval.
 use super::{is_text_box, parse_observation, Goal, Observation, Value, Verb};
@@ -9,10 +9,18 @@ pub(super) enum Kind {
     Replace,
     Insert,
     Newline,
+    Pause,
 }
 
 impl Kind {
     pub(super) fn for_goal(goal: &Goal) -> Option<Self> {
+        if goal.handles.is_empty()
+            && goal.field.is_none()
+            && goal.then.is_none()
+            && super::progress::playback_request(&goal.text) == Some(true)
+        {
+            return Some(Self::Pause);
+        }
         // A synonym for Send can also parse to Return. Only a standalone
         // instruction that explicitly names the key is a document edit.
         if goal.handles.is_empty()
@@ -51,6 +59,7 @@ impl Kind {
             Self::Replace => "replace",
             Self::Insert => "insert",
             Self::Newline => "newline",
+            Self::Pause => "pause",
         }
     }
 }
@@ -66,15 +75,26 @@ impl Draft {
         view: u64,
         requested: Option<Kind>,
     ) -> Option<(Observation, Option<Self>)> {
-        if raw.get("edit_kind").is_none() {
+        if raw.get("native_kind").is_none() {
             return parse_observation(raw, view).map(|o| (o, None));
         }
         let kind = requested?;
-        if raw.as_object()?.len() != 3 || raw["edit_kind"].as_str()? != kind.name() {
+        if raw.as_object()?.len() != 3 || raw["native_kind"].as_str()? != kind.name() {
             return None;
         }
-        let field = raw["edit_ref"].as_str()?.to_owned();
+        let field = raw["native_ref"].as_str()?.to_owned();
         let obs = parse_observation(raw["observation"].clone(), view)?;
+        if kind == Kind::Pause {
+            let button = super::progress::player_button(&obs, true)?;
+            if obs.image.is_some()
+                || obs.withheld.is_some()
+                || obs.elements.len() != 1
+                || button.element_ref != field
+            {
+                return None;
+            }
+            return Some((obs, Some(Self { kind, field })));
+        }
         let mut fields = obs.elements.iter().filter(|e| is_text_box(e));
         let e = fields.next()?;
         if obs.image.is_some()
@@ -100,6 +120,7 @@ impl Draft {
 
     pub(super) fn allows(&self, verb: &Verb) -> bool {
         match (self.kind, verb) {
+            (Kind::Pause, Verb::Click { target }) => target == &self.field,
             (Kind::Newline, Verb::PressKey { keys }) => keys == "return",
             (Kind::Replace, Verb::ReplaceField { target, value }) => {
                 target == &self.field && value == "v1"
@@ -121,6 +142,26 @@ impl Draft {
         };
         fresh.view = original.view;
         proof.field == self.field && fresh == *original
+    }
+}
+
+/// This may refresh the enqueue revision only for the one-click, AX-only
+/// Pause proved by the helper. Never use it for an image or a generic click.
+pub(super) struct Player {
+    view: u64,
+    target: String,
+}
+
+impl Player {
+    pub(super) fn bound(draft: &Draft, view: u64) -> Option<Self> {
+        (draft.kind == Kind::Pause).then(|| Self {
+            view,
+            target: draft.field.clone(),
+        })
+    }
+
+    pub(super) fn matches(&self, view: u64, verb: &Verb) -> bool {
+        view == self.view && matches!(verb,Verb::Click{ target } if *target == self.target)
     }
 }
 

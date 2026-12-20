@@ -1373,25 +1373,25 @@ mod live {
 
     fn exact_edit_helper(fault: &'static str) -> Arc<Reply> {
         Arc::new(move |m, p| {
-            if m != "driver/observe" || p.get("exact_edit").is_none() {
+            if m != "driver/observe" || p.get("native_action").is_none() {
                 return default_reply(m, p);
             }
             let view = p["view"].as_u64().unwrap();
             let mut obs = observation(view);
             obs["elements"][1]["value"] = json!("prior");
-            if p["exact_edit"] == "newline" {
+            if p["native_action"] == "newline" {
                 obs["elements"][1]["role"] = json!("AXTextArea");
             }
             if view > 1 {
-                assert_eq!(p["edit_from"], 1);
+                assert_eq!(p["native_from"], 1);
                 assert_eq!(p["detail"], "ax");
                 match fault {
                     "image" => obs["image"] = json!({"format":"jpeg","base64":"AQID"}),
                     "draft" => obs["elements"][1]["value"] = json!("oops"),
                     "heading" => obs["elements"][0]["label"] = json!("Red adapter"),
-                    "ref" => return Some(json!({"observation":obs,"edit_kind":p["exact_edit"],"edit_ref":"e1"})),
-                    "kind" => return Some(json!({"observation":obs,"edit_kind":"insert","edit_ref":"e2"})),
-                    "unknown" => return Some(json!({"observation":obs,"edit_kind":p["exact_edit"],"edit_ref":"e2","initial":"ok"})),
+                    "ref" => return Some(json!({"observation":obs,"native_kind":p["native_action"],"native_ref":"e1"})),
+                    "kind" => return Some(json!({"observation":obs,"native_kind":"insert","native_ref":"e2"})),
+                    "unknown" => return Some(json!({"observation":obs,"native_kind":p["native_action"],"native_ref":"e2","initial":"ok"})),
                     "fallback" => return Some(obs),
                     "extra" => {
                         let mut other = obs["elements"][1].clone();
@@ -1401,7 +1401,7 @@ mod live {
                     _ => {}
                 }
             }
-            Some(json!({"observation":obs,"edit_kind":p["exact_edit"],"edit_ref":"e2"}))
+            Some(json!({"observation":obs,"native_kind":p["native_action"],"native_ref":"e2"}))
         })
     }
 
@@ -1435,7 +1435,7 @@ mod live {
             assert_eq!(r.count("driver/act"), 1);
             let log = r.log.lock().unwrap();
             let read = log.iter().find(|(m, _)| m == "driver/observe").unwrap();
-            assert_eq!(read.1["exact_edit"], kind);
+            assert_eq!(read.1["native_action"], kind);
             let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
             assert_eq!(act["binding"]["view"], 2);
             assert_eq!(act["proposal"]["view"], 2);
@@ -1457,7 +1457,7 @@ mod live {
             assert_eq!(r.count("driver/act"),usize::from(mode=="ok"),"{mode}");
             let log = r.log.lock().unwrap();
             let reads: Vec<_> = log.iter().filter(|(m,_)| m=="driver/observe").collect();
-            assert_eq!(reads[0].1["exact_edit"],"newline");
+            assert_eq!(reads[0].1["native_action"],"newline");
             if mode=="ok" {
                 assert_eq!(reads.len(),2);
                 let act = &log.iter().find(|(m,_)|m=="driver/act").unwrap().1;
@@ -2235,6 +2235,66 @@ mod live {
             }
             Some(a)
         })
+    }
+
+    #[tokio::test]
+    async fn native_pause_rechecks_the_button_without_any_pixel_or_coordinate_authority() {
+        for mode in ["ok","label","missing","extra","moved","wrong","browser","stream"] {
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = default_reply(m,p)?;
+                if m == "driver/target" && mode != "browser" { a["bundle_id"] = json!("com.apple.Safari"); }
+                if m == "driver/observe" {
+                    let refreshed = p["view"] == 2;
+                    a["elements"].as_array_mut().unwrap().truncate(1);
+                    a["elements"][0]["label"] = json!("Pause (z)");
+                    if p["view"] == 3 || (refreshed && mode == "label") { a["elements"][0]["label"] = json!("Play (z)"); }
+                    if refreshed && mode == "moved" { a["elements"][0]["frame"][1] = json!(50); }
+                    if refreshed && mode == "extra" {
+                        let mut copy = a["elements"][0].clone();
+                        copy["ref"] = json!("e2");
+                        a["elements"].as_array_mut().unwrap().push(copy);
+                    }
+                    if p["view"] != 3 && !(refreshed && mode == "missing") {
+                        return Some(json!({"observation":a,"native_kind":"pause","native_ref":"e1"}));
+                    }
+                }
+                Some(a)
+            });
+            let hold = Arc::new(tokio::sync::Semaphore::new(0));
+            let d = holding_decider(move |_,r| {
+                assert!(!r.allow_image && r.observation.image.is_none());
+                Ok(if mode=="wrong" {press_key(view_of(r),"space")} else {click(view_of(r),"e1")})
+            },hold.clone());
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":1}}));
+            sleep(Duration::from_millis(50)).await;
+            goal(&mut r.app,"Pause the video.").await;
+            if mode != "browser" {
+                timeout(Duration::from_secs(2),async {
+                    while d.calls.load(Ordering::SeqCst)==0 { sleep(Duration::from_millis(10)).await; }
+                }).await.unwrap_or_else(|_|panic!("missing decision for {mode}"));
+                for revision in 2..5 {
+                    let generation = if mode == "stream" { 2 } else { 1 };
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                        "params":{"session":r.app.session,"generation":generation,"revision":revision}}));
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+            hold.add_permits(2);
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),usize::from(mode=="ok"),"{mode}: {:?}",last_text(&done));
+            assert_eq!(last_text(&done).contains("button now says Play"),mode=="ok");
+            if mode=="ok" {
+                let log = r.log.lock().unwrap();
+                let views: Vec<_> = log.iter().filter(|(m,_)|m=="driver/observe").collect();
+                assert_eq!(views[0].1["native_action"],"pause");
+                assert_eq!(views[1].1["native_from"],1);
+                assert_eq!(views[1].1["detail"],"ax");
+                assert_eq!(views.len(),3);
+            }
+        }
     }
 
     #[tokio::test]

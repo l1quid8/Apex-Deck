@@ -206,6 +206,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var observedFocus: (view: UInt64, element: AXUIElement?, state: FocusState?)?
   private typealias EditScene = LiveEditScene<AXUIElement>
   private var nativeEdit: (view: UInt64, scene: EditScene, kind: String, exempt: [CGRect])?
+  private typealias Player = LivePlayer<AXUIElement>
+  private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect])
+  private var nativePlayer: PlayerView?
   /// The screenshot the model was shown for `view`, kept so a click on one of its pixels can be re-checked against
   /// the screen. Only set when the image was actually published; cleared by the next observe and `releaseTarget`.
   private var frozen: (view: UInt64, sample: FrozenSample)?
@@ -319,6 +322,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Drops the previous binding (capture, input latch, tap listener) before a new goal binds its own.
   private func releaseTarget() {
     nativeEdit = nil
+    nativePlayer = nil
     pageTracker.reset()
     webView = nil
     matchedTitle = nil
@@ -465,14 +469,92 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     return state.matches(approved,scene.selection)
   }
 
-  func observeEdit(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
+  private func ownsPlayer(_ scene: Player, window t: WindowTarget, exempt: [CGRect], pause: Bool) -> Bool {
+    let point = CGPoint(x:scene.buttonFrame.midX,y:scene.buttonFrame.midY)
+    let owner = t.app.processIdentifier
+    guard !t.app.isTerminated, t.app.isActive, t.app.launchDate == t.launch,
+      windowNumber(t.window) == t.windowID, rect(t.window) == scene.frame,
+      scene.window == t.window, pid(scene.button) == owner, pid(scene.slider) == owner,
+      belongs(scene.button,to:t.window), belongs(scene.slider,to:t.window),
+      !exempt.contains(where:{ $0.intersects(scene.buttonFrame) }),
+      let top = LiveClickAt.frontWindow(at:point,rows:Input.windowRows()),
+      top.pid == owner, top.number == Int(t.windowID),
+      same(element(AXUIElementCreateApplication(owner),kAXFocusedWindowAttribute),t.window),
+      same(focusedElement(t),scene.focus), rect(scene.button) == scene.buttonFrame,
+      rect(scene.slider) == scene.sliderFrame,
+      attr(t.window,kAXModalAttribute) as? Bool == false,
+      attr(scene.document,"AXLoaded") as? Bool == true,
+      let address = attr(scene.document,kAXURLAttribute) as? URL,
+      address.absoluteString.utf8.elementsEqual(scene.page.address.utf8),
+      same(hitElement(point,pid:owner),scene.button) else { return false }
+    let control = Self.liveRead(scene.button), state = latch.state()
+    return control.readable && !control.secure && control.role == "AXButton" && control.exact.enabled == true
+      && Player.pauseLabel(String(decoding:control.exact.label,as:UTF16.self)) == pause
+      && state.0 == scene.epoch && !state.1 && state.2
+  }
+
+  private func readPlayer(_ t: WindowTarget, exempt: [CGRect], pause: Bool = true) -> (Player,LiveProjector.Read)? {
+    let state = latch.state()
+    guard !state.1, state.2, t.app.isActive, !t.app.isTerminated, let launch = t.launch,
+      t.app.launchDate == launch, ax.browser(t.app), rect(t.window) == t.frame,
+      string(t.window,kAXSubroleAttribute) == "AXStandardWindow",
+      let title = string(t.window,kAXTitleAttribute), title.utf16.elementsEqual(t.title.utf16),
+      let focus = focusedElement(t), let document = pageInfo(t).1 else { return nil }
+    let read = projector.read(window:t.window,windowID:t.windowID,frame:t.frame,checkImage:true,requireWebArea:true)
+    guard read.ax.frame == t.frame, let (player,button) = Player.read(read,document:document,window:t.window,
+      focus:focus,epoch:state.0,pause:pause), ownsPlayer(player,window:t,exempt:exempt,pause:pause) else { return nil }
+    return (player,LiveProjector.Read(nodes:[button],ax:read.ax,imageSafe:true))
+  }
+
+  private func observePlayer(_ t: WindowTarget, view: UInt64, from: UInt64?, exempt: [CGRect],
+    previous: PlayerView?) throws -> (String,[String:Any])? {
+    guard let capture, let (player,read) = readPlayer(t,exempt:exempt) else { return nil }
+    if let from {
+      guard let previous, previous.view == from, previous.scene.matches(player,advance:false)
+        else { throw Refusal("stale") }
+    }
+    var fresh = ViewTable<AXUIElement>()
+    let observation = try projector.project(view:view,scene:capture.revisions.scene,app:appName,title:t.title,
+      read:read,frozen:nil,wantImage:false,withheld:nil,table:&fresh)
+    guard observation.elements.count == 1, let button = observation.elements.first, button.role == "AXButton",
+      button.enabled, try fresh.resolve(ref:button.ref,view:view).handle == player.button,
+      let projection = try JSONSerialization.jsonObject(with:JSONEncoder().encode(observation)) as? [String:Any]
+      else { return nil }
+    table = fresh
+    frozen = nil
+    resolved = nil
+    observedWindowFrame = t.frame
+    observedFocus = nil
+    searchBinding = nil
+    nativePlayer = (view,player,previous?.scene.position ?? player.position,exempt)
+    return (button.ref,projection)
+  }
+
+  /// Some players stop updating the accessible position while their controls
+  /// are hidden. Hover is part of the already approved click. Never send a
+  /// down event unless that exact player has advanced since the first read.
+  private func checkPlayer(_ t: WindowTarget, view: UInt64, exempt: [CGRect], afterHover: Bool) throws {
+    guard let approved = nativePlayer else { return }
+    guard approved.view == view, let (now,_) = readPlayer(t,exempt:exempt),
+      approved.scene.matches(now,advance:false), !afterHover || now.position > approved.start
+    else { throw Refusal("target_changed") }
+    nativePlayer = (view,now,approved.start,exempt)
+  }
+
+  func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
     webView = nil
     matchedTitle = nil
     #if APEX_DRIVER_PRACTICE
     return nil
     #else
     let previous = nativeEdit
+    let priorPlayer = nativePlayer
+    nativePlayer = nil
     nativeEdit = nil
+    if kind == "pause" {
+      guard let t = target, captureStarted else { return nil }
+      return try observePlayer(t,view:view,from:from,exempt:exempt,previous:priorPlayer)
+    }
     guard let t = target, let capture, captureStarted, let (scene,read,focus) = readEditor(t,kind:kind,exempt:exempt)
       else { return nil }
     if let from {
@@ -508,6 +590,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] {
     nativeEdit = nil
+    nativePlayer = nil
     webView = nil
     matchedTitle = nil
     guard var t = target, let capture else { throw Refusal("target_unavailable") }
@@ -1090,6 +1173,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
     let entry = try table.resolve(ref: ref, view: view)
+    if let player = nativePlayer {
+      guard let t = target, entry.role == "AXButton", entry.handle == player.scene.button,
+        entry.recognized == nil else { throw Refusal("stale") }
+      try checkPlayer(t,view:view,exempt:exempt,afterHover:false)
+    }
     guard entry.role == "AXLink", entry.recognized == nil else {
       return try revalidate(view: view, ref: ref, exempt: exempt)
     }
@@ -1372,6 +1460,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // The approved control (or a passive part of it) is what the pointer is over now.
     func landed() throws {
       guard let entry else { throw LiveNotDelivered(code: "stale") }
+      if let player = self.nativePlayer {
+        guard case .click = act, entry.handle == player.scene.button,
+          self.ownsPlayer(player.scene,window:t,exempt:player.exempt,pause:true),
+          Self.exactHolds(entry.exact,Self.liveRead(entry.handle).exact),
+          same(self.hitElement(point,pid:pid),entry.handle)
+        else { throw LiveNotDelivered(code:"target_changed") }
+        return
+      }
       if let proof, web?.holds(entry.handle,proof:proof) != true {
         throw LiveNotDelivered(code:"target_changed")
       }
@@ -1388,8 +1484,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // the pointer moved (primitive review of the ab9f59fb candidate: a hover that changed the label counted as the
     // click's effect).
     var pressState: [String?]?
+    var playerAimed = false
     func aimClick() throws {
       guard let entry else { throw LiveNotDelivered(code: "stale") }
+      if let player = self.nativePlayer {
+        do { try self.checkPlayer(t,view:view,exempt:player.exempt,afterHover:playerAimed) }
+        catch { throw LiveNotDelivered(code:"target_changed") }
+        playerAimed = true
+        try stillOpen()
+      }
       try landed()
       // Exactly as approved: role, subrole, whole label and value, and the enabled state as read (primitive review of
       // the ab9f59fb candidate: a label changed past its first 120 characters or in a line break, or an enabled state
@@ -1665,6 +1768,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // Only the act's own effect verifies it; an unrelated change or another app in front never does.
       let verdict = ActionCheck.confirmed(Self.effectKind(act), before: before, after: after, strayFront: strayFront,
         typed: expected)
+      if let player = nativePlayer {
+        lastEdit = .unproven
+        guard case .click = act, verdict == true, sent, dispatchedAt != nil, strayFront == nil,
+          before.windowID == t.windowID, after.windowID == t.windowID,
+          before.frontPID == pid, after.frontPID == pid, player.scene.position > player.start,
+          let (now,_) = readPlayer(t,exempt:player.exempt,pause:false),
+          player.scene.matches(now,advance:false,afterPress:true) else { return nil }
+        try stillOpen()
+        return true
+      }
       if let edit = nativeEdit, edit.kind == "newline" {
         lastEdit = .unproven
         guard verdict == true, let old = edit.scene.field.value,

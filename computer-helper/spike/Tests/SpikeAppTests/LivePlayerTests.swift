@@ -1,0 +1,58 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import SpikeCore
+import XCTest
+@testable import SpikeApp
+
+final class LivePlayerTests: XCTestCase {
+  typealias Player = LivePlayer<Int>
+  private let box = CGRect(x:10,y:50,width:80,height:40)
+  private func node(_ role: String, _ label: String, _ handle: Int) -> LiveNode<Int> {
+    LiveNode(role:role,label:label,frame:box,actions:["AXPress"],handle:handle)
+  }
+  func testOnlyOneVisibleActionablePauseAndOneSeekBar() {
+    let button = node("AXButton","Pause (z)",1), seek = node("AXSlider","Seek slider",2)
+    let bounds = CGRect(x:0,y:0,width:100,height:100)
+    func valid(_ nodes: [LiveNode<Int>]) -> Bool { Player.controls(nodes,in:bounds,pause:true) != nil }
+    XCTAssertTrue(valid([button,seek]))
+    for other in [node("AXLink","pause",3),node("AXButton","PLAY",3),seek,button] {
+      XCTAssertFalse(valid([button,seek,other]))
+    }
+    XCTAssertFalse(valid([button]))
+    XCTAssertFalse(valid([button,node("AXSlider","Volume",2)]))
+    for name in ["Play (z)","Pause all","Pause (go)","Pause keyboard shortcut a b","Pause ad"] {
+      XCTAssertFalse(valid([node("AXButton",name,1),seek]))
+    }
+    var changed = button
+    changed.enabledRead = nil
+    XCTAssertFalse(valid([changed,seek]))
+    changed = button
+    changed.actions = []
+    XCTAssertFalse(valid([changed,seek]))
+    changed = button
+    changed.frame = box.offsetBy(dx:21,dy:0)
+    XCTAssertFalse(valid([changed,seek]))
+  }
+
+  func testSamePlayerAndTimeAreRequiredAcrossRefreshAndAfterPress() {
+    func sample(time: Double = 10, end: Double = 60, epoch: UInt64 = 1, slider: Int = 2,
+      focus: Int = 8, path: [Int] = [3,4], revision: UInt32 = 1, shifted: Bool = false) -> Player {
+      let page = LiveWebProof.Page(URL(string:"https://example.org/video"),revision:revision)!
+      return Player(window:5,frame:box,document:6,page:page,bounds:box,focus:focus,epoch:epoch,
+        button:1,buttonFrame:shifted ? box.offsetBy(dx:1,dy:0) : box,slider:slider,sliderFrame:box,
+        groups:path,playerFrame:box,playerName:[65],duration:end,position:time)
+    }
+    let initial = sample()
+    XCTAssertFalse(initial.matches(initial,advance:true))
+    XCTAssertTrue(initial.matches(initial,advance:false))
+    XCTAssertTrue(initial.matches(sample(time:11),advance:true))
+    for other in [sample(time:9), sample(time:60), sample(time:.nan), sample(end:80), sample(epoch:2),
+      sample(slider:9),sample(focus:7),sample(path:[4]),sample(revision:2),sample(shifted:true)] {
+      XCTAssertFalse(initial.matches(other,advance:false))
+    }
+    XCTAssertFalse(initial.matches(sample(focus:1),advance:false))
+    XCTAssertTrue(initial.matches(sample(focus:1),advance:false,afterPress:true))
+    XCTAssertFalse(initial.matches(sample(focus:7),advance:false,afterPress:true))
+  }
+}
+#endif
