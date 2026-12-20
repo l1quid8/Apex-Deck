@@ -1997,30 +1997,17 @@ impl Host {
     }
 
     /// An in-process call with a client capability and no connection.
-    pub async fn call_with_client_capability(
-        self: &Arc<Self>,
-        command: Command,
-        capability: apex_core::GeneratedUiCapability,
-    ) -> Result<Value, String> {
-        self.call_from(command, Caller::in_process(capability))
-            .await
+    pub async fn call_with_client_capability(self: &Arc<Self>, command: Command, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
+        self.call_from(command, Caller::in_process(capability)).await
     }
 
     /// Session context is supplied by the authenticated transport, never from
     /// a command argument or durable room setting. This host does not execute UI.
-    pub async fn call_from(
-        self: &Arc<Self>,
-        command: Command,
-        caller: Caller,
-    ) -> Result<Value, String> {
-        #[cfg(feature = "test-support")]
+    pub async fn call_from(self: &Arc<Self>, command: Command, caller: Caller) -> Result<Value, String> {
+        #[cfg(feature="test-support")]
         if crate::test_support::isolated(self.data_dir())
-            && !matches!(
-                command,
-                Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. }
-            )
-        {
-            return self.dispatch_command(command, caller).await;
+            && !matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. }) {
+            return self.dispatch_command(command,caller).await;
         }
         #[cfg(all(debug_assertions, feature = "dev-hmr"))]
         if crate::dev_hmr::is_registered(self.data_dir()) {
@@ -2030,20 +2017,16 @@ impl Host {
             return Err("Broker receipts and standalone backend stop are disabled in unprivileged Dev HMR mode.".into());
         }
         use Command::*;
-        let needs_receipt = |command: &Command| -> Result<bool, String> {
+        let needs_receipt = |command:&Command| -> Result<bool,String> {
             if command.requires_provenance() {
                 return Ok(true);
             }
             match command {
-                RoomPost { id, .. } | RoomPostTo { id, .. } | RoomTurn { id, .. } => Ok(self
-                    .assistant_tasks
-                    .execution(id)
-                    .map_err(|e| e.to_string())?
-                    .is_some()),
+                RoomPost{id,..}|RoomPostTo{id,..}|RoomTurn{id,..} => Ok(self.assistant_tasks.execution(id).map_err(|e|e.to_string())?.is_some()),
                 _ => Ok(false),
             }
         };
-        let mut source_key = None;
+        let mut source_key=None;
         let command = match command {
             ProvenanceExecute { receipt } => {
                 let data_dir = self.data_dir().to_path_buf();
@@ -2063,10 +2046,10 @@ impl Host {
             command if needs_receipt(&command)? => return Err("A protected provenance receipt from the installed Apex UI is required; local socket and CLI access do not establish human origin.".into()),
             command => command,
         };
-        let result = self.dispatch_command(command, caller).await;
-        if let Some(key) = source_key {
-            let folder = self.data_dir().to_path_buf();
-            let reason = result.as_ref().err().cloned();
+        let result=self.dispatch_command(command,caller).await;
+        if let Some(key)=source_key {
+            let folder=self.data_dir().to_path_buf();
+            let reason=result.as_ref().err().cloned();
             blocking(move||apex_provenance::io::finish(&folder,&key,reason.as_deref())).await
                 .map_err(|e|format!("The command may have completed, but its protected outcome could not be recorded. Do not retry automatically: {e}"))?;
         }
@@ -2075,38 +2058,17 @@ impl Host {
 
     /// Called only with the peer ID from the daemon's authenticated iroh
     /// session. Ordinary local/CLI calls retain the public receipt gate above.
-    pub async fn call_from_device(
-        self: &Arc<Self>,
-        intent: Value,
-        endpoint: String,
-        session: String,
-        request_id: u64,
-        capability: apex_core::GeneratedUiCapability,
-    ) -> Result<Value, String> {
+    pub async fn call_from_device(self: &Arc<Self>, intent: Value, endpoint: String, session: String, request_id: u64, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
         let command = Command::from_json(intent.clone())?;
-        if matches!(
-            command,
-            Command::PrintGrantCreate { .. }
-                | Command::PrintGrantRevoke { .. }
-                | Command::PrintGrantList {}
-        ) {
-            return Err(
-                "Print grant management requires the local installed app or signed terminal."
-                    .into(),
-            );
+        if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
+            return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
-        if matches!(command, Command::ProvenanceExecute { .. }) {
-            return Err("A paired phone cannot execute desktop receipts".into());
-        }
+        if matches!(command, Command::ProvenanceExecute { .. }) { return Err("A paired phone cannot execute desktop receipts".into()); }
         // Linux has no signed Mac broker. Preserve its existing public command
         // gate: ordinary reads/chat work, protected commands still need a receipt.
         // The session is the daemon's own id for this connection, the same one
         // the device receipt below is bound to.
-        let caller = Caller {
-            capability,
-            session: Some(Arc::from(session.as_str())),
-            cancel: None,
-        };
+        let caller = Caller { capability, session: Some(Arc::from(session.as_str())), cancel: None };
         if cfg!(target_os = "linux") {
             // The one exception: a chat becoming a Work thread. There is no
             // receipt to check here, so the machine's own folder list is the
@@ -2120,45 +2082,18 @@ impl Host {
             }
             return self.call_from(command, caller).await;
         }
-        #[cfg(feature = "test-support")]
-        if crate::test_support::isolated(self.data_dir()) {
-            return self.dispatch_command(command, caller).await;
-        }
+        #[cfg(feature="test-support")]
+        if crate::test_support::isolated(self.data_dir()) { return self.dispatch_command(command, caller).await; }
         #[cfg(all(debug_assertions, feature = "dev-hmr"))]
-        if crate::dev_hmr::is_registered(self.data_dir()) {
-            return self.call_from(command, caller).await;
-        }
+        if crate::dev_hmr::is_registered(self.data_dir()) { return self.call_from(command, caller).await; }
         let assistant_room = match intent["args"]["id"].as_str() {
-            Some(id) => self
-                .assistant_tasks
-                .execution(id)
-                .map_err(|e| e.to_string())?
-                .is_some(),
+            Some(id) => self.assistant_tasks.execution(id).map_err(|e| e.to_string())?.is_some(),
             None => false,
         };
-        let protected = command.requires_provenance()
-            || (assistant_room
-                && matches!(
-                    command,
-                    Command::RoomPost { .. }
-                        | Command::RoomPostTo { .. }
-                        | Command::RoomTurn { .. }
-                ));
-        if !protected {
-            return self.call_from(command, caller).await;
-        }
+        let protected = command.requires_provenance() || (assistant_room && matches!(command, Command::RoomPost { .. } | Command::RoomPostTo { .. } | Command::RoomTurn { .. }));
+        if !protected { return self.call_from(command, caller).await; }
         let folder = self.data_dir().to_path_buf();
-        let receipt = blocking(move || {
-            apex_provenance::io::consume_device(
-                &folder,
-                &endpoint,
-                &session,
-                request_id,
-                intent,
-                assistant_room,
-            )
-        })
-        .await?;
+        let receipt = blocking(move || apex_provenance::io::consume_device(&folder, &endpoint, &session, request_id, intent, assistant_room)).await?;
         let result = self.dispatch_command(command, caller).await;
         let folder = self.data_dir().to_path_buf();
         let reason = result.as_ref().err().cloned();
@@ -2171,54 +2106,24 @@ impl Host {
     /// supplied by the daemon, never deserialized from the command, and reads
     /// the current grant, trust epoch and confinement state again at mutation.
     pub async fn call_from_confined_device(
-        self: &Arc<Self>,
-        intent: Value,
-        caller: Caller,
+        self: &Arc<Self>, intent: Value, caller: Caller,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<Value, String> {
         let command = Command::from_json(intent)?;
-        if matches!(
-            command,
-            Command::PrintGrantCreate { .. }
-                | Command::PrintGrantRevoke { .. }
-                | Command::PrintGrantList {}
-        ) {
-            return Err(
-                "Print grant management requires the local installed app or signed terminal."
-                    .into(),
-            );
+        if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
+            return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
         if matches!(command, Command::ProvenanceExecute { .. }) {
             return Err("A paired phone cannot execute desktop receipts".into());
         }
         check()?;
         match command {
-            Command::RoomUpdateParticipant {
-                id,
-                participant,
-                base,
-                old_level,
-                folder,
-            } => reply(
-                self.room_update_participant_from_device(
-                    id,
-                    participant,
-                    base,
-                    old_level,
-                    folder,
-                    check.as_ref(),
-                )
-                .await?,
-            ),
+            Command::RoomUpdateParticipant { id, participant, base, old_level, folder } => {
+                reply(self.room_update_participant_from_device(id, participant, base, old_level, folder, check.as_ref()).await?)
+            }
             Command::RoomAddParticipant { id, participant } => {
-                let authorize = || {
-                    check()?;
-                    Ok(None)
-                };
-                reply(
-                    self.room_add_participant_checked(id, participant, &authorize)
-                        .await?,
-                )
+                let authorize = || { check()?; Ok(None) };
+                reply(self.room_add_participant_checked(id, participant, &authorize).await?)
             }
             command => {
                 // Folder picks retain the machine's explicit allowed-root
@@ -2236,11 +2141,7 @@ impl Host {
     /// and a jailed process cannot create a Unix socket at all. So once that
     /// probe has really run and passed, the terminal app's typed surface is
     /// admitted here. Anything else keeps the ordinary receipt gate.
-    pub async fn call_from_local_linux_cli(
-        self: &Arc<Self>,
-        command: Command,
-        caller: Caller,
-    ) -> Result<Value, String> {
+    pub async fn call_from_local_linux_cli(self: &Arc<Self>, command: Command, caller: Caller) -> Result<Value, String> {
         if !cfg!(target_os = "linux") || !local_linux_cli_surface(&command) {
             return self.call_from(command, caller).await;
         }
@@ -2249,12 +2150,7 @@ impl Host {
         // every command, not just posts: approvals, answers, participants,
         // settings and runners there still need the assistant's receipt.
         if let Some(id) = local_linux_cli_room(&command) {
-            if self
-                .assistant_tasks
-                .execution(id)
-                .map_err(|e| e.to_string())?
-                .is_some()
-            {
+            if self.assistant_tasks.execution(id).map_err(|e| e.to_string())?.is_some() {
                 if matches!(&command, Command::SaveAttachment { .. }) {
                     return Err("Terminal attachment import is unavailable for a protected assistant execution room.".into());
                 }
