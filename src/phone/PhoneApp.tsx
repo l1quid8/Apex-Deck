@@ -7,11 +7,13 @@ import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
 import { gatewayPlan, planProvider, planModel } from "../gatewayTelemetry";
 import { RunnerWork } from "../runner/RunnerWork.tsx";
+import '../runner/runner.css';
 import { useRunner } from '../runner/useRunner.ts';
-import { runnerCommand, runnerAction } from '../runner/client.ts';
-import { RunnerDrawer } from '../runner/RunnerDrawer.tsx';
-import { RunnerSetup } from '../runner/RunnerSetup.tsx';
-import { defaultLimits, type RunnerKind, type RunnerSnapshot, type RunnerActionTag, type RunnerLimits, type RunnerConfig } from '../runner/types.ts';
+import { mutateRunnerDetailed, runnerCommand, runnerAction } from '../runner/client.ts';
+import { RunnerProgressLine } from '../runner/RunnerProgressLine.tsx';
+import { RunnerStartBar } from '../runner/RunnerStartBar.tsx';
+import { RunnerSheet, runnerStatusPill } from './RunnerSheet.tsx';
+import { defaultLimitsForKind, formatInterval, type RunnerKind, type RunnerSnapshot, type RunnerActionTag, type RunnerLimits, type RunnerConfig } from '../runner/types.ts';
 import { parseComposer, postable, type Command as SlashCommand } from '../commands.ts';
 import { CLEAR_BUSY, CLEARED, chatCommandRefusal, commandRefusal, imageLabel, imageMessage, unknownCommand } from "../commandRules";
 import { curateNotice, failedNotice, undoNotice } from "../curationNotes";
@@ -1247,14 +1249,14 @@ export function PhoneApp() {
   const runnerBackend=phoneHost(openHostId)?.backend;
   const [runner,setRunner,runnerHostOffset]=useRunner(runnerBackend,openPane?.id??null);
   const [runnerMode,setRunnerMode]=useState<RunnerKind|null>(null);
-  const [runnerInterval,setRunnerInterval]=useState('10m');
-  const [runnerLimits,setRunnerLimits]=useState(defaultLimits);
-  const [runnerConfig,setRunnerConfig]=useState<RunnerConfig>({});
-  const [runnerEndRequest,setRunnerEndRequest]=useState(0);
-  const [runnerShowRequest,setRunnerShowRequest]=useState(0);
+  const [runnerInterval,setRunnerInterval]=useState(600);
+  // Limits and workers are never asked for on this phone: the defaults and the thread's roster stand in.
+  const [runnerConfig]=useState<RunnerConfig>({});
+  // The sheet is the only place a run is managed; the composer never changes shape for it.
+  const [runnerSheet,setRunnerSheet]=useState(false);
   const runnerClear=useRef(false);
   const [runnerDiff,setRunnerDiff]=useState<import('../types.ts').ThreadDiff|null>(null);
-  useEffect(()=>{setRunnerMode(null);setRunnerDiff(null);},[openPane?.id]);
+  useEffect(()=>{setRunnerMode(null);setRunnerDiff(null);setRunnerSheet(false);},[openPane?.id]);
   const runnerUnfinished=!!runner&&!['completed','ended'].includes(runner.phase);
   const onRunnerAction=(action:RunnerActionTag,limits?:RunnerLimits)=>{
     if(!runnerBackend||!openPane||!runner)return;
@@ -1268,6 +1270,35 @@ export function PhoneApp() {
   const reviewRunnerChanges=()=>{
     if(!runnerBackend||!openPane)return;
     void runnerBackend.roomDiff(openPane.id).then(diff=>setRunnerDiff({...diff,files:diff.files.filter(file=>runner?.changedPaths?.some(path=>path===file.path||path.endsWith(`/${file.path}`))),note:"Files reported changed during this runner. Patches can include concurrent edits; review before restoring anything."})).catch(e=>setNotice(words(e)));
+  };
+  // A loop's cadence lives in the sheet: changing it edits the same run instead of restarting it.
+  const updateRunnerInterval=(seconds:number)=>{
+    if(!runner||!runnerBackend||!openPane)return;
+    void mutateRunnerDetailed(runnerBackend,openPane.id,runner,'update_interval',undefined,seconds)
+      .then(({applied,conflict})=>{
+        if(conflict){setRunner(conflict);setNotice('Another client updated this loop first. Refreshed.');return;}
+        if(applied)setRunner(applied);
+      })
+      .catch(error=>setNotice(words(error)));
+  };
+  // Starting from the detached bar: the objective is the draft, and nothing about limits is asked.
+  const startRunner=()=>{
+    if(!openPane||!openLink||!runnerMode||!runnerBackend)return;
+    const box=openKey??openPane.id;
+    const text=draftFor(box).text.trim();
+    if(!text){setNotice(runnerMode==='goal'?'Type the outcome first, then start the goal.':'Type the prompt first, then start the loop.');return;}
+    const kind=runnerMode;
+    const arg=kind==='loop'?`${formatInterval(runnerInterval)} ${text}`:`start ${text}`;
+    void runnerBackend.roomTargets(openPane.id,arg)
+      .then(workers=>runnerCommand(runnerBackend,openPane.id,kind,arg,workers,defaultLimitsForKind(kind),runnerConfig))
+      .then(result=>{
+        if(result.snapshot)setRunner(result.snapshot);
+        if(result.confirmEnd){runnerClear.current=true;}
+        if(result.message)setNotice(result.message);
+        setDraft(box,{...draftFor(box),text:''});
+        setRunnerMode(null);
+      })
+      .catch(error=>setNotice(words(error)));
   };
 
   const assistantWorkspace = workspaces.find((workspace) => workspace.id === assistantWorkspaceId) ?? null;
@@ -2504,11 +2535,11 @@ export function PhoneApp() {
       if (participants.length === 0) { setNotice("This thread has no agents yet, so nothing would answer. Add one from Agents in the thread’s ⋯ menu."); return; }
       const parsed=parseComposer(draft.text.trim());
       if ('command' in parsed || runnerMode) {
-        const command='command' in parsed?parsed.command:{name:runnerMode!,arg:runnerMode==='loop'?`${runnerInterval} ${draft.text.trim()}`:`start ${draft.text.trim()}`};
+        const command='command' in parsed?parsed.command:{name:runnerMode!,arg:runnerMode==='loop'?`${formatInterval(runnerInterval)} ${draft.text.trim()}`:`start ${draft.text.trim()}`};
         if(command.name==='goal'||command.name==='loop') {
           const workers=await host.backend.roomTargets(sentPane.id,'arg' in command?command.arg:'');
-          const result=await runnerCommand(host.backend,sentPane.id,command.name,command.arg,workers,runnerLimits,runnerConfig);
-          setRunner(result.snapshot??null);if(result.confirmEnd){runnerClear.current=true;setRunnerEndRequest(v=>v+1);}if(result.show)setRunnerShowRequest(v=>v+1);if(result.message)setNotice(result.message);
+          const result=await runnerCommand(host.backend,sentPane.id,command.name,command.arg,workers,defaultLimitsForKind(command.name),runnerConfig);
+          setRunner(result.snapshot??null);if(result.confirmEnd){runnerClear.current=true;setRunnerSheet(true);}if(result.show)setRunnerSheet(true);if(result.message)setNotice(result.message);
           setDraft(sentBox,{...draft,text:''});setRunnerMode(null);return;
         }
         await runCommand(command, host, sentPane, () => setDraft(sentBox, { ...draft, text: "" }));
@@ -3830,8 +3861,9 @@ export function PhoneApp() {
             tldr={tldrOf(openKey)}
             onTldr={() => openKey && setTldr(openKey, !tldrOf(openKey))}
             onStopPlanning={() => { void stopPlanning(); }}
-            runner={runner} runnerHostOffset={runnerHostOffset} runnerEndRequest={runnerEndRequest} onRunnerAction={onRunnerAction} runnerShowRequest={runnerShowRequest} onRunnerEndCancel={()=>{runnerClear.current=false;}} onRunnerReview={reviewRunnerChanges}
-            runnerSetup={runnerMode&&!runnerUnfinished?<RunnerSetup config={runnerConfig} onConfig={setRunnerConfig} participants={(room?.configs??[]).map(p=>({id:p.id,name:p.display_name}))} kind={runnerMode} interval={runnerInterval} onInterval={setRunnerInterval} limits={runnerLimits} onLimits={setRunnerLimits} onCancel={()=>setRunnerMode(null)}/>:null}
+            runner={runner} runnerHostOffset={runnerHostOffset} onRunnerAction={onRunnerAction} onRunnerReview={reviewRunnerChanges}
+            runnerSheetOpen={runnerSheet} onRunnerSheet={setRunnerSheet} onRunnerInterval={updateRunnerInterval}
+            runnerSetup={runnerMode&&!runnerUnfinished?<RunnerStartBar kind={runnerMode} objective={draftFor(openKey ?? openId).text} intervalSeconds={runnerInterval} onInterval={setRunnerInterval} onCancel={()=>{setRunnerMode(null);}} onStart={startRunner}/>:null}
 
             onRetry={() => phoneHost(openLink.id)?.connection.retryNow()}
             onOpenOther={(hostId) => {
@@ -4974,7 +5006,8 @@ function ThreadView(props: {
   /** Swiping between threads: the ones on either side, and where this one sits among the open ones. */
   swipe: { next: SwipeRow | null; previous: SwipeRow | null; place: { at: number; of: number } | null };
   onSwipe(to: "next" | "previous"): void;
-  runner: RunnerSnapshot|null; runnerHostOffset:number; runnerEndRequest:number; runnerShowRequest:number; onRunnerEndCancel():void; onRunnerAction(action:RunnerActionTag,limits?:RunnerLimits):void; onRunnerReview():void; runnerSetup:ReactNode;
+  /** The goal or loop in this thread, if any: one quiet line in the transcript, a pill in the header, everything else in the sheet. */
+  runner: RunnerSnapshot|null; runnerHostOffset:number; onRunnerAction(action:RunnerActionTag,limits?:RunnerLimits):void; onRunnerReview():void; runnerSetup:ReactNode; runnerSheetOpen:boolean; onRunnerSheet(open:boolean):void; onRunnerInterval?(seconds:number):void;
 
   /** TL;DR mode: every bot is asked for a short answer. */
   tldr: boolean; onTldr(): void;
@@ -5324,6 +5357,14 @@ function ThreadView(props: {
     </span>
   );
   const among = place ? `, ${place.at + 1} of ${place.of} open` : "";
+  // A quiet pill in the title bar keeps the run reachable once its line has scrolled away, and says
+  // nothing at all once it is over.
+  const runnerStatus = runnerStatusPill(props.runner);
+  const runnerPill = runnerStatus === null ? null : {
+    label: runnerStatus,
+    needs: runnerStatus === 'Needs you',
+    kind: props.runner?.kind === 'loop' ? 'loop' : 'goal',
+  };
 
   const queueCopy = props.queueing && props.to ? phoneQueueCopy(props.to) : null;
   // One round button: the mic while the box is empty, Send once it has something; while live the call pill stays beside Send.
@@ -5361,6 +5402,11 @@ function ThreadView(props: {
               <Avatar key={participant.id} seed={participant.look.seed} color={participant.look.color} size="sm" working={participant.id in props.working && !asking(participant.id)} />
             ))}
             {props.participants.length > 3 && <b>+{props.participants.length - 3}</b>}
+          </button>
+        )}
+        {runnerPill && (
+          <button type="button" className={`rs-pill${runnerPill.needs ? " needs" : ""}`} aria-label={`${runnerPill.label}. Open ${runnerPill.kind} details`} aria-expanded={props.runnerSheetOpen} onClick={() => props.onRunnerSheet(true)}>
+            <span aria-hidden="true">◎</span><span className="rs-pill-text">{runnerPill.label}</span>
           </button>
         )}
         {props.draftThread
@@ -5619,6 +5665,11 @@ function ThreadView(props: {
             </div>
           </section>
         ))}
+        {/* One quiet line for the goal or loop: no buttons and no reply box of its own. */}
+        {props.runner && !props.runner.dismissed && (
+          <RunnerProgressLine snapshot={props.runner} hostNowOffsetMs={props.runnerHostOffset}
+            nameOf={(id) => person(id).display_name} onOpenControls={() => props.onRunnerSheet(true)} />
+        )}
         <div ref={props.endRef} />
       </main>
         {far && dragX === 0 && (
@@ -5649,6 +5700,8 @@ function ThreadView(props: {
           const message = props.messages.find((m) => m.seq === seq);
           if (message) props.actions?.onExplain(message, text);
         }} />}
+      {/* The start bar stands on its own, above the pill: the composer keeps its shape throughout. */}
+      {props.runnerSetup}
       <form className={`ph-composer${props.plan ? " plan" : ""}${props.tldr ? " tldr" : ""}`} inert={props.covered} onSubmit={(event) => {
         event.preventDefault();
         if (props.tldr && props.gate.enabled && !props.sending && !props.attaching) wiggle(inputRef.current?.parentElement ?? null);
@@ -5690,8 +5743,6 @@ function ThreadView(props: {
           </div>
         )}
         {props.form}
-        <RunnerDrawer snapshot={props.runner} nameOf={(id) => person(id).display_name} hostNowOffsetMs={props.runnerHostOffset} composerRef={inputRef} platform="phone" endRequest={props.runnerEndRequest} showRequest={props.runnerShowRequest} onEndCancel={props.onRunnerEndCancel} onAction={props.onRunnerAction} onReviewChanges={props.onRunnerReview}/>
-        {props.runnerSetup}
         {props.plan && <button type="button" className="plan-chip ph-plan" aria-label="Plan is on. Turn it off" onClick={props.onStopPlanning}><span aria-hidden="true">◇</span><span className="plan-chip-label">Plan</span><span className="plan-chip-x" aria-hidden="true">✕</span></button>}
         {picking && picking.picks.length > 0 && (
           <div className="ph-mentions composer-bots" data-chip-style={props.chipStyle ?? "classic"} role="listbox" aria-label="Mention an agent">
@@ -5753,6 +5804,11 @@ function ThreadView(props: {
         {props.imageNotice && <p role="status" className="ph-caption warn">{props.imageNotice}</p>}
         {paused && <p className="ph-caption warn">{props.gate.reason}</p>}
       </form>
+      {props.runner && props.runnerSheetOpen && (
+        <RunnerSheet snapshot={props.runner} hostNowOffsetMs={props.runnerHostOffset} nameOf={(id) => person(id).display_name}
+          onAction={props.onRunnerAction} onReviewChanges={props.onRunnerReview} onClose={() => props.onRunnerSheet(false)}
+          onUpdateInterval={props.onRunnerInterval} />
+      )}
     </>
   );
 }
