@@ -928,9 +928,22 @@ export function App() {
     if (next !== activeWorkspace) setActiveWorkspace(next);
   }, [workspaces, activeWorkspace]);
 
-  // Re-render once a second so terminal status dots fall back to idle.
+  // A global state update rebuilds every mounted transcript. Tick only while
+  // terminal output is recent, once more when it expires, or on a snooze deadline.
+  const clockInputs = useRef({ panes, monitorAttention });
+  clockInputs.current = { panes, monitorAttention };
   useEffect(() => {
-    const timer = setInterval(() => setTick((t) => t + 1), 1000);
+    let previous = Date.now();
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const { panes, monitorAttention } = clockInputs.current;
+      const terminalChanged = panes.some(pane => pane.kind === "terminal" &&
+        (lastOutput.current.get(pane.id) ?? 0) + WORKING_WINDOW_MS > previous);
+      const woke = Object.values(monitorAttention).some(({ monitor }) =>
+        monitor.findings.some(({ snoozedUntil: at }) => at != null && at > previous && at <= now));
+      previous = now;
+      if (terminalChanged || woke) setTick(t => t + 1);
+    }, 1000);
     return () => clearInterval(timer);
   }, []);
 
@@ -1466,11 +1479,17 @@ export function App() {
   useEffect(() => {
     if (!backend) return;
     const threads = listed.filter((p) => p.kind === "chat" && attention[p.id]?.blocking).map((p) => openCards(p.id, approvalState));
-    const due = dueEscalations(threads, escalated.current, document.hasFocus(), Date.now());
-    if (due.length === 0) return;
-    for (const card of due) escalated.current.add(escalationKey(card));
-    backend.requestCriticalAttention().catch(() => {});
-  }, [tick, attention, approvalState, listed, backend]);
+    if (!threads.length) return;
+    const check = () => {
+      const due = dueEscalations(threads, escalated.current, document.hasFocus(), Date.now());
+      if (!due.length) return;
+      for (const card of due) escalated.current.add(escalationKey(card));
+      backend.requestCriticalAttention().catch(() => {});
+    };
+    check();
+    const timer = setInterval(check, 1000);
+    return () => clearInterval(timer);
+  }, [attention, approvalState, listed, backend]);
 
   /** Every project gets an entry, so the sidebar can tell "no blocker" from "not loaded". */
   const monitorSignalsByWorkspace = Object.fromEntries(workspaces.map((workspace) => {
