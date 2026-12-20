@@ -62,9 +62,10 @@ export function formatElapsed(elapsedMs: number): string {
 export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): RunnerViewModel | null {
   if (!snapshot || snapshot.dismissed) return null;
   const limitKind = snapshot.limitKind ?? null;
-  const hardLimit = limitKind === 'cost' || limitKind === 'invocations';
+  const hardLimit = limitKind === 'cost' || limitKind === 'invocations' || (snapshot.reason === 'limit' && limitKind == null);
   const waiting = snapshot.phase === 'waiting';
-  const needsYou = waiting || hardLimit || ['blocked','stuck','provider_error','provider_usage','configuration'].includes(snapshot.reason);
+  const isCheckIn = snapshot.phase === 'paused' && !hardLimit && (limitKind === 'check_in' || snapshot.reason === 'stuck');
+  const needsYou = waiting || hardLimit || isCheckIn || ['blocked','stuck','provider_error','provider_usage','configuration'].includes(snapshot.reason);
   const limitHit = hardLimit || snapshot.reason === 'limit' || snapshot.reason === 'provider_usage';
   const obj = snapshot.objective ?? snapshot.prompt ?? '';
   const checklist = snapshot.checkpoint?.criteria;
@@ -91,8 +92,6 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   else if (snapshot.phase === 'ended') stateLabel = 'Ended';
 
   const isTerminal = snapshot.phase === 'completed' || snapshot.phase === 'ended';
-  // Soft check-ins (a window ran out, or the worker got stuck) are the only resumable pauses.
-  const isCheckIn = snapshot.phase === 'paused' && !hardLimit && (limitKind === 'check_in' || snapshot.reason === 'stuck' || snapshot.reason === 'limit');
   const canResume = snapshot.phase === 'paused' && !hardLimit;
 
   // Descriptive activity, never a fake ratio: only the worker's own words, else a plain state word.
@@ -106,7 +105,7 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   }
   if (waiting) activityLine = 'Waiting for your answer';
   else if (isTerminal) activityLine = snapshot.phase === 'completed' ? 'Goal completed' : 'Ended';
-  else if (hardLimit) activityLine = limitKind === 'cost' ? 'Cost cap reached' : 'Call cap reached';
+  else if (hardLimit) activityLine = limitKind === 'cost' ? 'Cost cap reached' : limitKind === 'invocations' ? 'Call cap reached' : 'Limit reached';
   else if (snapshot.phase === 'paused') activityLine = isCheckIn ? 'Check-in' : 'Paused';
 
   const scheduleLabel = snapshot.kind === 'loop' && snapshot.intervalSeconds ? `Every ${formatInterval(snapshot.intervalSeconds)}` : '';

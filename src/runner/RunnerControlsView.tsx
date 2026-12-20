@@ -63,10 +63,10 @@ export function RunnerControlsView({ snapshot, hostNowOffsetMs, onAction, onRevi
       : <p className="runner-controls-activity">{view.activityLine}</p>}
 
     {view.isCheckIn && !view.hardLimit && <p className="runner-controls-checkin" role="note">
-      Still running. Say <em>keep going</em> in the chat to continue, or <em>stop here</em> to end it.
+      Paused for a check-in. Use <strong>Keep going</strong> to continue, or end this {snapshot.kind}.
     </p>}
     {view.hardLimit && <p className="runner-controls-checkin hard" role="note">
-      {view.limitKind === 'cost' ? 'The spend cap is used up.' : 'The call cap is used up.'} Resume cannot help;
+      {view.limitKind === 'cost' ? 'The spend cap is used up.' : view.limitKind === 'invocations' ? 'The call cap is used up.' : 'A hard limit was reached.'} Resume cannot help;
       raise it in Settings, or end this {snapshot.kind} and start again.
     </p>}
     {view.waiting && <p className="runner-controls-checkin" role="note">
@@ -93,7 +93,7 @@ export function RunnerControlsView({ snapshot, hostNowOffsetMs, onAction, onRevi
         : confirm
           ? <><span>End this {snapshot.kind}?</span><button type="button" className="danger" onClick={() => { setConfirm(false); onAction('end'); }}>End {snapshot.kind}</button><button type="button" onClick={() => setConfirm(false)}>Cancel</button></>
           : <>{view.paused
-              ? view.canResume && <button type="button" onClick={() => onAction('resume')}>Resume</button>
+              ? view.canResume && <button type="button" onClick={() => onAction('resume')}>{view.isCheckIn ? 'Keep going' : 'Resume'}</button>
               : <button type="button" onClick={() => onAction('pause')}>Pause</button>}
             <button type="button" onClick={() => setConfirm(true)}>End {snapshot.kind}</button></>}
     </div>

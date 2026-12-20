@@ -57,14 +57,39 @@ test('terminal runs collapse their header pill and say what happened',()=>{
  assert.equal(runnerView({...base,phase:'running'},30000).headerPillLabel!=='',true);
 });
 
-test('a limit or stuck pause is a check-in; a human pause is not',()=>{
- const limit=runnerView({...base,phase:'paused',reason:'limit'},30000);
- assert.equal(limit.isCheckIn,true);
- assert.equal(limit.activityLine,'Check-in');
- assert.equal(limit.headerPillLabel,'Goal · Paused');
+test('a soft check-in or stuck pause is resumable and needs you; a limit without limitKind is hard',()=>{
+ const checkIn=runnerView({...base,phase:'paused',reason:'limit',limitKind:'check_in'},30000);
+ assert.equal(checkIn.isCheckIn,true);
+ assert.equal(checkIn.hardLimit,false);
+ assert.equal(checkIn.canResume,true);
+ assert.equal(checkIn.needsYou,true);
+ assert.equal(checkIn.activityLine,'Check-in');
+ assert.equal(checkIn.headerPillLabel,'Goal · Needs you');
+ const unknownLimit=runnerView({...base,phase:'paused',reason:'limit'},30000);
+ assert.equal(unknownLimit.isCheckIn,false);
+ assert.equal(unknownLimit.hardLimit,true);
+ assert.equal(unknownLimit.canResume,false);
+ assert.equal(unknownLimit.needsYou,true);
+ assert.equal(unknownLimit.activityLine,'Limit reached');
+ assert.equal(unknownLimit.headerPillLabel,'Goal · Limit hit');
+ const cost=runnerView({...base,phase:'paused',reason:'limit',limitKind:'cost'},30000);
+ assert.equal(cost.hardLimit,true);
+ assert.equal(cost.canResume,false);
+ assert.equal(cost.activityLine,'Cost cap reached');
+ const calls=runnerView({...base,phase:'paused',reason:'limit',limitKind:'invocations'},30000);
+ assert.equal(calls.hardLimit,true);
+ assert.equal(calls.canResume,false);
+ assert.equal(calls.activityLine,'Call cap reached');
  assert.equal(runnerView({...base,phase:'paused',reason:'stuck'},30000).isCheckIn,true);
  assert.equal(runnerView({...base,phase:'paused',reason:'human'},30000).isCheckIn,false);
  assert.equal(runnerView({...base,phase:'paused',reason:'human'},30000).activityLine,'Paused');
+});
+
+test('check-in controls show accurate paused copy and an explicit Keep going button',()=>{
+ const controls=readFileSync('src/runner/RunnerControlsView.tsx','utf8');
+ assert.ok(controls.includes('Paused for a check-in.'),'states the run is paused');
+ assert.ok(!/Still running\. Say/.test(controls),'does not tell the user to type an unimplemented chat command');
+ assert.ok(controls.includes("view.isCheckIn ? 'Keep going' : 'Resume'"),'renders an explicit Keep going action for check-ins');
 });
 
 test('loops carry a schedule label and a monitoring activity between runs',()=>{
