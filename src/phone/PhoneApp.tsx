@@ -1254,13 +1254,16 @@ export function PhoneApp() {
   const [runnerConfig]=useState<RunnerConfig>({});
   // The sheet is the only place a run is managed; the composer never changes shape for it.
   const [runnerSheet,setRunnerSheet]=useState(false);
-  const runnerClear=useRef(false);
+  const runnerClear=useRef<string|null>(null);
   const [runnerDiff,setRunnerDiff]=useState<import('../types.ts').ThreadDiff|null>(null);
-  useEffect(()=>{setRunnerMode(null);setRunnerDiff(null);setRunnerSheet(false);},[openPane?.id]);
+  useEffect(()=>{runnerClear.current=null;setRunnerMode(null);setRunnerDiff(null);setRunnerSheet(false);},[openPane?.id]);
+  const setRunnerSheetOpen=(open:boolean)=>{if(!open)runnerClear.current=null;setRunnerSheet(open);};
   const runnerUnfinished=!!runner&&!['completed','ended'].includes(runner.phase);
   const onRunnerAction=(action:RunnerActionTag,limits?:RunnerLimits)=>{
     if(!runnerBackend||!openPane||!runner)return;
-    void runnerAction(runnerBackend,openPane.id,runner,action,limits,runnerClear.current).then(next=>{runnerClear.current=false;setRunner(next);}).catch(e=>setNotice(words(e)));
+    const clear=action==='end'&&runnerClear.current===runner.id;
+    runnerClear.current=null;
+    void runnerAction(runnerBackend,openPane.id,runner,action,limits,clear).then(next=>{setRunner(next);}).catch(e=>setNotice(words(e)));
   };
   const armRunner=(kind:RunnerKind)=>{
     if(runnerUnfinished){setNotice(`A ${runner!.kind} is unfinished here. End it first.`);return;}
@@ -1293,7 +1296,7 @@ export function PhoneApp() {
       .then(workers=>runnerCommand(runnerBackend,openPane.id,kind,arg,workers,defaultLimitsForKind(kind),runnerConfig))
       .then(result=>{
         if(result.snapshot)setRunner(result.snapshot);
-        if(result.confirmEnd){runnerClear.current=true;}
+        if(result.confirmEnd){runnerClear.current=result.snapshot?.id??runner?.id??null;}
         if(result.message)setNotice(result.message);
         setDraft(box,{...draftFor(box),text:''});
         setRunnerMode(null);
@@ -2534,12 +2537,12 @@ export function PhoneApp() {
       const sentBox = threadKey(sentPane, host.machine.id);
       if (participants.length === 0) { setNotice("This thread has no agents yet, so nothing would answer. Add one from Agents in the thread’s ⋯ menu."); return; }
       const parsed=parseComposer(draft.text.trim());
-      if ('command' in parsed || runnerMode) {
-        const command='command' in parsed?parsed.command:{name:runnerMode!,arg:runnerMode==='loop'?`${formatInterval(runnerInterval)} ${draft.text.trim()}`:`start ${draft.text.trim()}`};
+      if ('command' in parsed) {
+        const command=parsed.command;
         if(command.name==='goal'||command.name==='loop') {
           const workers=await host.backend.roomTargets(sentPane.id,'arg' in command?command.arg:'');
           const result=await runnerCommand(host.backend,sentPane.id,command.name,command.arg,workers,defaultLimitsForKind(command.name),runnerConfig);
-          setRunner(result.snapshot??null);if(result.confirmEnd){runnerClear.current=true;setRunnerSheet(true);}if(result.show)setRunnerSheet(true);if(result.message)setNotice(result.message);
+          setRunner(result.snapshot??null);if(result.confirmEnd){runnerClear.current=result.snapshot?.id??(runner?.roomId===sentPane.id?runner.id:null);setRunnerSheet(true);}if(result.show)setRunnerSheet(true);if(result.message)setNotice(result.message);
           setDraft(sentBox,{...draft,text:''});setRunnerMode(null);return;
         }
         await runCommand(command, host, sentPane, () => setDraft(sentBox, { ...draft, text: "" }));
@@ -3862,7 +3865,7 @@ export function PhoneApp() {
             onTldr={() => openKey && setTldr(openKey, !tldrOf(openKey))}
             onStopPlanning={() => { void stopPlanning(); }}
             runner={runner} runnerHostOffset={runnerHostOffset} onRunnerAction={onRunnerAction} onRunnerReview={reviewRunnerChanges}
-            runnerSheetOpen={runnerSheet} onRunnerSheet={setRunnerSheet} onRunnerInterval={updateRunnerInterval}
+            runnerSheetOpen={runnerSheet} onRunnerSheet={setRunnerSheetOpen} onRunnerInterval={updateRunnerInterval}
             runnerSetup={runnerMode&&!runnerUnfinished?<RunnerStartBar kind={runnerMode} objective={draftFor(openKey ?? openId).text} intervalSeconds={runnerInterval} onInterval={setRunnerInterval} onCancel={()=>{setRunnerMode(null);}} onStart={startRunner}/>:null}
 
             onRetry={() => phoneHost(openLink.id)?.connection.retryNow()}

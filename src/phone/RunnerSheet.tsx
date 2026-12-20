@@ -22,6 +22,16 @@ export function runnerStatusPill(snapshot: RunnerSnapshot | null): string | null
   return snapshot.phase === 'paused' ? 'Paused' : 'Working';
 }
 
+const DISMISS_SWIPE_PX = 64;
+
+export function sheetDragOffset(startY: number, currentY: number): number {
+  return Math.max(0, currentY - startY);
+}
+
+export function sheetDragDismissed(startY: number, endY: number): boolean {
+  return endY - startY >= DISMISS_SWIPE_PX;
+}
+
 export interface RunnerSheetProps {
   snapshot: RunnerSnapshot;
   hostNowOffsetMs: number;
@@ -38,7 +48,8 @@ export interface RunnerSheetProps {
  * happens here, and the pill composer below it never changes shape.
  */
 export function RunnerSheet({ snapshot, hostNowOffsetMs, onAction, onReviewChanges, onClose, onUpdateInterval, nameOf = (id) => id }: RunnerSheetProps) {
-  const [drag, setDrag] = useState<number | null>(null);
+  const dragStart = useRef<number | null>(null);
+  const [dragOffset, setDragOffset] = useState<number | null>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -70,21 +81,31 @@ export function RunnerSheet({ snapshot, hostNowOffsetMs, onAction, onReviewChang
     return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose]);
 
-  const endDrag = (event: ReactPointerEvent<HTMLElement>) => {
-    if (drag === null) return;
-    const moved = event.clientY - drag;
-    setDrag(null);
-    if (moved >= 64) onClose();
-  };
   const startDrag = (event: ReactPointerEvent<HTMLElement>) => {
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setDrag(event.clientY);
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    dragStart.current = event.clientY;
+    setDragOffset(0);
+  };
+  const moveDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    if (dragStart.current === null) return;
+    setDragOffset(sheetDragOffset(dragStart.current, event.clientY));
+  };
+  const cancelDrag = () => {
+    dragStart.current = null;
+    setDragOffset(null);
+  };
+  const endDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    if (dragStart.current === null) return;
+    const startY = dragStart.current;
+    dragStart.current = null;
+    setDragOffset(null);
+    if (sheetDragDismissed(startY, event.clientY)) onClose();
   };
 
   return <div className="rs-backdrop" onClick={onClose}>
     <div ref={sheetRef} className={`rs-sheet${needsYou ? ' needs-you' : ''}`} role="dialog" aria-modal="true" aria-labelledby={titleId}
-      style={drag !== null ? { transform: `translateY(${Math.max(0, drag - 40)}px)` } : undefined} onClick={(event) => event.stopPropagation()}>
-      <div className="rs-grip" aria-hidden="true" onPointerDown={startDrag} onPointerMove={(event) => { if (drag !== null) setDrag(event.clientY); }} onPointerUp={endDrag} onPointerCancel={() => setDrag(null)}><span /></div>
+      style={dragOffset !== null ? { transform: `translateY(${dragOffset}px)` } : undefined} onClick={(event) => event.stopPropagation()}>
+      <div className="rs-grip" aria-hidden="true" onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={cancelDrag}><span /></div>
       <header className="rs-head">
         <p className="rs-kind" id={titleId}>
           <span className={`rs-dot ${needsYou ? 'needs' : terminal ? 'done' : snapshot.phase === 'paused' ? 'paused' : 'running'}`} aria-hidden="true">●</span>

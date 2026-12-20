@@ -6,7 +6,7 @@ import { register } from "node:module";
 register(new URL("./helpers/tsx-loader.mjs", import.meta.url), { parentURL: import.meta.url });
 const React = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
-const { RunnerSheet, runnerIsTerminal, runnerStatusPill } = await import("../src/phone/RunnerSheet.tsx");
+const { RunnerSheet, runnerIsTerminal, runnerStatusPill, sheetDragOffset, sheetDragDismissed } = await import("../src/phone/RunnerSheet.tsx");
 const { RunnerStartBar } = await import("../src/runner/RunnerStartBar.tsx");
 const { parseIntervalSeconds } = await import("../src/runner/types.ts");
 
@@ -160,4 +160,38 @@ test("a finished run offers review and dismiss instead of pause", () => {
 test("the + panel still starts a goal or a loop", () => {
   assert.match(composerPanel, /onRunner\?\.\(kind\)/);
   assert.match(composerPanel, /'goal','loop'/);
+});
+
+// ---- review regressions -----------------------------------------------------------------------
+test("ordinary Send never starts an armed runner mode", () => {
+  const sendBody = phone.slice(phone.indexOf("async function send() {"), phone.indexOf("/** Answer the question on the form"));
+  assert.match(sendBody, /if \('command' in parsed\) \{/);
+  assert.doesNotMatch(sendBody, /'command' in parsed \|\| runnerMode/);
+  assert.doesNotMatch(sendBody, /runnerMode!/);
+  assert.match(phone, /onStart=\{startRunner\}/);
+});
+
+test("clear confirmation is scoped to the runner id and cleared on close or thread switch", () => {
+  assert.match(phone, /const runnerClear=useRef<string\|null>\(null\);/);
+  assert.match(phone, /useEffect\(\(\)=>\{runnerClear\.current=null;setRunnerMode\(null\);setRunnerDiff\(null\);setRunnerSheet\(false\);\},\[openPane\?\.id\]\);/);
+  assert.match(phone, /const setRunnerSheetOpen=\(open:boolean\)=>\{if\(!open\)runnerClear\.current=null;setRunnerSheet\(open\);\};/);
+  assert.match(phone, /onRunnerSheet=\{setRunnerSheetOpen\}/);
+  assert.match(phone, /const clear=action==='end'&&runnerClear\.current===runner\.id;/);
+  assert.match(phone, /if\(result\.confirmEnd\)\{runnerClear\.current=result\.snapshot\?\.id/);
+});
+
+test("swipe-to-dismiss tracks displacement from the starting pointer position", () => {
+  const sheetSource = readFileSync(new URL("../src/phone/RunnerSheet.tsx", import.meta.url), "utf8");
+  assert.match(sheetSource, /dragStart\.current = event\.clientY;/);
+  assert.match(sheetSource, /sheetDragOffset\(dragStart\.current, event\.clientY\)/);
+  assert.match(sheetSource, /sheetDragDismissed\(startY, event\.clientY\)/);
+  assert.match(sheetSource, /translateY\(\$\{dragOffset\}px\)/);
+  // Start at y=200: dragging down 30px translates 30px, not 230px or 0px.
+  assert.equal(sheetDragOffset(200, 230), 30);
+  // Dragging upward clamps at 0px.
+  assert.equal(sheetDragOffset(200, 160), 0);
+  // Small downward drag does not dismiss; 64px or more dismisses.
+  assert.equal(sheetDragDismissed(200, 263), false);
+  assert.equal(sheetDragDismissed(200, 264), true);
+  assert.equal(sheetDragDismissed(200, 320), true);
 });
