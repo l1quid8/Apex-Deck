@@ -65,14 +65,21 @@ export function checkAndroid({
   }
 
   if (device) {
-    const output = run(join(sdk, "platform-tools", "adb" + exe), ["devices"]);
+    const adb = join(sdk, "platform-tools", "adb" + exe);
+    const output = run(adb, ["devices"]);
     check("ADB", output !== null, "Install platform-tools and verify adb devices works.");
     if (output !== null) {
-      const states = output.split(/\r?\n/).map(line => line.match(/^\S+\s+(device|offline|unauthorized)\s*$/)?.[1]);
+      const states = output.split(/\r?\n/).map(line => {
+        const match = line.match(/^(\S+)\s+(device|offline|unauthorized|authorizing)\s*$/);
+        if (match?.[2] !== "device") return match?.[2];
+        const boot = run(adb, ["-s", match[1], "shell", "getprop", "sys.boot_completed"]);
+        return boot?.trim() === "1" ? "ready" : "pending";
+      });
       const count = state => states.filter(value => value === state).length;
-      const ready = count("device");
-      check(`Devices (ready ${ready}, unauthorized ${count("unauthorized")}, offline ${count("offline")})`,
-        ready > 0, "Start an emulator or connect a phone and approve USB debugging.");
+      const ready = count("ready");
+      const pending = count("pending") + count("authorizing");
+      check(`Devices (ready ${ready}, unauthorized ${count("unauthorized")}, offline ${count("offline")}, pending ${pending})`,
+        ready > 0, "Start an emulator or connect a phone, approve USB debugging and retry after Android finishes booting.");
     }
   }
   return { ok: checks.every(check => check.ok), checks };

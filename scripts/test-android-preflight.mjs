@@ -22,13 +22,25 @@ test("the base check needs neither a device nor the native toolchain", () => {
 });
 
 test("device checks count states without printing identifiers", () => {
-  const report = output => checkAndroid({
+  const report = (output, boot = "1\r\n") => checkAndroid({
     ...base, device: true,
-    run: file => file === join("sdk", "platform-tools", "adb.exe") ? output : base.run(file),
+    run(file, args) {
+      if (file !== join("sdk", "platform-tools", "adb.exe")) return base.run(file);
+      if (args[0] === "devices") return output;
+      assert.deepEqual(args, ["-s", "serial3", "shell", "getprop", "sys.boot_completed"]);
+      return boot;
+    },
   });
   const idle = "List of devices attached\r\nserial1\tunauthorized\r\nserial2\toffline\r\n";
   assert.equal(report(idle).ok, false);
-  const mixed = report(idle + "serial3\tdevice\r\n");
+  const devices = idle + "serial3\tdevice\r\nserial4\tauthorizing\r\n";
+  for (const boot of ["", "0\n", null]) {
+    const starting = report(devices, boot);
+    assert.equal(starting.ok, false);
+    assert.match(starting.checks.at(-1).name, /ready 0, unauthorized 1, offline 1, pending 2/);
+    assert.doesNotMatch(JSON.stringify(starting), /serial/);
+  }
+  const mixed = report(devices);
   assert.equal(mixed.ok, true);
   assert.match(mixed.checks.at(-1).name, /ready 1, unauthorized 1, offline 1/);
   assert.doesNotMatch(JSON.stringify(mixed), /serial/);
