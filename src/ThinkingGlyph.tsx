@@ -1,58 +1,51 @@
-// The moving particle shape that stands where the three pulsing dots used to sit.
-// It draws one shape for the turn it belongs to, chosen when the turn begins.
+// The working line and the settings preview share one motion lifecycle.
+import { useEffect, useRef } from "react";
+import { beginThinking, drawShape, fitCanvas, inkAt, suspendThinking, type ThinkingIndicator } from "./thinkingMotion";
 
-import { useEffect, useRef, useState } from "react";
-
-import { beginThinking, drawShape, endThinking, fitCanvas, inkAt, type ThinkingIndicator, type ThinkingShape } from "./thinkingMotion";
-
-const SIZE = 22;
-const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
-
-const reducedMotion = () =>
-  typeof window !== "undefined" && typeof window.matchMedia === "function"
-    ? window.matchMedia(REDUCED_MOTION_QUERY).matches
-    : false;
-
-/**
- * `runKey` is one turn. The shape is drawn once for it and kept until the turn
- * ends, so a re-render never swaps the picture mid-turn. Without preferences the
- * caller shows the plain dots instead.
- */
-export function ThinkingGlyph({ runKey, prefs, size = SIZE }: { runKey: string; prefs: ThinkingIndicator; size?: number }) {
+export function ThinkingGlyph({ runKey, prefs }: { runKey?: string; prefs: ThinkingIndicator }) {
   const canvas = useRef<HTMLCanvasElement | null>(null);
-  const [shape] = useState<ThinkingShape>(() => beginThinking(runKey, prefs));
-  const [reduced, setReduced] = useState(reducedMotion);
-
-  useEffect(() => () => endThinking(runKey), [runKey]);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const query = window.matchMedia(REDUCED_MOTION_QUERY);
-    const onChange = () => setReduced(query.matches);
-    query.addEventListener("change", onChange);
-    return () => query.removeEventListener("change", onChange);
-  }, []);
-
+  const { shape, random, hex, cycle } = prefs;
   useEffect(() => {
     const node = canvas.current;
     if (!node) return;
-    fitCanvas(node, size);
-    const paint = (seconds: number) => drawShape(node, shape, seconds, prefs.cycle ? inkAt(seconds) : prefs.hex);
-    if (reduced) {
-      paint(0);
-      return;
-    }
-    let frame = 0;
-    let stopped = false;
-    const start = performance.now();
+    // Settings previews the selected shape without drawing from the turn bag.
+    const preview = runKey === undefined;
+    const selected = preview ? shape : beginThinking(runKey, { shape, random });
+    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const paint = (seconds: number) =>
+      drawShape(node, selected, seconds, cycle ? inkAt(seconds) : hex, preview);
+    let frame: number | undefined;
+    let start = 0;
     const tick = (now: number) => {
-      if (stopped) return;
       paint((now - start) / 1000);
       frame = requestAnimationFrame(tick);
     };
-    frame = requestAnimationFrame(tick);
-    return () => { stopped = true; cancelAnimationFrame(frame); };
-  }, [shape, prefs.cycle, prefs.hex, size, reduced]);
+    const syncMotion = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = undefined;
+      start = performance.now();
+      paint(0);
+      if (!motion?.matches) frame = requestAnimationFrame(tick);
+    };
+    let size = node.getBoundingClientRect().width;
+    fitCanvas(node, size);
+    const observer = new ResizeObserver(([entry]) => {
+      const width = entry.contentRect.width;
+      if (!width || width === size) return;
+      size = width;
+      fitCanvas(node, size);
+      paint(motion?.matches ? 0 : (performance.now() - start) / 1000);
+    });
+    observer.observe(node);
+    syncMotion();
+    motion?.addEventListener("change", syncMotion);
+    return () => {
+      observer.disconnect();
+      motion?.removeEventListener("change", syncMotion);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      if (!preview) suspendThinking(runKey);
+    };
+  }, [runKey, shape, random, hex, cycle]);
 
-  return <canvas ref={canvas} className="thinking-glyph" style={{ width: size, height: size }} aria-hidden="true" />;
+  return <canvas ref={canvas} className={runKey === undefined ? undefined : "thinking-glyph"} aria-hidden="true" />;
 }

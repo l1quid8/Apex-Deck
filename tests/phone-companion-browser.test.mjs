@@ -14,17 +14,21 @@ import { runElectronScenario } from './helpers/electron-test.mjs';
  * (900px), long status words ellipsize, and the time, chevron and Stop never
  * get squeezed out.
  */
-test('phone working-line companion scales to its wording on mobile and desktop widths', { timeout: 180000 }, async () => {
+test('working lines scale and retain turn shapes, with live motion and hex settings', { timeout: 180000 }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'apex-phone-companion-'));
   const fixture = `<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0"><div id="root"></div>
     <script type="module">
     import React from 'react';
     import { createRoot } from 'react-dom/client';
     import '/src/styles.css';
-    import '/src/phone/phone.css';
+    import '/src/appearance-settings.css';
     import '/src/thinkingGlyph.css';
+    import '/src/phone/phone.css';
+    import '/src/phone/phone-themes.css';
+    import { ThinkingIndicatorControls } from '/src/ThinkingIndicatorControls.tsx';
+    import { ParticleActivity } from '/src/ParticleActivity.tsx';
     import { PhoneWorkingTurn } from '/src/phone/PhoneWorkingTurn.tsx';
-    import { DEFAULT_THINKING_INDICATOR } from '/src/thinkingMotion.ts';
+    import { DEFAULT_THINKING_INDICATOR, thinkingShapeFor } from '/src/thinkingMotion.ts';
     import { LiveActivityCompanion } from '/src/LiveActivityCompanion.tsx';
 
     const WIDTHS = [320, 360, 390, 430, 900];
@@ -68,7 +72,32 @@ test('phone working-line companion scales to its wording on mobile and desktop w
     }
 
     window.__LONG = LONG;
-    createRoot(document.getElementById('root')).render(React.createElement(Harness));
+    const root = createRoot(document.getElementById('root'));
+    root.render(React.createElement(Harness));
+
+    function Indicators() {
+      const [prefs, onChange] = React.useState(DEFAULT_THINKING_INDICATOR);
+      const [mode, setMode] = React.useState('full');
+      window.setMode = setMode;
+      const random = { ...prefs, random: true };
+      return React.createElement(React.Fragment, null,
+        React.createElement('div', { className: 'ph-app ph-appearance', style: {width: 320, height: 'auto'} },
+          React.createElement(PhoneWorkingTurn, { name: 'Null', doing: 'Working', runKey: 'phone',
+            companion: mode, thinkingIndicator: random, open: false, progressId: 'p', onToggle() {} }),
+          React.createElement('div', { className: 'appearance-settings' },
+            React.createElement(ThinkingIndicatorControls, { value: prefs, onChange, phone: true }))),
+        React.createElement('div', { className: 'working-line working-line-companion' },
+          mode === 'full' && React.createElement(ParticleActivity, { prefs: random, runKey: 'desk', status: 'Working' })));
+    }
+    window.showIndicators = () => root.render(React.createElement(Indicators));
+    window.shapes = () => ['phone', 'desk'].map(thinkingShapeFor);
+    window.paints = { preview: 0, line: 0 };
+    const clear = CanvasRenderingContext2D.prototype.clearRect;
+    CanvasRenderingContext2D.prototype.clearRect = function(...args) {
+      if (this.canvas.closest('.thinking-preview')) window.paints.preview++;
+      if (this.canvas.matches('.thinking-glyph')) window.paints.line++;
+      return clear.apply(this, args);
+    };
     </script></body></html>`;
 
   const server = await createServer({
@@ -201,6 +230,67 @@ test('phone working-line companion scales to its wording on mobile and desktop w
               assert.ok(geometry.long.phraseScrollWidth > geometry.long.phraseClientWidth, 'width ' + width + ': long status ellipsizes instead of wrapping');
             }
           }
+          const frame = () => run(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))));
+          await run(() => window.showIndicators());
+          await frame();
+          const initial = await run(() => window.shapes());
+          assert.ok(initial.every(Boolean));
+          assert.notEqual(initial[0], initial[1]);
+          await run(() => window.setMode('waiting'));
+          await frame();
+          assert.equal(await run(() => document.querySelectorAll('.thinking-glyph').length), 0);
+          await run(() => window.setMode('full'));
+          await frame();
+          assert.deepEqual(await run(() => window.shapes()), initial, 'same run after a priority status');
+
+          await run(() => document.querySelectorAll('.lc').forEach(line => line.style.fontSize = '20px'));
+          await frame();
+          const sizes = await run(() => Array.from(document.querySelectorAll('.thinking-glyph'), glyph => [
+            glyph.getBoundingClientRect().width, glyph.width, Math.round(34 * Math.min(3, Math.max(1, Math.round(devicePixelRatio)))),
+          ]));
+          assert.equal(sizes.length, 2);
+          for (const [width, pixels, expected] of sizes) {
+            assert.equal(width, 34, '1.7em at 20px');
+            assert.equal(pixels, expected, 'the buffer follows resized type');
+          }
+          const preview = await run(() => {
+            const box = document.querySelector('.thinking-preview-frame');
+            const settings = document.querySelector('.appearance-settings');
+            return [box.offsetWidth, getComputedStyle(box).borderTopWidth, box.querySelector('canvas').offsetWidth,
+              document.querySelectorAll('.thinking-tile').length, document.querySelector('.thinking-tile canvas').offsetWidth,
+              settings.scrollWidth <= settings.clientWidth];
+          });
+          assert.deepEqual(preview, [56, '1px', 56, 8, 44, true], 'styled phone preview and tiles at 320px');
+
+          const dbg = win.webContents.debugger;
+          dbg.attach('1.3');
+          const motion = async (value) => {
+            await dbg.sendCommand('Emulation.setEmulatedMedia', {features: [{name: 'prefers-reduced-motion', value}]});
+            await frame();
+          };
+          await motion('reduce');
+          const still = await run(() => window.paints);
+          await frame();
+          assert.deepEqual(await run(() => window.paints), still, 'both canvases stop while settings stays open');
+          await motion('no-preference');
+          const resumed = await run(() => window.paints);
+          await frame();
+          const moving = await run(() => window.paints);
+          assert.ok(moving.preview > resumed.preview && moving.line > resumed.line, 'both restart');
+          const enterHex = async text => {
+            await run(() => document.querySelector('.appearance-color-inputs input[type=text]').select());
+            await dbg.sendCommand('Input.insertText', {text});
+            await frame();
+            await run(() => document.activeElement.blur());
+            await frame();
+            return run(() => {
+              const input = document.querySelector('.appearance-color-inputs input[type=text]');
+              return [input.value, input.getAttribute('aria-invalid'), document.querySelector('input[type=color]').value];
+            });
+          };
+          assert.deepEqual(await enterHex('  #abcdEF  '), ['#ABCDEF', 'false', '#abcdef']);
+          assert.deepEqual(await enterHex('#1234567'), ['#1234567', 'true', '#abcdef']);
+          dbg.detach();
           console.log('phone companion geometry: 320/360/390/430/900px all passed');
         } catch (error) {
           console.error(error);

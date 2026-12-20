@@ -4020,12 +4020,10 @@ export function PhoneApp() {
               {chipSaveError && <p className="ph-banner" role="alert">This chip style is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
               <ChipStylePicker value={chipStyle} onChange={changeChipStyle} />
             </section>
-            <section className="appearance-section ph-chip-preview" aria-labelledby="phone-thinking-heading">
-              <h3 id="phone-thinking-heading">Thinking indicator</h3>
-              <p>The shape and color beside a working agent. Saved on this phone.</p>
+            <div className="appearance-settings">
               {thinkingSaveError && <p className="ph-banner" role="alert">This indicator is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
-              <ThinkingIndicatorControls value={thinkingIndicator} onChange={changeThinkingIndicator} />
-            </section>
+              <ThinkingIndicatorControls phone value={thinkingIndicator} onChange={changeThinkingIndicator} />
+            </div>
           </main>
         ) : tab === "machines" ? (
           <Machines

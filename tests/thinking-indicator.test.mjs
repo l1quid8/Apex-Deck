@@ -21,6 +21,8 @@ const {
   createShapeBag,
   drawShape,
   endThinking,
+  suspendThinking,
+  thinkingShapeFor,
   fitCanvas,
   geometry,
   inkAt,
@@ -118,6 +120,27 @@ test("a turn keeps the shape it was given, and random draws once per turn", () =
   assert.notEqual(second, first);
   endThinking("run-a");
   assert.equal(beginThinking("run-a", random) === first, false);
+  clearThinking();
+});
+
+test("shared and remounted views keep one shape, while detached history stays bounded", () => {
+  clearThinking();
+  const random = { ...DEFAULT_THINKING_INDICATOR, random: true };
+  const first = beginThinking("pinned", random);
+  assert.equal(beginThinking("pinned", random), first);
+  suspendThinking("pinned");
+  const second = beginThinking("detached", random);
+  suspendThinking("detached");
+  assert.equal(beginThinking("detached", random), second);
+  suspendThinking("detached");
+  for (let i = 0; i < 300; i++) {
+    beginThinking(String(i), random);
+    suspendThinking(String(i));
+  }
+  assert.equal(thinkingShapeFor("pinned"), first);
+  assert.equal(thinkingShapeFor("detached"), undefined);
+  endThinking("299");
+  assert.equal(thinkingShapeFor("299"), undefined);
   clearThinking();
 });
 
@@ -243,11 +266,12 @@ test("the backing buffer follows the pixel ratio, capped at 3", () => {
 
 // ---- The glyph in a working line ----
 
-test("the glyph is a hidden canvas sized from the saved preference", () => {
+test("the decorative canvas leaves its size to CSS and allocates nothing during render", () => {
   const html = renderToStaticMarkup(React.createElement(ThinkingGlyph, { runKey: "k", prefs: DEFAULT_THINKING_INDICATOR }));
   assert.match(html, /class="thinking-glyph"/);
   assert.match(html, /aria-hidden="true"/);
-  assert.match(html, /width:22px/);
+  assert.doesNotMatch(html, /style=|width=|height=/);
+  assert.equal(thinkingShapeFor("k"), undefined);
   clearThinking();
 });
 
