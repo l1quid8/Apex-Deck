@@ -191,7 +191,11 @@ final class Input {
   private func pause(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
   private func postGlobal(_ event: CGEvent?) throws {
     guard let event = event else { throw Refusal("event_creation_failed") }
+    #if APEX_DRIVER_PRACTICE
+    throw Refusal("not_allowed")
+    #else
     event.post(tap: .cghidEventTap)
+    #endif
   }
   private func postBackground(_ event: CGEvent?, pid: pid_t, attachAuth: Bool) throws {
     guard let event = event else { throw Refusal("event_creation_failed") }
@@ -249,7 +253,10 @@ final class Input {
     return event
   }
 
-  func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode) throws {
+  /// `beforePost` (ApexDriver Live) runs after the window is prepared and immediately before the first event, and
+  /// with the real pointer again right before every press; it throws to send nothing more.
+  func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode,
+    beforePost: () throws -> Void = {}) throws {
     guard let (down, up, mouse, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int64) = [
       "left": (.leftMouseDown, .leftMouseUp, .left, 0),
       "right": (.rightMouseDown, .rightMouseUp, .right, 1),
@@ -261,6 +268,7 @@ final class Input {
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Click", action: .point)
     latch.beginAction(id)
     defer { latch.endAction(id) }
+    try beforePost()
     if mode == .background {
       let pid = target.app.processIdentifier
       let gestureID = SkyLight.nextGestureID()
@@ -295,19 +303,43 @@ final class Input {
       }
       return
     }
-    try postGlobal(mouseEvent(.mouseMoved, point, .left))
-    trace?.mark(.move)
+    try Self.pointerClick(count: count,
+      move: {
+        try postGlobal(mouseEvent(.mouseMoved, point, .left))
+        trace?.mark(.move)
+      },
+      beforePress: {
+        try latch.check(id)
+        try beforePost()
+      },
+      press: { i in
+        let d = mouseEvent(down, point, mouse)
+        d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+        try postGlobal(d)
+        trace?.mark(.pointerDown, n: i)
+      },
+      release: { i in
+        let u = mouseEvent(up, point, mouse)
+        u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+        try postGlobal(u)
+        trace?.mark(.pointerUp, n: i)
+      },
+      pause: pause)
+  }
+
+  /// The real-pointer half of `click`: move, let the pointer settle, then press and release `count` times.
+  /// `beforePress` runs right before every press, after the pause in front of it: a global press goes to whatever
+  /// is under the pointer, and another app coming forward in those 20 ms would take the click (review of 86083a27).
+  /// Nothing runs between a press and its release, so a button is never left held down.
+  static func pointerClick(count: Int, move: () throws -> Void, beforePress: () throws -> Void,
+    press: (Int) throws -> Void, release: (Int) throws -> Void, pause: (Double) -> Void) throws {
+    try move()
     pause(0.02)
     for i in 1...count {
-      try latch.check(id)
-      let d = mouseEvent(down, point, mouse), u = mouseEvent(up, point, mouse)
-      d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-      u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-      try postGlobal(d)
-      trace?.mark(.pointerDown, n: i)
+      try beforePress()
+      try press(i)
       pause(0.03)
-      try postGlobal(u)
-      trace?.mark(.pointerUp, n: i)
+      try release(i)
       if i < count { pause(0.06) }
     }
   }
@@ -364,13 +396,17 @@ final class Input {
     try postGlobal(mouseEvent(.leftMouseUp, to, .left))
   }
 
-  func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String, mode: DeliveryMode) throws {
+  /// `beforePost` (ApexDriver Live) runs immediately before the pointer move and before every wheel event; it throws
+  /// to send nothing more.
+  func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String, mode: DeliveryMode,
+    beforePost: () throws -> Void = {}) throws {
     try InputRequest.scroll(direction: direction, amount: amount)
     try validPoint(point, target)
     try prepare(target, id: id, points: [point], mode: mode)
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Scroll", action: .scroll)
     latch.beginAction(id)
     defer { latch.endAction(id) }
+    try beforePost()
     var dy: Int32 = 0, dx: Int32 = 0
     switch direction {
     case "up": dy = 3
@@ -389,6 +425,7 @@ final class Input {
       }
       for _ in 0..<amount {
         try latch.check(id)
+        try beforePost()
         guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
           throw Refusal("event_creation_failed")
         }
@@ -403,6 +440,7 @@ final class Input {
     pause(0.02)
     for _ in 0..<amount {
       try latch.check(id)
+      try beforePost()
       try postGlobal(CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
       pause(0.015)
     }
@@ -536,7 +574,9 @@ final class Input {
     }, wait: events.wait)
   }
 
-  func type(_ rawText: String, target: WindowTarget, id: String, mode: DeliveryMode) throws {
+  /// `beforePost` (ApexDriver Live) runs immediately before every key event pair; it throws to stop typing.
+  func type(_ rawText: String, target: WindowTarget, id: String, mode: DeliveryMode,
+    beforePost: () throws -> Void = {}) throws {
     // Treat CRLF and lone CR as one Return each.
     let text = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     try InputRequest.type(text)
@@ -551,6 +591,7 @@ final class Input {
     func flush() throws {
       guard !chunk.isEmpty else { return }
       try latch.check(id)
+      try beforePost()
       guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
         let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
       else { throw Refusal("event_creation_failed") }
@@ -573,6 +614,7 @@ final class Input {
       if unit == 10 || unit == 9 {
         try flush()
         try latch.check(id)
+        try beforePost()
         try press(code: unit == 10 ? 36 : 48, pid: pid, mode: mode)
         pause(0.008)
         continue
@@ -587,11 +629,12 @@ final class Input {
     try flush()
   }
 
-  func key(_ name: String, target: WindowTarget, id: String, mode: DeliveryMode) throws {
+  func key(_ name: String, target: WindowTarget, id: String, mode: DeliveryMode, beforePost: () throws -> Void = {}) throws {
     let (code, flags) = try InputRequest.key(name)
     try prepare(target, id: id, mode: mode)
     latch.beginAction(id)
     defer { latch.endAction(id) }
+    try beforePost()
     try press(code: code, flags: CGEventFlags(rawValue: flags), pid: target.app.processIdentifier, mode: mode)
   }
 
@@ -599,6 +642,14 @@ final class Input {
   /// Live replace_field only (foreground). Posts one Unicode key event pair with the real keyboard;
   /// callers keep `units` ≤ 16 UTF-16 units. Additive: no existing signature or behaviour changed.
   func postForegroundText(_ units: [UInt16]) throws {
+    try postTextPair(units) { try postGlobal($0) }
+  }
+  #if APEX_DRIVER_PRACTICE
+  func postPracticeText(_ units: [UInt16], pid: pid_t) throws {
+    try postTextPair(units) { try postBackground($0, pid: pid, attachAuth: true) }
+  }
+  #endif
+  private func postTextPair(_ units: [UInt16], post: (CGEvent) throws -> Void) throws {
     guard !units.isEmpty, units.count <= 16,
       let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
@@ -606,8 +657,8 @@ final class Input {
     down.flags = []; up.flags = []
     down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
     up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-    try postGlobal(down)
-    try postGlobal(up)
+    try post(down)
+    try post(up)
   }
   #endif
 }

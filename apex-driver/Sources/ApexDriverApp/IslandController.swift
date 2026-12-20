@@ -34,6 +34,7 @@ final class IslandController {
     private(set) var selectedAgentID: String?
     private(set) var finish: IslandFinish
     private(set) var qualifyingTargetID: String?
+    private(set) var lastModelTest: ModelTestResult?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private(set) lazy var voice = VoiceCoordinator(
         engine: voiceEngine,
@@ -113,7 +114,7 @@ final class IslandController {
     func qualifyTarget(_ targetID: String) {
         let trimmed = targetID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, qualifyingTargetID == nil else { return }
-        let priorAgentID = qualifyTargets.first(where: { $0.id == trimmed })?.agentID
+        let target = qualifyTargets.first(where: { $0.id == trimmed })
         let prefixAgentID = trimmed.hasPrefix("agent:") ? String(trimmed.dropFirst("agent:".count)) : nil
         qualifyingTargetID = trimmed
         refresh()
@@ -122,8 +123,9 @@ final class IslandController {
                 qualifyingTargetID = nil
                 refresh()
             }
+            let outcome: QualifyOutcome
             do {
-                let outcome = try await runQualify(trimmed)
+                outcome = try await runQualify(trimmed)
                 if let settings = try? await fetchDriverSettings() {
                     adopt(settings)
                 }
@@ -134,7 +136,7 @@ final class IslandController {
                                 chooseProfile(pid)
                             }
                             let candidateID = qualifyTargets.first(where: { $0.id == trimmed })?.agentID
-                                ?? priorAgentID
+                                ?? target?.agentID
                                 ?? prefixAgentID
                             if let candidateID,
                                let agent = agents.first(where: {
@@ -149,19 +151,15 @@ final class IslandController {
                             }
                         }
                     }
-                    switch outcome.level {
-                    case "supervised":
-                        model.showNotice("Model ready for supervised clicks.", kind: .status)
-                    case "preview":
-                        model.showNotice("Model ready for pointing only.", kind: .status)
-                    default:
-                        model.showNotice("Model didn’t pass the safety check.", kind: .status)
-                    }
-                } else {
-                    model.showNotice("Couldn’t test model. Check API key and Deck.", kind: .warn)
                 }
             } catch {
-                model.showNotice("Couldn’t test model. Check API key and Deck.", kind: .warn)
+                outcome = QualifyOutcome(ok: false)
+            }
+            let result = ModelTestResult(name: target?.name ?? "Model", outcome: outcome)
+            lastModelTest = result
+            // A background test must never replace an active cue, dial or draft.
+            if model.phase == .idle || model.phase == .ended {
+                model.showNotice(result.notice.words, kind: result.notice.kind)
             }
         }
     }
@@ -207,6 +205,7 @@ final class IslandController {
             do {
                 try await RuntimeSession.setCapability(name, on: on, connections: connections)
                 capabilities[name] = on
+                if (name == "decide" || name == "supervised"), !on { capabilities["autopilot"] = false }
                 if name == "decide", !on { capabilities["supervised"] = false }
             } catch InstalledRuntime.Failure.saveFailed {
                 model.showNotice("Couldn’t save. Check Apex Deck.")
@@ -252,7 +251,7 @@ final class IslandController {
         qualifyTargets = settings.qualifyTargets
         // The host is the authority; the mirror follows what it says.
         if let caps = settings.capabilities {
-            capabilities = ["decide": caps.decide, "supervised": caps.supervised,
+            capabilities = ["decide": caps.decide, "supervised": caps.supervised, "autopilot": caps.autopilot,
                             "voice_local": caps.voiceLocal, "voice_cloud": caps.voiceCloud]
         } else {
             capabilities = [:]
@@ -281,7 +280,11 @@ final class IslandController {
     var muted: Bool { model.muted }
     var paused: Bool { model.phase == .paused }
     var audioLabel: String { model.audioLabel }
+    #if APEX_DRIVER_PRACTICE
+    var target: String { "Dev" }
+    #else
     var target: String { model.target ?? "Preview" }
+    #endif
     var isLive: Bool { model.isLive }
 
     func observe(_ handler: @escaping () -> Void) { changed = handler }
@@ -306,16 +309,31 @@ final class IslandController {
 
     /// A host event (C3). Order is preserved by the main actor hop.
     func handle(_ event: RuntimeEvent) {
+        #if APEX_DRIVER_PRACTICE
+        switch event {
+        case .phase(let phase): NSLog("[Driver Dev] phase %@", String(describing: phase))
+        case .shelf(let message): NSLog("[Driver Dev] shelf %@", String(describing: message.kind))
+        case .confirm: NSLog("[Driver Dev] cue")
+        case .confirmCleared(_, let outcome): NSLog("[Driver Dev] cue %@", String(describing: outcome))
+        case .takeover(let reason): NSLog("[Driver Dev] takeover %@", String(describing: reason))
+        case .ended(let reason): NSLog("[Driver Dev] ended %@", String(describing: reason))
+        }
+        #endif
+        let wasTyping = model.canBecomeKey
         switch event {
         case .phase(let phase): model.driverPhase(phase)
         case .shelf(let message): model.hostShelf(message)
         case .confirm(let id, let message): model.confirmRequested(actionID: id, message: message)
         case .confirmCleared(let id, let outcome): model.confirmCleared(actionID: id, outcome: outcome)
-        case .takeover(let reason): model.tookOver(reason); voice.tookOver()
+        case .takeover(let reason):
+            speechGeneration &+= 1
+            model.tookOver(reason)
+            voice.tookOver()
         case .ended(let reason):
             release()
             model.hostEnded(reason)
         }
+        if wasTyping && !model.canBecomeKey { voice.textEnded() }
         refresh()
     }
 
@@ -356,6 +374,9 @@ final class IslandController {
 
     @ObservationIgnored private var lastRects: [[Int]] = []
     @ObservationIgnored private var auxiliaryChain: Task<Void, Never>?
+    // The audio gate drops future transcripts. Also invalidate speech still
+    // waiting behind another command, even if typing has since been dismissed.
+    @ObservationIgnored private var speechGeneration: UInt64 = 0
 
     private func auxiliary(_ command: RuntimeSession.Command) {
         guard let runtime else { return }
@@ -373,9 +394,22 @@ final class IslandController {
         }
         let id = attempt
         let previous = auxiliaryChain
+        let generation = speechGeneration
         auxiliaryChain = Task { [weak self] in
             await previous?.value
+            switch command {
+            case .onset, .goal:
+                guard let self, self.attempt == id, generation == self.speechGeneration,
+                      !self.model.muted, !self.model.canBecomeKey else { return }
+            default: break
+            }
             do { try await runtime.perform(command) }
+            catch is RuntimeSession.DialRefused {
+                guard let self, self.attempt == id, case let .dial(ref, view, _, _) = command,
+                      self.model.phase == .ready, self.shelf?.dials["\(view):\(ref)"] != nil else { return }
+                self.model.showNotice("I couldn’t verify that adjustment. Check the control and try again.")
+                self.refresh()
+            }
             catch {
                 guard let self, self.attempt == id else { return }
                 if case InstalledRuntime.Failure.invalidInput = error { return }
@@ -390,7 +424,10 @@ final class IslandController {
     /// told afterwards (and right after any command still in flight). Unmuting waits for the host.
     func toggleMute() {
         let muting = model.isLive && !model.muted
-        if muting { voice.setMuted(true) }
+        if muting {
+            speechGeneration &+= 1
+            voice.setMuted(true)
+        }
         if busy {
             if muting { deferredMute = true }
             return
@@ -398,15 +435,94 @@ final class IslandController {
         apply(model.toggleMute())
     }
     @ObservationIgnored private var deferredMute = false
-    func togglePause() { if !busy { apply(model.togglePause()) } }
-    func openText() {
+    func togglePause() {
         guard !busy else { return }
-        apply(model.openText())
-        if model.canBecomeKey { voice.textBegan() }
+        speechGeneration &+= 1
+        apply(model.togglePause())
     }
-    func updateDraft(_ value: String) { model.updateDraft(value) }
+    func openText() {
+        guard !busy, model.canOpenText else { return }
+        #if DEBUG
+        // An explicit tap on the Dev keyboard can bring back its practice
+        // window. Never reclaim focus on submission or replay a blocked draft.
+        pendingKeyboard?.cancel()
+        if let focusPractice, let front = practiceIsFront, !front() {
+            focusPractice()
+            // AppKit can finish activating the child after makeKeyAndOrderFront
+            // and take the keyboard back. Only open once activation has settled.
+            if !front() {
+                pendingKeyboard = Task { [weak self] in
+                    let deadline = ContinuousClock.now + .milliseconds(500)
+                    while !front(), ContinuousClock.now < deadline {
+                        do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
+                    }
+                    guard !Task.isCancelled, let self, !busy, model.canOpenText else { return }
+                    if front() {
+                        beginTyping()
+                    } else {
+                        model.showNotice("Click the practice window, then the keyboard.")
+                        refresh()
+                    }
+                }
+                return
+            }
+        }
+        #endif
+        beginTyping()
+    }
+    private func beginTyping() {
+        speechGeneration &+= 1
+        voice.textBegan()
+        apply(model.openText())
+    }
+    #if DEBUG
+    // Only the offline runtime sets these. A local plan can arm a cue before
+    // the key-up for the Return that sent the goal. Keep the editor until
+    // release, rather than exempting any input from the helper's takeover rule.
+    @ObservationIgnored var practiceIsFront: (() -> Bool)?
+    @ObservationIgnored var focusPractice: (() -> Void)?
+    @ObservationIgnored private var pendingKeyboard: Task<Void, Never>?
+    @ObservationIgnored var practiceReturnDown: (() -> Bool)?
+    @ObservationIgnored private var pendingSubmit: Task<Void, Never>?
+    #endif
+
+    func updateDraft(_ value: String) {
+        #if DEBUG
+        if draft != value { pendingSubmit?.cancel() }
+        #endif
+        model.updateDraft(value)
+    }
     func submitDraft() {
-        guard !busy else { return }
+        guard !busy, model.canSubmitDraft else { return }
+        #if DEBUG
+        pendingSubmit?.cancel()
+        if let down = practiceReturnDown, down() {
+            pendingSubmit = Task { [weak self] in
+                let deadline = ContinuousClock.now + .seconds(2)
+                while down() {
+                    guard ContinuousClock.now < deadline else { return }
+                    do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                self?.sendDraft()
+            }
+            return
+        }
+        #endif
+        sendDraft()
+    }
+
+    private func sendDraft() {
+        guard !busy, model.canSubmitDraft else { return }
+        #if DEBUG
+        if practiceIsFront?() == false {
+            voice.textEnded()
+            _ = model.dismissText()
+            model.showNotice("Draft saved · Reopen the keyboard.")
+            refresh()
+            return
+        }
+        #endif
         voice.textEnded()
         apply(model.submitDraft())
     }
@@ -495,6 +611,9 @@ final class IslandController {
     }
 
     private func fail(_ error: Error) {
+        #if APEX_DRIVER_PRACTICE
+        NSLog("[Driver Dev] Session failed in %@ (%@)", String(describing: model.phase), String(describing: error))
+        #endif
         let message: String
         switch error as? InstalledRuntime.Failure {
         case .disabled:
@@ -515,6 +634,9 @@ final class IslandController {
     /// by this Preview protocol. Only text entry consumes a local Escape.
     @discardableResult
     func escapePressed(at now: ContinuousClock.Instant = .now) -> Bool {
+        #if DEBUG
+        pendingKeyboard?.cancel()
+        #endif
         guard model.doubleEscapeStops else { return false }
         let typing = model.canBecomeKey
         if let lastEscape, now - lastEscape < .milliseconds(400) {
@@ -527,6 +649,15 @@ final class IslandController {
     }
 
     private func refresh() {
+        #if DEBUG
+        // A phase change (including takeover or Stop) supersedes activation.
+        pendingKeyboard?.cancel()
+        pendingKeyboard = nil
+        if !model.canBecomeKey {
+            pendingSubmit?.cancel()
+            pendingSubmit = nil
+        }
+        #endif
         retract?.cancel()
         changed?()
         guard let shelf, model.phase == .ready || model.phase == .ended || model.phase == .paused else { return }

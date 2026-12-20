@@ -4,16 +4,46 @@ import SpikeCore
 
 // MARK: - Backend seam (real implementation: LiveHelperBackend)
 
-/// Result of binding the target. `driver/target` is the ONLY place a target is chosen.
-struct LiveTargetInfo { let app: String; let windowTitle: String }
+/// Result of binding the target. `driver/target` is the ONLY place a target is chosen, once per goal.
+struct LiveTargetInfo {
+  let app: String; let windowTitle: String
+  var bundleID: String? = nil, pid: Int32? = nil
+}
+
+/// The page in the bound window, for the Host's own check after a browser handoff: its address's host name and
+/// whether the browser says it finished loading (nil: no page yet, or the browser doesn't say). Never a model's.
+struct LivePage: Equatable {
+  let host: String?
+  let loaded: Bool?
+  /// Meaningful only between reads in this binding. The address never leaves the helper.
+  var revision: UInt32? = nil
+}
+
+/// The app the person was in when they pressed Option+Space, as the Island saw it. The helper still
+/// checks it against the live window list and its own refusals; it never trusts it blindly.
+struct LiveTargetHint: Equatable {
+  let pid: Int32
+  let bundle: String
+  /// The CGWindowID of that app's front window at the moment of the press, when known.
+  let windowID: UInt32?
+}
 
 /// One effect the helper may deliver. Refs are scoped to a view.
 enum LiveAct: Equatable {
   case click(ref: String)
   case scroll(ref: String, direction: String, steps: Int)
   case replace(ref: String, text: String)
-  var ref: String {
-    switch self { case .click(let r), .scroll(let r, _, _), .replace(let r, _): return r }
+  /// Insert at the caret; `ref` (optional) is focused first.
+  case typeText(ref: String?, text: String)
+  /// A wire combo such as `cmd+t`, sent to the target app. No element involved.
+  case pressKey(keys: String)
+  /// The element this act names, if any. Keyboard acts may name none.
+  var ref: String? {
+    switch self {
+    case .click(let r), .scroll(let r, _, _), .replace(let r, _): return r
+    case .typeText(let r, _): return r
+    case .pressKey: return nil
+    }
   }
 }
 
@@ -25,11 +55,22 @@ struct LiveNotDelivered: Error { let code: String }
 /// must be cheap, lock-protected and free of AX/IO (they run on tap callbacks and the registry).
 protocol LiveBackend: AnyObject {
   func bindTarget() throws -> LiveTargetInfo
+  /// Binds the hinted app's window instead of whatever is in front. Called once per goal.
+  func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo
+  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome
+  /// Read-only: which installed app a spoken name means.
+  func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal>
+  /// Read-only: the bound window's page (`LivePage`).
+  func page() throws -> LivePage
   /// §3.2 projection as a JSON object.
-  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any]
+  /// `exempt`: the Island's rects (global top-left points); nothing under them is published.
+  func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any]
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
+  /// For acts that name no element (`press_key`, an untargeted `type_text`): the bound window is
+  /// still the one observed, in place and clear of the Island. Fails closed by default.
+  func revalidateWindow(view: UInt64, exempt: [CGRect]) throws
   /// Posts exactly one effect and verifies it. `guardOpen` must be called immediately before every
   /// posted input event and throws when the fence has closed. Returns ActionCheck's `changed`.
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool?
@@ -42,6 +83,11 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
+  func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
+  func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome { .refused }
+  func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { .failure(Refusal("app_not_found")) }
+  func page() throws -> LivePage { throw Refusal("not_allowed") }
   func abortDial() {}
   func close() {}
 }
@@ -49,7 +95,7 @@ extension LiveBackend {
 /// Fails closed. Only the default for a bare `DriverRegistry` (tests); `Server` installs the real backend.
 final class LiveUnwiredBackend: LiveBackend {
   func bindTarget() throws -> LiveTargetInfo { throw Refusal("target_unavailable") }
-  func observe(view: UInt64, detail: String, crop: [Int]?) throws -> [String: Any] { throw Refusal("target_unavailable") }
+  func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] { throw Refusal("target_unavailable") }
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
     throw LiveNotDelivered(code: "target_unavailable")
@@ -136,8 +182,6 @@ final class LiveSession: @unchecked Sendable {
   private var ended = false
   private var nextID = 2
   private var inFlight = false
-  /// A target was asked for once; a second `driver/target` ends the reservation either way.
-  private var targetAttempted = false
   /// The target is actually bound. Only true after `bindTarget()` succeeded, so a refused
   /// bind can never let a later fence, cue, observe or dial through.
   private var bound = false
@@ -156,6 +200,20 @@ final class LiveSession: @unchecked Sendable {
   private let ledger = LiveActionLedger()
   /// The one action ⌘↵ approved and no act has spent yet. Set only by the key capture.
   private var approvedAction: String?
+  /// Owner-enabled Autopilot: set only by a `driver/fence` open that says so, and cleared by everything that
+  /// clears `approvedAction` or closes the fence (takeover, onset, stop, cue change, act).
+  private var autopilotFence = false
+  // Navigation has a separate one-shot approval. It never authorizes driver/act,
+  // opens an input fence, changes the bound window or uses a model proposal.
+  private struct NavigationCue {
+    let id: String
+    let generation, intent: UInt64
+    let request: BrowserNavigation
+    let expires: TimeInterval
+    var approved = false
+  }
+  private var navigation: NavigationCue?
+  private var browserCue = false
   private var stopping = false
 
   init(session: String, backend: LiveBackend, capture: LiveCueCapturing, config: Config = Config(),
@@ -175,7 +233,7 @@ final class LiveSession: @unchecked Sendable {
 
   // MARK: Wire
 
-  static let ids = Set(["driver/target", "driver/observe", "driver/fence", "driver/cue", "driver/act", "driver/dial", "driver/stop"])
+  static let ids = Set(["driver/target", "driver/observe", "driver/fence", "driver/cue", "driver/act", "driver/dial", "driver/navigate", "driver/resolve_app", "driver/page", "driver/stop"])
   private static func isHex(_ s: String, _ n: Int) -> Bool {
     s.utf8.count == n && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
   }
@@ -245,7 +303,7 @@ final class LiveSession: @unchecked Sendable {
   /// Called by the registry from `endLocked`. Never blocks.
   func shutdown() {
     lock.lock()
-    ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1; approvedAction = nil
+    ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1; approvedAction = nil; autopilotFence = false
     lock.unlock()
     capture.stop()
     backend.abortDial()
@@ -254,9 +312,12 @@ final class LiveSession: @unchecked Sendable {
 
   private func run(_ method: String, _ p: [String: Any]) -> Reply {
     switch method {
-    case "driver/target": return target()
+    case "driver/target": return target(p)
     case "driver/observe": return observe(p)
     case "driver/cue": return cue(p)
+    case "driver/navigate": return navigate(p)
+    case "driver/resolve_app": return resolveApp(p)
+    case "driver/page": return page()
     case "driver/act": return act(p)
     case "driver/dial": return dial(p)
     default: return .end
@@ -265,17 +326,34 @@ final class LiveSession: @unchecked Sendable {
 
   // MARK: driver/target, observe
 
-  private func target() -> Reply {
+  /// Binds (or re-binds, once per goal). A re-bind drops the old binding first: nothing approved or fenced
+  /// for the previous window can reach the new one, and a refused bind leaves the session unbound.
+  private func target(_ p: [String: Any]) -> Reply {
+    var hint: LiveTargetHint?
+    if p["pid"] != nil || p["bundle_id"] != nil || p["window"] != nil {
+      guard let pid = Self.uint(p["pid"]), pid >= 1, pid <= UInt64(Int32.max), let bundle = p["bundle_id"] as? String,
+        !bundle.isEmpty, bundle.utf8.count <= 255 else { return .end }
+      var window: UInt32?
+      if let raw = p["window"] {
+        guard let w = Self.uint(raw), w <= UInt64(UInt32.max) else { return .end }
+        window = UInt32(w)
+      }
+      hint = LiveTargetHint(pid: Int32(pid), bundle: bundle, windowID: window)
+    }
     lock.lock()
-    if targetAttempted { lock.unlock(); return .end } // a second call ends the reservation
-    targetAttempted = true
+    bound = false; fenceOpen = false; approvedAction = nil; takeoverLatched = false
+    autopilotFence = false; navigation = nil; browserCue = false
     lock.unlock()
+    backend.abortDial()
     do {
-      let info = try backend.bindTarget()
+      let info = try backend.bindTarget(hint: hint)
       lock.lock()
       bound = !stopping
       lock.unlock()
-      return .ok(["app": info.app, "window_title": info.windowTitle, "bound": true])
+      var out: [String: Any] = ["app": info.app, "window_title": info.windowTitle, "bound": true]
+      if let id = info.bundleID { out["bundle_id"] = id }
+      if let pid = info.pid { out["pid"] = Int(pid) }
+      return .ok(out)
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("target_unavailable") }
   }
 
@@ -296,9 +374,10 @@ final class LiveSession: @unchecked Sendable {
     latestView = view
     // A fresh observation is how the host resumes after `continue`.
     takeoverLatched = false
+    let exempt = islandRects
     lock.unlock()
     do {
-      let projection = try backend.observe(view: view, detail: detail, crop: crop)
+      let projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine
       else { return .fail("too_large") }
       return .ok(projection)
@@ -324,16 +403,19 @@ final class LiveSession: @unchecked Sendable {
     lock.lock(); defer { lock.unlock() }
     if let rects { islandRects = rects }
     if rectsOnly { return .ok(["open": fenceOpen, "planning_generation": NSNumber(value: generation)]) }
+    // Any non-rect fence invalidates a prepared browser action.
+    navigation = nil
     if let intent { fenceIntent = intent }
     if gen >= generation { generation = gen }
     if !open {
-      fenceOpen = false
+      fenceOpen = false; autopilotFence = false
       // Onset closes the fence first: whatever was approved is void, and an open dial stops writing.
-      approvedAction = nil
+      approvedAction = nil; autopilotFence = false
       backend.abortDial()
     } else {
       // Open only for the current generation, never while a takeover/cue/stop is in force.
       fenceOpen = bound && gen == generation && !takeoverLatched && cueAction == nil && !stopping
+      autopilotFence = fenceOpen && (p["autopilot"] as? Bool) == true
     }
     return .ok(["open": fenceOpen, "planning_generation": NSNumber(value: generation)])
   }
@@ -346,8 +428,8 @@ final class LiveSession: @unchecked Sendable {
 
   /// Verbs `driver/act` accepts. point/inspect post nothing; the rest of the proposal verbs are
   /// host-side only (wait/ask/finish/stop never reach the helper).
-  private static let effectVerbs: Set<String> = ["click", "scroll", "replace_field"]
-  private static let actVerbs: Set<String> = ["click", "scroll", "replace_field", "point", "inspect"]
+  private static let effectVerbs: Set<String> = ["click", "scroll", "replace_field", "type_text", "press_key"]
+  private static let actVerbs: Set<String> = ["click", "scroll", "replace_field", "type_text", "press_key", "point", "inspect"]
 
   private func act(_ p: [String: Any]) -> Reply {
     guard let rawBinding = p["binding"] as? [String: Any], let rawProposal = p["proposal"] as? [String: Any],
@@ -364,20 +446,20 @@ final class LiveSession: @unchecked Sendable {
     // The strict §3.1 decoder (same documents as the host's), on exactly what the host forwarded.
     guard let proposalData = try? JSONSerialization.data(withJSONObject: rawProposal),
       let proposal = try? LiveProposal.decode(proposalData)
-    else { return fail("refused", verb == "replace_field" ? "bad_value" : "bad_proposal") }
+    else { return fail("refused", ["replace_field", "type_text"].contains(verb) ? "bad_value" : "bad_proposal") }
     guard proposal.view == view else { return fail("stale", "view_mismatch") }
     let text = value as? String
 
     // Atomic admission: all five binding fields, fence, cue, takeover, approval, ledger. Then `executing`.
     lock.lock()
-    guard !stopping, bound else { lock.unlock(); return fail("refused", "not_allowed") }
+    guard !stopping, bound, navigation == nil else { lock.unlock(); return fail("refused", "not_allowed") }
     // With an exact revision from the fence, the binding must match it. Without one the helper cannot
     // know it, so it is a monotonic high-water mark: an older revision is stale, a newer one raises it.
     let intentStale = binding.intentRevision < maxIntent
     maxIntent = max(maxIntent, binding.intentRevision)
     // One approval covers exactly one action; any effect attempt spends it, whatever the outcome.
-    let approved = approvedAction == id
-    if Self.effectVerbs.contains(verb) { approvedAction = nil }
+    let approved = approvedAction == id || (autopilotFence && fenceOpen && !takeoverLatched && cueAction == nil)
+    if Self.effectVerbs.contains(verb) { approvedAction = nil; autopilotFence = false }
     let state = LiveHelperState(session: session, generation: generation, intent: fenceIntent ?? (intentStale ? maxIntent : binding.intentRevision),
       latestView: latestView, fenceOpen: fenceOpen, takeover: takeoverLatched)
     if cueAction != nil { lock.unlock(); return fail("refused", "cue_pending") }
@@ -395,20 +477,20 @@ final class LiveSession: @unchecked Sendable {
       }
     case .noEffect:
       // point/inspect never post input; the fence still closes after the call.
-      _ = ledger.record(id); fenceOpen = false
+      _ = ledger.record(id); fenceOpen = false; autopilotFence = false
       lock.unlock()
       return receipt(id, view, "verified", 0, "no_input")
     case .allow(let allowed): effect = allowed
     }
     guard let effect else { lock.unlock(); return fail("refused", "bad_proposal") }
-    // Speech, model output and screen text cannot approve: only the key capture's ⌘↵ for THIS action.
+    // Speech, model output and screen text cannot approve: only the key capture's ⌘↵ for THIS action (or the owner's Autopilot fence).
     guard approved else { lock.unlock(); return fail("refused", "not_approved") }
     guard ledger.record(id) else { lock.unlock(); return fail("refused", "action_replayed") }
     executing = true
     let exempt = islandRects
     lock.unlock()
     defer {
-      lock.lock(); executing = false; fenceOpen = false; lock.unlock()
+      lock.lock(); executing = false; fenceOpen = false; autopilotFence = false; lock.unlock()
     }
 
     // Second, independent check of the typed text: the same rules as the SpikeApp ApexDriver struct.
@@ -419,8 +501,18 @@ final class LiveSession: @unchecked Sendable {
     case .replaceField(let ref, let typed):
       guard (try? ApexDriver(["snapshot": "live", "element": 1, "text": typed])) != nil else { return fail("refused", "bad_value") }
       act = .replace(ref: ref, text: typed)
+    case .typeText(let ref, let typed):
+      // Second, independent check; the multi-line rule applies to this verb only.
+      guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
+      act = .typeText(ref: ref, text: typed)
+    case .pressKey(let keys):
+      guard LiveKeys.isCombo(keys) else { return fail("refused", "bad_proposal") }
+      act = .pressKey(keys: keys)
     }
-    do { try backend.revalidate(view: view, ref: act.ref, exempt: exempt) } catch { return fail("stale", "revalidate_failed") }
+    do {
+      if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
+      else { try backend.revalidateWindow(view: view, exempt: exempt) }
+    } catch { return fail("stale", "revalidate_failed") }
     let pg = binding.planningGeneration
     let guardOpen: () throws -> Void = { [self] in
       lock.lock(); let open = fenceOpen && generation == pg && !takeoverLatched && !stopping; lock.unlock()
@@ -465,26 +557,119 @@ final class LiveSession: @unchecked Sendable {
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("not_allowed") }
   }
 
+  // MARK: driver/resolve_app
+
+  private func resolveApp(_ p: [String: Any]) -> Reply {
+    guard let name = p["name"] as? String, !name.isEmpty, name.utf8.count <= 64 else { return .end }
+    lock.lock()
+    let stopped = stopping
+    lock.unlock()
+    guard !stopped else { return .fail("not_allowed") }
+    switch backend.resolveApp(name) {
+    case .success(let app): return .ok(["app": LiveText.clean(app.name), "bundle_id": app.bundle])
+    case .failure(let refusal): return .fail(refusal.code)
+    }
+  }
+
+  // MARK: driver/page
+
+  /// Host-only browser checks. No path, query, fragment, page text or address hash on the wire.
+  private func page() -> Reply {
+    lock.lock()
+    let refused = !bound || stopping
+    lock.unlock()
+    guard !refused else { return .fail("not_allowed") }
+    do {
+      let page = try backend.page()
+      let host = page.host.map { $0.lowercased() }.flatMap(Self.hostName)
+      let revision = page.revision.flatMap { $0 > 0 && host != nil ? $0 : nil }
+      return .ok(["host": host ?? NSNull(), "loaded": page.loaded.map { $0 as Any } ?? NSNull(),
+        "revision": revision.map { $0 as Any } ?? NSNull()])
+    } catch let e as Refusal { return .fail(e.code) } catch { return .fail("not_allowed") }
+  }
+
+  /// A plain DNS host name (letters, digits, '-' and '.', at most 253), else nil.
+  static func hostName(_ s: String) -> String? {
+    guard !s.isEmpty, s.utf8.count <= 253,
+      s.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 }) else { return nil }
+    return s
+  }
+
+  // MARK: driver/navigate
+
+  private func navigate(_ p: [String: Any]) -> Reply {
+    lock.lock()
+    guard let nav = navigation, nav.approved, !stopping, !takeoverLatched, !fenceOpen,
+      !executing, cueAction == nil, nav.generation == generation, nav.intent == fenceIntent,
+      config.uptime() < nav.expires, p["action_id"] as? String == nav.id,
+      Self.uint(p["planning_generation"]) == generation, Self.uint(p["intent_revision"]) == nav.intent,
+      ledger.record(nav.id)
+    else { navigation = nil; lock.unlock(); return .fail("not_allowed") }
+    executing = true
+    lock.unlock()
+    defer { lock.lock(); navigation = nil; executing = false; lock.unlock() }
+    let outcome = backend.navigate(nav.request) { [self] in
+      lock.lock(); defer { lock.unlock() }
+      return navigation?.id == nav.id && generation == nav.generation && fenceIntent == nav.intent
+        && !takeoverLatched && !stopping && !fenceOpen && config.uptime() < nav.expires
+    }
+    switch outcome {
+    case .refused: return .fail("browser_unavailable")
+    case .uncertain: return .ok(["action_id": nav.id, "uncertain": true])
+    case .accepted(let frontmost):
+      return .ok(["action_id": nav.id, "accepted": true, "frontmost": frontmost])
+    }
+  }
+
   // MARK: driver/cue
+
+  /// `{browser, url}` for a website, or `{app_bundle}` to bring an installed app forward.
+  static func openRequest(_ fields: [String: Any]) -> BrowserNavigation? {
+    if let bundle = fields["app_bundle"] as? String {
+      guard fields["browser"] == nil, fields["url"] == nil else { return nil }
+      return BrowserNavigation(launch: bundle)
+    }
+    guard let browser = fields["browser"] as? String, let address = fields["url"] as? String else { return nil }
+    return BrowserNavigation(browser: browser, address: address)
+  }
 
   private func cue(_ p: [String: Any]) -> Reply {
     guard let id = p["action_id"] as? String, Self.isHex(id, 32), let pending = p["pending"] as? Bool else { return .end }
     lock.lock()
     guard !stopping else { lock.unlock(); return .fail("not_allowed") }
     if !pending {
+      navigation = nil
       let was = cueAction != nil
-      cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil
+      cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
       lock.unlock()
       if was { capture.stop() }
       return .ok(["pending": false])
     }
-    guard bound, !takeoverLatched, cueAction == nil else { lock.unlock(); return .fail("not_allowed") }
-    cueAction = id; cueSerial += 1; releasing = false; approvedAction = nil
+    guard !takeoverLatched, cueAction == nil, navigation == nil else { lock.unlock(); return .fail("not_allowed") }
+    if let raw = p["navigation"] {
+      guard !fenceOpen, !executing, !ledger.contains(id), let fields = raw as? [String: Any],
+        let request = Self.openRequest(fields),
+        Self.uint(fields["planning_generation"]) == generation, let intent = fenceIntent,
+        intent > 0, Self.uint(fields["intent_revision"]) == intent
+      else { lock.unlock(); return .fail("not_allowed") }
+      navigation = NavigationCue(id: id, generation: generation, intent: intent,
+        request: request, expires: config.uptime() + config.cueWindow)
+    } else if !bound { lock.unlock(); return .fail("not_allowed") }
+    // The same owner-controlled flag as driver/fence. Only the prepared
+    // destination is admitted. Ordinary input stays closed.
+    if navigation != nil, p["autopilot"] as? Bool == true {
+      navigation?.approved = true
+      approvedAction = nil; autopilotFence = false
+      lock.unlock()
+      return .ok(["pending": false, "prepared": true])
+    }
+    browserCue = navigation != nil
+    cueAction = id; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
     let serial = cueSerial
     lock.unlock()
     let started = capture.start { [weak self] key in self?.captured(key, serial: serial) }
     if !started {
-      lock.lock(); if cueSerial == serial { cueAction = nil }; lock.unlock()
+      lock.lock(); if cueSerial == serial { cueAction = nil; navigation = nil }; lock.unlock()
       return .fail("tap_unavailable")
     }
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + config.cueWindow) { [weak self] in
@@ -498,7 +683,8 @@ final class LiveSession: @unchecked Sendable {
   private func expireCue(serial: Int) {
     lock.lock()
     guard !ended, cueSerial == serial, cueAction != nil, !releasing else { lock.unlock(); return }
-    cueAction = nil; cueSerial += 1; approvedAction = nil
+    navigation = nil
+    cueAction = nil; cueSerial += 1; approvedAction = nil; autopilotFence = false
     lock.unlock()
     capture.stop()
   }
@@ -509,12 +695,14 @@ final class LiveSession: @unchecked Sendable {
     guard !ended, cueSerial == serial, let action = cueAction, !releasing else { lock.unlock(); return }
     switch key {
     case .tapLost:
-      cueAction = nil; cueSerial += 1; fenceOpen = false; takeoverLatched = true; approvedAction = nil
+      navigation = nil
+      cueAction = nil; cueSerial += 1; fenceOpen = false; takeoverLatched = true; approvedAction = nil; autopilotFence = false
       lock.unlock()
       capture.stop()
       backend.abortDial()
       notify("driver/takeover", ["reason": "tap_lost"])
     case .decline:
+      navigation = nil
       cueAction = nil; cueSerial += 1
       lock.unlock()
       // Double Esc stays a hard end during review: the registry may end the reservation here.
@@ -535,10 +723,14 @@ final class LiveSession: @unchecked Sendable {
     while !released, config.uptime() < deadline { config.sleep(config.releasePoll); released = config.keysUp() }
     lock.lock()
     guard !ended, cueSerial == serial, cueAction == action else { lock.unlock(); capture.stop(); return } // invalidated
-    let approved = released && !takeoverLatched
+    let approved = released && !takeoverLatched && (!browserCue || navigation?.id == action)
     cueAction = nil; cueSerial += 1; releasing = false
     // The only place an approval is minted: the helper's own key capture, after both keys are up.
-    approvedAction = approved ? action : nil
+    if browserCue {
+      if approved { navigation?.approved = true } else { navigation = nil }
+    } else {
+      approvedAction = approved ? action : nil
+    }
     lock.unlock()
     capture.stop()
     emit(["jsonrpc": "2.0", "method": "driver/confirmed",
@@ -566,11 +758,12 @@ final class LiveSession: @unchecked Sendable {
   /// synchronously (flag flip under a short lock); the notification is sent off-thread.
   func human(_ e: LiveHumanEvent) {
     lock.lock()
-    guard !ended, fenceOpen || executing || cueAction != nil else { lock.unlock(); return }
+    guard !ended, fenceOpen || executing || cueAction != nil || navigation != nil else { lock.unlock(); return }
     if e.kind != .key, e.kind != .flags, islandRects.contains(where: { $0.contains(e.location) }) { lock.unlock(); return }
     guard let reason = Self.takeoverReason(e, releasing: releasing, cuePending: cueAction != nil) else { lock.unlock(); return }
     let hadCue = cueAction != nil
-    fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil
+    navigation = nil
+    fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
     lock.unlock()
     if hadCue { capture.stop() }
     backend.abortDial()

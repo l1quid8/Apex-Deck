@@ -68,6 +68,14 @@ public enum LiveVerifier {
     guard live.signature == entry.signature else { return .failure(Refusal("content_changed")) }
     guard near(f, entry.frame) else { return .failure(Refusal("moved")) }
     let w = live.windowFrame.insetBy(dx: -frameTolerance, dy: -frameTolerance)
+    if let rec = entry.recognized {
+      // A word read off the frame: the click lands on the word, which must still be inside the window, on its
+      // backing element and clear of the Island. The backing element may be a container larger than the window.
+      guard w.contains(rec.box) else { return .failure(Refusal("outside_window")) }
+      guard f.insetBy(dx: -frameTolerance, dy: -frameTolerance).contains(rec.point) else { return .failure(Refusal("moved")) }
+      for r in exempt where r.intersects(rec.box) || r.contains(rec.point) { return .failure(Refusal("island_area")) }
+      return .success(LiveResolved(handle: h, point: rec.point))
+    }
     guard w.contains(f) else { return .failure(Refusal("outside_window")) }
     let centre = CGPoint(x: f.midX, y: f.midY)
     for r in exempt where r.intersects(f) || r.contains(centre) { return .failure(Refusal("island_area")) }

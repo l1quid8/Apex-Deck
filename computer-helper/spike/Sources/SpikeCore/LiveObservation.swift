@@ -66,15 +66,25 @@ public enum LiveText {
 }
 
 /// One AX node as the projector read it. `frame` is global points.
+/// Where in the window a node sits. Decides which nodes survive when the window has more than
+/// `maxElements` of them.
+public enum LiveZone: Int, Sendable { case body, toolbar, sidebar, sheet }
+
 public struct LiveNode<H> {
+  public var zone: LiveZone = .body
+  /// The app's focused UI element.
+  public var focused = false
   public var role: String, subrole: String, label: String
   public var value: String?
   public var enabled: Bool
   public var frame: CGRect?
   public var actions: [String]
   public var handle: H
+  /// Set for a line of text read off the frame (`handle` is then the element under it). Never on the wire.
+  public var recognized: LiveRecognized?
   public init(role: String, subrole: String = "", label: String, value: String? = nil, enabled: Bool = true,
-              frame: CGRect?, actions: [String] = [], handle: H) {
+              frame: CGRect?, actions: [String] = [], handle: H, zone: LiveZone = .body, focused: Bool = false) {
+    self.zone = zone; self.focused = focused
     self.role = role; self.subrole = subrole; self.label = label; self.value = value
     self.enabled = enabled; self.frame = frame; self.actions = actions; self.handle = handle
   }
@@ -89,8 +99,10 @@ public struct LiveEntry<H> {
   /// What the person was shown about this element (label, value, enabled), compared again right
   /// before an effect: the same node whose meaning changed under an open cue must not be acted on.
   public let signature: String
-  public init(handle: H, role: String, frame: CGRect, signature: String = "") {
-    self.handle = handle; self.role = role; self.frame = frame; self.signature = signature
+  /// A line of text read off the frame: `handle`, `role`, `frame` and `signature` are its backing element's.
+  public let recognized: LiveRecognized?
+  public init(handle: H, role: String, frame: CGRect, signature: String = "", recognized: LiveRecognized? = nil) {
+    self.handle = handle; self.role = role; self.frame = frame; self.signature = signature; self.recognized = recognized
   }
 
   /// Secure fields contribute no value. Text is cleaned exactly as the projection cleans it.
@@ -125,12 +137,40 @@ public struct ViewTable<H> {
 
 public enum LiveObservationBuilder {
   public static let maxElements = 400
-  public static let allowedRoles: Set<String> = [
-    "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTextField",
-    "AXTextArea", "AXSearchField", "AXComboBox", "AXSlider", "AXIncrementor", "AXStepper", "AXRow",
-    "AXCell", "AXStaticText", "AXLink", "AXTabGroup", "AXScrollArea", "AXList", "AXTable",
-    "AXOutline", "AXImage",
+  /// Roles a person or the model can act on. Switches are checkboxes (subrole AXSwitch) or `AXSwitch`
+  /// depending on the macOS version; segmented controls expose their segments as radio buttons.
+  public static let actionableRoles: Set<String> = [
+    "AXButton", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXTextField",
+    "AXTextArea", "AXSearchField", "AXComboBox", "AXSlider", "AXIncrementor", "AXStepper", "AXLink",
+    "AXDisclosureTriangle", "AXMenuItem", "AXSegmentedControl", "AXColorWell", "AXDateField", "AXTimeField",
+    "AXTab",
   ]
+  public static let allowedRoles: Set<String> = actionableRoles.union([
+    "AXRow", "AXCell", "AXStaticText", "AXTabGroup", "AXScrollArea", "AXList", "AXTable",
+    "AXOutline", "AXImage", "AXHeading", "AXMenu",
+  ])
+
+  /// Lower is kept first: the focused element and anything in a sheet or popover, then enabled
+  /// toolbar and sidebar controls, then other enabled controls, then disabled ones, then passive
+  /// text and containers.
+  static func rank<H>(_ n: LiveNode<H>) -> Int {
+    let role = n.role == "AXSecureTextField" ? "AXTextField" : n.role
+    let actionable = actionableRoles.contains(role)
+    if n.focused { return 0 }
+    if n.zone == .sheet { return actionable ? 0 : 3 }
+    if actionable { return !n.enabled ? 4 : (n.zone == .toolbar || n.zone == .sidebar ? 1 : 2) }
+    if role == "AXRow" || role == "AXTabGroup" { return n.zone == .sidebar ? 1 : 3 }
+    return 5
+  }
+
+  /// At most `limit` of the allowed nodes, chosen by `rank` then reading order, and returned in
+  /// reading order so refs still run top to bottom.
+  public static func prioritize<H>(_ nodes: [LiveNode<H>], limit: Int = maxElements) -> [LiveNode<H>] {
+    let kept = nodes.enumerated().filter { allowedRoles.contains($0.element.role == "AXSecureTextField" ? "AXTextField" : $0.element.role) }
+    if kept.count <= limit { return kept.map(\.element) }
+    return kept.sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+      .prefix(limit).sorted { $0.offset < $1.offset }.map(\.element)
+  }
   static let actionNames: [String: String] = [
     "AXPress": "press", "AXIncrement": "increment", "AXDecrement": "decrement",
     "AXShowMenu": "show_menu", "AXPick": "pick", "AXConfirm": "confirm", "AXCancel": "cancel",
@@ -159,8 +199,10 @@ public enum LiveObservationBuilder {
       out.append(LiveElement(ref: ref, role: role, label: secure ? "secure field" : LiveText.clean(n.label),
                              enabled: n.enabled, frame: [r.x, r.y, r.w, r.h],
                              value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions))
-      table[ref] = LiveEntry(handle: n.handle, role: role, frame: f,
-                             signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure))
+      table[ref] = n.recognized.map {
+        LiveEntry(handle: n.handle, role: $0.backingRole, frame: $0.backingFrame, signature: $0.backingSignature, recognized: $0)
+      } ?? LiveEntry(handle: n.handle, role: role, frame: f,
+                     signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure))
     }
     return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
                             elements: out, image: image, withheld: nil), table)

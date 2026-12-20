@@ -848,5 +848,70 @@
   "name": "truncated_after_colon",
   "input": "{\"verb\":",
   "expect": "incomplete"
+ },
+ {
+  "name": "type_text_no_ref",
+  "input": "{\"verb\":\"type_text\",\"view\":3,\"value\":\"v1\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "type_text_with_ref",
+  "input": "{\"verb\":\"type_text\",\"view\":3,\"ref\":\"e2\",\"value\":\"v1\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "type_text_literal",
+  "input": "{\"verb\":\"type_text\",\"view\":3,\"value\":\"hello\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "type_text_missing_value",
+  "input": "{\"verb\":\"type_text\",\"view\":3}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "type_text_bad_ref",
+  "input": "{\"verb\":\"type_text\",\"view\":3,\"ref\":\"x\",\"value\":\"v1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "type_text_extra_key",
+  "input": "{\"verb\":\"type_text\",\"view\":3,\"value\":\"v1\",\"keys\":\"tab\"}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "press_key_return",
+  "input": "{\"verb\":\"press_key\",\"view\":3,\"keys\":\"return\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "press_key_combo",
+  "input": "{\"verb\":\"press_key\",\"view\":3,\"keys\":\"cmd+shift+n\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "press_key_junk",
+  "input": "{\"verb\":\"press_key\",\"view\":3,\"keys\":\"cmd+rm -rf\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "press_key_quit",
+  "input": "{\"verb\":\"press_key\",\"view\":3,\"keys\":\"cmd+q\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "press_key_upper",
+  "input": "{\"verb\":\"press_key\",\"view\":3,\"keys\":\"Cmd+T\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "press_key_missing",
+  "input": "{\"verb\":\"press_key\",\"view\":3}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "press_key_ref",
+  "input": "{\"verb\":\"press_key\",\"view\":3,\"keys\":\"tab\",\"ref\":\"e1\"}",
+  "expect": "unknown_key"
  }
 ]

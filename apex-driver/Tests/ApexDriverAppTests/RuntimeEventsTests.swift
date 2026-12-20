@@ -128,6 +128,70 @@ struct IslandEventModelTests {
         #expect(m.shelf?.words == "Approved once")
     }
 
+    @Test func muteReleasesListeningAndIgnoresALateOnset() {
+        var m = live()
+        m.driverPhase(.listening)
+        #expect(m.toggleMute() == [.mute])
+        #expect(!m.muted && m.phase == .listening)
+        m.acknowledged(.mute)
+        m.driverPhase(.listening)
+        #expect(m.muted && m.phase == .ready && m.shelf?.words == "Preview muted")
+        #expect(m.acceptsTextRequest)
+        m.acknowledged(.unmute)
+        m.driverPhase(.listening)
+        #expect(m.phase == .listening)
+    }
+
+    @Test func typingCanReplaceSpeechAndEscapeDoesNotRestartIt() {
+        var m = live()
+        m.driverPhase(.listening)
+        m.showSteer("I didn't catch that · Say it again or type")
+        #expect(m.shelf?.words.contains("didn't catch") == true)
+        #expect(m.acceptsTextRequest)
+        _ = m.openText()
+        #expect(m.canBecomeKey)
+        m.updateDraft("type test")
+        m.driverPhase(.listening)
+        #expect(m.dismissText().isEmpty)
+        #expect(m.phase == .ready && m.draft == "type test")
+        m.tookOver(.pointer)
+        #expect(m.acceptsTextRequest)
+        _ = m.openText()
+        _ = m.dismissText()
+        #expect(m.phase == .held)
+    }
+
+    @Test func pauseIsAvailableWhileTheIslandIsWorking() {
+        for phase in [DriverPhase.thinking, .listening, .acting, .held] {
+            var m = live()
+            m.driverPhase(phase)
+            #expect(m.togglePause() == [.pause])
+        }
+    }
+
+    @Test func pausingACueWaitsForAcknowledgementAndIgnoresLateEvents() {
+        var m = live()
+        m.confirmRequested(actionID: action, message: .confirm("Click Apply?"))
+        #expect(m.togglePause() == [.pause])
+        #expect(m.capturesConfirmKeys && m.pendingActionID == action)
+        // The host can acknowledge before confirm_cleared reaches the main actor.
+        m.acknowledged(.pause)
+        #expect(!m.capturesConfirmKeys && m.pendingConfirm == nil && m.pendingActionID == nil)
+        m.confirmCleared(actionID: action, outcome: .invalidated)
+        m.driverPhase(.paused)
+        m.driverPhase(.listening)
+        m.tookOver(.pointer)
+        m.driverPhase(.held)
+        m.driverPhase(.ready)
+        m.confirmRequested(actionID: action, message: .confirm("Click Apply?"))
+        #expect(m.phase == .paused && m.shelf?.words == "Paused")
+        #expect(m.togglePause() == [.resume])
+        m.acknowledged(.resume)
+        #expect(m.phase == .ready && m.shelf == nil && m.pendingActionID == nil)
+        m.driverPhase(.thinking)
+        #expect(m.phase == .thinking)
+    }
+
     @Test func invalidConfirmIsRefused() {
         var m = live()
         m.confirmRequested(actionID: action, message: ShelfMessage(.status, "Hi"))
@@ -146,12 +210,43 @@ struct IslandEventModelTests {
         #expect(m.shelf?.words == "Declined")
     }
 
+    @Test func uncertainDeliveryKeepsTheWarningInsteadOfClaimingTakeover() {
+        var m = live()
+        m.tookOver(.pointer)
+        m.driverPhase(.acting)
+        let warning = ShelfMessage(.warn, "I'm not sure that worked — paused")
+        m.hostShelf(warning)
+        m.driverPhase(.held)
+        #expect(m.phase == .held && m.shelf == warning)
+        _ = m.openText()
+        #expect(m.dismissText().isEmpty && m.shelf == warning)
+        m.driverPhase(.ready)
+        m.driverPhase(.held)
+        #expect(m.shelf?.words == "Check the result before trying again.")
+    }
+
+    @Test func takeoverReasonSurvivesHeldAndCancellingText() {
+        for (reason, hint) in [(TakeoverReason.pointer, "Pointer"), (.keyboard, "Keyboard"),
+                               (.escape, "Esc"), (.tapLost, "monitoring"), (.locked, "locked")] {
+            var m = live()
+            m.confirmRequested(actionID: action, message: .confirm("Press it"))
+            m.tookOver(reason)
+            m.driverPhase(.held)
+            m.confirmCleared(actionID: action, outcome: .invalidated)
+            let notice = m.shelf
+            #expect(notice?.words.contains(hint) == true)
+            #expect(m.pendingActionID == nil && !m.capturesConfirmKeys)
+            _ = m.openText()
+            #expect(m.dismissText().isEmpty && m.shelf == notice)
+        }
+    }
+
     @Test func takeoverHoldsThenContinues() {
         var m = live()
         m.confirmRequested(actionID: action, message: .confirm("Press it"))
         m.tookOver(.pointer)
         #expect(m.phase == .held && m.pendingConfirm == nil && !m.capturesConfirmKeys)
-        #expect(m.shelf?.words == "You took over · Say or type to continue")
+        #expect(m.shelf?.words == "Pointer input · Type to continue")
         #expect(m.continueDriving() == [.continueDriving])
         #expect(!m.canAdjust)
         // Text can be opened from held and returns there.

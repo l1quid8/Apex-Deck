@@ -14,6 +14,8 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   private let queue = DispatchQueue(label: "dev.apexdeck.live-capture")
   private var revs = LiveRevisions(startedAt: ProcessInfo.processInfo.systemUptime)
   private var stream: SCStream?
+  /// The stream's own window filter, reused for one-shot region captures (the pre-click text re-check).
+  private var filter: SCContentFilter?
   private var latest: CVPixelBuffer?
   private var frame: CGRect = .zero
   private var scale: CGFloat = 1
@@ -63,7 +65,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       let stream = SCStream(filter: filter, configuration: config, delegate: self)
       lock.lock()
       if stopped { lock.unlock(); return done(.failure(Refusal("capture_unavailable"))) }
-      frame = window.frame; scale = pixelScale; self.stream = stream
+      frame = window.frame; scale = pixelScale; self.stream = stream; self.filter = filter
       lock.unlock()
       do {
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -145,7 +147,10 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   }
 
   /// An independent copy; nil when there is no usable frame (never started, failed, hidden).
-  func freeze() -> FrozenSample? {
+  func freeze() -> FrozenSample? { freezeWithPixels()?.sample }
+
+  /// `freeze`, plus the full-resolution buffer of the same frame (for text recognition; held briefly).
+  func freezeWithPixels() -> (sample: FrozenSample, pixels: CVPixelBuffer)? {
     lock.lock()
     let snap = revs.snapshot(at: ProcessInfo.processInfo.systemUptime)
     let buffer = latest, window = frame, factor = scale
@@ -154,7 +159,42 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     let ci = CIImage(cvPixelBuffer: buffer)
     guard let full = ciContext.createCGImage(ci, from: ci.extent),
       let copy = LiveRevisions.downscaledCopy(full) else { return nil }
-    return FrozenSample(image: copy, windowFrame: window, scale: factor, sample: snap.sample, scene: snap.scene)
+    return (FrozenSample(image: copy, windowFrame: window, scale: factor, sample: snap.sample, scene: snap.scene), buffer)
+  }
+
+  /// A fresh one-shot capture of `rect` (points, relative to the top-left of a window of `windowSize`), taken
+  /// now rather than read from the stream, at the stream's pixel scale. Nil when stopped, failed or over `timeout`.
+  @available(macOS 14.0, *)
+  func captureRegion(_ rect: CGRect, windowSize: CGSize, timeout: Double) -> CGImage? {
+    lock.lock(); let filter = self.filter, factor = scale, done = stopped; lock.unlock()
+    guard !done, let filter, rect.width >= 1, rect.height >= 1 else { return nil }
+    // `sourceRect` is in the filter's own space, where `contentRect` lives (screen points, measured
+    // 2026-12-18: (199, 28, 642, 750) for a 640 x 748 window at (200, 29)), not relative to the window.
+    // The content can carry a border around the window, so the window's corner sits half the difference in.
+    let content = filter.contentRect
+    let corner = CGPoint(x: content.minX + max(0, content.width - windowSize.width) / 2,
+                         y: content.minY + max(0, content.height - windowSize.height) / 2)
+    let config = SCStreamConfiguration()
+    config.sourceRect = rect.offsetBy(dx: corner.x, dy: corner.y)
+    config.width = max(1, Int(rect.width * factor)); config.height = max(1, Int(rect.height * factor))
+    config.showsCursor = false
+    config.capturesAudio = false
+    config.ignoreShadowsSingleWindow = true
+    let box = ImageBox()
+    let finished = DispatchSemaphore(value: 0)
+    SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, error in
+      if error == nil { box.set(image) }
+      finished.signal()
+    }
+    guard finished.wait(timeout: .now() + timeout) == .success else { return nil }
+    return box.get()
+  }
+
+  private final class ImageBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var image: CGImage?
+    func set(_ value: CGImage?) { lock.lock(); image = value; lock.unlock() }
+    func get() -> CGImage? { lock.lock(); defer { lock.unlock() }; return image }
   }
 
   /// Safe to call repeatedly and from any thread.
@@ -162,7 +202,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     lock.lock()
     stopped = true
     let s = stream
-    stream = nil; latest = nil
+    stream = nil; latest = nil; filter = nil
     envelope = ChangeEvidence.Envelope()
     lock.unlock()
     s?.stopCapture { _ in }

@@ -36,6 +36,40 @@ final class LiveObservationTests: XCTestCase {
     XCTAssertEqual(obs.elements.count, 400); XCTAssertEqual(obs.elements.last?.ref, "e400"); XCTAssertEqual(table.count, 400)
   }
 
+  func testControlsFromBigAppsAreAllowed() {
+    for role in ["AXCheckBox", "AXSwitch", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXLink", "AXDisclosureTriangle",
+                 "AXMenuItem", "AXSegmentedControl", "AXTabGroup", "AXRow", "AXOutline", "AXTable"] {
+      XCTAssertTrue(LiveObservationBuilder.allowedRoles.contains(role), role)
+    }
+    XCTAssertFalse(LiveObservationBuilder.allowedRoles.contains("AXGroup"))
+  }
+
+  /// A synthetic Safari/Settings-like window: a long run of passive text and rows ahead of the controls.
+  func testPrioritizeKeepsFocusSheetToolbarAndSidebarControlsWhenOverTheCap() {
+    var nodes = (0..<500).map { node("AXStaticText", "t\($0)", handle: $0) }
+    nodes += (0..<300).map { LiveNode(role: "AXButton", label: "body\($0)", frame: CGRect(x: 10, y: 10, width: 40, height: 20), handle: 1000 + $0) }
+    let tool = LiveNode(role: "AXButton", label: "back", frame: CGRect(x: 10, y: 10, width: 40, height: 20), handle: 2000, zone: .toolbar)
+    let side = LiveNode(role: "AXRow", label: "General", frame: CGRect(x: 10, y: 10, width: 40, height: 20), handle: 2001, zone: .sidebar)
+    let sw = LiveNode(role: "AXCheckBox", subrole: "AXSwitch", label: "Wi-Fi", frame: CGRect(x: 10, y: 10, width: 40, height: 20), handle: 2002)
+    let sheet = LiveNode(role: "AXButton", label: "Allow", frame: CGRect(x: 10, y: 10, width: 40, height: 20), handle: 2003, zone: .sheet)
+    let focus = LiveNode(role: "AXTextField", label: "url", frame: CGRect(x: 10, y: 10, width: 40, height: 20), handle: 2004, focused: true)
+    let disabled = LiveNode(role: "AXButton", label: "off", enabled: false, frame: CGRect(x: 10, y: 10, width: 40, height: 20), handle: 2005)
+    nodes += [tool, side, sw, sheet, focus, disabled]
+    let kept = LiveObservationBuilder.prioritize(nodes)
+    XCTAssertEqual(kept.count, 400)
+    let handles = Set(kept.map(\.handle))
+    for h in [2000, 2001, 2002, 2003, 2004, 2005] { XCTAssertTrue(handles.contains(h), "\(h)") }
+    // All 300 enabled body buttons beat passive text; text fills the rest.
+    XCTAssertEqual(kept.filter { $0.role == "AXButton" && $0.enabled }.count, 300 + 2)
+    // Reading order is preserved.
+    XCTAssertEqual(kept.map(\.handle), kept.map(\.handle).sorted())
+  }
+
+  func testPrioritizeUnderTheCapKeepsEverythingAllowedInOrder() {
+    let nodes = [node("AXGroup", "g", handle: 0), node("AXSwitch", "s", handle: 1), node("AXTabGroup", "t", handle: 2), node("AXButton", "b", handle: 3)]
+    XCTAssertEqual(LiveObservationBuilder.prioritize(nodes).map(\.handle), [1, 2, 3])
+  }
+
   func testSanitizing() {
     XCTAssertEqual(LiveText.clean("a\u{0}b\nc\u{7}d\u{2028}e"), "abcde")
     XCTAssertEqual(LiveText.clean(String(repeating: "x", count: 300)).count, 120)

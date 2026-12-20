@@ -101,6 +101,11 @@ pub enum Verb {
     Click { target: String },
     Scroll { target: String, direction: Direction, steps: u8 },
     ReplaceField { target: String, value: String },
+    /// Insert text at the caret without replacing anything. `target` (optional) is focused first;
+    /// `value` is a value handle the host resolves.
+    TypeText { target: Option<String>, value: String },
+    /// A key or shortcut such as `return` or `cmd+t`; always passes `is_key_combo`.
+    PressKey { keys: String },
     Wait { predicate: WaitPredicate, target: Option<String>, seconds: u8 },
     Ask { reason: AskReason, candidates: Vec<String> },
     Finish { refs: Vec<String> },
@@ -320,15 +325,54 @@ fn en<T: Copy>(v: Strict, table: &[(&str, T)]) -> Result<T, ProposalError> {
     table.iter().find(|(n, _)| *n == s).map(|(_, t)| *t).ok_or(ProposalError::BadValue)
 }
 
+/// Every verb a proposal may name; anything else is `UnknownVerb`.
+pub const PROPOSAL_VERBS: [&str; 11] = [
+    "inspect", "point", "click", "scroll", "replace_field", "type_text", "press_key", "wait", "ask", "finish", "stop",
+];
+
+/// Modifier words a key combo may start with.
+pub const KEY_MODIFIERS: [&str; 5] = ["cmd", "shift", "option", "ctrl", "fn"];
+/// Key names a combo may end with (lowercase). Letters and digits are added by `is_key_combo`.
+pub const KEY_NAMES: [&str; 33] = [
+    "return", "tab", "escape", "space", "delete", "forwarddelete", "up", "down", "left", "right", "home", "end",
+    "pageup", "pagedown", "minus", "equal", "leftbracket", "rightbracket", "backslash", "semicolon", "quote",
+    "comma", "period", "slash", "grave", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8",
+];
+const KEY_NAMES_MORE: [&str; 4] = ["f9", "f10", "f11", "f12"];
+
+/// True for `modifier+modifier+key`, lowercase, no repeats, modifiers first, from the fixed allowlist.
+/// Quit (cmd+q) and force-quit (cmd+option+escape) are never allowed. Swift twin: `LiveKeys.ucuName`.
+pub fn is_key_combo(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('+').collect();
+    let Some((key, mods)) = parts.split_last() else { return false };
+    let is_key = KEY_NAMES.contains(key)
+        || KEY_NAMES_MORE.contains(key)
+        || (key.len() == 1 && key.as_bytes()[0].is_ascii_lowercase())
+        || (key.len() == 1 && key.as_bytes()[0].is_ascii_digit());
+    if !is_key || mods.len() > KEY_MODIFIERS.len() {
+        return false;
+    }
+    let mut seen = Vec::new();
+    for m in mods {
+        if !KEY_MODIFIERS.contains(m) || seen.contains(m) {
+            return false;
+        }
+        seen.push(*m);
+    }
+    let has = |m: &str| seen.contains(&m);
+    !(*key == "q" && has("cmd")) && !(*key == "escape" && has("cmd") && has("option"))
+}
+
+/// Longest literal `type_text` may carry, in UTF-16 units.
+pub const TYPE_TEXT_MAX_UNITS: usize = 4000;
+
 fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
     use ProposalError as E;
     let verb_name = match need(&mut f, "verb")? {
         Strict::Str(s) => s,
         _ => return Err(E::BadValue),
     };
-    const KNOWN: [&str; 9] =
-        ["inspect", "point", "click", "scroll", "replace_field", "wait", "ask", "finish", "stop"];
-    if !KNOWN.contains(&verb_name.as_str()) {
+    if !PROPOSAL_VERBS.contains(&verb_name.as_str()) {
         return Err(E::UnknownVerb);
     }
     let allowed: &[&str] = match verb_name.as_str() {
@@ -337,6 +381,8 @@ fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
         "click" => &["view", "ref"],
         "scroll" => &["view", "ref", "direction", "steps"],
         "replace_field" => &["view", "ref", "value"],
+        "type_text" => &["view", "ref", "value"],
+        "press_key" => &["view", "keys"],
         "wait" => &["view", "predicate", "ref", "seconds"],
         "ask" => &["view", "reason", "candidates"],
         "finish" => &["view", "refs"],
@@ -378,6 +424,21 @@ fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
                 return Err(E::BadValue);
             }
             Verb::ReplaceField { target, value }
+        }
+        "type_text" => {
+            let target = take(&mut f, "ref").map(element_ref).transpose()?;
+            let value = text(need(&mut f, "value")?)?;
+            if !is_value_handle(&value) {
+                return Err(E::BadValue);
+            }
+            Verb::TypeText { target, value }
+        }
+        "press_key" => {
+            let keys = text(need(&mut f, "keys")?)?;
+            if !is_key_combo(&keys) {
+                return Err(E::BadValue);
+            }
+            Verb::PressKey { keys }
         }
         "wait" => {
             let predicate = en(
@@ -705,6 +766,27 @@ mod tests {
         assert_eq!(p.view, 21);
         assert_eq!(p.verb, Verb::Click { target: "e12".into() });
         assert_eq!(p.note.as_deref(), Some("Opening the row"));
+    }
+
+    #[test]
+    fn type_text_and_press_key_decode() {
+        let p = decode_proposal(br#"{"verb":"type_text","view":4,"value":"v2"}"#).unwrap();
+        assert_eq!(p.verb, Verb::TypeText { target: None, value: "v2".into() });
+        let p = decode_proposal(br#"{"verb":"type_text","view":4,"ref":"e3","value":"v1"}"#).unwrap();
+        assert_eq!(p.verb, Verb::TypeText { target: Some("e3".into()), value: "v1".into() });
+        let p = decode_proposal(br#"{"verb":"press_key","view":4,"keys":"cmd+t"}"#).unwrap();
+        assert_eq!(p.verb, Verb::PressKey { keys: "cmd+t".into() });
+    }
+
+    #[test]
+    fn key_allowlist_rejects_junk() {
+        for ok in ["return", "tab", "escape", "cmd+t", "cmd+shift+n", "down", "space", "delete", "cmd+a", "fn+f5", "ctrl+option+left", "a", "7", "f12"] {
+            assert!(is_key_combo(ok), "{ok}");
+        }
+        for bad in ["", "+", "cmd+", "cmd+rm -rf", "cmd+t; ls", "Cmd+T", "cmd+cmd+t", "t+cmd", "cmd+q", "shift+cmd+q", "cmd+option+escape",
+            "super+t", "cmd+tt", "cmd + t", "cmd+return+tab", "return\n", "f13", "cmd+shift+option+ctrl+fn+x+y"] {
+            assert!(!is_key_combo(bad), "{bad:?}");
+        }
     }
 
     #[test]

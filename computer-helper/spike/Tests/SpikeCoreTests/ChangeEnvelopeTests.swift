@@ -264,6 +264,20 @@ final class ActionCheckEnvelopeTests: XCTestCase {
     }
   }
 
+  func testTransientAccessibilityLossCannotShortCircuitBlinkCheck() throws {
+    var t = 0.0
+    var frames = 0
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { t == 0.25 ? ActionView() : self.view(nil) }, act: {},
+      wait: { t += $0 }, now: { t }, envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in
+        frames += 1
+        return ChangeEvidence.Frame(time: t, pixels: self.flip(t, phase: 0.03))
+      })
+    XCTAssertGreaterThan(frames, 1)
+    XCTAssertEqual(ActionCheck.changed(r.before, r.after), false)
+  }
+
   func testBlinkingOneShotAfterSamplesNeverChange() throws {
     var rng = ChangeEnvelopeTests.SplitMix64(state: 0x0E5)
     for _ in 0..<300 {

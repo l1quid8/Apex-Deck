@@ -738,6 +738,8 @@ fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> 
             "personal-assistants.json"
                 | "computer-enabled.json"
                 | "driver-preview-enabled.json"
+                // ApexDriver's per-capability switches (decide, supervised, voice).
+                | "driver-capabilities.json"
                 | "assistant-tasks-v1.json"
                 | "assistant-conversations-v1.json"
                 | "room-authority-v1.json"
@@ -1948,6 +1950,18 @@ mod tests {
         assert!(restored.read_document(501, "/other", name, true).unwrap().value.is_null());
         for invalid in ["../room-runners-v1.json", "room-runners-v1.json.bak", "room-runners-v2.json"] {
             assert!(restored.read_document(501, "/data", invalid, true).is_err());
+        }
+    }
+
+    #[test]
+    fn apexdriver_ledgers_are_accepted_protected_ledger_names() {
+        // The Island's permission switches save through this broker on the Mac.
+        // A missing name here shows up only as "Couldn't save" in the installed app.
+        for name in ["driver-preview-enabled.json", "driver-capabilities.json"] {
+            assert!(document_key(501, "/data", name).is_ok(), "refused {name}");
+        }
+        for name in ["driver-capabilities.json.bak", "../driver-capabilities.json", "driver-qualifications.json"] {
+            assert!(document_key(501, "/data", name).is_err(), "accepted {name}");
         }
     }
 
