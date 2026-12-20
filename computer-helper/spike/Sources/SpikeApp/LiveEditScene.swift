@@ -2,6 +2,38 @@
 import AppKit
 import SpikeCore
 
+/// Read these three properties in the same AX call after the slower
+/// ownership and focus checks. A lost responder must not get a key.
+enum LiveFocusedEdit {
+  static func validSelection(_ selection: NSRange, in value: String) -> Bool {
+    guard selection.location >= 0, selection.length >= 0,
+      selection.location <= value.utf16.count, selection.length <= value.utf16.count - selection.location,
+      let range = Range(selection, in:value), NSRange(range, in:value) == selection,
+      value.indices.contains(range.lowerBound) || range.lowerBound == value.endIndex,
+      value.indices.contains(range.upperBound) || range.upperBound == value.endIndex else { return false }
+    return true
+  }
+
+  static func read(_ field: AXUIElement) -> ApexDriver.State? {
+    var result: CFArray?
+    let names = [kAXValueAttribute,kAXSelectedTextRangeAttribute,kAXFocusedAttribute]
+    guard AXUIElementCopyMultipleAttributeValues(field,names as CFArray,[],&result) == .success,
+      let items = result as? [AnyObject] else { return nil }
+    return focusedState(items)
+  }
+
+  static func focusedState(_ items: [AnyObject]) -> ApexDriver.State? {
+    guard items.count == 3, CFGetTypeID(items[2]) == CFBooleanGetTypeID(), items[2] as? Bool == true,
+      let text = items[0] as? String, CFGetTypeID(items[1]) == AXValueGetTypeID() else { return nil }
+    let ax = items[1] as! AXValue
+    var range = CFRange()
+    guard AXValueGetType(ax) == .cfRange, AXValueGetValue(ax,.cfRange,&range) else { return nil }
+    let selection = NSRange(location:range.location,length:range.length)
+    guard validSelection(selection,in:text) else { return nil }
+    return ApexDriver.State(value:text,selection:selection)
+  }
+}
+
 /// A focused local document can have a writable text area whose optional
 /// description consistently returns AXError.failure. A file identity and a
 /// matching error on a separate read are required for that case alone.
@@ -122,11 +154,7 @@ struct LiveEditScene<H> {
       nodes.filter({ $0.focused }).count == 1, field.enabled,
       field.enabledRead == true || (field.enabledRead == nil && writableWithoutEnabled),
       let bounds = field.frame, !bounds.isEmpty, frame.contains(bounds),
-      let value = field.value, selection.location >= 0, selection.length >= 0,
-      selection.location <= value.utf16.count, selection.length <= value.utf16.count - selection.location,
-      let range = Range(selection, in:value), NSRange(range, in:value) == selection,
-      value.indices.contains(range.lowerBound) || range.lowerBound == value.endIndex,
-      value.indices.contains(range.upperBound) || range.upperBound == value.endIndex
+      let value = field.value, LiveFocusedEdit.validSelection(selection,in:value)
     else { return nil }
     self.window = window
     self.id = id

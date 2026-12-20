@@ -5,6 +5,22 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveEditSceneTests: XCTestCase {
+  func testLastBatchReadRequiresTheSameFocusedValueAndRangeAfterSlowChecks() throws {
+    func read(_ text: String = "mail", _ location: Int = 2, _ focus: Bool = true) -> ApexDriver.State? {
+      var range = CFRange(location:location,length:0)
+      guard let ax = AXValueCreate(.cfRange,&range) else { return nil }
+      return LiveFocusedEdit.focusedState([text as NSString,ax,focus as NSNumber])
+    }
+    let approved = try XCTUnwrap(read())
+    try approved.validateDispatch(XCTUnwrap(read()))
+    XCTAssertThrowsError(try approved.validateDispatch(XCTUnwrap(read("mail",1))))
+    XCTAssertThrowsError(try approved.validateDispatch(XCTUnwrap(read("main"))))
+    XCTAssertNil(read("mail",2,false))
+    XCTAssertNil(read("mail",5))
+    XCTAssertNil(read("🟠",1))
+    XCTAssertNil(LiveFocusedEdit.focusedState([]))
+    XCTAssertNil(LiveFocusedEdit.focusedState(["" as NSString,0 as NSNumber,true as NSNumber]))
+  }
   private let frame = CGRect(x:10, y:90, width:600, height:430)
   private let box = CGRect(x:30, y:260, width:200, height:90)
   private func scene(_ change: String = "") -> LiveEditScene<Int>? {

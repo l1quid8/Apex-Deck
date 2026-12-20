@@ -1910,6 +1910,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// candidate: focus moved to a password field during the drift's selection read and the first batch followed it).
   private func checkKeys(_ target: KeyTarget<AXUIElement>, window t: WindowTarget, mode: DeliveryMode, first: Bool,
     batch: (AXUIElement, Bool) throws -> Void = { _, _ in },
+    finalRead: (AXUIElement) throws -> Void = { _ in },
     stillOpen: () throws -> Void, goingOut: (DeliveryMode) throws -> Void) throws -> KeyTarget<AXUIElement> {
     let refuses: (AXUIElement) -> Bool = {
       Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") || !self.editable($0)
@@ -1919,6 +1920,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       go: { pinned in
         try batch(pinned, first)
         try Self.pinnedAfter(pinned, focused: { self.focusedElement(t) }, same: { CFEqual($0, $1) }, refuses: refuses)
+        try finalRead(pinned)
         try goingOut(mode)
       }, same: { CFEqual($0, $1) }, within: within, protected: refuses,
       now: { ProcessInfo.processInfo.systemUptime }, sleep: { Thread.sleep(forTimeInterval: $0) })
@@ -1978,6 +1980,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     // The field as the first batch found it, and the units sent since.
     var base: BatchState?
+    var approvedBatch: BatchState?
     var sent = [UInt16]()
     // The field as it read before the first batch's checks: a Return after the typing relies on nothing else.
     var kind: FieldKind?
@@ -2006,6 +2009,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           self.ownsEditor(edit.scene,window:t,exempt:edit.exempt), let now = self.batchState(focus),
           Self.nativeBatchHolds(BatchState(exact:observedState.exact,selection:observedState.selection),now,sent:sent)
         else { throw LiveNotDelivered(code:"field_value_changed") }
+        approvedBatch = now
         return
       }
       guard let now = self.batchState(focus) else { throw LiveNotDelivered(code: "field_value_changed") }
@@ -2023,8 +2027,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         guard !pending.contains(10), !pending.contains(9), !pending.contains(13) else {
           throw LiveNotDelivered(code: "invalid_arguments")
         }
-        keys = try self.checkKeys(keys, window: t, mode: mode, first: attempted == 0, batch: batch, stillOpen: stillOpen,
-          goingOut: goingOut)
+        keys = try self.checkKeys(keys, window: t, mode: mode, first: attempted == 0, batch: batch,
+          finalRead: { field in
+            guard let edit = self.nativeEdit else { return }
+            guard CFEqual(field,edit.scene.field.handle), let state = LiveFocusedEdit.read(field),
+              let proof = approvedBatch, let value = proof.exact.value else {
+              throw LiveNotDelivered(code:"field_focus_changed")
+            }
+            guard proof.selection == [state.selection.location,state.selection.length],
+              state.value.utf16.elementsEqual(value)
+            else { throw LiveNotDelivered(code:"field_value_changed") }
+            approvedBatch = nil
+          }, stillOpen: stillOpen, goingOut: goingOut)
         attempted += 1
         sent += pending
       })
@@ -2101,9 +2115,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       return current.utf16.elementsEqual(value)
     }, select: {
       if let edit = self.nativeEdit {
-        guard let selection = selectedRange(field), selection.location == edit.scene.selection.location,
-          selection.length == edit.scene.selection.length,
-          same(element(root,kAXFocusedWindowAttribute),t.window), same(element(root,kAXFocusedUIElementAttribute),field)
+        guard same(element(root,kAXFocusedWindowAttribute),t.window), same(element(root,kAXFocusedUIElementAttribute),field),
+          let state = LiveFocusedEdit.read(field), state.value.utf16.elementsEqual(value),
+          state.selection == edit.scene.selection
         else { throw Refusal("field_focus_changed") }
         try check()
       }
@@ -2166,6 +2180,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try guardOpen(); try self.latch.check(id)
       guard same(element(root, kAXFocusedWindowAttribute), t.window), same(element(root, kAXFocusedUIElementAttribute), field)
       else { throw Refusal("field_focus_changed") }
+      if self.nativeEdit != nil {
+        guard let state = LiveFocusedEdit.read(field) else { throw Refusal("field_focus_changed") }
+        return state
+      }
       guard let value = string(field, kAXValueAttribute), let caret = selectedRange(field) else { throw Refusal("field_not_readable") }
       return ApexDriver.State(value: value, selection: NSRange(location: caret.location, length: caret.length))
     }
@@ -2180,6 +2198,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
         else { throw Refusal("field_focus_changed") }
       }, post: { units in
+        // Only now, after the last inspect and validateDispatch. Recheck
+        // foreground, latch and frame fence before marking the first post.
         try goingOut()
         #if APEX_DRIVER_PRACTICE
         try PracticeHelper.check(t)
