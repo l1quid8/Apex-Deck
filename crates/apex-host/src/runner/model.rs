@@ -7,6 +7,11 @@ pub const MAX_INTERVAL_S: u64 = 24 * 3600;
 pub const DEFAULT_MAX_TURNS: u32 = 30;
 pub const DEFAULT_MAX_INVOCATIONS: u32 = 120;
 pub const DEFAULT_LIFETIME_MS: u64 = 2 * 3600 * 1000;
+pub const MIN_LIFETIME_MS: u64 = 60_000;
+/// A loop is an appointment, so its check-in window is a week rather than
+/// the two hours a goal gets before it reports back.
+pub const DEFAULT_LOOP_LIFETIME_MS: u64 = 7 * 24 * 3600 * 1000;
+pub const MAX_LIFETIME_MS: u64 = 30 * 24 * 3600 * 1000;
 pub const DEFAULT_MAX_COST_MICROS: Option<u64> = Some(5_000_000);
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +55,9 @@ pub enum RunnerReason {
     Stuck,
     #[serde(rename = "limit")]
     Limit,
+    /// A soft turn or time check-in: resume may extend the window by itself.
+    #[serde(rename = "check_in")]
+    CheckIn,
     #[serde(rename = "provider_usage")]
     ProviderUsage,
     #[serde(rename = "provider_error")]
@@ -89,6 +97,17 @@ impl RunnerLimits {
             max_cost_micros: DEFAULT_MAX_COST_MICROS,
         }
     }
+    /// Defaults for a loop: a week-long check-in window instead of the two hours
+    /// a goal gets, and no turn or call cap because a loop is meant to keep
+    /// going. The spend cap stays, since it is real money.
+    pub fn default_loop_limits() -> Self {
+        Self {
+            lifetime_ms: DEFAULT_LOOP_LIFETIME_MS,
+            max_turns: None,
+            max_invocations: None,
+            ..Self::default_limits()
+        }
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(format!("unsupported schemaVersion {}", self.schema_version));
@@ -99,8 +118,8 @@ impl RunnerLimits {
         if let Some(v) = self.max_invocations {
             if v < 1 || v > 1000 { return Err("maxInvocations must be 1..1000".into()); }
         }
-        if self.lifetime_ms < 60_000 || self.lifetime_ms > 24 * 3600 * 1000 {
-            return Err("lifetime 1m..24h".into());
+        if self.lifetime_ms < MIN_LIFETIME_MS || self.lifetime_ms > MAX_LIFETIME_MS {
+            return Err("lifetime 1m..30d".into());
         }
         if let Some(c) = self.max_cost_micros {
             if c < 10_000 || c > 1_000_000_000 {
@@ -178,6 +197,14 @@ pub struct RunnerSnapshot {
     pub limits: RunnerLimits,
     pub usage: RunnerUsage,
     pub started_at: u64,
+    /// Start of the current check-in window. `usage` stays cumulative while this
+    /// moves forward on every soft resume, so a long run keeps its totals and
+    /// still gets a fresh window instead of re-pausing on the same numbers.
+    #[serde(default)]
+    pub window_started_at: u64,
+    /// Turns or runs spent inside the current window.
+    #[serde(default)]
+    pub window_turns: u32,
     pub deadline_at: u64,
     #[serde(default)]
     pub next_run_at: Option<u64>,
@@ -211,6 +238,35 @@ impl RunnerSnapshot {
     }
     pub fn is_active(&self) -> bool {
         !self.is_terminal()
+    }
+    /// Measurable spend guard. Unlike a turn or time check-in, resume must not
+    /// raise this by itself: the user has to say how much more to spend.
+    pub fn spend_cap_reached(&self) -> bool {
+        self.limits.max_cost_micros.zip(self.usage.cost_micros).is_some_and(|(cap, used)| used >= cap)
+    }
+    /// Invocation guard: also hard, because it bounds calls rather than turns.
+    pub fn invocation_cap_reached(&self) -> bool {
+        self.limits.max_invocations.is_some_and(|cap| self.usage.invocations >= cap)
+    }
+    /// Soft turn/time check-in. Resume may extend the window and carry on.
+    pub fn check_in_due(&self, now_ms: u64) -> bool {
+        let window = self.window_started_at.max(self.started_at);
+        now_ms >= self.deadline_at
+            || now_ms.saturating_sub(window) >= self.limits.lifetime_ms
+            || (self.kind == RunnerKind::Goal || self.worker_index == 0)
+                && self.limits.max_turns.is_some_and(|cap| self.window_turns >= cap)
+    }
+    /// Extend the check-in window so a soft pause can be resumed cleanly.
+    /// Totals in `usage` are untouched; only the window moves.
+    pub fn extend_check_in(&mut self, now_ms: u64) {
+        if self.limits.max_turns.is_some_and(|cap| self.window_turns >= cap) {
+            self.limits.max_turns = Some(self.window_turns.saturating_add(DEFAULT_MAX_TURNS));
+        }
+        self.window_started_at = now_ms;
+        self.window_turns = 0;
+        if now_ms >= self.deadline_at {
+            self.deadline_at = now_ms.saturating_add(self.limits.lifetime_ms);
+        }
     }
 }
 
@@ -490,6 +546,8 @@ mod tests {
             limits: RunnerLimits::default_limits(),
             usage: RunnerUsage::default(),
             started_at: 1000,
+            window_started_at: 1000,
+            window_turns: 0,
             deadline_at: 1000 + DEFAULT_LIFETIME_MS,
             next_run_at: None,
             pending_request_id: None,

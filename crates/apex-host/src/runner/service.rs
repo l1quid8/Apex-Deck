@@ -40,8 +40,12 @@ pub struct RunnerActionInput {
 #[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerActionPayload {
-    pub action: String, // pause|resume|end|update_limits|dismiss
+    pub action: String, // pause|resume|end|update_limits|update_interval|dismiss
+    #[serde(default)]
     pub limits: Option<RunnerLimits>,
+    /// Only read by `update_interval`: the new loop cadence in seconds.
+    #[serde(default)]
+    pub interval_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +86,18 @@ impl RunnerService {
             return Err(format!("unsupported schemaVersion {}", input.runner.schema_version));
         }
         input.runner.limits.validate()?;
+        let mut input = input;
+        // A loop is an appointment, so it gets the week-long check-in window and
+        // no turn or call cap unless the caller asked for something else. Goal
+        // payloads and older clients that send the goal defaults are upgraded;
+        // a client that sent its own numbers keeps them.
+        if input.runner.kind == RunnerKind::Loop {
+            if input.runner.limits.lifetime_ms == DEFAULT_LIFETIME_MS {
+                input.runner.limits.lifetime_ms = DEFAULT_LOOP_LIFETIME_MS;
+            }
+            if input.runner.limits.max_turns == Some(DEFAULT_MAX_TURNS) { input.runner.limits.max_turns = None; }
+            if input.runner.limits.max_invocations == Some(DEFAULT_MAX_INVOCATIONS) { input.runner.limits.max_invocations = None; }
+        }
 
         // Idempotency first
         if let Some(receipt) = self.store.receipt(&input.request_id)? {
@@ -125,6 +141,8 @@ impl RunnerService {
             limits: input.runner.limits.clone(),
             usage: RunnerUsage { turns: 0, invocations: 0, cost_micros: None, unknown_cost_turns: 0, elapsed_ms: 0 },
             started_at: now_ms,
+            window_started_at: now_ms,
+            window_turns: 0,
             deadline_at: deadline,
             next_run_at: next_run,
             pending_request_id: None,
@@ -176,6 +194,27 @@ impl RunnerService {
                     CommitResult::ConflictMissing => return Ok(RunnerMutation::Conflict(None)),
                 }
             }
+            "update_interval" => {
+                if existing.is_terminal() { return Err("The runner has finished; start a new loop to change its schedule".into()); }
+                if existing.kind != RunnerKind::Loop { return Err("Only a loop has an interval".into()); }
+                let seconds = input.action.interval_seconds.ok_or("intervalSeconds required")?;
+                if !(MIN_INTERVAL_S..=MAX_INTERVAL_S).contains(&seconds) {
+                    return Err(format!("interval must be {}s..{}s", MIN_INTERVAL_S, MAX_INTERVAL_S));
+                }
+                let mut snap = existing.clone();
+                // Schedule edits are in place: usage, reply_seqs, generation and
+                // history survive, and only a waiting countdown is recomputed.
+                snap.interval_seconds = Some(seconds);
+                if snap.phase == RunnerPhase::Scheduled {
+                    snap.next_run_at = Some(now_ms.saturating_add(seconds.saturating_mul(1000)));
+                }
+                snap.revision += 1;
+                match self.store.commit(snap.clone(), Some(input.expected_revision), Some(input.request_id))? {
+                    CommitResult::Applied(s) => return Ok(RunnerMutation::Applied(s)),
+                    CommitResult::Conflict(cur) => return Ok(RunnerMutation::Conflict(Some(cur))),
+                    CommitResult::ConflictMissing => return Ok(RunnerMutation::Conflict(None)),
+                }
+            }
             "update_limits" => {
                 let new_limits = input.action.limits.ok_or("limits required")?;
                 new_limits.validate()?;
@@ -184,7 +223,8 @@ impl RunnerService {
                 snap.deadline_at = snap.started_at.saturating_add(snap.limits.lifetime_ms);
                 snap.revision += 1;
                 if limit_reached(&snap,now_ms) {
-                    snap.phase=RunnerPhase::Paused;snap.reason=RunnerReason::Limit;
+                    snap.phase=RunnerPhase::Paused;
+                    snap.reason=if snap.spend_cap_reached()||snap.invocation_cap_reached(){RunnerReason::Limit}else{RunnerReason::CheckIn};
                     snap.generation+=1;snap.in_flight=None;snap.next_run_at=None;
                 }
                 match self.store.commit(snap.clone(), Some(input.expected_revision), Some(input.request_id))? {
@@ -196,15 +236,24 @@ impl RunnerService {
             _ => return Err(format!("unknown action {}", input.action.action)),
         };
 
-        if input.action.action == "resume" && limit_reached(&existing, now_ms) { return Err("Increase the exhausted limit before resuming".into()); }
-        let mut transition = reduce(existing.clone(), event, now_ms).map_err(|e| format!("{:?}", e))?;
+        let mut base = existing.clone();
+        if input.action.action == "resume" {
+            // A spend or invocation cap is hard: the user must raise it. A turn or
+            // time check-in is soft: resume extends the window and carries on, so
+            // the check-in reads as a question rather than a wall.
+            if base.spend_cap_reached() || base.invocation_cap_reached() {
+                return Err("Increase the exhausted limit before resuming".into());
+            }
+            if base.check_in_due(now_ms) { base.extend_check_in(now_ms); }
+        }
+        let mut transition = reduce(base.clone(), event, now_ms).map_err(|e| format!("{:?}", e))?;
         transition.snapshot.revision = existing.revision + 1;
         if matches!(input.action.action.as_str(), "pause" | "end") {
             transition.snapshot.generation = existing.generation + 1;
             transition.snapshot.in_flight = None;
         }
         if input.action.action == "resume" && transition.snapshot.phase == RunnerPhase::Scheduled {
-            transition.snapshot.next_run_at = Some(now_ms.saturating_add(existing.interval_seconds.unwrap_or(600) * 1000));
+            transition.snapshot.next_run_at = Some(now_ms.saturating_add(base.interval_seconds.unwrap_or(600) * 1000));
         }
         match self.store.commit(transition.snapshot, Some(input.expected_revision), Some(input.request_id))? {
             CommitResult::Applied(s) => Ok(RunnerMutation::Applied(s)),
@@ -268,7 +317,7 @@ impl RunnerService {
         next.next_run_at = None;
         next.usage.invocations += 1;
         next.usage.unknown_cost_turns += 1;
-        if next.kind == RunnerKind::Goal || next.worker_index == 0 { next.usage.turns += 1; }
+        if next.kind == RunnerKind::Goal || next.worker_index == 0 { next.usage.turns += 1; next.window_turns += 1; }
         next.usage.elapsed_ms = now_ms.saturating_sub(next.started_at).max(next.usage.elapsed_ms);
         next.revision += 1;
         self.save(next, previous)
@@ -436,10 +485,7 @@ impl RunnerService {
 }
 
 pub fn limit_reached(s: &RunnerSnapshot, now: u64) -> bool {
-    now >= s.deadline_at || s.usage.elapsed_ms >= s.limits.lifetime_ms
-        || s.limits.max_invocations.is_some_and(|cap| s.usage.invocations >= cap)
-        || (s.kind == RunnerKind::Goal || s.worker_index == 0) && s.limits.max_turns.is_some_and(|cap| s.usage.turns >= cap)
-        || s.limits.max_cost_micros.zip(s.usage.cost_micros).is_some_and(|(cap, used)| used >= cap)
+    s.spend_cap_reached() || s.invocation_cap_reached() || s.check_in_due(now)
 }
 
 #[cfg(test)]

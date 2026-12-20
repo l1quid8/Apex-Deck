@@ -68,7 +68,7 @@ pub fn eval_dispatch(snapshot: &RunnerSnapshot, cause: &RunnerWake, now_ms: u64)
         let mut next = snapshot.clone();
         if !matches!(next.phase, RunnerPhase::Paused | RunnerPhase::Completed | RunnerPhase::Ended) {
             next.phase = RunnerPhase::Paused;
-            next.reason = RunnerReason::Limit;
+            next.reason = if next.spend_cap_reached() || next.invocation_cap_reached() { RunnerReason::Limit } else { RunnerReason::CheckIn };
             next.revision += 1;
             next.usage.elapsed_ms = now_ms.saturating_sub(next.started_at);
         }
@@ -130,7 +130,7 @@ pub fn eval_dispatch(snapshot: &RunnerSnapshot, cause: &RunnerWake, now_ms: u64)
                     if snapshot.usage.turns >= max_turns {
                         let mut next = snapshot.clone();
                         next.phase = RunnerPhase::Paused;
-                        next.reason = RunnerReason::Limit;
+                        next.reason = RunnerReason::CheckIn;
                         next.revision += 1;
                         return Ok(EvalResult { snapshot: next, dispatch: None, cancel: false });
                     }
@@ -207,7 +207,7 @@ pub fn eval_dispatch(snapshot: &RunnerSnapshot, cause: &RunnerWake, now_ms: u64)
                 if let Some(max) = result_snapshot.limits.max_turns {
                     if result_snapshot.usage.turns >= max {
                         result_snapshot.phase = RunnerPhase::Paused;
-                        result_snapshot.reason = RunnerReason::Limit;
+                        result_snapshot.reason = RunnerReason::CheckIn;
                     } else {
                         let new_attempt = format!("attempt-{}-{}", result_snapshot.generation, now_ms + 1);
                         let key = RunnerAttemptKey { runner_id: result_snapshot.id.clone(), generation: result_snapshot.generation, attempt_id: new_attempt };
@@ -323,6 +323,8 @@ mod tests {
             limits: RunnerLimits::default_limits(),
             usage: RunnerUsage::default(),
             started_at: 1000,
+            window_started_at: 1000,
+            window_turns: 0,
             deadline_at: 1000 + 7200000,
             next_run_at: None,
             pending_request_id: None,
@@ -350,6 +352,8 @@ mod tests {
             limits: RunnerLimits::default_limits(),
             usage: RunnerUsage::default(),
             started_at: 1000,
+            window_started_at: 1000,
+            window_turns: 0,
             deadline_at: 1000 + 7200000,
             next_run_at: next_run,
             pending_request_id: None,
@@ -453,7 +457,7 @@ mod tests {
         snap.deadline_at = 1500;
         let res = eval_dispatch(&snap, &RunnerWake::Timer, 2000).unwrap();
         assert_eq!(res.snapshot.phase, RunnerPhase::Paused);
-        assert_eq!(res.snapshot.reason, RunnerReason::Limit);
+        assert_eq!(res.snapshot.reason, RunnerReason::CheckIn, "a plain lifetime expiry is a soft check-in");
         assert!(res.dispatch.is_none());
     }
 
@@ -479,6 +483,6 @@ mod tests {
         assert!(res.dispatch.is_some(), "backward clock should still allow dispatch, not extend infinitely");
         // Forward beyond deadline expires
         let res2 = eval_dispatch(&snap, &RunnerWake::Timer, snap.deadline_at + 1).unwrap();
-        assert_eq!(res2.snapshot.reason, RunnerReason::Limit);
+        assert_eq!(res2.snapshot.reason, RunnerReason::CheckIn);
     }
 }

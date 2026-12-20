@@ -953,6 +953,8 @@ export type RunPlan = {
 
 export type RunnerActionPayload = {
   action: string;
+  /** Only read by `update_interval`: the new loop cadence in seconds. */
+  intervalSeconds?: number | null;
   limits?: RunnerLimits | null;
 };
 
@@ -988,7 +990,7 @@ export type RunnerLimits = {
 
 export type RunnerPhase = "running" | "scheduled" | "waiting" | "paused" | "completed" | "ended";
 
-export type RunnerReason = "human" | "approval" | "question" | "blocked" | "stuck" | "limit" | "provider_usage" | "provider_error" | "recovery" | "configuration" | "storage" | "completed" | "none";
+export type RunnerReason = "human" | "approval" | "question" | "blocked" | "stuck" | "limit" | "provider_usage" | "provider_error" | "recovery" | "configuration" | "storage" | "completed" | "none" | "check_in";
 
 export type RunnerSnapshot = {
   accounted?: Array<string>;
@@ -1019,6 +1021,14 @@ export type RunnerSnapshot = {
   schemaVersion: number;
   startedAt: number;
   usage: RunnerUsage;
+  /**
+   * Start of the current check-in window. `usage` stays cumulative while this
+   * moves forward on every soft resume, so a long run keeps its totals and
+   * still gets a fresh window instead of re-pausing on the same numbers.
+   */
+  windowStartedAt?: number;
+  /** Turns or runs spent inside the current window. */
+  windowTurns?: number;
   workerIndex?: number;
   workers?: Array<string>;
 };
@@ -3389,6 +3399,9 @@ export type Command = {
   };
   cmd: "room_runner_state";
 } | {
+  args: Record<string, never>;
+  cmd: "room_runners_list";
+} | {
   args: {
     request: number;
   };
@@ -5212,6 +5225,7 @@ export interface Commands {
   room_runner_state: {
     id: string;
   };
+  room_runners_list: Record<string, never>;
   room_set_options: {
     id: string;
     options: RoomOptions;

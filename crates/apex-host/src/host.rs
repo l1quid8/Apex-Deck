@@ -1705,7 +1705,14 @@ impl Host {
         if input.runner.workers.iter().chain(input.runner.checker.iter()).any(|id| !configs.iter().any(|p| p.id.as_str() == id)) { return Err("Runner participant is not in this room".into()); }
         let res = self.runner_service.lock().unwrap().start(input.clone(), now_ms)?;
         if let crate::runner::service::RunnerMutation::Applied(snapshot)=&res {
-            let note=format!("{} started: {}\nWorking: {} · {} turns/runs · {} calls · {} minutes lifetime. Measurable spend cap: ${:.2}, best effort; unavailable costs remain unknown. [Runner {}]",if snapshot.kind==crate::runner::RunnerKind::Goal{"Goal"}else{"Loop"},snapshot.objective.as_deref().or(snapshot.prompt.as_deref()).unwrap_or(""),names_of(&configs,&snapshot.workers).join(", "),snapshot.limits.max_turns.unwrap_or(30),snapshot.limits.max_invocations.unwrap_or(120),snapshot.limits.lifetime_ms/60000,snapshot.limits.max_cost_micros.unwrap_or(0) as f64/1e6,snapshot.id);
+            // One conversational line. Turn counts, call caps and dollar figures
+            // stay in the snapshot for the panel; the thread just says what began.
+            let note = if snapshot.kind==crate::runner::RunnerKind::Goal {
+                format!("Goal started: {}", snapshot.objective.as_deref().unwrap_or(""))
+            } else {
+                format!("Loop started (every {}): {}", runner_runtime::human_interval(snapshot.interval_seconds.unwrap_or(0)), snapshot.prompt.as_deref().unwrap_or(""))
+            };
+            let _ = configs;
             self.runner_note(&input.id,&handle,&note).await?;
         }
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
@@ -1718,6 +1725,25 @@ impl Host {
             handle.live.lock().unwrap().view.next_steps = None;
         }
         Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
+    }
+
+    /// The runner service, for tests and for the read-only listing below.
+    pub fn runner(&self) -> std::sync::MutexGuard<'_, crate::runner::service::RunnerService> {
+        self.runner_service.lock().unwrap()
+    }
+
+    /// Every unfinished runner, keyed by room, for the sidebar and header
+    /// markers. A read: no room write lock and no revision bump.
+    pub fn room_runners_list(self: &Arc<Self>) -> Result<serde_json::Value, String> {
+        let all = self.runner_service.lock().unwrap().load_all()?;
+        let mut active = serde_json::Map::new();
+        for (room, snapshot) in all {
+            if snapshot.is_terminal() || snapshot.dismissed { continue; }
+            let mut value = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
+            value["hostNow"] = serde_json::json!(runner_runtime::now());
+            active.insert(room, value);
+        }
+        Ok(serde_json::json!({ "runners": active, "hostNow": runner_runtime::now() }))
     }
 
     pub async fn room_runner_action(self: &Arc<Self>, input: crate::runner::service::RunnerActionInput) -> Result<serde_json::Value, String> {
@@ -1738,6 +1764,20 @@ impl Host {
                 if let crate::runner::service::RunnerMutation::Applied(snapshot)=&res {
                     let handle=self.handle(&room)?;
                     self.runner_note(&room,&handle,&format!("{} ended. {} turns/runs · {} calls. Progress and history retained. [Runner {} ended]",if snapshot.kind==crate::runner::RunnerKind::Goal{"Goal"}else{"Loop"},snapshot.usage.turns,snapshot.usage.invocations,snapshot.id)).await?;
+                }
+            }
+            // A pause that came from a limit leaves one quiet line saying which
+            // guard it hit. Human pauses are already obvious from the reply.
+            if action!="end" {
+                if let crate::runner::service::RunnerMutation::Applied(snapshot)=&res {
+                    let hit=snapshot.phase==crate::runner::RunnerPhase::Paused&&matches!(snapshot.reason,crate::runner::RunnerReason::CheckIn|crate::runner::RunnerReason::Limit);
+                    if hit {
+                        if let Ok(handle)=self.handle(&room) {
+                            let hard=matches!(snapshot.reason,crate::runner::RunnerReason::Limit);
+                            let note=runner_runtime::check_in_note(snapshot,hard);
+                            self.runner_note(&room,&handle,&note).await?;
+                        }
+                    }
                 }
             }
             self.runner_changed(&room);
@@ -5859,7 +5899,7 @@ mod tests {
         async fn pending(host:&Host,old:Option<&str>)->String{
             tokio::time::timeout(std::time::Duration::from_secs(4),async{loop{let s=host.runner_service.lock().unwrap().state("r").unwrap().unwrap();if s.phase==RunnerPhase::Waiting{if let Some(id)=s.pending_request_id{if Some(id.as_str())!=old{return id;}}}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}}).await.unwrap()
         }
-        async fn act(host:&Arc<Host>,action:&str){let s=host.runner_service.lock().unwrap().state("r").unwrap().unwrap();host.room_runner_action(RunnerActionInput{id:"r".into(),runner_id:s.id,expected_revision:s.revision,request_id:format!("action-{action}"),action:RunnerActionPayload{action:action.into(),limits:None}}).await.unwrap();}
+        async fn act(host:&Arc<Host>,action:&str){let s=host.runner_service.lock().unwrap().state("r").unwrap().unwrap();host.room_runner_action(RunnerActionInput{id:"r".into(),runner_id:s.id,expected_revision:s.revision,request_id:format!("action-{action}"),action:RunnerActionPayload{action:action.into(),limits:None,interval_seconds:None}}).await.unwrap();}
         let first=pending(&host,None).await;act(&host,"pause").await;
         assert_eq!(host.runner_service.lock().unwrap().state("r").unwrap().unwrap().pending_request_id.as_deref(),Some(first.as_str()));
         act(&host,"resume").await;let second=pending(&host,Some(&first)).await;

@@ -429,6 +429,7 @@ pub enum Command {
     RoomRunnerStart { #[serde(flatten)] input: crate::runner::service::RunnerStartInput },
     RoomRunnerAction { #[serde(flatten)] input: crate::runner::service::RunnerActionInput },
     RoomRunnerState { id: String },
+    RoomRunnersList {},
     QuitHeard { request: u64 },
     /// Confirms the quit; the shell that owns the window does the exiting.
     QuitApp {},
@@ -519,7 +520,7 @@ impl Command {
             | RoomHoldPause { .. } | RoomHoldPost { .. } | RoomHoldResume { .. } | RoomHoldEdit { .. } | RoomHoldRemove { .. }
             | RoomStopRequest { .. } | RoomTurn { .. } | RoomStop { .. } | RoomClear { .. } | RoomRewind { .. } | RoomRevertPlan { .. } | RoomRevert { .. }
             | RoomPin { .. } | RoomUnpin { .. } | RoomCompact { .. } | RoomCurate { .. } | RoomCurateUndo { .. } | RoomClose { .. } | RoomBotModels { .. }
-            | RoomBotBalance { .. } | RoomPlanReset { .. } | RoomRunnerState { .. } | RoomDismissAgentCopy { .. }
+            | RoomBotBalance { .. } | RoomPlanReset { .. } | RoomRunnerState { .. } | RoomRunnersList {} | RoomDismissAgentCopy { .. }
             | UsageSnapshot { .. } | UsagePlanReset { .. }
             | FinanceSnapshot { .. } | FinanceKeysSave { .. } | FinanceKeysRemove { .. }
             | FinanceLinkBegin { .. } | FinanceLinkComplete { .. } | FinanceLinkExchange { .. }
@@ -1347,6 +1348,7 @@ impl Host {
             RoomRunnerStart { input } => reply(self.room_runner_start(input).await?),
             RoomRunnerAction { input } => reply(self.room_runner_action(input).await?),
             RoomRunnerState { id } => reply(self.room_runner_state(id)?),
+            RoomRunnersList {} => reply(self.room_runners_list()?),
             QuitHeard { request } => { self.quit_heard(request); reply(()) },
             QuitApp {} => { self.quit_confirm(); reply(()) },
             ModRead { dir } => reply(self.mod_read(dir)?),
