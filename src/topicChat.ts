@@ -11,7 +11,7 @@ export interface TopicDestination {
 
 export function desktopDestination(chats: DesktopChats, host: string, source: ChatEntry | null, open: TopicDestination["open"]): TopicDestination | undefined {
   if (!chats.online(host) || !chats.rooms[host] || !chats.delivery || chats.deliveryProblem ||
-      (source && chats.delivery.snapshot().chats[JSON.stringify([host, source.id])]?.outbox.length)) return;
+      (source?.kind === "chat" && chats.delivery.hasPendingDelivery(JSON.stringify([host, source.id])))) return;
   return {
     profiles: () => chats.profiles(host),
     saved: source?.profiles ?? {},

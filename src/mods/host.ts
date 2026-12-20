@@ -209,6 +209,8 @@ export const modHost = {
     workers.get(pane.mod)?.postMessage({ type: "closed", pane: pane.id });
   },
 
+  hasPromptHooks: () => sessionMods().length > 0,
+
   /** `prompt.submit` through every mod allowed to see messages, in list order.
    *  Resolves with the text to send, or `deny` when a mod refused it. */
   async promptSubmit(thread: string, text: string): Promise<{ text: string; deny?: string }> {

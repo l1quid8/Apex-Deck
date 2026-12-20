@@ -292,6 +292,10 @@ export class ParticipantQueues {
       ["preparing", "waiting", "posting", "failed"].includes(s.state),
     ).length;
   }
+  canStartTopic(id: string): boolean {
+    return !this.closed && !this.suspended && this.available() && !this.active &&
+      !this.items.length && !this.unsent() && !this.isParticipantHalted(id);
+  }
   private get suspended() {
     return this.suspensions.values().next().value as string | undefined;
   }

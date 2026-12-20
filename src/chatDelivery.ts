@@ -278,6 +278,9 @@ export class ChatDeliveryController {
     this.state = this.storage.load(); assertState(this.state);
   }
   snapshot(): ChatDeliveryState { return copy(this.state); }
+  hasPendingDelivery(chatId: string): boolean {
+    return this.state.chats[chatId]?.outbox.some(item => item.accepted !== "done") ?? false;
+  }
   private advanceRead(machine: string, room: string): number {
     const key = JSON.stringify([machine, room]), version = (this.readVersions.get(key) ?? 0) + 1;
     this.readVersions.set(key, version); return version;

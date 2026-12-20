@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseChatEntry } from "../src/chatCatalog.ts";
 import { grouped, differentTopic } from "../src/threadTopics.ts";
-import { routeQuestion } from "../src/topicChat.ts";
+import { desktopDestination, routeQuestion } from "../src/topicChat.ts";
 
 const title = "Website to API engine";
 const source = { id:"a", hostId:"mac", kind:"work", cwd:"/code", title, topicTitle:title };
@@ -26,6 +26,18 @@ test("standalone questions and explicit changes split, follow-ups stay", () => {
   for (const body of ["Does it scale?", "How does the API work?", "How many endpoints?", "Why?", "What about authentication?", "/help", "What is the next step?", "@bot how old is the universe?", "Can we model the universe?", "What is REST architecture?"])
     assert.equal(differentTopic(title,history,body),false,body);
   assert.equal(differentTopic(title,[], "How old is the universe?"),false);
+});
+
+test("completed delivery receipts allow splitting, unresolved deliveries keep the original route", () => {
+  const row = {...source, kind:"chat"};
+  let pending = false;
+  const chats = { online:()=>true, rooms:{mac:true}, delivery:{hasPendingDelivery:id=>{
+    assert.equal(id,JSON.stringify(["mac","a"]));
+    return pending;
+  }}};
+  assert.ok(desktopDestination(chats, "mac", row, ()=>{}));
+  pending = true;
+  assert.equal(desktopDestination(chats, "mac", row, ()=>{}), undefined);
 });
 
 test("only send once to the verified saved profile, clear after acceptance", async () => {

@@ -2433,6 +2433,7 @@ export function PhoneApp() {
   const queueId = queueKey(openHostId, openId ?? "");
   topicSource.current = sourceRoom && !sourceRoom.stale && sourceRoom.configs.length === 1 &&
     !sourceRoom.plan && !sourceRoom.asks.questions.length && !sourceRoom.approvals.length && !Object.keys(sourceRoom.working).length &&
+    !Object.keys(sourceRoom.holds?.participants ?? {}).length && !queued[queueId]?.paused.length &&
     !busy[queueId]?.length && !queued[queueId]?.items.length && !readingRef.current &&
     !quotedNow.length && topicDraft && !topicDraft.files.length && !viewingPending &&
     chatMachine(openHostId).chats && chatMachine(openHostId).status === "online"
@@ -2444,7 +2445,7 @@ export function PhoneApp() {
     if (sendingRef.current) return;
     const source = topicSource.current;
     if (source && sourceRoom && openPane && openKey && topicDraft && (openChat ? chatGate.enabled : sendGate.enabled) &&
-        !imageNotice?.blocked && !chatState.chats[chatIdFor(openHostId, openPane.id)]?.outbox.length &&
+        !imageNotice?.blocked && (!openChatId || !delivery.hasPendingDelivery(openChatId)) &&
         differentTopic(openPane.title, sourceRoom.messages, topicDraft.text)) {
       sendingRef.current = true;
       setSending(true);
@@ -2460,7 +2461,7 @@ export function PhoneApp() {
           },
           open: openChatRow,
         }, sourceRoom.configs[0].id, withTldr(postable(topicDraft.text), tldrOf(openKey)),
-        () => topicSource.current === source && screenRef.current.shown,
+        () => topicSource.current === source && screenRef.current.shown && (!openChatId || !delivery.hasPendingDelivery(openChatId)),
         () => setDrafts(all => ({...all, [openKey]: emptyDraft()})))) return;
       } catch (error) {
         setNotice(words(error));

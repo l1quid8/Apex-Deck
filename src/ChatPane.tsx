@@ -3101,8 +3101,8 @@ export function ChatPane({ topicDestination, tagThreads, onTagThread, multiWaiti
   }, [onSendApi, pane.id, backend, canPickAgent, turnQueue, profileMode, talkOnly, providerCatalog, participants, queued, lastMessage?.seq, options.policy]);
 
   const topicSource = useRef("");
-  topicSource.current = visible && ready && !busy && !running && !chatReadOnly && !chatBlocked &&
-    !turnQueue.active && !turnQueue.items.length && !planOn && !runnerMode && !attached.length &&
+  topicSource.current = topicDestination && visible && ready && !busy && !running && !chatReadOnly && !chatBlocked &&
+    !requestedServers.length && !Object.keys(hostHolds).length && !planOn && !runnerMode && !attached.length &&
     !replies.length && !questionState[pane.id]?.questions.length && !Object.values(asks).some(a => a.length) && participants.length === 1 && !multiWaiting && !multiBlocked
     ? JSON.stringify([pane.id, participants[0].id, text]) : "";
   useEffect(() => () => { topicSource.current = ""; }, []);
@@ -3112,12 +3112,13 @@ export function ChatPane({ topicDestination, tagThreads, onTagThread, multiWaiti
     if (!ready || chatReadOnly || chatBlocked || draftImageNotice?.blocked) return;
     const source = topicSource.current;
     if (source && topicDestination && !steer && !profileMode &&
+        (talkOnly || (!modHost.hasPromptHooks() && turnQueue.canStartTopic(participants[0].id) && !checkSend([participants[0].id], [], false))) &&
         differentTopic(pane.title, messagesOf(entries), text)) {
       admittingOwn.current = true;
       setOwnSending(true);
       try {
         if (await routeQuestion(topicDestination, participants[0].id, withTldr(postable(text.trim()), tldr),
-          () => topicSource.current === source,
+          () => topicSource.current === source && (talkOnly || (!modHost.hasPromptHooks() && turnQueue.canStartTopic(participants[0].id))),
           () => { setText(""); if (talkOnly) onChatDraft?.(""); })) return;
       } catch (error) {
         notify(String(error), "error");

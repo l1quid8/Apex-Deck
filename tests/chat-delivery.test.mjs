@@ -76,6 +76,19 @@ function harness() {
   controller.cacheChat({ id: 'chat', title: 'Chat', machine: A, room: 'r1', profiles: { null: 'saved-null' }, snapshot: snapshot() });
   return { controller, create, disk, local, storage, remote, calls, rpc, offline, fail };
 }
+test("completed chat receipts allow the next topic until a new question queues", async () => {
+  const h = harness();
+  const id = h.controller.enqueue("chat", "A question");
+  await h.controller.send("chat", id);
+  assert.equal(h.controller.hasPendingDelivery("chat"), true);
+  const saved = h.remote.get("studio/r1");
+  saved.clientMessages[id] = {state:"done", replySeqs:[]};
+  await h.controller.observe("chat", A.id, "r1", saved);
+  assert.equal(h.controller.hasPendingDelivery("chat"), false);
+  h.controller.enqueue("chat", "Another question");
+  assert.equal(h.controller.hasPendingDelivery("chat"), true);
+});
+
 const message = h => h.controller.snapshot().chats.chat.outbox[0];
 
 test('machine moves send saved profile references for copied aliases with only allowed settings', async () => {
