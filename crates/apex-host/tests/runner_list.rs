@@ -19,8 +19,13 @@ struct Fixture {
     runtime: tokio::runtime::Runtime,
 }
 
+const WORKING_REPORT: &str = "Step done.\n\n```apex-runner\n{\"version\":1,\"disposition\":\"working\",\"done\":\"step\",\"next\":\"next\",\"blocker\":null,\"criteria\":[]}\n```";
+
 impl Fixture {
     fn new(name: &str) -> Self {
+        Self::new_with_replies(name, &[])
+    }
+    fn new_with_replies(name: &str, replies: &[&str]) -> Self {
         let root = std::env::temp_dir().join(format!("runner-list-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -35,7 +40,7 @@ impl Fixture {
             runtime.handle().clone(),
         );
         use apex_core::Participant;
-        let config = apex_core::testing::ScriptedParticipant::new("w1", &[])
+        let config = apex_core::testing::ScriptedParticipant::new("w1", replies)
             .config()
             .clone();
         host.room_create(
@@ -208,7 +213,7 @@ fn ordinary_chat_holds_a_pending_approval_paused_through_the_real_message_path()
 
 #[test]
 fn an_automatic_pause_posts_exactly_one_check_in_line() {
-    let fixture = Fixture::new("one-note");
+    let fixture = Fixture::new_with_replies("one-note", &[WORKING_REPORT]);
     let mut limits = RunnerLimits::default_loop_limits();
     limits.max_turns = Some(1);
     let start = json!({"cmd":"room_runner_start","args":{"id":"r","requestId":"s","runner":{
