@@ -673,6 +673,16 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertNil(ActionCheck.expectedText(selected, typing: "x"))
     var unread = before; unread.selection = nil
     XCTAssertNil(ActionCheck.expectedText(unread, typing: "x"))
+    // Primitive review of the ab9f59fb candidate: "hello" typed over its own selected "hello" leaves the field as it
+    // was, which a dropped input looks like too, so it proves nothing. The same text typed at an empty caret does.
+    var same = before; same.focusedText = "hello"; same.selection = [0, 5]
+    XCTAssertFalse(ActionCheck.typedExactly(same, after("hello"), typed: "hello"))
+    XCTAssertNotEqual(ActionCheck.confirmed(.text, before: same, after: after("hello"), strayFront: nil, typed: "hello"), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.key, before: same, after: after("hello"), strayFront: nil, typed: "hello"), true)
+    var empty = before; empty.focusedText = ""; empty.selection = [0, 0]
+    XCTAssertTrue(ActionCheck.typedExactly(empty, after("hello"), typed: "hello"))
+    var unknown = before; unknown.focusedText = nil
+    XCTAssertFalse(ActionCheck.typedExactly(unknown, after("hello"), typed: "hello"))
   }
 
   /// The check waits for the exact text: a field still taking the keys is not judged half-typed.

@@ -357,10 +357,14 @@ public enum ActionCheck {
   /// Typing landed whole and only where it was aimed (primitive review of the 9b2760b5 candidate: a field that took
   /// "hel" of "hello", or other text, counted as typed): the same focused field in the same window, holding exactly
   /// the text before it with `typed` in place of the selection, compared unit by unit.
+  /// Typing that would leave the field exactly as it was (the same text typed over its own selection) proves nothing:
+  /// a dropped input looks the same (primitive review of the ab9f59fb candidate: the ignored edit armed a Return), so
+  /// it is never confirmed, as `ApexDriver.replace` refuses a field that already matches.
   public static func typedExactly(_ before: ActionView, _ after: ActionView, typed: String) -> Bool {
     guard before.focusedElement != nil, before.focusedElement == after.focusedElement,
-      let a = before.windowID, a == after.windowID,
-      let expected = expectedText(before, typing: typed), let now = after.focusedText else { return false }
+      let a = before.windowID, a == after.windowID, let was = before.focusedText,
+      let expected = expectedText(before, typing: typed), !was.utf16.elementsEqual(expected),
+      let now = after.focusedText else { return false }
     return now.utf16.elementsEqual(expected)
   }
 

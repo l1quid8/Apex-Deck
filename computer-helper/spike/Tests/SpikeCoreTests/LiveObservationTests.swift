@@ -17,6 +17,24 @@ final class LiveObservationTests: XCTestCase {
     XCTAssertEqual(json, #"{"app":"Calculator","elements":[{"actions":["press"],"enabled":true,"frame":[10,10,40,20],"label":"7","ref":"e1","role":"AXButton","value":null}],"image":null,"image_size":[200,100],"scene":4,"view":21,"window_title":"Calculator","withheld":null}"#)
   }
 
+  /// Primitive review of the ab9f59fb candidate: each entry keeps its element exactly as read (whole label and value,
+  /// the enabled state as read), while the published element stays cleaned and cut.
+  func testEachEntryKeepsItsElementExactlyAsRead() throws {
+    let long = String(repeating: "a", count: 130) + "\nend"
+    var unknown = node("AXButton", long, handle: 1)
+    unknown.enabledRead = nil
+    let secure = node("AXTextField", "pw", at: 60, value: "hunter2", subrole: "AXSecureTextField", handle: 2)
+    let field = node("AXTextArea", "Note", at: 110, value: long, handle: 3)
+    let (obs, table) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(),
+      nodes: [unknown, secure, field], image: nil)
+    XCTAssertEqual(obs.elements[0].label.count, 120)
+    XCTAssertEqual(table["e1"]?.exact, LiveExact(role: "AXButton", subrole: "", label: long, value: nil, enabled: nil))
+    XCTAssertEqual(obs.elements[0].enabled, true, "shown as enabled, kept as unread")
+    XCTAssertNil(table["e2"]?.exact?.value)
+    XCTAssertEqual(table["e3"]?.exact?.value, Array(long.utf16))
+    XCTAssertEqual(table["e3"]?.exact?.enabled, true)
+  }
+
   func testAllowListAndRefsAreSequential() throws {
     let nodes = [node("AXGroup", "g"), node("AXButton", "a", handle: 1), node("AXWindow", "w"), node("AXLink", "b", handle: 2)]
     let (obs, table) = LiveObservationBuilder.build(view: 1, scene: 1, app: "A", windowTitle: "T", geometry: try geo(), nodes: nodes, image: nil)

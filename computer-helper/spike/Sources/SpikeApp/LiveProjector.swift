@@ -75,10 +75,12 @@ final class LiveProjector {
         let value = checkImage && Policy.protectedRole(role, subrole ?? "") ? nil : Self.valueText(e)
         let label = string(e, kAXTitleAttribute).flatMap { $0.isEmpty ? nil : $0 }
           ?? string(e, kAXDescriptionAttribute) ?? ""
-        let enabled = (attr(e, kAXEnabledAttribute) as? Bool) ?? true
-        nodes.append(LiveNode(role: role, subrole: checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? ""), label: label,
-                              value: value, enabled: enabled, frame: f, actions: actions(e), handle: e,
-                              zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false))
+        let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
+        var node = LiveNode(role: role, subrole: checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? ""), label: label,
+                            value: value, enabled: enabledRead ?? true, frame: f, actions: actions(e), handle: e,
+                            zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
+        node.enabledRead = enabledRead
+        nodes.append(node)
       }
       let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
       let raw = checkImage ? imageAttribute(e, children) : attr(e, children)

@@ -1156,7 +1156,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     // that same area shows something new, never blind into the same view (primitive review of 0a262acf). Only a
     // confirmed scroll clears it: a click or a key in between never does, and a change elsewhere on the screen (a
     // clock, a badge) is not progress (primitive review of the 0a262acf candidate).
-    let mut blind_scroll: Option<([i64; 4], u64)> = None;
+    // What counts as new is the same content moved the way it was scrolled (`scrolled_on`), never a reordered list,
+    // contents that vanished or a label changing in place (primitive review of the ab9f59fb candidate).
+    let mut blind_scroll: Option<([i64; 4], Direction, Vec<AreaItem>)> = None;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
@@ -1557,7 +1559,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
         let scrolling = matches!(&proposal.verb, Verb::Scroll { .. } | Verb::ScrollAt { .. });
-        if scrolling && blind_scroll.is_some_and(|(area, was)| area_print(&observation, area) == was) {
+        if scrolling && blind_scroll.as_ref().is_some_and(|(area, way, was)| !scrolled_on(was, &area_items(&observation, *area), *way)) {
             run.deps.activity.log("notice", json!({"code":"scroll_no_progress"}));
             return run.end(gen, "steer", "scroll_no_progress", "Scrolling didn't show anything new, so I stopped");
         }
@@ -1613,7 +1615,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if scrolling {
             blind_scroll = if confirmed { None } else {
                 let area = scroll_area.unwrap_or([0; 4]);
-                Some((area, area_print(&observation, area)))
+                let way = match &proposal.verb {
+                    Verb::Scroll { direction, .. } | Verb::ScrollAt { direction, .. } => *direction,
+                    _ => Direction::Down,
+                };
+                Some((area, way, area_items(&observation, area)))
             };
         }
         // A step of a request read whole counts only on the helper's verified receipt with an effect: nothing else
@@ -1725,19 +1731,41 @@ fn holds(f: [i64; 4], p: [i64; 2]) -> bool {
     f[2] > 0 && f[3] > 0 && (f[0]..f[0] + f[2]).contains(&p[0]) && (f[1]..f[1] + f[3]).contains(&p[1])
 }
 
-/// What one area shows, as one number: the role, name and place of every element centred inside it. A value changing
-/// in place (a clock, a meter) is not the area scrolling; contents moving or new ones coming in are. An empty area
-/// (`[0; 4]`) holds nothing, so it never shows progress.
-fn area_print(o: &Observation, area: [i64; 4]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for e in &o.elements {
-        let centre = [e.frame[0] + e.frame[2] / 2, e.frame[1] + e.frame[3] / 2];
-        if e.frame != area && holds(area, centre) {
-            (&e.role, &e.label, e.frame).hash(&mut h);
+/// One element shown inside a scrolled area: its role, name, value and place.
+pub(crate) type AreaItem = (String, String, Option<String>, [i64; 4]);
+
+/// What one area shows: every element centred inside it, other than the area itself. An empty area (`[0; 4]`) holds
+/// nothing.
+pub(crate) fn area_items(o: &Observation, area: [i64; 4]) -> Vec<AreaItem> {
+    o.elements.iter()
+        .filter(|e| e.frame != area && holds(area, [e.frame[0] + e.frame[2] / 2, e.frame[1] + e.frame[3] / 2]))
+        .map(|e| (e.role.clone(), e.label.clone(), e.value.clone(), e.frame))
+        .collect()
+}
+
+/// The area's contents moved the way it was scrolled: some element named the same (role, label, value, each found
+/// exactly once before and now) sits higher after a scroll down, or lower after a scroll up, with the same size, and
+/// none of them moved the other way. A list read in another order, contents that vanished or a label changing in
+/// place is no movement (primitive review of the ab9f59fb candidate: each let a second blind scroll go).
+pub(crate) fn scrolled_on(before: &[AreaItem], now: &[AreaItem], way: Direction) -> bool {
+    let once = |items: &[AreaItem], item: &AreaItem| {
+        let mut same = items.iter().filter(|i| i.0 == item.0 && i.1 == item.1 && i.2 == item.2);
+        match (same.next(), same.next()) { (Some(only), None) => Some(only.3), _ => None }
+    };
+    let mut forward = false;
+    for item in before.iter().filter(|i| !i.1.is_empty() || i.2.as_deref().is_some_and(|v| !v.is_empty())) {
+        let (Some(was), Some(is)) = (once(before, item), once(now, item)) else { continue };
+        if was[2] != is[2] || was[3] != is[3] || was[0] != is[0] {
+            continue;
         }
+        let moved = is[1] - was[1];
+        let toward = if way == Direction::Down { moved < 0 } else { moved > 0 };
+        if moved != 0 && !toward {
+            return false;
+        }
+        forward |= toward;
     }
-    h.finish()
+    forward
 }
 
 /// The Return after a verified direct edit ("…and press enter"). The goal is already spent (`confirm_and_act`

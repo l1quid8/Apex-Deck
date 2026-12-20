@@ -3024,7 +3024,11 @@ mod live {
             ("clock", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
             ("click_between", vec!["scroll", "click"], "Scrolling didn't show anything new, so I stopped"),
             ("moved", vec!["scroll", "scroll"], "I stopped there, but I couldn't confirm every step went in"),
-            ("no_area", vec!["scroll_at"], "Scrolling didn't show anything new, so I stopped"),
+            // Primitive review of the ab9f59fb candidate: none of these is the list moving the way it was scrolled.
+            ("wrong_way", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
+            ("reverse", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
+            ("hidden", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
+            ("label", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
         ] {
             let reply: Arc<Reply> = Arc::new(move |m, p| {
                 let mut a = default_reply(m, p)?;
@@ -3034,7 +3038,18 @@ mod live {
                     a["elements"][0]["frame"] = json!([0, 0, 50, 50]);
                     a["elements"].as_array_mut().unwrap().push(json!({"ref":"e3","role":"AXButton",
                         "label":format!("10:0{view}"),"enabled":true,"frame":[60,60,5,5],"value":null,"actions":["press"]}));
-                    if case == "moved" { a["elements"][1]["frame"] = json!([1, 9 + view, 5, 5]); }
+                    let second = json!({"ref":"e4","role":"AXStaticText","label":"Second","enabled":true,
+                        "frame":[1,30,5,5],"value":null,"actions":[]});
+                    if ["reverse", "hidden", "label"].contains(&case) { a["elements"].as_array_mut().unwrap().push(second); }
+                    let later = view > 1;
+                    match case {
+                        "moved" => a["elements"][1]["frame"] = json!([1, 20 - view, 5, 5]),
+                        "wrong_way" => a["elements"][1]["frame"] = json!([1, 9 + view, 5, 5]),
+                        "reverse" if later => a["elements"].as_array_mut().unwrap().swap(1, 3),
+                        "hidden" if later => { a["elements"].as_array_mut().unwrap().retain(|e| e["ref"] != "e2" && e["ref"] != "e4"); }
+                        "label" if later => a["elements"][1]["label"] = json!("Updated badge"),
+                        _ => {}
+                    }
                 }
                 if m == "driver/act" && p["proposal"]["verb"] == "scroll" {
                     a["status"] = json!("not_checked");
@@ -3045,9 +3060,7 @@ mod live {
             let d = decider(move |n, r| {
                 let v = view_of(r);
                 let scroll = prop(v, Verb::Scroll { target: "e1".into(), steps: 3, direction: Direction::Down });
-                let at = prop(v, Verb::ScrollAt { at: [80, 80], steps: 3, direction: Direction::Down });
                 Ok(match (case, n) {
-                    ("no_area", 0 | 1) => at,
                     ("click_between", 1) => click(v, "e3"),
                     ("click_between", 2) | (_, 0 | 1) => scroll,
                     _ => finish(v),
@@ -3057,10 +3070,38 @@ mod live {
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, "Scroll down the list").await;
             let seen = r.app.goal_over().await;
-            let sent: Vec<String> = acts_sent(&r).into_iter().map(|a| if a == "scroll" && case == "no_area" { "scroll_at".into() } else { a }).collect();
-            assert_eq!(sent, acts, "{case}");
+            assert_eq!(acts_sent(&r), acts, "{case}");
             assert_eq!(last_shelf(&seen), says, "{case}");
         }
+    }
+
+    #[test]
+    fn only_content_moving_the_way_it_was_scrolled_is_progress() {
+        // Primitive review of the ab9f59fb candidate: a list read in another order, contents that vanished and a badge
+        // relabelled in place each let a second blind scroll go. Only the same content moving the scrolled way counts.
+        use crate::apex_driver::decision::{area_items, scrolled_on, Direction, Observation};
+        let at = |elements: serde_json::Value| -> Observation {
+            let mut o = observation(1);
+            o["elements"] = elements;
+            serde_json::from_value(o).unwrap()
+        };
+        let item = |label: &str, y: i64| json!({"ref":"e9","role":"AXStaticText","label":label,"enabled":true,
+            "frame":[10, y, 30, 10],"value":null,"actions":[]});
+        let list = json!({"ref":"e1","role":"AXList","label":"","enabled":true,"frame":[0,0,90,80],"value":null,"actions":[]});
+        let area = [0, 0, 90, 80];
+        let before = area_items(&at(json!([list, item("One", 20), item("Two", 50)])), area);
+        let now = |els: serde_json::Value| area_items(&at(els), area);
+        assert!(scrolled_on(&before, &now(json!([list, item("One", 10), item("Two", 40)])), Direction::Down));
+        assert!(scrolled_on(&before, &now(json!([list, item("Two", 20), item("Three", 50)])), Direction::Down));
+        assert!(!scrolled_on(&before, &now(json!([list, item("One", 30), item("Two", 60)])), Direction::Down));
+        assert!(scrolled_on(&before, &now(json!([list, item("One", 30), item("Two", 60)])), Direction::Up));
+        assert!(!scrolled_on(&before, &now(json!([list, item("Two", 50), item("One", 20)])), Direction::Down), "reordered");
+        assert!(!scrolled_on(&before, &now(json!([list])), Direction::Down), "vanished");
+        assert!(!scrolled_on(&before, &now(json!([list, item("Badge", 20), item("Two", 50)])), Direction::Down), "relabelled");
+        assert!(!scrolled_on(&before, &now(json!([list, item("One", 10), item("Two", 60)])), Direction::Down), "split");
+        assert!(!scrolled_on(&before, &now(json!([list, item("One", 10), item("One", 40)])), Direction::Down), "ambiguous");
+        assert!(!scrolled_on(&[], &now(json!([list, item("One", 10)])), Direction::Down), "no area");
+        assert!(area_items(&at(json!([list, item("One", 20)])), [0; 4]).is_empty());
     }
 
     #[tokio::test]

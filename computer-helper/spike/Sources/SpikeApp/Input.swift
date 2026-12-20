@@ -587,9 +587,10 @@ final class Input {
     }, wait: events.wait)
   }
 
-  /// `beforePost` (ApexDriver Live) runs immediately before every key event pair; it throws to stop typing.
+  /// `beforePost` (ApexDriver Live) runs immediately before every key event pair, with the UTF-16 units that pair is
+  /// about to type (a newline or tab as itself); it throws to stop typing.
   func type(_ rawText: String, target: WindowTarget, id: String, mode: DeliveryMode,
-    beforePost: () throws -> Void = {}) throws {
+    beforePost: (_ pending: [UInt16]) throws -> Void = { _ in }) throws {
     // Treat CRLF and lone CR as one Return each.
     let text = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     try InputRequest.type(text)
@@ -604,7 +605,7 @@ final class Input {
     func flush() throws {
       guard !chunk.isEmpty else { return }
       try latch.check(id)
-      try beforePost()
+      try beforePost(chunk)
       guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
         let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
       else { throw Refusal("event_creation_failed") }
@@ -627,7 +628,7 @@ final class Input {
       if unit == 10 || unit == 9 {
         try flush()
         try latch.check(id)
-        try beforePost()
+        try beforePost([unit])
         try press(code: unit == 10 ? 36 : 48, pid: pid, mode: mode)
         pause(0.008)
         continue

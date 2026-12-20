@@ -65,6 +65,36 @@ public enum LiveText {
   }
 }
 
+/// One element exactly as read at one moment: raw role and subrole, the label (title, else description) and value
+/// whole (never cleaned, cut or published; no value for a secure field or one that couldn't be read), and the enabled
+/// state as read (nil when it couldn't be read, never assumed true). Every check right before input compares the
+/// element against this, not the signature (primitive review of the ab9f59fb candidate: a label or draft that changed
+/// past the signature's first 120 characters, or only in a line break, and an enabled state that stopped reading,
+/// still passed).
+public struct LiveExact: Equatable {
+  public let role: String
+  public let subrole: String
+  public let label: [UInt16]
+  public let value: [UInt16]?
+  public let enabled: Bool?
+  public init(role: String, subrole: String, label: String, value: String?, enabled: Bool?) {
+    let secure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    self.role = role; self.subrole = subrole; self.label = Array(label.utf16)
+    self.value = secure ? nil : value.map { Array($0.utf16) }; self.enabled = enabled
+  }
+
+  /// The same element, apart from its value: role, subrole, label and enabled state, each as read both times.
+  public func sameKind(_ other: LiveExact) -> Bool {
+    role == other.role && subrole == other.subrole && label == other.label && enabled == other.enabled
+  }
+
+  /// A later read may act on it: its role reads, it isn't disabled, and an enabled state read before still reads
+  /// (losing evidence is never permission).
+  public static func enabledHolds(_ before: Bool?, _ now: Bool?) -> Bool {
+    now != false && (before == nil || now != nil)
+  }
+}
+
 /// One AX node as the projector read it. `frame` is global points.
 /// Where in the window a node sits. Decides which nodes survive when the window has more than
 /// `maxElements` of them.
@@ -77,6 +107,8 @@ public struct LiveNode<H> {
   public var role: String, subrole: String, label: String
   public var value: String?
   public var enabled: Bool
+  /// The enabled state exactly as read: nil when it couldn't be (`enabled` then shows true).
+  public var enabledRead: Bool?
   public var frame: CGRect?
   public var actions: [String]
   public var handle: H
@@ -86,7 +118,7 @@ public struct LiveNode<H> {
               frame: CGRect?, actions: [String] = [], handle: H, zone: LiveZone = .body, focused: Bool = false) {
     self.zone = zone; self.focused = focused
     self.role = role; self.subrole = subrole; self.label = label; self.value = value
-    self.enabled = enabled; self.frame = frame; self.actions = actions; self.handle = handle
+    self.enabled = enabled; self.enabledRead = enabled; self.frame = frame; self.actions = actions; self.handle = handle
   }
 }
 
@@ -105,10 +137,13 @@ public struct LiveEntry<H> {
   /// nil when it couldn't be read or the element is secure. A draft that changed past what the signature keeps (its
   /// first 120 characters, line breaks dropped) still differs here (primitive review of the 0a262acf candidate).
   public let value: [UInt16]?
+  /// The element exactly as projected (for a word or pixel, its backing element's): what every check before input
+  /// compares. nil only for an entry built without a read, which no check accepts.
+  public let exact: LiveExact?
   public init(handle: H, role: String, frame: CGRect, signature: String = "", recognized: LiveRecognized? = nil,
-              value: [UInt16]? = nil) {
+              value: [UInt16]? = nil, exact: LiveExact? = nil) {
     self.handle = handle; self.role = role; self.frame = frame; self.signature = signature; self.recognized = recognized
-    self.value = value
+    self.value = value; self.exact = exact
   }
 
   /// Secure fields contribute no value. Text is cleaned exactly as the projection cleans it.
@@ -206,10 +241,12 @@ public enum LiveObservationBuilder {
                              enabled: n.enabled, frame: [r.x, r.y, r.w, r.h],
                              value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions))
       table[ref] = n.recognized.map {
-        LiveEntry(handle: n.handle, role: $0.backingRole, frame: $0.backingFrame, signature: $0.backingSignature, recognized: $0)
+        LiveEntry(handle: n.handle, role: $0.backingRole, frame: $0.backingFrame, signature: $0.backingSignature, recognized: $0,
+                  exact: $0.backingExact)
       } ?? LiveEntry(handle: n.handle, role: role, frame: f,
                      signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure),
-                     value: secure ? nil : n.value.map { Array($0.utf16) })
+                     value: secure ? nil : n.value.map { Array($0.utf16) },
+                     exact: LiveExact(role: n.role, subrole: n.subrole, label: n.label, value: n.value, enabled: n.enabledRead))
     }
     return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
                             elements: out, image: image, withheld: nil), table)
