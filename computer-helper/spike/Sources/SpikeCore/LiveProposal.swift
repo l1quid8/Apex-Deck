@@ -246,6 +246,20 @@ public enum LiveKeys {
     return out.joined(separator: "-")
   }
   public static func isCombo(_ keys: String) -> Bool { ucuName(keys) != nil }
+
+  /// The character a key with no modifier types on a US layout, or nil (a modifier, a non-character key, or a
+  /// combo). Only what a key types this way can be proven as its edit; another layout's character never matches,
+  /// so it is unconfirmed, never mistaken.
+  public static func typedCharacter(_ keys: String) -> String? {
+    guard !keys.contains("+"), isCombo(keys) else { return nil }
+    let named: [String: String] = [
+      "space": " ", "minus": "-", "equal": "=", "leftbracket": "[", "rightbracket": "]", "backslash": "\\",
+      "semicolon": ";", "quote": "'", "comma": ",", "period": ".", "slash": "/", "grave": "`",
+    ]
+    if let c = named[keys] { return c }
+    guard keys.utf8.count == 1, let c = keys.utf8.first, (0x61...0x7A).contains(c) || (0x30...0x39).contains(c) else { return nil }
+    return keys
+  }
 }
 
 /// Minimal strict JSON reader: objects keep order and reject duplicate keys (after unescaping),

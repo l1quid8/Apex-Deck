@@ -2968,6 +2968,134 @@ mod live {
     }
 
     #[tokio::test]
+    async fn an_unconfirmed_act_never_ends_as_all_done_and_typing_never_aims_at_a_control() {
+        // Primitive review of 0a262acf: typing aimed at a button went in and Finish said "All done"; two scrolls the
+        // helper couldn't confirm, on an unchanged screen, went in and Finish said "All done".
+        use crate::apex_driver::decision::Direction;
+        for (kind, status, acts, says) in [
+            ("button", "not_checked", vec![], "That isn't somewhere I can type, so I didn't type anything"),
+            ("type", "not_checked", vec!["type"], "I stopped there, but I couldn't confirm every step went in"),
+            ("type", "no_visible_change", vec!["type"], "I stopped there, but I couldn't confirm every step went in"),
+            ("type", "verified", vec!["type"], "All done"),
+            ("scroll", "not_checked", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
+            ("scroll", "no_visible_change", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
+            ("scroll", "verified", vec!["scroll", "scroll"], "All done"),
+            ("scroll-once", "not_checked", vec!["scroll"], "I stopped there, but I couldn't confirm every step went in"),
+        ] {
+            let reply: Arc<Reply> = Arc::new(move |m, p| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/observe" {
+                    a["elements"][0]["role"] = json!("AXList");
+                    if kind == "button" { a["elements"][0]["role"] = json!("AXButton"); }
+                }
+                if m == "driver/act" {
+                    a["status"] = json!(status);
+                    a["effects"] = json!(1);
+                    a["detail"] = json!(if status == "verified" { "changed" } else { status });
+                }
+                Some(a)
+            });
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                let scroll = prop(v, Verb::Scroll { target: "e1".into(), steps: 3, direction: Direction::Down });
+                Ok(match (n, kind) {
+                    (0, "button") => type_text(v, Some("e1"), "v1"),
+                    (0, "type") => type_text(v, None, "v1"),
+                    (0 | 1, "scroll") | (0, "scroll-once") => scroll,
+                    _ => finish(v),
+                })
+            }, false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Write “hello there” in the document").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(acts_sent(&r), acts, "{kind} {status}");
+            assert_eq!(last_shelf(&seen), says, "{kind} {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scroll_the_helper_could_not_confirm_needs_progress_in_its_own_area() {
+        // Primitive review of the 0a262acf candidate: after an unconfirmed scroll, a clock changing elsewhere on the
+        // screen, or an unverified click in between, let a second blind scroll go. Only the scrolled area showing
+        // something new does now, and only a confirmed scroll clears the guard.
+        use crate::apex_driver::decision::Direction;
+        for (case, acts, says) in [
+            ("clock", vec!["scroll"], "Scrolling didn't show anything new, so I stopped"),
+            ("click_between", vec!["scroll", "click"], "Scrolling didn't show anything new, so I stopped"),
+            ("moved", vec!["scroll", "scroll"], "I stopped there, but I couldn't confirm every step went in"),
+            ("no_area", vec!["scroll_at"], "Scrolling didn't show anything new, so I stopped"),
+        ] {
+            let reply: Arc<Reply> = Arc::new(move |m, p| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/observe" {
+                    let view = p["view"].as_i64().unwrap();
+                    a["elements"][0]["role"] = json!("AXList");
+                    a["elements"][0]["frame"] = json!([0, 0, 50, 50]);
+                    a["elements"].as_array_mut().unwrap().push(json!({"ref":"e3","role":"AXButton",
+                        "label":format!("10:0{view}"),"enabled":true,"frame":[60,60,5,5],"value":null,"actions":["press"]}));
+                    if case == "moved" { a["elements"][1]["frame"] = json!([1, 9 + view, 5, 5]); }
+                }
+                if m == "driver/act" && p["proposal"]["verb"] == "scroll" {
+                    a["status"] = json!("not_checked");
+                    a["detail"] = json!("not_checked");
+                }
+                Some(a)
+            });
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                let scroll = prop(v, Verb::Scroll { target: "e1".into(), steps: 3, direction: Direction::Down });
+                let at = prop(v, Verb::ScrollAt { at: [80, 80], steps: 3, direction: Direction::Down });
+                Ok(match (case, n) {
+                    ("no_area", 0 | 1) => at,
+                    ("click_between", 1) => click(v, "e3"),
+                    ("click_between", 2) | (_, 0 | 1) => scroll,
+                    _ => finish(v),
+                })
+            }, false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Scroll down the list").await;
+            let seen = r.app.goal_over().await;
+            let sent: Vec<String> = acts_sent(&r).into_iter().map(|a| if a == "scroll" && case == "no_area" { "scroll_at".into() } else { a }).collect();
+            assert_eq!(sent, acts, "{case}");
+            assert_eq!(last_shelf(&seen), says, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_click_a_return_follows_arms_it() {
+        // Primitive review of the 0a262acf candidate: the click before a named Return went with no arm flag, so real
+        // input between the click and the Return was no takeover. The click is the Return's armed step now.
+        let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+            let mut a = default_reply(m, p)?;
+            if m == "driver/observe" {
+                a["elements"][0]["label"] = json!("Pay");
+                let mut row = a["elements"][0].clone();
+                row["label"] = json!("Pay Now");
+                row["ref"] = json!("e3");
+                row["frame"] = json!([1, 17, 5, 5]);
+                a["elements"].as_array_mut().unwrap().push(row);
+            }
+            Some(a)
+        });
+        let d = decider(|n, r| {
+            let v = view_of(r);
+            Ok(match n { 0 => click(v, "e3"), 1 => press_key(v, "return"), _ => finish(v) })
+        }, false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "click Pay Now and press Enter").await;
+        r.app.goal_over().await;
+        let log = r.log.lock().unwrap();
+        let acts: Vec<&serde_json::Value> = log.iter().filter(|(m, _)| m == "driver/act").map(|(_, p)| p).collect();
+        assert_eq!(acts.len(), 2, "{acts:?}");
+        assert_eq!(acts[0]["proposal"]["verb"], "click");
+        assert_eq!(acts[0]["arm"], true, "{:?}", acts[0]);
+        assert!(acts[1].get("arm").is_none(), "{:?}", acts[1]);
+    }
+
+    #[tokio::test]
     async fn typing_never_carries_a_return_or_tab() {
         // Primitive review of c83f2a78: "hello\n\n" previewed as "hello" and the helper typed two Returns. Neither
         // verb carries a control key: nothing is cued or sent.

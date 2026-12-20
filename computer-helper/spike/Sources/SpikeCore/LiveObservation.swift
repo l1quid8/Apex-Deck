@@ -101,8 +101,14 @@ public struct LiveEntry<H> {
   public let signature: String
   /// A line of text read off the frame: `handle`, `role`, `frame` and `signature` are its backing element's.
   public let recognized: LiveRecognized?
-  public init(handle: H, role: String, frame: CGRect, signature: String = "", recognized: LiveRecognized? = nil) {
+  /// The element's whole value as it read when projected, UTF-16 unit by unit: never cleaned, cut or published, and
+  /// nil when it couldn't be read or the element is secure. A draft that changed past what the signature keeps (its
+  /// first 120 characters, line breaks dropped) still differs here (primitive review of the 0a262acf candidate).
+  public let value: [UInt16]?
+  public init(handle: H, role: String, frame: CGRect, signature: String = "", recognized: LiveRecognized? = nil,
+              value: [UInt16]? = nil) {
     self.handle = handle; self.role = role; self.frame = frame; self.signature = signature; self.recognized = recognized
+    self.value = value
   }
 
   /// Secure fields contribute no value. Text is cleaned exactly as the projection cleans it.
@@ -202,7 +208,8 @@ public enum LiveObservationBuilder {
       table[ref] = n.recognized.map {
         LiveEntry(handle: n.handle, role: $0.backingRole, frame: $0.backingFrame, signature: $0.backingSignature, recognized: $0)
       } ?? LiveEntry(handle: n.handle, role: role, frame: f,
-                     signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure))
+                     signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure),
+                     value: secure ? nil : n.value.map { Array($0.utf16) })
     }
     return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
                             elements: out, image: image, withheld: nil), table)

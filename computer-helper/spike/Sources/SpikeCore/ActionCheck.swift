@@ -21,9 +21,14 @@ public struct ActionView: Equatable {
   /// Set by `ActionCheck.run` on the final post-action view: whether a pixel-only change held in two
   /// consecutive samples outside the ambient mask. nil on views `run` never judged.
   public var pixelsConfirmed: Bool?
-  /// The acted element's own live signature (label, value, enabled), when the act named one. Set by the caller's
-  /// `observe`; only `confirmed` reads it.
-  public var targetSignature: String?
+  /// The acted element's own attributes, one reading each in a fixed order (role, subrole, title, description, value,
+  /// enabled), when the act named one and its role could be read; an attribute that couldn't be read is nil. Set by
+  /// the caller's `observe`; only `confirmed` reads it. An unreadable element is nil, never empty readings (primitive
+  /// review of 0a262acf: a click target whose reads all failed counted as changed).
+  public var targetState: [String?]?
+  /// How far the scrolled area's own scroll bar stands, signed so that the requested direction is larger. Set by
+  /// the caller's `observe` for a scroll whose scroll bar could be read; only `confirmed` reads it.
+  public var targetScroll: Double?
   public init(frontPID: Int32? = nil, frontName: String = "", windowID: UInt32? = nil, windowTitle: String = "",
     windowCount: Int = 0, focusedElement: Int? = nil, focusedRole: String = "", focusedValue: Int? = nil,
     selection: [Int]? = nil, pixels: [UInt8]? = nil, pixelsConfirmed: Bool? = nil) {
@@ -285,22 +290,42 @@ public enum ActionCheck {
   ///
   /// Pixels never verify (primitive review of the 9b2760b5 candidate: a hover's highlight, a resize, or another
   /// focused window passed as a click's or scroll's effect). A held pixel change leaves it unknown; still pixels with
-  /// no accessibility change at all is "no visible change" (false). A scroll is therefore never verified.
+  /// no accessibility change at all is "no visible change" (false). A scroll is verified only by its own scroll bar.
   public static func confirmed(_ kind: EffectKind, before: ActionView, after: ActionView, strayFront: ActionView?,
     typed: String? = nil) -> Bool? {
     if strayFront != nil { return nil }
     let own: Bool
     switch kind {
     case .text: own = typed.map { typedExactly(before, after, typed: $0) } ?? false
-    case .key: own = valueChangedInPlace(before, after) || newWindow(before, after)
-    case .click:
-      own = (before.targetSignature != nil && after.targetSignature != nil && before.targetSignature != after.targetSignature)
-        || newWindow(before, after)
-    case .scroll: own = false
+    // A key with a known character must leave exactly that character (primitive review of 0a262acf: an unrelated
+    // draft replacing the field counted as the minus key's edit). Other keys: the focused value changed in place.
+    case .key: own = typed.map { typedExactly(before, after, typed: $0) } ?? (valueChangedInPlace(before, after) || newWindow(before, after))
+    case .click: own = targetChanged(before.targetState, after.targetState) || newWindow(before, after)
+    // A scroll: the scrolled area's own scroll bar moved the requested way. No scroll bar, no proof.
+    case .scroll: own = scrolled(before, after)
     }
     if own { return true }
     guard before.pixels != nil, after.pixels != nil, let held = after.pixelsConfirmed else { return nil }
     return held || axChanged(before, after) ? nil : false
+  }
+
+  /// The clicked element itself changed: some attribute read both times reads differently. Every attribute must have
+  /// read the same way both times (a value both times, or none both times): a read that failed on one side only is no
+  /// evidence, so it never verifies (primitive review of the 0a262acf candidate: a lost title or value read as a
+  /// change of the flattened signature).
+  public static func targetChanged(_ before: [String?]?, _ after: [String?]?) -> Bool {
+    guard let before, let after, !before.isEmpty, before.count == after.count,
+      zip(before, after).allSatisfy({ ($0 == nil) == ($1 == nil) }) else { return false }
+    return zip(before, after).contains { a, b in
+      guard let a, let b else { return false }
+      return !a.utf16.elementsEqual(b.utf16)
+    }
+  }
+
+  /// The scrolled area's scroll bar moved the requested way (`targetScroll` is signed so that way is larger).
+  public static func scrolled(_ before: ActionView, _ after: ActionView) -> Bool {
+    guard let a = before.targetScroll, let b = after.targetScroll, a.isFinite, b.isFinite else { return false }
+    return b > a + 0.0001
   }
 
   /// Focus moved to another window of the app and the app has one more window than before: the act opened it. Focus

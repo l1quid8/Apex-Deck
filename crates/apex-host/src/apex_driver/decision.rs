@@ -1149,6 +1149,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut replans = 0u8;
     // The box a direct typing command named, by label and role, for a following Return (`submit`).
     let mut bound_field: Option<(String, String)> = None;
+    // An act whose effect the helper couldn't confirm: the goal never ends as "All done" after it (primitive review of
+    // 0a262acf: typing aimed at a button, or two blind scrolls, then Finish, said "All done").
+    let mut unconfirmed = false;
+    // The area a scroll the helper couldn't confirm went into, and what it showed then. Another scroll goes only once
+    // that same area shows something new, never blind into the same view (primitive review of 0a262acf). Only a
+    // confirmed scroll clears it: a click or a key in between never does, and a change elsewhere on the screen (a
+    // clock, a badge) is not progress (primitive review of the 0a262acf candidate).
+    let mut blind_scroll: Option<([i64; 4], u64)> = None;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
@@ -1443,6 +1451,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 };
                 return run.end(gen, "steer", "ask", text);
             }
+            Verb::Finish { .. } if unconfirmed => {
+                return run.end(gen, "warn", "finish_unconfirmed", "I stopped there, but I couldn't confirm every step went in")
+            }
             Verb::Finish { .. } => return run.end(gen, "status", "finish", "All done"),
             Verb::Stop { reason } => {
                 let text = match reason {
@@ -1538,7 +1549,21 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 };
                 return run.end(gen, "steer", "element_disabled", &disabled_sentence(plain_label(&element.label), what));
             }
+            // Typing is never aimed at a control that doesn't take text (primitive review of 0a262acf: the helper
+            // clicked a button or a link to focus it). The helper proves the field itself; this refuses the plain cases
+            // before anything is asked.
+            if matches!(&proposal.verb, Verb::TypeText { .. }) && NOT_TEXT_ROLES.contains(&element.role.as_str()) {
+                return run.end(gen, "steer", "not_a_text_box", "That isn't somewhere I can type, so I didn't type anything");
+            }
         }
+        let scrolling = matches!(&proposal.verb, Verb::Scroll { .. } | Verb::ScrollAt { .. });
+        if scrolling && blind_scroll.is_some_and(|(area, was)| area_print(&observation, area) == was) {
+            run.deps.activity.log("notice", json!({"code":"scroll_no_progress"}));
+            return run.end(gen, "steer", "scroll_no_progress", "Scrolling didn't show anything new, so I stopped");
+        }
+        // The area this scroll goes into, as the screen shows it now. A scroll with no area found leaves none, so if it
+        // isn't confirmed nothing proves the next one moves anything: it stops.
+        let scroll_area = scrolling.then(|| scrolled_area(&observation, &proposal.verb)).flatten();
         if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
             run.alive(gen)?;
             run.deps.activity.log("goal_end", json!({"kind":"status","code":"budget_limit"}));
@@ -1553,10 +1578,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // A step of a request read whole that a Return follows arms the helper the same way (primitive review of
         // 9b2760b5): the Return then goes only into the very field that step changed, still holding what it left
         // there, with real input in between ending the goal.
+        // A click a Return follows arms it too (primitive review of the 0a262acf candidate: real input between the
+        // verified click and the Return was no takeover).
         let feeds_return = steps.as_ref().is_some_and(|s| {
             let done = run.core.lock().unwrap().steps_done;
-            matches!(s.get(done), Some(Step::Typed(_) | Step::Key(_))) && matches!(s.get(done + 1), Some(Step::Return(_)))
-        }) && matches!(&proposal.verb, Verb::TypeText { target: None, .. } | Verb::PressKey { .. });
+            matches!(s.get(done + 1), Some(Step::Return(_)))
+                && matches!((s.get(done), &proposal.verb), (Some(Step::Typed(_)), Verb::TypeText { target: None, .. })
+                    | (Some(Step::Key(_)), Verb::PressKey { .. }) | (Some(Step::Click(_)), Verb::Click { .. }))
+        });
         let arm = (bound_field.is_some() && then.is_some()) || feeds_return;
         // Past `step_gate`, an act of a request read whole is its next step: spent the moment it is sent, never
         // before (review of 7f4ac432: a takeover before approval sends nothing).
@@ -1577,6 +1606,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         let receipt = receipt?;
         acted = true;
+        let confirmed = receipt.status == ReceiptStatus::Verified && receipt.effects >= 1;
+        if !confirmed && (receipt.effects >= 1 || receipt.status == ReceiptStatus::Verified) {
+            unconfirmed = true;
+        }
+        if scrolling {
+            blind_scroll = if confirmed { None } else {
+                let area = scroll_area.unwrap_or([0; 4]);
+                Some((area, area_print(&observation, area)))
+            };
+        }
         // A step of a request read whole counts only on the helper's verified receipt with an effect: nothing else
         // (not checked, no visible change, uncertain) is success or lets the next step go, and nothing is retried.
         if let (Some(steps), true) = (&steps, step_act) {
@@ -1657,6 +1696,48 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         last_receipt = Some(receipt);
     }
     run.end(gen, "steer", "step_limit", "I've taken a lot of steps — tell me what to do next")
+}
+
+/// Controls that never take typed text. Typing aimed at one is refused before anything is asked.
+const NOT_TEXT_ROLES: &[&str] = &[
+    "AXButton", "AXLink", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXSlider",
+    "AXIncrementor", "AXStepper", "AXDisclosureTriangle", "AXMenuItem", "AXSegmentedControl", "AXColorWell", "AXTab",
+    "AXImage", "AXScrollArea", "AXList", "AXTable", "AXOutline", "AXRow", "AXCell",
+];
+
+/// Roles a scroll moves the contents of.
+const SCROLL_AREA_ROLES: &[&str] = &["AXScrollArea", "AXList", "AXTable", "AXOutline", "AXWebArea"];
+
+/// Where a scroll goes: a named scroll target's own frame, or for a point, the smallest scrolling area holding it.
+/// `None` when neither is on the screen.
+fn scrolled_area(o: &Observation, verb: &Verb) -> Option<[i64; 4]> {
+    match verb {
+        Verb::Scroll { target, .. } => find_element(o, target).map(|e| e.frame),
+        Verb::ScrollAt { at, .. } => o.elements.iter()
+            .filter(|e| SCROLL_AREA_ROLES.contains(&e.role.as_str()) && holds(e.frame, [at[0] as i64, at[1] as i64]))
+            .min_by_key(|e| e.frame[2].max(0) * e.frame[3].max(0))
+            .map(|e| e.frame),
+        _ => None,
+    }
+}
+
+fn holds(f: [i64; 4], p: [i64; 2]) -> bool {
+    f[2] > 0 && f[3] > 0 && (f[0]..f[0] + f[2]).contains(&p[0]) && (f[1]..f[1] + f[3]).contains(&p[1])
+}
+
+/// What one area shows, as one number: the role, name and place of every element centred inside it. A value changing
+/// in place (a clock, a meter) is not the area scrolling; contents moving or new ones coming in are. An empty area
+/// (`[0; 4]`) holds nothing, so it never shows progress.
+fn area_print(o: &Observation, area: [i64; 4]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for e in &o.elements {
+        let centre = [e.frame[0] + e.frame[2] / 2, e.frame[1] + e.frame[3] / 2];
+        if e.frame != area && holds(area, centre) {
+            (&e.role, &e.label, e.frame).hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 /// The Return after a verified direct edit ("…and press enter"). The goal is already spent (`confirm_and_act`
@@ -2134,7 +2215,7 @@ async fn confirm_and_act(
     if submit_into.is_some() && !matches!(&proposal.verb, Verb::PressKey { keys } if is_return(keys)) {
         return None;
     }
-    if arm && !matches!(&proposal.verb, Verb::ReplaceField { .. } | Verb::TypeText { target: None, .. })
+    if arm && !matches!(&proposal.verb, Verb::ReplaceField { .. } | Verb::TypeText { target: None, .. } | Verb::Click { .. })
         && !matches!(&proposal.verb, Verb::PressKey { keys } if submits(keys).is_none())
     {
         return None;

@@ -510,6 +510,9 @@ final class LiveSession: @unchecked Sendable {
         case .replaceField: return true
         case .typeText(let ref, _): return ref == nil
         case .pressKey(let keys): return !Self.isReturn(keys)
+        // A named click a Return follows (primitive review of the 0a262acf candidate: real input between the verified
+        // click and the Return was no takeover).
+        case .click: return true
         default: return false
         }
       }()
@@ -622,7 +625,7 @@ final class LiveSession: @unchecked Sendable {
       switch changed {
       case .some(true):
         // A verified replacement arms exactly one Host Return into it, unless anything interrupted meanwhile.
-        if arm, Self.armable(act) {
+        if arm, Self.armsReturn(act) {
           lock.lock()
           if generation == pg, !takeoverLatched, !stopping { armedReturn = pg }
           lock.unlock()
@@ -646,6 +649,12 @@ final class LiveSession: @unchecked Sendable {
     case .pressKey(let keys): return !isReturn(keys)
     default: return false
     }
+  }
+
+  /// The acts the Host may send with `arm`: an edit (`armable`) or a named click a Return follows.
+  static func armsReturn(_ act: LiveAct) -> Bool {
+    if case .click = act { return true }
+    return armable(act)
   }
 
   /// A Return combo the Host may send `into` a field: Return, optionally held with modifiers.

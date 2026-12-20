@@ -890,15 +890,50 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertTrue(backend.delivered.isEmpty)
   }
 
-  func testArmIsABoolOnAnEditOnly() {
+  func testArmIsABoolOnAnEditOrANamedClickOnly() {
     ready()
-    var p: [String: Any] = ["binding": binding(id: action2), "proposal": click, "arm": true]
+    var p: [String: Any] = ["binding": binding(id: action2), "proposal": ["verb": "scroll", "view": 1, "ref": "e1",
+      "direction": "down", "steps": 1], "arm": true]
     approve(action2)
     XCTAssertEqual(result(call("driver/act", p))["detail"] as? String, "bad_proposal")
     p = ["binding": binding(id: action2), "proposal": ["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"],
       "value": "hello", "arm": 1]
     XCTAssertEqual(result(call("driver/act", p))["detail"] as? String, "bad_proposal")
+    p = ["binding": binding(id: action2), "proposal": click, "arm": 1]
+    XCTAssertEqual(result(call("driver/act", p))["detail"] as? String, "bad_proposal")
     XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  /// Primitive review of the 0a262acf candidate: after a verified click a Return followed, real input between them
+  /// (a key, a button, the wheel, the pointer moving) was no takeover. A click the Host arms now holds its Return the
+  /// way an armed edit does.
+  func testAnArmedClicksReturnEndsOnRealInputAndGoesOnceOtherwise() {
+    for kind: LiveHumanEvent.Kind in [.key, .pointerButton, .scroll, .pointerMove] {
+      setUp(); ready()
+      XCTAssertEqual(act(click, id: action2, arm: true)["status"] as? String, "verified")
+      live.human(LiveHumanEvent(kind: kind, location: CGPoint(x: 900, y: 900)))
+      drain()
+      sink.lock(); let tookOver = sent.contains { ($0["method"] as? String) == "driver/takeover" }; sink.unlock()
+      XCTAssertTrue(tookOver, "\(kind)")
+      call("driver/observe", ["view": 2, "detail": "ax"])
+      call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+      autoApprove = false
+      XCTAssertEqual(act(["verb": "press_key", "view": 2, "keys": "return"], view: 2, id: action3)["detail"] as? String,
+        "submit_unarmed", "\(kind)")
+      XCTAssertEqual(backend.delivered, [.click(ref: "e1")], "\(kind)")
+      autoApprove = true
+    }
+    setUp(); ready()
+    XCTAssertEqual(act(click, id: action2, arm: true)["status"] as? String, "verified")
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action3)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.click(ref: "e1"), .pressKey(keys: "return")])
+    // An unverified armed click lets no Return follow.
+    setUp(); ready(); backend.result = nil
+    _ = act(click, id: action2, arm: true)
+    backend.result = true
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action3)["detail"] as? String, "submit_unarmed")
   }
 
   func testAModifiedReturnGoesIntoTheFieldExactlyAsApproved() {

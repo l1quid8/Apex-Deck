@@ -582,10 +582,21 @@ final class ActionCheckTests: XCTestCase {
     // A value change in a different focused element is not the key's.
     var moved = typed; moved.focusedElement = 12
     XCTAssertNotEqual(ActionCheck.confirmed(.key, before: base, after: moved, strayFront: nil), true)
-    // The clicked element's own signature changing verifies a click.
-    var labelled = base; labelled.targetSignature = "Pause"
-    var flipped = base; flipped.targetSignature = "Play"
+    // The clicked element's own attribute changing verifies a click.
+    var labelled = base; labelled.targetState = ["AXButton", nil, "Pause", nil, nil, "1"]
+    var flipped = base; flipped.targetState = ["AXButton", nil, "Play", nil, nil, "1"]
     XCTAssertEqual(ActionCheck.confirmed(.click, before: labelled, after: flipped, strayFront: nil), true)
+    // Primitive review of the 0a262acf candidate: a title or value read that failed on one side only is no change.
+    var lostTitle = base; lostTitle.targetState = ["AXButton", nil, nil, nil, nil, "1"]
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: labelled, after: lostTitle, strayFront: nil), true)
+    var field = base; field.targetState = ["AXTextField", nil, "To", nil, "bob", "1"]
+    var lostValue = base; lostValue.targetState = ["AXTextField", nil, "To", nil, nil, "1"]
+    var lostEnabled = base; lostEnabled.targetState = ["AXTextField", nil, "To", nil, "bob", nil]
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: field, after: lostValue, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: field, after: lostEnabled, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: field, after: field, strayFront: nil), true)
+    var short = base; short.targetState = ["AXTextField", nil, "To", nil, "bob"]
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: field, after: short, strayFront: nil), true)
     // Primitive review of the 9b2760b5 candidate: focus on another window of the app is not an act's effect; a new
     // window it opened (one more than before, and focused) is.
     var otherWindow = base; otherWindow.windowID = 77
@@ -608,6 +619,30 @@ final class ActionCheckTests: XCTestCase {
     // Still pixels and an unrelated AX change: unknown, never verified.
     var stillTitle = still; stillTitle.windowTitle = "Other"
     XCTAssertNil(ActionCheck.confirmed(.click, before: shot, after: stillTitle, strayFront: nil))
+  }
+
+  /// Primitive review of 0a262acf: a key that types a known character is verified only by exactly that character
+  /// landing in place; a scroll only by its own scroll bar moving the requested way; an unreadable click target
+  /// (nil signature) never.
+  func testAKeysCharacterAScrollBarAndAReadableTargetAreTheOnlyProofs() {
+    var base = view(); base.focusedElement = 5; base.windowID = 3; base.focusedText = "ab"; base.selection = [2, 0]
+    base.focusedValue = 1
+    var minus = base; minus.focusedText = "ab-"; minus.focusedValue = 2
+    var draft = base; draft.focusedText = "unrelated draft"; draft.focusedValue = 3
+    XCTAssertEqual(ActionCheck.confirmed(.key, before: base, after: minus, strayFront: nil, typed: "-"), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.key, before: base, after: draft, strayFront: nil, typed: "-"), true)
+    var low = base; low.targetScroll = 0.2
+    var high = base; high.targetScroll = 0.5
+    XCTAssertEqual(ActionCheck.confirmed(.scroll, before: low, after: high, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.scroll, before: high, after: low, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.scroll, before: low, after: low, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.scroll, before: base, after: high, strayFront: nil), true)
+    var readable = base; readable.targetState = ["AXButton", nil, "Send", nil, nil, "1"]
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: readable, after: base, strayFront: nil), true)
+    XCTAssertEqual(LiveKeys.typedCharacter("minus"), "-")
+    XCTAssertEqual(LiveKeys.typedCharacter("a"), "a")
+    XCTAssertEqual(LiveKeys.typedCharacter("7"), "7")
+    for none in ["shift+a", "cmd+minus", "tab", "return", "delete", "up", "f1"] { XCTAssertNil(LiveKeys.typedCharacter(none), none) }
   }
 
   /// Primitive review of the 9b2760b5 candidate: a field that took "hel" of "hello", or other text, counted as typed
