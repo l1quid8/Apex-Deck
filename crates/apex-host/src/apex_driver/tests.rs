@@ -1348,9 +1348,10 @@ mod live {
         assert!(!methods.iter().any(|m| m == "driver/act"));
     }
 
-    /// A frame notice that lands while the model is thinking makes its answer stale: the answer
-    /// is dropped, the window is observed again, and only the newer answer can be used. A notice
-    /// is not an observation by itself (no new view until the loop decides to look).
+    /// A frame notice that lands while the model is thinking makes its answer stale: the request is
+    /// dropped where it stands (its answer is never waited for), the window is observed again, and
+    /// only the newer answer can be used. A notice is not an observation by itself: the extra look
+    /// is the loop's, and it is taken after the drop (review of 805f34df).
     #[tokio::test]
     async fn a_frame_change_during_inference_discards_the_answer_and_observes_again() {
         let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
@@ -1362,15 +1363,16 @@ mod live {
             while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
         }).await.unwrap();
         assert_eq!(r.count("driver/observe"), 1);
-        // The window repainted while the model was thinking. Nothing is observed on the notice.
+        // The window repainted while the model was thinking, and the held answer never came.
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame","params":{"session":r.app.session,"revision":1}}));
-        sleep(Duration::from_millis(80)).await;
-        assert_eq!(r.count("driver/observe"), 1, "a notice must not publish a view");
-        hold.add_permits(1);
         timeout(Duration::from_secs(2), async {
             while r.count("driver/observe") < 2 { sleep(Duration::from_millis(10)).await }
         }).await.expect("the stale answer is thrown away and the window is looked at again");
-        hold.add_permits(1);
+        assert_eq!(r.count("driver/observe"), 2, "one extra look, not a loop of them");
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) < 2 { sleep(Duration::from_millis(10)).await }
+        }).await.expect("the newer picture is decided on");
+        hold.add_permits(2);
         r.app.until(is_confirm).await;
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 2, "exactly one answer was thrown away");
         assert_eq!(r.count("driver/act"), 0, "nothing is sent before approval");
@@ -1388,18 +1390,69 @@ mod live {
         assert_eq!(r.count("driver/observe"), 1);
     }
 
-    /// A window that never stops repainting must still get to act: the discards are bounded.
+    /// A window that never stops repainting must still stop safely: the discards are bounded, and
+    /// the answer that would land after the budget is spent is never used. The review of 805f34df
+    /// reproduced the old code using a known-stale fourth answer.
     #[tokio::test]
-    async fn a_constantly_repainting_window_still_gets_one_answer_used() {
-        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
+    async fn a_constantly_repainting_window_stops_instead_of_using_a_stale_answer() {
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let d = holding_decider(always_click, hold.clone());
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
         goal(&mut r.app, "press it").await;
-        for revision in 1..=20u64 {
-            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame","params":{"session":r.app.session,"revision":revision}}));
-            sleep(Duration::from_millis(5)).await;
+        // Four changes in a row, each one landing while the model is still thinking.
+        for (call, revision) in (1..=4u64).enumerate() {
+            timeout(Duration::from_secs(2), async {
+                while d.calls.load(Ordering::SeqCst) <= call { sleep(Duration::from_millis(10)).await }
+            }).await.expect("the model was asked");
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":revision}}));
+            sleep(Duration::from_millis(80)).await;
+            if call < 3 {
+                timeout(Duration::from_secs(2), async {
+                    while r.count("driver/observe") < call as usize + 2 { sleep(Duration::from_millis(10)).await }
+                }).await.expect("a dropped answer is looked at again");
+            }
         }
-        // Past the bound the newest answer is used rather than looping forever.
-        timeout(Duration::from_secs(3), r.app.until(is_confirm)).await.expect("a decision is reached");
-        assert!(r.decider.calls.load(Ordering::SeqCst) <= 5, "bounded retries");
+        // Nothing is held any more: a released answer would only prove the stale one was used.
+        hold.add_permits(4);
+        let said = r.app.goal_over().await;
+        let text = said.iter().rev().find_map(|v| v["message"]["spans"][0]["text"].as_str()).unwrap_or_default();
+        assert!(text.contains("kept changing"), "{text}");
+        assert_eq!(r.count("driver/act"), 0, "no stale answer acted");
+        assert_eq!(r.count("driver/observe"), 4, "four looks, one per change");
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 4);
+    }
+
+    /// A rebind starts the helper's count again at one. A notice from the new window must still
+    /// count, and a late notice from the window before it must not (review of 805f34df).
+    #[tokio::test]
+    async fn a_new_binding_counts_from_one_and_an_old_windows_late_notice_is_dropped() {
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let d = holding_decider(always_click, hold.clone());
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        // The window before this goal reached a high count.
+        for revision in 1..=40u64 {
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":revision}}));
+        }
+        goal(&mut r.app, "press it").await;
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
+        }).await.unwrap();
+        // The new window's first frame: generation 2, revision 1, below the old window's 40.
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+            "params":{"session":r.app.session,"generation":2,"revision":1}}));
+        timeout(Duration::from_secs(2), async {
+            while r.count("driver/observe") < 2 { sleep(Duration::from_millis(10)).await }
+        }).await.expect("the new binding's low revision still counts");
+        // A late notice from the old window: a higher revision, but an older binding, so it is not
+        // this window's change.
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+            "params":{"session":r.app.session,"generation":1,"revision":41}}));
+        sleep(Duration::from_millis(120)).await;
+        assert_eq!(r.count("driver/observe"), 2, "an old window's notice is not the new one's change");
     }
 
     #[tokio::test]

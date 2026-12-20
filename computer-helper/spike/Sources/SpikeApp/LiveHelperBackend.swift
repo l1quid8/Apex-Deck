@@ -176,8 +176,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var target: WindowTarget?
   private var capture: LiveCapture?
   private var captureStarted = false
-  /// Called on the capture queue for each material repaint, already bound to the session's notice.
-  private var onFrame: (@Sendable (UInt64) -> Void)?
+  /// Called on the capture queue for each material repaint, already bound to the session's notice. It carries the
+  /// capture's generation as well as its revision: a new capture starts counting again from one (review of 805f34df).
+  private var onFrame: (@Sendable (UInt64, UInt64) -> Void)?
+  /// Which capture this binding is, handed to the new `LiveCapture`. Only ever counts up, so a late notice from the
+  /// window before it is told apart from the current one.
+  private var frameGeneration: UInt64 = 0
   private var appName = ""
   private var observedWindowFrame = CGRect.zero
   private var lastTitle = ""
@@ -203,7 +207,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private let pages: DriverPageAccess?
 
   /// Wired by `Server` to the session's `driver/frame` notice, so the backend needs no session handle.
-  func onFrameChange(_ handler: @escaping @Sendable (UInt64) -> Void) { onFrame = handler }
+  func onFrameChange(_ handler: @escaping @Sendable (UInt64, UInt64) -> Void) { onFrame = handler }
 
   init(activity: ActivityTap?, electron: ElectronAccess? = nil) {
     self.activity = activity
@@ -326,7 +330,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     latch.setTarget(row.pid); latch.start()
     listener = activity?.add(latch)
     // Capture is optional: without Screen Recording the AX-only projection still works.
-    let capture = LiveCapture(windowID: CGWindowID(row.windowID))
+    frameGeneration &+= 1
+    let capture = LiveCapture(windowID: CGWindowID(row.windowID), generation: frameGeneration)
     capture.onFrameChange = onFrame
     self.capture = capture
     let started = DispatchSemaphore(value: 0)
@@ -1101,6 +1106,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
+      // The instant the press really goes: this is the last thing before mouse-down or the first
+      // wheel event, after the pointer has moved and settled. `dispatch`'s own stamp was taken
+      // before that move, so a hover repaint could otherwise be read as the click's effect
+      // (review of 805f34df).
+      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
     }
     let pid = t.app.processIdentifier
     let role: (AXUIElement) -> String? = { string($0, kAXRoleAttribute) }

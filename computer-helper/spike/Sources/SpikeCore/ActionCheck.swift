@@ -116,11 +116,13 @@ public enum ActionCheck {
   /// means the window did not repaint. With `envelope` nil or unusable, everything below behaves
   /// exactly as without it.
   ///
-  /// `dispatch` is the instant the input actually went out (the caller's own last check, then a
-  /// clock read). A frame stamped at or before it was captured before anything was sent, so it can
-  /// never count as the effect: a hover repaint between the baseline and the event is not the
-  /// action. Each confirming sample must also use a *newer* frame than the last one spent, so
-  /// polling one cached frame twice can no longer satisfy the two-sample rule.
+  /// `dispatch` is a clock read taken at the caller's own last check, so it can be earlier than the
+  /// first event by the whole pointer move. `dispatched` is the instant the first event really went,
+  /// recorded inside `act` at the key, mouse-down or first wheel event; it is the stamp used. A frame
+  /// at or before it was captured before anything was sent, so it can never count as the effect: a
+  /// hover repaint between the baseline and the event is not the action. Each confirming sample must
+  /// also use a *newer* frame than the last one spent, so polling one cached frame twice can no
+  /// longer satisfy the two-sample rule.
   public static func run(targetPID: Int32, background: Bool = false, validate: () throws -> Void, focus: () throws -> Void,
     front: (() -> (pid: Int32?, name: String))? = nil,
     prepare: () throws -> Void, observe: () -> ActionView, quietThumbnail: (() -> [UInt8]?)? = nil,
@@ -171,12 +173,13 @@ public enum ActionCheck {
           before.pixels = nil
         }
       }
+      // The clock reading is only a floor. The caller's own stamp is taken inside `act`, at the
+      // actual key, mouse-down or first wheel event, after the pointer move: a frame captured
+      // during the hover repaint is not the act's effect, and a returned reading (taken before the
+      // move) can never stand in for it (review of 805f34df).
       if reference != nil { actStamp = try dispatch() ?? now() }
       try act()
-      // `dispatch` runs before the input is prepared (pointer move, settle, mouse-down), so the
-      // stamp it returns can predate the first event by a whole hover delay. The caller's own
-      // dispatch instant, recorded at its last check before the first event, replaces it.
-      if reference != nil, let real = dispatched?(), real > actStamp { actStamp = real }
+      if reference != nil, let real = dispatched?() { actStamp = max(actStamp, real) }
     } catch {
       // A field click can raise the target and the typing then fail: put the front right,
       // then hand back the original error unchanged.

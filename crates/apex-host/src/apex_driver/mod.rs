@@ -586,14 +586,21 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     ctx.say(phase_event("held"));
                 }
                 Some(Note::Confirmed { action_id, approved }) => ctx.confirmed(&action_id, approved),
-                Some(Note::Frame(revision)) => {
+                Some(Note::Frame { generation, revision }) => {
                     // Only the counter moves. A notice is not an observation: it never publishes a
                     // view, never clears a takeover and never touches the fence. The newest
-                    // revision wins, so a burst that arrives out of order can't go backwards.
+                    // revision wins within a binding, so a burst that arrives out of order can't go
+                    // backwards. A newer binding counts from one again, and a notice from the window
+                    // before it is dropped (review of 805f34df: a stale 41 from the old window would
+                    // otherwise swallow every low revision of the new one).
                     let mut core = ctx.core.lock().unwrap();
-                    if revision > core.frame_revision {
+                    if generation > core.frame_generation {
+                        core.frame_generation = generation;
                         core.frame_revision = revision;
-                        activity.log("note", json!({"kind":"frame","revision":revision}));
+                        activity.log("note", json!({"kind":"frame","generation":generation,"revision":revision}));
+                    } else if generation == core.frame_generation && revision > core.frame_revision {
+                        core.frame_revision = revision;
+                        activity.log("note", json!({"kind":"frame","generation":generation,"revision":revision}));
                     }
                 }
             },

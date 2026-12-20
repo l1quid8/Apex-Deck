@@ -633,8 +633,11 @@ pub(super) struct Core {
     pub target_failure: Option<String>,
     /// How long a cue waits for ⌘↵ (a field so tests can shorten it).
     pub cue_window: Duration,
-    /// Bumped by the helper's `driver/frame` notice when the bound window materially repainted.
-    /// A model answer that lands after a bump was decided on an older picture.
+    /// The helper's `driver/frame` notice: the binding it was about, and that binding's own count, when the bound
+    /// window materially repainted. A model answer that lands after a notice about the same binding was decided on
+    /// an older picture. The binding is part of it because a rebind starts counting from one again (review of
+    /// 805f34df): a new window's first notice is generation 2, revision 1, and still counts.
+    pub frame_generation: u64,
     pub frame_revision: u64,
     /// The Return after this goal's named edit (`decision::submit`). Kept across Continue; only a new goal resets it.
     pub submit: Submit,
@@ -731,6 +734,7 @@ impl Core {
             blind_scroll: false,
             pending_scroll: false,
             sent: None,
+            frame_generation: 0,
             frame_revision: 0,
         }
     }

@@ -26,11 +26,18 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   /// Counts material repaints of the bound window. The Host discards a planner answer that was
   /// decided on an older picture, so this is only ever read through the notice below.
   private var frameRevision: UInt64 = 0
+  /// Which binding this capture is. A new capture restarts `frameRevision` at zero, so the Host
+  /// would ignore every low revision of a new window after a high one (review of 805f34df). A
+  /// notice therefore carries its generation, and a new binding's capture starts one on.
+  private let generation: UInt64
   private var lastThumbnail: [UInt8]?
   /// Called on the capture queue with each new revision. Coalesced: one call per frame that moved.
-  var onFrameChange: (@Sendable (UInt64) -> Void)?
+  var onFrameChange: (@Sendable (UInt64, UInt64) -> Void)?
 
-  init(windowID: CGWindowID) { self.windowID = windowID }
+  init(windowID: CGWindowID, generation: UInt64 = 0) {
+    self.windowID = windowID
+    self.generation = generation
+  }
 
   var revisions: LiveRevisions.Snapshot {
     lock.lock(); defer { lock.unlock() }
@@ -123,8 +130,9 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     lock.unlock()
     // Off the lock: the notice only enqueues a write. Coalescing happens on the Host side, which
-    // keeps the newest revision, so a burst can't outrun it.
-    if let notice { onFrameChange?(notice) }
+    // keeps the newest revision, so a burst can't outrun it. The generation goes with it: a new
+    // binding's revisions start at one again.
+    if let notice { onFrameChange?(generation, notice) }
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {

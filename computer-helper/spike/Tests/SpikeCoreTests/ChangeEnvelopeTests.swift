@@ -351,6 +351,8 @@ final class ActionCheckEnvelopeTests: XCTestCase {
     for kind in [ActionCheck.EffectKind.click, .scroll] {
       XCTAssertNotEqual(ActionCheck.confirmed(kind, before: r2.before, after: r2.after, strayFront: nil), true, "\(kind)")
     }
+  }
+
   /// The reproduced gap: one changed frame polled twice used to satisfy the two-sample rule. The
   /// same frame served twice is one observation, so the check must keep waiting for a second one.
   func testOneCachedFrameCannotConfirmTwice() throws {
