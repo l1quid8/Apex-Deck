@@ -13,8 +13,67 @@ import {
   buildDelegationResultEvent,
   buildLiveSessionConfig,
   parseDelegationEvent,
+  sdpHasH264Video,
   sortCodecsPreferH264,
 } from "../src/voice/liveClient.ts";
+import { joinVoiceEngines } from "../src/voice/engineController.ts";
+import { createLiveVoiceController } from "../src/voice/liveController.ts";
+
+function fakeEngine(name) {
+  let state = { status: "off", muted: false, voices: [] };
+  const listeners = new Set();
+  const calls = [];
+  const notify = () => listeners.forEach((fn) => fn());
+  return {
+    calls,
+    getState: () => state,
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    start: async (scope) => {
+      calls.push({ op: "start", scope });
+      state = { status: "listening", scope, muted: false, voices: [] };
+      notify();
+    },
+    end: async (reason) => {
+      calls.push({ op: "end", reason });
+      state = { status: "off", muted: false, voices: [] };
+      notify();
+    },
+    switchAgent: async (scope) => {
+      calls.push({ op: "switchAgent", scope });
+    },
+    mute: (value) => {
+      calls.push({ op: "mute", value });
+      state = { ...state, muted: value };
+      notify();
+    },
+    name,
+  };
+}
+
+function fakeTrack(kind) {
+  let stopped = false;
+  return {
+    kind,
+    enabled: true,
+    get stopped() {
+      return stopped;
+    },
+    stop() {
+      stopped = true;
+    },
+  };
+}
+
+function fakeStream(tracks) {
+  return {
+    getTracks: () => tracks,
+    getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+    getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+  };
+}
 
 test("GPT-Live-1.2 settings keep model/voice and expose subscription notice", () => {
   assert.equal(DEFAULT_LIVE_MODEL, "gpt-live-1.2");
@@ -38,7 +97,7 @@ test("GPT-Live-1.2 settings keep model/voice and expose subscription notice", ()
   assert.match(LIVE_SUBSCRIPTION_NOTICE, /Codex/i);
 });
 
-test("sortCodecsPreferH264 places H.264 video codecs first", () => {
+test("sortCodecsPreferH264 places H.264 video codecs first and sdpHasH264Video detects H.264", () => {
   const input = [
     { mimeType: "video/VP8" },
     { mimeType: "video/AV1" },
@@ -51,51 +110,179 @@ test("sortCodecsPreferH264 places H.264 video codecs first", () => {
     ordered.map((c) => c.mimeType.toLowerCase()),
     ["video/h264", "video/h264", "video/vp8", "video/av1", "video/vp9"],
   );
+
+  assert.equal(
+    sdpHasH264Video(
+      "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n",
+    ),
+    true,
+  );
+  assert.equal(
+    sdpHasH264Video(
+      "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n",
+    ),
+    false,
+  );
 });
 
-test("parseDelegationEvent extracts client delegation requests and ignores results", () => {
-  const req = parseDelegationEvent({
-    type: "delegation.request",
-    call_id: "call_42",
-    delegation: { action: "click", params: '{"x":10,"y":20}' },
-  });
+test("parseDelegationEvent accepts only session.delegation.created for client target with nested id", () => {
+  const req = parseDelegationEvent(
+    {
+      type: "session.delegation.created",
+      delegation: {
+        id: "del_42",
+        target: "client",
+        reason: "Check open window",
+      },
+    },
+    { transcript: "What is on screen?", appState: "room=r1" },
+  );
   assert.ok(req);
-  assert.equal(req.callId, "call_42");
-  assert.equal(req.action, "click");
-  assert.deepEqual(req.params, { x: 10, y: 20 });
+  assert.equal(req.delegationId, "del_42");
+  assert.equal(req.target, "client");
+  assert.match(req.context, /Check open window/);
+  assert.match(req.context, /What is on screen\?/);
+  assert.match(req.context, /room=r1/);
 
+  // Reject unrelated or legacy events
+  assert.equal(parseDelegationEvent({ type: "delegation.request", call_id: "call_42" }), null);
   assert.equal(parseDelegationEvent({ type: "delegation.result", call_id: "call_42" }), null);
   assert.equal(parseDelegationEvent({ type: "response.audio.delta" }), null);
-  assert.equal(parseDelegationEvent({ type: "delegation.request" }), null);
+  assert.equal(
+    parseDelegationEvent({
+      type: "session.delegation.created",
+      delegation: { id: "del_43", target: "responses" },
+    }),
+    null,
+  );
+  assert.equal(
+    parseDelegationEvent({
+      type: "session.delegation.created",
+      delegation: { target: "client" },
+    }),
+    null,
+  );
 });
 
-test("buildDelegationResultEvent never reports completion without host verification", () => {
-  const unverified = buildDelegationResultEvent("call_1", { approved: true, result: "ok" });
-  assert.equal(unverified.status, "rejected");
-  assert.equal(unverified.verified_by_host, false);
-  assert.deepEqual(unverified.delegation, { type: "client" });
+test("buildDelegationResultEvent emits session.commentary.append or session.thinking.append with delegation_id", () => {
+  const unverified = buildDelegationResultEvent("del_1", { approved: true, result: "ok" });
+  assert.equal(unverified.type, "session.commentary.append");
+  assert.equal(unverified.delegation_id, "del_1");
+  assert.match(String(unverified.content), /verification required/i);
 
-  const denied = buildDelegationResultEvent("call_2", {
+  const denied = buildDelegationResultEvent("del_2", {
     approved: false,
     verifiedByHost: true,
     reason: "User declined action",
   });
-  assert.equal(denied.status, "rejected");
-  assert.equal(denied.error, "User declined action");
+  assert.equal(denied.type, "session.commentary.append");
+  assert.equal(denied.delegation_id, "del_2");
+  assert.equal(denied.content, "User declined action");
 
-  const verified = buildDelegationResultEvent("call_3", {
-    approved: true,
-    verifiedByHost: true,
-    result: { clicked: true },
-  });
-  assert.equal(verified.status, "completed");
-  assert.equal(verified.verified_by_host, true);
-  assert.deepEqual(verified.result, { clicked: true });
+  const verified = buildDelegationResultEvent(
+    "del_3",
+    {
+      approved: true,
+      verifiedByHost: true,
+      result: { clicked: true },
+    },
+    "thinking",
+  );
+  assert.equal(verified.type, "session.thinking.append");
+  assert.equal(verified.delegation_id, "del_3");
+  assert.equal(verified.content, '{"clicked":true}');
 });
 
-test("buildLiveSessionConfig enforces client delegation and defaults to gpt-live-1.2", () => {
-  const cfg = buildLiveSessionConfig(readVoiceSettings({}));
+test("buildLiveSessionConfig enforces client delegation and session.audio.output.voice", () => {
+  const cfg = buildLiveSessionConfig(readVoiceSettings({ liveVoice: "Marin" }));
   assert.equal(cfg.type, "session.update");
   assert.equal(cfg.session.model, "gpt-live-1.2");
+  assert.deepEqual(cfg.session.audio, { output: { voice: "marin" } });
   assert.deepEqual(cfg.session.delegation, { type: "client" });
+});
+
+test("joinVoiceEngines routes settings=live to live controller and never falls back to local", async () => {
+  const scope = { hostId: "h1", roomId: "r1", participantId: "p1" };
+  const settings = readVoiceSettings({ engine: "live" });
+
+  // Wired Live controller receives start; Local never starts.
+  const local = fakeEngine("local");
+  const realtime = fakeEngine("realtime");
+  const meta = fakeEngine("meta");
+  const live = fakeEngine("live");
+  const joined = joinVoiceEngines(local, realtime, () => settings.engine, async () => {}, meta, live);
+
+  await joined.controller.start(scope);
+  assert.equal(live.calls.filter((c) => c.op === "start").length, 1);
+  assert.equal(local.calls.filter((c) => c.op === "start").length, 0);
+  assert.equal(joined.engine(), "live");
+
+  // Missing Live controller errors explicitly and never falls back to Local.
+  const local2 = fakeEngine("local");
+  const realtime2 = fakeEngine("realtime");
+  const missingLive = joinVoiceEngines(local2, realtime2, () => settings.engine);
+
+  await assert.rejects(() => missingLive.controller.start(scope), /not available/i);
+  assert.equal(local2.calls.filter((c) => c.op === "start").length, 0);
+  assert.equal(missingLive.controller.getState().status, "error");
+  assert.match(String(missingLive.controller.getState().error), /live/i);
+});
+
+test("createLiveVoiceController manages screen consent, audio output, stop and track cleanup", async () => {
+  const scope = { hostId: "h1", roomId: "r1", participantId: "p1" };
+  const micTrack = fakeTrack("audio");
+  const screenTrack = fakeTrack("video");
+  let closedReason = "";
+  let receivedAudio = null;
+  const fakeAudio = {
+    autoplay: false,
+    srcObject: null,
+    paused: false,
+    play: async () => {},
+    pause() {
+      this.paused = true;
+    },
+  };
+
+  const controller = createLiveVoiceController({
+    candidates: () => [],
+    bridge: () => ({ submit: async () => ({ requestId: "1" }), cancel: async () => {}, subscribe: () => () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({
+      sdp: "v=0\r\n",
+      model: "gpt-live-1.2",
+      voice: "verse",
+      session_id: "live_1",
+      delegation: { type: "client" },
+    }),
+    focus: () => {},
+    getUserMedia: async () => fakeStream([micTrack]),
+    selectScreen: async () => fakeStream([screenTrack]),
+    createAudio: () => fakeAudio,
+    connect: async (_deps, _scope, events, media) => {
+      assert.equal(media.stream().getAudioTracks()[0], micTrack);
+      assert.equal(media.screenStream().getVideoTracks()[0], screenTrack);
+      receivedAudio = fakeStream([fakeTrack("audio")]);
+      events.onAudio(receivedAudio);
+      return {
+        send() {},
+        close(reason) {
+          closedReason = reason;
+        },
+        setMuted() {},
+        setScreenTrack: async () => {},
+      };
+    },
+  });
+
+  await controller.start(scope);
+  assert.equal(controller.getState().status, "listening");
+  assert.equal(fakeAudio.srcObject, receivedAudio);
+
+  await controller.end("user stop");
+  assert.equal(controller.getState().status, "off");
+  assert.equal(closedReason, "user stop");
+  assert.equal(micTrack.stopped, true);
+  assert.equal(screenTrack.stopped, true);
+  assert.equal(fakeAudio.paused, true);
 });

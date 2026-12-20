@@ -64,23 +64,34 @@ pub fn build_session_payload(args: &LiveSessionArgs) -> (String, String, serde_j
 
     // Always force client delegation so desktop actions never auto-execute
     // outside ApexDriver Host verification.
-    let mut payload = serde_json::json!({
+    let mut session = serde_json::json!({
         "model": model,
-        "sdp": args.sdp,
-        "voice": voice,
+        "audio": {
+            "output": {
+                "voice": voice,
+            }
+        },
         "delegation": { "type": CLIENT_DELEGATION_TYPE },
     });
 
     if let Some(inst) = args.instructions.as_deref() {
         if !inst.trim().is_empty() {
-            payload["instructions"] = serde_json::Value::String(inst.to_string());
+            session["instructions"] = serde_json::Value::String(inst.to_string());
         }
     }
     if let Some(tools) = args.tools.as_ref() {
         if !tools.is_empty() {
-            payload["tools"] = serde_json::Value::Array(tools.clone());
+            session["tools"] = serde_json::Value::Array(tools.clone());
         }
     }
+
+    let payload = serde_json::json!({
+        "session": session,
+        "transport": {
+            "type": "webrtc",
+            "sdp": args.sdp,
+        },
+    });
 
     (model, voice, payload)
 }
@@ -152,35 +163,48 @@ pub async fn create_session(
     let v: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| "Could not parse OpenAI Live API response".to_string())?;
 
+    if let Some(t) = v.pointer("/transport/type").and_then(|x| x.as_str()) {
+        if t != "webrtc" {
+            return Err(format!("Unexpected OpenAI Live API transport type: {t}"));
+        }
+    }
+
     let sdp = v
-        .get("sdp")
+        .pointer("/transport/sdp")
         .and_then(|x| x.as_str())
-        .or_else(|| {
-            v.get("answer")
-                .and_then(|a| a.get("sdp"))
-                .and_then(|x| x.as_str())
-        })
-        .ok_or_else(|| "OpenAI Live API response did not contain an SDP answer".to_string())?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "OpenAI Live API response did not contain transport.sdp".to_string())?
         .to_string();
 
     let session_id = v
-        .get("session_id")
-        .or_else(|| v.get("id"))
+        .pointer("/session/id")
         .and_then(|x| x.as_str())
         .map(str::to_string);
 
     let parsed_model = v
-        .get("model")
+        .pointer("/session/model")
         .and_then(|x| x.as_str())
         .unwrap_or(&model)
         .to_string();
 
+    let parsed_voice = v
+        .pointer("/session/audio/output/voice")
+        .and_then(|x| x.as_str())
+        .unwrap_or(&voice)
+        .to_string();
+
+    let delegation = v
+        .pointer("/session/delegation")
+        .filter(|d| d.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({ "type": CLIENT_DELEGATION_TYPE }));
+
     Ok(LiveSessionResult {
         sdp,
         model: parsed_model,
-        voice,
+        voice: parsed_voice,
         session_id,
-        delegation: serde_json::json!({ "type": CLIENT_DELEGATION_TYPE }),
+        delegation,
     })
 }
 
@@ -220,7 +244,11 @@ mod tests {
                 let _ = socket.write_all(resp.as_bytes()).await;
                 return req;
             }
-            let status_text = if status == 200 { "OK" } else { "Error" };
+            let status_text = match status {
+                200 => "OK",
+                201 => "Created",
+                _ => "Error",
+            };
             let resp = format!(
                 "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 response_body.len(),
@@ -233,16 +261,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exchanges_sdp_with_client_delegation_and_default_model() {
-        let body = serde_json::json!({
-            "id": "live_sess_123",
-            "model": "gpt-live-1.2",
-            "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
-            "delegation": { "type": "client" }
-        })
+    async fn exchanges_sdp_with_published_openai_live_session_shape() {
+        // Independent fixture matching OpenAI's documented POST /v1/live/sessions 201 Created response:
+        // https://developers.openai.com/api/reference/resources/live/methods/create/
+        let published_response = r#"{
+            "session": {
+                "id": "live_123"
+            },
+            "transport": {
+                "type": "webrtc",
+                "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+            }
+        }"#
         .to_string();
         let (addr, handle) =
-            fake_live_server("sk-live-test", "application/json", body, 200).await;
+            fake_live_server("sk-live-test", "application/json", published_response, 201).await;
 
         let url = format!("http://{addr}/v1/live/sessions");
         let res = create_session(
@@ -261,14 +294,64 @@ mod tests {
 
         let req = handle.await.unwrap();
         assert!(req.contains("POST /v1/live/sessions"));
-        assert!(req.contains("\"model\":\"gpt-live-1.2\""));
-        assert!(req.contains("\"delegation\":{\"type\":\"client\"}"));
-        assert!(req.contains("\"voice\":\"marin\""));
+        let (_, body_str) = req.split_once("\r\n\r\n").expect("http request body");
+        let sent: serde_json::Value = serde_json::from_str(body_str).expect("valid json body");
+        assert!(sent.get("model").is_none(), "must not send flat model");
+        assert!(sent.get("sdp").is_none(), "must not send flat sdp");
+        assert!(sent.get("voice").is_none(), "must not send flat voice");
+        assert_eq!(sent.pointer("/session/model").and_then(|x| x.as_str()), Some("gpt-live-1.2"));
+        assert_eq!(
+            sent.pointer("/session/audio/output/voice").and_then(|x| x.as_str()),
+            Some("marin")
+        );
+        assert_eq!(
+            sent.pointer("/session/delegation/type").and_then(|x| x.as_str()),
+            Some("client")
+        );
+        assert_eq!(
+            sent.pointer("/session/instructions").and_then(|x| x.as_str()),
+            Some("Assist carefully.")
+        );
+        assert_eq!(sent.pointer("/transport/type").and_then(|x| x.as_str()), Some("webrtc"));
+        assert_eq!(
+            sent.pointer("/transport/sdp").and_then(|x| x.as_str()),
+            Some("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n")
+        );
+
         assert_eq!(res.model, "gpt-live-1.2");
         assert_eq!(res.voice, "marin");
-        assert_eq!(res.session_id.as_deref(), Some("live_sess_123"));
+        assert_eq!(res.session_id.as_deref(), Some("live_123"));
         assert_eq!(res.delegation, serde_json::json!({ "type": "client" }));
         assert!(res.sdp.starts_with("v=0"));
+    }
+
+    #[tokio::test]
+    async fn rejects_flat_response_missing_transport_sdp() {
+        let flat_body = serde_json::json!({
+            "id": "live_flat",
+            "model": "gpt-live-1.2",
+            "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n"
+        })
+        .to_string();
+        let (addr, handle) =
+            fake_live_server("sk-live-test", "application/json", flat_body, 201).await;
+
+        let url = format!("http://{addr}/v1/live/sessions");
+        let err = create_session(
+            "sk-live-test",
+            LiveSessionArgs {
+                sdp: "v=0\r\n".into(),
+                model: None,
+                voice: None,
+                instructions: None,
+                tools: None,
+            },
+            Some(&url),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("transport.sdp"));
+        handle.abort();
     }
 
     #[tokio::test]

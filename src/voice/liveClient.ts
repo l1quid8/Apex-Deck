@@ -46,9 +46,10 @@ export type LiveSessionExchangeResult = {
 };
 
 export type LiveDelegationRequest = {
-  callId: string;
-  action: string;
-  params: Record<string, unknown>;
+  delegationId: string;
+  target: "client";
+  /** Optional task context derived from delegation metadata, transcript, or app state. */
+  context: string;
   raw: Record<string, unknown>;
 };
 
@@ -57,6 +58,8 @@ export type LiveDelegationOutcome = {
   verifiedByHost?: boolean;
   result?: unknown;
   reason?: string;
+  /** Which OpenAI Live event carries the reply back to the session. Defaults to "commentary". */
+  mode?: "commentary" | "thinking";
 };
 
 export interface LiveClient {
@@ -124,83 +127,110 @@ export function preferH264Codec(transceiver: RTCRtpTransceiver): boolean {
 }
 
 /**
- * Parses an incoming data-channel event into a client delegation request when
- * it represents a delegated action from GPT-Live-1.2.
+ * Returns true if the SDP contains a video media section advertising H.264.
  */
-export function parseDelegationEvent(event: Record<string, unknown>): LiveDelegationRequest | null {
-  const type = typeof event.type === "string" ? event.type : "";
-  const isDelegation =
-    type === "delegation.request" ||
-    type === "live.delegation.request" ||
-    type === "response.delegation" ||
-    (type.includes("delegation") && !type.endsWith(".result") && !type.endsWith(".ack"));
-  if (!isDelegation) return null;
-
-  const callId =
-    (typeof event.call_id === "string" && event.call_id) ||
-    (typeof event.callId === "string" && event.callId) ||
-    (typeof event.id === "string" && event.id) ||
-    "";
-  if (!callId) return null;
-
-  const nested =
-    event.delegation && typeof event.delegation === "object"
-      ? (event.delegation as Record<string, unknown>)
-      : event;
-  const action =
-    (typeof nested.action === "string" && nested.action) ||
-    (typeof nested.name === "string" && nested.name) ||
-    (typeof event.name === "string" && event.name) ||
-    "unknown";
-
-  const rawParams = nested.params ?? nested.arguments ?? event.params ?? event.arguments;
-  let params: Record<string, unknown> = {};
-  if (rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)) {
-    params = rawParams as Record<string, unknown>;
-  } else if (typeof rawParams === "string") {
-    try {
-      const parsed = JSON.parse(rawParams);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        params = parsed as Record<string, unknown>;
-      }
-    } catch {
-      params = {};
-    }
+export function sdpHasH264Video(sdp: string): boolean {
+  const sections = sdp.split(/\r?\nm=/);
+  for (let i = 1; i < sections.length; i++) {
+    const section = sections[i];
+    if (!section.startsWith("video ")) continue;
+    if (/a=rtpmap:\d+\s+H264\/\d+/i.test(section)) return true;
   }
-
-  return { callId, action, params, raw: event };
+  return false;
 }
 
 /**
- * Builds the `delegation.result` event sent back after ApexDriver Host verification.
- * Unverified outcomes are always marked rejected so the model never assumes execution.
+ * Parses an incoming data-channel event into a client delegation request ONLY
+ * when it is the documented `session.delegation.created` event with
+ * `delegation.target === "client"` and a non-empty nested `delegation.id`.
+ *
+ * Delegation is treated strictly as a request for work, never authorization
+ * to execute desktop actions or infer commands from arbitrary event names.
+ */
+export function parseDelegationEvent(
+  event: Record<string, unknown>,
+  extraContext?: { transcript?: string; appState?: string },
+): LiveDelegationRequest | null {
+  if (event.type !== "session.delegation.created") return null;
+
+  const nested = event.delegation;
+  if (!nested || typeof nested !== "object" || Array.isArray(nested)) return null;
+  const delegation = nested as Record<string, unknown>;
+
+  if (delegation.target !== "client") return null;
+
+  const delegationId = typeof delegation.id === "string" ? delegation.id.trim() : "";
+  if (!delegationId) return null;
+
+  const parts: string[] = [];
+  if (typeof delegation.reason === "string" && delegation.reason.trim()) {
+    parts.push(delegation.reason.trim());
+  }
+  if (extraContext?.transcript?.trim()) {
+    parts.push(`Transcript: ${extraContext.transcript.trim()}`);
+  }
+  if (extraContext?.appState?.trim()) {
+    parts.push(`App state: ${extraContext.appState.trim()}`);
+  }
+
+  return {
+    delegationId,
+    target: "client",
+    context: parts.join("\n"),
+    raw: event,
+  };
+}
+
+function formatDelegationContent(outcome: LiveDelegationOutcome): string {
+  const accepted = outcome.approved === true && outcome.verifiedByHost === true;
+  if (!accepted) {
+    return outcome.reason?.trim() || "Delegated request denied: ApexDriver Host verification required.";
+  }
+  if (typeof outcome.result === "string" && outcome.result.trim()) {
+    return outcome.result.trim();
+  }
+  if (outcome.result !== undefined && outcome.result !== null) {
+    try {
+      return JSON.stringify(outcome.result);
+    } catch {
+      return String(outcome.result);
+    }
+  }
+  return "Verified by ApexDriver Host.";
+}
+
+/**
+ * Builds the `session.commentary.append` or `session.thinking.append` event
+ * correlated via `delegation_id`. Never emits `delegation.result`, and never
+ * reports success unless ApexDriver Host actually approved and verified it.
  */
 export function buildDelegationResultEvent(
-  callId: string,
+  delegationId: string,
   outcome: LiveDelegationOutcome,
+  mode: "commentary" | "thinking" = outcome.mode ?? "commentary",
 ): Record<string, unknown> {
-  const accepted = outcome.approved === true && outcome.verifiedByHost === true;
+  const type = mode === "thinking" ? "session.thinking.append" : "session.commentary.append";
   return {
-    type: "delegation.result",
-    call_id: callId,
-    delegation: { type: "client" },
-    status: accepted ? "completed" : "rejected",
-    verified_by_host: outcome.verifiedByHost === true,
-    ...(accepted
-      ? { result: outcome.result ?? null }
-      : { error: outcome.reason ?? "Delegated action denied: ApexDriver Host verification required." }),
+    type,
+    delegation_id: delegationId,
+    content: formatDelegationContent(outcome),
   };
 }
 
 /**
- * Builds the initial `session.update` payload enforcing `delegation: { type: "client" }`.
+ * Builds the initial `session.update` payload enforcing `delegation: { type: "client" }`
+ * and OpenAI's documented `session.audio.output.voice` structure.
  */
 export function buildLiveSessionConfig(settings: VoiceSettings): Record<string, unknown> {
   return {
     type: "session.update",
     session: {
       model: readLiveModel(settings.liveModel) ?? DEFAULT_LIVE_MODEL,
-      voice: settings.liveVoice ?? DEFAULT_REALTIME_VOICE,
+      audio: {
+        output: {
+          voice: settings.liveVoice ?? DEFAULT_REALTIME_VOICE,
+        },
+      },
       delegation: CLIENT_DELEGATION,
     },
   };
@@ -217,6 +247,8 @@ export async function connectLive(
   let closed = false;
   let screenTransceiver: RTCRtpTransceiver | null = null;
   let dc: RTCDataChannel | null = null;
+  const seenDelegationIds = new Set<string>();
+  let lastTranscript = "";
 
   const micStream = media.stream();
   if (micStream) {
@@ -267,16 +299,27 @@ export async function connectLive(
       return;
     }
 
-    const delegation = parseDelegationEvent(parsed);
+    if (typeof parsed.transcript === "string" && parsed.transcript.trim()) {
+      lastTranscript = parsed.transcript.trim();
+    }
+
+    const delegation = parseDelegationEvent(parsed, {
+      transcript: lastTranscript,
+      appState: `host=${scope.hostId},room=${scope.roomId},participant=${scope.participantId}`,
+    });
     if (delegation) {
+      if (seenDelegationIds.has(delegation.delegationId)) {
+        return;
+      }
+      seenDelegationIds.add(delegation.delegationId);
       events.onEvent({ type: "delegation.received", delegation });
       if (!deps.onDelegation) {
         // Never auto-execute desktop actions outside ApexDriver Host verification.
         sendEvent(
-          buildDelegationResultEvent(delegation.callId, {
+          buildDelegationResultEvent(delegation.delegationId, {
             approved: false,
             verifiedByHost: false,
-            reason: "No ApexDriver Host verifier attached; delegated action refused.",
+            reason: "No ApexDriver Host verifier attached; delegated request refused.",
           }),
         );
         return;
@@ -284,13 +327,17 @@ export async function connectLive(
       void deps
         .onDelegation(delegation)
         .then((outcome) => {
-          sendEvent(buildDelegationResultEvent(delegation.callId, outcome));
-          events.onEvent({ type: "delegation.resolved", callId: delegation.callId, outcome });
+          sendEvent(buildDelegationResultEvent(delegation.delegationId, outcome));
+          events.onEvent({
+            type: "delegation.resolved",
+            delegationId: delegation.delegationId,
+            outcome,
+          });
         })
         .catch((err) => {
           const reason = err instanceof Error ? err.message : String(err);
           sendEvent(
-            buildDelegationResultEvent(delegation.callId, {
+            buildDelegationResultEvent(delegation.delegationId, {
               approved: false,
               verifiedByHost: false,
               reason,

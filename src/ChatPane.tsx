@@ -1969,6 +1969,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       candidates:voiceCandidates,settings:voiceConfig,save:s=>voiceLive.current.onVoiceSettings?.(s),focus:()=>voiceLive.current.onVoiceFocus?.(pane.id),
       realtimeSession: (args) => backend.call<{ client_secret: string; expires_at?: number; model: string; voice: string }>("voice_realtime_session", args),
       metaSession: (args) => backend.call<{ token: string; model: string }>("voice_meta_session", args),
+      liveSession: (args) => backend.call<{ sdp: string; model: string; voice: string; session_id?: string | null; delegation: { type: "client" | string } }>("voice_live_session", args),
       bridge:id=>{
         let bridge=voiceBridges.current.get(id);if(bridge)return bridge;
         bridge=createThreadVoiceBridge({backend,scope:{hostId:voiceHost,roomId:pane.id,participantId:id},

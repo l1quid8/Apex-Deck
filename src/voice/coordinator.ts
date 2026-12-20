@@ -12,9 +12,12 @@ import type {
 } from "./types.ts";
 import { createRealtimeVoiceController } from "./realtimeController.ts";
 import { createMetaVoiceController } from "./metaController.ts";
+import { createLiveVoiceController } from "./liveController.ts";
 import { joinVoiceEngines } from "./engineController.ts";
 import { mintForScope } from "./realtimeMint.ts";
 import { mintMetaForScope } from "./metaMint.ts";
+import { exchangeLiveForScope, type LiveExchangeArgs } from "./liveMint.ts";
+import type { LiveSessionExchangeResult } from "./liveClient.ts";
 import { getSpeech } from "../personalSpeech.ts";
 
 export interface VoiceRegistration {
@@ -38,6 +41,8 @@ export interface VoiceRegistration {
     participant?: string;
     model?: string;
   }): Promise<{ token: string; model: string }>;
+  /** Exchange a GPT-Live-1.2 WebRTC SDP offer via daemon (keeps OPENAI_API_KEY server-side). */
+  liveSession?(args: LiveExchangeArgs): Promise<LiveSessionExchangeResult>;
 }
 
 const registry = new Map<string, VoiceRegistration>();
@@ -152,6 +157,24 @@ const metaController = createMetaVoiceController({
   focus: (scope: CallScope) => lookup(scope).focus(),
 } as any);
 
+/* ---- live engine (GPT-Live-1.2) ---- */
+const liveController = createLiveVoiceController({
+  candidates: () => [...registry.values()].flatMap((r) => r.candidates),
+  bridge: (scope) => lookup(scope).bridge(scope.participantId),
+  voiceSettings: () => {
+    const scope = liveController.getState().scope ?? realtimeController.getState().scope ?? localController.getState().scope;
+    if (scope) {
+      try {
+        return lookup(scope).settings;
+      } catch {}
+    }
+    const any = [...registry.values()][0]?.settings;
+    return any ?? readVoiceSettings(undefined);
+  },
+  exchangeSdp: (args) => exchangeLiveForScope((hostId, roomId) => registry.get(scopeKey({ hostId, roomId })), args),
+  focus: (scope) => lookup(scope).focus(),
+});
+
 /* ---- unified controller that picks engine based on settings ---- */
 function currentEngineFor(scope: CallScope): CallEngine {
   try {
@@ -161,7 +184,14 @@ function currentEngineFor(scope: CallScope): CallEngine {
   }
 }
 
-const joined = joinVoiceEngines(localController as VoiceController, realtimeController, currentEngineFor, () => localController.stopSample(), metaController as any);
+const joined = joinVoiceEngines(
+  localController as VoiceController,
+  realtimeController,
+  currentEngineFor,
+  () => localController.stopSample(),
+  metaController as any,
+  liveController as any,
+);
 export const voiceController: VoiceController = joined.controller;
 export const callEngine = joined.engine;
 
@@ -217,7 +247,7 @@ export function readResponseAloud(text: string) {
   const owner = { cut() {} };
   reading = owner;
   const done = (async () => {
-    const inCall = [localController, realtimeController, metaController]
+    const inCall = [localController, realtimeController, metaController, liveController]
       .some(c => !["off", "error"].includes(c.getState().status));
     if (inCall) throw Error("End the voice call before reading aloud.");
     // Read Settings at click time so changing the selection affects the next reply.
@@ -252,6 +282,7 @@ export function registerVoiceThread(key: string, entry: VoiceRegistration) {
     },
     realtimeSession: entry.realtimeSession,
     metaSession: entry.metaSession,
+    liveSession: entry.liveSession,
   };
   registry.set(key, registration);
 }
