@@ -1,0 +1,293 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { register } from "node:module";
+
+register(new URL("./helpers/tsx-loader.mjs", import.meta.url), { parentURL: import.meta.url });
+const React = await import("react");
+const { renderToStaticMarkup } = await import("react-dom/server");
+const motion = await import("../src/thinkingMotion.ts");
+const { ThinkingGlyph } = await import("../src/ThinkingGlyph.tsx");
+const { PhoneWorkingTurn } = await import("../src/phone/PhoneWorkingTurn.tsx");
+const phoneAppearance = await import("../src/phone/appearance.ts");
+
+const {
+  CYCLE_COLORS,
+  DEFAULT_THINKING_INDICATOR,
+  THINKING_SHAPES,
+  beginThinking,
+  clearThinking,
+  createShapeBag,
+  drawShape,
+  endThinking,
+  fitCanvas,
+  geometry,
+  inkAt,
+  logoGeometry,
+  parseHex,
+  readThinkingIndicator,
+} = motion;
+
+const noop = () => {};
+
+/** A deterministic stand-in for Math.random. */
+function seeded(seed = 1) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
+}
+
+// ---- Hex colors ----
+
+test("hex input is trimmed and upper-cased, with or without the hash", () => {
+  assert.equal(parseHex("00ff88"), "#00FF88");
+  assert.equal(parseHex("  #00Ff88  "), "#00FF88");
+  assert.equal(parseHex("ABCDEF"), "#ABCDEF");
+});
+
+test("anything that is not six hex digits is refused", () => {
+  for (const bad of ["", "#123", "#1234567", "gggggg", "12345z", null, undefined, 12, {}, "# 123456"]) {
+    assert.equal(parseHex(bad), null, `expected ${String(bad)} to be refused`);
+  }
+});
+
+// ---- Saved preferences ----
+
+test("a fresh profile gets the silver sphere with both switches off", () => {
+  assert.deepEqual(readThinkingIndicator(null), DEFAULT_THINKING_INDICATOR);
+  assert.deepEqual(readThinkingIndicator(undefined), { shape: "sphere", random: false, hex: "#DADDE2", cycle: false });
+  assert.deepEqual(readThinkingIndicator("nonsense"), DEFAULT_THINKING_INDICATOR);
+  assert.deepEqual(readThinkingIndicator(["sphere"]), DEFAULT_THINKING_INDICATOR);
+});
+
+test("each bad field falls back on its own and good neighbours survive", () => {
+  assert.deepEqual(readThinkingIndicator({ shape: "torus", random: true, hex: "00ff88", cycle: true }), {
+    shape: "torus", random: true, hex: "#00FF88", cycle: true,
+  });
+  assert.deepEqual(readThinkingIndicator({ shape: "banana", random: true, hex: "nope", cycle: true }), {
+    shape: "sphere", random: true, hex: "#DADDE2", cycle: true,
+  });
+  assert.equal(readThinkingIndicator({ shape: "wave" }).shape, "wave");
+});
+
+test("only a literal true turns a switch on", () => {
+  for (const truthy of ["true", 1, {}, "yes"]) {
+    const read = readThinkingIndicator({ random: truthy, cycle: truthy });
+    assert.equal(read.random, false);
+    assert.equal(read.cycle, false);
+  }
+  assert.equal(readThinkingIndicator({ random: true }).random, true);
+});
+
+// ---- Random bag ----
+
+test("the bag deals every shape once before any repeats", () => {
+  const pick = createShapeBag(seeded(7));
+  for (let round = 0; round < 50; round++) {
+    const seen = new Set();
+    for (let draw = 0; draw < THINKING_SHAPES.length; draw++) seen.add(pick());
+    assert.equal(seen.size, THINKING_SHAPES.length);
+    for (const shape of seen) assert.ok(THINKING_SHAPES.includes(shape));
+  }
+});
+
+test("sixteen starts give two full sets and never repeat back to back", () => {
+  const pick = createShapeBag(seeded(99));
+  const drawn = [];
+  for (let i = 0; i < 16; i++) {
+    const shape = pick();
+    if (drawn.length) assert.notEqual(shape, drawn[drawn.length - 1]);
+    drawn.push(shape);
+  }
+  const size = THINKING_SHAPES.length;
+  assert.equal(new Set(drawn.slice(0, size)).size, size);
+  assert.equal(new Set(drawn.slice(size)).size, size);
+});
+
+// ---- Turn identity ----
+
+test("a turn keeps the shape it was given, and random draws once per turn", () => {
+  clearThinking();
+  const random = { ...DEFAULT_THINKING_INDICATOR, random: true };
+  const first = beginThinking("run-a", random);
+  assert.equal(beginThinking("run-a", random), first);
+  const second = beginThinking("run-b", random);
+  assert.notEqual(second, first);
+  endThinking("run-a");
+  assert.equal(beginThinking("run-a", random) === first, false);
+  clearThinking();
+});
+
+test("with random off every turn takes the chosen shape", () => {
+  clearThinking();
+  const prefs = { ...DEFAULT_THINKING_INDICATOR, shape: "helix" };
+  assert.equal(beginThinking("run-a", prefs), "helix");
+  assert.equal(beginThinking("run-b", prefs), "helix");
+  clearThinking();
+});
+
+// ---- Color cycle ----
+
+test("the cycle starts on mint, repeats every twelve seconds and stays valid", () => {
+  assert.equal(inkAt(0), CYCLE_COLORS[0]);
+  assert.equal(inkAt(12), inkAt(0));
+  assert.equal(inkAt(24), inkAt(0));
+  for (let i = 0; i < 1200; i++) assert.ok(parseHex(inkAt(i / 100)), `bad ink at ${i / 100}s`);
+});
+
+// ---- Shapes ----
+
+test("every shape has dots that move", () => {
+  THINKING_SHAPES.forEach((shape, k) => {
+    const start = geometry(k, 0);
+    assert.ok(start.length > 0, shape);
+    const later = geometry(k, 1.5);
+    assert.notDeepEqual(later, start, shape);
+  });
+});
+
+// ---- Drawing ----
+
+function fakeCanvas() {
+  const arcs = [];
+  const ctx = {
+    globalAlpha: 1,
+    save() {}, restore() {}, setTransform() {}, clearRect() {}, beginPath() {}, fill() {},
+    arc(x, y, r) {
+      assert.ok(r > 0 && this.globalAlpha >= 0 && this.globalAlpha <= 1);
+      arcs.push([x, y, r]);
+    },
+  };
+  return { arcs, canvas: { width: 144, height: 144, getContext: () => ctx } };
+}
+
+test("the logo keeps its prompt upright and passes rim dots in front and behind", () => {
+  let front = false;
+  let back = false;
+  let min = Infinity;
+  let max = 0;
+  const base = logoGeometry(0.4).filter((dot) => dot[4]);
+  const baseScale = base[0][0] / (-23 / 75);
+  for (let m = 0; m < 1266; m++) {
+    const seconds = m / 60;
+    const pts = logoGeometry(seconds * 1.78 + 0.4);
+    const prompt = pts.filter((dot) => dot[4]);
+    assert.equal(prompt.length, 10);
+    const scale = prompt[0][0] / (-23 / 75);
+    assert.ok(scale >= 0.9399 && scale <= 1.0251);
+    prompt.forEach((dot, i) => {
+      assert.equal(dot[2], 0);
+      for (const axis of [0, 1]) assert.ok(Math.abs(dot[axis] / scale - base[i][axis] / baseScale) < 1e-9);
+    });
+    const circles = [];
+    const ctx = {
+      globalCompositeOperation: "source-over", globalAlpha: 1,
+      save() {}, restore() {}, setTransform() {}, clearRect() {}, beginPath() {}, fill() {},
+      arc(x, y, r) {
+        assert.ok(Math.max(Math.abs(x - 72), Math.abs(y - 72)) + r < 72);
+        if (this.globalCompositeOperation !== "destination-out") circles.push([x, y, r]);
+      },
+    };
+    drawShape({ width: 144, height: 144, getContext: () => ctx }, "apex-deck", seconds, "#ffffff");
+    assert.equal(circles.length, 50);
+    const start = pts.filter((dot) => !dot[4] && dot[2] <= 0).length;
+    const glyph = circles.slice(start, start + 10);
+    min = Math.min(min, glyph[0][2]);
+    max = Math.max(max, glyph[0][2]);
+    for (let i = 0; i < 50; i++) {
+      const [x, y, r] = circles[i];
+      if (glyph.some(([a, b, s]) => Math.hypot(x - a, y - b) < r + s)) {
+        if (i < start) back = true;
+        if (i >= start + 10) front = true;
+      }
+    }
+  }
+  assert.ok(front && back);
+  assert.ok(max - min > 0.9);
+});
+
+test("drawing stays inside the canvas for every shape", () => {
+  THINKING_SHAPES.forEach((shape) => {
+    const { arcs, canvas } = fakeCanvas();
+    drawShape(canvas, shape, 2.2, "#FFFFFF");
+    assert.ok(arcs.length > 0, shape);
+    for (const [x, y, r] of arcs) {
+      assert.ok(Math.max(Math.abs(x - 72), Math.abs(y - 72)) + r <= 72.001, `${shape} left the canvas`);
+    }
+  });
+});
+
+test("a missing 2d context is survivable", () => {
+  assert.doesNotThrow(() => drawShape({ width: 10, height: 10, getContext: () => null }, "sphere", 0, "#fff"));
+});
+
+test("the backing buffer follows the pixel ratio, capped at 3", () => {
+  const canvas = { width: 0, height: 0 };
+  const before = globalThis.devicePixelRatio;
+  try {
+    globalThis.devicePixelRatio = 2;
+    fitCanvas(canvas, 22);
+    assert.deepEqual([canvas.width, canvas.height], [44, 44]);
+    globalThis.devicePixelRatio = 9;
+    fitCanvas(canvas, 22);
+    assert.deepEqual([canvas.width, canvas.height], [66, 66]);
+  } finally {
+    if (before === undefined) delete globalThis.devicePixelRatio;
+    else globalThis.devicePixelRatio = before;
+  }
+});
+
+// ---- The glyph in a working line ----
+
+test("the glyph is a hidden canvas sized from the saved preference", () => {
+  const html = renderToStaticMarkup(React.createElement(ThinkingGlyph, { runKey: "k", prefs: DEFAULT_THINKING_INDICATOR }));
+  assert.match(html, /class="thinking-glyph"/);
+  assert.match(html, /aria-hidden="true"/);
+  assert.match(html, /width:22px/);
+  clearThinking();
+});
+
+const workingTurn = (over = {}) => renderToStaticMarkup(React.createElement(PhoneWorkingTurn, {
+  name: "Null", doing: "Null is thinking…", header: React.createElement("span", null, "Null"),
+  open: false, progressId: "ph-progress-null", onToggle: noop, time: "4s", stepCount: 2,
+  asking: false, companion: null, onStop: noop, ...over,
+}));
+
+test("the phone line shows the glyph instead of the dots when it is set", () => {
+  const html = workingTurn({ thinkingIndicator: DEFAULT_THINKING_INDICATOR, runKey: "p:null:1" });
+  assert.match(html, /class="thinking-glyph"/);
+  assert.doesNotMatch(html, /working-dots/);
+  assert.match(html, /role="status">Null is thinking…/);
+  assert.match(html, /aria-label="Stop Null"/);
+  clearThinking();
+});
+
+test("the phone keeps the three dots when there is no preference", () => {
+  const html = workingTurn();
+  assert.match(html, /class="working-dots"/);
+  assert.doesNotMatch(html, /thinking-glyph/);
+});
+
+test("the companion still wins over the glyph on the phone", () => {
+  const html = workingTurn({ companion: "full", thinkingIndicator: DEFAULT_THINKING_INDICATOR });
+  assert.match(html, /class="lc"/);
+  assert.doesNotMatch(html, /thinking-glyph/);
+  assert.doesNotMatch(html, /working-dots/);
+});
+
+// ---- The phone's own copy ----
+
+test("the phone saves and reloads its own indicator choice", () => {
+  const store = new Map();
+  const storage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) };
+  assert.deepEqual(phoneAppearance.loadPhoneThinkingIndicator(storage), DEFAULT_THINKING_INDICATOR);
+  assert.equal(phoneAppearance.savePhoneThinkingIndicator(storage, { shape: "cube", random: false, hex: "#00FF88", cycle: false }), true);
+  assert.deepEqual(phoneAppearance.loadPhoneThinkingIndicator(storage), { shape: "cube", random: false, hex: "#00FF88", cycle: false });
+});
+
+test("garbage or blocked storage falls back instead of throwing", () => {
+  assert.deepEqual(phoneAppearance.loadPhoneThinkingIndicator({ getItem: () => "{oops" }), DEFAULT_THINKING_INDICATOR);
+  assert.deepEqual(phoneAppearance.loadPhoneThinkingIndicator({ getItem: () => { throw new Error("blocked"); } }), DEFAULT_THINKING_INDICATOR);
+  assert.equal(phoneAppearance.savePhoneThinkingIndicator({ setItem: () => { throw new Error("full"); } }, DEFAULT_THINKING_INDICATOR), false);
+});

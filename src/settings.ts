@@ -9,6 +9,7 @@ import type { Access, ParticipantConfig, RoomOptions, TurnPolicy } from "./types
 import { isChipStyle, type ChipParts } from "./botChip.ts";
 import { accentHex, readAppearance, themeMode, type AppearanceSettings, type AppearanceValues } from "./themes.ts";
 import { readAppearanceDraft, type AppearanceDraft } from "./appearanceDraft.ts";
+import { DEFAULT_THINKING_INDICATOR, readThinkingIndicator, type ThinkingIndicator } from "./thinkingMotion.ts";
 
 /** The glyph field behind empty threads. Saved only after a user changes it; older files omit it. */
 export interface LandingTextureSettings {
@@ -82,6 +83,8 @@ export interface AppSettings {
   codeRunButtons: boolean;
   /** What the bot chips under the message box show. */
   botChips: ChipParts;
+  /** The shape and colour of the busy indicator beside a working bot. */
+  thinkingIndicator: ThinkingIndicator;
 }
 
 export const SCROLLBACK_CHOICES = [1000, 5000, 10000, 50000];
@@ -102,6 +105,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   statusEmojis: false,
   codeRunButtons: true,
   botChips: { tool: true, effort: true, usage: true },
+  thinkingIndicator: DEFAULT_THINKING_INDICATOR,
 };
 
 const POLICIES: TurnPolicy[] = ["mention", "everyone", "round_robin"];
@@ -165,6 +169,7 @@ export function readSettings(raw: unknown, legacyDisabled?: unknown): AppSetting
     statusEmojis,
     codeRunButtons: typeof saved.codeRunButtons === "boolean" ? saved.codeRunButtons : d.codeRunButtons,
     botChips: readBotChips(saved.botChips),
+    thinkingIndicator: readThinkingIndicator(saved.thinkingIndicator),
     ...(appearance ? { appearance } : {}),
     ...(appearanceDraft ? { appearanceDraft } : {}),
     ...(saved.landingTexture !== null && typeof saved.landingTexture === "object" && !Array.isArray(saved.landingTexture) ? { landingTexture: readLandingTexture(saved.landingTexture) } : {}),

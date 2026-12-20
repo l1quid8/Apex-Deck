@@ -36,8 +36,10 @@ import { MachinePage } from "./MachinePage";
 import { PhoneCodeReview, ReviewAttentionWatch } from "./PhoneCodeReview";
 import { PhoneAppPermissionsScreen, PhoneComputerUseScreen, usePhoneComputerStatus } from "./ComputerUseSettings";
 import { defaultAppearanceSettings, type AppearanceSettings as AppearanceState } from "../themes";
-import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle } from "./appearance";
+import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneThinkingIndicator, savePhoneThinkingIndicator } from "./appearance";
+import type { ThinkingIndicator } from "../thinkingMotion";
 import { ChipStylePicker } from "../ChipStylePicker";
+import { ThinkingIndicatorControls } from "../ThinkingIndicatorControls";
 import type { ChipStyle } from "../botChip";
 import { ApprovalCard } from "../ApprovalCard";
 import { Avatar } from "../Avatar";
@@ -487,6 +489,16 @@ export function PhoneApp() {
     setChipStyle(next);
     try { setChipSaveError(!savePhoneChipStyle(localStorage, next)); }
     catch { setChipSaveError(true); }
+  };
+  // The busy shape beside a working bot, saved on this phone like the chip style.
+  const [thinkingIndicator, setThinkingIndicator] = useState<ThinkingIndicator>(() => {
+    try { return loadPhoneThinkingIndicator(localStorage); } catch { return loadPhoneThinkingIndicator({ getItem: () => null }); }
+  });
+  const [thinkingSaveError, setThinkingSaveError] = useState(false);
+  const changeThinkingIndicator = (next: ThinkingIndicator) => {
+    setThinkingIndicator(next);
+    try { setThinkingSaveError(!savePhoneThinkingIndicator(localStorage, next)); }
+    catch { setThinkingSaveError(true); }
   };
   // Chats: each machine lists its own, and this phone keeps the merged list so it shows with a machine off.
   /** The reply whose receipt the host accepted, for the open thread's phone Git actions. */
@@ -3682,6 +3694,7 @@ export function PhoneApp() {
             toIds={openRoom && answerers?.paneId === openRoom.id ? answerers.ids : null}
             crewShut={viewingPending ? false : crewShut}
             chipStyle={chipStyle}
+            thinkingIndicator={thinkingIndicator}
             onCrew={foldCrew}
             onBots={() => { if (viewingPending) setMenu({ kind: "draft-bots" }); else if (openPane) { setBotChange(null); setMenu({ kind: "bots", id: openPane.id }); } }}
             swipe={{ next: swipePeek("next"), previous: swipePeek("previous"), place: stripPlace(swipeKeys, openKey ?? null) }}
@@ -4004,6 +4017,12 @@ export function PhoneApp() {
               <p>Choose how agents look in the thread bar. Saved on this phone.</p>
               {chipSaveError && <p className="ph-banner" role="alert">This chip style is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
               <ChipStylePicker value={chipStyle} onChange={changeChipStyle} />
+            </section>
+            <section className="appearance-section ph-chip-preview" aria-labelledby="phone-thinking-heading">
+              <h3 id="phone-thinking-heading">Thinking indicator</h3>
+              <p>The shape and color beside a working agent. Saved on this phone.</p>
+              {thinkingSaveError && <p className="ph-banner" role="alert">This indicator is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
+              <ThinkingIndicatorControls value={thinkingIndicator} onChange={changeThinkingIndicator} />
             </section>
           </main>
         ) : tab === "machines" ? (
@@ -4922,7 +4941,7 @@ function ThreadView(props: {
   /** The same, as bot ids, for the bar to light up. */
   toIds: string[] | null;
   /** The bot bar is folded into the title bar; the phone remembers this for every thread. */
-  crewShut: boolean; chipStyle?: ChipStyle; onCrew(shut: boolean): void;
+  crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator | null; onCrew(shut: boolean): void;
   botOpen: string | null; onBot(id: string, pull: BotPull | null): void;
   /** Open the Bots sheet: add a bot to this thread, or take one out. */
   onBots(): void;
@@ -5526,7 +5545,8 @@ function ThreadView(props: {
             <PhoneWorkingTurn key={`w-${id}`} name={name} doing={doing} header={by(id, true)} open={open}
               progressId={`ph-progress-${id}`} onToggle={() => watch(id)} stepCount={stepCount}
               time={elapsed(Math.max(0, now - turn.startedAt))} asking={asking(id)}
-              companion={companion}
+              companion={companion} thinkingIndicator={props.thinkingIndicator ?? null}
+              runKey={`${props.paneId}:${id}:${turn.startedAt}`}
               onStop={!paused ? () => props.onStop(id) : undefined}>
               {structured && <div className="ph-progress"><WorkSteps turn={turn.work} live maxShown={MAX_STEPS_SHOWN} renderText={(text) => <Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />} /></div>}
               {open && (

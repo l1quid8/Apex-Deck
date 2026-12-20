@@ -1,13 +1,19 @@
 import type { ReactNode } from 'react';
 import { LiveActivityCompanion, type CompanionMode } from '../LiveActivityCompanion';
+import { ThinkingGlyph } from '../ThinkingGlyph';
+import type { ThinkingIndicator } from '../thinkingMotion';
 import { toolLine } from '../phoneRules';
 import { ChevronDown } from './icons';
 
 /** The live-turn surface shared by phone threads and the assistant conversation. */
-export function PhoneWorkingTurn({ name, doing, header, open, progressId, onToggle, time, stepCount = 0, asking = false, companion = null, onStop, stopDisabled = false, children }: {
+export function PhoneWorkingTurn({ name, doing, header, open, progressId, onToggle, time, stepCount = 0, asking = false, companion = null, thinkingIndicator = null, runKey, onStop, stopDisabled = false, children }: {
   name: string; doing: string; header: ReactNode; open: boolean; progressId: string;
   onToggle(): void; time?: string; stepCount?: number; asking?: boolean;
   companion?: CompanionMode | null;
+  /** The shape and color of the busy glyph, in place of the three dots. */
+  thinkingIndicator?: ThinkingIndicator | null;
+  /** One turn, so the glyph keeps its shape across re-renders. */
+  runKey?: string;
   onStop?: () => void; stopDisabled?: boolean; children?: ReactNode;
 }) {
   return <section className={`ph-msg ph-live${open ? ' open' : ''}`} aria-busy="true">
@@ -19,7 +25,11 @@ export function PhoneWorkingTurn({ name, doing, header, open, progressId, onTogg
           <LiveActivityCompanion mode={companion} status={doing} showStatus />
         ) : (
           <>
-            <span className="working-dots" aria-hidden="true"><i /><i /><i /></span>
+            {thinkingIndicator ? (
+              <ThinkingGlyph runKey={runKey ?? name} prefs={thinkingIndicator} />
+            ) : (
+              <span className="working-dots" aria-hidden="true"><i /><i /><i /></span>
+            )}
             <span className="ph-grow ph-ellipsis" role="status">{doing}</span>
           </>
         )}

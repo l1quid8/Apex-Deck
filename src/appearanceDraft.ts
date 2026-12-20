@@ -11,6 +11,7 @@ import {
   type AppearanceSettings, type AppearanceValues, type ColorMode, type PresetRef, type SkinFile, type ThemeId,
 } from "./themes.ts";
 import { DEFAULT_LANDING_TEXTURE, readBotChips, readLandingTexture, type AppSettings, type LandingTextureSettings } from "./settings.ts";
+import { DEFAULT_THINKING_INDICATOR, readThinkingIndicator, SHAPE_NAMES, type ThinkingIndicator } from "./thinkingMotion.ts";
 
 export interface AppearanceDraft {
   version: 1;
@@ -19,11 +20,12 @@ export interface AppearanceDraft {
   values: AppearanceValues;
   botChips: ChipParts;
   landingTexture: LandingTextureSettings;
+  thinkingIndicator: ThinkingIndicator;
   /** Last preset and Material edits per theme, so switching theme and back loses nothing. */
   lastPreset: Partial<Record<ThemeId, PresetRef>>;
   materialEdits: Partial<Record<ThemeId, Partial<AppearanceValues>>>;
 }
-export type PendingLabel = "Mode" | "Theme and preset" | "Agent chips" | "Empty thread";
+export type PendingLabel = "Mode" | "Theme and preset" | "Agent chips" | "Empty thread" | "Thinking indicator";
 export interface PendingChange { label: PendingLabel; from: string; to: string }
 
 type Key = keyof AppearanceValues;
@@ -93,6 +95,7 @@ const chipName = (chips: ChipParts) => [
   CHIP_STYLES.find((style) => style.id === chips.style)?.label ?? "Classic",
   ...(["tool", "effort", "usage"] as const).filter((part) => chips[part]),
 ].join(", ");
+const indicatorName = (indicator: ThinkingIndicator) => `${indicator.random ? "Random" : SHAPE_NAMES[indicator.shape]} · ${indicator.cycle ? "cycling" : indicator.hex}`;
 const fieldName = (field: LandingTextureSettings) => field.enabled
   ? `On, ${field.mode === "single" ? field.color : "rainbow"}, ${field.rainbowSpeed.toFixed(1)}×, ${field.rippleShape}`
   : "Off";
@@ -108,6 +111,7 @@ export function workingDraft(settings: AppSettings): AppearanceDraft {
     values: applied.current.appearance,
     botChips: settings.botChips,
     landingTexture: settings.landingTexture ?? DEFAULT_LANDING_TEXTURE,
+    thinkingIndicator: settings.thinkingIndicator ?? DEFAULT_THINKING_INDICATOR,
     lastPreset: {},
     materialEdits: {},
   };
@@ -125,6 +129,8 @@ export function pendingChanges(settings: AppSettings, draft: AppearanceDraft, sy
   if (!sameChips(settings.botChips, draft.botChips)) rows.push({ label: "Agent chips", from: chipName(settings.botChips), to: chipName(draft.botChips) });
   const field = settings.landingTexture ?? DEFAULT_LANDING_TEXTURE;
   if (!same(field, draft.landingTexture)) rows.push({ label: "Empty thread", from: fieldName(field), to: fieldName(draft.landingTexture) });
+  const indicator = settings.thinkingIndicator ?? DEFAULT_THINKING_INDICATOR;
+  if (!same(indicator, draft.thinkingIndicator)) rows.push({ label: "Thinking indicator", from: indicatorName(indicator), to: indicatorName(draft.thinkingIndicator) });
   return rows;
 }
 
@@ -133,6 +139,7 @@ export function revertPending(settings: AppSettings, draft: AppearanceDraft, lab
   if (label === "Mode") return { ...draft, colorMode: applied.colorMode };
   if (label === "Agent chips") return { ...draft, botChips: applied.botChips };
   if (label === "Empty thread") return { ...draft, landingTexture: applied.landingTexture };
+  if (label === "Thinking indicator") return { ...draft, thinkingIndicator: applied.thinkingIndicator };
   return { ...draft, source: applied.source, values: applied.values, lastPreset: {}, materialEdits: {} };
 }
 
@@ -211,11 +218,12 @@ export function applyDraft(settings: AppSettings): AppSettings {
       source: draft.source,
     },
     botChips: draft.botChips,
+    thinkingIndicator: draft.thinkingIndicator,
     ...(keepField ? { landingTexture: draft.landingTexture } : {}),
   };
 }
 
-const APPEARANCE_KEYS = ["appearance", "appearanceDraft", "botChips", "landingTexture"] as const;
+const APPEARANCE_KEYS = ["appearance", "appearanceDraft", "botChips", "landingTexture", "thinkingIndicator"] as const;
 
 /** Put the appearance keys of an earlier moment back, leaving everything else as
  *  it is now. Saved presets stay as they are now too, apart from `returning`, the
@@ -372,6 +380,7 @@ export function readAppearanceDraft(raw: unknown, saved: SkinFile[]): Appearance
     values,
     botChips: readBotChips(raw.botChips),
     landingTexture: readLandingTexture(raw.landingTexture),
+    thinkingIndicator: readThinkingIndicator(raw.thinkingIndicator),
     lastPreset,
     materialEdits: readMaterial(raw.materialEdits, values),
   };

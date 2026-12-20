@@ -1,5 +1,6 @@
 import { applyAppearance, defaultAppearanceSettings, readAppearance, type AppearanceSettings, type AppearanceValues } from '../themes.ts';
 import { isChipStyle, type ChipStyle } from '../botChip.ts';
+import { DEFAULT_THINKING_INDICATOR, readThinkingIndicator, type ThinkingIndicator } from '../thinkingMotion.ts';
 
 export const PHONE_CHIP_STYLE_KEY = 'apex-deck.phone.chip-style.v1';
 
@@ -12,6 +13,19 @@ export function loadPhoneChipStyle(storage: Pick<Storage, 'getItem'>): ChipStyle
 
 export function savePhoneChipStyle(storage: Pick<Storage, 'setItem'>, value: ChipStyle): boolean {
   try { storage.setItem(PHONE_CHIP_STYLE_KEY, value); return true; }
+  catch { return false; }
+}
+
+export const PHONE_THINKING_KEY = 'apex-deck.phone.thinking-indicator.v1';
+
+/** The phone's own busy-shape choice; older phones fall back to the silver sphere. */
+export function loadPhoneThinkingIndicator(storage: Pick<Storage, 'getItem'>): ThinkingIndicator {
+  try { return readThinkingIndicator(JSON.parse(storage.getItem(PHONE_THINKING_KEY) ?? 'null')); }
+  catch { return DEFAULT_THINKING_INDICATOR; }
+}
+
+export function savePhoneThinkingIndicator(storage: Pick<Storage, 'setItem'>, value: ThinkingIndicator): boolean {
+  try { storage.setItem(PHONE_THINKING_KEY, JSON.stringify(value)); return true; }
   catch { return false; }
 }
 

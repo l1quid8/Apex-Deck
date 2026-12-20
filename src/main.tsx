@@ -13,6 +13,7 @@ import "./popout.css";
 import { AssistantFloat } from "./AssistantFloatWindow";
 import "./bot-chip-styles.css";
 import "./appearance-studio.css";
+import "./thinkingGlyph.css";
 
 if (isWindows) document.documentElement.dataset.platform = "windows";
 
