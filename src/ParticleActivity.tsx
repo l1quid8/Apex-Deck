@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { CompanionDirector, createCompanionRng } from "./liveCompanionEngine";
 import { ThinkingGlyph } from "./ThinkingGlyph";
 import type { ThinkingIndicator } from "./thinkingMotion";
@@ -46,8 +46,10 @@ export function ParticleActivity({ runKey, prefs, status, phrases, activity }: P
   prefs: ThinkingIndicator;
   status: string;
 }) {
+  // The phrase's shimmer band takes its tint from the saved colour.
+  const ink = { "--lc-ink": prefs.hex } as CSSProperties;
   return (
-    <span key={runKey} className="lc" data-mode="full">
+    <span key={runKey} className="lc" data-mode="full" data-cycle={prefs.cycle ? "true" : undefined} style={ink}>
       <ThinkingGlyph runKey={runKey} prefs={prefs} />
       <WorkingPhrase key={phrases?.join("|")} phrases={phrases} activity={activity} />
       <span className="lc-sr" role="status">{status}</span>
