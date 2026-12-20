@@ -1518,13 +1518,34 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         }
                     }
                 };
-                tokio::select! {
+                let answer = tokio::select! {
                     answer = watching => Some(answer),
                     now = repainted => {
                         run.deps.activity.log("frame_stale", json!({"step":step,
                             "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true}));
                         None
                     }
+                };
+                // The watcher only looks every 30 ms, so an answer landing in that gap would
+                // otherwise be used although the window already moved. Read the counter again the
+                // instant the answer is in hand: whatever changed before this read is still a
+                // stale picture (review of 2f4756d9).
+                match answer {
+                    Some(answer) => {
+                        let now = {
+                            let core = run.core.lock().unwrap();
+                            (core.frame_generation, core.frame_revision)
+                        };
+                        if now != frame_before {
+                            run.deps.activity.log("frame_stale", json!({"step":step,
+                                "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true,
+                                "on_arrival":true}));
+                            None
+                        } else {
+                            Some(answer)
+                        }
+                    }
+                    None => None,
                 }
             };
             run.alive(gen)?;

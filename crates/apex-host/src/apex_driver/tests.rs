@@ -1378,6 +1378,34 @@ mod live {
         assert_eq!(r.count("driver/act"), 0, "nothing is sent before approval");
     }
 
+    /// The watcher only looks every 30 ms, so an answer that lands inside that gap used to be used
+    /// even though the window had already moved. The counter is read again the instant the answer is
+    /// in hand, so nothing that changed before that read can act (review of 2f4756d9).
+    #[tokio::test]
+    async fn an_answer_that_lands_inside_the_polling_gap_is_still_stale() {
+        let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let d = holding_decider(always_click, hold.clone());
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
+        }).await.unwrap();
+        // The window repaints, then the held answer is released 20 ms later: inside the watcher's
+        // next 30 ms tick, so the answer is ready before the watcher could notice.
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame","params":{"session":r.app.session,"generation":1,"revision":1}}));
+        sleep(Duration::from_millis(20)).await;
+        hold.add_permits(1);
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) < 2 { sleep(Duration::from_millis(10)).await }
+        }).await.expect("the answer that landed in the gap is thrown away and the window is looked at again");
+        assert_eq!(r.count("driver/observe"), 2, "the stale answer never became the proposal");
+        hold.add_permits(1);
+        r.app.until(is_confirm).await;
+        assert_eq!(r.decider.calls.load(Ordering::SeqCst), 2, "exactly one answer was thrown away");
+        assert_eq!(r.count("driver/act"), 0, "nothing is sent before approval");
+    }
+
     /// The same notice arriving before the model is asked is not stale: it is already in the
     /// picture, so no answer is thrown away.
     #[tokio::test]
