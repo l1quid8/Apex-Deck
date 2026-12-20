@@ -1317,3 +1317,39 @@ test("OS stop clears screenSharing immediately even while replaceTrack(null) is 
   await ctrl.end("cleanup");
   assert.equal(secondTrack.stops, 1);
 });
+
+test("createLiveVoiceController lets end() cancel an in-flight switchAgent()", async () => {
+  const mics = [];
+  let connects = 0;
+
+  const ctrl = createLiveVoiceController({
+    candidates: [],
+    bridge: () => ({ subscribe: () => () => {}, submit: async (t) => ({ requestId: t.requestId }), cancel: async () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({ sdp: "v=0\r\n", model: "gpt-live-1.2", voice: "verse", delegation: { type: "client" } }),
+    focus() {},
+    shareScreenOnStart: false,
+    getUserMedia: async () => {
+      const mic = { kind: "audio", readyState: "live", enabled: true, stops: 0, stop() { this.stops++; this.readyState = "ended"; } };
+      mics.push(mic);
+      return { getAudioTracks: () => [mic], getVideoTracks: () => [], getTracks: () => [mic] };
+    },
+    createAudio: () => ({ autoplay: false, pause() {}, play: async () => {}, srcObject: null }),
+    connect: async () => {
+      connects++;
+      return { send() {}, close() {}, setMuted() {}, setScreenTrack: async () => {} };
+    },
+  });
+
+  await ctrl.start({ hostId: "h1", roomId: "r1", participantId: "p1" });
+  assert.equal(connects, 1);
+  assert.equal(ctrl.getState().status, "listening");
+
+  const switching = ctrl.switchAgent({ hostId: "h1", roomId: "r1", participantId: "p2" });
+  const ending = ctrl.end("user hung up");
+  await Promise.all([switching, ending]);
+
+  assert.equal(ctrl.getState().status, "off");
+  assert.equal(connects, 1);
+  assert.equal(mics.filter((m) => m.readyState === "live").length, 0);
+});

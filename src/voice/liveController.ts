@@ -596,8 +596,7 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
     }
     // Always start a new call generation on host, room, or participant changes
     // so in-flight delegations and prior data-channel events are invalidated.
-    await end("switch");
-    await start(next);
+    return start(next);
   };
 
   return {

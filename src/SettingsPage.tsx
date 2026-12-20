@@ -956,7 +956,7 @@ function CallsSection({ settings, onChange, backend, highlightId }: { settings: 
     try{ await backend.apiKeyRemove(keyName); refreshKeys(); } catch(e){ setErr(e instanceof Error ? e.message : String(e)); } finally{ setBusy(false); }
   };
   return <div className="settings-card">
-    <Row id="engine" label="Call engine" note={"Local uses Whisper+Kokoro on this machine. GPT-Live uses OpenAI Realtime (audio-only). GPT-Live-1.2 adds full-duplex audio, H.264 screen share, and client delegation via OPENAI_API_KEY. Meta Voice uses Meta transcription + Kokoro TTS."} highlight={highlightId==='engine'}>
+    <Row id="engine" label="Call engine" note={"Local uses Whisper+Kokoro on this machine. GPT-Live uses OpenAI Realtime (audio-only). GPT-Live-1.2 adds full-duplex audio and H.264 screen share via OPENAI_API_KEY (desktop delegation is not wired yet and is refused). Meta Voice uses Meta transcription + Kokoro TTS."} highlight={highlightId==='engine'}>
       <span className="voice-seg" role="group" aria-label="Call engine">
         <button type="button" aria-pressed={voice.engine==="local"} onClick={()=>setEngine("local")}>Local</button>
         <button type="button" aria-pressed={voice.engine==="realtime"} disabled={!canRealtime} title={!canRealtime ? "Add an OpenAI Platform API key first" : undefined} onClick={()=>setEngine("realtime")}>GPT-Live</button>
@@ -969,7 +969,7 @@ function CallsSection({ settings, onChange, backend, highlightId }: { settings: 
         {REALTIME_VOICES.map(v=><option key={v} value={v}>{realtimeVoiceLabel(v)}</option>)}
       </select>
     </Row>}
-    {voice.engine==="live" && <Row label="GPT-Live-1.2 model" note="OpenAI Live API model (WebRTC SDP via /v1/live/sessions). Client delegation requires ApexDriver Host verification. Applies next call.">
+    {voice.engine==="live" && <Row label="GPT-Live-1.2 model" note="OpenAI Live API model (WebRTC SDP via /v1/live/sessions). Voice and screen sharing only in this build; desktop control delegation is refused until ApexDriver Host wiring is added. Applies next call.">
       <select aria-label="GPT-Live-1.2 model" value={voice.liveModel ?? DEFAULT_LIVE_MODEL} onChange={e=>onChange({ ...settings, voice: { ...voice, liveModel: e.target.value } })}>
         {LIVE_MODELS.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
       </select>
