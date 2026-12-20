@@ -2157,6 +2157,7 @@ mod live {
             Request::Free => "free".into(),
             Request::Draft => "draft".into(),
             Request::Unclear => "unclear".into(),
+            Request::Only(p) => format!("only>{}", step(&p)),
             Request::Plan { prior, chord, tail } => {
                 let mut out: Vec<String> = prior.iter().map(step).collect();
                 out.push(chord);
@@ -2259,15 +2260,18 @@ mod live {
 
     #[tokio::test]
     async fn return_never_goes_before_the_step_named_ahead_of_it_or_when_forbidden() {
-        for (said, says) in [("type hello into Note and press - then Enter", "Typed, but Return comes after another step, so I didn't press it yet"),
-            ("type hello into Note and please don't press Enter", "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message")] {
+        // "…and please don't press Enter" is #305's draft to word (review of c83f2a78): here only that no Return goes.
+        for (said, says) in [("type hello into Note and press - then Enter", Some("Typed, but Return comes after another step, so I didn't press it yet")),
+            ("type hello into Note and please don't press Enter", None)] {
             let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
             let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, said).await;
             let seen = r.app.goal_over().await;
             assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new(), "{said}");
-            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], says, "{said}");
+            if let Some(says) = says {
+                assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], says, "{said}");
+            }
         }
         // In order, the "-" goes and then the Return may be proposed (the helper still refuses it after the "-").
         let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 => press_key(view_of(r), "minus"), 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
@@ -3684,5 +3688,79 @@ mod live {
         let said = r.app.until(|v| v["event"] == "shelf" && v["message"]["kind"] == "warn").await;
         assert_eq!(said.last().unwrap()["message"]["spans"][0]["text"], "I couldn't use the model's next answer, so I stopped");
         assert_eq!((r.count("driver/act"), r.decider.calls.load(Ordering::SeqCst)), (1, 2));
+    }
+
+    // Review of c83f2a78 (Asstra): a condition or a quoted name hid sending ("Only send it after I confirm", "Do not
+    // click “Send”"); "Click Send" was the model's to plan; a click's name ran into the next clause ("Click Save and
+    // Send"), lost its symbols ("$10" was "€10") or was a quote's handle ("V1"); a scroll went before a named click;
+    // unquoted text held instructions; and a named edit went before a click that could not be done.
+    #[tokio::test]
+    async fn words_that_send_are_read_whole_and_only_the_steps_they_name_go() {
+        use crate::apex_driver::decision::Direction;
+        // Request, the model's proposals, the two buttons' names (e1, e3; e2 is Note), the acts sent, the last words.
+        let cases: &[(&str, &str, &str, &str, &[&str], &str)] = &[
+            ("Only send it after I confirm", "return return", "Send", "Other", &[], "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message"),
+            ("Do not click “Send”", "click click", "Send", "Other", &[], "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message"),
+            ("Do not send—wait for me", "click", "Send", "Cancel", &[], "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message"),
+            ("Type hello into Note and please ask before sending", "replace return", "Send", "Other", &[], "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message"),
+            ("Type hello into Note and click Send only after I approve", "replace click", "Send", "Delete", &[], "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message"),
+            ("Type hello into Note and click Send twice", "replace click click", "Send", "Other", &[], "I couldn't find exactly the one control you named after typing, so I didn't do anything"),
+            ("Click Send", "exact return", "Send", "Delete", &[], "That wasn't exactly the step you asked for, so I didn't do it"),
+            ("Click “Send”", "exact return", "Send", "Delete", &[], "That wasn't exactly the step you asked for, so I didn't do it"),
+            ("Click Save and Send", "click return", "Save", "Save and Send", &[], UNCLEAR),
+            ("Click “Save and Send”", "click return", "Save", "Save and Send", &[], "That wasn't exactly the step you asked for, so I didn't do it"),
+            ("Click “$10” and press Enter", "click return", "€10", "Other", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
+            ("Click “C++” then press Enter", "click return", "C#", "Other", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
+            ("Click “Pay +” then press Enter", "click return", "Pay", "Other", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
+            ("Press Enter then click “$10”", "return click", "€10", "Other", &["return"], "That wasn't the step you asked for after Return, so I didn't do it"),
+            ("Click V1 then press Enter then type “Delete”", "exact return type", "Delete", "V1", &[], "Try Type “your text” into Field Name"),
+            ("Click Pay then press Enter", "scroll scroll click return", "Pay", "Cancel", &[], "That wasn't the step you named before Return, so I didn't do it"),
+            ("Type hello but do not submit and press Enter", "type return", "Send", "Delete", &[], "Try Type “your text” into Field Name"),
+            ("Type hello and send it only after I approve", "type return", "Send", "Delete", &[], "Try Type “your text” into Field Name"),
+            // What still goes: exactly the steps named, then nothing.
+            ("Click Send", "click click return", "Send", "Delete", &["e1"], "All done"),
+            ("Click “$10” and press Enter", "click return", "$10", "Other", &["e1", "return"], "Pressed Return"),
+            ("Click “C++” then press Enter", "click return", "C++", "Other", &["e1", "return"], "Pressed Return"),
+            ("Click “Save and Send” then press Enter", "exact return", "Save", "Save and Send", &["e3", "return"], "Pressed Return"),
+            ("Type “Only send it after I confirm” and press Enter", "type return", "Send", "Other", &["type_text", "return"], "Pressed Return"),
+            ("Type hello into Note and click Send", "replace click click", "Send", "Other", &["e2", "e1"], "All done"),
+        ];
+        for &(said, steps, first, second, want, says) in cases {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/observe" {
+                    a["elements"][0]["label"] = json!(first);
+                    let mut row = a["elements"][0].clone();
+                    row["label"] = json!(second);
+                    row["ref"] = json!("e3");
+                    row["frame"] = json!([1, 17, 5, 5]);
+                    a["elements"].as_array_mut().unwrap().push(row);
+                    if p["view"] != 1 { a["elements"][1]["value"] = json!("hello"); }
+                }
+                Some(a)
+            });
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                Ok(match steps.split_whitespace().nth(n) {
+                    Some("scroll") => prop(v, Verb::Scroll { target: "e2".into(), direction: Direction::Up, steps: 4 }),
+                    Some("click") => click(v, "e1"),
+                    Some("exact") => click(v, "e3"),
+                    Some("type") => type_text(v, None, "v1"),
+                    Some("replace") => replace_field(v, "e2", "v1"),
+                    Some(k) => press_key(v, k),
+                    None => finish(v),
+                })
+            }, false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, said).await;
+            let seen = r.app.goal_over().await;
+            let sent: Vec<String> = r.raw.lock().unwrap().iter().filter(|v| v["method"] == "driver/act").map(|v| {
+                let p = &v["params"]["proposal"];
+                p["keys"].as_str().or(p["ref"].as_str()).or(p["verb"].as_str()).unwrap_or("?").to_string()
+            }).collect();
+            assert_eq!(sent, want, "{said}");
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], says, "{said}");
+        }
     }
 }

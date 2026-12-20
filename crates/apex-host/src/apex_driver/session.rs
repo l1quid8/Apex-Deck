@@ -91,6 +91,15 @@ impl Goal {
             return None;
         }
         let command = wrapped.unwrap_or(body).trim();
+        // A word of the person's own spelled like a quote's handle ("click V1 then … “Delete”") would read as that
+        // quote: refused before anything (review of c83f2a78).
+        let (clean, values) = super::protocol::extract_literals(command);
+        let handle_like = clean.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 1 && w.starts_with(['v', 'V']) && w[1..].chars().all(|c| c.is_ascii_digit()))
+            .count();
+        if handle_like != values.len() {
+            return None;
+        }
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
             if verb.eq_ignore_ascii_case("type") {
                 if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
@@ -137,6 +146,11 @@ impl Goal {
                 };
                 let value = value.trim_end();
                 if value.is_empty() || value.encode_utf16().count() > 4000 {
+                    return None;
+                }
+                // Unquoted text that names sending or a Return is instructions, not text: "type hello but do not
+                // submit and press Enter" never types "hello but do not submit" (review of c83f2a78).
+                if super::decision::dictation_sends(value) {
                     return None;
                 }
                 let text = if after.is_empty() { "Type v1".to_string() } else { format!("Type v1, then {after}") };
