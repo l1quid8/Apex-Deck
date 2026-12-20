@@ -11,6 +11,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Which parts of the repository a pull request touches. A push to main always
   # runs everything. The lists are deliberately wide, because the suites read
@@ -56,6 +60,22 @@ jobs:
           echo "rust=$rust app=$app"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "app=$app" >> "$GITHUB_OUTPUT"
+
+  # Fast TypeScript type-check on Linux so type errors fail in seconds instead
+  # of waiting for a Windows shard.
+  typecheck:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
 
   # One release version everywhere it is written: Cargo workspace, both
   # lockfiles, package.json, package-lock.json and the npm CLI packages.
@@ -321,27 +341,56 @@ jobs:
       # once, before any test file starts.
       - name: Fetch the Electron binary once, so the tests cannot race for it
         run: node -e "import('electron').then((m) => console.log(m.default))"
-      # Type-checking does not depend on the shard, so one shard does it.
-      - name: Type-check the app
-        if: ${{ !cancelled() && matrix.shard == 1 }}
-        run: npx tsc --noEmit
       - name: Test the app
-        # Blocking. The suite never ran off this Mac until M4: it started at
-        # 2,468 of 2,550 failing on run 40233880246, and the merged Windows
-        # branch now reads 0 failures (run 40253047144: 2,529 of 2,564 passed,
-        # 35 gated). What it took, in case a future break looks familiar:
-        #   - electron unzips itself on the first import, so the step above
-        #     fetches it once instead of letting test files race for it.
-        #   - 30 macOS-only suites and 1 posix-only premise are gated, not
-        #     deleted, so they still run where they mean something.
-        #   - /tmp is not a folder on Windows (it is C:\tmp, if anything);
-        #     fixtures that need a short socket path keep /tmp on posix.
-        # Two test files at a time: four cores booting four Chromiums at once
-        # crashed scenarios silently, which reads as a failure with no output.
+        # Blocking. Pure headless unit tests run with --test-concurrency=2,
+        # while Electron GUI/integration tests run sequentially
+        # (--test-concurrency=1) so Chromium instances never contend on the
+        # 4-core Windows runner. Suites already owned by windows-desktop-ui.yml
+        # are excluded here so PRs and pushes to main never run them twice.
         if: ${{ !cancelled() }}
+        shell: pwsh
         env:
           APEX_MENU_DIAGNOSTICS_DIR: ${{ runner.temp }}/native-menu-diagnostics
-        run: node --experimental-strip-types --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/4 tests/*.test.mjs
+        run: |
+          $uiOwned = @(
+            'electron-fixture-environment.test.mjs',
+            'browser-view-map.test.mjs',
+            'browser-view-focus-map.test.mjs',
+            'pane-map-browser.test.mjs',
+            'composer-dock-app.test.mjs',
+            'composer-dock-refit.test.mjs',
+            'composer-dock-rest.test.mjs',
+            'multi-composer-browser.test.mjs',
+            'multi-composer-frame.test.mjs',
+            'layout-picker.test.mjs',
+            'pane-head-browser.test.mjs',
+            'rich-draft-editor-browser.test.mjs',
+            'desktop-menu.test.mjs',
+            'local-computer-labels.test.mjs',
+            'settings-shortcut-labels.test.mjs',
+            'desktop-provenance.test.mjs',
+            'desktop-updater.test.mjs'
+          )
+          $electronPattern = "import.*electron|require\(['""]electron|spawn.*electron"
+          $remaining = Get-ChildItem tests/*.test.mjs | Where-Object { $uiOwned -notcontains $_.Name } | Sort-Object Name
+          $electronTests = @()
+          $unitTests = @()
+          foreach ($file in $remaining) {
+            if (Select-String -Path $file.FullName -Pattern $electronPattern -Quiet) {
+              $electronTests += "tests/$($file.Name)"
+            } else {
+              $unitTests += "tests/$($file.Name)"
+            }
+          }
+          Write-Host "Shard ${{ matrix.shard }}/4: $($unitTests.Count) headless unit tests (concurrency=2), $($electronTests.Count) Electron tests (concurrency=1)"
+          if ($unitTests.Count -gt 0) {
+            node --experimental-strip-types --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/4 @unitTests
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($electronTests.Count -gt 0) {
+            node --experimental-strip-types --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/4 @electronTests
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Preserve native menu crash evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
@@ -375,7 +424,7 @@ jobs:
 
   all-checks-passed:
     if: always()
-    needs: [changes, pick-runner, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-windows-app, build]
+    needs: [changes, pick-runner, typecheck, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-windows-app, build]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any job failed or was cancelled
