@@ -4020,7 +4020,7 @@ export function PhoneApp() {
             </section>
             <section className="appearance-section ph-chip-preview" aria-labelledby="phone-thinking-heading">
               <h3 id="phone-thinking-heading">Thinking indicator</h3>
-              <p>The shape and color beside a working bot. Saved on this phone.</p>
+              <p>The shape and color beside a working agent. Saved on this phone.</p>
               {thinkingSaveError && <p className="ph-banner" role="alert">This indicator is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
               <ThinkingIndicatorControls value={thinkingIndicator} onChange={changeThinkingIndicator} />
             </section>
