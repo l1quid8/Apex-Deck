@@ -1231,3 +1231,89 @@ test("direct start while sharing clears previous screenStream and reports not sh
   assert.equal(ctrl.getState().screenSharing, false);
   await ctrl.end("cleanup");
 });
+
+test("OS stop clears screenSharing immediately even while replaceTrack(null) is stalled", async () => {
+  const makeTrack = () => {
+    const listeners = new Map();
+    return {
+      kind: "video",
+      readyState: "live",
+      enabled: true,
+      stops: 0,
+      stop() {
+        this.stops++;
+        this.readyState = "ended";
+      },
+      addEventListener(type, fn) {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type) ?? [];
+        listeners.set(type, list.filter((x) => x !== fn));
+      },
+      emit(type) {
+        for (const fn of [...(listeners.get(type) ?? [])]) fn();
+      },
+    };
+  };
+  const mic = { kind: "audio", readyState: "live", enabled: true, stop() {} };
+  const firstTrack = makeTrack();
+  const secondTrack = makeTrack();
+  let pickIdx = 0;
+  let detachEntered;
+  let releaseDetach;
+  const detachStarted = new Promise((r) => { detachEntered = r; });
+  const detachGate = new Promise((r) => { releaseDetach = r; });
+  let stallDetach = true;
+
+  const ctrl = createLiveVoiceController({
+    candidates: [],
+    bridge: () => ({ subscribe: () => () => {}, submit: async (t) => ({ requestId: t.requestId }), cancel: async () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({ sdp: "v=0\r\n", model: "gpt-live-1.2", voice: "verse", delegation: { type: "client" } }),
+    focus() {},
+    shareScreenOnStart: false,
+    getUserMedia: async () => ({ getAudioTracks: () => [mic], getVideoTracks: () => [], getTracks: () => [mic] }),
+    selectScreen: async () => {
+      const t = pickIdx++ === 0 ? firstTrack : secondTrack;
+      return { getAudioTracks: () => [], getVideoTracks: () => [t], getTracks: () => [t] };
+    },
+    createAudio: () => ({ autoplay: false, pause() {}, play: async () => {}, srcObject: null }),
+    connect: async () => ({
+      send() {},
+      close() {},
+      setMuted() {},
+      setScreenTrack: async (track) => {
+        if (!track && stallDetach) {
+          stallDetach = false;
+          detachEntered();
+          await detachGate;
+        }
+      },
+    }),
+  });
+
+  await ctrl.start({ hostId: "h1", roomId: "r1", participantId: "p1" });
+  assert.equal(await ctrl.startScreenShare(), true);
+  assert.equal(ctrl.getState().screenSharing, true);
+
+  firstTrack.readyState = "ended";
+  firstTrack.emit("ended");
+  await detachStarted;
+
+  // Before replaceTrack(null) resolves, indicator must already be false and track retired.
+  assert.equal(ctrl.getState().screenSharing, false);
+  assert.equal(firstTrack.stops, 1);
+
+  // Starting a new share while the old detach is stalled must stay active once detach resolves.
+  const secondShareP = ctrl.startScreenShare();
+  releaseDetach();
+  assert.equal(await secondShareP, true);
+  assert.equal(ctrl.getState().screenSharing, true);
+  assert.equal(secondTrack.stops, 0);
+
+  await ctrl.end("cleanup");
+  assert.equal(secondTrack.stops, 1);
+});

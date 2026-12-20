@@ -269,7 +269,25 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
     if (!track || typeof track.addEventListener !== "function") return;
     const onEnded = () => {
       if (gen !== callGen || screenEndedTrack !== track) return;
-      void setScreenStream(null);
+      detachScreenEnded();
+      const opGen = screenOpGen;
+      const session = screenSession;
+      const endedStream =
+        session?.active && session.active.getVideoTracks()[0] === track
+          ? session.active
+          : screenStream && screenStream.getVideoTracks()[0] === track
+            ? screenStream
+            : undefined;
+      if (endedStream) {
+        if (session) {
+          stopOwnedScreenStream(session, endedStream);
+        } else {
+          stopStreamTracks(endedStream);
+          if (screenStream === endedStream) screenStream = undefined;
+        }
+      }
+      set({ screenSharing: false });
+      void setScreenStream(null, opGen);
     };
     screenEndedTrack = track;
     screenEndedHandler = onEnded;
