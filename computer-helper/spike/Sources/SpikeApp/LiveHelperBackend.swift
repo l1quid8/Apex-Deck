@@ -513,6 +513,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         value:scene.field.value, enabled:scene.field.enabledRead, title:scene.field.titleRead,
         description:scene.field.descriptionRead) else { return nil }
     if kind == "newline" && !canReturn(scene,in:t) { return nil }
+    if kind == "selection" {
+      guard scene.document != nil, let value = scene.field.value,
+        LiveEditDocument.selected(value,range:scene.selection,read:string(focus,kAXSelectedTextAttribute))
+      else { return nil }
+    }
     return (scene,read,before)
   }
 
@@ -1853,6 +1858,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           before.frontPID == pid, after.frontPID == pid, player.scene.position > player.start,
           let (now,_) = readPlayer(t,exempt:player.exempt,pause:false),
           player.scene.matches(now,advance:false,afterPress:true) else { return nil }
+        try stillOpen()
+        return true
+      }
+      if let edit = nativeEdit, edit.kind == "selection" {
+        lastEdit = .unproven
+        guard verdict == true, case .typeText(nil,let text) = act, let old = edit.scene.field.value,
+          let doc = edit.scene.document, let field = focusedElement(t), CFEqual(field,edit.scene.field.handle),
+          LiveEditDocument.read(field,window:t.window,operation:"selection") == doc,
+          let state = LiveFocusedEdit.read(field),
+          LiveEditDocument.replaced(old,range:edit.scene.selection,with:text,after:state) else { return nil }
         try stillOpen()
         return true
       }

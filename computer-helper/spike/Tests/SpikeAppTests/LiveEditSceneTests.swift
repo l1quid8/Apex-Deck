@@ -142,6 +142,7 @@ final class LiveEditSceneTests: XCTestCase {
     }
     XCTAssertNotNil(proof())
     XCTAssertNotNil(proof(operation:"newline"))
+    XCTAssertNotNil(proof(operation:"selection"))
     XCTAssertNotEqual(proof(),proof("file:///tmp/another.txt"))
     for url in ["https://example.test/page", "file://other.test/tmp/page", "file:///tmp/page?q=1"] {
       XCTAssertNil(proof(url))
@@ -153,6 +154,22 @@ final class LiveEditSceneTests: XCTestCase {
     for status: AXError in [.success,.noValue,.cannotComplete,.invalidUIElement,.attributeUnsupported] {
       XCTAssertNil(proof(status:status))
     }
+  }
+
+  func testSelectedDocumentEditCoversExactlyTheOriginalUTF16RangeAndCaret() {
+    let text = "a🟠b", range = NSRange(location:1,length:2)
+    XCTAssertTrue(LiveEditDocument.selected(text,range:range,read:"🟠"))
+    XCTAssertFalse(LiveEditDocument.selected(text,range:range,read:"b"))
+    XCTAssertFalse(LiveEditDocument.selected(text,range:NSRange(location:1,length:0),read:""))
+    XCTAssertFalse(LiveEditDocument.selected(text,range:NSRange(location:1,length:1),read:"a"))
+    func holds(_ next: String, _ location: Int, _ literal: String = "new") -> Bool {
+      LiveEditDocument.replaced(text,range:range,with:literal,after:.init(value:next,selection:NSRange(location:location,length:0)))
+    }
+    XCTAssertTrue(holds("anewb",4))
+    XCTAssertFalse(holds("anewb",1))
+    XCTAssertFalse(holds("anewc",4))
+    XCTAssertFalse(holds(text,3,"🟠"))
+    XCTAssertFalse(holds("ab",1,""))
   }
 
   func testReturnIsOnlyANewlineAtTheUnchangedCollapsedCaret() {

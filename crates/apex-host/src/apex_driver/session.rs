@@ -75,6 +75,16 @@ pub(super) struct Goal {
 }
 
 impl Goal {
+    /// A selection is an existing nonempty range, never a field name.
+    pub(super) fn selection_only(&self) -> bool {
+        let text = self.text.trim().trim_end_matches('.').to_ascii_lowercase();
+        let words: Vec<_> = text.split_whitespace().collect();
+        self.field.is_none() && self.then.is_none() && self.handles.len() == 1
+            && self.handles.contains_key("v1")
+            && matches!(words.as_slice(), ["replace", "the", "selection", "with", "v1"]
+                | ["replace", "the", "selected", "text", "with", "v1"])
+    }
+
     pub(super) fn cursor_only(&self) -> bool {
         let text = self.text.strip_suffix(" without pressing Return").unwrap_or(&self.text);
         let (text, tail) = text.split_once(", then ").unwrap_or((text, ""));
@@ -339,7 +349,15 @@ impl Goal {
             }
         }
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
-        Some(Self { text: clean, handles, field: None, then: None })
+        let goal = Self { text: clean, handles, field: None, then: None };
+        let words: Vec<_> = lower.split_whitespace().collect();
+        if matches!(words.as_slice(), ["replace","the","selection",..] | ["replace","the","selected","text",..])
+            && (!goal.selection_only() || text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}'])
+                || goal.handles["v1"].is_empty())
+        {
+            return None;
+        }
+        Some(goal)
     }
 
     fn restricted_input(command: &str) -> bool {

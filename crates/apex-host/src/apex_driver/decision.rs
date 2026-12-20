@@ -1328,7 +1328,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         let goal = local_goal.clone().or(goal);
         let scrolling = goal.as_ref().is_some_and(progress::latest_message);
-        let cursor_only = goal.as_ref().is_some_and(Goal::cursor_only);
+        let replaces_selection = goal.as_ref().is_some_and(Goal::selection_only);
+        let cursor_only = replaces_selection || goal.as_ref().is_some_and(Goal::cursor_only);
         let native_request = goal.as_ref().filter(|_| !acted && local_goal.is_none())
             .and_then(native_action::Kind::for_goal)
             .filter(|kind| *kind != native_action::Kind::Pause
@@ -1406,7 +1407,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             (view, run.rpc.frame())
         };
         // Only a model that passed the click-by-pixel test at qualification is sent a screenshot.
-        let mut allow_image = vision;
+        if replaces_selection && native_request != Some(native_action::Kind::Selection) {
+            return run.end(gen, "steer", "selection_missing", "I couldn't confirm one selection to replace");
+        }
+        let mut allow_image = vision && !replaces_selection;
         let observed = run.rpc.observe_for_action(view, allow_image, gen,
             native_request.map(native_action::Kind::name), None).await;
         run.alive(gen)?;
@@ -1422,6 +1426,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         run.deps.activity.log("observe", json!({"view":view,"rpc":observed_code,"parsed":observation.is_some(),
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
+        if replaces_selection && draft.is_none() {
+            return run.end(gen, "steer", "selection_missing", "Select text in a local document first");
+        }
         let Some(mut observation) = observation else {
             return run.end(gen, "warn", "observe_failed", "I lost sight of the window");
         };
@@ -2124,7 +2131,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if search.is_some() =>
                 return run.end(gen, "warn", "search_unverified", "I couldn't verify the search step, so I stopped"),
             ReceiptStatus::Verified if cursor_only && receipt.effects == 1 => {
-                let message = if no_return { "You said not to press Return, so I didn't" } else { "Typed at the cursor" };
+                let message = if replaces_selection { "Replaced the selection" }
+                    else if no_return { "You said not to press Return, so I didn't" } else { "Typed at the cursor" };
                 return run.end(gen, "status", "typed", message);
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if cursor_only =>
@@ -2699,7 +2707,7 @@ async fn confirm_and_act(
         }
         // A timeout or takeover after dispatch must not make a single edit
         // replayable via Continue, even if we never get its receipt.
-        if core.goal.as_ref().is_some_and(|goal| goal.field.is_some() || goal.cursor_only()) {
+        if core.goal.as_ref().is_some_and(|goal| goal.field.is_some() || goal.cursor_only() || goal.selection_only()) {
             core.goal = None;
         }
         core.acting = true;

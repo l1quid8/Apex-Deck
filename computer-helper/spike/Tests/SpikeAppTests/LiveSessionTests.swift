@@ -1414,6 +1414,26 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertTrue(backend.delivered.isEmpty)
   }
 
+  func testOnlyOneUntargetedTypingActionCanReplaceASelection() {
+    for mode in ["absent","empty","draft","ref","arm","return","ok"] {
+      setUp()
+      call("driver/fence",["open":false,"planning_generation":1])
+      call("driver/target")
+      if mode != "absent" { backend.exactField="e2" }
+      let first = readEdit(1,"selection")
+      if mode == "absent" { XCTAssertNil(first?["result"]); continue }
+      guard first?["result"] != nil else { XCTFail("Missing selection binding"); return }
+      let view = mode == "draft" ? 1 : 2
+      if view == 2 { XCTAssertNotNil(readEdit(2,"selection",from:1)?["result"]) }
+      call("driver/fence",["open":true,"planning_generation":1])
+      var p:[String:Any] = ["verb":"type_text","view":view,"value":"v1"]
+      if mode=="ref" { p["ref"]="e2" }
+      if mode=="return" { p=["verb":"press_key","view":view,"keys":"return"] }
+      _ = act(p,value:mode=="return" ? nil : (mode=="empty" ? "" : "new"),view:view,arm:mode=="arm")
+      XCTAssertEqual(backend.delivered.count,mode=="ok" ? 1 : 0,mode)
+    }
+  }
+
   func testDocumentReturnAdmitsOnlyTheRecheckedStandaloneKey() {
     for fault in ["draft","arm","other","chord","text","frame","ok"] {
       setUp()

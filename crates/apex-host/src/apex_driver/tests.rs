@@ -1410,9 +1410,10 @@ mod live {
             let view = p["view"].as_u64().unwrap();
             let mut obs = observation(view);
             obs["elements"][1]["value"] = json!("prior");
-            if p["native_action"] == "newline" {
+            if p["native_action"] == "newline" || p["native_action"] == "selection" {
                 obs["elements"][1]["role"] = json!("AXTextArea");
             }
+            if fault == "plain" { return Some(obs); }
             if view > 1 {
                 assert_eq!(p["native_from"], 1);
                 assert_eq!(p["detail"], "ax");
@@ -1471,6 +1472,35 @@ mod live {
             assert_eq!(act["binding"]["view"], 2);
             assert_eq!(act["proposal"]["view"], 2);
             assert_ne!(act["arm"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_literal_requires_a_fresh_document_and_ends_after_one_edit() {
+        for mode in ["ok", "plain", "draft", "fallback", "other", "click", "submit"] {
+            let d = decider(move |n, r| Ok(if n > 0 { finish(view_of(r)) } else {
+                match mode {
+                    "other" => replace_field(view_of(r), "e2", "v1"),
+                    "click" => click(view_of(r), "e1"),
+                    "submit" => press_key(view_of(r), "return"),
+                    _ => type_text(view_of(r), None, "v1"),
+                }
+            }), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, exact_edit_helper(mode), with_vision(true)).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Replace the selection with “New words.”").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), usize::from(mode == "ok"), "{mode}");
+            assert_eq!(d.calls.load(Ordering::SeqCst), usize::from(mode != "plain"), "{mode}");
+            let log = r.log.lock().unwrap();
+            let reads: Vec<_> = log.iter().filter(|(m, _)| m == "driver/observe").collect();
+            assert_eq!(reads[0].1["native_action"], "selection");
+            if mode == "ok" {
+                assert_eq!(reads.len(), 2);
+                let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+                assert_eq!(act["value"], "New words.");
+                assert_ne!(act["arm"], true);
+            }
         }
     }
 

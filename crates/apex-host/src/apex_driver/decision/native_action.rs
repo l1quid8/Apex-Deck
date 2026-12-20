@@ -8,13 +8,14 @@ use apex_core::computer_live::is_element_ref;
 pub(super) enum Kind {
     Replace,
     Insert,
+    Selection,
     Newline,
     Pause,
 }
 
 impl Kind {
     pub(super) fn rechecks_native_state(self) -> bool {
-        matches!(self, Self::Insert | Self::Replace | Self::Pause)
+        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Pause)
     }
 
     pub(super) fn for_goal(goal: &Goal) -> Option<Self> {
@@ -53,6 +54,9 @@ impl Kind {
         if goal.field.is_some() {
             return Some(Self::Replace);
         }
+        if goal.selection_only() {
+            return Some(Self::Selection);
+        }
         // cursor_only also accepts a trailing comment. Native-only admission
         // is narrower: one literal, no second clause and no key or shortcut.
         (goal.cursor_only() && !goal.text.contains(',')).then_some(Self::Insert)
@@ -62,6 +66,7 @@ impl Kind {
         match self {
             Self::Replace => "replace",
             Self::Insert => "insert",
+            Self::Selection => "selection",
             Self::Newline => "newline",
             Self::Pause => "pause",
         }
@@ -80,6 +85,9 @@ impl Draft {
         requested: Option<Kind>,
     ) -> Option<(Observation, Option<Self>)> {
         if raw.get("native_kind").is_none() {
+            if requested == Some(Kind::Selection) {
+                return None;
+            }
             return parse_observation(raw, view).map(|o| (o, None));
         }
         let kind = requested?;
@@ -105,7 +113,7 @@ impl Draft {
             || obs.withheld.is_some()
             || fields.next().is_some()
             || !matches!(e.role.as_str(), "AXTextField" | "AXTextArea")
-            || (kind == Kind::Newline && e.role != "AXTextArea")
+            || (matches!(kind, Kind::Newline | Kind::Selection) && e.role != "AXTextArea")
             || !e.enabled
             || e.value.is_none()
             || e.element_ref != field
@@ -130,7 +138,7 @@ impl Draft {
                 target == &self.field && value == "v1"
             }
             (
-                Kind::Insert,
+                Kind::Insert | Kind::Selection,
                 Verb::TypeText {
                     target: None,
                     value,
@@ -175,6 +183,17 @@ impl Refreshed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selection_request_needs_a_single_literal_and_no_other_action() {
+        for yes in ["Replace the selection with “All set.”", "Replace the selected text with \"v2\"."] {
+            assert!(Goal::parse(yes).as_ref().and_then(Kind::for_goal) == Some(Kind::Selection), "{yes}");
+        }
+        for no in ["Replace the selection with v1", "Replace the selection with “y” and press return",
+            "Replace the selection with “a” or “b”", "Replace the selected text with “one\ntwo”"] {
+            assert!(Goal::parse(no).is_none(), "{no}");
+        }
+    }
 
     #[test]
     fn bare_key_excludes_send_and_composed_or_modified_keys() {

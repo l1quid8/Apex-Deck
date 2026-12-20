@@ -256,7 +256,7 @@ final class LiveSession: @unchecked Sendable {
     let capture, continuity: UInt64
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "pause"].contains(kind)
+      refreshed && ["insert", "replace", "selection", "pause"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
@@ -273,7 +273,7 @@ final class LiveSession: @unchecked Sendable {
           || CharacterSet.newlines.contains($0) }) else { return false }
       switch verb {
       case .replaceField(let target, "v1"): return kind == "replace" && ref == target
-      case .typeText(nil, "v1"): return kind == "insert"
+      case .typeText(nil, "v1"): return kind == "insert" || kind == "selection"
       default: return false
       }
     }
@@ -482,7 +482,7 @@ final class LiveSession: @unchecked Sendable {
     if p["planning_generation"] != nil, plan == nil || plan == 0 { return .end }
     let nativeKind = p["native_action"] as? String, from = Self.uint(p["native_from"])
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","newline","pause"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","selection","newline","pause"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?
@@ -534,8 +534,8 @@ final class LiveSession: @unchecked Sendable {
           capture:frame.generation, continuity:continuity)
         projection = ["native_kind":nativeKind,"native_ref":ref,"observation":read]
       } else {
-        // A missing or ambiguous player is never a reason to target pixels.
-        guard from == nil, nativeKind != "pause" else { return .fail("stale") }
+        // An ambiguous selection or player never grants pixel authority.
+        guard from == nil, nativeKind != "pause", nativeKind != "selection" else { return .fail("stale") }
         projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       }
       guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine

@@ -51,6 +51,19 @@ enum LiveEditDocument {
       && absent(field,kAXExpandedAttribute,unsupported:true) && string(field,kAXSelectedTextAttribute) == ""
   }
 
+  static func selected(_ value: String, range: NSRange, read: String?) -> Bool {
+    guard range.length > 0, LiveFocusedEdit.validSelection(range,in:value), let read else { return false }
+    return read.utf16.elementsEqual(value.utf16.dropFirst(range.location).prefix(range.length))
+  }
+
+  static func replaced(_ value: String, range: NSRange, with text: String, after: ApexDriver.State) -> Bool {
+    guard range.length > 0, !text.isEmpty, LiveFocusedEdit.validSelection(range,in:value) else { return false }
+    var expected = Array(value.utf16)
+    expected.replaceSubrange(range.location..<NSMaxRange(range),with:text.utf16)
+    return !expected.elementsEqual(value.utf16) && expected.elementsEqual(after.value.utf16)
+      && after.selection == NSRange(location:range.location + text.utf16.count,length:0)
+  }
+
   static func newlineMatches(_ value: String, selection: NSRange, after: ApexDriver.State) -> Bool {
     guard selection.length == 0, LiveFocusedEdit.validSelection(selection,in:value) else { return false }
     var expected = Array(value.utf16)
@@ -61,7 +74,7 @@ enum LiveEditDocument {
 
   static func identity(_ url: URL?, operation: String, role: String, parent: String,
     description: AXError, writable: Bool) -> [UInt8]? {
-    guard ["insert","newline"].contains(operation), role == "AXTextArea", parent == "AXScrollArea", writable,
+    guard ["insert","newline","selection"].contains(operation), role == "AXTextArea", parent == "AXScrollArea", writable,
       description == .failure, let url, url.isFileURL, url.path.hasPrefix("/"),
       url.host?.isEmpty != false, url.user == nil, url.password == nil, url.port == nil,
       url.fragment == nil, url.query == nil, !url.lastPathComponent.isEmpty else { return nil }
@@ -69,7 +82,7 @@ enum LiveEditDocument {
   }
 
   static func read(_ field: AXUIElement, window: AXUIElement, operation: String) -> [UInt8]? {
-    guard ["insert","newline"].contains(operation), let parent = element(field,kAXParentAttribute),
+    guard ["insert","newline","selection"].contains(operation), let parent = element(field,kAXParentAttribute),
       same(element(field,kAXWindowAttribute),window),
       let document = attr(window,kAXDocumentAttribute) else { return nil }
     let url = (document as? URL) ?? (document as? String).flatMap(URL.init(string:))
