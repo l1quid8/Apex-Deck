@@ -3,9 +3,9 @@ import { parseRunnerCommand } from './commands.ts';
 import { validateLimits, type RunnerSnapshot, type RunnerKind, type RunnerLimits, type RunnerActionTag, type RunnerConfig } from './types.ts';
 
 type Transport = Pick<Backend, 'roomRunnerState' | 'roomRunnerStart' | 'roomRunnerAction'> & Partial<Pick<Backend,'roomState'>>;
-export async function mutateRunner(backend: Transport, room: string, snapshot: RunnerSnapshot, action: RunnerActionTag, limits?: RunnerLimits): Promise<RunnerSnapshot | null> {
+export async function mutateRunner(backend: Transport, room: string, snapshot: RunnerSnapshot, action: RunnerActionTag, limits?: RunnerLimits, intervalSeconds?: number): Promise<RunnerSnapshot | null> {
   if (!backend.roomRunnerAction) throw Error('This host does not support goals and loops. Update the host.');
-  const result = await backend.roomRunnerAction(room, snapshot.id, snapshot.revision, crypto.randomUUID(), {action, limits});
+  const result = await backend.roomRunnerAction(room, snapshot.id, snapshot.revision, crypto.randomUUID(), {action, limits, intervalSeconds});
   return result.applied ?? result.conflict ?? null;
 }
 export async function runnerCommand(backend: Transport, room: string, kind: RunnerKind, arg: string, workers: string[], limits: RunnerLimits, config: RunnerConfig = {}) {
@@ -31,9 +31,9 @@ export async function runnerCommand(backend: Transport, room: string, kind: Runn
   return {snapshot:await mutateRunner(backend,room,snapshot,command.kind)};
 }
 
-export async function runnerAction(backend:Transport,room:string,snapshot:RunnerSnapshot,action:RunnerActionTag,limits?:RunnerLimits,dismissAfterEnd=false){
- let next=await mutateRunner(backend,room,snapshot,action,limits);
+export async function runnerAction(backend:Transport,room:string,snapshot:RunnerSnapshot,action:RunnerActionTag,limits?:RunnerLimits,dismissAfterEnd=false,intervalSeconds?:number){
+ let next=await mutateRunner(backend,room,snapshot,action,limits,intervalSeconds);
  if(next&&action==='end'&&dismissAfterEnd&&next.id===snapshot.id&&next.phase==='ended')next=await mutateRunner(backend,room,next,'dismiss');
- if(next&&action==='update_limits'&&snapshot.phase==='paused'&&snapshot.reason==='limit'&&next.id===snapshot.id)next=await mutateRunner(backend,room,next,'resume');
+ if(next&&(action==='update_limits'||action==='update_interval')&&snapshot.phase==='paused'&&snapshot.reason==='limit'&&next.id===snapshot.id)next=await mutateRunner(backend,room,next,'resume');
  return next;
 }

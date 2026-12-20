@@ -80,13 +80,14 @@ export interface RunnerStart {
   checks?: RunnerCheck[];
 }
 
-export type RunnerActionTag = 'pause' | 'resume' | 'end' | 'update_limits' | 'dismiss';
+export type RunnerActionTag = 'pause' | 'resume' | 'end' | 'update_limits' | 'update_interval' | 'dismiss';
 
 export interface RunnerAction {
   action: RunnerActionTag;
   expectedRevision?: number;
   requestId: string;
   limits?: RunnerLimits;
+  intervalSeconds?: number;
 }
 
 export interface IntervalParseResult {
@@ -113,6 +114,16 @@ export function parseIntervalSeconds(raw: string): number {
   if (seconds < MIN_INTERVAL_S) throw new Error(`Interval "${raw}" too short: minimum 10s`);
   if (seconds > MAX_INTERVAL_S) throw new Error(`Interval "${raw}" too long: maximum 24h`);
   return seconds;
+}
+
+/** Human wording for a cadence: 45 -> "45s", 600 -> "10m", 5400 -> "90m". */
+export function formatInterval(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const whole = Math.round(seconds);
+  if (whole < 60) return `${whole}s`;
+  if (whole < 3600) return `${Math.round(whole / 60)}m`;
+  if (whole % 3600 === 0) return `${whole / 3600}h`;
+  return `${Math.round(whole / 60)}m`;
 }
 
 export const DEFAULT_LIMITS: Omit<RunnerLimits, 'schemaVersion'> = {
