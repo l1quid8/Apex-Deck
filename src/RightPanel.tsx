@@ -4,7 +4,7 @@ import { isWindows } from "./paths";
 import { FIXED, KINDS, TAB_GAP, activate, closeTab, fitTabs, moveTab, openTab, outsideViewport, tabIndexAt, tabReleaseAction, type PanelTab, type RightPanelState, type TabFit, type TabKind } from "./rightPanelModel";
 import "./right-panel.css";
 
-export const TAB_LABEL: Record<TabKind, string> = { dashboard: "Dashboard", tasks: "Tasks", details: "Details", artifacts: "Artifacts", design: "Design", browser: "Preview", assistantbrowser: "Browser", files: "Files", worktrees: "Worktrees", phone: "Phone", terminal: "Terminal", plan: "Plan" };
+export const TAB_LABEL: Record<TabKind, string> = { dashboard: "Dashboard", tasks: "Tasks", details: "Details", artifacts: "Artifacts", design: "Design", browser: "Preview", assistantbrowser: "Browser", files: "Files", worktrees: "Worktrees", phone: "Phone", terminal: "Terminal", plan: "Plan", runner: "Goal" };
 
 /** Tab-strip line icons, drawn on the same 24-unit grid / 1.7 stroke as SidebarIcons. Kept local so the tab strip has no extra imports. */
 const TAB_PATHS: Record<TabKind, ReactNode> = {
@@ -20,12 +20,14 @@ const TAB_PATHS: Record<TabKind, ReactNode> = {
   plan: <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></>,
   design: <><rect x="3" y="4" width="12" height="10" rx="1.5" /><path d="M7 20h11a2 2 0 0 0 2-2V9" /></>,
   terminal: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M7 9l3 3-3 3" /><path d="M12 15h5" /></>,
+  // A goal: a target ring with a centre dot.
+  runner: <><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="3" /></>,
 };
 
 function TabIcon({ kind }: { kind: TabKind }) {
   return <svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{TAB_PATHS[kind]}</svg>;
 }
-const EMPTY: Partial<Record<TabKind, string>> = { details: "Open a thread to see its details.", artifacts: "Open a thread to see its artifacts.", design: "No design open." };
+const EMPTY: Partial<Record<TabKind, string>> = { details: "Open a thread to see its details.", artifacts: "Open a thread to see its artifacts.", design: "No design open.", runner: "No active goal or loop in this thread." };
 
 interface Props {
   state: RightPanelState;
@@ -34,6 +36,10 @@ interface Props {
   onClose: () => void;
   onFull: (full: boolean) => void;
   taskAttention?: { count: number; details: string };
+  /** The runner tab's own name while this thread has an active goal or loop. */
+  runnerTabLabel?: string;
+  /** A goal or loop that needs attention or wants a check-in; the tab takes the same amber flag as Tasks. */
+  runnerAttention?: { active: boolean; details?: string };
   /** Pop a tab out into its own window, from its right-click menu. */
   onPopout?: (tabId: string) => void;
   /** A tool picked from Add tool. The app decides, so a detached Design tab docks instead of duplicating. */
@@ -43,7 +49,7 @@ interface Props {
 }
 
 /** The right panel: a row of tabs and the tab in front. Hidden tabs stay mounted so pages and trees keep their place. */
-export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAttention, onPopout, onPopoutDragOut, onOpenTool }: Props) {
+export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAttention, runnerTabLabel, runnerAttention, onPopout, onPopoutDragOut, onOpenTool }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [layout, setLayout] = useState<{ fit: TabFit; hidden: string[] }>({ fit: "all", hidden: [] });
@@ -67,7 +73,8 @@ export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAtten
   // The window listeners below outlive the render that attached them.
   const live = useRef({ state, onChange, onPopoutDragOut });
   live.current = { state, onChange, onPopoutDragOut };
-  const labelOf = (tab: PanelTab) => tab.kind === "browser" && tab.url ? `Preview · ${hostOf(tab.url)}` : TAB_LABEL[tab.kind];
+  // The runner tab carries the thread's own word: Goal or Loop, per the active run.
+  const labelOf = (tab: PanelTab) => tab.kind === "browser" && tab.url ? `Preview · ${hostOf(tab.url)}` : tab.kind === "runner" && runnerTabLabel ? runnerTabLabel : TAB_LABEL[tab.kind];
   const labels = tabs.map(labelOf);
   const fitKey = `${labels.join("\n")}\n${state.active}`;
   const fitRef = useRef<() => void>(() => {});
@@ -181,14 +188,18 @@ export function RightPanel({ state, onChange, bodies, onClose, onFull, taskAtten
         // The flag belongs to the Tasks tab, not to being in front: it shows while tasks wait,
         // so you can see them waiting from another tab.
         const flaggedTasks = tab.kind === "tasks" && !!taskAttention?.count;
-        const name = flaggedTasks ? taskAttention!.details : label;
+        // The runner flag works the same way: it shows from another tab, so a goal that
+        // needs you is visible without the tab being in front.
+        const flaggedRunner = tab.kind === "runner" && !!runnerAttention?.active;
+        const flagged = flaggedTasks || flaggedRunner;
+        const name = flaggedTasks ? taskAttention!.details : flaggedRunner && runnerAttention?.details ? runnerAttention.details : label;
         const labelled = layout.fit === "all" || (layout.fit === "mid" && active);
-        return <div key={tab.id} data-tab-id={tab.id} hidden={layout.hidden.includes(tab.id)} className={`right-panel-tab${active ? " active" : ""}${flaggedTasks ? " has-attention" : ""}${dragId === tab.id ? " dragging" : ""}`}
+        return <div key={tab.id} data-tab-id={tab.id} hidden={layout.hidden.includes(tab.id)} className={`right-panel-tab${active ? " active" : ""}${flagged ? " has-attention" : ""}${dragId === tab.id ? " dragging" : ""}`}
           // Every tab can drag out into a window; reordering fixed tabs is refused by moveTab.
           onPointerDown={(e) => beginTabDrag(tab.id, e)}
           onContextMenu={onPopout ? (e) => { e.preventDefault(); setContext({ id: tab.id, x: e.clientX, y: e.clientY }); } : undefined}>
           <button role="tab" id={`right-tab-${tab.id}`} aria-selected={active} aria-controls={`right-body-${tab.id}`} aria-label={name}
-            onPointerEnter={(e) => showTip(e.currentTarget, name, labelled && !flaggedTasks)} onFocus={(e) => showTip(e.currentTarget, name, labelled && !flaggedTasks)} onPointerLeave={() => setTip(null)} onBlur={() => setTip(null)}
+            onPointerEnter={(e) => showTip(e.currentTarget, name, labelled && !flagged)} onFocus={(e) => showTip(e.currentTarget, name, labelled && !flagged)} onPointerLeave={() => setTip(null)} onBlur={() => setTip(null)}
             onClick={() => { if (suppressClick.current) { suppressClick.current = false; return; } setTip(null); onChange(activate(state, tab.id, now())); }}><TabIcon kind={tab.kind} /><span className="right-panel-tab-label" aria-hidden="true">{label}</span></button>
         </div>;
       })}

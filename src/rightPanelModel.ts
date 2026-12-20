@@ -5,7 +5,7 @@
 
 export { designName, designWhere } from "./designId.ts";
 
-export type TabKind = "dashboard" | "tasks" | "details" | "artifacts" | "design" | "browser" | "assistantbrowser" | "files" | "worktrees" | "phone" | "terminal" | "plan";
+export type TabKind = "dashboard" | "tasks" | "details" | "artifacts" | "design" | "browser" | "assistantbrowser" | "files" | "worktrees" | "phone" | "terminal" | "plan" | "runner";
 /** `designPath` is the design folder a Design tab is showing. There is one Design
  *  tab, and opening another design switches this path rather than adding a tab. */
 export interface PanelTab { id: string; kind: TabKind; url?: string; designPath?: string; designCwd?: string; designHost?: string; usedAt: number }
@@ -34,7 +34,7 @@ const pinOf = (place?: DesignPlace): Pick<PanelTab, "designCwd" | "designHost"> 
 export interface RightPanelState { open: boolean; full: boolean; tabs: PanelTab[]; active: string }
 
 export const FIXED: TabKind[] = ["dashboard", "tasks"];
-export const KINDS: TabKind[] = ["dashboard", "tasks", "details", "artifacts", "design", "browser", "assistantbrowser", "files", "worktrees", "phone", "terminal", "plan"];
+export const KINDS: TabKind[] = ["dashboard", "tasks", "details", "artifacts", "design", "browser", "assistantbrowser", "files", "worktrees", "phone", "terminal", "plan", "runner"];
 export const BROWSER_CAP = 8;
 const STORAGE_KEY = "apex-deck.right-panel.v1";
 

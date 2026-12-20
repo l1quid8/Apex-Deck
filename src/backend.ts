@@ -217,6 +217,9 @@ export interface Backend extends ArtifactUpdateStore {
   roomRewind(id: string, upto: number): Promise<void>;
   onRoomRunnerChanged?(cb: (room: string, snapshot: import("./runner/types.ts").RunnerSnapshot | null) => void): Promise<Unlisten>;
   roomRunnerState?(id: string): Promise<import("./runner/types.ts").RunnerSnapshot | null>;
+  /** Every room's runner, by room id, for the sidebar's Scheduled list. Hosts that
+   *  predate the command answer with an empty map instead of failing. */
+  roomRunnersList?(): Promise<Record<string, import("./runner/types.ts").RunnerSnapshot>>;
   roomRunnerStart?(id: string, runnerId: string, revision: number, requestId: string, payload: import("./runner/types.ts").RunnerStart): Promise<any>;
   roomRunnerAction?(roomId: string, runnerId: string, revision: number, requestId: string, action: any): Promise<any>;
   /** What going back to message `at` would put back. `bot` is set for a Retry on that bot's reply. */
