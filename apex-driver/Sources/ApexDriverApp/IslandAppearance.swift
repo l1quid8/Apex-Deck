@@ -15,8 +15,8 @@ enum IslandFinish: String, CaseIterable, Sendable {
 
     var localWaveColor: Color {
         switch self {
-        case .glass: return Color(red: 0.54, green: 1.0, blue: 0.92)
-        case .black: return Color(red: 0.42, green: 0.90, blue: 0.80)
+        case .glass: return Color(red: 0xB9 / 255.0, green: 0xFF / 255.0, blue: 0xD9 / 255.0) // ice #B9FFD9
+        case .black: return Color(red: 0x52 / 255.0, green: 0xF3 / 255.0, blue: 0xA3 / 255.0) // mint #52F3A3
         }
     }
 
