@@ -253,7 +253,7 @@ fn stage_copy(data: &Path, root: &Path, index: &Path) -> Result<(), String> {
     }
     // Preserve deletions, tracked edits inside ignored directories and Git's
     // racy-index checks. Feed new paths literally, without pathspec expansion.
-    run_git(data, root, &env, &["add", "-u", "--", "."])?;
+    run_git(data, root, &env, &["add", "-u"])?;
     if !additions.is_empty() {
         let mut cmd = crate::project_process::git_command(data, root)?;
         if root.starts_with(data) || is_copy_work_path(root) { cmd.writable(root); }
