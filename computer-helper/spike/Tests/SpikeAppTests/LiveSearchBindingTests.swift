@@ -4,6 +4,25 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveSearchBindingTests: XCTestCase {
+  func testPlaceholderOnlyNamesUnnamedUnprotectedTextControls() {
+    func read(_ role: String, _ title: String?, _ description: String?, subrole: String = "") -> String {
+      LiveProjector.label(role:role,subrole:subrole,title:title,description:description,
+        placeholder:{ "search" })
+    }
+    XCTAssertEqual(read("AXComboBox","",""),"search")
+    XCTAssertEqual(read("AXTextField",nil,nil),"search")
+    XCTAssertEqual(read("AXComboBox","Site",""),"Site")
+    XCTAssertEqual(read("AXComboBox","","Query"),"Query")
+    XCTAssertEqual(read("AXButton","",""),"")
+    XCTAssertEqual(read("AXTextField","","",subrole:"AXSecureTextField"),"")
+    XCTAssertEqual(read("AXSecureTextField","",""),"")
+    let old = LiveExact(role:"AXComboBox",subrole:"",label:"search",value:"",enabled:true,title:"",description:"")
+    var field = LiveHelperBackend.FieldKind(role:"AXComboBox",subrole:"",enabled:true,editable:true,
+      title:"",description:"",fallbackLabel:Array("search".utf16))
+    XCTAssertTrue(field.agrees(old))
+    field.fallbackLabel = Array("message".utf16)
+    XCTAssertFalse(field.agrees(old))
+  }
   private func binding(duplicate: Bool = false, enabled: Bool = true, role: String = "AXTextField") throws -> LiveSearchBinding? {
     let field: [String: Any] = ["ref": "e1", "role": role, "label": "Search", "enabled": true,
       "frame": [1, 2, 30, 12], "value": "café", "actions": []]

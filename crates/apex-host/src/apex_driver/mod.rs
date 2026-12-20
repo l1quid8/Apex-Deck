@@ -408,6 +408,7 @@ impl Ctx {
             target: target.clone(),
             rebind: self.rebind.clone(),
             back: Default::default(),
+            search_origin: Default::default(),
             search_page: Default::default(),
         };
         let receiver = cancel.subscribe();

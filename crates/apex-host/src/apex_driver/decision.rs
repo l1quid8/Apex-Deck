@@ -328,8 +328,24 @@ pub(super) struct BackRequest {
     bundle: String,
 }
 
-/// Only a browser search with an ordinal follow-up reads page revisions.
-/// Bind both clicks after approval without retaining an address.
+/// Bind a qualified search to the requested site and original document.
+/// The complete address stays inside the helper.
+#[derive(PartialEq)]
+pub(super) struct SearchOrigin {
+    site: String,
+    bundle: String,
+    revision: u32,
+}
+
+impl SearchOrigin {
+    fn read(page: &Value, site: &str, bundle: Option<String>) -> Option<Self> {
+        let bundle = bundle.filter(|b| super::navigation::browser_bundle(b))?;
+        if page["loaded"] != true || !page_shows(page,site) { return None; }
+        Some(Self { site:site.into(), bundle, revision:page_revision(page)? })
+    }
+}
+
+/// A search followed by an ordinal selection requires a new results revision.
 pub(super) struct SearchPage {
     app: String,
     bundle: String,
@@ -350,6 +366,7 @@ pub(super) struct Run {
     /// Set once for an explicit Back in this generation. An ordinary shortcut
     /// in an editor must never trigger a page read.
     pub back: std::sync::OnceLock<BackRequest>,
+    pub search_origin: std::sync::OnceLock<SearchOrigin>,
     pub search_page: std::sync::OnceLock<SearchPage>,
 }
 
@@ -1312,7 +1329,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let cursor_only = goal.as_ref().is_some_and(Goal::cursor_only);
         let native_request = goal.as_ref().filter(|_| !acted && local_goal.is_none())
             .and_then(native_edit::Kind::for_goal);
-        let search_tail = goal.as_ref().and_then(progress::search_tail).map(str::to_owned);
+        let search_request = match goal.as_ref().map(progress::search_request).transpose() {
+            Ok(request) => request.flatten(),
+            Err(()) => return run.end(gen,"steer","search_site_unclear","I couldn't verify the search location"),
+        };
+        let search_site = search_request.as_ref().and_then(|request| request.site.as_deref());
+        let search_tail = search_request.as_ref().map(|request| request.tail.clone());
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
@@ -1435,11 +1457,24 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             };
         }
         let browser = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
+        if let Some(site) = search_site {
+            let page = if browser { run.rpc.page().await.ok() } else { None };
+            run.alive(gen)?;
+            let bundle = run.core.lock().unwrap().target_bundle.clone();
+            let origin = page.as_ref().and_then(|page| SearchOrigin::read(page,site,bundle));
+            if !origin.is_some_and(|o| match run.search_origin.get() {
+                Some(bound) => *bound == o,
+                None => run.search_origin.set(o).is_ok(),
+            }) {
+                return run.end(gen,"steer","search_site_changed","I couldn't verify the requested site in this window");
+            }
+        }
         let selection = if let Some(results) = &mut previous_results {
             let request = run.search_page.get()?;
             let page = run.rpc.page().await;
             run.alive(gen)?;
-            let revision = page.ok().filter(|p| p["loaded"] == true).as_ref().and_then(page_revision);
+            let revision = page.ok().filter(|p| p["loaded"] == true
+                && run.search_origin.get().is_none_or(|origin| page_shows(p,&origin.site))).as_ref().and_then(page_revision);
             if observation.app != request.app || run.core.lock().unwrap().target_bundle.as_ref() != Some(&request.bundle)
                 || !revision.zip(request.baseline.get()).is_some_and(|(r, before)| r > *before
                     && *request.results.get_or_init(|| r) == r)
@@ -1523,6 +1558,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             submit
         } else {
             match search_tail.map(|tail| progress::Search::start(tail, &observation)) {
+                Some(Ok(None)) if search_site.is_some() =>
+                    return run.end(gen,"steer","search_missing","I couldn't identify the search field on this site"),
                 Some(Err(())) => return run.end(gen, "steer", "search_ambiguous", "I couldn't identify one search field and button"),
                 Some(Ok(step)) => step,
                 None => None,
@@ -2665,6 +2702,22 @@ async fn confirm_and_act(
         run.end(gen, "warn", "fence_failed", "I couldn't start that");
         return None;
     }
+    if let Some(origin) = run.search_origin.get().filter(|_| run.search_page.get().is_none()) {
+        let page = run.rpc.page().await;
+        run.alive(gen)?;
+        let bundle = run.core.lock().unwrap().target_bundle.clone();
+        let caps = (run.deps.caps)();
+        let verified = matches!(proposal.verb, Verb::ReplaceField { .. } | Verb::Click { .. })
+            && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+            && page.ok().and_then(|p| SearchOrigin::read(&p,&origin.site,bundle)).as_ref() == Some(origin);
+        if !verified {
+            let _ = run.rpc.fence(false,gen,rev).await;
+            run.alive(gen)?;
+            run.core.lock().unwrap().acting = false;
+            run.end(gen,"warn","search_site_changed","The page changed, so I stopped");
+            return None;
+        }
+    }
     if let Some(request) = run.search_page.get() {
         let page = run.rpc.page().await;
         run.alive(gen)?;
@@ -2672,7 +2725,10 @@ async fn confirm_and_act(
         let verified = matches!(proposal.verb, Verb::Click { .. })
             && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
             && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
-            && page.ok().filter(|p| p["loaded"] == true).as_ref().and_then(page_revision).is_some_and(|r| {
+            && page.ok().filter(|p| p["loaded"] == true
+                && run.search_origin.get().is_none_or(|origin| page_shows(p,&origin.site)
+                    && (view != request.submit_view || page_revision(p) == Some(origin.revision))))
+                .as_ref().and_then(page_revision).is_some_and(|r| {
                 if view == request.submit_view { request.baseline.set(r).is_ok() }
                 else { request.results.get() == Some(&r) }
             });

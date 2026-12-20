@@ -16,6 +16,17 @@ final class LiveProjector {
   private let practiceTables: Bool
   init(practiceTables: Bool = false) { self.practiceTables = practiceTables }
 
+  /// Some web inputs expose their only name in AXPlaceholderValue.
+  /// Use the same precedence for observation and every later proof.
+  static func label(role: String, subrole: String, title: String?, description: String?,
+    placeholder: () -> String?) -> String {
+    if let title, !title.isEmpty { return title }
+    if let description, !description.isEmpty { return description }
+    guard ActionCheck.textRoles.contains(role), !Policy.protectedRole(role, subrole),
+      subrole != "AXSecureTextField" else { return "" }
+    return placeholder() ?? ""
+  }
+
   struct Read {
     let nodes: [LiveNode<AXUIElement>]
     let ax: LiveAXRead<AXUIElement>
@@ -83,11 +94,14 @@ final class LiveProjector {
       let zone = Self.zone(role: role, inherited: inherited, element: e)
       if depth > 0, LiveObservationBuilder.allowedRoles.contains(role) || role == "AXSecureTextField",
         let f = rect(e), f.intersects(frame) {
-        let value = checkImage && Policy.protectedRole(role, subrole ?? "") ? nil : Self.valueText(e)
+        let actualSubrole = checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? "")
+        let value = Policy.protectedRole(role, actualSubrole) ? nil : Self.valueText(e)
         let title = string(e, kAXTitleAttribute), description = string(e, kAXDescriptionAttribute)
-        let label = title.flatMap { $0.isEmpty ? nil : $0 } ?? description ?? ""
+        let label = Self.label(role:role,subrole:actualSubrole,title:title,description:description) {
+          string(e,kAXPlaceholderValueAttribute)
+        }
         let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
-        var node = LiveNode(role: role, subrole: checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? ""), label: label,
+        var node = LiveNode(role: role, subrole: actualSubrole, label: label,
                             value: value, enabled: enabledRead ?? true, frame: f, actions: actions(e), handle: e,
                             zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
         node.enabledRead = enabledRead

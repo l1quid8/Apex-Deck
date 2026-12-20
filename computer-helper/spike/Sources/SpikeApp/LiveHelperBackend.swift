@@ -630,7 +630,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let enabled = enabledRead ?? true
     let secure = subrole == "AXSecureTextField" || rawRole == "AXSecureTextField"
     let title = string(e, kAXTitleAttribute), description = string(e, kAXDescriptionAttribute)
-    let label = title.flatMap { $0.isEmpty ? nil : $0 } ?? description ?? ""
+    let label = LiveProjector.label(role:rawRole,subrole:subrole,title:title,description:description) {
+      string(e,kAXPlaceholderValueAttribute)
+    }
     let value = secure ? nil : LiveProjector.valueText(e)
     let signature = LiveEntry<AXUIElement>.signature(label: label, value: value, enabled: enabled, secure: secure)
     return (rawRole == "AXSecureTextField" ? "AXTextField" : rawRole, rawRole, subrole, enabled, secure, signature,
@@ -1764,6 +1766,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let editable: Bool
     var title: String? = nil
     var description: String? = nil
+    var fallbackLabel: [UInt16] = []
     /// A Return may rely on it: it takes text and isn't disabled.
     var takesReturn: Bool { editable && enabled != false && !role.isEmpty }
     /// It reads as `approved` did when the screen was observed: role, subrole, whole title and description, and the
@@ -1773,14 +1776,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard let approved else { return false }
       return role == approved.role && subrole == approved.subrole && enabled == approved.enabled
         && title.map { Array($0.utf16) } == approved.title && description.map { Array($0.utf16) } == approved.description
+        && (title?.isEmpty == false || description?.isEmpty == false || fallbackLabel == approved.label)
     }
   }
 
   /// `e`'s kind now, or nil if its role can't be read.
   private func fieldKind(_ e: AXUIElement) -> FieldKind? {
     guard let role = string(e, kAXRoleAttribute), !role.isEmpty else { return nil }
-    return FieldKind(role: role, subrole: string(e, kAXSubroleAttribute) ?? "", enabled: attr(e, kAXEnabledAttribute) as? Bool,
-      editable: editable(e), title: string(e, kAXTitleAttribute), description: string(e, kAXDescriptionAttribute))
+    let subrole = string(e,kAXSubroleAttribute) ?? ""
+    let title = string(e,kAXTitleAttribute), description = string(e,kAXDescriptionAttribute)
+    let label = LiveProjector.label(role:role,subrole:subrole,title:title,description:description) {
+      string(e,kAXPlaceholderValueAttribute)
+    }
+    return FieldKind(role:role, subrole:subrole, enabled:attr(e,kAXEnabledAttribute) as? Bool,
+      editable:editable(e), title:title, description:description, fallbackLabel:Array(label.utf16))
   }
 
   /// A record of a proven edit in `e`, or `.unproven` when the caret the edit left is unknown, or `e` is not exactly the

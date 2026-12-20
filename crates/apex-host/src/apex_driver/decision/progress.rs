@@ -52,32 +52,52 @@ fn unique(obs: &Observation, matches: fn(&Element) -> bool) -> Option<&Element> 
         && obs.elements.iter().filter(|other| other.element_ref == e.element_ref).count() == 1).then_some(e)
 }
 
-/// Only a single query with a named search control. Leave site qualifiers,
-/// multiple values and unrelated instructions with the general planner.
-pub(super) fn search_tail(goal: &Goal) -> Option<&str> {
+/// Keep a named site separate from the query. A qualifier is a constraint
+/// on the bound page, never permission to visit a different site.
+pub(super) struct SearchRequest {
+    pub site: Option<String>,
+    pub tail: String,
+}
+
+pub(super) fn search_request(goal: &Goal) -> Result<Option<SearchRequest>, ()> {
     if goal.field.is_some()
         || goal.then.is_some()
         || goal.handles.len() != 1
-        || goal.handles.get("v1")?.trim().is_empty()
+        || !goal.handles.get("v1").is_some_and(|value| !value.trim().is_empty())
     {
-        return None;
+        return Ok(None);
     }
     let lower = goal.text.to_ascii_lowercase();
     let request = lower.strip_suffix('.').unwrap_or(&lower);
-    if matches!(request, "search for v1" | "change the search to v1") {
-        return Some("");
-    }
-    for join in ["search for v1 and ", "search for v1, then "] {
-        if let Some(after) = request.strip_prefix(join) {
-            let words: Vec<_> = after.split_whitespace().collect();
-            if matches!(words.as_slice(), ["play" | "select" | "open" | "click", "the",
-                "first" | "second" | "third" | "fourth" | "fifth" | "last",
-                "result" | "video" | "link" | "item" | "match" | "song"]) {
-                return goal.text.get(join.len()..);
-            }
+    let (site, body) = match request.strip_prefix("on ").and_then(|s| s.split_once(", ")) {
+        Some((site, rest)) if rest.starts_with("search for v1") => (Some(site), rest),
+        _ => (None, request),
+    };
+    let (action, tail) = body.split_once(", then ").or_else(|| body.split_once(" and ")).unwrap_or((body, ""));
+    let site = if let Some(name) = action.strip_prefix("search for v1 on ") {
+        if site.is_some() { return Err(()); }
+        Some(name)
+    } else if matches!(action, "search for v1" | "change the search to v1") {
+        site
+    } else if site.is_some() {
+        return Err(());
+    } else {
+        return Ok(None);
+    };
+    if body != action {
+        let words: Vec<_> = tail.split_whitespace().collect();
+        if !action.starts_with("search for v1") || !matches!(words.as_slice(), ["play" | "select" | "open" | "click", "the",
+            "first" | "second" | "third" | "fourth" | "fifth" | "last",
+            "result" | "video" | "link" | "item" | "match" | "song"]) {
+            return if site.is_some() { Err(()) } else { Ok(None) };
         }
     }
-    None
+    let site = site.map(|name| {
+        if name.contains(['/', '?', '#', ':', '@']) || name.ends_with('.') { return Err(()); }
+        let url = super::super::navigation::address(name).ok_or(())?;
+        url.domain().map(str::to_owned).ok_or(())
+    }).transpose()?;
+    Ok(Some(SearchRequest { site, tail:tail.into() }))
 }
 
 #[derive(PartialEq)]

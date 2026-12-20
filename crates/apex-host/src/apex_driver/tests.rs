@@ -2496,6 +2496,58 @@ mod live {
     }
 
     #[tokio::test]
+    async fn qualified_search_checks_named_site_and_revision_before_each_effect() {
+        for (command, mode, effects) in [
+            ("Search for “jazz trio” on example.org.", "ok", 2),
+            ("On example.org, search for “jazz trio”.", "ok", 2),
+            ("Search for “jazz trio” on example.org", "wrong", 0),
+            ("Search for “jazz trio” on example.org", "missing", 0),
+            ("Search for “jazz trio” on example.org", "loading", 0),
+            ("Search for “jazz trio” on example.org", "before_edit", 0),
+            ("Search for “jazz trio” on example.org", "before_click", 1),
+            ("Search for “jazz trio” on example.org", "no_form", 0),
+            ("Search for “jazz trio” on example.org@evil.org", "ok", 0),
+            ("Search for “jazz trio” on example.org/path", "ok", 0),
+            ("Search for “jazz trio” on example.org and send it", "ok", 0),
+        ] {
+            let base = search_reply("ok");
+            let pages = AtomicUsize::new(0);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/page" {
+                    let n = pages.fetch_add(1, Ordering::SeqCst);
+                    let changed = (mode == "before_edit" && n >= 1) || (mode == "before_click" && n >= 3);
+                    let mut page = json!({"host":"www.example.org","loaded":true,"revision":if changed { 10 } else { 9 }});
+                    match mode {
+                        "wrong" => page["host"] = json!("example.org.other.org"),
+                        "missing" => page["revision"] = json!(null),
+                        "loading" => page["loaded"] = json!(false),
+                        _ => {}
+                    }
+                    return Some(page);
+                }
+                if m == "driver/observe" && mode == "no_form" { return default_reply(m,p); }
+                let mut answer = base(m,p)?;
+                if m == "driver/observe" {
+                    answer["elements"][1]["role"] = json!("AXComboBox");
+                    answer["elements"][1]["label"] = json!("search");
+                }
+                Some(answer)
+            });
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, command).await;
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), effects, "{mode}: {command} {:?}",last_text(&done));
+            if effects == 2 {
+                assert_eq!(last_text(&done), "Clicked Search");
+                assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+                assert!(d.goals.lock().unwrap()[0].contains("search field e2"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn search_follows_a_verified_value_across_ref_changes_without_repeating_the_submit() {
         for mode in ["ok", "becomes_enabled"] {
             let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);

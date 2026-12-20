@@ -244,7 +244,7 @@ fn site_after_verb(text: &str) -> Option<&str> {
         .find_map(|prefix| text.strip_prefix(prefix))
 }
 
-fn address(text: &str) -> Option<Url> {
+pub(super) fn address(text: &str) -> Option<Url> {
     // Strip sentence punctuation on spoken site names, never from a URL path.
     let token = if text.contains(['/', '?', '#']) {
         text
