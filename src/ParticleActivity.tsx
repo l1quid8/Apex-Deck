@@ -46,11 +46,13 @@ export function ParticleActivity({ runKey, prefs, status, phrases, activity }: P
   prefs: ThinkingIndicator;
   status: string;
 }) {
-  // The phrase's shimmer band takes its tint from the saved colour.
+  // The phrase's shimmer band takes its tint from the saved colour; while the
+  // ink cycles the glyph overwrites this with each frame's colour.
+  const shell = useRef<HTMLSpanElement | null>(null);
   const ink = { "--lc-ink": prefs.hex } as CSSProperties;
   return (
-    <span key={runKey} className="lc" data-mode="full" data-cycle={prefs.cycle ? "true" : undefined} style={ink}>
-      <ThinkingGlyph runKey={runKey} prefs={prefs} />
+    <span ref={shell} key={runKey} className="lc" data-mode="full" data-cycle={prefs.cycle ? "true" : undefined} style={ink}>
+      <ThinkingGlyph runKey={runKey} prefs={prefs} shell={shell} />
       <WorkingPhrase key={phrases?.join("|")} phrases={phrases} activity={activity} />
       <span className="lc-sr" role="status">{status}</span>
     </span>

@@ -1,8 +1,8 @@
 // The working line and the settings preview share one motion lifecycle.
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { beginThinking, drawShape, fitCanvas, inkAt, suspendThinking, type ThinkingIndicator } from "./thinkingMotion";
 
-export function ThinkingGlyph({ runKey, prefs }: { runKey?: string; prefs: ThinkingIndicator }) {
+export function ThinkingGlyph({ runKey, prefs, shell }: { runKey?: string; prefs: ThinkingIndicator; shell?: RefObject<HTMLElement | null> }) {
   const canvas = useRef<HTMLCanvasElement | null>(null);
   const { shape, random, hex, cycle } = prefs;
   useEffect(() => {
@@ -12,8 +12,13 @@ export function ThinkingGlyph({ runKey, prefs }: { runKey?: string; prefs: Think
     const preview = runKey === undefined;
     const selected = preview ? shape : beginThinking(runKey, { shape, random });
     const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-    const paint = (seconds: number) =>
-      drawShape(node, selected, seconds, cycle ? inkAt(seconds) : hex, preview);
+    // Cycling publishes the same ink the canvas draws, so the words can ride the
+    // shape's colour sequence instead of guessing at it with a hue rotation.
+    const paint = (seconds: number) => {
+      const ink = cycle ? inkAt(seconds) : hex;
+      drawShape(node, selected, seconds, ink, preview);
+      shell?.current?.style.setProperty("--lc-ink", ink);
+    };
     let frame: number | undefined;
     let start = 0;
     const tick = (now: number) => {

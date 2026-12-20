@@ -1589,21 +1589,20 @@ html[data-platform="windows"] .titlebar {
   background-clip: text;
   animation: lc-shimmer 3.4s linear infinite;
 }
+/* While the ink cycles, the glyph republishes --lc-ink every frame from the very
+   sequence it draws the shape with, so the words and the shape move through the
+   same colours together. Amber still wins while the line waits on a person. */
+.lc[data-cycle="true"] .lc-phrase {
+  --lc-shine-base: var(--lc-ink);
+  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 55%, white);
+}
 .lc[data-mode="waiting"] .lc-phrase {
   --lc-shine-base: var(--warn);
   --lc-shine-hi: color-mix(in srgb, var(--warn) 72%, white);
 }
-/* While the ink cycles, the band travels the same twelve-second loop as the
-   shape (six stops at two seconds each) so words and shape change together. */
-.lc[data-cycle="true"] .lc-phrase {
-  animation: lc-shimmer 3.4s linear infinite, lc-shine-hue 12s linear infinite;
-}
 @keyframes lc-shimmer {
   from { background-position: 100% 0; }
   to { background-position: 0% 0; }
-}
-@keyframes lc-shine-hue {
-  to { filter: hue-rotate(360deg); }
 }
 .lc-sr {
   position: absolute;

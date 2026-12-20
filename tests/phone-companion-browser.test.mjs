@@ -87,7 +87,9 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
           React.createElement('div', { className: 'appearance-settings' },
             React.createElement(ThinkingIndicatorControls, { value: prefs, onChange, phone: true }))),
         React.createElement('div', { className: 'working-line working-line-companion' },
-          mode === 'full' && React.createElement(ParticleActivity, { prefs: random, runKey: 'desk', status: 'Working' })));
+          mode === 'full' && React.createElement(ParticleActivity, { prefs: random, runKey: 'desk', status: 'Working' })),
+        mode === 'full' && React.createElement('div', { className: 'working-line working-line-companion', id: 'cycle-line' },
+          React.createElement(ParticleActivity, { prefs: { ...DEFAULT_THINKING_INDICATOR, cycle: true }, runKey: 'cycle', status: 'Working' })));
     }
     window.showIndicators = () => root.render(React.createElement(Indicators));
     window.shapes = () => ['phone', 'desk'].map(thinkingShapeFor);
@@ -248,7 +250,7 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
           const sizes = await run(() => Array.from(document.querySelectorAll('.thinking-glyph'), glyph => [
             glyph.getBoundingClientRect().width, glyph.width, Math.round(34 * Math.min(3, Math.max(1, Math.round(devicePixelRatio)))),
           ]));
-          assert.equal(sizes.length, 2);
+          assert.equal(sizes.length, 3, 'phone line, plain line and cycling line all scale');
           for (const [width, pixels, expected] of sizes) {
             assert.equal(width, 34, '1.7em at 20px');
             assert.equal(pixels, expected, 'the buffer follows resized type');
@@ -261,6 +263,24 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
               settings.scrollWidth <= settings.clientWidth];
           });
           assert.deepEqual(preview, [56, '1px', 56, 8, 44, true], 'styled phone preview and tiles at 320px');
+
+          // The cycling words must move with the shape, not drift from it.
+          const readCycle = () => run(() => {
+            const line = document.getElementById('cycle-line');
+            const phrase = line.querySelector('.lc-phrase');
+            return [
+              getComputedStyle(phrase).getPropertyValue('--lc-shine-base').trim(),
+              line.querySelector('.lc').style.getPropertyValue('--lc-ink').trim(),
+            ];
+          });
+          const firstCycle = await readCycle();
+          await new Promise((resolve) => setTimeout(resolve, 700));
+          await frame();
+          const secondCycle = await readCycle();
+          assert.match(firstCycle[0], /^#[0-9A-F]{6}$/, 'cycle tints the words with a real ink');
+          assert.notEqual(firstCycle[0], secondCycle[0], 'the word ink advances with the shape');
+          assert.equal(secondCycle[0], secondCycle[1], 'the words use the exact ink the shape is drawn with');
+          await run(() => document.getElementById('cycle-line').remove());
 
           const dbg = win.webContents.debugger;
           dbg.attach('1.3');

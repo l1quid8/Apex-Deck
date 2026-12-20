@@ -345,14 +345,28 @@ test("the phrase shimmers on a continuous loop, tinted by the saved colour", () 
   assert.match(phrase, /--lc-shine-hi: color-mix\(in srgb, var\(--lc-ink\)/);
   // The sweep runs at a steady cadence and loops the full gradient.
   assert.match(css, /@keyframes lc-shimmer \{\s*from \{ background-position: 100% 0; \}\s*to \{ background-position: 0% 0; \}/);
-  // Cycling the ink also rotates the words on the shape's twelve-second period.
-  assert.match(css, /\.lc\[data-cycle="true"\] \.lc-phrase \{\s*animation: lc-shimmer [\d.]+s linear infinite, lc-shine-hue 12s linear infinite;/);
+  // Cycling drives the words from the very ink the shape is drawn with, so the
+  // two cannot drift apart the way a separate hue rotation can.
+  assert.match(css, /\.lc\[data-cycle="true"\] \.lc-phrase \{\s*--lc-shine-base: var\(--lc-ink\);/);
+  assert.doesNotMatch(css, /lc-shine-hue/);
   // Reduced motion freezes it to one flat colour.
   const reduced = css.match(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]{0,400}?\.lc-phrase \{[^}]+\}/)?.[0] ?? "";
   assert.match(reduced, /animation: none/);
   assert.match(reduced, /color: var\(--lc-shine-base\)/);
-  // The waiting amber still wins over the default grey.
+  // The waiting amber still wins over the default grey, and over the cycle.
   assert.match(css, /\.lc\[data-mode="waiting"\] \.lc-phrase \{\s*--lc-shine-base: var\(--warn\);/);
+  assert.ok(css.indexOf('.lc[data-mode="waiting"] .lc-phrase') > css.indexOf('.lc[data-cycle="true"] .lc-phrase'), 'amber is declared after the cycle so it wins');
+});
+
+test("the glyph publishes each frame's ink so the words follow the shape", () => {
+  const glyph = readFileSync(new URL("../src/ThinkingGlyph.tsx", import.meta.url), "utf8");
+  // One colour sequence feeds both the canvas and the words.
+  assert.match(glyph, /const ink = cycle \? inkAt\(seconds\) : hex;/);
+  assert.match(glyph, /drawShape\(node, selected, seconds, ink, preview\);/);
+  assert.match(glyph, /setProperty\("--lc-ink", ink\)/);
+  const line = readFileSync(new URL("../src/ParticleActivity.tsx", import.meta.url), "utf8");
+  assert.match(line, /<ThinkingGlyph runKey=\{runKey\} prefs=\{prefs\} shell=\{shell\} \/>/);
+  assert.match(line, /ref=\{shell\}/);
 });
 
 test("the live line carries the saved ink and the cycle flag for the sweep", () => {
