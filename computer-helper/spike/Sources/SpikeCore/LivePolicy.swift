@@ -76,10 +76,13 @@ public enum LivePolicy {
   /// Longest `type_text` literal, in UTF-16 units.
   public static let maxTypeTextUnits = 4000
 
-  /// Rules for `type_text` only: multi-line is allowed (`\n` Return, `\t` Tab) but no other control character.
+  /// Rules for `type_text`: literal text only. No control character at all, `\n` and `\t` included: typing them posts
+  /// Return and Tab keys, which one approved text step must never hide (primitive review of c83f2a78). A Return or
+  /// Tab is its own `press_key` step. Refused whole, before the first character goes.
   public static func typeTextOK(_ text: String) -> Bool {
     !text.isEmpty && text.utf16.count <= maxTypeTextUnits && Policy.text(text)
-      && !text.unicodeScalars.contains { $0.value == 13 || $0.value == 0x2028 || $0.value == 0x2029 }
+      && !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || $0.value == 0x2028 || $0.value == 0x2029
+        || $0.value == 0x85 }
   }
 
   /// Decide without recording anything.

@@ -617,5 +617,67 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertNoThrow(try click(during: { if $0 == 0.03 { stopped = true } }))
     XCTAssertEqual(events, ["move", "pause", "checked", "down1", "pause", "up1"])
   }
+
+  /// A toy accessibility tree for the primitive proofs: id -> (role, parent).
+  private let tree: [Int: (String, Int?)] = [
+    1: ("AXWindow", nil), 2: ("AXScrollArea", 1), 3: ("AXList", 2), 4: ("AXButton", 3), 5: ("AXStaticText", 4),
+    6: ("AXButton", 4), 7: ("AXScrollArea", 1), 8: ("AXList", 7), 9: ("AXStaticText", 8), 10: ("AXTextArea", 3),
+    11: ("AXStaticText", 3),
+  ]
+  private func role(_ e: Int) -> String? { tree[e]?.0 }
+  private func parent(_ e: Int) -> Int? { tree[e]?.1 }
+
+  /// Primitive review of c83f2a78: at mouse-down the approved control, or a passive part of it, is under the pointer.
+  func testPressLandsOnlyOnTheApprovedControlOrItsPassiveParts() {
+    let lands = { (target: Int, hit: Int?) in
+      LiveHelperBackend.pressLandsOn(target, hit: hit, role: self.role, parent: self.parent, same: ==)
+    }
+    XCTAssertTrue(lands(4, 4))
+    XCTAssertTrue(lands(4, 5))      // its own label
+    XCTAssertFalse(lands(4, 6))     // a button nested in it
+    XCTAssertFalse(lands(4, 9))     // another list's text, after a swap
+    XCTAssertFalse(lands(4, nil))
+    let read = { (role: String, enabled: Bool, sig: String, protected: Bool) in (role: role, enabled: enabled, signature: sig, protected: protected) }
+    XCTAssertTrue(LiveHelperBackend.targetUnchanged(role: "AXButton", signature: "Send", live: read("AXButton", true, "Send", false)))
+    XCTAssertFalse(LiveHelperBackend.targetUnchanged(role: "AXButton", signature: "Send", live: read("AXButton", true, "Delete", false)))
+    XCTAssertFalse(LiveHelperBackend.targetUnchanged(role: "AXButton", signature: "Send", live: read("AXButton", false, "Send", false)))
+    XCTAssertFalse(LiveHelperBackend.targetUnchanged(role: "AXButton", signature: "Send", live: read("AXTextField", true, "Send", false)))
+    XCTAssertFalse(LiveHelperBackend.targetUnchanged(role: "AXTextField", signature: "x", live: read("AXTextField", true, "x", true)))
+  }
+
+  /// Primitive review of c83f2a78: every wheel event reaches the scroller fixed before the pointer moved.
+  func testEveryWheelRouteKeepsItsScroller() {
+    // A button or a pixel binds to its nearest scroll area.
+    XCTAssertEqual(LiveHelperBackend.scrollOwner(from: 5, roles: LiveHelperBackend.wheelOwnerRoles, role: role, parent: parent), 2)
+    XCTAssertNil(LiveHelperBackend.scrollOwner(from: 1, roles: LiveHelperBackend.wheelOwnerRoles, role: role, parent: parent))
+    XCTAssertNil(LiveHelperBackend.scrollOwner(from: nil, roles: LiveHelperBackend.wheelOwnerRoles, role: role, parent: parent))
+    let holds = { (owner: Int, container: Bool, hit: Int?) in
+      LiveHelperBackend.wheelOwnerHolds(owner: owner, container: container, hit: hit, role: self.role, parent: self.parent, same: ==)
+    }
+    XCTAssertTrue(holds(2, false, 5))
+    XCTAssertTrue(holds(2, false, 11))
+    XCTAssertFalse(holds(2, false, 9))   // a different list under the pointer after a wheel
+    XCTAssertFalse(holds(2, false, nil))
+    // A named list: the first scroller above the hit, never a nested editor or another list.
+    XCTAssertTrue(holds(3, true, 5))
+    XCTAssertFalse(holds(3, true, 10))
+    XCTAssertFalse(holds(3, true, 9))
+  }
+
+  /// Primitive review of c83f2a78: a Return that names no field goes only into what held focus at the look.
+  func testAStandaloneReturnIsBoundToTheObservedFocus() {
+    let refuse = { (observed: Int?, focused: Int?, secure: Set<Int>, window: Set<Int>) in
+      LiveHelperBackend.standaloneReturnRefusal(observed: observed, focused: focused, same: ==,
+        protected: { secure.contains($0) }, inWindow: { window.contains($0) })
+    }
+    XCTAssertNil(refuse(4, 4, [], [4]))
+    XCTAssertEqual(refuse(4, 6, [], [4, 6]), "field_focus_changed")
+    XCTAssertEqual(refuse(4, 4, [], []), "field_focus_changed")
+    XCTAssertEqual(refuse(4, 4, [4], [4]), "protected_field")
+    XCTAssertEqual(refuse(nil, 4, [], [4]), "focus_unknown")
+    XCTAssertEqual(refuse(4, nil, [], [4]), "focus_unknown")
+    XCTAssertEqual(LiveHelperBackend.effectKind(.pressKey(keys: "return")), .key)
+    XCTAssertEqual(LiveHelperBackend.effectKind(.scrollAt(at: [1, 1], direction: "down", steps: 1)), .scroll)
+  }
 }
 #endif

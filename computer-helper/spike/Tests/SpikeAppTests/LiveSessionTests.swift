@@ -701,7 +701,7 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(backend.delivered, [.replace(ref: "e2", text: "hello")])
   }
 
-  func testTypeTextTakesMultiLineWithoutATargetAndOnlyTypeTextDoes() {
+  func testTypeTextTakesNoControlKeysWithOrWithoutATarget() {
     ready()
     let type: [String: Any] = ["verb": "type_text", "view": 1, "value": "v1"]
     // Missing or unsafe text is refused before anything is delivered.
@@ -709,9 +709,15 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(act(type, value: "bad\u{1b}text", id: action2)["detail"] as? String, "bad_value")
     XCTAssertEqual(act(type, value: String(repeating: "a", count: 4001), id: action2)["detail"] as? String, "bad_value")
     XCTAssertTrue(backend.delivered.isEmpty)
-    // No ref: the window is checked, not an element, and \n and \t go through.
-    XCTAssertEqual(act(type, value: "one\n\ttwo", id: action2)["status"] as? String, "verified")
-    XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "one\n\ttwo")])
+    // A newline or tab would post Return or Tab inside one approved text step: refused whole, nothing typed
+    // (primitive review of c83f2a78).
+    for hidden in ["one\ntwo", "hello\n", "hello\n\n", "hello\t", "a\r\nb"] {
+      XCTAssertEqual(act(type, value: hidden, id: action2)["detail"] as? String, "bad_value", hidden)
+    }
+    XCTAssertTrue(backend.delivered.isEmpty)
+    // No ref: the window is checked, not an element.
+    XCTAssertEqual(act(type, value: "one two", id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "one two")])
     XCTAssertEqual(backend.windowChecks, 1); XCTAssertEqual(backend.refChecks, 0)
     // With a ref, the element is revalidated.
     call("driver/fence", ["open": true, "planning_generation": 1])
@@ -722,6 +728,54 @@ final class LiveSessionTests: XCTestCase {
     call("driver/fence", ["open": true, "planning_generation": 1])
     let replace: [String: Any] = ["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"]
     XCTAssertEqual(act(replace, value: "one\ntwo", id: String(repeating: "4", count: 32))["detail"] as? String, "bad_value")
+  }
+
+  /// Primitive review of c83f2a78: real input between ⌘↵ and the act it approved takes over and spends the approval;
+  /// letting go of ⌘↵ does not. A cue raised under one generation never delivers under the next.
+  func testInputBetweenApprovalAndActTakesOverAndApprovalsNeverCrossAGeneration() {
+    let scroll: [String: Any] = ["verb": "scroll", "ref": "e3", "view": 1, "direction": "down", "steps": 2]
+    let events: [(String, LiveHumanEvent)] = [
+      ("button", LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 900, y: 900))),
+      ("key", LiveHumanEvent(kind: .key, keyCode: 0)),
+      ("wheel", LiveHumanEvent(kind: .scroll, location: CGPoint(x: 900, y: 900))),
+    ]
+    for (name, proposal) in [("return", enter), ("click", click), ("scroll", scroll)] {
+      for (kind, event) in events {
+        live.shutdown(); setUp(); autoApprove = false
+        XCTAssertEqual(result(call("driver/target"))["bound"] as? Bool, true)
+        call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+        call("driver/observe", ["view": 1, "detail": "ax"])
+        approve(action1)
+        live.human(event); drain()
+        let opened = result(call("driver/fence", ["open": true, "planning_generation": 1, "intent_revision": 1]))["open"] as? Bool
+        let r = act(proposal)
+        let takeovers = sent.filter { ($0["method"] as? String) == "driver/takeover" }.count
+        XCTAssertNotEqual(opened, true, "\(name) \(kind)")
+        XCTAssertNotEqual(r["status"] as? String, "verified", "\(name) \(kind)")
+        XCTAssertTrue(backend.delivered.isEmpty, "\(name) \(kind)")
+        XCTAssertEqual(takeovers, 1, "\(name) \(kind)")
+      }
+      // A cue pending when the Host moved to a new generation is dropped; approving it later approves nothing.
+      live.shutdown(); setUp(); autoApprove = false
+      XCTAssertEqual(result(call("driver/target"))["bound"] as? Bool, true)
+      call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+      call("driver/observe", ["view": 1, "detail": "ax"])
+      XCTAssertEqual(result(call("driver/cue", ["action_id": action1, "pending": true]))["pending"] as? Bool, true)
+      call("driver/fence", ["open": false, "planning_generation": 2, "intent_revision": 2])
+      XCTAssertFalse(live.isCuePending)
+      capture.handler?(.approve); drain()
+      call("driver/fence", ["open": true, "planning_generation": 2, "intent_revision": 2])
+      XCTAssertEqual(act(proposal, gen: 2, intent: 2)["detail"] as? String, "not_approved", name)
+      XCTAssertTrue(backend.delivered.isEmpty, name)
+    }
+    // Letting go of ⌘↵ after approval is not input: the approved act still goes once.
+    live.shutdown(); setUp(); autoApprove = false
+    ready()
+    approve(action1)
+    live.human(LiveHumanEvent(kind: .flags))
+    live.human(LiveHumanEvent(kind: .key, keyCode: 36, isKeyUp: true)); drain()
+    XCTAssertEqual(act(click)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered.count, 1)
   }
 
   func testPressKeyNeedsNoElementAndRefusesJunk() {

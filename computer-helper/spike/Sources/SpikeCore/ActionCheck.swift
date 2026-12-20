@@ -19,6 +19,9 @@ public struct ActionView: Equatable {
   /// Set by `ActionCheck.run` on the final post-action view: whether a pixel-only change held in two
   /// consecutive samples outside the ambient mask. nil on views `run` never judged.
   public var pixelsConfirmed: Bool?
+  /// The acted element's own live signature (label, value, enabled), when the act named one. Set by the caller's
+  /// `observe`; only `confirmed` reads it.
+  public var targetSignature: String?
   public init(frontPID: Int32? = nil, frontName: String = "", windowID: UInt32? = nil, windowTitle: String = "",
     windowCount: Int = 0, focusedElement: Int? = nil, focusedRole: String = "", focusedValue: Int? = nil,
     selection: [Int]? = nil, pixels: [UInt8]? = nil, pixelsConfirmed: Bool? = nil) {
@@ -255,6 +258,39 @@ public enum ActionCheck {
     // A view `run` judged carries its two-sample verdict; a bare pair falls back to one comparison.
     return after.pixelsConfirmed ?? pixelsDiffer(a, b)
   }
+  /// What kind of input an act was, for `confirmed`.
+  public enum EffectKind { case text, key, click, scroll }
+
+  /// Whether the act's OWN effect is seen (primitive review of c83f2a78: a title, focus, selection or window-count
+  /// change unrelated to the act, or another app in front, certified it as verified). Only evidence tied to the act
+  /// counts: the focused field's value changing in place for typing and keys, the acted element's own signature
+  /// changing, a new window for a key or click, or the target window's pixels holding a change. Another app in front
+  /// at any sample makes the outcome unknown (nil). AX changes that aren't the act's are never proof; with no pixels
+  /// they leave it unknown, never verified.
+  public static func confirmed(_ kind: EffectKind, before: ActionView, after: ActionView, strayFront: ActionView?) -> Bool? {
+    if strayFront != nil { return nil }
+    func differs<T: Equatable>(_ a: T?, _ b: T?) -> Bool {
+      guard let a, let b else { return false }
+      return a != b
+    }
+    let samePlace = before.focusedElement != nil && before.focusedElement == after.focusedElement
+      && differs(before.windowID, after.windowID) == false
+    let valueInPlace = samePlace && differs(before.focusedValue, after.focusedValue)
+    let own = differs(before.targetSignature, after.targetSignature)
+    let relevant: Bool
+    switch kind {
+    case .text: relevant = valueInPlace
+    case .key: relevant = valueInPlace || differs(before.windowID, after.windowID)
+    case .click: relevant = own || differs(before.windowID, after.windowID)
+    case .scroll: relevant = false
+    }
+    if relevant { return true }
+    guard let a = before.pixels, let b = after.pixels else { return nil }
+    if after.pixelsConfirmed ?? pixelsDiffer(a, b) { return true }
+    // The pixels held still: an AX change that wasn't the act's can't make it verified, nor prove it did nothing.
+    return axChanged(before, after) ? nil : false
+  }
+
   /// Lines to add to an action's reply. Empty when the action visibly worked in the target.
   /// `strayFront` is a sample that saw another app in front even if `after` no longer does.
   public static func note(action: String, target: String, targetPID: Int32, before: ActionView, after: ActionView,

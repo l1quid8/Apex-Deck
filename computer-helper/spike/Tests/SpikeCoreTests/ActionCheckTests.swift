@@ -557,4 +557,45 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertEqual(reads, 0, "no trace clock is read without a trace")
     _ = clock
   }
+
+  /// Primitive review of c83f2a78: only the act's own effect verifies it.
+  func testOnlyTheActsOwnEffectConfirmsIt() {
+    let base = view()
+    var title = base; title.windowTitle = "Other"
+    var focus = base; focus.focusedElement = 12
+    var selection = base; selection.selection = [1, 2]
+    var windows = base; windows.windowCount = 2
+    for kind in [ActionCheck.EffectKind.text, .key, .click, .scroll] {
+      for unrelated in [title, focus, selection, windows] {
+        XCTAssertNotEqual(ActionCheck.confirmed(kind, before: base, after: unrelated, strayFront: nil), true, "\(kind)")
+      }
+      // Another app in front at any sample: unknown, whatever else changed.
+      var stray = base; stray.frontPID = 9; stray.focusedValue = 2
+      XCTAssertNil(ActionCheck.confirmed(kind, before: base, after: stray, strayFront: stray))
+      // No pixels and nothing at all changed: can't tell.
+      XCTAssertNil(ActionCheck.confirmed(kind, before: base, after: base, strayFront: nil))
+    }
+    // The focused field's own value changing in place verifies typing and keys, not a click or a scroll.
+    var typed = base; typed.focusedValue = 2
+    XCTAssertEqual(ActionCheck.confirmed(.text, before: base, after: typed, strayFront: nil), true)
+    XCTAssertEqual(ActionCheck.confirmed(.key, before: base, after: typed, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: base, after: typed, strayFront: nil), true)
+    // A value change in a different focused element is not the typing's.
+    var moved = typed; moved.focusedElement = 12
+    XCTAssertNotEqual(ActionCheck.confirmed(.text, before: base, after: moved, strayFront: nil), true)
+    // The clicked element's own signature changing verifies a click.
+    var labelled = base; labelled.targetSignature = "Pause"
+    var flipped = base; flipped.targetSignature = "Play"
+    XCTAssertEqual(ActionCheck.confirmed(.click, before: labelled, after: flipped, strayFront: nil), true)
+    // Pixels: a held change verifies; still pixels with nothing else is "no visible change".
+    let changed = flat.enumerated().map { $0.offset < 2000 ? UInt8(200) : $0.element }
+    var shot = base; shot.pixels = flat
+    var after = base; after.pixels = changed; after.pixelsConfirmed = true
+    XCTAssertEqual(ActionCheck.confirmed(.scroll, before: shot, after: after, strayFront: nil), true)
+    var still = base; still.pixels = flat; still.pixelsConfirmed = false
+    XCTAssertEqual(ActionCheck.confirmed(.scroll, before: shot, after: still, strayFront: nil), false)
+    // Still pixels and an unrelated AX change: unknown, never verified.
+    var stillTitle = still; stillTitle.windowTitle = "Other"
+    XCTAssertNil(ActionCheck.confirmed(.click, before: shot, after: stillTitle, strayFront: nil))
+  }
 }

@@ -5,7 +5,7 @@
 use super::activity::{code, Activity};
 use super::driver_rpc::{DriverRpc, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
-use super::session::{random_hex, Cue, Goal, Shared, Spend, Submit};
+use super::session::{random_hex, Cue, Goal, Shared, Submit};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
@@ -79,11 +79,13 @@ fn at_of(verb: &Verb) -> Option<[u32; 2]> {
     }
 }
 
-/// `type_text` may carry `\n` and `\t` but no other control character, within 4,000 UTF-16 units.
+/// `type_text` is literal text only, within 4,000 UTF-16 units: no control character at all, so typing never
+/// carries a hidden Return or Tab (primitive review of c83f2a78: "hello\n\n" previewed as "hello" and sent two
+/// Returns). A key is always its own step.
 pub(super) fn type_text_literal_ok(v: &str) -> bool {
     !v.is_empty()
         && v.encode_utf16().count() <= apex_core::computer_live::TYPE_TEXT_MAX_UNITS
-        && !v.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{2028}' || c == '\u{2029}')
+        && !v.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
 }
 
 /// The first ~30 characters for the shelf, on one line, with an ellipsis when cut.
@@ -435,19 +437,6 @@ fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
     boxes.into_iter().filter(|e| hits(e) == wanted.len()).collect()
 }
 
-/// Which Return the person's own words ask for, binding any Return the model proposes for the goal.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum AskedReturn {
-    /// No Return or Enter named: the model's own choice (a search box's Return).
-    Unnamed,
-    /// Exactly this combo, modifiers in the Host's order ("return", "shift+return", "fn+shift+return"). Once per goal,
-    /// and nothing goes before it.
-    Chord(String),
-    /// The same, named after one step ("press - then enter", "type hello and press enter"): only that step goes first,
-    /// once, and the Return only once it was verified.
-    After(String),
-}
-
 /// A request read whole (review of 36583478). Once the words mention a Return, Enter, sending or submitting, every
 /// clause must be one the Host reads exactly, and the steps they name are the only acts allowed. Nothing the Host
 /// can't read is handed to the model to interpret: a prohibition, a correction, a condition, a place ("in the search
@@ -457,26 +446,15 @@ pub(super) enum AskedReturn {
 pub(super) enum Request {
     /// Nothing that sends: no Return or Enter, no clause that is sending or submitting. The model's own plan.
     Free,
-    /// Exactly these steps in this order and nothing else: at most one before the Return, at most one after.
-    Plan { prior: Option<Prior>, chord: String, tail: Option<Prior> },
-    /// Words that send, read whole, naming one step and no Return ("click Send"): exactly that step, once, then the
-    /// request is over.
-    Only(Prior),
+    /// Exactly these steps in this order and nothing else, each once: at most one step before a Return and at most
+    /// one after it, or one step that sends and no Return ("click Send"). Each goes only once the one before it was
+    /// seen to go in, and the last ends the request on its own receipt.
+    Steps(Vec<Step>),
     /// Every clause read, no Return asked for, and one says not to do something ("but don't send it"): nothing goes,
     /// with the reason said. Leaving a draft is its own request (a named edit with nothing after it).
     Draft,
     /// Anything else: nothing goes.
     Unclear,
-}
-
-impl Request {
-    pub(super) fn asked(&self) -> AskedReturn {
-        match self {
-            Request::Plan { prior: Some(_), chord, .. } => AskedReturn::After(chord.clone()),
-            Request::Plan { chord, .. } => AskedReturn::Chord(chord.clone()),
-            _ => AskedReturn::Unnamed,
-        }
-    }
 }
 
 /// Words that open a clause of their own after "and", "then" or "but".
@@ -619,8 +597,7 @@ fn clauses(text: &str, handles: &HashMap<String, String>) -> Option<Vec<Vec<Stri
 enum Clause {
     /// A prohibition, correction or condition, and whether it names sending.
     Neg(bool),
-    Step(Prior),
-    Return(String),
+    Step(Step),
 }
 
 fn handle<'a>(w: &str, handles: &'a HashMap<String, String>) -> Option<&'a String> {
@@ -675,7 +652,7 @@ fn read_clause(words: &[String], handles: &HashMap<String, String>) -> Option<Cl
     }
     let (verb, rest) = w.split_first()?;
     if matches!(verb.as_str(), "click" | "select" | "choose" | "pick") {
-        return click_names(rest, handles).map(|names| Clause::Step(Prior::Click(names)));
+        return click_names(rest, handles).map(|names| Clause::Step(Step::Click(names)));
     }
     let mut w = w;
     while let [rest @ .., last] = w {
@@ -684,15 +661,15 @@ fn read_clause(words: &[String], handles: &HashMap<String, String>) -> Option<Cl
     }
     let (verb, rest) = w.split_first()?;
     match (verb.as_str(), rest) {
-        ("type" | "write" | "enter", [h]) if handle(h, handles).is_some() => Some(Clause::Step(Prior::Typed(h.clone()))),
+        ("type" | "write" | "enter", [h]) if handle(h, handles).is_some() => Some(Clause::Step(Step::Typed(h.clone()))),
         ("send" | "submit", [] | [_]) if rest.iter().all(|r| matches!(r.as_str(), "it" | "this" | "that" | "message")) =>
-            Some(Clause::Return("return".into())),
-        ("send" | "submit", [the, message]) if the == "the" && message == "message" => Some(Clause::Return("return".into())),
+            Some(Clause::Step(Step::Return("return".into()))),
+        ("send" | "submit", [the, message]) if the == "the" && message == "message" => Some(Clause::Step(Step::Return("return".into()))),
         ("press" | "hit" | "tap" | "push", _) => match return_chord(rest) {
-            Some(c) => Some(Clause::Return(c)),
-            None => spoken_key(rest).filter(|k| submits(k).is_none()).map(|k| Clause::Step(Prior::Key(k))),
+            Some(c) => Some(Clause::Step(Step::Return(c))),
+            None => spoken_key(rest).filter(|k| submits(k).is_none()).map(|k| Clause::Step(Step::Key(k))),
         },
-        _ => return_chord(w).map(Clause::Return),
+        _ => return_chord(w).map(|c| Clause::Step(Step::Return(c))),
     }
 }
 
@@ -712,29 +689,23 @@ pub(super) fn read_request(text: &str, handles: &HashMap<String, String>) -> Req
     if !sends && !read.iter().any(|c| matches!(c, Some(Clause::Neg(true)))) {
         return Request::Free;
     }
-    let mut steps: Vec<Clause> = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
     let mut negative = false;
     for c in read {
         match c {
             None => return Request::Unclear,
             Some(Clause::Neg(_)) => negative = true,
-            Some(c) => steps.push(c),
+            Some(Clause::Step(step)) => steps.push(step),
         }
     }
-    let returns: Vec<usize> = steps.iter().enumerate().filter(|(_, c)| matches!(c, Clause::Return(_))).map(|(i, _)| i).collect();
-    let step = |c: &Clause| match c { Clause::Step(p) => Some(p.clone()), _ => None };
+    let returns: Vec<usize> = steps.iter().enumerate().filter(|(_, s)| matches!(s, Step::Return(_))).map(|(i, _)| i).collect();
     match (returns.as_slice(), negative) {
         ([], true) => Request::Draft,
         // No Return: one step that sends, exactly ("click Send", "click “Save and Send”"), and nothing else, ever
         // (review of c83f2a78: "Click Send" was the model's to plan, and it clicked Delete and pressed Return).
-        ([], false) => match steps.as_slice() {
-            [c] => step(c).map_or(Request::Unclear, Request::Only),
-            _ => Request::Unclear,
-        },
-        ([r], false) if *r <= 1 && steps.len() - r <= 2 => {
-            let Clause::Return(chord) = &steps[*r] else { return Request::Unclear };
-            Request::Plan { prior: (*r == 1).then(|| step(&steps[0])).flatten(), chord: chord.clone(), tail: steps.get(r + 1).and_then(step) }
-        }
+        ([], false) if steps.len() == 1 => Request::Steps(steps),
+        // One Return, at most one step before it and at most one after it.
+        ([r], false) if *r <= 1 && steps.len() - r <= 2 => Request::Steps(steps),
         _ => Request::Unclear,
     }
 }
@@ -761,32 +732,18 @@ fn keys_unquoted(text: &str, handles: &HashMap<String, String>) -> String {
     words.join(" ")
 }
 
-/// The one step a Return named after it must follow ("type “hi” and press enter", "press - then enter"). Only
-/// these are recognised; any other chain leaves no Return at all (review of d2d1d6ff: a click instead of typing,
-/// or Tab instead of minus, was enough to unlock Return).
+/// One step of a request read whole: the only act it allows, exactly as the words name it.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Prior {
-    /// Typing exactly this handle's text.
+pub(super) enum Step {
+    /// Typing exactly this handle's text at the cursor.
     Typed(String),
-    /// Pressing exactly this key combo, in the shared grammar.
+    /// Pressing exactly this key combo, in the shared grammar; never a Return.
     Key(String),
     /// Clicking the one control on screen whose name is exactly one of these readings of the words, no more and no
     /// fewer, with no other control named by any of them.
     Click(Vec<Vec<String>>),
-}
-
-/// What was last delivered in this goal, for `Prior` to be checked against.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Done {
-    /// Typed this text at the cursor: an untargeted `type_text`, never a replacement or a box the model picked.
-    Typed(String),
-    Key(String),
-    /// Clicked a listed control: its name's words, and the names of every control listed on screen then.
-    Click(Option<(Vec<String>, Vec<Vec<String>>)>),
-    /// Something that may have gone in but wasn't verified (not checked, no visible change, uncertain): never proof
-    /// for a Return, Continue included (review of f2fa1fd7).
-    Unverified,
-    Other,
+    /// Pressing exactly this Return chord ("return", "shift+return").
+    Return(String),
 }
 
 /// What a click on `target` proves: its name's words, and every listed control's name.
@@ -802,110 +759,63 @@ fn names_one(names: &[Vec<String>], have: &[String], screen: &[Vec<String>]) -> 
     names.iter().any(|n| n == have) && screen.iter().filter(|l| names.contains(l)).count() == 1
 }
 
-/// Before anything is sent: only the step the words name before a Return goes before it, and only exactly that step
-/// (reviews of f2fa1fd7, 41693d25 and 36583478). After "type “hello” and press Enter" the text goes in at the cursor
-/// only, never as a replacement or into a box the model picked; after "click Blue and press enter" a click on "Blue
-/// adapter", or on one of two "Blue" buttons, never goes; nothing else goes first, a
-/// scroll included (review of c83f2a78). The Return itself is judged where Return is handled; `return_gate` judges
-/// everything once the
-/// step is done.
-pub(super) fn prior_mismatch(prior: &Prior, verb: &Verb, o: &Observation) -> Option<&'static str> {
-    if !is_effect(verb) {
-        return None;
-    }
-    let exact = match (prior, verb) {
-        (_, Verb::PressKey { keys }) if submits(keys).is_some() => true,
-        _ => is_step(prior, verb, o),
-    };
-    (!exact).then_some(match (prior, verb) {
-        (Prior::Typed(_), Verb::ReplaceField { .. } | Verb::TypeText { .. } | Verb::TypeTextAt { .. }) => "edit_mismatch",
-        (Prior::Click(_), Verb::Click { .. }) => "click_mismatch",
-        _ => "step_mismatch",
-    })
-}
-
-/// Whether `verb` is exactly the step the words name: the text at the cursor, the key combo, or a click on the one
-/// control the words name.
-pub(super) fn is_step(step: &Prior, verb: &Verb, o: &Observation) -> bool {
+/// Whether `verb` is exactly the step the words name: the text at the cursor, the key combo, a click on the one
+/// control the words name, or the Return chord itself.
+pub(super) fn is_step(step: &Step, verb: &Verb, o: &Observation) -> bool {
     match (step, verb) {
-        (Prior::Typed(h), Verb::TypeText { target: None, value }) => value == h,
-        (Prior::Key(k), Verb::PressKey { keys }) => keys == k,
-        (Prior::Click(names), Verb::Click { target }) => clicked(o, target).is_some_and(|(have, screen)| names_one(names, &have, &screen)),
+        (Step::Typed(h), Verb::TypeText { target: None, value }) => value == h,
+        (Step::Key(k), Verb::PressKey { keys }) => keys == k,
+        (Step::Click(names), Verb::Click { target }) => clicked(o, target).is_some_and(|(have, screen)| names_one(names, &have, &screen)),
+        (Step::Return(want), Verb::PressKey { keys }) => submits(keys).is_some_and(|c| c == *want),
         _ => false,
     }
+}
+
+/// A step in plain words, for what was or wasn't done ("press Return", "type that").
+fn step_words(step: &Step) -> String {
+    match step {
+        Step::Typed(_) => "type that".into(),
+        Step::Key(k) | Step::Return(k) => format!("press {}", key_label(k)),
+        Step::Click(_) => "click it".into(),
+    }
+}
+
+/// The one check on a request read whole (`Request::Steps`). `done` steps were seen to go in; `tried` says the next
+/// one was sent and not seen to go in. Only exactly the next step goes; nothing is retried; skipping a step is never
+/// success; and once the last went, nothing more goes (Continue included). Whether a step went in is the helper's
+/// proof on its receipt, never the words. Returns the refusal (kind, code, sentence), or `None` to go on.
+pub(super) fn step_gate(steps: &[Step], done: usize, tried: bool, verb: &Verb, o: &Observation)
+    -> Option<(&'static str, &'static str, String)> {
+    let Some(next) = steps.get(done) else {
+        return Some(("status", "request_spent", "I already did what you asked".into()));
+    };
+    let what = step_words(next);
+    if tried {
+        return Some(("warn", "step_unconfirmed", format!("I tried to {what} once but couldn't confirm it went in, so I didn't go on")));
+    }
+    if matches!(verb, Verb::Finish { .. }) {
+        return Some(("steer", "step_skipped", format!("I didn't {what}, so that isn't done")));
+    }
+    if !is_effect(verb) || is_step(next, verb, o) {
+        return None;
+    }
+    let returns = matches!(verb, Verb::PressKey { keys } if submits(keys).is_some());
+    Some(match (next, returns, verb) {
+        (Step::Return(_), true, _) => ("steer", "submit_key_mismatch", "That wasn't the key you asked for, so I didn't press it".into()),
+        (Step::Return(k), false, _) => ("steer", "submit_due", format!("{} was next, so I didn't do anything else", key_label(k))),
+        (_, true, _) => ("steer", "submit_early", "Return comes after another step, so I didn't press it yet".into()),
+        (Step::Typed(_), _, Verb::ReplaceField { .. } | Verb::TypeText { .. } | Verb::TypeTextAt { .. }) => ("steer", "edit_mismatch",
+            "I'd have typed somewhere other than the cursor, so I didn't. Say which box, like type “hi” into Message".into()),
+        (Step::Click(_), _, Verb::Click { .. }) => ("steer", "click_mismatch",
+            "I couldn't find exactly the one control you named, so I didn't click it".into()),
+        _ => ("steer", "step_mismatch", "That wasn't exactly the step you asked for, so I didn't do it".into()),
+    })
 }
 
 /// A verb that can put something into an app. Looking, pointing, waiting, asking and stopping are never gated.
 fn is_effect(verb: &Verb) -> bool {
     matches!(verb, Verb::Click { .. } | Verb::ClickAt { .. } | Verb::Scroll { .. } | Verb::ScrollAt { .. }
         | Verb::ReplaceField { .. } | Verb::TypeText { .. } | Verb::TypeTextAt { .. } | Verb::PressKey { .. })
-}
-
-/// Where a request that names a Return stands, for `return_gate`. Every "spent" mark is set only once the act was
-/// sent to the helper, so a decline, Stop or takeover before approval spends nothing (review of 7f4ac432).
-#[derive(Clone, Debug, Default)]
-pub(super) struct ReturnState {
-    /// The step named before the Return was sent.
-    pub prior_spent: bool,
-    /// The Return was sent.
-    pub return_spent: bool,
-    /// The one step named after the Return was sent.
-    pub tail_spent: bool,
-    /// The step before the Return is verified as the last thing delivered (or none is named).
-    pub met: bool,
-    /// The Return was verified as the last thing delivered.
-    pub return_ok: bool,
-    /// The step after the Return was verified as the last thing delivered.
-    pub tail_ok: bool,
-}
-
-/// What a Return the person named (`want`) allows of the next proposal (reviews of 41693d25 and 7f4ac432), as a
-/// refusal code and sentence, or `None` to let the usual checks judge it:
-/// - the step before it goes once: if it went but wasn't verified, nothing else goes (no retry, no Return);
-/// - once the Return is due, the only act is a Return key; whether it is the right one is checked where Return is
-///   handled; it is never skipped: Finish before it is not success;
-/// - after it, only the one step the words name after it goes, and only once the Return was verified; with none
-///   named, nothing more goes and nothing is reported as done again (Continue included).
-pub(super) fn return_gate(want: &str, st: &ReturnState, tail: &Tail, verb: &Verb, o: &Observation) -> Option<(&'static str, String)> {
-    let key = key_label(want);
-    // Sent once and never again; "already did" only when it was seen to go in (review of 26332ff5: a takeover or an
-    // uncertain receipt, then Continue, said "I already pressed Return for that").
-    if st.tail_spent {
-        return Some(if st.tail_ok {
-            ("request_spent", "I already did the steps you asked for".to_string())
-        } else {
-            ("tail_unconfirmed", format!("I tried the step after {key} once but couldn't confirm it went in, so I didn't do it again"))
-        });
-    }
-    if st.return_spent {
-        let Tail::Next(next) = tail else {
-            return Some(if st.return_ok {
-                ("submit_spent", format!("I already pressed {key} for that"))
-            } else {
-                ("submit_unconfirmed", format!("I tried {key} once but couldn't confirm it went in, so I didn't press it again"))
-            });
-        };
-        if matches!(verb, Verb::Finish { .. }) {
-            return Some(("tail_skipped", format!("I didn't do the step after {key}, so that isn't done")));
-        }
-        if !is_effect(verb) {
-            return None;
-        }
-        if !st.return_ok {
-            return Some(("submit_unverified", format!("I couldn't confirm {key} went in, so I didn't go on")));
-        }
-        return (!is_step(next, verb, o))
-            .then(|| ("tail_mismatch", format!("That wasn't the step you asked for after {key}, so I didn't do it")));
-    }
-    if matches!(verb, Verb::Finish { .. }) {
-        return Some(("submit_skipped", format!("I didn't press {key}, so that isn't done")));
-    }
-    let returns = matches!(verb, Verb::PressKey { keys } if submits(keys).is_some());
-    if st.met && is_effect(verb) && !returns {
-        return Some(("submit_due", format!("{key} was next, so I didn't do anything else")));
-    }
-    (st.prior_spent && !st.met && is_effect(verb))
-        .then(|| ("prior_unverified", format!("I couldn't confirm the step before {key} went in, so I didn't do anything more")))
 }
 
 /// A control name's words, lowercase, as `read_request` reads the person's words.
@@ -917,28 +827,6 @@ pub(super) fn label_words(label: &str) -> Vec<String> {
         .filter(|w| w.chars().any(|c| c.is_alphanumeric() || c.is_ascii_punctuation()))
         .map(str::to_string)
         .collect()
-}
-
-impl Prior {
-    pub(super) fn met_by(&self, done: Option<&Done>, handles: &HashMap<String, String>) -> bool {
-        match (self, done) {
-            (Prior::Typed(h), Some(Done::Typed(t))) => handles.get(h).is_some_and(|v| v == t),
-            (Prior::Key(k), Some(Done::Key(d))) => k == d,
-            // Exactly the named control and the only one with that name (review of f2fa1fd7: "click Blue" accepted
-            // "Blue adapter", and could accept "Delete Blue").
-            (Prior::Click(names), Some(Done::Click(Some((have, screen))))) => names_one(names, have, screen),
-            _ => false,
-        }
-    }
-}
-
-/// What the words ask for after the Return they name.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Tail {
-    /// Nothing: the Return is the request's last step.
-    Ends,
-    /// Exactly this one step, then nothing ("press enter then press tab").
-    Next(Prior),
 }
 
 /// "minus", "-", "cmd + a", "shift+tab", "the escape key" as one combo in the shared grammar, or `None`.
@@ -1092,11 +980,6 @@ fn submits(keys: &str) -> Option<String> {
         return None;
     }
     Some(return_combo(&parts))
-}
-
-fn capitalized(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 /// A combo the Host may send `into` a field: Return, with or without modifiers.
@@ -1330,15 +1213,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "submit_forbidden",
                     "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message");
             }
-            Request::Free | Request::Plan { .. } | Request::Only(_) => {}
+            Request::Free | Request::Steps(_) => {}
         }
-        let asked_key = request.asked();
-        let only = match &request { Request::Only(p) => Some(p.clone()), _ => None };
-        let (prior, tail) = match &request {
-            Request::Plan { prior, tail, .. } => (prior.clone(), tail.clone().map_or(Tail::Ends, Tail::Next)),
-            _ => (None, Tail::Ends),
-        };
-        let named_return = matches!(request, Request::Plan { .. });
+        // The only acts this request allows, in order, when its words were read whole.
+        let steps = match request { Request::Steps(s) => Some(s), _ => None };
         // After a named edit, a next step that sends is one clear Return, or one step and then the Return; decided
         // before the box is touched (reviews of 26332ff5 and 36583478: "…and press [Enter] twice" or "…and send it
         // only after I confirm" replaced the text first). A prohibition or condition there stops it too: the box is
@@ -1348,26 +1226,26 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // box is touched (review of c83f2a78: "…and click Send twice" edited, then refused).
         let mut then_click = None;
         if let Some(t) = then.as_deref() {
-            match read_request(t, &handles) {
-                Request::Only(Prior::Click(names)) => then_click = Some(names),
-                Request::Unclear | Request::Plan { tail: Some(_), .. } => {
-                    run.deps.activity.log("notice", json!({"code":"tail_unclear"}));
-                    return run.end(gen, "steer", "tail_unclear",
-                        "I couldn't tell exactly what you want after typing, so I didn't do anything. Ask for one step after it, like type “hi” into Message and press enter");
-                }
-                Request::Draft => {
+            let read = read_request(t, &handles);
+            let then_steps = match &read { Request::Steps(s) => s.as_slice(), _ => &[] };
+            match (&read, then_steps) {
+                (_, [Step::Click(names)]) => then_click = Some(names.clone()),
+                (_, [Step::Return(chord)]) => host_return = Some(chord.clone()),
+                // One step then the Return ("…and press - then enter"), or one step that sends: a goal of its own
+                // once the edit went in, read the same way.
+                (_, [_] | [_, Step::Return(_)]) | (Request::Free, _) => {}
+                (Request::Draft, _) => {
                     run.deps.activity.log("notice", json!({"code":"submit_forbidden"}));
                     return run.end(gen, "steer", "submit_forbidden",
                         "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message");
                 }
-                Request::Plan { prior: None, chord, tail: None } => host_return = Some(chord),
-                // A step that sends with no Return ("…and click Send") is read the same way once the edit went in,
-                // as a goal of its own: exactly that step, once.
-                Request::Plan { .. } | Request::Free | Request::Only(_) => {}
+                _ => {
+                    run.deps.activity.log("notice", json!({"code":"tail_unclear"}));
+                    return run.end(gen, "steer", "tail_unclear",
+                        "I couldn't tell exactly what you want after typing, so I didn't do anything. Ask for one step after it, like type “hi” into Message and press enter");
+                }
             }
         }
-        // The Return the words name is the request's last step: once it goes, the request is over.
-        let return_last = named_return && tail == Tail::Ends;
 
         let view = {
             let mut core = run.core.lock().unwrap();
@@ -1504,70 +1382,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm the requested field");
             }
         }
-        // A Return the words name gates the whole request, not just Return keys (review of 41693d25: Tab, Escape,
-        // Backspace or a click went in its place or after it, and Finish reported "All done" with nothing pressed).
-        let mut return_state = ReturnState::default();
-        if let AskedReturn::Chord(want) | AskedReturn::After(want) = &asked_key {
-            return_state = {
+        // A request read whole allows exactly its steps, in order, each once, and nothing else; whether a step went
+        // in is the helper's proof on its receipt (see `step_gate`).
+        if let Some(steps) = &steps {
+            let (done, tried) = {
                 let core = run.core.lock().unwrap();
-                let done = if core.acts_since_edit == 0 { None } else { core.last_act.as_ref() };
-                let met = match &asked_key {
-                    AskedReturn::After(_) => prior.as_ref().is_some_and(|p| p.met_by(done, &handles)),
-                    _ => true,
-                };
-                ReturnState {
-                    prior_spent: core.prior_spent,
-                    return_spent: core.return_spent,
-                    tail_spent: core.tail_spent,
-                    met,
-                    return_ok: matches!(done, Some(Done::Key(k)) if submits(k).is_some()),
-                    tail_ok: matches!(&tail, Tail::Next(n) if n.met_by(done, &handles)),
-                }
+                (core.steps_done, core.step_tried)
             };
-            if let Some((code, say)) = return_gate(want, &return_state, &tail, &proposal.verb, &observation) {
+            if let Some((kind, code, say)) = step_gate(steps, done, tried, &proposal.verb, &observation) {
                 run.deps.activity.log("notice", json!({"code":code}));
-                let kind = match code {
-                    "submit_spent" | "request_spent" => "status",
-                    "submit_unconfirmed" | "tail_unconfirmed" => "warn",
-                    _ => "steer",
-                };
                 return run.end(gen, kind, code, &say);
-            }
-        }
-        // One step that sends and no Return: only exactly it, once; skipping it is not success, and nothing goes
-        // after it (review of c83f2a78).
-        if let Some(p) = &only {
-            let (spent, ok) = {
-                let core = run.core.lock().unwrap();
-                let done = if core.acts_since_edit == 0 { None } else { core.last_act.as_ref() };
-                (core.prior_spent, p.met_by(done, &handles))
-            };
-            let refused = if spent {
-                Some(if ok { ("status", "request_spent", "I already did the step you asked for") }
-                    else { ("warn", "step_unconfirmed", "I tried that once but couldn't confirm it went in, so I didn't do it again") })
-            } else if matches!(proposal.verb, Verb::Finish { .. }) {
-                Some(("steer", "step_skipped", "I didn't do the step you asked for, so that isn't done"))
-            } else if is_effect(&proposal.verb) && !is_step(p, &proposal.verb, &observation) {
-                Some(("steer", "step_mismatch", "That wasn't exactly the step you asked for, so I didn't do it"))
-            } else {
-                None
-            };
-            if let Some((kind, code, say)) = refused {
-                run.deps.activity.log("notice", json!({"code":code}));
-                return run.end(gen, kind, code, say);
-            }
-        }
-        // The step before the Return is judged only until the Return went; after it, `return_gate` binds the one
-        // step named after it.
-        if let (AskedReturn::After(_), Some(p), false) = (&asked_key, &prior, return_state.return_spent) {
-            if let Some(code) = prior_mismatch(p, &proposal.verb, &observation) {
-                run.deps.activity.log("notice", json!({"code":code}));
-                let say = match code {
-                    "edit_mismatch" => "I'd have typed somewhere other than the cursor, so I didn't. Say which box, like type “hi” into Message",
-                    "step_mismatch" => "That wasn't the step you named before Return, so I didn't do it",
-                    _ => "I couldn't find exactly the one control you named, so I didn't click it",
-                };
-                return run.end(gen, "steer", code, say);
             }
         }
 
@@ -1659,7 +1483,6 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 ("Typing into the field".into(), ask, Some(literal.clone()))
             }
             Verb::TypeText { value, .. } => {
-                // Multi-line text is allowed here only: \n (Return) and \t (Tab), nothing else.
                 let literal = handles.get(value).filter(|v| type_text_literal_ok(v));
                 let Some(literal) = literal else {
                     return run.end(gen, "steer", "bad_literal", "That text can't be typed — keep it to plain text under 4,000 characters");
@@ -1678,56 +1501,6 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             Verb::PressKey { keys } => {
                 if let Some(combo) = submits(keys) {
                     let armed = run.core.lock().unwrap().submit != Submit::None;
-                    let typed = if armed { "Typed, but " } else { "" };
-                    // Words that name a Return bind it: the model's answer can't turn "shift+return" (a new line in
-                    // many chats) into a plain Return that sends, Autopilot included. Words that name one unclearly
-                    // allow none (review of 0a6cd613).
-                    if let AskedReturn::Chord(want) | AskedReturn::After(want) = &asked_key {
-                        if *want != combo {
-                            run.deps.activity.log("notice", json!({"code":"submit_key_mismatch"}));
-                            let say = format!("{typed}that wasn't the key you asked for, so I didn't press it");
-                            return run.end(gen, "steer", "submit_key_mismatch", &capitalized(&say));
-                        }
-                    }
-                    // A Return the person named goes once per goal, whatever came of it: a second proposal, or one
-                    // after Continue, is refused before anything is sent (review of 3e875f5f). One named after another
-                    // step waits for something to have gone in first ("press - then enter" never Returns before the -).
-                    if let AskedReturn::Chord(_) | AskedReturn::After(_) = &asked_key {
-                        let mut core = run.core.lock().unwrap();
-                        if core.planning_generation != gen {
-                            return None;
-                        }
-                        if core.return_spent {
-                            drop(core);
-                            run.deps.activity.log("notice", json!({"code":"submit_repeat"}));
-                            return run.end(gen, "status", "submit_spent", "I already tried Return for that, so I didn't press it again");
-                        }
-                        if matches!(asked_key, AskedReturn::After(_)) {
-                            // Bound to the step the words name, not to a count of acts: a click instead of the typing,
-                            // or Tab instead of minus, never unlocks it (review of d2d1d6ff).
-                            let done = if core.acts_since_edit == 0 { None } else { core.last_act.as_ref() };
-                            let met = prior.as_ref().is_some_and(|p| p.met_by(done, &handles));
-                            if !met {
-                                let code = match (&prior, core.acts_since_edit, &core.last_act) {
-                                    (None, ..) => "submit_unsupported",
-                                    (Some(_), 0, _) => "submit_early",
-                                    (_, _, Some(Done::Unverified)) => "submit_unverified",
-                                    _ => "submit_out_of_order",
-                                };
-                                drop(core);
-                                run.deps.activity.log("notice", json!({"code":code}));
-                                let say = match code {
-                                    "submit_unsupported" => format!("{typed}I can't tell which step Return comes after, so I didn't press it. Ask for Return on its own"),
-                                    "submit_early" => format!("{typed}Return comes after another step, so I didn't press it yet"),
-                                    "submit_unverified" => format!("{typed}I couldn't confirm the step before Return went in, so I didn't press it"),
-                                    _ => format!("{typed}the step before Return wasn't the one you asked for, so I didn't press it"),
-                                };
-                                return run.end(gen, "steer", code, &capitalized(&say));
-                            }
-                        }
-                        // Spent when the act is sent, not here: a takeover before approval sends nothing.
-                        core.pending_spend = Some(Spend::Return);
-                    }
                     // After a named edit in this goal, the model never sends Return or Enter itself: it goes through
                     // the Host's one-use `submit` into that box, and once tried never again, Continue included
                     // (review of 69b7809d).
@@ -1778,95 +1551,51 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // Only an edit the request goes on from arms the helper's one Return into it; with nothing after it, the
         // edit is the end of the request and leaves nothing pending (review of e3d9064b).
         let arm = bound_field.is_some() && then.is_some();
-        // Which one-use step of a named Return this act is, spent the moment it is sent (review of 7f4ac432: an
-        // unverified first step could be retried and then submitted).
-        let spend = if let Some(p) = &only {
-            is_step(p, &proposal.verb, &observation).then_some(Spend::Prior)
-        } else if !named_return {
-            None
-        } else if matches!(&proposal.verb, Verb::PressKey { keys } if submits(keys).is_some()) {
-            Some(Spend::Return)
-        } else if return_state.return_spent {
-            matches!(&tail, Tail::Next(n) if is_step(n, &proposal.verb, &observation)).then_some(Spend::Tail)
-        } else if matches!(asked_key, AskedReturn::After(_)) && prior.as_ref().is_some_and(|p| is_step(p, &proposal.verb, &observation)) {
-            Some(Spend::Prior)
-        } else {
-            None
-        };
+        // Past `step_gate`, an act of a request read whole is its next step: spent the moment it is sent, never
+        // before (review of 7f4ac432: a takeover before approval sends nothing).
+        let step_act = steps.is_some() && is_effect(&proposal.verb);
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen {
                 return None;
             }
-            core.pending_spend = spend;
+            core.pending_step = step_act;
         }
         let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm).await;
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
-                core.pending_spend = None;
+                core.pending_step = false;
             }
         }
         let receipt = receipt?;
         acted = true;
-        if receipt.effects > 0 || receipt.status == ReceiptStatus::Uncertain {
-            // Only a verified act is proof of the step a named Return follows; anything else that may have gone in
-            // replaces the proof, so neither a later proposal nor Continue can lean on it (review of f2fa1fd7).
-            let done = match &proposal.verb {
-                _ if receipt.status != ReceiptStatus::Verified => Done::Unverified,
-                Verb::TypeText { target: None, .. } => Done::Typed(value.clone().unwrap_or_default()),
-                Verb::PressKey { keys } => Done::Key(keys.clone()),
-                Verb::Click { target } => Done::Click(clicked(&observation, target)),
-                Verb::ClickAt { .. } => Done::Click(None),
-                _ => Done::Other,
-            };
-            let mut core = run.core.lock().unwrap();
-            if core.planning_generation == gen {
-                core.acts_since_edit += 1;
-                core.last_act = Some(done);
-            }
-        }
-        // The Return that ends the request ends it here, on its own receipt: nothing is planned after it, and
-        // success is said only when it was seen to go in (review of 41693d25).
-        // A zero-effect receipt never says it went (review of 7f4ac432).
-        let went = receipt.effects >= 1;
-        match spend {
-            Some(Spend::Return) => {
-                let key = match &proposal.verb { Verb::PressKey { keys } => key_label(keys), _ => "Return".into() };
-                match receipt.status {
-                    ReceiptStatus::Verified | ReceiptStatus::NotChecked if went && return_last =>
-                        return run.end(gen, "status", "pressed", &format!("Pressed {key}")),
-                    ReceiptStatus::NoVisibleChange if went && return_last =>
-                        return run.end(gen, "warn", "pressed_no_change", &format!("Pressed {key}, but nothing seemed to change")),
-                    // The one step after it goes only on a verified Return.
-                    ReceiptStatus::Verified if went => {}
-                    ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
-                        return run.end(gen, "warn", "submit_unverified", &format!("I couldn't confirm {key} went in, so I stopped")),
-                    _ => {}
+        // A step of a request read whole counts only on the helper's verified receipt with an effect: nothing else
+        // (not checked, no visible change, uncertain) is success or lets the next step go, and nothing is retried.
+        if let (Some(steps), true) = (&steps, step_act) {
+            let verified = receipt.status == ReceiptStatus::Verified && receipt.effects >= 1;
+            let (index, last) = {
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen {
+                    return None;
                 }
+                let index = core.steps_done;
+                if verified {
+                    core.steps_done += 1;
+                    core.step_tried = false;
+                }
+                (index, core.steps_done == steps.len())
+            };
+            let step = &steps[index.min(steps.len() - 1)];
+            if verified && last {
+                let say = match step { Step::Return(k) => format!("Pressed {}", key_label(k)), _ => "All done".into() };
+                return run.end(gen, "status", "done", &say);
             }
-            // The one step of a request with no Return ends it on its own receipt.
-            Some(Spend::Prior) if only.is_some() => match receipt.status {
-                ReceiptStatus::Verified if went => return run.end(gen, "status", "finish", "All done"),
-                ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
-                    return run.end(gen, "warn", "step_unverified", "I tried that once but couldn't confirm it went in"),
-                _ => {}
-            },
-            // The step before the Return goes once: unverified, nothing more goes, Return included.
-            Some(Spend::Prior) => match receipt.status {
-                ReceiptStatus::Verified if went => {}
-                ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
-                    return run.end(gen, "warn", "prior_unverified", "I couldn't confirm that went in, so I didn't press Return"),
-                _ => {}
-            },
-            // The step named after the Return ends the request on its own receipt.
-            Some(Spend::Tail) => match receipt.status {
-                ReceiptStatus::Verified if went => return run.end(gen, "status", "finish", "All done"),
-                ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
-                    return run.end(gen, "warn", "tail_unverified", "Pressed Return, but I couldn't confirm the step after it went in"),
-                _ => {}
-            },
-            None => {}
+            if !verified && matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange) {
+                run.deps.activity.log("notice", json!({"code":"step_unconfirmed"}));
+                return run.end(gen, "warn", "step_unconfirmed",
+                    &format!("I tried to {} once but couldn't confirm it went in, so I stopped", step_words(step)));
+            }
         }
         match receipt.status {
             // The helper re-checked the pixels at the spot right before pressing and they had
@@ -1887,13 +1616,6 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         return None;
                     }
                     core.submit = Submit::Armed(label, role, value.clone().unwrap_or_default());
-                }
-                {
-                    let mut core = run.core.lock().unwrap();
-                    if core.planning_generation == gen {
-                        core.acts_since_edit = 0;
-                        core.last_act = None;
-                    }
                 }
                 // "…and press enter": sent by the Host, never planned.
                 if let Some(combo) = host_return.as_deref() {
@@ -1941,7 +1663,6 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
             return None;
         }
         // Spent before anything else: whatever happens next, this goal sends no second Return.
-        core.return_spent = true;
         let field = match std::mem::replace(&mut core.submit, Submit::Spent) {
             Submit::Armed(label, role, text) => Some((label, role, text)),
             _ => None,
@@ -1987,7 +1708,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     let receipt = confirm_and_act(run, gen, view, &proposal, &doing, &ask, None, Some(&target), false).await?;
     match receipt.status {
         // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
-        ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if receipt.effects >= 1 =>
+        ReceiptStatus::Verified if receipt.effects >= 1 =>
             run.end(gen, "status", "submitted", &format!("Typed and pressed {key}")),
         ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
             run.end(gen, "warn", "submit_unverified", &format!("Typed, but I couldn't confirm {key} went in")),
@@ -2430,9 +2151,23 @@ async fn confirm_and_act(
     if run.alive(gen).is_none() {
         return None;
     }
-    if opened.is_err() {
+    // The helper must say its fence is open for this very generation: an Ok reply that left it closed, or one for
+    // another generation, sends nothing (primitive review of c83f2a78).
+    if !matches!(&opened, Ok(v) if v["open"] == true && v["planning_generation"] == gen) {
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "fence_failed", "I couldn't start that");
+        return None;
+    }
+    // A capability pulled while the fence request was outstanding voids the act, read again right before it goes.
+    let caps = (run.deps.caps)();
+    if !(caps.decide && caps.supervised) || (autopilot && !caps.autopilot) {
+        let _ = run.rpc.fence(false, gen, rev).await;
+        let (code, say) = if autopilot && !caps.autopilot {
+            ("autopilot_revoked", "Autopilot was switched off, so I didn't do it")
+        } else {
+            ("supervised_revoked", "Supervised mode was switched off, so I didn't do it")
+        };
+        run.end(gen, "warn", code, say);
         return None;
     }
     let binding = json!({"owner":{"kind":"driver_session","session":session},
@@ -2506,12 +2241,9 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     let mut core = core.lock().unwrap();
     core.goal = goal;
     core.submit = Submit::None;
-    core.return_spent = false;
-    core.prior_spent = false;
-    core.tail_spent = false;
-    core.pending_spend = None;
-    core.acts_since_edit = 0;
-    core.last_act = None;
+    core.steps_done = 0;
+    core.step_tried = false;
+    core.pending_step = false;
     core.navigation = navigation;
     core.launch = launch;
     core.intent_revision += 1;
@@ -2575,7 +2307,7 @@ mod tests {
 
     #[test]
     fn only_a_bare_return_enter_send_or_submit_is_the_hosts_own_submit() {
-        let own = |t: &str| read_request(t, &HashMap::new()) == Request::Plan { prior: None, chord: "return".into(), tail: None };
+        let own = |t: &str| read_request(t, &HashMap::new()) == Request::Steps(vec![Step::Return("return".into())]);
         for yes in ["press enter", "hit return", "press the Enter key", "press Return!", "hit enter.", "send it", "submit"] {
             assert!(own(yes), "{yes}");
         }

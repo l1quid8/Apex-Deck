@@ -320,12 +320,12 @@ mod live {
         BoxFut, Capabilities, Decider, Decision, DecisionConfig, DecisionError, DecisionRequest,
         Level, Proposal, Route, Target, Verb, ADAPTER_VERSION, SCHEMA_VERSION,
     };
-    use crate::apex_driver::decision::{read_request, AskedReturn, Prior, Request};
+    use crate::apex_driver::decision::{read_request, Request, Step};
 
     /// The Return the Host itself sends after a named edit for these words, if they are one clear Return alone.
     fn host_return(then: &str) -> Option<String> {
         match read_request(then, &HashMap::new()) {
-            Request::Plan { prior: None, chord, tail: None } => Some(chord),
+            Request::Steps(s) => match s.as_slice() { [Step::Return(chord)] => Some(chord.clone()), _ => None },
             _ => None,
         }
     }
@@ -2148,22 +2148,18 @@ mod live {
     /// "return>click:ok", "typed:v1>shift+return"; a click lists every reading of its name with "|").
     fn shape(text: &str) -> String {
         let h: HashMap<String, String> = (1..=3).map(|i| (format!("v{i}"), "hello".to_string())).collect();
-        let step = |p: &Prior| match p {
-            Prior::Typed(h) => format!("typed:{h}"),
-            Prior::Key(k) => format!("key:{k}"),
-            Prior::Click(names) => format!("click:{}", names.iter().map(|n| n.join(" ")).collect::<Vec<_>>().join("|")),
+        let step = |p: &Step| match p {
+            Step::Typed(h) => format!("typed:{h}"),
+            Step::Key(k) => format!("key:{k}"),
+            Step::Click(names) => format!("click:{}", names.iter().map(|n| n.join(" ")).collect::<Vec<_>>().join("|")),
+            Step::Return(chord) => chord.clone(),
         };
         match read_request(text, &h) {
             Request::Free => "free".into(),
             Request::Draft => "draft".into(),
             Request::Unclear => "unclear".into(),
-            Request::Only(p) => format!("only>{}", step(&p)),
-            Request::Plan { prior, chord, tail } => {
-                let mut out: Vec<String> = prior.iter().map(step).collect();
-                out.push(chord);
-                out.extend(tail.iter().map(step));
-                out.join(">")
-            }
+            Request::Steps(s) if !s.iter().any(|p| matches!(p, Step::Return(_))) => format!("only>{}", s.iter().map(step).collect::<Vec<_>>().join(">")),
+            Request::Steps(s) => s.iter().map(step).collect::<Vec<_>>().join(">"),
         }
     }
 
@@ -2261,7 +2257,7 @@ mod live {
     #[tokio::test]
     async fn return_never_goes_before_the_step_named_ahead_of_it_or_when_forbidden() {
         // "…and please don't press Enter" is #305's draft to word (review of c83f2a78): here only that no Return goes.
-        for (said, says) in [("type hello into Note and press - then Enter", Some("Typed, but Return comes after another step, so I didn't press it yet")),
+        for (said, says) in [("type hello into Note and press - then Enter", Some("Return comes after another step, so I didn't press it yet")),
             ("type hello into Note and please don't press Enter", None)] {
             let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
             let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
@@ -2289,11 +2285,18 @@ mod live {
     #[test]
     fn a_quoted_shortcut_stays_a_key_and_typed_text_stays_opaque() {
         let h = |v: &str| HashMap::from([("v1".to_string(), v.to_string())]);
+        #[derive(Debug, PartialEq)]
+        enum Asked { Unnamed, Chord(String), After(String) }
+        use Asked::*;
         let asked = |text: &str, lit: &str| match read_request(text, &h(lit)) {
             Request::Unclear => None,
-            r => Some(r.asked()),
+            Request::Steps(s) => match s.as_slice() {
+                [Step::Return(c)] => Some(Chord(c.clone())),
+                [_, Step::Return(c)] => Some(After(c.clone())),
+                _ => Some(Unnamed),
+            },
+            _ => Some(Unnamed),
         };
-        use AskedReturn::*;
         for (text, lit, want) in [("press v1", "Shift+Enter", Some(Chord("shift+return".into()))),
             ("press v1", "Enter", Some(Chord("return".into()))), ("hit the v1 key", "⇧↩", Some(Chord("shift+return".into()))),
             ("type hello and press v1", "cmd+return", None),
@@ -2378,7 +2381,7 @@ mod live {
             assert_eq!(keys_sent(&r), keys, "{said}");
             assert_eq!(r.count("driver/act"), 0, "{said}");
             assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
-                "That wasn't the step you named before Return, so I didn't do it", "{said}");
+                "That wasn't exactly the step you asked for, so I didn't do it", "{said}");
         }
         // The first step is checked on its own even when a step follows the Return (review of 7f4ac432).
         let d = decider(|n, r| Ok(match n { 0 => press_key(view_of(r), "tab"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
@@ -2388,7 +2391,7 @@ mod live {
         let seen = r.app.goal_over().await;
         assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new());
         assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
-            "That wasn't the step you named before Return, so I didn't do it");
+            "That wasn't exactly the step you asked for, so I didn't do it");
         // A comma alone makes nothing longer (review of 26332ff5).
         let d = decider(|n, r| Ok(match n { 0 => press_key(view_of(r), "tab"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
         let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
@@ -2466,7 +2469,7 @@ mod live {
             let seen = r.app.goal_over().await;
             assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new(), "{status}");
             assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
-                "I couldn't confirm that went in, so I didn't press Return", "{status}");
+                "I tried to type that once but couldn't confirm it went in, so I stopped", "{status}");
         }
         // Uncertain, then Continue: still no Return.
         let reply = Arc::new(|m: &str, p: &serde_json::Value| {
@@ -2578,11 +2581,12 @@ mod live {
 
     #[tokio::test]
     async fn finish_before_the_named_return_is_not_done() {
-        for (said, steps, acts) in [("type “hello” and press Enter", vec![type_text(1, None, "v1")], 1),
-            ("type “hello” and press Enter", vec![], 0), ("press Enter", vec![], 0)] {
+        // Finish names the step it skipped: the Return, or the typing before it.
+        for (said, steps, acts, want) in [("type “hello” and press Enter", vec![type_text(1, None, "v1")], 1, "I didn't press Return, so that isn't done"),
+            ("type “hello” and press Enter", vec![], 0, "I didn't type that, so that isn't done"), ("press Enter", vec![], 0, "I didn't press Return, so that isn't done")] {
             let (keys, n, says) = named_return_run(said, steps).await;
             assert_eq!((keys, n), (vec![], acts), "{said}");
-            assert_eq!(says, "I didn't press Return, so that isn't done", "{said}");
+            assert_eq!(says, want, "{said}");
         }
         // Without a named Return, Finish is the model's to say (#305 words it "Typed at the cursor").
         let (_, acts, says) = named_return_run("type “hello”", vec![type_text(1, None, "v1")]).await;
@@ -2622,14 +2626,14 @@ mod live {
             ("press Enter once", vec![ret(), press_key(1, "backspace")], vec!["return"], "Pressed Return"),
             ("press Enter for me", vec![ret(), click(1, "e1")], vec!["return"], "Pressed Return"),
             ("press minus then Enter for me", vec![press_key(1, "tab"), press_key(1, "minus"), ret()], vec![],
-                "That wasn't the step you named before Return, so I didn't do it"),
+                "That wasn't exactly the step you asked for, so I didn't do it"),
             ("type “hello” and press Enter for me", vec![press_key(1, "tab"), type_text(1, None, "v1"), ret()], vec![],
-                "That wasn't the step you named before Return, so I didn't do it"),
+                "That wasn't exactly the step you asked for, so I didn't do it"),
             ("press minus then Enter for me", vec![press_key(1, "minus"), ret(), press_key(1, "tab")], vec!["minus", "return"], "Pressed Return"),
             // One step named after it: exactly that step, once, and the request ends on it.
             ("press Enter then press Tab", vec![ret(), press_key(1, "backspace")], vec!["return"],
-                "That wasn't the step you asked for after Return, so I didn't do it"),
-            ("press Enter then press Tab", vec![ret(), finish(1)], vec!["return"], "I didn't do the step after Return, so that isn't done"),
+                "That wasn't exactly the step you asked for, so I didn't do it"),
+            ("press Enter then press Tab", vec![ret(), finish(1)], vec!["return"], "I didn't press Tab, so that isn't done"),
             ("press Enter then press Tab", vec![ret(), press_key(1, "tab"), press_key(1, "tab")], vec!["return", "tab"], "All done"),
             ("press Enter then press Tab", vec![press_key(1, "tab"), ret()], vec![], "Return was next, so I didn't do anything else"),
             // Anything the Host can't bind to one step: nothing at all.
@@ -2684,7 +2688,8 @@ mod live {
             goal(&mut r.app, said).await;
             let seen = r.app.goal_over().await;
             assert_eq!(r.count("driver/act"), 1, "{said} {status}: the step went once, nothing after");
-            assert_eq!(last_text(&seen), "I couldn't confirm that went in, so I didn't press Return", "{said} {status}");
+            let says = last_text(&seen);
+            assert!(says.starts_with("I tried to ") && says.ends_with(" once but couldn't confirm it went in, so I stopped"), "{said} {status}: {says}");
         }
         // Uncertain, then Continue: the step is not repeated and Return never goes.
         for (said, first) in [("type “hello” and press Enter", type_text(1, None, "v1")), ("press minus then Enter", press_key(1, "minus"))] {
@@ -2706,7 +2711,56 @@ mod live {
             r.app.send("continue", json!({})).await;
             let seen = r.app.goal_over().await;
             assert_eq!(r.count("driver/act"), 1, "{said}");
-            assert_eq!(last_text(&seen), "I couldn't confirm the step before Return went in, so I didn't do anything more", "{said}");
+            let says = last_text(&seen);
+            assert!(says.starts_with("I tried to ") && says.ends_with(" once but couldn't confirm it went in, so I didn't go on"), "{said}: {says}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_act_goes_only_through_a_fence_open_for_its_generation_with_capabilities_still_on() {
+        // Primitive review of c83f2a78: an Ok fence reply that left the fence closed, or supervised pulled while the
+        // fence request was outstanding, still reached driver/act.
+        for case in ["closed", "other_generation", "revoked"] {
+            let pulled: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>> = Arc::new(std::sync::OnceLock::new());
+            let p2 = pulled.clone();
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/fence" && p["open"] == true {
+                    match case {
+                        "closed" => a["open"] = json!(false),
+                        "other_generation" => a["planning_generation"] = json!(p["planning_generation"].as_u64().unwrap() + 7),
+                        _ => p2.get().unwrap().store(false, Ordering::SeqCst),
+                    }
+                }
+                Some(a)
+            });
+            let d = decider(|_, r| Ok(press_key(view_of(r), "return")), false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            pulled.set(r.supervised.clone()).unwrap();
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "press Enter").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), 0, "{case}");
+            assert!(!last_text(&seen).starts_with("Pressed"), "{case}: {seen:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_return_is_never_reported_pressed() {
+        // Primitive review of c83f2a78: "not checked" and "no visible change" were reported as a Return that went.
+        for status in ["not_checked", "no_visible_change"] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/act" { a["status"] = json!(status); }
+                Some(a)
+            });
+            let d = decider(|_, r| Ok(press_key(view_of(r), "return")), false);
+            let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "press Enter").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), 1, "{status}");
+            assert_eq!(last_text(&seen), "I tried to press Return once but couldn't confirm it went in, so I stopped", "{status}");
         }
     }
 
@@ -2759,7 +2813,7 @@ mod live {
         goal(&mut r.app, "press Enter").await;
         let seen = r.app.goal_over().await;
         assert_eq!(r.count("driver/act"), 1);
-        assert_eq!(last_text(&seen), "I couldn't confirm Return went in, so I stopped");
+        assert_eq!(last_text(&seen), "I tried to press Return once but couldn't confirm it went in, so I stopped");
     }
 
     #[tokio::test]
@@ -2914,19 +2968,15 @@ mod live {
     }
 
     #[tokio::test]
-    async fn multi_line_text_is_allowed_for_type_text_only() {
-        // Same literal, two verbs: only type_text may carry the newline and tab.
+    async fn typing_never_carries_a_return_or_tab() {
+        // Primitive review of c83f2a78: "hello\n\n" previewed as "hello" and the helper typed two Returns. Neither
+        // verb carries a control key: nothing is cued or sent.
         let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { type_text(v, None, "v1") } else { finish(v) }) }, false);
         let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
         goal(&mut r.app, "Write “line one\n\tline two” in the document").await;
-        let confirm = r.app.until(is_confirm).await.pop().unwrap();
-        assert_eq!(confirm["message"]["spans"][0]["text"], "Type “line one  line two”?");
-        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
-        r.app.goal_over().await;
-        let log = r.log.lock().unwrap();
-        let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
-        assert_eq!(act["value"], "line one\n\tline two");
-        drop(log);
+        let reply = r.app.until(|v| is_confirm(v) || v["event"] == "shelf").await;
+        assert_eq!(reply.last().unwrap()["message"]["kind"], "steer", "{reply:?}");
+        assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
 
         let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
         let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
@@ -2939,7 +2989,11 @@ mod live {
     #[test]
     fn type_text_literal_rules() {
         use crate::apex_driver::decision::type_text_literal_ok as ok;
-        assert!(ok("a\nb\tc"));
+        // Typing is literal text only: a Return or Tab is always its own step (primitive review of c83f2a78).
+        assert!(!ok("a\nb\tc"));
+        assert!(!ok("hello\n"));
+        assert!(!ok("hello\t"));
+        assert!(ok("a b c"));
         assert!(ok(&"x".repeat(4000)));
         assert!(!ok(&"x".repeat(4001)));
         assert!(!ok(""));
@@ -3705,16 +3759,16 @@ mod live {
             ("Type hello into Note and please ask before sending", "replace return", "Send", "Other", &[], "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message"),
             ("Type hello into Note and click Send only after I approve", "replace click", "Send", "Delete", &[], "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message"),
             ("Type hello into Note and click Send twice", "replace click click", "Send", "Other", &[], "I couldn't find exactly the one control you named after typing, so I didn't do anything"),
-            ("Click Send", "exact return", "Send", "Delete", &[], "That wasn't exactly the step you asked for, so I didn't do it"),
-            ("Click “Send”", "exact return", "Send", "Delete", &[], "That wasn't exactly the step you asked for, so I didn't do it"),
+            ("Click Send", "exact return", "Send", "Delete", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
+            ("Click “Send”", "exact return", "Send", "Delete", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
             ("Click Save and Send", "click return", "Save", "Save and Send", &[], UNCLEAR),
-            ("Click “Save and Send”", "click return", "Save", "Save and Send", &[], "That wasn't exactly the step you asked for, so I didn't do it"),
+            ("Click “Save and Send”", "click return", "Save", "Save and Send", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
             ("Click “$10” and press Enter", "click return", "€10", "Other", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
             ("Click “C++” then press Enter", "click return", "C#", "Other", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
             ("Click “Pay +” then press Enter", "click return", "Pay", "Other", &[], "I couldn't find exactly the one control you named, so I didn't click it"),
-            ("Press Enter then click “$10”", "return click", "€10", "Other", &["return"], "That wasn't the step you asked for after Return, so I didn't do it"),
+            ("Press Enter then click “$10”", "return click", "€10", "Other", &["return"], "I couldn't find exactly the one control you named, so I didn't click it"),
             ("Click V1 then press Enter then type “Delete”", "exact return type", "Delete", "V1", &[], "Try Type “your text” into Field Name"),
-            ("Click Pay then press Enter", "scroll scroll click return", "Pay", "Cancel", &[], "That wasn't the step you named before Return, so I didn't do it"),
+            ("Click Pay then press Enter", "scroll scroll click return", "Pay", "Cancel", &[], "That wasn't exactly the step you asked for, so I didn't do it"),
             ("Type hello but do not submit and press Enter", "type return", "Send", "Delete", &[], "Try Type “your text” into Field Name"),
             ("Type hello and send it only after I approve", "type return", "Send", "Delete", &[], "Try Type “your text” into Field Name"),
             // What still goes: exactly the steps named, then nothing.

@@ -220,6 +220,10 @@ final class LiveSession: @unchecked Sendable {
   private let ledger = LiveActionLedger()
   /// The one action ⌘↵ approved and no act has spent yet. Set only by the key capture.
   private var approvedAction: String?
+  /// The planning generation the cue behind `approvedAction` was raised in. An approval never crosses a generation:
+  /// a cue pending when the Host moved on can't later deliver under a new one (primitive review of c83f2a78).
+  private var cueGeneration: UInt64 = 0
+  private var approvedGeneration: UInt64?
   /// Owner-enabled Autopilot: set only by a `driver/fence` open that says so, and cleared by everything that
   /// clears `approvedAction` or closes the fence (takeover, onset, stop, cue change, act).
   private var autopilotFence = false
@@ -431,8 +435,15 @@ final class LiveSession: @unchecked Sendable {
     // Any non-rect fence invalidates a prepared browser action.
     navigation = nil
     if let intent { fenceIntent = intent }
-    if gen > generation { armedReturn = nil }
+    var droppedCue = false
+    if gen > generation {
+      armedReturn = nil
+      // A new generation voids whatever the old one cued or approved: the approval was for that plan only.
+      approvedAction = nil; approvedGeneration = nil; autopilotFence = false
+      if cueAction != nil, !browserCue { droppedCue = true; cueAction = nil; cueSerial += 1; releasing = false }
+    }
     if gen >= generation { generation = gen }
+    defer { if droppedCue { capture.stop() } }
     if !open {
       armedReturn = nil
       fenceOpen = false; autopilotFence = false
@@ -501,8 +512,10 @@ final class LiveSession: @unchecked Sendable {
     let intentStale = binding.intentRevision < maxIntent
     maxIntent = max(maxIntent, binding.intentRevision)
     // One approval covers exactly one action; any effect attempt spends it, whatever the outcome.
-    let approved = approvedAction == id || (autopilotFence && fenceOpen && !takeoverLatched && cueAction == nil)
-    if Self.effectVerbs.contains(verb) { approvedAction = nil; autopilotFence = false }
+    let approved = (approvedAction == id && approvedGeneration == binding.planningGeneration
+        && binding.planningGeneration == generation)
+      || (autopilotFence && fenceOpen && !takeoverLatched && cueAction == nil)
+    if Self.effectVerbs.contains(verb) { approvedAction = nil; approvedGeneration = nil; autopilotFence = false }
     // The Host's Return spends the edit's arming; any other act voids it. Taken before any refusal below, so a
     // refused or failed Return can never be tried again.
     let armed = armedReturn == binding.planningGeneration
@@ -741,6 +754,7 @@ final class LiveSession: @unchecked Sendable {
     }
     browserCue = navigation != nil
     cueAction = id; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
+    cueGeneration = generation
     let serial = cueSerial
     lock.unlock()
     let started = capture.start { [weak self] key in self?.captured(key, serial: serial) }
@@ -805,7 +819,10 @@ final class LiveSession: @unchecked Sendable {
     if browserCue {
       if approved { navigation?.approved = true } else { navigation = nil }
     } else {
-      approvedAction = approved ? action : nil
+      // Approved only for the generation the cue was raised in, and only while that generation is current.
+      let current = approved && cueGeneration == generation
+      approvedAction = current ? action : nil
+      approvedGeneration = current ? cueGeneration : nil
     }
     lock.unlock()
     capture.stop()
@@ -834,13 +851,17 @@ final class LiveSession: @unchecked Sendable {
   /// synchronously (flag flip under a short lock); the notification is sent off-thread.
   func human(_ e: LiveHumanEvent) {
     lock.lock()
-    let active = fenceOpen || executing || cueAction != nil || navigation != nil
-    // Between a verified edit and the Host's Return no fence is open, but real input still ends the goal and voids
-    // the Return. Letting go of the edit's ⌘↵ (⌘ alone, Return's key-up) is not input.
-    let armedOnly = !active && armedReturn != nil
+    // An approved action not yet spent is live: real input between ⌘↵ and the act takes over and voids it
+    // (primitive review of c83f2a78: a click, key or wheel there let the approved act deliver).
+    let active = fenceOpen || executing || cueAction != nil || navigation != nil || approvedAction != nil
+    // Between a verified edit and the Host's Return, or between ⌘↵ and the act it approved, no fence is open, but
+    // real input still ends the goal. Letting go of ⌘↵ (⌘ alone, Return's key-up) is not input.
+    let armedOnly = !(fenceOpen || executing || cueAction != nil || navigation != nil)
+      && (armedReturn != nil || approvedAction != nil)
     guard !ended, active || armedOnly else { lock.unlock(); return }
     if e.kind != .key, e.kind != .flags, islandRects.contains(where: { $0.contains(e.location) }) { lock.unlock(); return }
-    guard let reason = Self.takeoverReason(e, releasing: releasing || armedOnly, cuePending: cueAction != nil || armedOnly)
+    let letGo = releasing || armedOnly || approvedAction != nil
+    guard let reason = Self.takeoverReason(e, releasing: letGo, cuePending: cueAction != nil || letGo)
     else { lock.unlock(); return }
     armedReturn = nil
     let hadCue = cueAction != nil
