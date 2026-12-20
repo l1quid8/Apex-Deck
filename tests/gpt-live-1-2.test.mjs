@@ -12,6 +12,7 @@ import {
 import {
   buildDelegationResultEvent,
   buildLiveSessionConfig,
+  connectLive,
   parseDelegationEvent,
   sdpHasH264Video,
   sortCodecsPreferH264,
@@ -55,6 +56,7 @@ function fakeEngine(name) {
 
 function fakeTrack(kind) {
   let stopped = false;
+  const listeners = new Map();
   return {
     kind,
     enabled: true,
@@ -63,6 +65,16 @@ function fakeTrack(kind) {
     },
     stop() {
       stopped = true;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    emit(type) {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn();
     },
   };
 }
@@ -281,8 +293,259 @@ test("createLiveVoiceController manages screen consent, audio output, stop and t
 
   await controller.end("user stop");
   assert.equal(controller.getState().status, "off");
+  assert.equal(controller.getState().screenSharing, false);
   assert.equal(closedReason, "user stop");
   assert.equal(micTrack.stopped, true);
   assert.equal(screenTrack.stopped, true);
   assert.equal(fakeAudio.paused, true);
+});
+
+test("createLiveVoiceController handles explicit screen share start, stop, track end, cancel, and denial", async () => {
+  const scope = { hostId: "h1", roomId: "r1", participantId: "p1" };
+  const micTrack = fakeTrack("audio");
+  const firstScreenTrack = fakeTrack("video");
+  const secondScreenTrack = fakeTrack("video");
+  const replacedTracks = [];
+  let pickerImpl = async () => null;
+
+  const controller = createLiveVoiceController({
+    candidates: () => [],
+    bridge: () => ({ submit: async () => ({ requestId: "1" }), cancel: async () => {}, subscribe: () => () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({
+      sdp: "v=0\r\n",
+      model: "gpt-live-1.2",
+      voice: "verse",
+      session_id: "live_1",
+      delegation: { type: "client" },
+    }),
+    focus: () => {},
+    getUserMedia: async () => fakeStream([micTrack]),
+    selectScreen: () => pickerImpl(),
+    shareScreenOnStart: false,
+    connect: async (_deps, _scope, _events, media) => {
+      assert.equal(media.screenStream(), null);
+      return {
+        send() {},
+        close() {},
+        setMuted() {},
+        async setScreenTrack(track) {
+          replacedTracks.push(track);
+        },
+      };
+    },
+  });
+
+  await controller.start(scope);
+  assert.equal(controller.getState().status, "listening");
+  assert.equal(controller.getState().screenSharing, false);
+
+  // User cancels picker (returns null): audio call stays alive.
+  pickerImpl = async () => null;
+  assert.equal(await controller.startScreenShare(), false);
+  assert.equal(controller.getState().status, "listening");
+  assert.equal(controller.getState().screenSharing, false);
+
+  // User cancels picker (AbortError): audio call stays alive.
+  pickerImpl = async () => {
+    const err = new Error("canceled");
+    err.name = "AbortError";
+    throw err;
+  };
+  assert.equal(await controller.startScreenShare(), false);
+  assert.equal(controller.getState().status, "listening");
+  assert.equal(controller.getState().screenSharing, false);
+
+  // Permission denied (NotAllowedError): audio call stays alive.
+  pickerImpl = async () => {
+    const err = new Error("denied");
+    err.name = "NotAllowedError";
+    throw err;
+  };
+  assert.equal(await controller.startScreenShare(), false);
+  assert.equal(controller.getState().status, "listening");
+  assert.equal(controller.getState().screenSharing, false);
+
+  // Consented share connects track and marks active sharing.
+  pickerImpl = async () => fakeStream([firstScreenTrack]);
+  assert.equal(await controller.startScreenShare(), true);
+  assert.equal(controller.getState().screenSharing, true);
+  assert.equal(replacedTracks.at(-1), firstScreenTrack);
+
+  // OS / browser ends the screen track -> automatically clears sharing.
+  firstScreenTrack.emit("ended");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(controller.getState().screenSharing, false);
+  assert.equal(replacedTracks.at(-1), null);
+  assert.equal(firstScreenTrack.stopped, true);
+  assert.equal(controller.getState().status, "listening");
+
+  // Starting a second share and ending the call stops both mic and screen tracks.
+  pickerImpl = async () => fakeStream([secondScreenTrack]);
+  assert.equal(await controller.startScreenShare(), true);
+  assert.equal(controller.getState().screenSharing, true);
+  await controller.end("done");
+  assert.equal(micTrack.stopped, true);
+  assert.equal(secondScreenTrack.stopped, true);
+  assert.equal(controller.getState().screenSharing, false);
+});
+
+test("connectLive delegation: allowed, denied, duplicate ID, and dropped after close", async () => {
+  const originalPC = globalThis.RTCPeerConnection;
+  let dc;
+  const sent = [];
+  const emitted = [];
+  const calls = [];
+
+  globalThis.RTCPeerConnection = class {
+    addTrack() {}
+    addTransceiver() {
+      return { sender: { replaceTrack: async () => {} } };
+    }
+    createDataChannel() {
+      dc = {
+        readyState: "open",
+        send: (x) => sent.push(JSON.parse(x)),
+        close() {},
+      };
+      return dc;
+    }
+    async createOffer() { return { sdp: "v=0\r\n" }; }
+    async setLocalDescription() {}
+    async setRemoteDescription() {}
+    close() {}
+  };
+
+  try {
+    let resolveLate;
+    const client = await connectLive(
+      {
+        exchangeSdp: async () => ({
+          sdp: "v=0\r\n",
+          model: "gpt-live-1.2",
+          voice: "verse",
+          delegation: { type: "client" },
+        }),
+        voiceSettings: () => readVoiceSettings({ engine: "live" }),
+        onDelegation: (req) => {
+          calls.push(req.delegationId);
+          if (req.delegationId === "d-allow") {
+            return Promise.resolve({ approved: true, verifiedByHost: true, result: "window focused" });
+          }
+          if (req.delegationId === "d-deny") {
+            return Promise.resolve({ approved: false, verifiedByHost: true, reason: "blocked by policy" });
+          }
+          return new Promise((resolve) => { resolveLate = resolve; });
+        },
+      },
+      { hostId: "h1", roomId: "r1", participantId: "p1" },
+      {
+        onEvent: (e) => emitted.push(e),
+        onAudio: () => {},
+        onError: (err) => { throw err; },
+        onClose: () => {},
+      },
+      { muted: () => false, stream: () => fakeStream([fakeTrack("audio")]) },
+    );
+
+    dc.onopen();
+
+    // Allowed + duplicate ID (only executed and replied once).
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "d-allow", target: "client" } }) });
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "d-allow", target: "client" } }) });
+    // Denied.
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "d-deny", target: "client" } }) });
+    // In-flight when call closes.
+    dc.onmessage({ data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "d-late", target: "client" } }) });
+
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(calls, ["d-allow", "d-deny", "d-late"]);
+    const allowReplies = sent.filter((e) => e.delegation_id === "d-allow");
+    assert.equal(allowReplies.length, 1);
+    assert.equal(allowReplies[0].type, "session.commentary.append");
+    assert.equal(allowReplies[0].content, "window focused");
+
+    const denyReplies = sent.filter((e) => e.delegation_id === "d-deny");
+    assert.equal(denyReplies.length, 1);
+    assert.equal(denyReplies[0].content, "blocked by policy");
+
+    // Close call before d-late resolves -> stale reply and event must be dropped.
+    client.close("ended");
+    resolveLate({ approved: true, verifiedByHost: true, result: "stale" });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(sent.filter((e) => e.delegation_id === "d-late").length, 0);
+    assert.equal(emitted.filter((e) => e.type === "delegation.resolved" && e.delegationId === "d-late").length, 0);
+  } finally {
+    globalThis.RTCPeerConnection = originalPC;
+  }
+});
+
+test("createLiveVoiceController binds delegation to original scope and drops result on switched call", async () => {
+  const scopeA = { hostId: "h1", roomId: "room-a", participantId: "p1" };
+  const scopeB = { hostId: "h1", roomId: "room-b", participantId: "p2" };
+  const seen = [];
+  const pending = [];
+  const handlers = new Map();
+
+  const controller = createLiveVoiceController({
+    candidates: () => [],
+    bridge: () => ({ submit: async () => ({ requestId: "1" }), cancel: async () => {}, subscribe: () => () => {} }),
+    voiceSettings: () => readVoiceSettings({ engine: "live" }),
+    exchangeSdp: async () => ({
+      sdp: "v=0\r\n",
+      model: "gpt-live-1.2",
+      voice: "verse",
+      delegation: { type: "client" },
+    }),
+    focus: () => {},
+    getUserMedia: async () => fakeStream([fakeTrack("audio")]),
+    onDelegation: (req, scope, meta) => {
+      seen.push({ id: req.delegationId, scope, abortedInitially: meta?.signal.aborted });
+      return new Promise((resolve) => pending.push({ id: req.delegationId, resolve, signal: meta?.signal }));
+    },
+    connect: async (deps, scope) => {
+      handlers.set(scope.roomId, deps.onDelegation);
+      return {
+        send() {},
+        close() {},
+        setMuted() {},
+        setScreenTrack: async () => {},
+      };
+    },
+  });
+
+  await controller.start(scopeA);
+  const inFlightA = handlers.get("room-a")({
+    delegationId: "del-a",
+    target: "client",
+    context: "from room A",
+    raw: {},
+  });
+
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0].scope, scopeA);
+  assert.equal(seen[0].abortedInitially, false);
+
+  // Switch to room-b while del-a is still in flight.
+  await controller.switchAgent(scopeB);
+  assert.equal(pending[0].signal.aborted, true);
+
+  // Resolve del-a after switching -> controller rejects it as stale so no reply is sent.
+  pending[0].resolve({ approved: true, verifiedByHost: true, result: "stale A" });
+  await assert.rejects(inFlightA, /call ended/i);
+
+  // A new delegation on room-b sees scopeB and resolves cleanly.
+  const inFlightB = handlers.get("room-b")({
+    delegationId: "del-b",
+    target: "client",
+    context: "from room B",
+    raw: {},
+  });
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen[1].scope, scopeB);
+  pending[1].resolve({ approved: true, verifiedByHost: true, result: "ok B" });
+  const resB = await inFlightB;
+  assert.deepEqual(resB, { approved: true, verifiedByHost: true, result: "ok B" });
+
+  await controller.end("cleanup");
 });

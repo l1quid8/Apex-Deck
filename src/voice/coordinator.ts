@@ -4,6 +4,7 @@ import { connectLocalVoice } from "./localClient.ts";
 import { DEFAULT_SILENCE_MS, defaultVoiceOf, readVoiceSettings, voiceFor } from "./settings.ts";
 import { publishPlaybackLevel } from "./playbackLevel.ts";
 import type {
+  BridgeEvent,
   CallEngine,
   CallScope,
   ThreadVoiceBridge,
@@ -12,12 +13,16 @@ import type {
 } from "./types.ts";
 import { createRealtimeVoiceController } from "./realtimeController.ts";
 import { createMetaVoiceController } from "./metaController.ts";
-import { createLiveVoiceController } from "./liveController.ts";
+import { createLiveVoiceController, type LiveDelegationMeta } from "./liveController.ts";
 import { joinVoiceEngines } from "./engineController.ts";
 import { mintForScope } from "./realtimeMint.ts";
 import { mintMetaForScope } from "./metaMint.ts";
 import { exchangeLiveForScope, type LiveExchangeArgs } from "./liveMint.ts";
-import type { LiveSessionExchangeResult } from "./liveClient.ts";
+import type {
+  LiveDelegationOutcome,
+  LiveDelegationRequest,
+  LiveSessionExchangeResult,
+} from "./liveClient.ts";
 import { getSpeech } from "../personalSpeech.ts";
 
 export interface VoiceRegistration {
@@ -43,6 +48,12 @@ export interface VoiceRegistration {
   }): Promise<{ token: string; model: string }>;
   /** Exchange a GPT-Live-1.2 WebRTC SDP offer via daemon (keeps OPENAI_API_KEY server-side). */
   liveSession?(args: LiveExchangeArgs): Promise<LiveSessionExchangeResult>;
+  /** Optional ApexDriver Host verifier for GPT-Live-1.2 client delegation requests. */
+  onDelegation?(
+    req: LiveDelegationRequest,
+    scope: CallScope,
+    meta?: LiveDelegationMeta,
+  ): Promise<LiveDelegationOutcome>;
 }
 
 const registry = new Map<string, VoiceRegistration>();
@@ -158,6 +169,143 @@ const metaController = createMetaVoiceController({
 } as any);
 
 /* ---- live engine (GPT-Live-1.2) ---- */
+async function selectDisplayScreen(): Promise<MediaStream | null> {
+  if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.getDisplayMedia !== "function") {
+    return null;
+  }
+  return navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+}
+
+function handleLiveDelegation(
+  req: LiveDelegationRequest,
+  scope: CallScope,
+  meta?: LiveDelegationMeta,
+): Promise<LiveDelegationOutcome> {
+  let entry: VoiceRegistration;
+  try {
+    entry = lookup(scope);
+  } catch (err) {
+    return Promise.resolve({
+      approved: false,
+      verifiedByHost: false,
+      reason: err instanceof Error ? err.message : "The call thread is no longer open",
+    });
+  }
+
+  if (entry.onDelegation) {
+    return entry.onDelegation(req, scope, meta);
+  }
+
+  const bridge = entry.bridge(scope.participantId);
+  if (typeof bridge?.submit !== "function") {
+    return Promise.resolve({
+      approved: false,
+      verifiedByHost: false,
+      reason: "Thread voice bridge cannot verify delegated requests.",
+    });
+  }
+  if (meta?.signal.aborted) {
+    return Promise.resolve({
+      approved: false,
+      verifiedByHost: false,
+      reason: "Call ended before delegation could execute.",
+    });
+  }
+
+  return new Promise<LiveDelegationOutcome>((resolve) => {
+    let settled = false;
+    let requestId: string | undefined;
+    let unsubscribe: (() => void) | undefined;
+    const chunks: string[] = [];
+
+    const finish = (outcome: LiveDelegationOutcome) => {
+      if (settled) return;
+      settled = true;
+      meta?.signal.removeEventListener("abort", onAbort);
+      try { unsubscribe?.(); } catch {}
+      resolve(outcome);
+    };
+
+    const onAbort = () => {
+      if (requestId && typeof bridge.cancel === "function") {
+        void bridge.cancel(requestId).catch(() => {});
+      }
+      finish({
+        approved: false,
+        verifiedByHost: false,
+        reason: "Call ended while delegation was in flight.",
+      });
+    };
+
+    const handleEvent = (ev: BridgeEvent) => {
+      if (settled) return;
+      if (requestId && ev.requestId !== requestId) return;
+      if (!requestId && ev.requestId !== req.delegationId) return;
+      if (
+        ev.scope &&
+        (ev.scope.hostId !== scope.hostId ||
+          ev.scope.roomId !== scope.roomId ||
+          ev.scope.participantId !== scope.participantId)
+      ) {
+        return;
+      }
+      if (ev.type === "text" && ev.text) {
+        chunks.push(ev.text);
+      } else if (ev.type === "done") {
+        finish({
+          approved: true,
+          verifiedByHost: true,
+          result: ev.text || chunks.join("").trim() || "Verified by ApexDriver Host.",
+        });
+      } else if (ev.type === "failed" || ev.type === "canceled") {
+        finish({
+          approved: false,
+          verifiedByHost: true,
+          reason: ev.text || `Delegated request ${ev.type}.`,
+        });
+      }
+    };
+
+    meta?.signal.addEventListener("abort", onAbort, { once: true });
+    if (typeof bridge.subscribe === "function") {
+      unsubscribe = bridge.subscribe(handleEvent);
+    }
+
+    void bridge
+      .submit({
+        callId: meta?.callId ?? req.delegationId,
+        generation: meta?.generation ?? 0,
+        utteranceId: req.delegationId,
+        requestId: req.delegationId,
+        scope,
+        text: req.context || "Delegated client request",
+      })
+      .then((res) => {
+        if (settled) {
+          if (res?.requestId && typeof bridge.cancel === "function") {
+            void bridge.cancel(res.requestId).catch(() => {});
+          }
+          return;
+        }
+        requestId = res?.requestId;
+        if (typeof bridge.subscribe !== "function") {
+          finish({
+            approved: false,
+            verifiedByHost: false,
+            reason: "Thread voice bridge has no event subscription for verification.",
+          });
+        }
+      })
+      .catch((err) => {
+        finish({
+          approved: false,
+          verifiedByHost: false,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      });
+  });
+}
+
 const liveController = createLiveVoiceController({
   candidates: () => [...registry.values()].flatMap((r) => r.candidates),
   bridge: (scope) => lookup(scope).bridge(scope.participantId),
@@ -173,7 +321,14 @@ const liveController = createLiveVoiceController({
   },
   exchangeSdp: (args) => exchangeLiveForScope((hostId, roomId) => registry.get(scopeKey({ hostId, roomId })), args),
   focus: (scope) => lookup(scope).focus(),
+  selectScreen: selectDisplayScreen,
+  shareScreenOnStart: false,
+  onDelegation: handleLiveDelegation,
 });
+
+export const startScreenShare = () => liveController.startScreenShare();
+export const stopScreenShare = () => liveController.stopScreenShare();
+export const setScreenStream = (stream: MediaStream | null) => liveController.setScreenStream(stream);
 
 /* ---- unified controller that picks engine based on settings ---- */
 function currentEngineFor(scope: CallScope): CallEngine {
@@ -283,6 +438,7 @@ export function registerVoiceThread(key: string, entry: VoiceRegistration) {
     realtimeSession: entry.realtimeSession,
     metaSession: entry.metaSession,
     liveSession: entry.liveSession,
+    onDelegation: entry.onDelegation,
   };
   registry.set(key, registration);
 }

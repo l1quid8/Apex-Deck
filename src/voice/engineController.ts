@@ -84,7 +84,23 @@ export function joinVoiceEngines<R>(
     mute: (value: boolean) => {
       for (const c of Object.values(engines)) c.mute(value);
     },
-  } as VoiceController<R>;
+    startScreenShare: () => {
+      const r = running() as { startScreenShare?: () => Promise<boolean> };
+      return typeof r.startScreenShare === "function" ? r.startScreenShare() : Promise.resolve(false);
+    },
+    stopScreenShare: () => {
+      const r = running() as { stopScreenShare?: () => Promise<void> };
+      return typeof r.stopScreenShare === "function" ? r.stopScreenShare() : Promise.resolve();
+    },
+    setScreenStream: (stream: MediaStream | null) => {
+      const r = running() as { setScreenStream?: (s: MediaStream | null) => Promise<void> };
+      return typeof r.setScreenStream === "function" ? r.setScreenStream(stream) : Promise.resolve();
+    },
+  } as VoiceController<R> & {
+    startScreenShare(): Promise<boolean>;
+    stopScreenShare(): Promise<void>;
+    setScreenStream(stream: MediaStream | null): Promise<void>;
+  };
   return {
     controller,
     /** Which engine the running call uses; "local" when no call is on. */

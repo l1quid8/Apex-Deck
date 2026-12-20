@@ -4,7 +4,7 @@ import { Avatar } from "../Avatar";
 import { popoverTop } from "../floating.ts";
 import { CALL_LOOKS, callClock, callLine, pickNote, pickRows, readCallLook, voiceLabel, type CallLook, type WaveMode } from "./callView.ts";
 import { subscribePlaybackLevel } from "./playbackLevel.ts";
-import { callEngine, voiceController, voiceRegistration, warmVoice } from "./coordinator.ts";
+import { callEngine, startScreenShare, stopScreenShare, voiceController, voiceRegistration, warmVoice } from "./coordinator.ts";
 import { CALL_ENGINES, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, REALTIME_MODELS, REALTIME_VOICES, chatVoice, preferenceFor, readRealtimeModel, readRealtimeVoice, realtimeVoiceLabel, voiceFor, withChatPreference } from "./settings.ts";
 import type { VoiceCandidate, VoiceSettings } from "./types.ts";
 import "./voice.css";
@@ -73,6 +73,12 @@ const Icon = {
       <path d="M5 10v2a7 7 0 0014 0v-2M12 19v3M8 22h8M3 3l18 18" />
     </svg>
   ),
+  screen: (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="2" y="3" width="20" height="14" rx="2" />
+      <path d="M8 21h8M12 17v4" />
+    </svg>
+  ),
   tune: (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
       <path d="M4 7h9M17 7h3M4 17h3M11 17h9" />
@@ -127,6 +133,28 @@ function Mute({ muted, wave }: { muted: boolean; wave?: WaveMode }) {
     <button type="button" className="voice-callbtn" aria-pressed={muted} aria-label={muted ? "Unmute microphone" : "Mute microphone"}
       title={muted ? "Unmute" : "Mute · the agent keeps talking"} onClick={() => voiceController.mute(!muted)}>
       {wave ? <Wave mode={wave} /> : muted ? Icon.micOff : Icon.mic}
+    </button>
+  );
+}
+
+function ScreenShare({ sharing }: { sharing: boolean }) {
+  if (callEngine() !== "live") return null;
+  const toggle = () => {
+    void (sharing ? stopScreenShare() : startScreenShare()).catch(() => {});
+  };
+  return (
+    <button
+      type="button"
+      className="voice-callbtn"
+      aria-pressed={sharing}
+      aria-label={sharing ? "Stop sharing screen" : "Share screen"}
+      title={sharing ? "Stop sharing screen" : "Share screen"}
+      onClick={(e) => {
+        e.stopPropagation();
+        toggle();
+      }}
+    >
+      {Icon.screen}
     </button>
   );
 }
@@ -371,6 +399,7 @@ export function VoiceCallBar(props: Props) {
       <span className="voice-spacer" />
       <Clock since={call.state.startedAt} />
       <Mute muted={call.state.muted} />
+      <ScreenShare sharing={!!call.state.screenSharing} />
       <button ref={tune} type="button" className="voice-callbtn" aria-expanded={call.ui.open} aria-label="Call settings" title="Call settings"
         onClick={() => setUi({ open: !ui.open })}>
         {Icon.tune}
@@ -401,6 +430,7 @@ export function VoiceCallCapsule(props: Props) {
       </button>
       <Clock since={call.state.startedAt} />
       <Mute muted={call.state.muted} />
+      <ScreenShare sharing={!!call.state.screenSharing} />
       <End round />
       {call.ui.open && (
         <Popover anchor={capsule} align="center" onClose={() => setUi({ open: false })} className="voice-settings" label="Call settings">
@@ -453,6 +483,7 @@ export function VoiceSessionStrip(props: Props) {
       >
         {call.state.muted ? Icon.micOff : Icon.mic}
       </button>
+      <ScreenShare sharing={!!call.state.screenSharing} />
       <button
         type="button"
         className="voice-callbtn"
@@ -555,6 +586,7 @@ export function VoiceCallControls({ disabled = false, ...props }: Props & { disa
         <div className={`voice-pill voice-call-ui${toneClass(call.line.tone)}`} role="group" aria-label={`Voice call with ${call.name}`}
           style={agentStyle(who, scope?.participantId)}>
           <Mute muted={state.muted} wave={state.muted ? "muted" : call.line.wave === "you" ? "you" : "mic"} />
+          <ScreenShare sharing={!!state.screenSharing} />
           <button ref={mid} type="button" className="voice-pill-mid" aria-expanded={call.ui.open} aria-label={`${call.line.status}. Call settings`}
             title={`${call.name} · ${call.line.status} · call settings`} onClick={() => setUi({ open: !ui.open })}>
             {!["mic", "you", "muted"].includes(call.line.wave) && <Wave mode={call.line.wave} />}

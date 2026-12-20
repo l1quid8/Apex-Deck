@@ -9,16 +9,28 @@ import {
   type LiveSessionExchangeResult,
 } from "./liveClient.ts";
 
+export type LiveDelegationMeta = {
+  signal: AbortSignal;
+  callId: string;
+  generation: number;
+};
+
 export interface LiveControllerDeps {
   candidates(): VoiceCandidate[];
   bridge(scope: CallScope): ThreadVoiceBridge;
   voiceSettings(): VoiceSettings;
   exchangeSdp(args: LiveSessionExchangeArgs): Promise<LiveSessionExchangeResult>;
   focus(scope: CallScope): void;
-  /** Optional consented screen-share selector (only invoked when provided; user cancellation returns null). */
+  /** Optional consented screen-share selector (user cancellation returns null). */
   selectScreen?: () => Promise<MediaStream | null>;
+  /** Whether to invoke selectScreen automatically during call start. Defaults to true when selectScreen is passed directly; production coordinator sets false so sharing is explicit. */
+  shareScreenOnStart?: boolean;
   /** Optional ApexDriver Host delegation handler. */
-  onDelegation?: (req: LiveDelegationRequest, scope: CallScope) => Promise<LiveDelegationOutcome>;
+  onDelegation?: (
+    req: LiveDelegationRequest,
+    scope: CallScope,
+    meta?: LiveDelegationMeta,
+  ) => Promise<LiveDelegationOutcome>;
   /** Injectable hooks for testing. */
   connect?: typeof connectLive;
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
@@ -32,8 +44,13 @@ function stopStreamTracks(stream: MediaStream | null | undefined) {
   }
 }
 
+function isScreenDeclinedError(err: unknown): boolean {
+  const name = (err as { name?: string } | null)?.name;
+  return name === "AbortError" || name === "NotAllowedError";
+}
+
 export function createLiveVoiceController(deps: LiveControllerDeps) {
-  let state: VoiceState = { status: "off", muted: false, voices: [] };
+  let state: VoiceState = { status: "off", muted: false, screenSharing: false, voices: [] };
   const listeners = new Set<() => void>();
   let callId = "";
   let callGen = 0;
@@ -42,6 +59,8 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
   let remoteAudio: HTMLAudioElement | undefined;
   let localStream: MediaStream | undefined;
   let screenStream: MediaStream | undefined;
+  let screenEndedTrack: MediaStreamTrack | undefined;
+  let screenEndedHandler: (() => void) | undefined;
   let startedAt: number | undefined;
   let abortController: AbortController | undefined;
 
@@ -50,7 +69,52 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
     listeners.forEach((fn) => fn());
   };
 
+  const detachScreenEnded = () => {
+    if (screenEndedTrack && screenEndedHandler) {
+      try {
+        screenEndedTrack.removeEventListener?.("ended", screenEndedHandler);
+      } catch {}
+    }
+    screenEndedTrack = undefined;
+    screenEndedHandler = undefined;
+  };
+
+  const setScreenStream = async (nextStream: MediaStream | null) => {
+    const prev = screenStream;
+    detachScreenEnded();
+    const track = nextStream?.getVideoTracks()[0] ?? null;
+    screenStream = track && nextStream ? nextStream : undefined;
+    const gen = callGen;
+    if (track && typeof track.addEventListener === "function") {
+      const onEnded = () => {
+        if (gen !== callGen || screenEndedTrack !== track) return;
+        void setScreenStream(null);
+      };
+      screenEndedTrack = track;
+      screenEndedHandler = onEnded;
+      track.addEventListener("ended", onEnded);
+    }
+    await pcClient?.setScreenTrack(track, screenStream ?? null);
+    if (prev && prev !== nextStream) stopStreamTracks(prev);
+    if (gen === callGen) {
+      set({ screenSharing: Boolean(track) });
+    }
+  };
+
+  const attachInitialScreenEnded = (track: MediaStreamTrack | null, gen: number) => {
+    detachScreenEnded();
+    if (!track || typeof track.addEventListener !== "function") return;
+    const onEnded = () => {
+      if (gen !== callGen || screenEndedTrack !== track) return;
+      void setScreenStream(null);
+    };
+    screenEndedTrack = track;
+    screenEndedHandler = onEnded;
+    track.addEventListener("ended", onEnded);
+  };
+
   const cleanupMedia = () => {
+    detachScreenEnded();
     try { remoteAudio?.pause(); } catch {}
     if (remoteAudio) {
       try { (remoteAudio as { srcObject?: unknown }).srcObject = null; } catch {}
@@ -63,7 +127,7 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
   };
 
   const end = async (reason = "ended by user") => {
-    callGen++; // invalidate any pending startup
+    callGen++; // invalidate any pending startup or in-flight delegation
     try { abortController?.abort(); } catch {}
     abortController = undefined;
     callId = "";
@@ -78,6 +142,7 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
       scope: undefined,
       startedAt: undefined,
       muted: false,
+      screenSharing: false,
       candidates: undefined,
       threadQuery: undefined,
       error: undefined,
@@ -92,12 +157,14 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
 
     abortController = new AbortController();
     const signal = abortController.signal;
-    callId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    const thisCallId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `live-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const callScope = nextScope;
+    callId = thisCallId;
     scope = nextScope;
     startedAt = Date.now();
-    set({ status: "warming", scope: nextScope, startedAt, muted: false, error: undefined });
+    set({ status: "warming", scope: nextScope, startedAt, muted: false, screenSharing: false, error: undefined });
 
     let micStream: MediaStream | undefined;
     let pickedScreen: MediaStream | null = null;
@@ -121,13 +188,12 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
       micStream = stream;
       localStream = stream;
 
-      if (deps.selectScreen) {
+      if (deps.selectScreen && deps.shareScreenOnStart !== false) {
         try {
           pickedScreen = await deps.selectScreen();
         } catch (err) {
           // User declining screen share leaves audio-only Live call intact.
-          const name = (err as { name?: string } | null)?.name;
-          if (name !== "AbortError" && name !== "NotAllowedError") {
+          if (!isScreenDeclinedError(err)) {
             throw err;
           }
           pickedScreen = null;
@@ -137,7 +203,15 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
           stopStreamTracks(micStream);
           return;
         }
-        screenStream = pickedScreen ?? undefined;
+        const initialTrack = pickedScreen?.getVideoTracks()[0] ?? null;
+        if (initialTrack && pickedScreen) {
+          screenStream = pickedScreen;
+          attachInitialScreenEnded(initialTrack, gen);
+        } else {
+          stopStreamTracks(pickedScreen);
+          pickedScreen = null;
+          screenStream = undefined;
+        }
       }
 
       const audioEl =
@@ -152,7 +226,20 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
         exchangeSdp: deps.exchangeSdp,
         voiceSettings: deps.voiceSettings,
         onDelegation: deps.onDelegation
-          ? (req) => deps.onDelegation!(req, scope ?? nextScope)
+          ? async (req) => {
+              if (gen !== callGen || signal.aborted) {
+                throw new Error("Call ended before delegation could execute.");
+              }
+              const outcome = await deps.onDelegation!(req, callScope, {
+                signal,
+                callId: thisCallId,
+                generation: gen,
+              });
+              if (gen !== callGen || signal.aborted) {
+                throw new Error("Call ended while delegation was in flight.");
+              }
+              return outcome;
+            }
           : undefined,
       };
 
@@ -214,12 +301,19 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
         stopStreamTracks(micStream);
         stopStreamTracks(pickedScreen);
         if (localStream === micStream) localStream = undefined;
-        if (screenStream === pickedScreen) screenStream = undefined;
+        if (screenStream === pickedScreen) {
+          detachScreenEnded();
+          screenStream = undefined;
+        }
         return;
       }
 
       pcClient = client;
-      set({ status: "listening", voices: [] });
+      set({
+        status: "listening",
+        voices: [],
+        screenSharing: Boolean(screenStream?.getVideoTracks()[0]),
+      });
       deps.focus(scope ?? nextScope);
     } catch (e) {
       if (gen !== callGen) return;
@@ -235,6 +329,33 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
       const msg = e instanceof Error ? e.message : String(e);
       set({ status: "error", scope: nextScope, error: msg });
     }
+  };
+
+  const startScreenShare = async (): Promise<boolean> => {
+    if (!callId || !pcClient || state.status === "off") return false;
+    if (!deps.selectScreen) return false;
+    const gen = callGen;
+    let picked: MediaStream | null = null;
+    try {
+      picked = await deps.selectScreen();
+    } catch (err) {
+      if (isScreenDeclinedError(err)) {
+        return false;
+      }
+      throw err;
+    }
+    if (!picked) return false;
+    const track = picked.getVideoTracks()[0];
+    if (!track || gen !== callGen || !callId || !pcClient) {
+      stopStreamTracks(picked);
+      return false;
+    }
+    await setScreenStream(picked);
+    return gen === callGen && Boolean(screenStream?.getVideoTracks()[0]);
+  };
+
+  const stopScreenShare = async (): Promise<void> => {
+    await setScreenStream(null);
   };
 
   const switchAgent = async (next: CallScope) => {
@@ -265,13 +386,9 @@ export function createLiveVoiceController(deps: LiveControllerDeps) {
         for (const t of localStream.getAudioTracks()) t.enabled = !value;
       }
     },
-    async setScreenStream(nextStream: MediaStream | null) {
-      const prev = screenStream;
-      screenStream = nextStream ?? undefined;
-      const track = nextStream?.getVideoTracks()[0] ?? null;
-      await pcClient?.setScreenTrack(track, nextStream);
-      if (prev && prev !== nextStream) stopStreamTracks(prev);
-    },
+    setScreenStream,
+    startScreenShare,
+    stopScreenShare,
     preview(_voice: string) {},
     sample: (_voice: string) =>
       Promise.reject(new Error("Samples use local voices. Switch engine to Local.")),

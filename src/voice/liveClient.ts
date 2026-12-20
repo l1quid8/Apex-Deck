@@ -327,6 +327,7 @@ export async function connectLive(
       void deps
         .onDelegation(delegation)
         .then((outcome) => {
+          if (closed) return;
           sendEvent(buildDelegationResultEvent(delegation.delegationId, outcome));
           events.onEvent({
             type: "delegation.resolved",
@@ -335,6 +336,7 @@ export async function connectLive(
           });
         })
         .catch((err) => {
+          if (closed) return;
           const reason = err instanceof Error ? err.message : String(err);
           sendEvent(
             buildDelegationResultEvent(delegation.delegationId, {

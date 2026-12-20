@@ -62,6 +62,8 @@ export type VoiceState = {
   /** The helper dropped and the call is opening a fresh connection. */
   reconnecting?: boolean;
   muted: boolean;
+  /** True when a consented screen-share video track is actively attached to the call. */
+  screenSharing?: boolean;
   semantic?: boolean;
   error?: string;
   voices: string[];
