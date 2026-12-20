@@ -1701,10 +1701,19 @@ mod live {
     #[tokio::test]
     async fn scroll_goal_stops_when_stalled_and_cannot_authorize_other_actions() {
         use apex_core::computer_live::Direction;
-        for mode in ["stuck", "alternate", "press", "click", "up", "oversize", "ok"] {
+        // The conversation's messages move up a little with every look ("stuck" and "alternate"), so an unconfirmed
+        // scroll may be followed by another and #305's stall count is what stops it. With nothing moving ("frozen") the
+        // first unconfirmed scroll is the last (#320, primitive review of the ab9f59fb candidate).
+        for mode in ["stuck", "alternate", "frozen", "press", "click", "up", "oversize", "ok"] {
             let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
                 let mut result = conversation_reply(m, p)?;
-                if m == "driver/act" && mode == "stuck" { result["status"] = json!("no_visible_change"); }
+                if m == "driver/observe" && ["stuck", "alternate"].contains(&mode) {
+                    let view = p["view"].as_i64().unwrap();
+                    result["elements"][0]["frame"] = json!([0, 0, 50, 50]);
+                    result["elements"].as_array_mut().unwrap().push(json!({"ref":"e9","role":"AXStaticText",
+                        "label":"Latest","enabled":true,"frame":[1, 40 - view, 5, 5],"value":null,"actions":[]}));
+                }
+                if m == "driver/act" && ["stuck", "frozen"].contains(&mode) { result["status"] = json!("no_visible_change"); }
                 if m == "driver/act" && mode == "alternate" {
                     result["status"] = if p["binding"]["view"].as_u64().unwrap() % 2 == 1 {
                         json!("not_checked")
@@ -1726,7 +1735,7 @@ mod live {
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, "Scroll to the latest message").await;
             let done = r.app.goal_over().await;
-            assert_eq!(r.count("driver/act"), match mode { "ok" => 1, "stuck" => 2, "alternate" => 4, _ => 0 }, "{mode}");
+            assert_eq!(r.count("driver/act"), match mode { "ok" | "frozen" => 1, "stuck" => 2, "alternate" => 4, _ => 0 }, "{mode}");
             assert_eq!(last_text(&done) == "All done", mode == "ok");
         }
     }

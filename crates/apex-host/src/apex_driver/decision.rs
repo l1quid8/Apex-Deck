@@ -1714,14 +1714,15 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "not_a_text_box", "That isn't somewhere I can type, so I didn't type anything");
             }
         }
-        let scrolling = matches!(&proposal.verb, Verb::Scroll { .. } | Verb::ScrollAt { .. });
-        if scrolling && blind_scroll.as_ref().is_some_and(|(area, way, was)| !scrolled_on(was, &area_items(&observation, *area), *way)) {
+        // This step is a scroll (not `scrolling`, which says the request is a scroll to the latest message).
+        let scroll_act = matches!(&proposal.verb, Verb::Scroll { .. } | Verb::ScrollAt { .. });
+        if scroll_act && blind_scroll.as_ref().is_some_and(|(area, way, was)| !scrolled_on(was, &area_items(&observation, *area), *way)) {
             run.deps.activity.log("notice", json!({"code":"scroll_no_progress"}));
             return run.end(gen, "steer", "scroll_no_progress", "Scrolling didn't show anything new, so I stopped");
         }
         // The area this scroll goes into, as the screen shows it now. A scroll with no area found leaves none, so if it
         // isn't confirmed nothing proves the next one moves anything: it stops.
-        let scroll_area = scrolling.then(|| scrolled_area(&observation, &proposal.verb)).flatten();
+        let scroll_area = scroll_act.then(|| scrolled_area(&observation, &proposal.verb)).flatten();
         if let Some(progress::Search::Submit { tail, .. }) = &search {
             if !tail.is_empty() {
                 let bundle = run.core.lock().unwrap().target_bundle.clone();
@@ -1794,7 +1795,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if !confirmed && (receipt.effects >= 1 || receipt.status == ReceiptStatus::Verified) {
             unconfirmed = true;
         }
-        if scrolling {
+        if scroll_act {
             blind_scroll = if confirmed { None } else {
                 let area = scroll_area.unwrap_or([0; 4]);
                 let way = match &proposal.verb {
