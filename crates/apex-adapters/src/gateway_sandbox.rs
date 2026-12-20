@@ -1360,6 +1360,32 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
         }
     }
 
+    // These tests only read synthetic documents. Keep the verifier covered on
+    // Windows and Linux without bwrap, without ever launching a child or staging
+    // files from the operator's home.
+    fn subscription_auth_fixture() -> Isolation {
+        Isolation {
+            root: Staged::new().unwrap(),
+            computer: None,
+            #[cfg(target_os = "linux")]
+            bwrap: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn process_isolation_requires_supported_platform_and_runtime() {
+        let backend = Backend::Scripted { lines: vec![] };
+        for path in [None, Some("")] {
+            let supported = cfg!(target_os = "macos")
+                || (cfg!(target_os = "linux") && find_bwrap(path).is_some());
+            assert_eq!(isolation_available(path).is_ok(), supported);
+            let result = Isolation::new_with_home(&backend, path, None, false);
+            assert_eq!(result.is_ok(), supported);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        assert!(subscription_auth_fixture().command("unused", &[], None).is_err());
+    }
+
     #[test]
     fn verify_subscription_auth_muse_rejects_inactive_and_unverified_base_url() {
         let write = |iso: &Isolation, doc: serde_json::Value| {
@@ -1367,7 +1393,7 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(target, serde_json::to_vec(&doc).unwrap()).unwrap();
         };
-        let iso = Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap();
+        let iso = subscription_auth_fixture();
 
         // Active with no override -> ok.
         write(&iso, serde_json::json!({
@@ -1434,7 +1460,7 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(target, serde_json::to_vec(&doc).unwrap()).unwrap();
         };
-        let iso = Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap();
+        let iso = subscription_auth_fixture();
 
         for bad in [
             serde_json::json!({}),
@@ -1465,7 +1491,7 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(target, serde_json::to_vec(&doc).unwrap()).unwrap();
         };
-        let iso = Isolation::new(&Backend::Scripted { lines: vec![] }).unwrap();
+        let iso = subscription_auth_fixture();
 
         // Expired at exact 1_000_000_000_000 ms boundary with no refresh token -> rejected.
         write(&iso, serde_json::json!({"access_token": "offline-test-placeholder", "expiry_date": 1000000000000u64}));
