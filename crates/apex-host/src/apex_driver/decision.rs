@@ -435,177 +435,243 @@ fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
     boxes.into_iter().filter(|e| hits(e) == wanted.len()).collect()
 }
 
-/// "…and press enter" / "hit return, please" / "and send it" / "and submit": the Return a direct typing command
-/// asks for next. It is sent by the Host itself into the field just edited (`submit`), never planned: no second
-/// model call sees the edit, and the field must still hold focus when the key goes. Polite and filler words don't
-/// change what is meant (review of 69b7809d: "press enter please" went to the model and could send Return twice).
-#[cfg(test)]
-pub(super) fn submit_key(then: &str) -> bool {
-    submit_combo(then).is_some()
-}
-
-/// The exact Return `submit_key` names, modifiers bound by the Host: "press shift+return" is ⇧Return and nothing
-/// else, never left to the model (review of ca416569). Only when the whole clause is that one chord: filler words
-/// may lead or trail it, but a literal key, another action or a second key before it makes it a plan of its own
-/// ("press - then enter" must press minus first, review of 0a6cd613).
-pub(super) fn submit_combo(then: &str) -> Option<String> {
-    const LEAD: &[&str] = &["and", "then", "also", "just", "now", "please", "so"];
-    const TAIL: &[&str] = &["please", "now", "too", "also", "for", "me", "right", "away", "thanks"];
-    let tokens = key_tokens(then);
-    let mut words: &[Tok] = &tokens;
-    while let [Tok::Word(w), rest @ ..] = words {
-        if !LEAD.contains(&w.as_str()) { break }
-        words = rest;
-    }
-    while let [rest @ .., Tok::Word(w)] = words {
-        if !TAIL.contains(&w.as_str()) { break }
-        words = rest;
-    }
-    let plain: Option<Vec<&str>> = words.iter().map(|t| match t { Tok::Word(w) => Some(w.as_str()), Tok::Sep => None }).collect();
-    if let Some(plain) = &plain {
-        if matches!(plain.as_slice(), ["send" | "submit"] | ["send" | "submit", "it" | "that" | "this" | "message"]
-            | ["send", "the", "message"]) {
-            return Some("return".into());
-        }
-    }
-    if let [Tok::Word(w), rest @ ..] = words {
-        if matches!(w.as_str(), "press" | "hit" | "tap" | "push") { words = rest }
-    }
-    if let [Tok::Word(w), rest @ ..] = words {
-        if w == "the" { words = rest }
-    }
-    if let [rest @ .., Tok::Word(w)] = words {
-        if matches!(w.as_str(), "key" | "keys" | "button") { words = rest }
-    }
-    chord(words)
-}
-
 /// Which Return the person's own words ask for, binding any Return the model proposes for the goal.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum AskedReturn {
     /// No Return or Enter named: the model's own choice (a search box's Return).
     Unnamed,
-    /// Exactly this combo, modifiers in the Host's order ("return", "shift+return", "fn+shift+return"). Once per goal.
+    /// Exactly this combo, modifiers in the Host's order ("return", "shift+return", "fn+shift+return"). Once per goal,
+    /// and nothing goes before it.
     Chord(String),
-    /// The same, named after another step ("press - then enter", "type hello and press enter"): it may go only once
-    /// something has gone in since the goal began or since its named edit, never first (review of 3e875f5f).
+    /// The same, named after one step ("press - then enter", "type hello and press enter"): only that step goes first,
+    /// once, and the Return only once it was verified.
     After(String),
-    /// A Return named alongside modifier words that aren't one clear chord ("return while holding shift"), or
-    /// spelled in a way that isn't one ("(re)enter"): no Return at all, never a guess that could send a draft.
+}
+
+/// A request read whole (review of 36583478). Once the words mention a Return, Enter, sending or submitting, every
+/// clause must be one the Host reads exactly, and the steps they name are the only acts allowed. Nothing the Host
+/// can't read is handed to the model to interpret: a prohibition, a correction, a condition, a place ("in the search
+/// box,") or an unknown verb stops the request before any input. Words never widen what may go; they can only name
+/// it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Request {
+    /// Nothing that sends: no Return or Enter, no clause that is sending or submitting. The model's own plan.
+    Free,
+    /// Exactly these steps in this order and nothing else: at most one before the Return, at most one after.
+    Plan { prior: Option<Prior>, chord: String, tail: Option<Prior> },
+    /// Every clause read, no Return asked for, and one says not to do something ("but don't send it"): nothing goes,
+    /// with the reason said. Leaving a draft is its own request (a named edit with nothing after it).
+    Draft,
+    /// Anything else: nothing goes.
     Unclear,
-    /// "don't press enter", "without pressing return": no Return at all (review of 3e875f5f).
-    Forbidden,
 }
 
-/// Words that, just before a Return, say not to press it.
-const NOT_WORDS: &[&str] = &["don't", "dont", "not", "never", "without", "no", "avoid", "skip", "stop",
-    "doesn't", "shouldn't", "won't", "nor"];
-/// Words that say not to press a Return named later in the same step, however far before it.
-const STRONG_NOT_WORDS: &[&str] = &["don't", "dont", "not", "never", "without", "avoid", "doesn't", "shouldn't",
-    "won't", "nor", "mustn't", "cannot", "can't"];
-/// Words that may lead a Return without being a step of their own.
-const LEAD_WORDS: &[&str] = &["press", "hit", "tap", "push", "the", "and", "then", "please", "just", "now", "also",
-    "so", "key", "finally", "next"];
-/// Courtesy that may open a request without being a step ("please,", "can you", "could you please", "ok so"): read
-/// past before any step is judged, so a comma or a polite start never grants extra actions (review of 26332ff5).
-const INTRO_WORDS: &[&str] = &["please", "can", "could", "would", "will", "you", "kindly", "hey", "ok", "okay", "so",
-    "now", "just", "pls", "plz"];
-/// Words that start a step of their own. Only words like these before the step a Return follows make the request
-/// longer than that step; anything else ("uh,", "for the record,") leaves it direct (review of 26332ff5).
-const ACTION_WORDS: &[&str] = &["open", "go", "search", "find", "navigate", "visit", "switch", "launch", "start",
-    "select", "click", "double-click", "type", "write", "press", "hit", "tap", "push", "scroll", "choose", "pick",
-    "focus", "move", "close", "copy", "paste", "play", "pause", "delete", "clear", "fill", "add", "create", "make",
-    "look", "show", "put", "drag", "log", "sign", "reply", "compose", "jump", "head", "pull", "bring", "use", "set",
-    "change", "turn", "toggle", "check", "uncheck", "expand", "collapse", "save", "rename", "edit", "insert"];
-/// Words that name sending or submitting, besides the Return keys.
-const SUBMIT_WORDS: &[&str] = &["submit", "submits", "submitting", "submitted", "send", "sends", "sending", "sent",
-    "unsent", "post", "posts", "posting", "posted", "publish", "publishing", "published", "deliver", "delivering"];
-
-/// `text` without the courtesy it opens with (`INTRO_WORDS`), punctuation and all.
-pub(super) fn strip_intro(text: &str) -> &str {
-    let mut at = 0;
-    for w in text.split_whitespace() {
-        let start = w.as_ptr() as usize - text.as_ptr() as usize;
-        if !INTRO_WORDS.contains(&clean_word(w).as_str()) {
-            return &text[start..];
+impl Request {
+    pub(super) fn asked(&self) -> AskedReturn {
+        match self {
+            Request::Plan { prior: Some(_), chord, .. } => AskedReturn::After(chord.clone()),
+            Request::Plan { chord, .. } => AskedReturn::Chord(chord.clone()),
+            _ => AskedReturn::Unnamed,
         }
-        at = start + w.len();
     }
-    &text[at..]
 }
 
-/// Whether the words forbid sending anywhere ("but do not submit", "without sending it", "leave it unsent"): a
-/// Return could do exactly that, so a request that names one stops before any input (review of 26332ff5).
-fn forbids_sending(text: &str) -> bool {
-    let words: Vec<String> = text.split_whitespace().map(clean_word).collect();
-    let negated = |i: usize| words[..i].iter().any(|w| NOT_WORDS.contains(&w.as_str()) || STRONG_NOT_WORDS.contains(&w.as_str())
-        || matches!(w.as_str(), "nothing" | "no" | "leave" | "keep" | "hold" | "draft"));
-    words.iter().enumerate().any(|(i, w)| w == "unsent" || (SUBMIT_WORDS.contains(&w.as_str()) && negated(i)))
+/// Words that open a clause of their own after "and", "then" or "but".
+const STEP_VERBS: &[&str] = &["type", "write", "enter", "press", "hit", "tap", "push", "click", "select", "choose",
+    "pick", "send", "submit", "return"];
+/// Joiners and courtesy that may open a clause without being part of its step ("and then please press …", "can you
+/// type …").
+const CLAUSE_LEAD: &[&str] = &["and", "then", "but", "&", "so", "also", "finally", "next", "first", "please", "just",
+    "now", "kindly", "ok", "okay", "hey", "can", "could", "would", "will", "you", "pls", "plz"];
+/// Courtesy that may close a typing, key or Return clause. Never read off a click's name: "click Pay Now" is a click
+/// on "Pay Now", never on "Pay" (review of 36583478).
+const CLAUSE_TRAIL: &[&str] = &["please", "now", "thanks", "thank", "you", "for", "me", "once", "only", "too", "right",
+    "away", "pls", "plz"];
+/// Words that make a clause a prohibition, a correction or a condition. Such a clause never names a step, and next
+/// to a Return it makes the whole request unclear ("press Enter, no, cancel that", "but not until I say go").
+const NEG_WORDS: &[&str] = &["not", "no", "never", "without", "avoid", "nor", "dont", "nothing", "none", "cancel",
+    "unsent", "unless", "until", "instead", "wait", "later", "yet", "hold", "draft", "cannot", "skip", "except"];
+/// A clause that starts with one of these is sending or submitting.
+const SEND_WORDS: &[&str] = &["send", "sending", "submit", "submitting"];
+/// Words that name sending anywhere in a prohibition ("but don't send it").
+const SENT_WORDS: &[&str] = &["send", "sends", "sending", "sent", "unsent", "submit", "submits", "submitting",
+    "submitted", "post", "posting", "publish", "publishing", "deliver", "delivering"];
+
+/// The goal's words lowercase, glyphs standing alone and dashes, plus signs and apostrophes folded as `key_tokens`
+/// folds them.
+fn fold_keys(text: &str) -> String {
+    text.chars().flat_map(|c| match c {
+        '⌘' | '⇧' | '⌥' | '⌃' | '↩' | '⏎' | '⌤' | '↵' => vec![' ', c, ' '],
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{FE63}' | '\u{FF0D}' => vec!['-'],
+        '\u{FF0B}' | '\u{FE62}' => vec!['+'],
+        '\u{2018}' | '\u{2019}' => vec!['\''],
+        c => vec![c],
+    }).collect::<String>().to_lowercase()
 }
 
-/// Every Return or Enter in `text` with the modifiers joined right before it, and every modifier word anywhere.
-/// One clear chord only when all Returns name the same one and no modifier word is left over (review of 0a6cd613:
-/// "shift plus return", "return while holding shift", "⇧↩" and "shift+fn+return" all became plain Return).
-pub(super) fn asked_return(text: &str) -> AskedReturn {
-    let tokens = key_tokens(text);
-    let mut chords: Vec<String> = Vec::new();
-    let mut first = None;
-    let mut bound = 0;
-    for (i, t) in tokens.iter().enumerate() {
-        if !matches!(t, Tok::Word(w) if is_return_word(w)) { continue }
-        // Walk back over modifiers and the separators between them.
-        let mut start = i;
-        while start > 0 {
-            match &tokens[start - 1] {
-                Tok::Sep if start >= 2 && matches!(&tokens[start - 2], Tok::Word(w) if modifier(w).is_some()) => start -= 2,
-                Tok::Word(w) if modifier(w).is_some() => start -= 1,
-                _ => break,
+const WORD_TRIM: &[char] = &['.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}', '"', '\'', '“', '”', '«', '»',
+    '`', '\u{FE0F}'];
+
+/// One folded word without surrounding punctuation; punctuation alone stays as it is (a literal key: "press , then
+/// enter").
+fn bare(raw: &str) -> String {
+    let t = raw.trim_matches(WORD_TRIM);
+    if t.is_empty() { raw.to_string() } else { t.to_string() }
+}
+
+/// Whether a word names a Return in any spelling: "enter", "[Enter]", "kp_enter", "(re)enter", "↩".
+fn names_return(w: &str) -> bool {
+    w.chars().any(|c| matches!(c, '↩' | '⏎' | '⌤' | '↵')) || w.split(|c: char| !c.is_alphanumeric()).any(is_return_word)
+}
+
+fn is_neg(w: &str) -> bool {
+    NEG_WORDS.contains(&w) || w.ends_with("n't")
+}
+
+/// Whether a clause starts in `rest`: past joiners and courtesy, a step verb, a key or Return, or a prohibition.
+fn starts_clause(rest: &[String]) -> bool {
+    let Some(w) = rest.iter().find(|w| !CLAUSE_LEAD.contains(&w.as_str())) else { return false };
+    STEP_VERBS.contains(&w.as_str()) || is_neg(w) || w == "do" || modifier(w).is_some() || names_return(w)
+}
+
+/// The goal's clauses: split at every comma or semicolon that ends a word, and at "and", "then" or "but" when a step
+/// or a prohibition follows. "click Save and Stop" stays one clause; "click Pay Now and press Enter" is two.
+fn clauses(text: &str) -> Vec<Vec<String>> {
+    let folded = fold_keys(text);
+    let raw: Vec<&str> = folded.split_whitespace().collect();
+    let words: Vec<String> = raw.iter().map(|r| bare(r)).collect();
+    let mut out: Vec<Vec<String>> = vec![Vec::new()];
+    for (i, w) in words.iter().enumerate() {
+        let joiner = matches!(w.as_str(), "and" | "then" | "but" | "&");
+        let begun = out.last().is_some_and(|c| c.iter().any(|w| !CLAUSE_LEAD.contains(&w.as_str())));
+        if joiner && begun && starts_clause(&words[i..]) {
+            out.push(Vec::new());
+        }
+        out.last_mut().unwrap().push(w.clone());
+        let r = raw[i];
+        if (r.len() > 1 && r.ends_with([',', ';'])) || r == ";" {
+            out.push(Vec::new());
+        }
+    }
+    // Courtesy on its own ("…, please", "…, thanks") is no clause.
+    out.retain(|c| c.iter().any(|w| !CLAUSE_LEAD.contains(&w.as_str()) && !CLAUSE_TRAIL.contains(&w.as_str())));
+    out
+}
+
+/// One clause, read exactly.
+enum Clause {
+    /// A prohibition, correction or condition, and whether it names sending.
+    Neg(bool),
+    Step(Prior),
+    Return(String),
+}
+
+fn handle<'a>(w: &str, handles: &'a HashMap<String, String>) -> Option<&'a String> {
+    (w.len() > 1 && w.starts_with('v') && w[1..].chars().all(|c| c.is_ascii_digit())).then(|| handles.get(w)).flatten()
+}
+
+/// The Return chord these words are and nothing else ("the shift+enter key", "⇧ enter"), or `None`.
+fn return_chord(words: &[String]) -> Option<String> {
+    let mut w = words;
+    if let [first, rest @ ..] = w { if first == "the" { w = rest } }
+    if let [rest @ .., last] = w { if matches!(last.as_str(), "key" | "keys" | "button") { w = rest } }
+    chord(&key_tokens(&w.join(" ")))
+}
+
+/// Every reading of a click's object: the words as said, and the same without "on", "the" or "button" around them.
+/// A click goes only when exactly one control on screen has any of these names, so "click On Hold" never lands on
+/// "Hold" while "On Hold" is there too (review of 36583478). A quoted name is the quote's words only.
+fn click_names(rest: &[String], handles: &HashMap<String, String>) -> Option<Vec<Vec<String>>> {
+    let syntax = |w: &str| matches!(w, "on" | "the" | "button");
+    if let Some(lit) = rest.iter().find_map(|w| handle(w, handles)) {
+        let quoted = rest.iter().filter(|w| handle(w, handles).is_some()).count() == 1
+            && rest.iter().all(|w| handle(w, handles).is_some() || syntax(w));
+        let words = label_words(lit);
+        return (quoted && !words.is_empty()).then(|| vec![words]);
+    }
+    let words: Vec<String> = rest.iter().flat_map(|w| label_words(w)).collect();
+    let mut names: Vec<Vec<String>> = Vec::new();
+    for on in [false, true] {
+        for the in [false, true] {
+            for button in [false, true] {
+                let mut w: &[String] = &words;
+                if on { match w { [f, r @ ..] if f == "on" => w = r, _ => continue } }
+                if the { match w { [f, r @ ..] if f == "the" => w = r, _ => continue } }
+                if button { match w { [r @ .., l] if l == "button" => w = r, _ => continue } }
+                if !w.is_empty() && !names.iter().any(|n| n == w) {
+                    names.push(w.to_vec());
+                }
             }
         }
-        // Up to four words before it: "don't press the enter key", "without pressing return".
-        let before: Vec<&str> = tokens[start.saturating_sub(4)..start].iter()
-            .filter_map(|t| match t { Tok::Word(w) => Some(w.as_str()), Tok::Sep => None }).collect();
-        if before.iter().any(|w| NOT_WORDS.contains(w)) || before.windows(2).any(|p| p == ["do", "not"]) {
-            return AskedReturn::Forbidden;
-        }
-        // A plain prohibition anywhere earlier in the same step, however long ("do not under any circumstances
-        // press enter", review of d2d1d6ff). Typed text is a handle by now, so its words never count; only "then"
-        // starts a new step.
-        let clause = tokens[..start].iter().rev()
-            .filter_map(|t| match t { Tok::Word(w) => Some(w.as_str()), Tok::Sep => None })
-            .take_while(|w| *w != "then");
-        if clause.into_iter().any(|w| STRONG_NOT_WORDS.contains(&w)) {
-            return AskedReturn::Forbidden;
-        }
-        let Some(c) = chord(&tokens[start..=i]) else { return AskedReturn::Unclear };
-        bound += c.matches('+').count();
-        first.get_or_insert(start);
-        chords.push(c);
     }
-    let Some(chord) = chords.first() else {
-        // A Return the tokens don't show as one ("(re)enter", "↩︎"): never treated as unnamed (review of 3e875f5f).
-        let hidden = tokens.iter().any(|t| matches!(t, Tok::Word(w)
-            if w.split(|c: char| !c.is_alphanumeric()).any(is_return_word) || w.chars().any(|c| matches!(c, '↩' | '⏎' | '⌤'))));
-        return if hidden { AskedReturn::Unclear } else { AskedReturn::Unnamed };
-    };
-    // Modifier words anywhere, "shift-click" included: any not part of a chord makes the ask unclear.
-    let mentioned = modifier_mentions(text);
-    if chords.iter().any(|c| c != chord) || mentioned != bound {
-        return AskedReturn::Unclear;
-    }
-    let after = tokens[..first.unwrap_or(0)].iter().any(|t| match t {
-        Tok::Word(w) => !LEAD_WORDS.contains(&w.as_str()),
-        Tok::Sep => true,
-    });
-    if after { AskedReturn::After(chord.clone()) } else { AskedReturn::Chord(chord.clone()) }
+    (!names.is_empty()).then_some(names)
 }
 
-/// `asked_return` on a goal whose quoted pieces are handles: a quoted key combination stays a key, so
-/// press “Shift+Enter” binds ⇧Return (review of d2d1d6ff: it became "press v1" and let a plain Return through).
-/// Only a piece that is one whole Return chord is put back, and only right after a press word or when it holds a
-/// modifier; any other quoted text stays opaque, so typed words never name or forbid a key.
-pub(super) fn asked_return_in(text: &str, handles: &HashMap<String, String>) -> AskedReturn {
-    asked_return(&keys_unquoted(strip_intro(text), handles))
+fn read_clause(words: &[String], handles: &HashMap<String, String>) -> Option<Clause> {
+    if words.iter().any(|w| is_neg(w)) || words.windows(2).any(|p| p[0] == "do" && p[1] == "not") {
+        return Some(Clause::Neg(words.iter().any(|w| SENT_WORDS.contains(&w.as_str()))));
+    }
+    let mut w = words;
+    while let [first, rest @ ..] = w {
+        if !CLAUSE_LEAD.contains(&first.as_str()) { break }
+        w = rest;
+    }
+    let (verb, rest) = w.split_first()?;
+    if matches!(verb.as_str(), "click" | "select" | "choose" | "pick") {
+        return click_names(rest, handles).map(|names| Clause::Step(Prior::Click(names)));
+    }
+    let mut w = w;
+    while let [rest @ .., last] = w {
+        if !CLAUSE_TRAIL.contains(&last.as_str()) || rest.is_empty() { break }
+        w = rest;
+    }
+    let (verb, rest) = w.split_first()?;
+    match (verb.as_str(), rest) {
+        ("type" | "write" | "enter", [h]) if handle(h, handles).is_some() => Some(Clause::Step(Prior::Typed(h.clone()))),
+        ("send" | "submit", [] | [_]) if rest.iter().all(|r| matches!(r.as_str(), "it" | "this" | "that" | "message")) =>
+            Some(Clause::Return("return".into())),
+        ("send" | "submit", [the, message]) if the == "the" && message == "message" => Some(Clause::Return("return".into())),
+        ("press" | "hit" | "tap" | "push", _) => match return_chord(rest) {
+            Some(c) => Some(Clause::Return(c)),
+            None => spoken_key(rest).filter(|k| submits(k).is_none()).map(|k| Clause::Step(Prior::Key(k))),
+        },
+        _ => return_chord(w).map(Clause::Return),
+    }
+}
+
+/// `Request` for a goal's words, handles in place: typed text is a handle, so its words never name or forbid a key.
+pub(super) fn read_request(text: &str, handles: &HashMap<String, String>) -> Request {
+    let text = keys_unquoted(text, handles);
+    let parts = clauses(&text);
+    let lead = |c: &[String]| c.iter().find(|w| !CLAUSE_LEAD.contains(&w.as_str())).cloned().unwrap_or_default();
+    let read: Vec<Option<Clause>> = parts.iter().map(|c| read_clause(c, handles)).collect();
+    let sends = parts.iter().flatten().any(|w| names_return(w))
+        || parts.iter().any(|c| SEND_WORDS.contains(&lead(c).as_str()))
+        || read.iter().any(|c| matches!(c, Some(Clause::Neg(true))));
+    if !sends {
+        return Request::Free;
+    }
+    let mut steps: Vec<Clause> = Vec::new();
+    let mut negative = false;
+    for c in read {
+        match c {
+            None => return Request::Unclear,
+            Some(Clause::Neg(_)) => negative = true,
+            Some(c) => steps.push(c),
+        }
+    }
+    let returns: Vec<usize> = steps.iter().enumerate().filter(|(_, c)| matches!(c, Clause::Return(_))).map(|(i, _)| i).collect();
+    let step = |c: &Clause| match c { Clause::Step(p) => Some(p.clone()), _ => None };
+    match (returns.as_slice(), negative) {
+        ([], true) => Request::Draft,
+        // Nothing sends after all: the words only name a control ("click Send", "click Return Policy").
+        ([], false) => Request::Free,
+        ([r], false) if *r <= 1 && steps.len() - r <= 2 => {
+            let Clause::Return(chord) = &steps[*r] else { return Request::Unclear };
+            Request::Plan { prior: (*r == 1).then(|| step(&steps[0])).flatten(), chord: chord.clone(), tail: steps.get(r + 1).and_then(step) }
+        }
+        _ => Request::Unclear,
+    }
 }
 
 /// `text` with each quoted piece that is one whole Return chord put back in place of its handle (see
@@ -639,8 +705,9 @@ pub(super) enum Prior {
     Typed(String),
     /// Pressing exactly this key combo, in the shared grammar.
     Key(String),
-    /// Clicking the one control on screen whose name is exactly these words, no more and no fewer.
-    Click(Vec<String>),
+    /// Clicking the one control on screen whose name is exactly one of these readings of the words, no more and no
+    /// fewer, with no other control named by any of them.
+    Click(Vec<Vec<String>>),
 }
 
 /// What was last delivered in this goal, for `Prior` to be checked against.
@@ -649,64 +716,56 @@ pub(super) enum Done {
     /// Typed this text at the cursor: an untargeted `type_text`, never a replacement or a box the model picked.
     Typed(String),
     Key(String),
-    /// Clicked a listed control: its name's words, and whether it was the only one on screen with that name.
-    Click(Option<(Vec<String>, bool)>),
+    /// Clicked a listed control: its name's words, and the names of every control listed on screen then.
+    Click(Option<(Vec<String>, Vec<Vec<String>>)>),
     /// Something that may have gone in but wasn't verified (not checked, no visible change, uncertain): never proof
     /// for a Return, Continue included (review of f2fa1fd7).
     Unverified,
     Other,
 }
 
-/// What a click on `target` proves: its name's words, and whether no other listed control shares them.
-fn clicked(o: &Observation, target: &str) -> Option<(Vec<String>, bool)> {
+/// What a click on `target` proves: its name's words, and every listed control's name.
+fn clicked(o: &Observation, target: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {
     let have = label_words(&find_element(o, target)?.label);
     if have.is_empty() { return None }
-    let unique = o.elements.iter().filter(|e| label_words(&e.label) == have).count() == 1;
-    Some((have, unique))
+    Some((have, o.elements.iter().map(|e| label_words(&e.label)).collect()))
 }
 
-/// Before anything is sent: a step that stands where the step before a named Return goes, but isn't exactly it, is
-/// refused rather than done (review of f2fa1fd7). After "type “hello” and press Enter" the text goes in at the cursor
-/// only, never as a replacement or into a box the model picked; after "click Blue and press enter" a click on
-/// "Blue adapter", or on one of two "Blue" buttons, never goes. Other steps on the way are the model's to plan.
-///
-/// When the request is nothing but that step and its Return (`direct`), nothing else goes before the step: only the
-/// step itself, or a scroll to bring a named control into view (review of 41693d25: "press - then Enter" pressed Tab
-/// first). In a longer request ("open Notes, type “hi” and press enter") the steps on the way are the model's to plan.
-/// `return_gate` judges everything once the step is done.
-pub(super) fn prior_mismatch(prior: &Prior, direct: bool, verb: &Verb, o: &Observation) -> Option<&'static str> {
-    if direct && is_effect(verb) {
-        let exact = match (prior, verb) {
-            // The Return itself: `return_gate` and the Return checks decide it.
-            (_, Verb::PressKey { keys }) if submits(keys).is_some() => true,
-            (Prior::Click(_), Verb::Scroll { .. }) => true,
-            _ => is_step(prior, verb, o),
-        };
-        return (!exact).then_some(match (prior, verb) {
-            (Prior::Typed(_), Verb::ReplaceField { .. } | Verb::TypeText { .. } | Verb::TypeTextAt { .. }) => "edit_mismatch",
-            (Prior::Click(_), Verb::Click { .. }) => "click_mismatch",
-            _ => "step_mismatch",
-        });
+/// Whether a control named `have` is the one the words mean: its name is one of their readings, and no other
+/// control on screen is named by any of them.
+fn names_one(names: &[Vec<String>], have: &[String], screen: &[Vec<String>]) -> bool {
+    names.iter().any(|n| n == have) && screen.iter().filter(|l| names.contains(l)).count() == 1
+}
+
+/// Before anything is sent: only the step the words name before a Return goes before it, and only exactly that step
+/// (reviews of f2fa1fd7, 41693d25 and 36583478). After "type “hello” and press Enter" the text goes in at the cursor
+/// only, never as a replacement or into a box the model picked; after "click Blue and press enter" a click on "Blue
+/// adapter", or on one of two "Blue" buttons, never goes; nothing else goes first, except a scroll to bring a named
+/// control into view. The Return itself is judged where Return is handled; `return_gate` judges everything once the
+/// step is done.
+pub(super) fn prior_mismatch(prior: &Prior, verb: &Verb, o: &Observation) -> Option<&'static str> {
+    if !is_effect(verb) {
+        return None;
     }
-    match (prior, verb) {
-        (Prior::Typed(_), Verb::ReplaceField { .. } | Verb::TypeText { target: Some(_), .. } | Verb::TypeTextAt { .. }) =>
-            Some("edit_mismatch"),
-        (Prior::Click(words), Verb::Click { target }) => {
-            let (have, unique) = clicked(o, target)?;
-            let looks = words.iter().all(|w| have.contains(w));
-            (looks && !(unique && have == *words)).then_some("click_mismatch")
-        }
-        _ => None,
-    }
+    let exact = match (prior, verb) {
+        (_, Verb::PressKey { keys }) if submits(keys).is_some() => true,
+        (Prior::Click(_), Verb::Scroll { .. }) => true,
+        _ => is_step(prior, verb, o),
+    };
+    (!exact).then_some(match (prior, verb) {
+        (Prior::Typed(_), Verb::ReplaceField { .. } | Verb::TypeText { .. } | Verb::TypeTextAt { .. }) => "edit_mismatch",
+        (Prior::Click(_), Verb::Click { .. }) => "click_mismatch",
+        _ => "step_mismatch",
+    })
 }
 
 /// Whether `verb` is exactly the step the words name: the text at the cursor, the key combo, or a click on the one
-/// control whose name is exactly the words said.
+/// control the words name.
 pub(super) fn is_step(step: &Prior, verb: &Verb, o: &Observation) -> bool {
     match (step, verb) {
         (Prior::Typed(h), Verb::TypeText { target: None, value }) => value == h,
         (Prior::Key(k), Verb::PressKey { keys }) => keys == k,
-        (Prior::Click(words), Verb::Click { target }) => clicked(o, target).is_some_and(|(have, unique)| unique && have == *words),
+        (Prior::Click(names), Verb::Click { target }) => clicked(o, target).is_some_and(|(have, screen)| names_one(names, &have, &screen)),
         _ => false,
     }
 }
@@ -784,7 +843,7 @@ pub(super) fn return_gate(want: &str, st: &ReturnState, tail: &Tail, verb: &Verb
         .then(|| ("prior_unverified", format!("I couldn't confirm the step before {key} went in, so I didn't do anything more")))
 }
 
-/// A control name's words, lowercase, as `prior_step` reads the person's words.
+/// A control name's words, lowercase, as `read_request` reads the person's words.
 pub(super) fn label_words(label: &str) -> Vec<String> {
     label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
@@ -796,178 +855,19 @@ impl Prior {
             (Prior::Key(k), Some(Done::Key(d))) => k == d,
             // Exactly the named control and the only one with that name (review of f2fa1fd7: "click Blue" accepted
             // "Blue adapter", and could accept "Delete Blue").
-            (Prior::Click(words), Some(Done::Click(Some((have, unique))))) => *unique && have == words,
+            (Prior::Click(names), Some(Done::Click(Some((have, screen))))) => names_one(names, have, screen),
             _ => false,
         }
     }
 }
 
-/// The step right before the first Return in `text` (handles still in place), or `None` when it isn't one of the
-/// forms `Prior` knows.
-#[cfg(test)]
-pub(super) fn prior_step(text: &str, handles: &HashMap<String, String>) -> Option<Prior> {
-    prior_clause(text, handles).map(|(p, _)| p)
-}
-
-/// What the words ask for after the first Return they name.
+/// What the words ask for after the Return they name.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Tail {
-    /// Nothing: the Return is the request's last step ("press enter", "press enter only", "…and stop", "…but don't
-    /// click anything").
+    /// Nothing: the Return is the request's last step.
     Ends,
     /// Exactly this one step, then nothing ("press enter then press tab").
     Next(Prior),
-    /// Something the Host can't bind to one step: nothing goes at all (review of 7f4ac432: "press Enter once" and
-    /// "…and stop" let Backspace or Tab follow the Return).
-    Unclear,
-}
-
-/// Words after a Return, or around the one step after it, that ask for nothing more.
-const END_WORDS: &[&str] = &["please", "now", "key", "button", "thanks", "thank", "you", "too", "again", "for", "me",
-    "once", "only", "just", "right", "away", "and", "then", "stop", "that's", "that", "all", "it", "there", "finally",
-    "also", "so", "after", "afterwards", "ok", "okay"];
-/// Words that may trail the one step after a Return without changing it.
-const STEP_TRAIL: &[&str] = &["please", "now", "thanks", "too", "for", "me", "once", "only", "just", "right", "away"];
-/// Words that open a prohibition after the Return: it asks for nothing more.
-const TAIL_NOT_WORDS: &[&str] = &["don't", "dont", "not", "never", "without", "avoid", "no", "nothing", "do"];
-
-/// `Tail` of the first Return in `text`, handles still in place.
-pub(super) fn return_tail(text: &str, handles: &HashMap<String, String>) -> Tail {
-    let text = keys_unquoted(strip_intro(text), handles);
-    if forbids_sending(&text) {
-        return Tail::Unclear;
-    }
-    let raw: Vec<&str> = text.split_whitespace().collect();
-    let Some(r) = raw.iter().position(|w| names_return(w)) else { return Tail::Ends };
-    let raw = &raw[r + 1..];
-    let words: Vec<String> = raw.iter().map(|w| clean_word(w)).filter(|w| !w.is_empty()).collect();
-    if words.iter().all(|w| END_WORDS.contains(&w.as_str())) {
-        return Tail::Ends;
-    }
-    // "…but don't click anything", "…and nothing else": nothing more, unless another step follows the prohibition.
-    if let Some(n) = words.iter().position(|w| TAIL_NOT_WORDS.contains(&w.as_str()) || STRONG_NOT_WORDS.contains(&w.as_str())) {
-        let before = words[..n].iter().all(|w| w == "but" || END_WORDS.contains(&w.as_str()));
-        let after = words[n + 1..].iter().any(|w| matches!(w.as_str(), "then" | "and" | "after" | "afterwards"));
-        return if before && !after { Tail::Ends } else { Tail::Unclear };
-    }
-    if raw.iter().any(|w| names_return(w)) {
-        return Tail::Unclear;
-    }
-    // One step, led by "and"/"then", then nothing but courtesy.
-    let mut i = 0;
-    while i < raw.len() && matches!(clean_word(raw[i]).as_str(), "and" | "then" | "also" | "after" | "that" | "finally" | "next" | "") {
-        i += 1;
-    }
-    // A click's object runs to the end: "click Save and Stop" is one name, never "Save" (review of 26332ff5).
-    let clicks = raw.get(i).is_some_and(|w| matches!(clean_word(w).as_str(), "click" | "select" | "choose" | "pick"));
-    let mut end = i;
-    while end < raw.len() {
-        let w = clean_word(raw[end]);
-        if !clicks && end > i && matches!(w.as_str(), "and" | "then" | "&") { break }
-        end += 1;
-        if !clicks && raw[end - 1].ends_with([',', ';']) { break }
-    }
-    let mut clause: Vec<String> = raw[i..end].iter().map(|w| clean_word(w)).collect();
-    // A click's object is the control's whole name: "click Delete for Me" never becomes a click on "Delete"
-    // (review of 26332ff5). Courtesy is dropped only after typing or a key.
-    let click = clause.first().is_some_and(|w| matches!(w.as_str(), "click" | "select" | "choose" | "pick"));
-    while !click && clause.last().is_some_and(|w| STEP_TRAIL.contains(&w.as_str())) {
-        clause.pop();
-    }
-    let rest_ends = raw[end..].iter().map(|w| clean_word(w)).all(|w| w.is_empty() || END_WORDS.contains(&w.as_str()));
-    match step_of(clause) {
-        Some(step) if rest_ends => Tail::Next(step),
-        _ => Tail::Unclear,
-    }
-}
-
-/// Whether nothing follows the first Return the words name.
-#[cfg(test)]
-pub(super) fn return_ends(text: &str, handles: &HashMap<String, String>) -> bool {
-    return_tail(text, handles) == Tail::Ends
-}
-
-fn clean_word(w: &str) -> String {
-    let lower = w.to_lowercase();
-    let t = lower.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '(' | ')' | '"' | '“' | '”' | '\''));
-    if t.is_empty() { lower } else { t.to_string() }
-}
-
-fn names_return(w: &str) -> bool {
-    let w = clean_word(w);
-    w.chars().any(|c| matches!(c, '↩' | '⏎' | '⌤')) || w.split(['+', '-']).any(is_return_word)
-}
-
-/// `prior_step`, and whether the request is nothing but that step and its Return ("type “hi” and press enter",
-/// "press - then enter, please"): nothing before the step, nothing but courtesy after the Return.
-pub(super) fn prior_clause(text: &str, handles: &HashMap<String, String>) -> Option<(Prior, bool)> {
-    let text = keys_unquoted(strip_intro(text), handles);
-    let raw: Vec<&str> = text.split_whitespace().collect();
-    let clean = |w: &str| -> String {
-        let lower = w.to_lowercase();
-        let t = lower.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '(' | ')' | '"' | '“' | '”' | '\''));
-        if t.is_empty() { lower } else { t.to_string() }
-    };
-    let names_return = |w: &str| {
-        let w = clean(w);
-        w.chars().any(|c| matches!(c, '↩' | '⏎' | '⌤')) || w.split(['+', '-']).any(is_return_word)
-    };
-    let r = raw.iter().position(|w| names_return(w))?;
-    let mut j = r;
-    // Modifiers joined to the Return ("shift + enter"): a separator only between modifier words.
-    while j > 0 {
-        let w = clean(raw[j - 1]);
-        let joined = w.split(['+', '-']).all(|p| p.is_empty() || modifier(p).is_some()) && w != "-" && w != "+";
-        let sep = matches!(w.as_str(), "+" | "-" | "plus") && j >= 2 && modifier(&clean(raw[j - 2])).is_some();
-        if joined || sep { j -= 1 } else { break }
-    }
-    while j > 0 && LEAD_WORDS.contains(&clean(raw[j - 1]).as_str()) {
-        j -= 1;
-    }
-    let end = j;
-    let mut k = end;
-    while k > 0 {
-        let w = raw[k - 1];
-        if matches!(clean(w).as_str(), "and" | "then" | "&") || (k < end && w.ends_with([',', ';'])) {
-            break;
-        }
-        k -= 1;
-    }
-    let clause: Vec<String> = raw[k..end].iter().map(|w| clean(w)).collect();
-    // The first step is judged on its own, whatever follows the Return (review of 7f4ac432: "press minus then Enter
-    // for me" pressed Tab first).
-    // Only a step of its own before it makes the request longer; a comma or stray words never do (review of
-    // 26332ff5: "please, press minus then Enter" let Backspace go first).
-    let direct = !raw[..k].iter().any(|w| ACTION_WORDS.contains(&clean(w).as_str()));
-    Some((step_of(clause)?, direct))
-}
-
-/// One step in the person's words: typing a quoted text (its handle), pressing a key, or clicking a named control.
-pub(super) fn step_of(mut clause: Vec<String>) -> Option<Prior> {
-    while clause.first().is_some_and(|w| matches!(w.as_str(), "please" | "just" | "first" | "now" | "so" | "also")) {
-        clause.remove(0);
-    }
-    let (verb, rest) = clause.split_first()?;
-    match verb.as_str() {
-        "type" | "write" | "enter" => match rest {
-            [h] if h.len() > 1 && h.starts_with('v') && h[1..].chars().all(|c| c.is_ascii_digit()) => Some(Prior::Typed(h.clone())),
-            _ => None,
-        },
-        "press" | "hit" | "tap" | "push" => spoken_key(rest).map(Prior::Key),
-        "click" | "select" | "choose" | "pick" => {
-            // Only syntax around the name is dropped ("on the … button"): "Turn On" stays "Turn On" (review of
-            // 26332ff5).
-            let mut rest = rest;
-            if let [first, more @ ..] = rest { if first == "on" { rest = more } }
-            if let [first, more @ ..] = rest { if first == "the" { rest = more } }
-            if let [more @ .., last] = rest { if last == "button" && !more.is_empty() { rest = more } }
-            let words: Vec<String> = rest.iter()
-                .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>())
-                .collect();
-            (!words.is_empty()).then_some(Prior::Click(words))
-        }
-        _ => None,
-    }
 }
 
 /// "minus", "-", "cmd + a", "shift+tab", "the escape key" as one combo in the shared grammar, or `None`.
@@ -1034,7 +934,7 @@ enum Tok {
 fn key_tokens(text: &str) -> Vec<Tok> {
     const TRIM: &[char] = &['.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}', '"', '\'', '“', '”', '«', '»', '`', '\u{FE0F}'];
     let spaced: String = text.chars().flat_map(|c| match c {
-        '⌘' | '⇧' | '⌥' | '⌃' | '↩' | '⏎' | '⌤' => vec![' ', c, ' '],
+        '⌘' | '⇧' | '⌥' | '⌃' | '↩' | '⏎' | '⌤' | '↵' => vec![' ', c, ' '],
         '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{FE63}' | '\u{FF0D}' => vec!['-'],
         '\u{FF0B}' | '\u{FE62}' => vec!['+'],
         '\u{2018}' | '\u{2019}' => vec!['\''],
@@ -1064,16 +964,8 @@ fn key_tokens(text: &str) -> Vec<Tok> {
     out
 }
 
-/// Modifier words in `text`, counting each part of "shift-click" or "cmd+k" too.
-fn modifier_mentions(text: &str) -> usize {
-    key_tokens(text).iter().map(|t| match t {
-        Tok::Word(w) => w.split(['+', '-']).filter(|p| modifier(p).is_some()).count(),
-        Tok::Sep => 0,
-    }).sum()
-}
-
 fn is_return_word(w: &str) -> bool {
-    matches!(w, "return" | "enter" | "↩" | "⏎" | "⌤")
+    matches!(w, "return" | "enter" | "↩" | "⏎" | "⌤" | "↵")
 }
 
 /// Exactly one chord: modifiers, each once, joined by separators or spaces, ending in Return or Enter.
@@ -1352,42 +1244,48 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
-        // The Return the person's own words name binds any Return the model proposes for this goal, with or
-        // without a named edit (review of 0a6cd613: "press shift+return" at the cursor became plain Return).
-        let asked_key = asked_return_in(&goal_text, &handles);
-        // The one step a Return named after another must follow, from the goal's words (`None`: no Return at all).
-        let (prior, direct) = match prior_clause(&goal_text, &handles) {
-            Some((p, d)) => (Some(p), d),
-            None => (None, false),
+        // The request read whole (review of 36583478): once it mentions a Return, Enter, sending or submitting, the
+        // steps its words name are the only acts allowed, and anything the Host can't read exactly stops it before
+        // any input. A named edit is its own checked replacement; its next step is read below.
+        let request = if field.is_some() { Request::Free } else { read_request(&goal_text, &handles) };
+        match request {
+            Request::Unclear => {
+                run.deps.activity.log("notice", json!({"code":"request_unclear"}));
+                return run.end(gen, "steer", "request_unclear",
+                    "I couldn't tell exactly what to do around Return, so I didn't do anything. Ask for one step and Return, like type “hi” and press enter");
+            }
+            Request::Draft => {
+                run.deps.activity.log("notice", json!({"code":"submit_forbidden"}));
+                return run.end(gen, "steer", "submit_forbidden",
+                    "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message");
+            }
+            Request::Free | Request::Plan { .. } => {}
+        }
+        let asked_key = request.asked();
+        let (prior, tail) = match &request {
+            Request::Plan { prior, tail, .. } => (prior.clone(), tail.clone().map_or(Tail::Ends, Tail::Next)),
+            _ => (None, Tail::Ends),
         };
-        // What the words ask for after the Return they name. Anything the Host can't bind to one step stops the
-        // request before any input (review of 7f4ac432).
-        let named_return = matches!(asked_key, AskedReturn::Chord(_) | AskedReturn::After(_));
-        let tail = if named_return { return_tail(&goal_text, &handles) } else { Tail::Ends };
-        if tail == Tail::Unclear {
-            run.deps.activity.log("notice", json!({"code":"tail_unclear"}));
-            return run.end(gen, "steer", "tail_unclear",
-                "I couldn't tell exactly what you want after Return, so I didn't do anything. Ask for one step after it, like press enter then press tab");
-        }
-        // A Return named after a step the Host can't read ("open Notes and press enter", "can you … and press
-        // enter" before courtesy was read past) never goes, so nothing goes before it either (review of 26332ff5).
-        if matches!(asked_key, AskedReturn::After(_)) && prior.is_none() {
-            run.deps.activity.log("notice", json!({"code":"submit_unsupported"}));
-            return run.end(gen, "steer", "submit_unsupported",
-                "I can't tell which step Return comes after, so I didn't do anything. Ask for one step before it, like type “hi” and press enter");
-        }
-        // After a named edit, a next step that names a Return or sending is one clear Return or nothing at all, decided
-        // before the box is touched (review of 26332ff5: "…into Note and press enter twice" replaced the text first).
+        let named_return = matches!(request, Request::Plan { .. });
+        // After a named edit, a next step that sends is one clear Return, or one step and then the Return; decided
+        // before the box is touched (reviews of 26332ff5 and 36583478: "…and press [Enter] twice" or "…and send it
+        // only after I confirm" replaced the text first). A prohibition or condition there stops it too: the box is
+        // never changed for a request the Host can't finish as said.
+        let mut host_return = None;
         if let Some(t) = then.as_deref() {
-            // Clear: one Return on its own ("and press enter"), or one step and then the Return that ends it ("and
-            // press - then enter"). A step after the Return can't go after the Host's own Return into the box.
-            let names = t.split_whitespace().any(names_return) && asked_return_in(t, &handles) != AskedReturn::Forbidden;
-            let clear = submit_combo(t).is_some()
-                || (prior_clause(t, &handles).is_some() && return_tail(t, &handles) == Tail::Ends);
-            if names && (!clear || forbids_sending(t)) {
-                run.deps.activity.log("notice", json!({"code":"tail_unclear"}));
-                return run.end(gen, "steer", "tail_unclear",
-                    "I couldn't tell exactly what you want after typing, so I didn't do anything. Ask for one step after it, like type “hi” into Message and press enter");
+            match read_request(t, &handles) {
+                Request::Unclear | Request::Plan { tail: Some(_), .. } => {
+                    run.deps.activity.log("notice", json!({"code":"tail_unclear"}));
+                    return run.end(gen, "steer", "tail_unclear",
+                        "I couldn't tell exactly what you want after typing, so I didn't do anything. Ask for one step after it, like type “hi” into Message and press enter");
+                }
+                Request::Draft => {
+                    run.deps.activity.log("notice", json!({"code":"submit_forbidden"}));
+                    return run.end(gen, "steer", "submit_forbidden",
+                        "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message");
+                }
+                Request::Plan { prior: None, chord, tail: None } => host_return = Some(chord),
+                Request::Plan { .. } | Request::Free => {}
             }
         }
         // The Return the words name is the request's last step: once it goes, the request is over.
@@ -1553,7 +1451,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // The step before the Return is judged only until the Return went; after it, `return_gate` binds the one
         // step named after it.
         if let (AskedReturn::After(_), Some(p), false) = (&asked_key, &prior, return_state.return_spent) {
-            if let Some(code) = prior_mismatch(p, direct, &proposal.verb, &observation) {
+            if let Some(code) = prior_mismatch(p, &proposal.verb, &observation) {
                 run.deps.activity.log("notice", json!({"code":code}));
                 let say = match code {
                     "edit_mismatch" => "I'd have typed somewhere other than the cursor, so I didn't. Say which box, like type “hi” into Message",
@@ -1675,23 +1573,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     // Words that name a Return bind it: the model's answer can't turn "shift+return" (a new line in
                     // many chats) into a plain Return that sends, Autopilot included. Words that name one unclearly
                     // allow none (review of 0a6cd613).
-                    match &asked_key {
-                        AskedReturn::Forbidden => {
-                            run.deps.activity.log("notice", json!({"code":"submit_forbidden"}));
-                            let say = format!("{typed}you said not to press Return, so I didn't");
-                            return run.end(gen, "steer", "submit_forbidden", &capitalized(&say));
-                        }
-                        AskedReturn::Chord(want) | AskedReturn::After(want) if *want != combo => {
+                    if let AskedReturn::Chord(want) | AskedReturn::After(want) = &asked_key {
+                        if *want != combo {
                             run.deps.activity.log("notice", json!({"code":"submit_key_mismatch"}));
                             let say = format!("{typed}that wasn't the key you asked for, so I didn't press it");
                             return run.end(gen, "steer", "submit_key_mismatch", &capitalized(&say));
                         }
-                        AskedReturn::Unclear => {
-                            run.deps.activity.log("notice", json!({"code":"submit_key_unclear"}));
-                            let say = format!("{typed}I couldn't tell which Return you meant. Say it like shift+return");
-                            return run.end(gen, "steer", "submit_key_unclear", &capitalized(&say));
-                        }
-                        _ => {}
                     }
                     // A Return the person named goes once per goal, whatever came of it: a second proposal, or one
                     // after Continue, is refused before anything is sent (review of 3e875f5f). One named after another
@@ -1891,8 +1778,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     }
                 }
                 // "…and press enter": sent by the Host, never planned.
-                if let Some(combo) = then.as_deref().and_then(submit_combo) {
-                    return submit(run, gen, &combo).await;
+                if let Some(combo) = host_return.as_deref() {
+                    return submit(run, gen, combo).await;
                 }
                 // Anything else is a goal of its own, in the person's words, planned from a fresh look.
                 let Some(next) = then.as_deref().and_then(Goal::parse) else {
@@ -2570,11 +2457,12 @@ mod tests {
 
     #[test]
     fn only_a_bare_return_enter_send_or_submit_is_the_hosts_own_submit() {
+        let own = |t: &str| read_request(t, &HashMap::new()) == Request::Plan { prior: None, chord: "return".into(), tail: None };
         for yes in ["press enter", "hit return", "press the Enter key", "press Return!", "hit enter.", "send it", "submit"] {
-            assert!(submit_key(yes), "{yes}");
+            assert!(own(yes), "{yes}");
         }
         for no in ["press enter twice", "press tab", "click send", "press cmd+tab", "send it to Bob"] {
-            assert!(!submit_key(no), "{no}");
+            assert!(!own(no), "{no}");
         }
     }
 

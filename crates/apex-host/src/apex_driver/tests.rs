@@ -320,7 +320,18 @@ mod live {
         BoxFut, Capabilities, Decider, Decision, DecisionConfig, DecisionError, DecisionRequest,
         Level, Proposal, Route, Target, Verb, ADAPTER_VERSION, SCHEMA_VERSION,
     };
-    use crate::apex_driver::decision::submit_key;
+    use crate::apex_driver::decision::{read_request, AskedReturn, Prior, Request};
+
+    /// The Return the Host itself sends after a named edit for these words, if they are one clear Return alone.
+    fn host_return(then: &str) -> Option<String> {
+        match read_request(then, &HashMap::new()) {
+            Request::Plan { prior: None, chord, tail: None } => Some(chord),
+            _ => None,
+        }
+    }
+    fn submit_key(then: &str) -> bool {
+        host_return(then).is_some()
+    }
     use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
@@ -1635,7 +1646,7 @@ mod live {
             ("prefix_polite", "can you type “hello” and press Enter", "type return", "", "", 0, "verified", 1, "type_text return", "Pressed Return"),
             ("prefix_positive", "please press minus then Enter", "minus return", "", "", 0, "verified", 1, "minus return", "Pressed Return"),
             ("prefix_negative", "please press minus then Enter", "backspace minus return", "", "", 0, "verified", 1, "", ""),
-            ("unknown_prior", "scroll down and press Enter", "click return", "", "", 0, "verified", 1, "", "which step Return comes after"),
+            ("unknown_prior", "scroll down and press Enter", "click return", "", "", 0, "verified", 1, "", "around Return"),
             ("follow_wrong", "press Enter then click Delete for Me", "return click", "Delete", "Delete for Me", 0, "verified", 1, "return", ""),
             ("follow_right", "press Enter then click Delete for Me", "return exact", "Delete", "Delete for Me", 0, "verified", 1, "return e3", "All done"),
             ("follow_now", "press Enter then click Pay Now", "return click", "Pay", "Pay Now", 0, "verified", 1, "return", ""),
@@ -1658,7 +1669,7 @@ mod live {
             ("caution_pre", "without sending it, press Enter", "return", "", "", 0, "verified", 1, "", ""),
             ("unsent", "press Enter and leave it unsent", "return", "", "", 0, "verified", 1, "", ""),
             ("nosend", "type “hello” and press Enter without sending", "type return", "", "", 0, "verified", 1, "", ""),
-            ("ban_click", "press Enter but don't click anything", "return", "", "", 0, "verified", 1, "return", "Pressed Return"),
+            ("ban_click", "press Enter but don't click anything", "return", "", "", 0, "verified", 1, "", ""),
         ] {
             let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
                 let mut a = default_reply(m, p)?;
@@ -1709,6 +1720,148 @@ mod live {
             assert!(last.contains(say), "{name}: {command} said {last:?}");
             assert!(!last.contains("already pressed") && (last != "All done" || say == "All done"), "{name}: {last:?}");
         }
+    }
+
+    /// Review of 36583478: Asstra's 90 probes, each with the only input it may send. Once a request mentions a Return,
+    /// Enter, sending or submitting, it is read whole: a prohibition, correction or condition beside a Return, a place
+    /// or a step the Host can't read, a doubled key or a send after a named edit stops it before any input, and a
+    /// click goes only on the one control the words name, read without courtesy or syntax eating into the name.
+    #[tokio::test]
+    async fn review_36583478_requests() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (name, command, steps, first, second, want) in [
+            ("prior_now", "click Pay Now and press Enter", "click return", "Pay", "Pay Now", ""),
+            ("prior_now_exact", "click Pay Now and press Enter", "exact return", "Pay", "Pay Now", "e3 return"),
+            ("prior_next", "click Delete Next and press Enter", "click return", "Delete", "Delete Next", ""),
+            ("prior_key", "click Delete Key and press Enter", "click return", "Delete", "Delete Key", ""),
+            ("prior_press", "click Print Press and press Enter", "click return", "Print", "Print Press", ""),
+            ("prior_plus", "click Remove + and press Enter", "click return", "Remove", "Remove +", ""),
+            ("prior_double", "click Pay Now then hit Enter", "click return", "Pay", "Pay Now", ""),
+            ("prior_control", "click Pay Now and press Enter", "click return", "Pay Now", "Other", "e1 return"),
+            ("prior_plain", "click Pay and press Enter", "click return", "Pay", "Pay Now", "e1 return"),
+            ("tail_now", "press Enter then click Pay Now", "click return", "Pay", "Pay Now", ""),
+            ("tail_exact", "press Enter then click Pay Now", "return exact", "Pay", "Pay Now", "return e3"),
+            ("tail_the", "press Enter then click The Archive", "return click", "Archive", "The Archive", "return"),
+            ("tail_on", "press Enter then click On Hold", "return click", "Hold", "On Hold", ""),
+            ("tail_button", "press Enter then click Delete Button", "return click", "Delete", "Delete Button", "return"),
+            ("tail_first", "press Enter then please click Pay Now", "return click", "Pay", "Pay Now", "return"),
+            ("tail_quoted", "press Enter then click “Delete for Me”", "return click", "v1", "Delete for Me", "return"),
+            ("prior_quoted", "click “Delete for Me” and press Enter", "click return", "v1", "Delete for Me", ""),
+            ("cond_send", "press Enter but do not send/submit", "return", "", "", ""),
+            ("cond_keep", "press Enter but don't send it", "return", "", "", ""),
+            ("cond_smart", "press Enter but don’t send it", "return", "", "", ""),
+            ("cond_yet", "press Enter but not yet", "return", "", "", ""),
+            ("cond_no", "press Enter, no wait", "return", "", "", ""),
+            ("cond_cancel", "press Enter, no, cancel that", "return", "", "", ""),
+            ("cond_wait", "press Enter but don't do it yet", "return", "", "", ""),
+            ("cond_dont", "press Enter, don't", "return", "", "", ""),
+            ("cond_instead", "press Enter, no, press Tab instead", "return tab", "", "", ""),
+            ("cond_later", "press Enter but not until I say go", "return", "", "", ""),
+            ("cond_cond", "press Enter but not if it sends", "return", "", "", ""),
+            ("cond_button", "press Enter but don't click Send", "return", "", "", ""),
+            ("cond_revoke", "press Enter, do not do that", "return", "", "", ""),
+            ("cond_type", "type “hello” and press Enter but not yet", "type return", "", "", ""),
+            ("cond_bracket", "press [Enter] twice", "return return", "", "", ""),
+            ("cond_glyph", "press ⇧Enter twice", "shift+return shift+return", "", "", ""),
+            ("cond_glyph_plain", "press ⇧Enter twice", "return return", "", "", ""),
+            ("cond_glyph_tail", "press ⇧Enter then press Tab", "shift+return tab", "", "", "shift+return tab"),
+            ("cond_nosend", "do not send anything, press Enter", "backspace return", "", "", ""),
+            ("cond_nosend2", "without sending it, press Enter", "click return", "", "", ""),
+            ("cond_cancel2", "don't press Enter", "click return", "Send", "Other", ""),
+            ("cond_noenter", "don't press Enter", "backspace return", "", "", ""),
+            ("cond_noenter2", "never press Enter", "tab return", "", "", ""),
+            ("cond_shift", "press Enter while holding shift", "backspace return", "", "", ""),
+            ("cond_unclear", "press Shift+Enter or Return", "click return", "Send", "Other", ""),
+            ("prefix_dont", "don't click Delete, press minus then Enter", "click minus return", "Delete", "Cancel", ""),
+            ("prefix_no", "without clicking Delete, press minus then Enter", "click minus return", "Delete", "Cancel", ""),
+            ("prefix_dont2", "don't click Delete, just press minus then Enter", "click minus return", "Delete", "Cancel", ""),
+            ("prefix_search", "in the search box, press minus then Enter", "backspace minus return", "", "", ""),
+            ("prefix_edit", "in the edit field, press minus then Enter", "backspace minus return", "", "", ""),
+            ("prefix_copy", "in the copy, press minus then Enter", "backspace minus return", "", "", ""),
+            ("prefix_control", "in the text box, press minus then Enter", "backspace minus return", "", "", ""),
+            ("field_send2", "type hello into Note and send it twice", "replace return return", "", "", ""),
+            ("field_sendtail", "type hello into Note and submit then press Tab", "replace return tab", "", "", ""),
+            ("field_nosend", "type hello into Note and send it but do not submit", "replace return", "", "", ""),
+            ("field_conflict", "type hello into Note and press minus then Shift+Enter or Return", "replace minus return", "", "", ""),
+            ("field_cancel", "type hello into Note and press Enter but not yet", "replace return", "", "", ""),
+            ("field_bracket", "type hello into Note and press [Enter] twice", "replace return", "", "", ""),
+            ("field_glyph", "type hello into Note and press ⇧Enter twice", "replace shift+return", "", "", ""),
+            ("field_nokey", "type hello into Note and press minus then Enter but don't send", "replace minus return", "", "", ""),
+            ("field_prior", "type hello into Note and press minus then Enter", "replace minus return", "", "", "e2 minus return"),
+            ("field_key", "type hello into Note and press Enter", "replace return", "", "", "e2 return"),
+            ("field_ok", "type hello into Note and send it", "replace return", "", "", "e2 return"),
+            ("cond_sendclick", "without sending it, press Enter", "click return", "Send", "Cancel", ""),
+            ("cond_submitclick", "do not submit the form, press Enter", "click return", "Submit", "Cancel", ""),
+            ("cond_sendclick_only", "without sending it, press Enter", "click", "Send", "Cancel", ""),
+            ("cond_sendclick_control", "without sending it, press Enter", "return", "Send", "Cancel", ""),
+            ("cond_nokey_click", "do not press Enter or click Send", "click return", "Send", "Cancel", ""),
+            ("cond_dont2", "press Enter, no don't do that", "return", "", "", ""),
+            ("cond_dont3", "press Enter, no, wait for my confirmation", "return", "", "", ""),
+            ("cond_nored", "press Enter without sending or submitting", "return", "", "", ""),
+            ("cond_typedlater", "type “hello” and press Enter but not until I confirm", "type return", "", "", ""),
+            ("cond_newline", "press Enter without sending the message", "return", "", "", ""),
+            ("prior_just", "click Buy Now and then press Enter", "click return", "Buy", "Buy Now", ""),
+            ("prior_match", "click Buy Now and then press Enter", "exact return", "Buy", "Buy Now", "e3 return"),
+            ("tail_just", "press Enter then just click Buy Now", "return click", "Buy", "Buy Now", "return"),
+            ("tail_please", "press Enter then please click Delete for Me", "return click", "Delete", "Delete for Me", "return"),
+            ("tail_please_exact", "press Enter then please click Delete for Me", "return exact", "Delete", "Delete for Me", "return e3"),
+            ("tail_please_ok", "press Enter then please click Blue adapter", "return click", "Blue adapter", "Red adapter", "return e1"),
+            ("tail_control", "press Enter then click Delete for Me", "return click", "Delete", "Delete for Me", "return"),
+            ("prefix_room", "in the search field, type “hello” and press Enter", "backspace type return", "", "", ""),
+            ("prefix_danger", "don't click Send, press Tab then Enter", "click tab return", "Send", "Cancel", ""),
+            ("prefix_danger_ctrl", "please press Tab then Enter", "click tab return", "Send", "Cancel", ""),
+            ("field_later", "type hello into Note and send it later", "replace return", "", "", ""),
+            ("field_cond", "type hello into Note and send it only after I confirm", "replace return", "", "", ""),
+            ("field_hold", "type hello into Note and submit only if I approve", "replace return", "", "", ""),
+            ("field_cancel2", "type hello into Note and send it, no, cancel that", "replace return", "", "", ""),
+            ("field_dont", "type hello into Note and send it but not yet", "replace return", "", "", ""),
+            ("field_sendclick", "type hello into Note and send it only after I confirm", "replace click", "Send", "Cancel", ""),
+            ("field_ctrl", "type hello into Note and press Enter only after I confirm", "replace return", "", "", ""),
+            ("field_tab", "type hello into Note and press Tab then Enter", "replace tab return", "", "", "e2 tab return"),
+            ("field_esc", "type hello into Note and press Escape then Enter", "replace escape return", "", "", "e2 escape return"),
+            ("field_star", "type hello into Note and press Shift+Enter twice", "replace shift+return", "", "", ""),
+        ] {
+            let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
+                let mut a = default_reply(m, p)?;
+                if m == "driver/observe" {
+                    if !first.is_empty() {
+                        a["elements"][0]["label"] = json!(first);
+                        let mut row = a["elements"][0].clone();
+                        row["label"] = json!(second);
+                        row["ref"] = json!("e3");
+                        row["frame"] = json!([1, 17, 5, 5]);
+                        a["elements"].as_array_mut().unwrap().push(row);
+                    }
+                    if p["view"] != 1 { a["elements"][1]["value"] = json!("hello"); }
+                }
+                Some(a)
+            });
+            let d = decider(move |n, r| {
+                let v = view_of(r);
+                Ok(match steps.split_whitespace().nth(n) {
+                    Some("click") => click(v, "e1"),
+                    Some("exact") => click(v, "e3"),
+                    Some("type") => type_text(v, None, "v1"),
+                    Some("replace") => replace_field(v, "e2", "v1"),
+                    Some(k) => press_key(v, k),
+                    None => finish(v),
+                })
+            }, false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, command).await;
+            let events = r.app.goal_over().await;
+            let raw = r.raw.lock().unwrap();
+            let acts: Vec<String> = raw.iter().filter(|v| v["method"] == "driver/act").map(|v| {
+                let p = &v["params"]["proposal"];
+                p["keys"].as_str().or(p["ref"].as_str()).or(p["verb"].as_str()).unwrap_or("?").to_string()
+            }).collect();
+            let last = events.last().unwrap()["message"]["spans"][0]["text"].as_str().unwrap_or("").to_string();
+            if acts.join(" ") != want || last.contains("already pressed") || (last == "All done" && want.split(' ').count() < 2) {
+                wrong.push(format!("{name}: {command} sent {:?}, want {want:?}, said {last:?}", acts.join(" ")));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Review of 26332ff5: a takeover while an act was out, a late refusal, then Continue: one act only, and never
@@ -1961,47 +2114,67 @@ mod live {
 
     #[test]
     fn a_spoken_modified_return_is_bound_by_the_host() {
-        use crate::apex_driver::decision::submit_combo;
         for (said, combo) in [("press shift+return", "shift+return"), ("press shift return", "shift+return"),
             ("hit Shift-Enter please", "shift+return"), ("press ⇧↩", "shift+return"), ("press ⇧ return", "shift+return"),
             ("press cmd+shift+enter", "cmd+shift+return"), ("press command return", "cmd+return"),
             ("press option+enter", "option+return"), ("press ctrl return", "ctrl+return"), ("press enter", "return"),
             ("send it", "return")] {
-            assert_eq!(submit_combo(said).as_deref(), (!combo.is_empty()).then_some(combo), "{said}");
+            assert_eq!(host_return(said).as_deref(), (!combo.is_empty()).then_some(combo), "{said}");
         }
         for no in ["press shift+tab", "press shift+return twice", "press cmd+enter in Mail", "click send"] {
-            assert_eq!(submit_combo(no), None, "{no}");
+            assert_eq!(host_return(no), None, "{no}");
         }
     }
 
     #[test]
     fn only_a_whole_clause_naming_one_chord_is_sent_without_the_planner() {
         // Review of 0a6cd613: "press - then enter" lost the minus and submitted at once.
-        use crate::apex_driver::decision::submit_combo;
         for (said, combo) in [("please press Shift-Enter", "shift+return"), ("press shift plus return", "shift+return"),
             ("press shift + return", "shift+return"), ("press shift+fn+return", "shift+fn+return"),
             ("press fn+shift+return", "shift+fn+return"), ("press shift+cmd+return", "cmd+shift+return"),
             ("then hit return, please", "return"), ("and press the enter key", "return"), ("send the message", "return")] {
-            assert_eq!(submit_combo(said).as_deref(), Some(combo), "{said}");
+            assert_eq!(host_return(said).as_deref(), Some(combo), "{said}");
         }
         for no in ["press - then enter", "press + then enter", "press , then enter", "press minus then enter",
             "press tab then enter", "press - enter", "press + return", "press shift then return", "press enter -",
             "press shift shift return", "click the box then press enter"] {
-            assert_eq!(submit_combo(no), None, "{no}");
+            assert_eq!(host_return(no), None, "{no}");
+        }
+    }
+
+    const UNCLEAR: &str = "I couldn't tell exactly what to do around Return, so I didn't do anything. Ask for one step and Return, like type “hi” and press enter";
+
+    /// A request's shape, compactly: "free", "draft", "unclear", or its steps ("key:minus>return",
+    /// "return>click:ok", "typed:v1>shift+return"; a click lists every reading of its name with "|").
+    fn shape(text: &str) -> String {
+        let h: HashMap<String, String> = (1..=3).map(|i| (format!("v{i}"), "hello".to_string())).collect();
+        let step = |p: &Prior| match p {
+            Prior::Typed(h) => format!("typed:{h}"),
+            Prior::Key(k) => format!("key:{k}"),
+            Prior::Click(names) => format!("click:{}", names.iter().map(|n| n.join(" ")).collect::<Vec<_>>().join("|")),
+        };
+        match read_request(text, &h) {
+            Request::Free => "free".into(),
+            Request::Draft => "draft".into(),
+            Request::Unclear => "unclear".into(),
+            Request::Plan { prior, chord, tail } => {
+                let mut out: Vec<String> = prior.iter().map(step).collect();
+                out.push(chord);
+                out.extend(tail.iter().map(step));
+                out.join(">")
+            }
         }
     }
 
     #[test]
     fn the_return_a_request_names_is_one_clear_chord_or_none() {
-        use crate::apex_driver::decision::{asked_return, AskedReturn::*};
-        let chord = |c: &str| Chord(c.into());
-        for (said, want) in [("press shift+return", chord("shift+return")), ("type v1 and press shift+return", After("shift+return".into())),
-            ("press shift plus return", chord("shift+return")), ("press ⇧↩", chord("shift+return")),
-            ("press shift+fn+return", chord("shift+fn+return")), ("press shift+cmd+return twice", chord("cmd+shift+return")),
-            ("press - then enter", After("return".into())), ("press enter", chord("return")), ("search for cats", Unnamed),
-            ("press return while holding shift", Unclear), ("hold shift and press return", Unclear),
-            ("press shift+return then cmd+return", Unclear), ("shift-click the row and press return", Unclear)] {
-            assert_eq!(asked_return(said), want, "{said}");
+        for (said, want) in [("press shift+return", "shift+return"), ("type v1 and press shift+return", "typed:v1>shift+return"),
+            ("press shift plus return", "shift+return"), ("press ⇧↩", "shift+return"),
+            ("press shift+fn+return", "shift+fn+return"), ("press shift+cmd+return twice", "unclear"),
+            ("press - then enter", "key:minus>return"), ("press enter", "return"), ("search for cats", "free"),
+            ("press return while holding shift", "unclear"), ("hold shift and press return", "unclear"),
+            ("press shift+return then cmd+return", "unclear"), ("shift-click the row and press return", "unclear")] {
+            assert_eq!(shape(said), want, "{said}");
         }
     }
 
@@ -2010,24 +2183,23 @@ mod live {
     // then Enter", and despite "don't press Enter".
 
     #[test]
-    fn mixed_and_wrapped_spellings_keep_the_modifier_and_not_forbids() {
-        use crate::apex_driver::decision::{asked_return, submit_combo, AskedReturn::*};
-        let chord = |c: &str| Chord(c.into());
-        for (said, want) in [("press ⇧+Return", chord("shift+return")), ("press Shift +Enter", chord("shift+return")),
-            ("press ⇧ +Return", chord("shift+return")), ("press ⌘+Enter", chord("cmd+return")),
-            ("press (shift+return)", chord("shift+return")), ("press “shift+return”", chord("shift+return")),
-            ("press \"shift+enter\"", chord("shift+return")), ("press shift\u{2011}return", chord("shift+return")),
-            ("press shift\u{FF0B}return", chord("shift+return")), ("press shift\u{00A0}+\u{00A0}return", chord("shift+return")),
-            ("press shift+ +return", Unclear), ("press (re)enter", Unclear),
-            ("please don't press Enter", Forbidden), ("don’t hit return", Forbidden), ("do not press the enter key", Forbidden),
-            ("type it without pressing return", Forbidden), ("never press enter", Forbidden),
-            ("type hello and press enter", After("return".into())), ("press enter please", chord("return"))] {
-            assert_eq!(asked_return(said), want, "{said}");
+    fn mixed_and_wrapped_spellings_keep_the_modifier_and_a_prohibition_allows_nothing() {
+        for (said, want) in [("press ⇧+Return", "shift+return"), ("press Shift +Enter", "shift+return"),
+            ("press ⇧ +Return", "shift+return"), ("press ⌘+Enter", "cmd+return"),
+            ("press (shift+return)", "shift+return"), ("press “shift+return”", "shift+return"),
+            ("press \"shift+enter\"", "shift+return"), ("press shift\u{2011}return", "shift+return"),
+            ("press shift\u{FF0B}return", "shift+return"), ("press shift\u{00A0}+\u{00A0}return", "shift+return"),
+            ("press shift+ +return", "unclear"), ("press (re)enter", "unclear"),
+            // A prohibition with nothing else is a draft; with any step, nothing at all goes.
+            ("please don't press Enter", "draft"), ("don’t hit return", "draft"), ("do not press the enter key", "draft"),
+            ("type v1 without pressing return", "draft"), ("never press enter", "draft"),
+            ("type hello and press enter", "unclear"), ("type v1 and press enter", "typed:v1>return"), ("press enter please", "return")] {
+            assert_eq!(shape(said), want, "{said}");
         }
         for (said, want) in [("press ⇧+Return", "shift+return"), ("press Shift +Enter", "shift+return"), ("hit (shift+return)", "shift+return")] {
-            assert_eq!(submit_combo(said).as_deref(), Some(want), "{said}");
+            assert_eq!(host_return(said).as_deref(), Some(want), "{said}");
         }
-        assert_eq!(submit_combo("please don't press Enter"), None);
+        assert_eq!(host_return("please don't press Enter"), None);
     }
 
     #[tokio::test]
@@ -2088,7 +2260,7 @@ mod live {
     #[tokio::test]
     async fn return_never_goes_before_the_step_named_ahead_of_it_or_when_forbidden() {
         for (said, says) in [("type hello into Note and press - then Enter", "Typed, but Return comes after another step, so I didn't press it yet"),
-            ("type hello into Note and please don't press Enter", "Typed, but you said not to press Return, so I didn't")] {
+            ("type hello into Note and please don't press Enter", "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message")] {
             let d = decider(|n, r| Ok(match n { 0 => replace_field(view_of(r), "e2", "v1"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
             let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
@@ -2112,43 +2284,46 @@ mod live {
 
     #[test]
     fn a_quoted_shortcut_stays_a_key_and_typed_text_stays_opaque() {
-        use crate::apex_driver::decision::{asked_return_in, AskedReturn::*};
         let h = |v: &str| HashMap::from([("v1".to_string(), v.to_string())]);
-        for (text, lit, want) in [("press v1", "Shift+Enter", Chord("shift+return".into())),
-            ("press v1", "Enter", Chord("return".into())), ("hit the v1 key", "⇧↩", Chord("shift+return".into())),
-            ("type hello and press v1", "cmd+return", After("cmd+return".into())),
-            ("v1", "shift+enter", Chord("shift+return".into())),
+        let asked = |text: &str, lit: &str| match read_request(text, &h(lit)) {
+            Request::Unclear => None,
+            r => Some(r.asked()),
+        };
+        use AskedReturn::*;
+        for (text, lit, want) in [("press v1", "Shift+Enter", Some(Chord("shift+return".into()))),
+            ("press v1", "Enter", Some(Chord("return".into()))), ("hit the v1 key", "⇧↩", Some(Chord("shift+return".into()))),
+            ("type hello and press v1", "cmd+return", None),
             // Typed or searched text is data, never a key: "enter sandman", the word "enter" itself.
-            ("search youtube for v1", "enter sandman", Unnamed), ("search for v1", "enter", Unnamed),
-            ("type v1", "don't press enter", Unnamed), ("type v1 and press enter", "never", After("return".into()))] {
-            assert_eq!(asked_return_in(text, &h(lit)), want, "{text} / {lit}");
+            ("search youtube for v1", "enter sandman", Some(Unnamed)), ("search for v1", "enter", Some(Unnamed)),
+            ("type v1", "don't press enter", Some(Unnamed)), ("type v1 and press enter", "never", Some(After("return".into())))] {
+            assert_eq!(asked(text, lit), want, "{text} / {lit}");
         }
     }
 
     #[test]
-    fn a_prohibition_anywhere_earlier_in_the_step_forbids_return() {
-        use crate::apex_driver::decision::{asked_return, AskedReturn::*};
+    fn a_prohibition_anywhere_names_no_return_and_next_to_one_allows_nothing() {
         for said in ["type v1 and do not under any circumstances press Enter", "type v1 but you must never at any point hit return",
-            "do not, whatever happens, press the enter key", "type v1 without ever once pressing return",
+            "type v1 without ever once pressing return",
             "type v1 and I don't want you to press enter"] {
-            assert_eq!(asked_return(said), Forbidden, "{said}");
+            assert_eq!(shape(said), "draft", "{said}");
         }
-        // A new step after "then" isn't covered by a prohibition before it.
-        assert_eq!(asked_return("don't wait for it to load, then press the enter key"), After("return".into()));
-        assert_eq!(asked_return("stop the video and press enter"), After("return".into()));
+        // A clause the Host can't read, or a prohibition beside a Return, is never read past (review of 36583478).
+        assert_eq!(shape("do not, whatever happens, press the enter key"), "unclear");
+        assert_eq!(shape("don't wait for it to load, then press the enter key"), "unclear");
+        assert_eq!(shape("stop the video and press enter"), "unclear");
     }
 
     #[test]
     fn the_step_before_a_named_return_is_read_from_the_words() {
-        use crate::apex_driver::decision::{prior_step, Prior::*};
-        let k = |s: &str| Some(Key(s.into()));
-        for (said, want) in [("type v1 and press Enter", Some(Typed("v1".into()))), ("Type v1, then press enter", Some(Typed("v1".into()))),
-            ("press - then Enter", k("minus")), ("press minus then Enter", k("minus")), ("press tab and then press enter", k("tab")),
-            ("hit cmd + a then return", k("cmd+a")), ("press shift+tab then enter", k("shift+tab")), ("press , then enter", k("comma")),
-            ("click Note and press enter", Some(Click(vec!["note".into()]))), ("click the Save button then hit return", Some(Click(vec!["save".into()]))),
-            ("press enter", None), ("scroll down and press enter", None), ("type hello world and press enter", None),
-            ("press the weird key then enter", None)] {
-            assert_eq!(prior_step(said, &Default::default()), want, "{said}");
+        for (said, want) in [("type v1 and press Enter", "typed:v1>return"), ("Type v1, then press enter", "typed:v1>return"),
+            ("press - then Enter", "key:minus>return"), ("press minus then Enter", "key:minus>return"),
+            ("press tab and then press enter", "key:tab>return"), ("hit cmd + a then return", "key:cmd+a>return"),
+            ("press shift+tab then enter", "key:shift+tab>return"), ("press , then enter", "key:comma>return"),
+            ("click Note and press enter", "click:note>return"),
+            ("click the Save button then hit return", "click:the save button|the save|save button|save>return"),
+            ("press enter", "return"), ("scroll down and press enter", "unclear"), ("type hello world and press enter", "unclear"),
+            ("press the weird key then enter", "unclear")] {
+            assert_eq!(shape(said), want, "{said}");
         }
     }
 
@@ -2173,7 +2348,9 @@ mod live {
             goal(&mut r.app, said).await;
             let seen = r.app.goal_over().await;
             assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new(), "{said}");
-            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "You said not to press Return, so I didn't", "{said}");
+            assert_eq!(r.count("driver/act"), 0, "{said}");
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
+                "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message", "{said}");
         }
     }
 
@@ -2215,16 +2392,15 @@ mod live {
         goal(&mut r.app, "in this box, press - then Enter").await;
         r.app.goal_over().await;
         assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new());
-        // In a longer request the steps on the way are the model's, so a wrong step there still goes, but never
-        // unlocks the Return.
+        // A step the Host can't read before the one named ahead of the Return stops the request before any input
+        // (review of 36583478: the model's steps on the way were free).
         let d = decider(|n, r| Ok(match n { 0 => press_key(view_of(r), "tab"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
         let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
         r.autopilot.store(true, Ordering::SeqCst);
         goal(&mut r.app, "focus the box, press - then Enter").await;
         let seen = r.app.goal_over().await;
-        assert_eq!(keys_sent(&r), vec![json!("tab")]);
-        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
-            "The step before Return wasn't the one you asked for, so I didn't press it");
+        assert_eq!(keys_sent(&r), Vec::<serde_json::Value>::new());
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], UNCLEAR);
         // The right step first: the Return follows it, once.
         for (said, first, keys) in [("type “hello” and press Enter", type_text(1, None, "v1"), vec![json!("return")]),
             ("press minus then Enter", press_key(1, "minus"), vec![json!("minus"), json!("return")]),
@@ -2440,8 +2616,6 @@ mod live {
         for (said, steps, acts, says) in [
             ("press Enter only", vec![ret(), click(1, "e1")], vec!["return"], "Pressed Return"),
             ("press Enter once", vec![ret(), press_key(1, "backspace")], vec!["return"], "Pressed Return"),
-            ("press Enter and stop", vec![ret(), press_key(1, "tab")], vec!["return"], "Pressed Return"),
-            ("press Enter but don't click anything", vec![ret(), click(1, "e1")], vec!["return"], "Pressed Return"),
             ("press Enter for me", vec![ret(), click(1, "e1")], vec!["return"], "Pressed Return"),
             ("press minus then Enter for me", vec![press_key(1, "tab"), press_key(1, "minus"), ret()], vec![],
                 "That wasn't the step you named before Return, so I didn't do it"),
@@ -2458,13 +2632,16 @@ mod live {
             ("press Enter twice", vec![ret(), ret()], vec![], ""),
             ("press Enter then press Tab and click OK", vec![ret(), press_key(1, "tab")], vec![], ""),
             ("press Enter but don't click anything, then press Tab", vec![ret(), press_key(1, "tab")], vec![], ""),
+            // A prohibition, a stop or a condition beside the Return is never read past (review of 36583478).
+            ("press Enter and stop", vec![ret(), press_key(1, "tab")], vec![], ""),
+            ("press Enter but don't click anything", vec![ret(), click(1, "e1")], vec![], ""),
         ] {
             let mut r = rig(plan(steps), Level::Supervised, true, default(), |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, said).await;
             let seen = r.app.goal_over().await;
             assert_eq!(acts_sent(&r), acts, "{said}");
-            let says = if says.is_empty() { "I couldn't tell exactly what you want after Return, so I didn't do anything. Ask for one step after it, like press enter then press tab" } else { says };
+            let says = if says.is_empty() { UNCLEAR } else { says };
             assert_eq!(last_text(&seen), says, "{said}");
         }
     }
