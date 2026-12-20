@@ -812,5 +812,8 @@ pub unsafe extern "C" fn apex_remote_string_free(s: *mut std::ffi::c_char) {
     }
 }
 
+#[cfg(target_os = "android")]
+mod jni;
+
 #[cfg(test)]
 mod tests;
