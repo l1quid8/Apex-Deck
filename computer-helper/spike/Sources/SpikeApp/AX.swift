@@ -519,7 +519,8 @@ final class Accessibility {
         view.focusedElement = Int(bitPattern: UInt(CFHash(focused)))
         view.focusedRole = string(focused, kAXRoleAttribute) ?? ""
         if let v = attr(focused, kAXValueAttribute) {
-          if let s = v as? String { view.focusedValue = s.hashValue } else if let n = v as? NSNumber { view.focusedValue = n.hashValue }
+          if let s = v as? String { view.focusedValue = s.hashValue; view.focusedText = s }
+          else if let n = v as? NSNumber { view.focusedValue = n.hashValue }
         }
         view.selection = selectedRange(focused).map { [$0.location, $0.length] }
       }

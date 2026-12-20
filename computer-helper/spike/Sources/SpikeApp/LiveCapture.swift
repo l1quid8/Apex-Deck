@@ -162,21 +162,30 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     return (FrozenSample(image: copy, windowFrame: window, scale: factor, sample: snap.sample, scene: snap.scene), buffer)
   }
 
+  /// Pixel size of a capture of `size` points. Rounded, not truncated: `LiveGeometry` rounds the same product, so a
+  /// truncated image came out a pixel short of its content and failed `bad_geometry` for many window sizes.
+  static func pixelSize(_ size: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
+    (max(1, Int((size.width * scale).rounded())), max(1, Int((size.height * scale).rounded())))
+  }
+
   /// A fresh one-shot capture of `rect` (points, relative to the top-left of a window of `windowSize`), taken
   /// now rather than read from the stream, at the stream's pixel scale. Nil when stopped, failed or over `timeout`.
   @available(macOS 14.0, *)
-  func captureRegion(_ rect: CGRect, windowSize: CGSize, timeout: Double) -> CGImage? {
+  func captureRegion(_ rect: CGRect, windowSize: CGSize, timeout: Double, maxEdge: CGFloat? = nil) -> CGImage? {
     lock.lock(); let filter = self.filter, factor = scale, done = stopped; lock.unlock()
     guard !done, let filter, rect.width >= 1, rect.height >= 1 else { return nil }
-    // `sourceRect` is in the filter's own space, where `contentRect` lives (screen points, measured
-    // 2026-12-18: (199, 28, 642, 750) for a 640 x 748 window at (200, 29)), not relative to the window.
-    // The content can carry a border around the window, so the window's corner sits half the difference in.
+    // No `sourceRect`: what space it is measured in has read differently on this Mac on two days (screen points on
+    // 2026-12-18, window-relative on 2026-12-19, same macOS 27.2.1 build). Capture the whole window and crop it here,
+    // so the crop never depends on that. The content can carry a border, so the window's corner sits half the
+    // difference in.
     let content = filter.contentRect
-    let corner = CGPoint(x: content.minX + max(0, content.width - windowSize.width) / 2,
-                         y: content.minY + max(0, content.height - windowSize.height) / 2)
+    let corner = CGPoint(x: max(0, content.width - windowSize.width) / 2,
+                         y: max(0, content.height - windowSize.height) / 2)
+    let scale = maxEdge.map { min(factor, $0 / max(windowSize.width, windowSize.height)) } ?? factor
+    let whole = Self.pixelSize(content.size, scale: scale)
     let config = SCStreamConfiguration()
-    config.sourceRect = rect.offsetBy(dx: corner.x, dy: corner.y)
-    config.width = max(1, Int(rect.width * factor)); config.height = max(1, Int(rect.height * factor))
+    config.width = whole.width; config.height = whole.height
+    if #available(macOS 14.2, *) { config.includeChildWindows = false }
     config.showsCursor = false
     config.capturesAudio = false
     config.ignoreShadowsSingleWindow = true
@@ -186,8 +195,21 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       if error == nil { box.set(image) }
       finished.signal()
     }
-    guard finished.wait(timeout: .now() + timeout) == .success else { return nil }
-    return box.get()
+    guard finished.wait(timeout: .now() + timeout) == .success, let image = box.get() else { return nil }
+    return Self.crop(image, rect: rect.offsetBy(dx: corner.x, dy: corner.y), scale: scale)
+  }
+
+  /// `rect` (points from the content's top-left) cut out of a whole-content `image` taken at `scale` pixels per point.
+  /// Nil when the cut would leave the image.
+  static func crop(_ image: CGImage, rect: CGRect, scale: CGFloat) -> CGImage? {
+    let size = pixelSize(rect.size, scale: scale)
+    let origin = CGPoint(x: (rect.minX * scale).rounded(), y: (rect.minY * scale).rounded())
+    let cut = CGRect(x: origin.x, y: origin.y, width: CGFloat(size.width), height: CGFloat(size.height))
+    let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    // A rounding pixel past the edge is trimmed; anything more means the window changed size.
+    let clipped = cut.intersection(bounds)
+    guard !clipped.isNull, clipped.width >= cut.width - 1, clipped.height >= cut.height - 1 else { return nil }
+    return image.cropping(to: clipped)
   }
 
   private final class ImageBox: @unchecked Sendable {

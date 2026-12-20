@@ -7,8 +7,9 @@ mod progress;
 use super::activity::{code, Activity};
 use super::driver_rpc::{DriverRpc, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
-use super::session::{random_hex, Cue, Goal, Shared};
+use super::session::{random_hex, Cue, Goal, Shared, Submit};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -17,9 +18,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{timeout, timeout_at, Instant};
 
-/// Images stay off until a profile can say it may receive them (§3.2 asks for
-/// a per-profile image allowance that §3.7 does not define). Fail closed.
-pub(super) const ALLOW_IMAGE: bool = false;
+use super::screenshots;
 const MAX_STEPS: usize = 12;
 /// Autopilot acts without a per-action OK, so a real task needs more room.
 const MAX_STEPS_AUTOPILOT: usize = 60;
@@ -27,7 +26,7 @@ const MAX_STEPS_AUTOPILOT: usize = 60;
 // The shared types, the adapter and the capability store are the real ones.
 pub(super) use apex_adapters::live_decision::{
     decide_with_path as adapter_decide_with_path, Decision, DecisionConfig, DecisionError,
-    DecisionRequest, Route, ADAPTER_VERSION, SCHEMA_VERSION,
+    DecisionRequest, ProposalError, Route, ADAPTER_VERSION, SCHEMA_VERSION,
 };
 pub(super) use apex_adapters::live_qualify::{load_records, QualRecord};
 pub(super) use apex_core::computer_live::{
@@ -60,6 +59,10 @@ fn act_json(p: &Proposal) -> Option<Value> {
     let view = p.view;
     Some(match &p.verb {
         Verb::Click { target } => json!({"verb":"click","view":view,"ref":target}),
+        Verb::ClickAt { at } => json!({"verb":"click","view":view,"at":at}),
+        Verb::ScrollAt { at, direction, steps } => json!({"verb":"scroll","view":view,"at":at,
+            "direction":match direction { Direction::Up => "up", Direction::Down => "down" },"steps":steps}),
+        Verb::TypeTextAt { at, value } => json!({"verb":"type_text","view":view,"at":at,"value":value}),
         Verb::Scroll { target, direction, steps } => json!({"verb":"scroll","view":view,"ref":target,
             "direction":match direction { Direction::Up => "up", Direction::Down => "down" },"steps":steps}),
         Verb::ReplaceField { target, value } => json!({"verb":"replace_field","view":view,"ref":target,"value":value}),
@@ -70,11 +73,21 @@ fn act_json(p: &Proposal) -> Option<Value> {
     })
 }
 
-/// `type_text` may carry `\n` and `\t` but no other control character, within 4,000 UTF-16 units.
+/// The screenshot pixel a verb targets, if it targets one.
+fn at_of(verb: &Verb) -> Option<[u32; 2]> {
+    match verb {
+        Verb::ClickAt { at } | Verb::ScrollAt { at, .. } | Verb::TypeTextAt { at, .. } => Some(*at),
+        _ => None,
+    }
+}
+
+/// `type_text` is literal text only, within 4,000 UTF-16 units: no control character at all, so typing never
+/// carries a hidden Return or Tab (primitive review of c83f2a78: "hello\n\n" previewed as "hello" and sent two
+/// Returns). A key is always its own step.
 pub(super) fn type_text_literal_ok(v: &str) -> bool {
     !v.is_empty()
         && v.encode_utf16().count() <= apex_core::computer_live::TYPE_TEXT_MAX_UNITS
-        && !v.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{2028}' || c == '\u{2029}')
+        && !v.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
 }
 
 /// The first ~30 characters for the shelf, on one line, with an ellipsis when cut.
@@ -89,6 +102,11 @@ fn type_preview(v: &str) -> String {
 }
 
 /// `cmd+shift+n` → `⌘⇧N`; `return` → `Return`. Input already passed `is_key_combo`.
+#[cfg(test)]
+pub(super) fn key_label_for_test(keys: &str) -> String {
+    key_label(keys)
+}
+
 fn key_label(keys: &str) -> String {
     let mut out = String::new();
     for part in keys.split('+') {
@@ -130,7 +148,9 @@ pub(super) trait Decider: Send + Sync {
     ) -> BoxFut<'a, Result<Decision, DecisionError>>;
 }
 
-struct AdapterDecider;
+/// Every real model request goes through the gate (it cancels on revocation and never sends an
+/// image for a profile without `vision`). Without one (inert deps) nothing is sent.
+struct AdapterDecider(Option<screenshots::Gate>);
 impl Decider for AdapterDecider {
     fn decide<'a>(
         &'a self,
@@ -138,7 +158,11 @@ impl Decider for AdapterDecider {
         request: DecisionRequest,
         cancel: watch::Receiver<bool>,
     ) -> BoxFut<'a, Result<Decision, DecisionError>> {
-        Box::pin(adapter_decide_with_path(config, request, cancel, crate::agents::login_path()))
+        match &self.0 {
+            Some(gate) => Box::pin(gate.decide(config, request, cancel, crate::agents::login_path())),
+            None if request.allow_image => Box::pin(async { Err(DecisionError::Cancelled) }),
+            None => Box::pin(adapter_decide_with_path(config, request, cancel, crate::agents::login_path())),
+        }
     }
 }
 
@@ -149,7 +173,10 @@ pub(super) enum Level {
 }
 
 type CapsFn = Arc<dyn Fn() -> Capabilities + Send + Sync>;
-type ProfileFn = Arc<dyn Fn(Option<&str>) -> Option<(DecisionConfig, Level)> + Send + Sync>;
+/// A qualified profile: how to call it, how far it may act, and whether its steps may carry a
+/// screenshot (it passed the click-by-pixel test at qualification).
+pub(super) type Resolved = (DecisionConfig, Level, bool);
+type ProfileFn = Arc<dyn Fn(Option<&str>) -> Option<Resolved> + Send + Sync>;
 type MintFn = Arc<dyn Fn(String) -> BoxFut<'static, Result<Minted, &'static str>> + Send + Sync>;
 
 /// Everything the loop consults outside the session: all injectable.
@@ -167,7 +194,7 @@ impl Deps {
     /// Nothing allowed, nothing qualified: the PR 1 shell behaviour.
     pub(super) fn inert() -> Self {
         Self {
-            decider: Arc::new(AdapterDecider),
+            decider: Arc::new(AdapterDecider(None)),
             caps: Arc::new(Capabilities::default),
             profile: Arc::new(|_| None),
             mint: Arc::new(|_| Box::pin(async { Err("unavailable") })),
@@ -176,12 +203,12 @@ impl Deps {
         }
     }
 
-    pub(super) fn production(data: PathBuf) -> Self {
+    pub(super) fn production(data: PathBuf, images: screenshots::Gate) -> Self {
         let caps_dir = data.clone();
         let activity = Activity::new(&data);
         let profile_dir = data;
         Self {
-            decider: Arc::new(AdapterDecider),
+            decider: Arc::new(AdapterDecider(Some(images))),
             caps: Arc::new(move || super::capabilities::current(&caps_dir)),
             profile: Arc::new(move |id| {
                 let id = id?;
@@ -196,7 +223,7 @@ impl Deps {
 
 /// A profile must be recorded as `preview` or `supervised`; anything else
 /// (including no record at all) refuses with `unqualified`.
-pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(DecisionConfig, Level)> {
+pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<Resolved> {
     // Profile IDs span versions, and older records can precede a fresh qualification.
     let record = records.iter().find(|r| {
         r.adapter_version == ADAPTER_VERSION
@@ -233,6 +260,7 @@ pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<(Decis
             key_name: (!record.provider_id.is_empty()).then(|| record.provider_id.clone()),
         },
         level,
+        record.vision,
     ))
 }
 
@@ -247,8 +275,8 @@ pub(super) fn profiles_from_records(records: &[QualRecord]) -> Vec<Value> {
         .take(32)
         .map(|r| {
             let name: String = r.model.chars().take(80).collect();
-            json!({"id":profile_id(&r.provider_id,&r.origin,&r.route,&r.model),
-                   "name":name,"level":r.level})
+            let id = profile_id(&r.provider_id,&r.origin,&r.route,&r.model);
+            json!({"id":id, "name":name,"level":r.level,"vision":r.vision})
         })
         .collect()
 }
@@ -347,6 +375,15 @@ impl Run {
                 return None;
             }
             core.goal = None;
+            // An edit's pending Return ends with the request (declined, expired, refused or finished): the helper
+            // stops listening for it, so moving the mouse afterwards is not a takeover (review of e3d9064b).
+            // Spent too (review of ca416569): `submit` spends the Return before it observes or asks, so a declined,
+            // expired, refused or unobserved Return ends here with the helper still listening. Closing an idle
+            // helper's fence for this same generation changes nothing else.
+            if core.submit != Submit::None {
+                core.submit = Submit::Spent;
+                let _ = self.rpc.fence_start(false, gen, core.intent_revision, None);
+            }
         }
         self.deps.activity.log("goal_end", json!({"kind":kind,"code":why}));
         // `ready` first: the app clears the shelf on `ready`, so the final sentence must land after it.
@@ -435,11 +472,570 @@ fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
     if !named.is_empty() {
         return named;
     }
-    let best = boxes.iter().map(|e| hits(e)).max().unwrap_or(0);
-    if best == 0 {
-        return vec![];
+    // Beyond that, a box is meant only if its name holds EVERY word said ("message box" is "Message the
+    // room"). One shared word is not enough: "first name" must never land in "Last Name".
+    boxes.into_iter().filter(|e| hits(e) == wanted.len()).collect()
+}
+
+/// A request read whole (review of 36583478). Once the words mention a Return, Enter, sending or submitting, every
+/// clause must be one the Host reads exactly, and the steps they name are the only acts allowed. Nothing the Host
+/// can't read is handed to the model to interpret: a prohibition, a correction, a condition, a place ("in the search
+/// box,") or an unknown verb stops the request before any input. Words never widen what may go; they can only name
+/// it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Request {
+    /// Nothing that sends: no Return or Enter, no clause that is sending or submitting. The model's own plan.
+    Free,
+    /// Exactly these steps in this order and nothing else, each once: at most one step before a Return and at most
+    /// one after it, or one step that sends and no Return ("click Send"). Each goes only once the one before it was
+    /// seen to go in, and the last ends the request on its own receipt.
+    Steps(Vec<Step>),
+    /// Every clause read, no Return asked for, and one says not to do something ("but don't send it"): nothing goes,
+    /// with the reason said. Leaving a draft is its own request (a named edit with nothing after it).
+    Draft,
+    /// Anything else: nothing goes.
+    Unclear,
+}
+
+/// Words that open a clause of their own after "and", "then" or "but".
+const STEP_VERBS: &[&str] = &["type", "write", "enter", "press", "hit", "tap", "push", "click", "select", "choose",
+    "pick", "send", "submit", "return"];
+/// Joiners and courtesy that may open a clause without being part of its step ("and then please press …", "can you
+/// type …").
+const CLAUSE_LEAD: &[&str] = &["and", "then", "but", "&", "so", "also", "finally", "next", "first", "please", "just",
+    "now", "kindly", "ok", "okay", "hey", "can", "could", "would", "will", "you", "pls", "plz"];
+/// Courtesy that may close a typing, key or Return clause. Never read off a click's name: "click Pay Now" is a click
+/// on "Pay Now", never on "Pay" (review of 36583478).
+const CLAUSE_TRAIL: &[&str] = &["please", "now", "thanks", "thank", "you", "for", "me", "once", "only", "too", "right",
+    "away", "pls", "plz"];
+/// Words that make a clause a prohibition, a correction or a condition. Such a clause never names a step, and next
+/// to a Return it makes the whole request unclear ("press Enter, no, cancel that", "but not until I say go").
+const NEG_WORDS: &[&str] = &["not", "no", "never", "without", "avoid", "nor", "dont", "nothing", "none", "cancel",
+    "unsent", "unless", "until", "instead", "wait", "later", "yet", "hold", "draft", "cannot", "skip", "except",
+    // Conditions: "only send it after I confirm", "ask before sending" (review of c83f2a78).
+    "after", "before", "if", "when", "whenever"];
+/// Any of these anywhere in the person's words, a quoted name they click included, makes the request one the Host
+/// reads whole (review of c83f2a78: "Only send it after I confirm" and "Do not click “Send”" were left to the model).
+const SEND_WORDS: &[&str] = &["send", "sends", "sending", "submit", "submits", "submitting", "unsent"];
+/// Words that name sending anywhere in a prohibition ("but don't send it").
+const SENT_WORDS: &[&str] = &["send", "sends", "sending", "sent", "unsent", "submit", "submits", "submitting",
+    "submitted", "post", "posting", "publish", "publishing", "deliver", "delivering"];
+
+/// The goal's words lowercase, glyphs standing alone and dashes, plus signs and apostrophes folded as `key_tokens`
+/// folds them.
+fn fold_keys(text: &str) -> String {
+    text.chars().flat_map(|c| match c {
+        '⌘' | '⇧' | '⌥' | '⌃' | '↩' | '⏎' | '⌤' | '↵' => vec![' ', c, ' '],
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{FE63}' | '\u{FF0D}' => vec!['-'],
+        '\u{FF0B}' | '\u{FE62}' => vec!['+'],
+        '\u{2018}' | '\u{2019}' => vec!['\''],
+        c => vec![c],
+    }).collect::<String>().to_lowercase()
+}
+
+const WORD_TRIM: &[char] = &['.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}', '"', '\'', '“', '”', '«', '»',
+    '`', '\u{FE0F}'];
+
+/// One folded word without surrounding punctuation; punctuation alone stays as it is (a literal key: "press , then
+/// enter").
+fn bare(raw: &str) -> String {
+    let t = raw.trim_matches(WORD_TRIM);
+    if t.is_empty() { raw.to_string() } else { t.to_string() }
+}
+
+/// Whether a word names a Return in any spelling: "enter", "[Enter]", "kp_enter", "(re)enter", "↩".
+fn names_return(w: &str) -> bool {
+    w.chars().any(|c| matches!(c, '↩' | '⏎' | '⌤' | '↵')) || w.split(|c: char| !c.is_alphanumeric()).any(is_return_word)
+}
+
+fn is_neg(w: &str) -> bool {
+    subwords(w).any(|w| NEG_WORDS.contains(&w) || w.ends_with("n't"))
+}
+
+/// A word's parts between punctuation, apostrophes kept: "send—wait" is "send" and "wait" (review of c83f2a78).
+fn subwords(w: &str) -> impl Iterator<Item = &str> {
+    w.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|p| !p.is_empty())
+}
+
+/// A clause's words as the person meant them, for what they ask: a quoted name they click ("click “Send”", "do not
+/// click on the “Send” button") is read for its own words; any other quote is data ("type “send it”", "search for
+/// “enter sandman”") and never is.
+fn spoken(words: &[String], handles: &HashMap<String, String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let clicked = words[..i].iter().rev().find(|w| !matches!(w.as_str(), "on" | "the"))
+            .is_some_and(|v| matches!(v.as_str(), "click" | "select" | "choose" | "pick"));
+        // Each word whole ("↩") and in its parts ("send—wait").
+        let mut put = |w: &str| {
+            out.push(w.to_string());
+            out.extend(subwords(w).map(str::to_string));
+        };
+        match handle(w, handles) {
+            Some(lit) if clicked => fold_keys(lit).split_whitespace().for_each(&mut put),
+            Some(_) => {}
+            None => put(w),
+        }
     }
-    boxes.into_iter().filter(|e| hits(e) == best).collect()
+    out
+}
+
+/// Whether these words send: a Return in any spelling, or sending or submitting.
+fn sends_in(words: &[String]) -> bool {
+    words.iter().any(|w| SEND_WORDS.contains(&w.as_str()) || names_return(w))
+}
+
+/// Whether typed-at-the-cursor text the person didn't quote is really instructions about sending ("type hello but do
+/// not submit and press Enter"): such text is never typed (review of c83f2a78).
+pub(super) fn dictation_sends(text: &str) -> bool {
+    let folded = fold_keys(text);
+    let words: Vec<String> = folded.split_whitespace().flat_map(|w| std::iter::once(w).chain(subwords(w))).map(str::to_string).collect();
+    sends_in(&words)
+}
+
+/// Whether a clause starts in `rest`: past joiners and courtesy, a step verb, a key or Return, or a prohibition.
+fn starts_clause(rest: &[String]) -> bool {
+    let Some(w) = rest.iter().find(|w| !CLAUSE_LEAD.contains(&w.as_str())) else { return false };
+    STEP_VERBS.contains(&w.as_str()) || is_neg(w) || w == "do" || modifier(w).is_some() || names_return(w)
+}
+
+/// The goal's clauses: split at every comma or semicolon that ends a word, and at "and", "then" or "but" when a step
+/// or a prohibition follows. "click Save and Stop" stays one clause; "click Pay Now and press Enter" is two. `None`
+/// when a click's name could run on: "click Save and Send" is "Save and Send", or "Save" then sending (review of
+/// c83f2a78); a quoted name or "then" says which.
+fn clauses(text: &str, handles: &HashMap<String, String>) -> Option<Vec<Vec<String>>> {
+    let folded = fold_keys(text);
+    let raw: Vec<&str> = folded.split_whitespace().collect();
+    let words: Vec<String> = raw.iter().map(|r| bare(r)).collect();
+    let mut out: Vec<Vec<String>> = vec![Vec::new()];
+    for (i, w) in words.iter().enumerate() {
+        let joiner = matches!(w.as_str(), "and" | "then" | "but" | "&");
+        let begun = out.last().is_some_and(|c| c.iter().any(|w| !CLAUSE_LEAD.contains(&w.as_str())));
+        if joiner && begun && starts_clause(&words[i..]) {
+            let cur = out.last().unwrap();
+            let mut lead = cur.iter().skip_while(|w| CLAUSE_LEAD.contains(&w.as_str()));
+            let clicks = lead.next().is_some_and(|v| matches!(v.as_str(), "click" | "select" | "choose" | "pick"));
+            let quoted = lead.all(|w| handle(w, handles).is_some() || matches!(w.as_str(), "on" | "the" | "button"));
+            let next = words[i + 1..].iter().find(|w| !CLAUSE_LEAD.contains(&w.as_str()));
+            let runs_on = next.is_some_and(|n| SEND_WORDS.contains(&n.as_str()) || names_return(n) || modifier(n).is_some());
+            if clicks && !quoted && w != "then" && runs_on {
+                return None;
+            }
+            out.push(Vec::new());
+        }
+        out.last_mut().unwrap().push(w.clone());
+        let r = raw[i];
+        if (r.len() > 1 && r.ends_with([',', ';'])) || r == ";" {
+            out.push(Vec::new());
+        }
+    }
+    // Courtesy on its own ("…, please", "…, thanks") is no clause.
+    out.retain(|c| c.iter().any(|w| !CLAUSE_LEAD.contains(&w.as_str()) && !CLAUSE_TRAIL.contains(&w.as_str())));
+    Some(out)
+}
+
+/// One clause, read exactly.
+enum Clause {
+    /// A prohibition, correction or condition, and whether it names sending.
+    Neg(bool),
+    Step(Step),
+}
+
+fn handle<'a>(w: &str, handles: &'a HashMap<String, String>) -> Option<&'a String> {
+    (w.len() > 1 && w.starts_with('v') && w[1..].chars().all(|c| c.is_ascii_digit())).then(|| handles.get(w)).flatten()
+}
+
+/// The Return chord these words are and nothing else ("the shift+enter key", "⇧ enter"), or `None`.
+fn return_chord(words: &[String]) -> Option<String> {
+    let mut w = words;
+    if let [first, rest @ ..] = w { if first == "the" { w = rest } }
+    if let [rest @ .., last] = w { if matches!(last.as_str(), "key" | "keys" | "button") { w = rest } }
+    chord(&key_tokens(&w.join(" ")))
+}
+
+/// Every reading of a click's object: the words as said, and the same without "on", "the" or "button" around them.
+/// A click goes only when exactly one control on screen has any of these names, so "click On Hold" never lands on
+/// "Hold" while "On Hold" is there too (review of 36583478). A quoted name is the quote's words only.
+fn click_names(rest: &[String], handles: &HashMap<String, String>) -> Option<Vec<Vec<String>>> {
+    let syntax = |w: &str| matches!(w, "on" | "the" | "button");
+    if let Some(lit) = rest.iter().find_map(|w| handle(w, handles)) {
+        let quoted = rest.iter().filter(|w| handle(w, handles).is_some()).count() == 1
+            && rest.iter().all(|w| handle(w, handles).is_some() || syntax(w));
+        let words = label_words(lit);
+        return (quoted && !words.is_empty()).then(|| vec![words]);
+    }
+    let words: Vec<String> = rest.iter().flat_map(|w| label_words(w)).collect();
+    let mut names: Vec<Vec<String>> = Vec::new();
+    for on in [false, true] {
+        for the in [false, true] {
+            for button in [false, true] {
+                let mut w: &[String] = &words;
+                if on { match w { [f, r @ ..] if f == "on" => w = r, _ => continue } }
+                if the { match w { [f, r @ ..] if f == "the" => w = r, _ => continue } }
+                if button { match w { [r @ .., l] if l == "button" => w = r, _ => continue } }
+                if !w.is_empty() && !names.iter().any(|n| n == w) {
+                    names.push(w.to_vec());
+                }
+            }
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+fn read_clause(words: &[String], handles: &HashMap<String, String>) -> Option<Clause> {
+    if words.iter().any(|w| is_neg(w)) || words.windows(2).any(|p| p[0] == "do" && p[1] == "not") {
+        return Some(Clause::Neg(spoken(words, handles).iter().any(|w| SENT_WORDS.contains(&w.as_str()) || names_return(w))));
+    }
+    let mut w = words;
+    while let [first, rest @ ..] = w {
+        if !CLAUSE_LEAD.contains(&first.as_str()) { break }
+        w = rest;
+    }
+    let (verb, rest) = w.split_first()?;
+    if matches!(verb.as_str(), "click" | "select" | "choose" | "pick") {
+        return click_names(rest, handles).map(|names| Clause::Step(Step::Click(names)));
+    }
+    let mut w = w;
+    while let [rest @ .., last] = w {
+        if !CLAUSE_TRAIL.contains(&last.as_str()) || rest.is_empty() { break }
+        w = rest;
+    }
+    let (verb, rest) = w.split_first()?;
+    match (verb.as_str(), rest) {
+        ("type" | "write" | "enter", [h]) if handle(h, handles).is_some() => Some(Clause::Step(Step::Typed(h.clone()))),
+        ("send" | "submit", [] | [_]) if rest.iter().all(|r| matches!(r.as_str(), "it" | "this" | "that" | "message")) =>
+            Some(Clause::Step(Step::Return("return".into()))),
+        ("send" | "submit", [the, message]) if the == "the" && message == "message" => Some(Clause::Step(Step::Return("return".into()))),
+        ("press" | "hit" | "tap" | "push", _) => match return_chord(rest) {
+            Some(c) => Some(Clause::Step(Step::Return(c))),
+            None => spoken_key(rest).filter(|k| submits(k).is_none()).map(|k| Clause::Step(Step::Key(k))),
+        },
+        _ => return_chord(w).map(|c| Clause::Step(Step::Return(c))),
+    }
+}
+
+/// `Request` for a goal's words, handles in place: typed text is a handle, so its words never name or forbid a key.
+pub(super) fn read_request(text: &str, handles: &HashMap<String, String>) -> Request {
+    let text = keys_unquoted(text, handles);
+    // Any word that sends, anywhere and in any punctuation, a clicked quoted name included, means the request is read
+    // whole: no clause and no first word decides that alone (review of c83f2a78).
+    let folded = fold_keys(&text);
+    let all: Vec<String> = folded.split_whitespace().map(bare).collect();
+    let sends = sends_in(&spoken(&all, handles));
+    let Some(parts) = clauses(&text, handles) else {
+        return if sends { Request::Unclear } else { Request::Free };
+    };
+    let read: Vec<Option<Clause>> = parts.iter().map(|c| read_clause(c, handles)).collect();
+    // A prohibition that names posting or publishing ("but don't post it") is read whole too.
+    if !sends && !read.iter().any(|c| matches!(c, Some(Clause::Neg(true)))) {
+        return Request::Free;
+    }
+    let mut steps: Vec<Step> = Vec::new();
+    let mut negative = false;
+    for c in read {
+        match c {
+            None => return Request::Unclear,
+            Some(Clause::Neg(_)) => negative = true,
+            Some(Clause::Step(step)) => steps.push(step),
+        }
+    }
+    let returns: Vec<usize> = steps.iter().enumerate().filter(|(_, s)| matches!(s, Step::Return(_))).map(|(i, _)| i).collect();
+    match (returns.as_slice(), negative) {
+        ([], true) => Request::Draft,
+        // No Return: one step that sends, exactly ("click Send", "click “Save and Send”"), and nothing else, ever
+        // (review of c83f2a78: "Click Send" was the model's to plan, and it clicked Delete and pressed Return).
+        ([], false) if steps.len() == 1 => Request::Steps(steps),
+        // One Return, at most one step before it and at most one after it.
+        ([r], false) if *r <= 1 && steps.len() - r <= 2 => Request::Steps(steps),
+        _ => Request::Unclear,
+    }
+}
+
+/// `text` with each quoted piece that is one whole Return chord put back in place of its handle (see
+/// `asked_return_in`); every other handle stays as it is. `prior_step` reads the same words, so press “Shift+Enter”
+/// after typing finds its step (review of f2fa1fd7: it saw "press v2" and refused the right chord).
+fn keys_unquoted(text: &str, handles: &HashMap<String, String>) -> String {
+    let mut words: Vec<String> = Vec::new();
+    for raw in text.split_whitespace() {
+        let core = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        let pressed = words.last().is_some_and(|w| {
+            matches!(w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str(), "press" | "hit" | "tap" | "push" | "the")
+        });
+        let literal = handles.get(core).filter(|lit| {
+            let tokens = key_tokens(lit);
+            chord(&tokens).is_some_and(|c| pressed || c.contains('+'))
+        });
+        words.push(match literal {
+            Some(lit) => raw.replacen(core, lit, 1),
+            None => raw.to_string(),
+        });
+    }
+    words.join(" ")
+}
+
+/// One step of a request read whole: the only act it allows, exactly as the words name it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Step {
+    /// Typing exactly this handle's text at the cursor.
+    Typed(String),
+    /// Pressing exactly this key combo, in the shared grammar; never a Return.
+    Key(String),
+    /// Clicking the one control on screen whose name is exactly one of these readings of the words, no more and no
+    /// fewer, with no other control named by any of them.
+    Click(Vec<Vec<String>>),
+    /// Pressing exactly this Return chord ("return", "shift+return").
+    Return(String),
+}
+
+/// What a click on `target` proves: its name's words, and every listed control's name.
+fn clicked(o: &Observation, target: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    let have = label_words(&find_element(o, target)?.label);
+    if have.is_empty() { return None }
+    Some((have, o.elements.iter().map(|e| label_words(&e.label)).collect()))
+}
+
+/// Whether a control named `have` is the one the words mean: its name is one of their readings, and no other
+/// control on screen is named by any of them.
+fn names_one(names: &[Vec<String>], have: &[String], screen: &[Vec<String>]) -> bool {
+    names.iter().any(|n| n == have) && screen.iter().filter(|l| names.contains(l)).count() == 1
+}
+
+/// Whether `verb` is exactly the step the words name: the text at the cursor, the key combo, a click on the one
+/// control the words name, or the Return chord itself.
+pub(super) fn is_step(step: &Step, verb: &Verb, o: &Observation) -> bool {
+    match (step, verb) {
+        (Step::Typed(h), Verb::TypeText { target: None, value }) => value == h,
+        (Step::Key(k), Verb::PressKey { keys }) => keys == k,
+        (Step::Click(names), Verb::Click { target }) => clicked(o, target).is_some_and(|(have, screen)| names_one(names, &have, &screen)),
+        (Step::Return(want), Verb::PressKey { keys }) => submits(keys).is_some_and(|c| c == *want),
+        _ => false,
+    }
+}
+
+/// A step in plain words, for what was or wasn't done ("press Return", "type that").
+fn step_words(step: &Step) -> String {
+    match step {
+        Step::Typed(_) => "type that".into(),
+        Step::Key(k) | Step::Return(k) => format!("press {}", key_label(k)),
+        Step::Click(_) => "click it".into(),
+    }
+}
+
+/// The one check on a request read whole (`Request::Steps`). `done` steps were seen to go in; `tried` says the next
+/// one was sent and not seen to go in. Only exactly the next step goes; nothing is retried; skipping a step is never
+/// success; and once the last went, nothing more goes (Continue included). Whether a step went in is the helper's
+/// proof on its receipt, never the words. Returns the refusal (kind, code, sentence), or `None` to go on.
+pub(super) fn step_gate(steps: &[Step], done: usize, tried: bool, verb: &Verb, o: &Observation)
+    -> Option<(&'static str, &'static str, String)> {
+    let Some(next) = steps.get(done) else {
+        return Some(("status", "request_spent", "I already did what you asked".into()));
+    };
+    let what = step_words(next);
+    if tried {
+        return Some(("warn", "step_unconfirmed", format!("I tried to {what} once but couldn't confirm it went in, so I didn't go on")));
+    }
+    if matches!(verb, Verb::Finish { .. }) {
+        return Some(("steer", "step_skipped", format!("I didn't {what}, so that isn't done")));
+    }
+    if !is_effect(verb) || is_step(next, verb, o) {
+        return None;
+    }
+    let returns = matches!(verb, Verb::PressKey { keys } if submits(keys).is_some());
+    Some(match (next, returns, verb) {
+        (Step::Return(_), true, _) => ("steer", "submit_key_mismatch", "That wasn't the key you asked for, so I didn't press it".into()),
+        (Step::Return(k), false, _) => ("steer", "submit_due", format!("{} was next, so I didn't do anything else", key_label(k))),
+        (_, true, _) => ("steer", "submit_early", "Return comes after another step, so I didn't press it yet".into()),
+        (Step::Typed(_), _, Verb::ReplaceField { .. } | Verb::TypeText { .. } | Verb::TypeTextAt { .. }) => ("steer", "edit_mismatch",
+            "I'd have typed somewhere other than the cursor, so I didn't. Say which box, like type “hi” into Message".into()),
+        (Step::Click(_), _, Verb::Click { .. }) => ("steer", "click_mismatch",
+            "I couldn't find exactly the one control you named, so I didn't click it".into()),
+        _ => ("steer", "step_mismatch", "That wasn't exactly the step you asked for, so I didn't do it".into()),
+    })
+}
+
+/// A verb that can put something into an app. Looking, pointing, waiting, asking and stopping are never gated.
+fn is_effect(verb: &Verb) -> bool {
+    matches!(verb, Verb::Click { .. } | Verb::ClickAt { .. } | Verb::Scroll { .. } | Verb::ScrollAt { .. }
+        | Verb::ReplaceField { .. } | Verb::TypeText { .. } | Verb::TypeTextAt { .. } | Verb::PressKey { .. })
+}
+
+/// A control name's words, lowercase, as `read_request` reads the person's words.
+/// Symbols stay: "$10" is never "€10", "C++" never "C#", "Pay +" never "Pay" (review of c83f2a78). Only a decorative
+/// mark on its own ("➤", "•", "›") and punctuation around a word are no part of the name.
+pub(super) fn label_words(label: &str) -> Vec<String> {
+    fold_keys(label).split_whitespace()
+        .map(|w| w.trim_matches(|c: char| WORD_TRIM.contains(&c) || c == '…'))
+        .filter(|w| w.chars().any(|c| c.is_alphanumeric() || c.is_ascii_punctuation()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// "minus", "-", "cmd + a", "shift+tab", "the escape key" as one combo in the shared grammar, or `None`.
+fn spoken_key(words: &[String]) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let n = words.len();
+    for (i, w) in words.iter().enumerate() {
+        let w = w.as_str();
+        if matches!(w, "the" | "key" | "button") || (matches!(w, "+" | "plus") && i + 1 < n) {
+            continue;
+        }
+        if w.len() > 1 && w.contains('+') {
+            parts.extend(w.split('+').filter(|p| !p.is_empty()));
+            if w.ends_with("++") { parts.push("+") }
+        } else {
+            parts.push(w);
+        }
+    }
+    let (key, mods) = parts.split_last()?;
+    // "+" alone is a shifted "=", as the planner presses it.
+    if mods.is_empty() && matches!(*key, "+" | "plus") {
+        return Some("shift+equal".into());
+    }
+    let mut combo: Vec<&str> = Vec::new();
+    for m in mods {
+        combo.push(modifier(m)?);
+    }
+    let key = match *key {
+        "-" | "minus" | "hyphen" | "dash" => "minus",
+        "=" | "equal" | "equals" => "equal",
+        "," | "comma" => "comma",
+        "." | "period" | "dot" => "period",
+        "/" | "slash" => "slash",
+        "\\" | "backslash" => "backslash",
+        ";" | "semicolon" => "semicolon",
+        "'" | "quote" | "apostrophe" => "quote",
+        "`" | "grave" | "backtick" => "grave",
+        "[" => "leftbracket",
+        "]" => "rightbracket",
+        "esc" | "escape" => "escape",
+        "space" | "spacebar" => "space",
+        "backspace" | "delete" => "delete",
+        k => k,
+    };
+    let mut ordered: Vec<&str> = apex_core::computer_live::KEY_MODIFIERS.into_iter().filter(|m| combo.contains(m)).collect();
+    if ordered.len() != combo.len() { return None }
+    ordered.push(key);
+    let out = ordered.join("+");
+    apex_core::computer_live::is_key_combo(&out).then_some(out)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Word(String),
+    /// `+`, `-` or "plus", standing between key names.
+    Sep,
+}
+
+/// Lowercase words split on spaces, with ⌘⇧⌥⌃ and ↩⏎⌤ standing alone and surrounding punctuation trimmed. Dashes,
+/// full-width plus and curly apostrophes are folded to their plain forms first. `+` and `-` separate only key names
+/// ("shift+return", "shift - enter", "⇧+Return", "Shift +Enter", "shift plus return"), even at a word's edge (review
+/// of 3e875f5f: "⇧+Return" left a "+return" word and became plain Return); anywhere else they are a literal key or
+/// part of a word and stay one token ("-", "e-mail"), so they never vanish.
+fn key_tokens(text: &str) -> Vec<Tok> {
+    const TRIM: &[char] = &['.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}', '"', '\'', '“', '”', '«', '»', '`', '\u{FE0F}'];
+    let spaced: String = text.chars().flat_map(|c| match c {
+        '⌘' | '⇧' | '⌥' | '⌃' | '↩' | '⏎' | '⌤' | '↵' => vec![' ', c, ' '],
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{FE63}' | '\u{FF0D}' => vec!['-'],
+        '\u{FF0B}' | '\u{FE62}' => vec!['+'],
+        '\u{2018}' | '\u{2019}' => vec!['\''],
+        c => vec![c],
+    }).collect();
+    let mut out = Vec::new();
+    for raw in spaced.split_whitespace() {
+        let word = raw.to_lowercase();
+        if matches!(word.as_str(), "+" | "-" | "plus") {
+            out.push(Tok::Sep);
+            continue;
+        }
+        let trimmed = word.trim_matches(TRIM);
+        // Only punctuation: a literal key ("press , then enter"), kept whole.
+        let word = if trimmed.is_empty() { word.as_str() } else { trimmed };
+        let parts: Vec<&str> = word.split(['+', '-']).collect();
+        let named = parts.iter().filter(|p| !p.is_empty()).count();
+        if parts.len() > 1 && named > 0 && parts.iter().all(|p| p.is_empty() || modifier(p).is_some() || is_return_word(p)) {
+            for (n, p) in parts.iter().enumerate() {
+                if n > 0 { out.push(Tok::Sep) }
+                if !p.is_empty() { out.push(Tok::Word((*p).to_string())) }
+            }
+        } else {
+            out.push(Tok::Word(word.to_string()));
+        }
+    }
+    out
+}
+
+fn is_return_word(w: &str) -> bool {
+    matches!(w, "return" | "enter" | "↩" | "⏎" | "⌤" | "↵")
+}
+
+/// Exactly one chord: modifiers, each once, joined by separators or spaces, ending in Return or Enter.
+fn chord(tokens: &[Tok]) -> Option<String> {
+    let (Tok::Word(key), body) = tokens.split_last()? else { return None };
+    if !is_return_word(key) {
+        return None;
+    }
+    let mut mods: Vec<&'static str> = Vec::new();
+    let mut after_sep = false;
+    for t in body {
+        match t {
+            Tok::Sep if !mods.is_empty() && !after_sep => after_sep = true,
+            Tok::Word(w) => {
+                let m = modifier(w)?;
+                if mods.contains(&m) { return None }
+                mods.push(m);
+                after_sep = false;
+            }
+            Tok::Sep => return None,
+        }
+    }
+    if after_sep && mods.is_empty() { return None }
+    Some(return_combo(&mods))
+}
+
+fn modifier(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "shift" | "⇧" => "shift",
+        "cmd" | "command" | "⌘" => "cmd",
+        "option" | "opt" | "alt" | "⌥" => "option",
+        "ctrl" | "control" | "⌃" => "ctrl",
+        "fn" | "function" | "globe" => "fn",
+        _ => return None,
+    })
+}
+
+/// "cmd+shift+return" in the shared grammar's modifier order (`KEY_MODIFIERS`), each modifier once, fn kept.
+fn return_combo(mods: &[&str]) -> String {
+    let mut out: Vec<&str> = apex_core::computer_live::KEY_MODIFIERS.into_iter().filter(|m| mods.contains(m)).collect();
+    out.push("return");
+    out.join("+")
+}
+
+/// A key the model proposes that would submit the box: Return or Enter, with or without modifiers. Returns the
+/// exact combo, every modifier kept in the Host's order and Enter spelled as Return, so the same set of modifiers
+/// always compares equal however it was written (review of 0a6cd613: "shift+cmd+return" and "fn+shift+return"
+/// were refused against the same request).
+fn submits(keys: &str) -> Option<String> {
+    let mut parts: Vec<&str> = keys.split('+').collect();
+    let key = parts.pop()?;
+    if !matches!(key, "return" | "enter" | "kp_enter" | "keypad_enter") {
+        return None;
+    }
+    Some(return_combo(&parts))
+}
+
+/// A combo the Host may send `into` a field: Return, with or without modifiers.
+fn is_return(keys: &str) -> bool {
+    keys.rsplit('+').next() == Some("return")
+}
+
+/// The box still shows what was typed into it (as the helper cleans a shown value: trimmed, at most 120
+/// characters). The helper checks the exact text again on the same native field before Return; this only keeps a
+/// box with the same name but another draft in it from ever being proposed. A box that shows no value passes here.
+fn shows_typed(shown: Option<&str>, typed: &str) -> bool {
+    let typed = typed.trim();
+    match shown {
+        None => true,
+        Some(v) => v == typed || (typed.chars().count() > 100 && !v.is_empty() && typed.starts_with(v)),
+    }
 }
 
 /// Box names the app can show (`plain_label`), each once, after `head`, within the 160 characters it shows.
@@ -510,9 +1106,12 @@ fn verb_name(verb: &Verb) -> &'static str {
         Verb::Inspect { .. } => "inspect",
         Verb::Point { .. } => "point",
         Verb::Click { .. } => "click",
+        Verb::ClickAt { .. } => "click_at",
         Verb::Scroll { .. } => "scroll",
+        Verb::ScrollAt { .. } => "scroll_at",
         Verb::ReplaceField { .. } => "replace_field",
         Verb::TypeText { .. } => "type_text",
+        Verb::TypeTextAt { .. } => "type_text_at",
         Verb::PressKey { .. } => "press_key",
         Verb::Wait { .. } => "wait",
         Verb::Ask { .. } => "ask",
@@ -529,7 +1128,10 @@ fn verb_facts(verb: &Verb, o: &Observation) -> (&'static str, Option<String>, Op
         Verb::Point { target: Target::Ref(t) } => ("point", Some(t)),
         Verb::Point { .. } => ("point", None),
         Verb::Click { target } => ("click", Some(target)),
+        Verb::ClickAt { .. } => ("click_at", None),
         Verb::Scroll { target, .. } => ("scroll", Some(target)),
+        Verb::ScrollAt { .. } => ("scroll_at", None),
+        Verb::TypeTextAt { .. } => ("type_text_at", None),
         Verb::ReplaceField { target, .. } => ("replace_field", Some(target)),
         Verb::TypeText { target, .. } => ("type_text", target.as_ref()),
         Verb::PressKey { .. } => ("press_key", None),
@@ -587,11 +1189,28 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
     let mut previous_results: Option<progress::Results> = None;
     let mut confirmation: Option<progress::Confirmation> = None;
     let mut waited_for_player = false;
-    let mut unchanged_scrolls = 0;
     let mut retried_scroll = false;
     let mut last_receipt: Option<Receipt> = None;
     // Set once an act is sent; `last_receipt` can't tell, as each decision takes it.
     let mut acted = false;
+    // `at` acts whose pixels changed before the press, re-planned from a fresh look (twice at most).
+    let mut replans = 0u8;
+    // The box a direct typing command named, by label and role, for a following Return (`submit`).
+    let mut bound_field: Option<(String, String)> = None;
+    // An act whose effect the helper couldn't confirm (`Core::unproven`): the goal never ends as "All done" after it
+    // (primitive review of 0a262acf: typing aimed at a button, or two blind scrolls, then Finish, said "All done").
+    // A scroll the helper couldn't confirm (`Core::blind_scroll`): no other scroll follows it in this goal, only the
+    // helper's own proof (the bound scroll bar moving the way it was scrolled) lets scrolling go on. The Host reading
+    // progress off the screen was routed around in four reviews running (0a262acf, ab9f59fb, 9c8bb0f3 and the 011479e5
+    // candidate). Both belong to the goal, not this generation: Continue keeps them, and an act sent in an earlier
+    // generation whose receipt never settled counts as unproven here (primitive review of 94d1cfe1).
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen {
+            return None;
+        }
+        core.fold_sent();
+    }
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
@@ -631,11 +1250,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         let resolved = (run.deps.profile)(profile.as_deref());
         run.deps.activity.log("profile", match &resolved {
-            Some((c, level)) => json!({"found":true,"level":format!("{level:?}").to_lowercase(),"provider":c.key_name.as_deref().map(code),
+            Some((c, level, vision)) => json!({"found":true,"vision":vision,"level":format!("{level:?}").to_lowercase(),"provider":c.key_name.as_deref().map(code),
                 "model":code(&c.model),"route":format!("{:?}",c.route).to_lowercase()}),
             None => json!({"found":false,"level":"none","why":if profile.is_none() {"none_selected"} else {"unqualified_or_stale"}}),
         });
-        let Some((config, level)) = resolved else {
+        let Some((config, level, vision)) = resolved else {
             return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
         };
         let goal = local_goal.clone().or(goal);
@@ -645,6 +1264,59 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
+        // The request read whole (review of 36583478): once it mentions a Return, Enter, sending or submitting, the
+        // steps its words name are the only acts allowed, and anything the Host can't read exactly stops it before
+        // any input. A named edit is its own checked replacement; its next step is read below.
+        let request = if field.is_some() { Request::Free } else { read_request(&goal_text, &handles) };
+        match request {
+            Request::Unclear => {
+                run.deps.activity.log("notice", json!({"code":"request_unclear"}));
+                return run.end(gen, "steer", "request_unclear",
+                    "I couldn't tell exactly what to do around Return, so I didn't do anything. Ask for one step and Return, like type “hi” and press enter");
+            }
+            Request::Draft => {
+                run.deps.activity.log("notice", json!({"code":"submit_forbidden"}));
+                return run.end(gen, "steer", "submit_forbidden",
+                    "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message");
+            }
+            Request::Free | Request::Steps(_) => {}
+        }
+        // The only acts this request allows, in order, when its words were read whole.
+        let steps = match request { Request::Steps(s) => Some(s), _ => None };
+        if steps.as_deref().is_some_and(click_then_return) {
+            return click_return(run, gen);
+        }
+        // After a named edit, a next step that sends is one clear Return, or one step and then the Return; decided
+        // before the box is touched (reviews of 26332ff5 and 36583478: "…and press [Enter] twice" or "…and send it
+        // only after I confirm" replaced the text first). A prohibition or condition there stops it too: the box is
+        // never changed for a request the Host can't finish as said.
+        let mut host_return = None;
+        // A click that sends after a named edit ("…and click Send") must name one control on this screen before the
+        // box is touched (review of c83f2a78: "…and click Send twice" edited, then refused).
+        let mut then_click = None;
+        if let Some(t) = then.as_deref() {
+            let read = read_request(t, &handles);
+            let then_steps = match &read { Request::Steps(s) => s.as_slice(), _ => &[] };
+            match (&read, then_steps) {
+                // Refused before the box is touched, as on its own.
+                _ if click_then_return(then_steps) => return click_return(run, gen),
+                (_, [Step::Click(names)]) => then_click = Some(names.clone()),
+                (_, [Step::Return(chord)]) => host_return = Some(chord.clone()),
+                // One step then the Return ("…and press - then enter"), or one step that sends: a goal of its own
+                // once the edit went in, read the same way.
+                (_, [_] | [_, Step::Return(_)]) | (Request::Free, _) => {}
+                (Request::Draft, _) => {
+                    run.deps.activity.log("notice", json!({"code":"submit_forbidden"}));
+                    return run.end(gen, "steer", "submit_forbidden",
+                        "You said not to send, so I didn't do anything. To type without sending, say just type “hi” into Message");
+                }
+                _ => {
+                    run.deps.activity.log("notice", json!({"code":"tail_unclear"}));
+                    return run.end(gen, "steer", "tail_unclear",
+                        "I couldn't tell exactly what you want after typing, so I didn't do anything. Ask for one step after it, like type “hi” into Message and press enter");
+                }
+            }
+        }
 
         let view = {
             let mut core = run.core.lock().unwrap();
@@ -655,7 +1327,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             core.next_view += 1;
             view
         };
-        let observed = run.rpc.observe(view, ALLOW_IMAGE).await;
+        // Only a model that passed the click-by-pixel test at qualification is sent a screenshot.
+        let mut allow_image = vision;
+        let observed = run.rpc.observe(view, allow_image).await;
         run.alive(gen)?;
         let observed_code = match &observed {
             Ok(_) => "ok".to_string(),
@@ -665,11 +1339,19 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         run.deps.activity.log("observe", json!({"view":view,"rpc":observed_code,"parsed":observation.is_some(),
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
-        let Some(observation) = observation else {
+        let Some(mut observation) = observation else {
             return run.end(gen, "warn", "observe_failed", "I lost sight of the window");
         };
         if let Some(reason) = observation.withheld {
             return run.end(gen, "warn", withheld_code(reason), withheld_sentence(reason));
+        }
+        if let Some(names) = &then_click {
+            let screen: Vec<Vec<String>> = observation.elements.iter().map(|e| label_words(&e.label)).collect();
+            if !screen.iter().any(|l| names_one(names, l, &screen)) {
+                run.deps.activity.log("notice", json!({"code":"tail_unclear"}));
+                return run.end(gen, "steer", "tail_unclear",
+                    "I couldn't find exactly the one control you named after typing, so I didn't do anything");
+            }
         }
 
         if let Some(check) = &confirmation {
@@ -744,11 +1426,30 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 }
                 _ => goal_text,
             };
+            bound_field = Some((element.label.clone(), element.role.clone()));
             (Some(&element.element_ref), goal_text)
         } else {
             (None, goal_text)
         };
 
+        // Never forward unexpected pixels. Re-read the protected profile after the potentially
+        // slow capture and OCR: the image goes only while the same profile still has vision.
+        if !allow_image {
+            observation.image = None;
+        } else {
+            if !(run.deps.profile)(profile.as_deref())
+                .is_some_and(|(_, current_level, current_vision)| current_level == level && current_vision) {
+                return run.end(gen, "warn", "screenshots_off", "Window sharing changed. Please try again");
+            }
+            if !observation.image.as_ref().is_some_and(|i| i.format == "jpeg" && !i.base64.is_empty() && i.base64.len() <= 2_000_000) {
+                // The helper withheld the picture (a password field, a sheet, anything unsafe): this
+                // step is planned from the text list alone, and `at` is not allowed in it.
+                run.deps.activity.log("screenshot_withheld", json!({"step":step}));
+                observation.image = None;
+                allow_image = false;
+            }
+        }
+        run.alive(gen)?;
         let asked = std::time::Instant::now();
         // Reject an unprovable follow-up before editing the original field.
         if let Some(tail) = search_tail.as_deref().filter(|tail| !tail.is_empty()) {
@@ -798,13 +1499,13 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     intent_revision: rev,
                     last_receipt: last_receipt.clone(),
                     observation: observation.clone(),
-                    allow_image: ALLOW_IMAGE,
+                    allow_image,
                 },
                 cancel.clone(),
             ).await;
             run.alive(gen)?;
         run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
-            "model":code(&config.model),"latency_ms":asked.elapsed().as_millis() as u64,
+            "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
             "outcome":outcome_code(&decided),"status":match &decided { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
             match decided {
                 Ok(decision) => {
@@ -837,9 +1538,30 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if proposal.view != view {
             return run.end(gen, "warn", "view_changed", "The screen changed before I could act");
         }
+        // A pixel is meaningful only in the picture this step actually sent, and only inside it.
+        if let Some(at) = at_of(&proposal.verb) {
+            let inside = at[0] < observation.image_size[0] && at[1] < observation.image_size[1];
+            if !(allow_image && observation.image.is_some() && inside) {
+                run.deps.activity.log("notice", json!({"code":if inside { "at_without_screenshot" } else { "at_outside_image" }}));
+                let text = error_sentence(&DecisionError::Proposal(ProposalError::BadValue), acted).unwrap_or("The model gave an answer I can't use");
+                return run.end(gen, "warn", "model_error", text);
+            }
+        }
         if let Some(expected) = direct_target {
             if !matches!(&proposal.verb, Verb::ReplaceField { target, .. } if target == expected) {
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm the requested field");
+            }
+        }
+        // A request read whole allows exactly its steps, in order, each once, and nothing else; whether a step went
+        // in is the helper's proof on its receipt (see `step_gate`).
+        if let Some(steps) = &steps {
+            let (done, tried) = {
+                let core = run.core.lock().unwrap();
+                (core.steps_done, core.step_tried)
+            };
+            if let Some((kind, code, say)) = step_gate(steps, done, tried, &proposal.verb, &observation) {
+                run.deps.activity.log("notice", json!({"code":code}));
+                return run.end(gen, kind, code, &say);
             }
         }
 
@@ -903,6 +1625,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 };
                 return run.end(gen, "steer", "ask", text);
             }
+            Verb::Finish { .. } if run.core.lock().unwrap().unproven => {
+                return run.end(gen, "warn", "finish_unconfirmed", "I stopped there, but I couldn't confirm every step went in")
+            }
             Verb::Finish { .. } => return run.end(gen, "status", "finish", "All done"),
             Verb::Stop { reason } => {
                 let text = match reason {
@@ -918,6 +1643,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let ask = who.as_ref().map_or("Click that?".into(), |l| format!("Click “{l}”?"));
                 let doing = who.map_or("Clicking that".into(), |l| format!("Clicking “{l}”"));
                 (doing, ask, None)
+            }
+            Verb::ClickAt { .. } => ("Clicking there".into(), "Click here?".into(), None),
+            Verb::ScrollAt { direction, .. } => {
+                let way = if *direction == Direction::Down { "down" } else { "up" };
+                (format!("Scrolling {way} there"), format!("Scroll {way} here?"), None)
             }
             Verb::Scroll { direction, target, .. } => {
                 let way = if *direction == Direction::Down { "down" } else { "up" };
@@ -938,7 +1668,6 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 ("Typing into the field".into(), ask, Some(literal.clone()))
             }
             Verb::TypeText { value, .. } => {
-                // Multi-line text is allowed here only: \n (Return) and \t (Tab), nothing else.
                 let literal = handles.get(value).filter(|v| type_text_literal_ok(v));
                 let Some(literal) = literal else {
                     return run.end(gen, "steer", "bad_literal", "That text can't be typed — keep it to plain text under 4,000 characters");
@@ -946,7 +1675,24 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let preview = type_preview(literal);
                 (format!("Typing “{preview}”"), format!("Type “{preview}”?"), Some(literal.clone()))
             }
+            Verb::TypeTextAt { value, .. } => {
+                let literal = handles.get(value).filter(|v| type_text_literal_ok(v));
+                let Some(literal) = literal else {
+                    return run.end(gen, "steer", "bad_literal", "That text can't be typed — keep it to plain text under 4,000 characters");
+                };
+                let preview = type_preview(literal);
+                (format!("Typing “{preview}” there"), format!("Type “{preview}” there?"), Some(literal.clone()))
+            }
             Verb::PressKey { keys } => {
+                if let Some(combo) = submits(keys) {
+                    let armed = run.core.lock().unwrap().submit != Submit::None;
+                    // After a named edit in this goal, the model never sends Return or Enter itself: it goes through
+                    // the Host's one-use `submit` into that box, and once tried never again, Continue included
+                    // (review of 69b7809d).
+                    if armed {
+                        return submit(run, gen, &combo).await;
+                    }
+                }
                 let label = key_label(keys);
                 (format!("Pressing {label}"), format!("Press {label}?"), None)
             }
@@ -957,7 +1703,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let target: Option<&String> = match &proposal.verb {
             Verb::Click { target } | Verb::Scroll { target, .. } | Verb::ReplaceField { target, .. } => Some(target),
             Verb::TypeText { target, .. } => target.as_ref(),
-            Verb::PressKey { .. } => None,
+            // A pixel has no listed element: the helper checks the spot itself.
+            Verb::PressKey { .. } | Verb::ClickAt { .. } | Verb::ScrollAt { .. } | Verb::TypeTextAt { .. } => None,
             _ => return None,
         };
         let supervised = (run.deps.caps)().supervised && level == Level::Supervised;
@@ -976,6 +1723,18 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 };
                 return run.end(gen, "steer", "element_disabled", &disabled_sentence(plain_label(&element.label), what));
             }
+            // Typing is never aimed at a control that doesn't take text (primitive review of 0a262acf: the helper
+            // clicked a button or a link to focus it). The helper proves the field itself; this refuses the plain cases
+            // before anything is asked.
+            if matches!(&proposal.verb, Verb::TypeText { .. }) && NOT_TEXT_ROLES.contains(&element.role.as_str()) {
+                return run.end(gen, "steer", "not_a_text_box", "That isn't somewhere I can type, so I didn't type anything");
+            }
+        }
+        // This step is a scroll (not `scrolling`, which says the request is a scroll to the latest message).
+        let scroll_act = matches!(&proposal.verb, Verb::Scroll { .. } | Verb::ScrollAt { .. });
+        if scroll_act && run.core.lock().unwrap().blind_scroll {
+            run.deps.activity.log("notice", json!({"code":"scroll_no_progress"}));
+            return run.end(gen, "steer", "scroll_no_progress", "I couldn't confirm the last scroll moved anything, so I stopped");
         }
         if let Some(progress::Search::Submit { tail, .. }) = &search {
             if !tail.is_empty() {
@@ -1011,14 +1770,104 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return None;
         }
 
-        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref()).await?;
+        let at_act = at_of(&proposal.verb).is_some();
+        // Only an edit the request goes on from arms the helper's one Return into it; with nothing after it, the
+        // edit is the end of the request and leaves nothing pending (review of e3d9064b).
+        // A step of a request read whole that a Return follows arms the helper the same way (primitive review of
+        // 9b2760b5): the Return then goes only into the very field that step changed, still holding what it left
+        // there, with real input in between ending the goal.
+        // A click never does: no Return follows one (`click_then_return`).
+        let feeds_return = steps.as_ref().is_some_and(|s| {
+            let done = run.core.lock().unwrap().steps_done;
+            matches!(s.get(done + 1), Some(Step::Return(_)))
+                && matches!((s.get(done), &proposal.verb), (Some(Step::Typed(_)), Verb::TypeText { target: None, .. })
+                    | (Some(Step::Key(_)), Verb::PressKey { .. }))
+        });
+        let arm = (bound_field.is_some() && then.is_some()) || feeds_return;
+        // Past `step_gate`, an act of a request read whole is its next step: spent the moment it is sent, never
+        // before (review of 7f4ac432: a takeover before approval sends nothing).
+        let step_act = steps.is_some() && is_effect(&proposal.verb);
+        {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen {
+                return None;
+            }
+            core.pending_step = step_act;
+            core.pending_scroll = scroll_act;
+        }
+        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm).await;
+        {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation == gen {
+                core.pending_step = false;
+                core.pending_scroll = false;
+            }
+        }
+        let receipt = receipt?;
         acted = true;
+        let confirmed = receipt.status == ReceiptStatus::Verified && receipt.effects >= 1;
+        {
+            // Only this generation's own receipt settles the act it sent; with no receipt (`receipt?` above) the act
+            // stays sent and unproven for the next generation.
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen {
+                return None;
+            }
+            core.settle_sent(scroll_act, confirmed,
+                receipt.effects >= 1 || matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::Uncertain));
+        }
+        // A step of a request read whole counts only on the helper's verified receipt with an effect: nothing else
+        // (not checked, no visible change, uncertain) is success or lets the next step go, and nothing is retried.
+        if let (Some(steps), true) = (&steps, step_act) {
+            let verified = receipt.status == ReceiptStatus::Verified && receipt.effects >= 1;
+            let (index, last) = {
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen {
+                    return None;
+                }
+                let index = core.steps_done;
+                if verified {
+                    core.steps_done += 1;
+                    core.step_tried = false;
+                }
+                (index, core.steps_done == steps.len())
+            };
+            let step = &steps[index.min(steps.len() - 1)];
+            if verified && last {
+                let say = match step { Step::Return(k) => format!("Pressed {}", key_label(k)), _ => "All done".into() };
+                return run.end(gen, "status", "done", &say);
+            }
+            if !verified && matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange) {
+                run.deps.activity.log("notice", json!({"code":"step_unconfirmed"}));
+                return run.end(gen, "warn", "step_unconfirmed",
+                    &format!("I tried to {} once but couldn't confirm it went in, so I stopped", step_words(step)));
+            }
+        }
         match receipt.status {
+            // The helper re-checked the pixels at the spot right before pressing and they had
+            // changed (a page loaded, a list moved): nothing was done. Look again and re-plan.
+            ReceiptStatus::Stale if at_act && receipt.detail == "content_changed" && replans < 2 => {
+                replans += 1;
+                run.deps.activity.log("notice", json!({"code":"content_changed","replan":replans}));
+                last_receipt = Some(receipt);
+                continue;
+            }
             // A single-field command is complete. Don't send the edited field
             // back to the provider or let it propose a follow-up submit.
             ReceiptStatus::Verified if field.is_some() && receipt.effects == 1 => {
-                // "…and press enter": the next step is a goal of its own, in the person's words,
-                // planned from a fresh look at the window.
+                // From here until a new goal, Return goes only through `submit`, once, into this box.
+                if let Some((label, role)) = bound_field.take().filter(|_| then.is_some()) {
+                    let mut core = run.core.lock().unwrap();
+                    if core.planning_generation != gen {
+                        return None;
+                    }
+                    core.submit = Submit::Armed(label, role, value.clone().unwrap_or_default());
+                }
+                // "…and press enter": sent by the Host, never planned.
+                if let Some(combo) = host_return.as_deref() {
+                    return submit(run, gen, combo).await;
+                }
+                // Anything else is a goal of its own, in the person's words, planned from a fresh look.
                 let Some(next) = then.as_deref().and_then(Goal::parse) else {
                     let message = if no_return { "Typed, but you said not to press Return, so I didn't" } else { "Typed without submitting" };
                     return run.end(gen, "status", "typed", message);
@@ -1075,15 +1924,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if cursor_only =>
                 return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the text"),
-            ReceiptStatus::Verified => unchanged_scrolls = 0,
-            ReceiptStatus::NotChecked => {}
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked => {}
+            // A scroll after this one is stopped before it goes (`blind_scroll`).
             ReceiptStatus::NoVisibleChange => {
-                if scrolling {
-                    unchanged_scrolls += 1;
-                    if unchanged_scrolls >= 2 {
-                        return run.end(gen, "warn", "scroll_stalled", "The view stopped moving, so I stopped scrolling");
-                    }
-                }
                 run.deps.activity.log("notice", json!({"code":"no_visible_change"}));
                 run.emit(shelf_event("status", "That didn't seem to change anything"));
             }
@@ -1094,6 +1937,101 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         last_receipt = Some(receipt);
     }
     run.end(gen, "steer", "step_limit", "I've taken a lot of steps — tell me what to do next")
+}
+
+/// A Return straight after a click. Nothing can prove where it would go (primitive review of 9c8bb0f3): a click is
+/// confirmed only by a change in the clicked control itself, and a field whose name, role or state changed is not the
+/// field that was approved. Such a request is refused before anything is sent.
+fn click_then_return(steps: &[Step]) -> bool {
+    steps.windows(2).any(|w| matches!(w, [Step::Click(_), Step::Return(_)]))
+}
+
+fn click_return(run: &Run, gen: u64) -> Option<()> {
+    run.deps.activity.log("notice", json!({"code":"click_return"}));
+    run.end(gen, "steer", "click_return",
+        "I can't press Return right after a click, because I can't confirm where it would go, so I didn't do anything. Type something and press enter instead, like type “hi” and press enter")
+}
+
+/// Controls that never take typed text. Typing aimed at one is refused before anything is asked.
+const NOT_TEXT_ROLES: &[&str] = &[
+    "AXButton", "AXLink", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXSlider",
+    "AXIncrementor", "AXStepper", "AXDisclosureTriangle", "AXMenuItem", "AXSegmentedControl", "AXColorWell", "AXTab",
+    "AXImage", "AXScrollArea", "AXList", "AXTable", "AXOutline", "AXRow", "AXCell",
+];
+
+/// The Return after a verified direct edit ("…and press enter"). The goal is already spent (`confirm_and_act`
+/// cleared it before the edit), so Continue after an uncertain Return never sends a second one. A fresh look must
+/// still show exactly one enabled box with the same name and role; the helper then sends Return only while that
+/// box holds keyboard focus, unprotected, with its app in front. No model is asked.
+async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
+    let (view, field) = {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen {
+            return None;
+        }
+        // Spent before anything else: whatever happens next, this goal sends no second Return.
+        let field = match std::mem::replace(&mut core.submit, Submit::Spent) {
+            Submit::Armed(label, role, text) => Some((label, role, text)),
+            _ => None,
+        };
+        core.goal = None;
+        let Some(field) = field else {
+            drop(core);
+            return run.end(gen, "status", "submit_spent", "I already tried Return for that, so I didn't press it again");
+        };
+        let view = core.next_view;
+        core.next_view += 1;
+        (view, field)
+    };
+    let observed = run.rpc.observe(view, false).await;
+    run.alive(gen)?;
+    let Some(observation) = observed.ok().and_then(|v| parse_observation(v, view)) else {
+        return run.end(gen, "warn", "observe_failed", "Typed, but I lost sight of the window, so I didn't press Return");
+    };
+    if observation.withheld.is_some() {
+        return run.end(gen, "warn", "submit_withheld", "Typed, but the window changed, so I didn't press Return");
+    }
+    let found: Vec<&Element> = observation.elements.iter()
+        .filter(|e| is_text_box(e) && e.role == field.1 && e.label == field.0 && shows_typed(e.value.as_deref(), &field.2))
+        .collect();
+    let target = match found.as_slice() {
+        [one] if one.enabled => one.element_ref.clone(),
+        _ => {
+            run.deps.activity.log("notice", json!({"code":"submit_field_gone","found":found.len()}));
+            return run.end(gen, "steer", "submit_field_gone", "Typed, but the box changed, so I didn't press Return");
+        }
+    };
+    if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
+        return run.end(gen, "status", "budget_limit", "That's my limit for this session");
+    }
+    let key = key_label(keys);
+    let ask = match plain_label(&field.0) {
+        Some(l) => format!("Press {key} in “{l}”?"),
+        None => format!("Press {key} in this field?"),
+    };
+    run.deps.activity.log("submit", json!({}));
+    let proposal = Proposal { view, verb: Verb::PressKey { keys: keys.into() }, note: None };
+    let doing = format!("Pressing {key}");
+    let receipt = confirm_and_act(run, gen, view, &proposal, &doing, &ask, None, Some(&target), false).await?;
+    match receipt.status {
+        // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
+        ReceiptStatus::Verified if receipt.effects >= 1 =>
+            run.end(gen, "status", "submitted", &format!("Typed and pressed {key}")),
+        ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange =>
+            run.end(gen, "warn", "submit_unverified", &format!("Typed, but I couldn't confirm {key} went in")),
+        // Never retried: the goal is spent, so Continue only says so.
+        ReceiptStatus::Uncertain => held(run, gen),
+        ReceiptStatus::Refused if receipt.detail.starts_with("field_focus_changed") =>
+            run.end(gen, "steer", "submit_unfocused", "Typed, but the box lost focus, so I didn't press Return"),
+        // The helper's own record of the edit is gone (you moved or typed, or something else acted) or no longer
+        // matches this box, or its text changed: never a Return into anything else.
+        ReceiptStatus::Refused if receipt.detail.starts_with("submit_unarmed") =>
+            run.end(gen, "steer", "submit_unarmed", "Typed, but something changed after typing, so I didn't press Return"),
+        ReceiptStatus::Refused if receipt.detail.starts_with("field_value_changed") =>
+            run.end(gen, "steer", "submit_changed", "Typed, but the text in the box changed, so I didn't press Return"),
+        ReceiptStatus::Refused => run.end(gen, "warn", "act_refused", "Typed, but I couldn't press Return"),
+        ReceiptStatus::Stale => run.end(gen, "warn", "act_stale", "Typed, but the screen moved on, so I didn't press Return"),
+    }
 }
 
 /// Read-only `driver/dial` probe for one ref. `Some(Some(message))` when it is a numeric control;
@@ -1142,7 +2080,7 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
     };
     let allowed = || {
         let caps = (run.deps.caps)();
-        caps.decide && caps.supervised && matches!((run.deps.profile)(profile.as_deref()), Some((_, Level::Supervised)))
+        caps.decide && caps.supervised && matches!((run.deps.profile)(profile.as_deref()), Some((_, Level::Supervised, _)))
     };
     if !allowed() {
         let text = if verb == "launch" { "Opening an app needs supervised access" } else { "Opening a website needs supervised access" };
@@ -1163,7 +2101,7 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
         run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare that request");
         return None;
     }
-    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev))).await?;
+    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false).await?;
     if !allowed() || (autopilot && !(run.deps.caps)().autopilot) {
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "access_changed", "Access changed, so I stopped");
@@ -1416,8 +2354,9 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
     drive(run, gen, cancel).await
 }
 
+/// `typed`: this is the Return after a verified edit, so a declined or expired cue says the text stayed typed.
 async fn confirm_action(
-    run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>,
+    run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool,
 ) -> Option<(String, bool)> {
     let action_id = random_hex(16)?;
     // Autopilot (owner-enabled): no cue and no ⌘↵ wait; the rest of admission is unchanged.
@@ -1477,7 +2416,7 @@ async fn confirm_action(
         match waited {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => {
-                run.end(gen, "status", "declined", "Okay, I won't do that");
+                run.end(gen, "status", "declined", if typed { "Typed, but I didn't press Return" } else { "Okay, I won't do that" });
                 return None;
             }
             Ok(Err(_)) => return None, // invalidated; whoever took the cue reported it
@@ -1494,7 +2433,9 @@ async fn confirm_action(
                     // The helper's ⌘↵/Esc tap must not outlive the cue the person was shown.
                     ensure_cue_clear(&run.rpc, &run.core).await;
                     run.emit(super::protocol::confirm_cleared(&action_id, "expired"));
-                    run.end(gen, "status", "approval_expired", "Nothing was changed — ask again whenever you're ready");
+                    // Only the Return expired: the edit before it was made and verified (review of 69b7809d).
+                    let note = if typed { "Typed, but I didn't press Return" } else { "Nothing was changed — ask again whenever you're ready" };
+                    run.end(gen, "status", "approval_expired", note);
                 }
                 return None;
             }
@@ -1528,8 +2469,21 @@ async fn confirm_and_act(
     doing: &str,
     ask: &str,
     value: Option<&str>,
+    submit_into: Option<&str>,
+    arm: bool,
 ) -> Option<Receipt> {
-    let (action_id, autopilot) = confirm_action(run, gen, ask, None).await?;
+    let wire = act_json(proposal)?;
+    // Only the Host's own Return names a field (`into`, outside the model's proposal grammar): the helper sends it
+    // only while that field holds focus.
+    if submit_into.is_some() && !matches!(&proposal.verb, Verb::PressKey { keys } if is_return(keys)) {
+        return None;
+    }
+    if arm && !matches!(&proposal.verb, Verb::ReplaceField { .. } | Verb::TypeText { target: None, .. } | Verb::Click { .. })
+        && !matches!(&proposal.verb, Verb::PressKey { keys } if submits(keys).is_none())
+    {
+        return None;
+    }
+    let (action_id, autopilot) = confirm_action(run, gen, ask, None, submit_into.is_some()).await?;
     let (rev, session) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen {
@@ -1550,8 +2504,12 @@ async fn confirm_and_act(
     if run.alive(gen).is_none() {
         return None;
     }
-    if opened.is_err() {
+    // The helper must say its fence is open for this very generation: an Ok reply that left it closed, or one for
+    // another generation, sends nothing (primitive review of c83f2a78).
+    if !matches!(&opened, Ok(v) if v["open"] == true && v["planning_generation"] == gen) {
         let _ = run.rpc.fence(false, gen, rev).await;
+        run.alive(gen)?;
+        run.core.lock().unwrap().acting = false;
         run.end(gen, "warn", "fence_failed", "I couldn't start that");
         return None;
     }
@@ -1594,11 +2552,34 @@ async fn confirm_and_act(
         };
         Some((request, revision))
     } else { None };
+    // A capability pulled while the fence request was outstanding voids the act, read again right before it goes.
+    let caps = (run.deps.caps)();
+    if !(caps.decide && caps.supervised) || (autopilot && !caps.autopilot) {
+        let _ = run.rpc.fence(false, gen, rev).await;
+        let (code, say) = if autopilot && !caps.autopilot {
+            ("autopilot_revoked", "Autopilot was switched off, so I didn't do it")
+        } else {
+            ("supervised_revoked", "Supervised mode was switched off, so I didn't do it")
+        };
+        run.alive(gen)?;
+        run.core.lock().unwrap().acting = false;
+        run.end(gen, "warn", code, say);
+        return None;
+    }
     let binding = json!({"owner":{"kind":"driver_session","session":session},
         "planning_generation":gen,"intent_revision":rev,"view":view,"action_id":action_id});
+    {
+        // A one-use step is spent the moment its act goes, never before: a decline, Stop or takeover before this
+        // point sent nothing (review of 7f4ac432).
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen {
+            return None;
+        }
+        core.spend_pending();
+    }
     let verb = verb_name(&proposal.verb);
     run.deps.activity.log("act_sent", json!({"verb":verb}));
-    let result = run.rpc.act(binding, act_json(proposal)?, value).await;
+    let result = run.rpc.act(binding, wire, value, submit_into, arm).await;
     let receipt = match &result {
         Ok(v) => serde_json::from_value::<Receipt>(v.clone())
             .ok()
@@ -1660,6 +2641,14 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     });
     let mut core = core.lock().unwrap();
     core.goal = goal;
+    core.submit = Submit::None;
+    core.steps_done = 0;
+    core.step_tried = false;
+    core.pending_step = false;
+    core.unproven = false;
+    core.blind_scroll = false;
+    core.pending_scroll = false;
+    core.sent = None;
     core.navigation = navigation;
     core.launch = launch;
     core.intent_revision += 1;
@@ -1719,6 +2708,26 @@ mod tests {
     }
 
     #[test]
+    fn every_spoken_word_must_be_in_the_box_name() {
+        let form = [el("e1", "AXTextField", "Last Name"), el("e2", "AXTextArea", "Message the room")];
+        assert!(refs(&form, "first name field").is_empty());
+        assert!(refs(&form, "name field").len() == 1);
+        assert_eq!(refs(&form, "message box"), ["e2"]);
+        assert!(refs(&form, "room message draft").is_empty());
+    }
+
+    #[test]
+    fn only_a_bare_return_enter_send_or_submit_is_the_hosts_own_submit() {
+        let own = |t: &str| read_request(t, &HashMap::new()) == Request::Steps(vec![Step::Return("return".into())]);
+        for yes in ["press enter", "hit return", "press the Enter key", "press Return!", "hit enter.", "send it", "submit"] {
+            assert!(own(yes), "{yes}");
+        }
+        for no in ["press enter twice", "press tab", "click send", "press cmd+tab", "send it to Bob"] {
+            assert!(!own(no), "{no}");
+        }
+    }
+
+    #[test]
     fn a_missing_or_doubled_box_names_the_boxes_in_one_short_sentence() {
         let deck = [el("e1", "AXButton", "Send"), el("e2", "AXTextArea", "Message the room"),
                     el("e3", "AXTextField", "Search threads"), el("e4", "AXTextField", "Draft 2")];
@@ -1771,7 +2780,7 @@ mod tests {
     fn default_deps_start_with_empty_saved_agents() {
         assert!((Deps::inert().saved_agents)().is_empty());
         let tmp = tempfile::tempdir().unwrap();
-        assert!((Deps::production(tmp.path().to_path_buf()).saved_agents)().is_empty());
+        assert!((Deps::production(tmp.path().to_path_buf(), screenshots::Gate::new(tmp.path().to_path_buf())).saved_agents)().is_empty());
     }
 
     #[test]

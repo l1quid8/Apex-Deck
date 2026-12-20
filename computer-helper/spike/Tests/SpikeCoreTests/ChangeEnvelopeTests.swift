@@ -310,6 +310,49 @@ final class ActionCheckEnvelopeTests: XCTestCase {
     XCTAssertEqual(ActionCheck.changed(r.before, r.after), false, "a frame not newer than the act is ignored even if the source returns it")
   }
 
+  /// Primitive review of 9b2760b5: one cached frame handed back on every poll is one sample, never two.
+  func testTheSameFrameTwiceIsOneSample() throws {
+    var t = 0.0
+    let changed = paint(4000..<4100, 220)
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in ChangeEvidence.Frame(time: 0.3, pixels: changed) })
+    XCTAssertEqual(r.after.pixelsConfirmed, false)
+    // Two distinct frames 0.2 s apart in capture time do confirm.
+    t = 0
+    let r2 = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in ChangeEvidence.Frame(time: t, pixels: changed) })
+    XCTAssertEqual(r2.after.pixelsConfirmed, true)
+  }
+
+  /// Primitive review of the 9b2760b5 candidate: pixels never prove an act. A change held across two distinct frames
+  /// (a hover's highlight, a resize repainting the window) leaves a click or scroll unknown, never verified.
+  func testAHeldPixelChangeNeverVerifiesAnAct() throws {
+    var t = 0.0
+    let changed = paint(4000..<4100, 220)
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in ChangeEvidence.Frame(time: t, pixels: changed) })
+    XCTAssertEqual(r.after.pixelsConfirmed, true)
+    for kind in [ActionCheck.EffectKind.click, .scroll, .text, .key] {
+      XCTAssertNil(ActionCheck.confirmed(kind, before: r.before, after: r.after, strayFront: nil), "\(kind)")
+    }
+    // A resized window: a thumbnail on a new grid is no proof either.
+    t = 0
+    let resized = [UInt8](repeating: 0, count: flat.count - ThumbnailGrid.width)
+    let r2 = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in ChangeEvidence.Frame(time: t, pixels: resized) })
+    for kind in [ActionCheck.EffectKind.click, .scroll] {
+      XCTAssertNotEqual(ActionCheck.confirmed(kind, before: r2.before, after: r2.after, strayFront: nil), true, "\(kind)")
+    }
+  }
+
   func testAccessibilityChangeStillWinsAndWaitsNoMore() throws {
     let o = try run(envelope: flipEnvelope(phase: 0.03), stream: { self.flip($0, phase: 0.03) }, value: { $0 > 0 ? 2 : 1 })
     XCTAssertEqual(o.changed, true)

@@ -30,6 +30,10 @@ pub struct QualRecord {
     pub level: String,
     pub base_url: String,
     pub verified_at: u64,
+    /// The model passed the click-by-pixel image test, so steps may carry a screenshot.
+    /// Older records have none: no vision.
+    #[serde(default)]
+    pub vision: bool,
 }
 
 /// Missing, unreadable or malformed ⇒ empty (fail closed: nothing is qualified).
@@ -444,6 +448,7 @@ pub fn record_for(config: &DecisionConfig, route: &str, report: &QualificationRe
         level: report.level.clone(),
         base_url: clean_base_url(&config.base_url)?,
         verified_at,
+        vision: false,
     })
 }
 
@@ -454,7 +459,7 @@ mod tests {
     fn rec(model: &str, level: &str) -> QualRecord {
         QualRecord {
             provider_id: "K".into(), origin: "https://a.example".into(), route: "chat_completions".into(), model: model.into(),
-            adapter_version: 1, schema_version: 1, level: level.into(), base_url: "https://a.example/v1".into(), verified_at: 5,
+            adapter_version: 1, schema_version: 1, level: level.into(), base_url: "https://a.example/v1".into(), verified_at: 5, vision: false,
         }
     }
 

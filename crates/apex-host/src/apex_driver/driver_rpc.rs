@@ -154,7 +154,9 @@ impl DriverRpc {
     }
 
     pub(super) async fn observe(&self, view: u64, image: bool) -> Reply {
-        let detail = if image { "ax+image" } else { "ax" };
+        // A previous signed helper accepted ax+image without the two secure
+        // tree checks. Its strict parser rejects this new detail instead.
+        let detail = if image { "ax+safe-image-v1" } else { "ax" };
         self.call("driver/observe", json!({"view":view,"detail":detail})).await
     }
 
@@ -184,10 +186,16 @@ impl DriverRpc {
         self.call("driver/navigate", json!({"action_id":id,"planning_generation":gen,"intent_revision":rev})).await
     }
 
-    pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>) -> Reply {
+    pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>, arm: bool) -> Reply {
         let mut params = json!({"binding":binding,"proposal":proposal});
+        if arm {
+            params["arm"] = json!(true);
+        }
         if let Some(value) = value {
             params["value"] = json!(value);
+        }
+        if let Some(into) = into {
+            params["into"] = json!(into);
         }
         self.call("driver/act", params).await
     }

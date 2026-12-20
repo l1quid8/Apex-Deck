@@ -34,6 +34,12 @@ final class IslandController {
     private(set) var selectedAgentID: String?
     private(set) var finish: IslandFinish
     private(set) var qualifyingTargetID: String?
+    var canChooseProfile: Bool { runtime == nil }
+    /// Each step also sends a window screenshot: the selected model passed the image test when it
+    /// was tested (the host records that), and model decisions are on. No switch.
+    var sharingScreenshots: Bool {
+        capabilities["decide"] == true && profiles.contains { $0.id == selectedProfile && $0.vision }
+    }
     private(set) var lastModelTest: ModelTestResult?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private(set) lazy var voice = VoiceCoordinator(
@@ -131,7 +137,7 @@ final class IslandController {
                 }
                 if outcome.ok {
                     if outcome.level == "supervised" || outcome.level == "preview" {
-                        if AgentSelectionPolicy.canSwitch(in: model.phase) {
+                        if canChooseProfile {
                             if let pid = outcome.profileID {
                                 chooseProfile(pid)
                             }
@@ -187,6 +193,7 @@ final class IslandController {
     }
 
     func chooseProfile(_ id: String?) {
+        guard canChooseProfile else { return }
         selectedProfile = id
         defaults.set(id, forKey: "driverProfile")
         if let selectedAgentID,
@@ -202,6 +209,7 @@ final class IslandController {
     /// native confirmation (supervised, cloud voice).
     func setCapability(_ name: String, on: Bool) {
         Task {
+            defer { refresh() }
             do {
                 try await RuntimeSession.setCapability(name, on: on, connections: connections)
                 capabilities[name] = on
@@ -211,8 +219,8 @@ final class IslandController {
                 model.showNotice("Couldn’t save. Check Apex Deck.")
             } catch {
                 model.showNotice("Change unconfirmed. Check Deck.")
+                loadProfiles()
             }
-            refresh()
         }
     }
 
@@ -220,7 +228,7 @@ final class IslandController {
         Task {
             if let settings = try? await fetchDriverSettings() {
                 adopt(settings)
-                if selectedProfile == nil, let pid = activeAgent?.profileID {
+                if canChooseProfile, selectedProfile == nil, let pid = activeAgent?.profileID {
                     selectedProfile = pid
                 }
             } else {
@@ -271,7 +279,8 @@ final class IslandController {
     func consentText() -> String {
         let name = profiles.first { $0.id == selectedProfile }?.name
         return ConsentCopy.text(voice: effectiveVoice, provider: cloudProvider, modelName: name,
-                                decide: capabilities["decide"] == true, supervised: capabilities["supervised"] == true)
+                                decide: capabilities["decide"] == true, supervised: capabilities["supervised"] == true, screenshots: sharingScreenshots,
+                                autopilot: capabilities["autopilot"] == true)
     }
 
     var canBecomeKey: Bool { model.canBecomeKey }
@@ -534,7 +543,8 @@ final class IslandController {
         let name = profiles.first { $0.id == selectedProfile }?.name
         model.showDetails([.text(ConsentCopy.summary(voice: effectiveVoice, modelName: name,
                                                      decide: capabilities["decide"] == true,
-                                                     supervised: capabilities["supervised"] == true))])
+                                                     supervised: capabilities["supervised"] == true, screenshots: sharingScreenshots,
+                                                     autopilot: capabilities["autopilot"] == true))])
         refresh()
     }
     func showShortcutNote(_ words: String, kind: ShelfKind = .warn) {

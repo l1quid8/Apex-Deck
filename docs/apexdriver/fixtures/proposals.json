@@ -137,7 +137,7 @@
  {
   "name": "click_coordinates_key",
   "input": "{\"verb\":\"click\",\"view\":1,\"ref\":\"e1\",\"at\":[1,2]}",
-  "expect": "unknown_key"
+  "expect": "bad_value"
  },
  {
   "name": "click_empty_ref",
@@ -912,6 +912,71 @@
  {
   "name": "press_key_ref",
   "input": "{\"verb\":\"press_key\",\"view\":3,\"keys\":\"tab\",\"ref\":\"e1\"}",
+  "expect": "unknown_key"
+ },
+ {
+  "name": "click_at",
+  "input": "{\"verb\":\"click\",\"view\":3,\"at\":[640,212]}",
+  "expect": "ok"
+ },
+ {
+  "name": "click_at_and_ref",
+  "input": "{\"verb\":\"click\",\"view\":3,\"ref\":\"e1\",\"at\":[1,2]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_at_float",
+  "input": "{\"verb\":\"click\",\"view\":3,\"at\":[1.5,2]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_at_negative",
+  "input": "{\"verb\":\"click\",\"view\":3,\"at\":[-1,2]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_at_len3",
+  "input": "{\"verb\":\"click\",\"view\":3,\"at\":[1,2,3]}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "click_at_string",
+  "input": "{\"verb\":\"click\",\"view\":3,\"at\":\"1,2\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "scroll_at",
+  "input": "{\"verb\":\"scroll\",\"view\":3,\"at\":[10,20],\"direction\":\"down\",\"steps\":2}",
+  "expect": "ok"
+ },
+ {
+  "name": "scroll_at_and_ref",
+  "input": "{\"verb\":\"scroll\",\"view\":3,\"ref\":\"e1\",\"at\":[10,20],\"direction\":\"down\",\"steps\":2}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "scroll_neither",
+  "input": "{\"verb\":\"scroll\",\"view\":3,\"direction\":\"down\",\"steps\":2}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "type_text_at",
+  "input": "{\"verb\":\"type_text\",\"view\":3,\"at\":[300,40],\"value\":\"v1\"}",
+  "expect": "ok"
+ },
+ {
+  "name": "type_text_at_and_ref",
+  "input": "{\"verb\":\"type_text\",\"view\":3,\"ref\":\"e2\",\"at\":[300,40],\"value\":\"v1\"}",
+  "expect": "bad_value"
+ },
+ {
+  "name": "type_text_at_missing_value",
+  "input": "{\"verb\":\"type_text\",\"view\":3,\"at\":[300,40]}",
+  "expect": "missing_key"
+ },
+ {
+  "name": "replace_field_at",
+  "input": "{\"verb\":\"replace_field\",\"view\":3,\"at\":[300,40],\"value\":\"v1\"}",
   "expect": "unknown_key"
  }
 ]

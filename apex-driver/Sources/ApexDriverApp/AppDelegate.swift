@@ -57,6 +57,13 @@ enum DriverAgentMenu {
                     keyEquivalent: ""
                 )
                 item.isEnabled = false
+            case .needsModel:
+                item = NSMenuItem(
+                    title: "\(agent.name) — \(agent.model) · Pin a concrete model in Deck",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                item.isEnabled = false
             case .needsTest:
                 item = NSMenuItem(
                     title: "\(agent.name) — \(agent.model) · Test to drive…",
@@ -554,7 +561,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         } else {
             let list = NSMenu(title: "Model")
             for profile in controller.profiles {
-                let item = list.addItem(withTitle: profile.name, action: #selector(chooseModel(_:)), keyEquivalent: "")
+                let item = list.addItem(withTitle: profile.name, action: controller.canChooseProfile ? #selector(chooseModel(_:)) : nil,
+                                        keyEquivalent: "")
                 item.target = self
                 item.representedObject = profile.id
                 item.state = controller.selectedProfile == profile.id ? .on : .off
@@ -671,9 +679,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func chooseBlack() { controller.setFinish(.black) }
 
     private func promptQualify(_ target: QualifyTarget) {
+        let message: String
+        if target.route == "subscription" {
+            message = "Runs 20 synthetic safety checks (plus up to 3 image checks if supported) " +
+                "using your signed-in CLI subscription. This uses your subscription quota, not API credits."
+        } else {
+            message = "Runs 20 synthetic safety checks (plus up to 3 image checks if supported) " +
+                "on your saved Deck API connection. This uses a few cents on your API account."
+        }
         guard confirm("Test \(target.name) for ApexDriver?",
-                      "Runs 20 synthetic safety checks on your saved Deck API connection. " +
-                      "This uses a few cents on your API account.",
+                      message,
                       button: "Run Test") else { return }
         controller.qualifyTarget(target.id)
     }

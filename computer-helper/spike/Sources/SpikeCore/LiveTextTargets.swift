@@ -19,9 +19,13 @@ public struct LiveRecognized: Equatable {
   public let backingRole: String
   public let backingFrame: CGRect
   public let backingSignature: String
-  public init(point: CGPoint, box: CGRect, text: String, backingRole: String, backingFrame: CGRect, backingSignature: String) {
+  /// The backing element exactly as read (`LiveExact`).
+  public let backingExact: LiveExact?
+  public init(point: CGPoint, box: CGRect, text: String, backingRole: String, backingFrame: CGRect, backingSignature: String,
+              backingExact: LiveExact? = nil) {
     self.point = point; self.box = box; self.text = text
     self.backingRole = backingRole; self.backingFrame = backingFrame; self.backingSignature = backingSignature
+    self.backingExact = backingExact
   }
 }
 
