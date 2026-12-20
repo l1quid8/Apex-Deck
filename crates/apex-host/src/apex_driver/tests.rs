@@ -1930,7 +1930,8 @@ mod live {
             goal(&mut r.app, said).await;
             let seen = r.app.goal_over().await;
             assert_eq!(keys_sent(&r), vec![json!("return")], "{said}");
-            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "I already pressed Return for that", "{said}");
+            // The Return ends the request on its own receipt: nothing more is planned (review of 41693d25).
+            assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"], "Pressed Return", "{said}");
         }
     }
 
@@ -2052,10 +2053,11 @@ mod live {
 
     #[tokio::test]
     async fn only_the_named_step_unlocks_the_return_after_it() {
-        // The wrong step first: a click instead of typing, Tab or Left instead of minus. No Return goes.
+        // The wrong step first: a click instead of typing, Tab or Left instead of minus. In a request that is only
+        // that step and its Return, the wrong step itself never goes either (review of 41693d25).
         for (said, first, keys) in [("type “hello” and press Enter", click(1, "e1"), vec![]),
-            ("press minus then Enter", press_key(1, "tab"), vec![json!("tab")]),
-            ("press - then Enter", press_key(1, "left"), vec![json!("left")])] {
+            ("press minus then Enter", press_key(1, "tab"), Vec::<serde_json::Value>::new()),
+            ("press - then Enter", press_key(1, "left"), vec![])] {
             let first = Arc::new(std::sync::Mutex::new(Some(first)));
             let d = decider(move |n, r| Ok(match n {
                 0 => { let mut p = first.lock().unwrap().take().unwrap(); p.view = view_of(r); p }
@@ -2067,9 +2069,20 @@ mod live {
             goal(&mut r.app, said).await;
             let seen = r.app.goal_over().await;
             assert_eq!(keys_sent(&r), keys, "{said}");
+            assert_eq!(r.count("driver/act"), 0, "{said}");
             assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
-                "The step before Return wasn't the one you asked for, so I didn't press it", "{said}");
+                "That wasn't the step you named before Return, so I didn't do it", "{said}");
         }
+        // In a longer request the steps on the way are the model's, so a wrong step there still goes, but never
+        // unlocks the Return.
+        let d = decider(|n, r| Ok(match n { 0 => press_key(view_of(r), "tab"), 1 | 2 => press_key(view_of(r), "return"), _ => finish(view_of(r)) }), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "press - then Enter, then click OK").await;
+        let seen = r.app.goal_over().await;
+        assert_eq!(keys_sent(&r), vec![json!("tab")]);
+        assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],
+            "The step before Return wasn't the one you asked for, so I didn't press it");
         // The right step first: the Return follows it, once.
         for (said, first, keys) in [("type “hello” and press Enter", type_text(1, None, "v1"), vec![json!("return")]),
             ("press minus then Enter", press_key(1, "minus"), vec![json!("minus"), json!("return")]),
@@ -2184,6 +2197,74 @@ mod live {
             r.app.goal_over().await;
             assert_eq!(keys_sent(&r), keys, "{proposed}");
         }
+    }
+
+    // Review of 41693d25 (Asstra): a named Return gated only Return keys. Tab, Escape, Backspace, ⌘A or a click
+    // went in its place or after it, and Finish said "All done" with no Return pressed.
+
+    /// Runs `said` with the model proposing `steps` in order (then Finish), and returns the keys sent, the number
+    /// of acts, and the last sentence.
+    async fn named_return_run(said: &str, steps: Vec<Proposal>) -> (Vec<serde_json::Value>, usize, serde_json::Value) {
+        let steps = Arc::new(std::sync::Mutex::new(steps.into_iter()));
+        let d = decider(move |_, r| Ok(match steps.lock().unwrap().next() {
+            Some(mut p) => { p.view = view_of(r); p }
+            None => finish(view_of(r)),
+        }), false);
+        let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, said).await;
+        let seen = r.app.goal_over().await;
+        (keys_sent(&r), r.count("driver/act"), seen.last().unwrap()["message"]["spans"][0]["text"].clone())
+    }
+
+    #[tokio::test]
+    async fn once_return_is_due_nothing_else_goes_in_its_place() {
+        let others = || vec![press_key(1, "tab"), press_key(1, "backspace"), press_key(1, "left"), press_key(1, "escape"),
+            press_key(1, "cmd+a"), click(1, "e1")];
+        for other in others() {
+            let what = format!("{:?}", other.verb);
+            let (keys, acts, said) = named_return_run("type “hello” and press Enter", vec![type_text(1, None, "v1"), other]).await;
+            assert_eq!((keys, acts), (vec![], 1), "{what}");
+            assert_eq!(said, "Return was next, so I didn't do anything else", "{what}");
+        }
+        for (said, want) in [("press Enter", "Return"), ("press Shift+Enter", "⇧Return")] {
+            for other in others() {
+                let what = format!("{said}: {:?}", other.verb);
+                let (keys, acts, says) = named_return_run(said, vec![other]).await;
+                assert_eq!((keys, acts), (vec![], 0), "{what}");
+                assert_eq!(says, format!("{want} was next, so I didn't do anything else"), "{what}");
+            }
+        }
+        // The right Return still goes.
+        let (keys, _, said) = named_return_run("press Shift+Enter", vec![press_key(1, "shift+return")]).await;
+        assert_eq!((keys, said), (vec![json!("shift+return")], json!("Pressed ⇧Return")));
+    }
+
+    #[tokio::test]
+    async fn the_return_that_ends_a_request_ends_it() {
+        for other in [press_key(1, "tab"), press_key(1, "backspace"), press_key(1, "left"), click(1, "e1"), press_key(1, "return")] {
+            let what = format!("{:?}", other.verb);
+            let (keys, acts, said) = named_return_run("type “hello” and press Enter", vec![type_text(1, None, "v1"), press_key(1, "return"), other.clone()]).await;
+            assert_eq!((keys, acts, said), (vec![json!("return")], 2, json!("Pressed Return")), "{what}");
+            let (keys, acts, said) = named_return_run("press Enter please", vec![press_key(1, "return"), other]).await;
+            assert_eq!((keys, acts, said), (vec![json!("return")], 1, json!("Pressed Return")), "{what}");
+        }
+        // Words after the Return ask for more, so the request goes on past it.
+        let (keys, _, said) = named_return_run("press Enter then press Tab", vec![press_key(1, "return"), press_key(1, "tab")]).await;
+        assert_eq!((keys, said), (vec![json!("return"), json!("tab")], json!("All done")));
+    }
+
+    #[tokio::test]
+    async fn finish_before_the_named_return_is_not_done() {
+        for (said, steps, acts) in [("type “hello” and press Enter", vec![type_text(1, None, "v1")], 1),
+            ("type “hello” and press Enter", vec![], 0), ("press Enter", vec![], 0)] {
+            let (keys, n, says) = named_return_run(said, steps).await;
+            assert_eq!((keys, n), (vec![], acts), "{said}");
+            assert_eq!(says, "I didn't press Return, so that isn't done", "{said}");
+        }
+        // Without a named Return, Finish is the model's to say.
+        let (_, _, says) = named_return_run("type “hello”", vec![type_text(1, None, "v1")]).await;
+        assert_eq!(says, "All done");
     }
 
     /// The keys of every press the helper was asked for, in order.

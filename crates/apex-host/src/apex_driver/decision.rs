@@ -633,7 +633,28 @@ fn clicked(o: &Observation, target: &str) -> Option<(Vec<String>, bool)> {
 /// refused rather than done (review of f2fa1fd7). After "type “hello” and press Enter" the text goes in at the cursor
 /// only, never as a replacement or into a box the model picked; after "click Blue and press enter" a click on
 /// "Blue adapter", or on one of two "Blue" buttons, never goes. Other steps on the way are the model's to plan.
-pub(super) fn prior_mismatch(prior: &Prior, verb: &Verb, o: &Observation) -> Option<&'static str> {
+///
+/// When the request is nothing but that step and its Return (`direct`), nothing else goes before the step: only the
+/// step itself, or a scroll to bring a named control into view (review of 41693d25: "press - then Enter" pressed Tab
+/// first). In a longer request ("open Notes, type “hi” and press enter") the steps on the way are the model's to plan.
+/// `return_gate` judges everything once the step is done.
+pub(super) fn prior_mismatch(prior: &Prior, direct: bool, verb: &Verb, o: &Observation) -> Option<&'static str> {
+    if direct && is_effect(verb) {
+        let exact = match (prior, verb) {
+            // The Return itself: `return_gate` and the Return checks decide it.
+            (_, Verb::PressKey { keys }) if submits(keys).is_some() => true,
+            (Prior::Typed(h), Verb::TypeText { target: None, value }) => value == h,
+            (Prior::Key(k), Verb::PressKey { keys }) => keys == k,
+            (Prior::Click(words), Verb::Click { target }) => clicked(o, target).is_some_and(|(have, unique)| unique && have == *words),
+            (Prior::Click(_), Verb::Scroll { .. }) => true,
+            _ => false,
+        };
+        return (!exact).then_some(match (prior, verb) {
+            (Prior::Typed(_), Verb::ReplaceField { .. } | Verb::TypeText { .. } | Verb::TypeTextAt { .. }) => "edit_mismatch",
+            (Prior::Click(_), Verb::Click { .. }) => "click_mismatch",
+            _ => "step_mismatch",
+        });
+    }
     match (prior, verb) {
         (Prior::Typed(_), Verb::ReplaceField { .. } | Verb::TypeText { target: Some(_), .. } | Verb::TypeTextAt { .. }) =>
             Some("edit_mismatch"),
@@ -644,6 +665,31 @@ pub(super) fn prior_mismatch(prior: &Prior, verb: &Verb, o: &Observation) -> Opt
         }
         _ => None,
     }
+}
+
+/// A verb that can put something into an app. Looking, pointing, waiting, asking and stopping are never gated.
+fn is_effect(verb: &Verb) -> bool {
+    matches!(verb, Verb::Click { .. } | Verb::ClickAt { .. } | Verb::Scroll { .. } | Verb::ScrollAt { .. }
+        | Verb::ReplaceField { .. } | Verb::TypeText { .. } | Verb::TypeTextAt { .. } | Verb::PressKey { .. })
+}
+
+/// What a Return the person named (`want`) allows of the next proposal (review of 41693d25), as a refusal code and
+/// sentence, or `None` to let the usual checks judge it:
+/// - once it is due (nothing named before it, or the step before it verified) and not yet sent, the only act is a
+///   Return key; whether it is the right one is checked where Return is handled;
+/// - it is never skipped: Finish before it is not success;
+/// - when it ends the request, once sent nothing more goes and nothing is reported as done again (Continue
+///   included).
+pub(super) fn return_gate(want: &str, spent: bool, met: bool, last: bool, verb: &Verb) -> Option<(&'static str, String)> {
+    let key = key_label(want);
+    if spent {
+        return last.then(|| ("submit_spent", "I already pressed Return for that".to_string()));
+    }
+    if matches!(verb, Verb::Finish { .. }) {
+        return Some(("submit_skipped", format!("I didn't press {key}, so that isn't done")));
+    }
+    let returns = matches!(verb, Verb::PressKey { keys } if submits(keys).is_some());
+    (met && is_effect(verb) && !returns).then(|| ("submit_due", format!("{key} was next, so I didn't do anything else")))
 }
 
 /// A control name's words, lowercase, as `prior_step` reads the person's words.
@@ -667,6 +713,37 @@ impl Prior {
 /// The step right before the first Return in `text` (handles still in place), or `None` when it isn't one of the
 /// forms `Prior` knows.
 pub(super) fn prior_step(text: &str, handles: &HashMap<String, String>) -> Option<Prior> {
+    prior_clause(text, handles).map(|(p, _)| p)
+}
+
+/// Words after a Return that ask for nothing more.
+const COURTESY_WORDS: &[&str] = &["please", "now", "key", "button", "thanks", "thank", "you", "too", "again"];
+
+/// Whether nothing but courtesy follows the first Return the words name ("press enter", "type “hi” and hit return
+/// please"): the Return is the request's last step, so the request ends with it (review of 41693d25: Tab, Backspace
+/// or a click after the Return still went, and reported "All done").
+pub(super) fn return_ends(text: &str, handles: &HashMap<String, String>) -> bool {
+    let text = keys_unquoted(text, handles);
+    let raw: Vec<String> = text.split_whitespace().map(clean_word).collect();
+    let Some(r) = raw.iter().position(|w| names_return(w)) else { return false };
+    raw[r + 1..].iter().all(|w| w.is_empty() || COURTESY_WORDS.contains(&w.as_str()))
+}
+
+fn clean_word(w: &str) -> String {
+    let lower = w.to_lowercase();
+    let t = lower.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '(' | ')' | '"' | '“' | '”' | '\''));
+    if t.is_empty() { lower } else { t.to_string() }
+}
+
+fn names_return(w: &str) -> bool {
+    let w = clean_word(w);
+    w.chars().any(|c| matches!(c, '↩' | '⏎' | '⌤')) || w.split(['+', '-']).any(is_return_word)
+}
+
+/// `prior_step`, and whether the request is nothing but that step and its Return ("type “hi” and press enter",
+/// "press - then enter, please"): nothing before the step, nothing but courtesy after the Return.
+pub(super) fn prior_clause(text: &str, handles: &HashMap<String, String>) -> Option<(Prior, bool)> {
+    let ends = return_ends(text, handles);
     let text = keys_unquoted(text, handles);
     let raw: Vec<&str> = text.split_whitespace().collect();
     let clean = |w: &str| -> String {
@@ -704,7 +781,8 @@ pub(super) fn prior_step(text: &str, handles: &HashMap<String, String>) -> Optio
         clause.remove(0);
     }
     let (verb, rest) = clause.split_first()?;
-    match verb.as_str() {
+    let direct = k == 0 && ends;
+    let prior = match verb.as_str() {
         "type" | "write" | "enter" => match rest {
             [h] if h.len() > 1 && h.starts_with('v') && h[1..].chars().all(|c| c.is_ascii_digit()) => Some(Prior::Typed(h.clone())),
             _ => None,
@@ -717,7 +795,8 @@ pub(super) fn prior_step(text: &str, handles: &HashMap<String, String>) -> Optio
             (!words.is_empty()).then_some(Prior::Click(words))
         }
         _ => None,
-    }
+    }?;
+    Some((prior, direct))
 }
 
 /// "minus", "-", "cmd + a", "shift+tab", "the escape key" as one combo in the shared grammar, or `None`.
@@ -1102,7 +1181,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // without a named edit (review of 0a6cd613: "press shift+return" at the cursor became plain Return).
         let asked_key = asked_return_in(&goal_text, &handles);
         // The one step a Return named after another must follow, from the goal's words (`None`: no Return at all).
-        let prior = prior_step(&goal_text, &handles);
+        let (prior, direct) = match prior_clause(&goal_text, &handles) {
+            Some((p, d)) => (Some(p), d),
+            None => (None, false),
+        };
+        // The Return the words name is the request's last step: once it goes, the request is over.
+        let return_last = matches!(asked_key, AskedReturn::Chord(_) | AskedReturn::After(_)) && return_ends(&goal_text, &handles);
 
         let view = {
             let mut core = run.core.lock().unwrap();
@@ -1231,13 +1315,30 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm the requested field");
             }
         }
-        if let (AskedReturn::After(_), Some(p)) = (&asked_key, &prior) {
-            if let Some(code) = prior_mismatch(p, &proposal.verb, &observation) {
+        // A Return the words name gates the whole request, not just Return keys (review of 41693d25: Tab, Escape,
+        // Backspace or a click went in its place or after it, and Finish reported "All done" with nothing pressed).
+        if let AskedReturn::Chord(want) | AskedReturn::After(want) = &asked_key {
+            let (spent, met) = {
+                let core = run.core.lock().unwrap();
+                let done = if core.acts_since_edit == 0 { None } else { core.last_act.as_ref() };
+                let met = match &asked_key {
+                    AskedReturn::After(_) => prior.as_ref().is_some_and(|p| p.met_by(done, &handles)),
+                    _ => true,
+                };
+                (core.return_spent, met)
+            };
+            if let Some((code, say)) = return_gate(want, spent, met, return_last, &proposal.verb) {
                 run.deps.activity.log("notice", json!({"code":code}));
-                let say = if code == "edit_mismatch" {
-                    "I'd have typed somewhere other than the cursor, so I didn't. Say which box, like type “hi” into Message"
-                } else {
-                    "I couldn't find exactly the one control you named, so I didn't click it"
+                return run.end(gen, if code == "submit_spent" { "status" } else { "steer" }, code, &say);
+            }
+        }
+        if let (AskedReturn::After(_), Some(p)) = (&asked_key, &prior) {
+            if let Some(code) = prior_mismatch(p, direct, &proposal.verb, &observation) {
+                run.deps.activity.log("notice", json!({"code":code}));
+                let say = match code {
+                    "edit_mismatch" => "I'd have typed somewhere other than the cursor, so I didn't. Say which box, like type “hi” into Message",
+                    "step_mismatch" => "That wasn't the step you named before Return, so I didn't do it",
+                    _ => "I couldn't find exactly the one control you named, so I didn't click it",
                 };
                 return run.end(gen, "steer", code, say);
             }
@@ -1477,6 +1578,22 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             if core.planning_generation == gen {
                 core.acts_since_edit += 1;
                 core.last_act = Some(done);
+            }
+        }
+        // The Return that ends the request ends it here, on its own receipt: nothing is planned after it, and
+        // success is said only when it was seen to go in (review of 41693d25).
+        if return_last {
+            if let Verb::PressKey { keys } = &proposal.verb {
+                if submits(keys).is_some() {
+                    let key = key_label(keys);
+                    match receipt.status {
+                        ReceiptStatus::Verified | ReceiptStatus::NotChecked =>
+                            return run.end(gen, "status", "pressed", &format!("Pressed {key}")),
+                        ReceiptStatus::NoVisibleChange =>
+                            return run.end(gen, "warn", "pressed_no_change", &format!("Pressed {key}, but nothing seemed to change")),
+                        _ => {}
+                    }
+                }
             }
         }
         match receipt.status {
