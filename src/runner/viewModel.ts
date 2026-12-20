@@ -77,7 +77,9 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   } else if (snapshot.kind === 'loop') {
     if (snapshot.phase === 'running') metric = 'Running';
     else if (snapshot.phase === 'scheduled' && snapshot.nextRunAt) metric = `Next in ${formatCountdown(snapshot.nextRunAt, nowMs)}`;
-    else metric = `${snapshot.usage.turns}/${snapshot.limits.maxTurns ?? 30} runs`;
+    else metric = snapshot.limits.maxTurns == null
+      ? `${snapshot.usage.turns} ${snapshot.usage.turns === 1 ? 'run' : 'runs'}`
+      : `${snapshot.usage.turns}/${snapshot.limits.maxTurns} runs`;
   }
 
   let stateLabel: string = snapshot.phase;

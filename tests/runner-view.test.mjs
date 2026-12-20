@@ -74,6 +74,14 @@ test('loops carry a schedule label and a monitoring activity between runs',()=>{
  assert.equal(loop.headerPillLabel,'Loop · 10m');
 });
 
+test('an uncapped loop never invents a run denominator',()=>{
+ const paused=runnerView({...base,kind:'loop',objective:undefined,prompt:'Check CI',phase:'paused',reason:'human',usage:{turns:3,invocations:3}},30000);
+ assert.equal(paused.metric,'Paused');
+ const loop=runnerView({...base,kind:'loop',objective:undefined,prompt:'Check CI',phase:'scheduled',intervalSeconds:600},30000);
+ assert.equal(loop.metric,'2 runs');
+ assert.equal(runnerView({...base,kind:'loop',objective:undefined,prompt:'x',phase:'scheduled',intervalSeconds:600,usage:{turns:1,invocations:1},limits:{maxTurns:5}},30000).metric,'1/5 runs');
+});
+
 test('elapsed wording grows with the run and stays readable',()=>{
  assert.equal(runnerView(base,30000).elapsedLabel,'30s');
  assert.equal(runnerView(base,160000).elapsedLabel,'2m 40s');
