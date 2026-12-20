@@ -418,6 +418,8 @@ mod live {
                     }
                     Some(v) = injected.recv() => {
                         if write_half.write_all(format!("{v}\n").as_bytes()).await.is_err() { break }
+                        // The real helper immediately closes the reservation after driver/ended.
+                        if v["method"] == "driver/ended" { break; }
                     }
                     else => break,
                 }
@@ -1378,6 +1380,37 @@ mod live {
         assert_eq!(r.count("driver/act"), 0, "nothing is sent before approval");
     }
 
+    #[tokio::test]
+    async fn a_frame_change_while_opening_the_fence_cancels_the_pending_key() {
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            if m == "driver/fence" && p["open"] == true { return None; }
+            default_reply(m, p)
+        });
+        let d = decider(|_, req| Ok(press_key(view_of(req), "return")), false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "press Enter").await;
+        let fence = timeout(Duration::from_secs(2), async {
+            loop {
+                let request = r.raw.lock().unwrap().iter()
+                    .find(|v| v["method"] == "driver/fence" && v["params"]["open"] == true).cloned();
+                if let Some(request) = request { break request; }
+                sleep(Duration::from_millis(2)).await;
+            }
+        }).await.expect("an approved action is waiting for the fence");
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+            "params":{"session":r.app.session,"generation":1,"revision":1}}));
+        // Deliberately do not yield between the notice and the reply.
+        r.helper_says(json!({"jsonrpc":"2.0","id":fence["id"],
+            "result":default_reply("driver/fence", &fence["params"]).unwrap()}));
+        let events = r.app.goal_over().await;
+        assert_eq!(r.count("driver/act"), 0, "a stale Return must never leave the Host");
+        assert_eq!(r.log.lock().unwrap().iter().rev().find(|(m, _)| m == "driver/fence").unwrap().1["open"], false);
+        assert!(!r.core.lock().unwrap().acting);
+        assert!(!r.core.lock().unwrap().step_tried);
+        assert!(last_text(&events).contains("changed"));
+    }
+
     /// The watcher only looks every 30 ms, so an answer that lands inside that gap used to be used
     /// even though the window had already moved. The counter is read again the instant the answer is
     /// in hand, so nothing that changed before that read can act (review of 2f4756d9).
@@ -2103,6 +2136,15 @@ mod live {
                         a["elements"].as_array_mut().unwrap().push(other);
                     }
                     "metadata" => a["elements"][0]["label"] = json!("Deep Blue 03:24"),
+                    "static_value" | "zero_area" | "button_value" | "conflict" | "outside" | "different" | "no_credit" => {
+                        a["elements"][0]["label"] = json!("Deep Blue 3 minutes, 24 seconds");
+                        a["elements"][2]["label"] = json!(if mode == "conflict" { "Another" } else { "" });
+                        a["elements"][2]["value"] = json!(if mode == "different" { "Deep Blue Live" } else { "Deep Blue" });
+                        if mode == "zero_area" { a["elements"][2]["frame"] = json!([2,5,0,9]); }
+                        if mode == "button_value" { a["elements"][0]["role"] = json!("AXButton"); }
+                        if mode == "outside" { a["elements"][2]["frame"] = json!([2,40,45,9]); }
+                        if mode == "no_credit" { a["elements"][1]["label"] = json!("Another Artist"); }
+                    }
                     "partial" => {
                         a["elements"][0]["label"] = json!("Deep Blue Live");
                         a["elements"][2]["label"] = json!("Deep Blue Live");
@@ -2125,13 +2167,13 @@ mod live {
 
     #[tokio::test]
     async fn media_uses_one_local_title_and_nearby_credit_without_exposing_the_handle() {
-        for mode in ["ok", "metadata", "other", "far", "aside", "disabled", "ref", "duplicate", "partial", "unrelated", "wrong"] {
+        for mode in ["ok", "metadata", "static_value", "zero_area", "button_value", "conflict", "outside", "different", "no_credit", "other", "far", "aside", "disabled", "ref", "duplicate", "partial", "unrelated", "wrong"] {
             let d = decider(move |_, r| Ok(click(view_of(r), if mode == "wrong" { "e2" } else { "e1" })), false);
             let mut r = rig(d.clone(), Level::Supervised, true, selection_reply(mode), |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, "Play “Deep Blue” by Ocean Quartet").await;
             let done = r.app.goal_over().await;
-            let ok = matches!(mode, "ok" | "metadata");
+            let ok = matches!(mode, "ok" | "metadata" | "static_value");
             assert_eq!(r.count("driver/act"), usize::from(ok), "{mode}");
             assert_eq!(last_text(&done) == "Clicked the item", ok, "{mode}");
             let prompts = d.goals.lock().unwrap();

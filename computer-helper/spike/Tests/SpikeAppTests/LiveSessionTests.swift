@@ -5,6 +5,11 @@ import XCTest
 @testable import SpikeApp
 
 final class FakeBackend: LiveBackend, @unchecked Sendable {
+  var repaint: (@Sendable (UInt64, UInt64) -> Void)?
+  var duringRevalidation: (() -> Void)?
+  var beforeEffect: (() -> Void)?
+  var afterEffect: (() -> Void)?
+  func onFrameChange(_ handler: @escaping @Sendable (UInt64, UInt64) -> Void) { repaint = handler }
   var delivered = [LiveAct]()
   var navigated = [String]()
   var navigationOutcome = BrowserNavigation.Outcome.accepted(frontmost: true)
@@ -41,15 +46,22 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var aborts = 0, closes = 0
   var windowChecks = 0, refChecks = 0
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { windowChecks += 1; if let revalidateError { throw revalidateError } }
-  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { refChecks += 1; self.exempt = exempt; if let revalidateError { throw revalidateError } }
+  func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {
+    refChecks += 1; self.exempt = exempt
+    duringRevalidation?()
+    if let revalidateError { throw revalidateError }
+  }
   var atChecks = [[Int]]()
   func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { atChecks.append(at); if let revalidateError { throw revalidateError } }
   func abortDial() { aborts += 1 }
   func close() { closes += 1 }
-  func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
-    try guardOpen()
+  func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool? {
+    try checkDelivery(false)
     if let deliverError { throw deliverError }
+    beforeEffect?()
+    try checkDelivery(false)
     delivered.append(act)
+    if let afterEffect { afterEffect(); try checkDelivery(true) }
     return result
   }
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) {
@@ -139,6 +151,109 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(result(call("driver/target"))["bound"] as? Bool, true)
     XCTAssertNotNil(call("driver/observe", ["view": 1, "detail": "ax"])?["result"])
     XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 1]))["open"] as? Bool, true)
+  }
+
+  private func expectFrameStale(_ receipt: [String: Any]) {
+    XCTAssertEqual(receipt["status"] as? String, "stale")
+    XCTAssertEqual(receipt["detail"] as? String, "frame_changed")
+    XCTAssertEqual(receipt["effects"] as? Int, 0)
+    XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testFrameGuardPrecedesNoticeDeliveryAndRecoversOnlyOnFreshObservation() {
+    ready()
+    approve(action1)
+    live.notifyQueue.suspend()
+    do {
+      defer { live.notifyQueue.resume(); drain() }
+      backend.repaint?(1, 1)
+      live.receive(line("driver/act", ["binding": binding(), "proposal": click]))
+      live.actionQueue.sync {}
+      XCTAssertFalse(sent.contains { $0["method"] as? String == "driver/frame" })
+      expectFrameStale(result(sent.last))
+      XCTAssertEqual(backend.refChecks, 0)
+      XCTAssertTrue(backend.delivered.isEmpty)
+    }
+    XCTAssertEqual(sent.last?["method"] as? String, "driver/frame")
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    autoApprove = false
+    XCTAssertEqual(act(click)["detail"] as? String, "action_replayed")
+    XCTAssertEqual(act(click, id: action2)["detail"] as? String, "not_approved")
+    autoApprove = true
+    expectFrameStale(act(click, id: action2))
+    call("driver/observe", ["view": 2, "detail": "ax"])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(["verb": "click", "view": 2, "ref": "e1"], view: 2, id: action3)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.click(ref: "e1")])
+  }
+
+  func testFrameGuardStartsBeforeReadingTheWindow() {
+    call("driver/target")
+    backend.projection = { [weak backend] view in
+      backend?.repaint?(1, 1)
+      return ["view": view, "withheld": NSNull()]
+    }
+    call("driver/observe", ["view": 1, "detail": "ax"])
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    autoApprove = false
+    expectFrameStale(act(["verb": "press_key", "view": 1, "keys": "tab"]))
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testFrameGuardChecksAgainAfterRevalidation() {
+    backend.repaint?(1, 77)
+    drain()
+    ready()
+    approve(action1)
+    backend.duringRevalidation = { [weak backend] in backend?.repaint?(2, 1) }
+    let id = nextID
+    live.receive(line("driver/act", ["binding": binding(), "proposal": click]))
+    drain()
+    expectFrameStale(result(sent.first { $0["id"] as? Int == id }))
+    XCTAssertEqual(backend.refChecks, 1)
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testFrameGuardCatchesARepaintDuringDeliveryBeforeTheFirstPost() {
+    ready()
+    approve(action1)
+    backend.beforeEffect = { [weak backend] in backend?.repaint?(1, 1) }
+    let id = nextID
+    let key = ["verb": "press_key", "view": 1, "keys": "tab"] as [String: Any]
+    live.receive(line("driver/act", ["binding": binding(), "proposal": key]))
+    drain()
+    expectFrameStale(result(sent.first { $0["id"] as? Int == id }))
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testFrameGuardIgnoresDuplicatesAndEarlierGenerations() {
+    backend.repaint?(2, 7)
+    drain()
+    ready()
+    backend.repaint?(2, 7)
+    backend.repaint?(2, 6)
+    backend.repaint?(1, 99)
+    drain()
+    XCTAssertEqual(sent.filter { $0["method"] as? String == "driver/frame" }.count, 1)
+    XCTAssertEqual(act(click)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.click(ref: "e1")])
+  }
+
+  func testFrameGuardDoesNotTreatAnEditsOwnRepaintAsUndelivered() {
+    ready()
+    approve(action1)
+    backend.afterEffect = { [weak backend] in backend?.repaint?(1, 1) }
+    let id = nextID
+    live.receive(line("driver/act", ["binding": binding(), "proposal": typing, "arm": true, "value": "hello"]))
+    drain()
+    let receipt = result(sent.first { $0["id"] as? Int == id })
+    XCTAssertEqual(receipt["status"] as? String, "verified")
+    XCTAssertEqual(receipt["effects"] as? Int, 1)
+    backend.afterEffect = nil
+    call("driver/observe", ["view": 2, "detail": "ax"])
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(["verb": "press_key", "view": 2, "keys": "return"], view: 2, id: action2)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered.count, 2)
   }
 
   private var navBinding: [String: Any] {
@@ -568,10 +683,33 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(r["effects"] as? Int, 0); XCTAssertTrue(backend.delivered.isEmpty)
   }
 
-  func testRefActsKeepTheOldStaleReceipt() {
-    ready(); backend.revalidateError = Refusal("content_changed")
-    let r = act(click)
-    XCTAssertEqual(r["status"] as? String, "stale"); XCTAssertEqual(r["detail"] as? String, "revalidate_failed")
+  func testRefRevalidationReportsOnlyFixedReasonsWithZeroEffects() {
+    ready()
+    let known = ["target_gone", "element_changed", "role_changed", "disabled", "content_changed", "moved",
+      "outside_window", "island_area", "occluded", "protected_field", "capture_unavailable", "unknown_ref", "stale"]
+    var cases: [(Error, String)] = known.map { (Refusal($0), "ax_" + $0) }
+    cases += [(Refusal("unlisted"), "revalidate_failed"), (Refusal("moved; private label"), "revalidate_failed"),
+              (Refusal("private_value"), "revalidate_failed"), (NSError(domain: "private", code: 1), "revalidate_failed")]
+    for (index, pair) in cases.enumerated() {
+      if index > 0 { call("driver/fence", ["open": true, "planning_generation": 1]) }
+      backend.revalidateError = pair.0
+      let r = act(click, id: String(format: "%032x", index + 1))
+      XCTAssertEqual(r["status"] as? String, "stale")
+      XCTAssertEqual(r["detail"] as? String, pair.1)
+      XCTAssertEqual(r["effects"] as? Int, 0)
+      XCTAssertFalse(live.isFenceOpen)
+    }
+    XCTAssertEqual(backend.refChecks, cases.count)
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testWindowRevalidationIsNotARefusalOfAnAXElement() {
+    ready(); backend.revalidateError = Refusal("moved")
+    let r = act(["verb": "press_key", "view": 1, "keys": "return"])
+    XCTAssertEqual(r["status"] as? String, "stale")
+    XCTAssertEqual(r["detail"] as? String, "revalidate_failed")
+    XCTAssertEqual(backend.windowChecks, 1)
+    XCTAssertTrue(backend.delivered.isEmpty)
   }
 
   func testEveryBindingFieldIsRechecked() {
@@ -1127,9 +1265,9 @@ final class LiveSessionTests: XCTestCase {
       func bindTarget() throws -> LiveTargetInfo { LiveTargetInfo(app: "A", windowTitle: "A") }
       func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] { [:] }
       func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {}
-      func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
+      func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool? {
         started.signal(); gate.wait()
-        try guardOpen()
+        try checkDelivery(false)
         posted = true
         return true
       }
@@ -1406,7 +1544,7 @@ final class LiveSessionTests: XCTestCase {
   func testDefaultBackendFailsClosed() {
     let b = LiveUnwiredBackend()
     XCTAssertThrowsError(try b.bindTarget())
-    XCTAssertThrowsError(try b.deliver(.click(ref: "e1"), view: 1, id: "x", guardOpen: {}))
+    XCTAssertThrowsError(try b.deliver(.click(ref: "e1"), view: 1, id: "x", checkDelivery: { _ in }))
   }
 }
 #endif

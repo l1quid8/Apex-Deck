@@ -72,9 +72,9 @@ final class Server {
   }
   func startIsolatedRun() -> Bool { false } // Session authority always comes from the signed daemon.
   /// `takeover` also holds new turns back until the away-mode lock is confirmed.
-  func stopIsolatedRun(takeover: Bool = false) {
+  func stopIsolatedRun(takeover: Bool = false, screenLocked: Bool = false) {
     #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
-    driver.stop()
+    driver.stop(reason: takeover || screenLocked ? .screenLockOrAway : .sessionEnded)
     #endif
     // End the turns before letting go of anything they hold (review of a40dba3c). An action already past its
     // turn check then finds its token dead when it reaches an app's page switch or the lease, and gives back
@@ -100,7 +100,7 @@ final class Server {
     driver.setAway(AwayMode.shared.enabled)
     driver.backendFactory = { [unowned self] in LiveHelperBackend(activity: self.activity, electron: self.electron) }
     activity.onEscape = { [weak self] in self?.driver.escape(at: ProcessInfo.processInfo.systemUptime) }
-    activity.onTapLoss = { [weak self] in self?.driver.stop() }
+    activity.onTapLoss = { [weak self] in self?.driver.stop(reason: .tapLoss) }
     activity.onHuman = { [weak self] event in self?.driver.human(event) }
     #endif
     activity.start()
@@ -166,7 +166,7 @@ final class Server {
     var protocolStarted = false
     defer {
       #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
-      if let reservation { driver.stop(reservation) }
+      if let reservation { driver.stop(reservation, reason: .socketClosed) }
       #endif
       if let token = controlToken { turns.end(token); electron.release(token); if lease.release(token) { activity.invalidateObservations() } }
       state.latch.stop()
@@ -189,7 +189,7 @@ final class Server {
           let session = DriverRegistry.session(params) else { shutdown(client, SHUT_RDWR); return }
         protocolStarted = true
         if stopOnly, method == "driver/stop" {
-          self.driver.stop(session)
+          self.driver.stop(session, reason: .appStop)
           shutdown(client, SHUT_RDWR)
           return
         }

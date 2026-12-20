@@ -268,8 +268,9 @@ final class Input {
 
   /// `beforePost` (ApexDriver Live) runs after the window is prepared and immediately before the first event, and
   /// with the real pointer again right before every press; it throws to send nothing more.
+  /// `willPress` records the actual down event after the move and all checks, excluding any primer.
   func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode,
-    beforePost: () throws -> Void = {}) throws {
+    willPress: () -> Void = {}, beforePost: () throws -> Void = {}) throws {
     guard let (down, up, mouse, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int64) = [
       "left": (.leftMouseDown, .leftMouseUp, .left, 0),
       "right": (.rightMouseDown, .rightMouseUp, .right, 1),
@@ -301,6 +302,7 @@ final class Input {
         SkyLight.stampMouseEvent(ev, pid: pid, windowID: target.windowID, windowLocation: step.windowLocation,
           gestureID: gestureID, phase: step.phase, clickState: step.clickState,
           buttonNumber: step.buttonNumber, subtype: step.subtype)
+        if case .down = step.kind { willPress() }
         try postBackground(ev, pid: pid, attachAuth: false)
         if let trace {
           // Primer marks stay separate so the real button down isn't read ~116 ms early.
@@ -328,6 +330,7 @@ final class Input {
       press: { i in
         let d = mouseEvent(down, point, mouse)
         d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+        willPress()
         try postGlobal(d)
         trace?.mark(.pointerDown, n: i)
       },
@@ -410,9 +413,9 @@ final class Input {
   }
 
   /// `beforePost` (ApexDriver Live) runs immediately before the pointer move and before every wheel event; it throws
-  /// to send nothing more.
+  /// to send nothing more. `willScroll` records only the wheel events.
   func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String, mode: DeliveryMode,
-    beforePost: () throws -> Void = {}) throws {
+    willScroll: () -> Void = {}, beforePost: () throws -> Void = {}) throws {
     try InputRequest.scroll(direction: direction, amount: amount)
     try validPoint(point, target)
     try prepare(target, id: id, points: [point], mode: mode)
@@ -444,6 +447,7 @@ final class Input {
         }
         ev.flags = []
         SkyLight.stampScrollEvent(ev, pid: pid, windowID: target.windowID, screenPoint: point, windowLocation: stamped)
+        willScroll()
         try postBackground(ev, pid: pid, attachAuth: false)
         pause(0.025)
       }
@@ -454,7 +458,9 @@ final class Input {
     for _ in 0..<amount {
       try latch.check(id)
       try beforePost()
-      try postGlobal(CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
+      let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+      willScroll()
+      try postGlobal(event)
       pause(0.015)
     }
   }

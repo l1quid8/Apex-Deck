@@ -94,11 +94,21 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       let attachments = (CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false)
         as? [[SCStreamFrameInfo: Any]])?.first,
       let raw = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: raw) else { return }
+    receive(status, attachments: attachments, pixels: CMSampleBufferGetImageBuffer(buffer))
+  }
+
+  func receive(_ status: SCFrameStatus, attachments: [SCStreamFrameInfo: Any], pixels: CVPixelBuffer?) {
     let now = ProcessInfo.processInfo.systemUptime
+    // A queued callback can arrive after input for a picture displayed before it. ScreenCaptureKit
+    // reports the WindowServer display instant in mach absolute ticks, on the system uptime clock.
+    let displayed = (attachments[.displayTime] as? UInt64).flatMap { ticks -> Double? in
+      guard ticks > 0, ticks <= mach_absolute_time() else { return nil }
+      return CMClockMakeHostTimeFromSystemUnits(ticks).seconds
+    }
     // The downscale for the change envelope runs before the lock is taken: the lock only ever
     // guards short bookkeeping, never image work. Nothing here retains the full frame.
     var small: [UInt8]?
-    if status == .complete, let pixels = CMSampleBufferGetImageBuffer(buffer) {
+    if status == .complete, displayed != nil, let pixels {
       lock.lock(); let skip = stopped; lock.unlock()
       if skip { return }
       small = thumbnail(of: pixels)
@@ -108,17 +118,27 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var notice: UInt64?
     switch status {
     case .complete:
-      guard let pixels = CMSampleBufferGetImageBuffer(buffer) else { lock.unlock(); return }
-      if let small { envelope.add(small, at: now) }
+      guard let pixels, let displayed else {
+        // Invalidate both the cached sample and any decision still based on it.
+        latest = nil
+        lastThumbnail = nil
+        envelope = ChangeEvidence.Envelope()
+        frameRevision &+= 1
+        notice = frameRevision
+        break
+      }
+      if let previous = revs.snapshot(at: now).lastCompleteFrameAt, displayed <= previous { break }
+      if let small { envelope.add(small, at: displayed) }
+      else { envelope = ChangeEvidence.Envelope() }
       let dirty = attachments[.dirtyRects] as? [Any]
       let changed = dirty == nil || !(dirty?.isEmpty ?? true)
-      revs.noteFrame(at: now, changed: changed)
+      revs.noteFrame(at: displayed, changed: changed)
       latest = pixels  // supersedes (and releases) the previous buffer
       if let s = attachments[.scaleFactor] as? Double, s >= 1 { scale = CGFloat(s) }
       // Only a frame that actually moved counts: a static window repaints without changing, and
       // a notice per repaint would restart the planner for nothing. An unknown dirty rect is a
       // change, because guessing "no" would hide real movement.
-      if changed, let small, small != lastThumbnail {
+      if changed, small == nil || small != lastThumbnail {
         lastThumbnail = small
         frameRevision &+= 1
         notice = frameRevision

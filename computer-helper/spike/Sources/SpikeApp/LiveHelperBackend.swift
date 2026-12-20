@@ -973,7 +973,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
   }
 
-  func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
+  func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool? {
     let edit = lastEdit
     lastEdit = nil
     guard let t = target else { throw LiveNotDelivered(code: "stale") }
@@ -994,12 +994,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var watch: AXChangeWatch?
     defer { watch?.stop(); CursorOverlayIntegration.hideAfterAction() }
     var acting = false
-    // Set by `goingOut` right before the first click, wheel event, key or text write could reach the app, including
-    // a click made only to focus a field. From then on nothing thrown is "not delivered" (`settled`).
+    // Even a preparatory click or pointer move can affect the app. From then on nothing
+    // thrown is "not delivered" (`settled`).
     var sent = false
-    // The same instant, for the visual check. `dispatch` runs before `act`, and `act` still has to move and settle
-    // the pointer, so its stamp can predate the first event by the whole hover delay.
+    func guardOpen() throws { try checkDelivery(sent) }
+    // Visual evidence starts only at the requested press, wheel, key or write, after preparation.
     var dispatchedAt: Double?
+    func markDispatch() {
+      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
+    }
     // Where a type_text with a ref must type, fixed when its field took focus.
     var keyTarget: KeyTarget<AXUIElement>?
     // The element a type_text's keys were checked against, once they went.
@@ -1082,8 +1085,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
-      // The first event, not the last: a frame captured before it cannot be the act's effect.
-      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
+      markDispatch()
     }
     // `goingOut` for every click or wheel event, including a click made only to focus a field: in the foreground
     // (and always on a screenshot pixel) the first window at the point, past our cursor overlay, must be the bound
@@ -1106,11 +1108,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
-      // The instant the press really goes: this is the last thing before mouse-down or the first
-      // wheel event, after the pointer has moved and settled. `dispatch`'s own stamp was taken
-      // before that move, so a hover repaint could otherwise be read as the click's effect
-      // (review of 805f34df).
-      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
     }
     let pid = t.app.processIdentifier
     let role: (AXUIElement) -> String? = { string($0, kAXRoleAttribute) }
@@ -1219,7 +1216,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           if case .replace = act, let entry {
             // Read before `focusField` holds it to the approved field, so this is what was approved.
             destination = self.fieldKind(entry.handle).flatMap { $0.agrees(entry.exact) ? (entry.handle, $0) : nil }
-            try self.focusField(entry.handle, approved: entry.exact, window: t)
+            try self.focusField(entry.handle, approved: entry.exact, window: t, stillOpen: stillOpen)
           }
           if case .typeText(let ref, _) = act {
             keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
@@ -1283,7 +1280,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           case .click, .clickAt:
             do {
               try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
-                beforePost: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
+                willPress: markDispatch, beforePost: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
@@ -1295,7 +1292,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             var calls = 0
             do {
               try input.scroll(at: point, direction: direction, amount: steps, target: t, id: id, mode: delivery,
-                beforePost: {
+                willScroll: markDispatch, beforePost: {
                   calls += 1
                   if calls == 2, scrollBar != nil { wheelBase = boundPosition() }
                   try goingPress(delivery, at: point, aim: aimWheel, hold: aimWheel)
@@ -1378,15 +1375,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             })
           }
         },
-        // The instant the input really goes out: the last check, then one clock read. A frame
-        // captured before this cannot be the action's effect (review of 9c8bb0f3). `sent` is put
-        // back so `act` still marks delivery itself and a refusal before the post stays a refusal.
+        // A preflight must neither stamp a future event nor erase evidence of a preparatory click.
         dispatch: {
-          try goingOut(delivery)
-          sent = false
+          try Self.lastCheck(delivery, stillOpen: stillOpen,
+            targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
           return ProcessInfo.processInfo.systemUptime
         },
-        // The instant the first event really went, recorded by `goingOut` inside `act`.
         dispatched: { dispatchedAt },
         wait: { seconds in if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } },
         now: { ProcessInfo.processInfo.systemUptime },
@@ -1869,22 +1863,75 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// focused and again once focus lands, and only that approved text is selected (primitive review of the ab9f59fb
   /// candidate: a draft whose end or line break changed, or one the app restored when focus landed, was selected and
   /// replaced as if it were the approved one, and a field that turned secure on focus was typed into).
-  private func focusField(_ field: AXUIElement, approved: LiveExact?, window t: WindowTarget) throws {
+  private func focusField(_ field: AXUIElement, approved: LiveExact?, window t: WindowTarget, stillOpen: () throws -> Void) throws {
     let role = string(field, kAXRoleAttribute) ?? ""
     guard ActionCheck.textRoles.contains(role) else { throw Refusal("not_a_text_field") }
-    guard let approved, approved.value != nil else { throw Refusal("field_not_readable") }
+    guard let approved, let value = approved.value else { throw Refusal("field_not_readable") }
     guard fieldHolds(field, approved, value: true) else { throw Refusal("field_changed") }
     var settable: DarwinBoolean = false
     guard AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue
     else { throw Refusal("field_not_editable") }
+    func check() throws {
+      try Self.lastCheck(.foreground, stillOpen: stillOpen,
+        targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+    }
+    try check()
     let result = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     guard result == .success else { throw Refusal("field_focus_failed") }
-    guard fieldHolds(field, approved, value: true), let original = string(field, kAXValueAttribute),
-      Array(original.utf16) == approved.value else { throw Refusal("field_changed") }
-    var range = CFRange(location: 0, length: original.utf16.count)
-    guard let selection = AXValueCreate(.cfRange, &range),
-      AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, selection) == .success
-    else { throw Refusal("selection_failed") }
+    let root = AXUIElementCreateApplication(t.app.processIdentifier)
+    let length = value.count
+    try Self.prepareReplacement(stillOpen: check, focus: {
+      guard same(element(root, kAXFocusedWindowAttribute), t.window) else { return .other }
+      var responder: CFTypeRef?
+      let status = AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &responder)
+      if status == .noValue { return .absent }
+      guard status == .success, let responder, CFEqual(responder, field) else { return .other }
+      return .matched
+    }, unchanged: {
+      guard self.fieldHolds(field, approved, value: true), let current = string(field, kAXValueAttribute) else { return false }
+      return current.utf16.elementsEqual(value)
+    }, select: {
+      var range = CFRange(location: 0, length: length)
+      guard let selection = AXValueCreate(.cfRange, &range),
+        AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, selection) == .success
+      else { throw Refusal("selection_failed") }
+    }, selected: {
+      guard let range = selectedRange(field) else { throw Refusal("field_not_readable") }
+      return range.location == 0 && range.length == length
+    })
+  }
+
+  /// A named field may gain focus asynchronously. Wait only on explicit absence and never
+  /// chase focus after it landed. The full selection must settle before ActionCheck samples
+  /// its baseline, otherwise a replacement looks like an insertion at the old caret.
+  static func prepareReplacement(stillOpen: () throws -> Void, focus: () -> ApexDriver.Focus, unchanged: () -> Bool,
+    select: () throws -> Void, selected: () throws -> Bool, now: () -> Double = { ProcessInfo.processInfo.systemUptime },
+    sleep: (Double) -> Void = { Thread.sleep(forTimeInterval: $0) }) throws {
+    let deadline = now() + 0.2
+    var requested = false
+    while true {
+      try stillOpen()
+      guard unchanged() else { throw Refusal("field_changed") }
+      switch focus() {
+      case .absent where !requested:
+        try stillOpen()
+      case .matched:
+        try stillOpen()
+        if !requested {
+          try select()
+          requested = true
+        }
+        let ready = try selected()
+        if ready && !unchanged() { throw Refusal("field_changed") }
+        guard focus() == .matched else { throw Refusal("field_focus_changed") }
+        try stillOpen()
+        if ready { return }
+      default:
+        throw Refusal("field_focus_changed")
+      }
+      guard now() < deadline else { throw Refusal(requested ? "selection_unverified" : "field_focus_changed") }
+      sleep(0.02)
+    }
   }
 
   /// `field` reads as `approved` apart from its value (or, with `value`, exactly): the same role, subrole, whole label
@@ -1898,36 +1945,46 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   private func replace(_ text: String, field: AXUIElement, approved: LiveExact, window t: WindowTarget, id: String,
     input: Input, guardOpen: () throws -> Void, goingOut: () throws -> Void) throws {
-    // Second, independent check of the text (the helper's own ApexDriver rules); no Return is ever sent.
-    let driver = try ApexDriver(["snapshot": "live", "element": 1, "text": text])
-    // The text being replaced is the approved one, never whatever the field holds now (primitive review of the
-    // ab9f59fb candidate); `ApexDriver.replace` checks it is still there, wholly selected, before the first batch.
-    guard let original = string(field, kAXValueAttribute), let want = approved.value, Array(original.utf16) == want
-    else { throw Refusal("field_changed") }
     let root = AXUIElementCreateApplication(t.app.processIdentifier)
     func inspect() throws -> ApexDriver.State {
       try guardOpen(); try self.latch.check(id)
+      guard same(element(root, kAXFocusedWindowAttribute), t.window), same(element(root, kAXFocusedUIElementAttribute), field)
+      else { throw Refusal("field_focus_changed") }
       guard let value = string(field, kAXValueAttribute), let caret = selectedRange(field) else { throw Refusal("field_not_readable") }
       return ApexDriver.State(value: value, selection: NSRange(location: caret.location, length: caret.length))
     }
-    var attempted = false
-    do {
-      _ = try driver.replace(original: original, inspect: inspect, post: { key, expected in
-        guard case .text(let units) = key else { throw Refusal("return_not_allowed") }
-        try expected.validateDispatch(inspect())
-        // Every batch: still the approved kind of field, taking text, enabled, not secure or protected.
+    try Self.replaceBatches(text, original: string(field, kAXValueAttribute), approved: approved.value, inspect: inspect,
+      preflight: {
         guard self.fieldHolds(field, approved, value: false) else { throw Refusal("field_changed") }
-        guard same(element(root, kAXFocusedUIElementAttribute), field),
+        guard same(element(root, kAXFocusedWindowAttribute), t.window), same(element(root, kAXFocusedUIElementAttribute), field),
           NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
         else { throw Refusal("field_focus_changed") }
+      }, post: { units in
         try goingOut()
-        attempted = true
         #if APEX_DRIVER_PRACTICE
         try PracticeHelper.check(t)
         try input.postPracticeText(units, pid: t.app.processIdentifier)
         #else
         try input.postForegroundText(units)
         #endif
+      })
+  }
+
+  static func replaceBatches(_ text: String, original: String?, approved: [UInt16]?,
+    inspect: () throws -> ApexDriver.State, preflight: () throws -> Void, post: ([UInt16]) throws -> Void) throws {
+    var attempted = false
+    do {
+      // Only replace the exact approved text. No Return is permitted on this path.
+      let driver = try ApexDriver(["snapshot": "live", "element": 1, "text": text])
+      guard let original, let approved, Array(original.utf16) == approved else { throw Refusal("field_changed") }
+      _ = try driver.replace(original: original, inspect: inspect, beforeText: { expected in
+        try preflight()
+        // AX preflight can block while the caret or the value changes. Compare again before each batch.
+        try expected.validateDispatch(inspect())
+      }, post: { key, _ in
+        guard case .text(let units) = key else { throw Refusal("return_not_allowed") }
+        attempted = true
+        try post(units)
       })
     } catch let e as Refusal {
       // `replace` already says "delivery_uncertain" once a key went out; before that it is a clean refusal. Stop

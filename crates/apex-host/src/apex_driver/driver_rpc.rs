@@ -31,10 +31,14 @@ pub(super) enum Note {
     /// increasing count within it: a new binding counts from one again, so the generation decides whether a
     /// notice is even about the window on screen, and out-of-order revisions can't move the count backwards.
     Frame { generation: u64, revision: u64 },
-    Ended,
+    Ended(String),
 }
 
 type Reply = Result<Value, RpcError>;
+
+#[derive(Debug, PartialEq)]
+pub(super) enum NotQueued { FrameChanged, Unavailable }
+
 struct Pending {
     tx: oneshot::Sender<Reply>,
     // Dropped (releasing the gate) only when the helper has answered.
@@ -44,6 +48,8 @@ struct State {
     next_id: u64,
     pending: HashMap<u64, Pending>,
     closed: bool,
+    // Ordered by binding first, then by revision within that binding.
+    frame: (u64, u64),
 }
 
 pub(super) struct DriverRpc {
@@ -71,6 +77,7 @@ impl DriverRpc {
             next_id: 2,
             pending: HashMap::new(),
             closed: false,
+            frame: (0, 0),
         }));
         let writer = tokio::spawn(async move {
             while let Some(line) = lines.recv().await {
@@ -107,29 +114,32 @@ impl DriverRpc {
 
     /// Write one request synchronously (no await before the bytes are queued,
     /// so a fence is on the wire before anything the caller does next).
-    fn send(&self, method: &str, mut params: Value, gate: Option<OwnedMutexGuard<()>>) -> oneshot::Receiver<Reply> {
-        let (tx, rx) = oneshot::channel();
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
+    fn send(&self, method: &str, params: Value, gate: Option<OwnedMutexGuard<()>>) -> oneshot::Receiver<Reply> {
+        self.enqueue(&mut self.state.lock().unwrap(), method, params, gate).unwrap_or_else(|_| {
+            let (tx, rx) = oneshot::channel();
             let _ = tx.send(Err(RpcError::Closed));
-            return rx;
-        }
+            rx
+        })
+    }
+
+    fn enqueue(&self, state: &mut State, method: &str, mut params: Value, gate: Option<OwnedMutexGuard<()>>) -> Result<oneshot::Receiver<Reply>, NotQueued> {
+        if state.closed { return Err(NotQueued::Unavailable); }
         params["session"] = json!(self.session);
         let id = state.next_id;
-        state.next_id += 1;
         let line = format!(
             "{}\n",
             json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
         );
         if line.len() > 64 * 1024 || self.out.send(line.into_bytes()).is_err() {
-            let _ = tx.send(Err(RpcError::Closed));
-            return rx;
+            return Err(NotQueued::Unavailable);
         }
+        state.next_id += 1;
+        let (tx, rx) = oneshot::channel();
         state.pending.insert(id, Pending { tx, _gate: gate });
-        rx
+        Ok(rx)
     }
 
-    async fn wait(rx: oneshot::Receiver<Reply>) -> Reply {
+    pub(super) async fn wait(rx: oneshot::Receiver<Reply>) -> Reply {
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
             Err(_) => Err(RpcError::Timeout),
             Ok(Err(_)) => Err(RpcError::Closed),
@@ -190,7 +200,20 @@ impl DriverRpc {
         self.call("driver/navigate", json!({"action_id":id,"planning_generation":gen,"intent_revision":rev})).await
     }
 
-    pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>, arm: bool) -> Reply {
+    pub(super) fn frame(&self) -> (u64, u64) {
+        self.state.lock().unwrap().frame
+    }
+
+    pub(super) async fn act_slot(&self) -> OwnedMutexGuard<()> {
+        self.gate.clone().lock_owned().await
+    }
+
+    /// After acquiring the ordinary request slot, check and enqueue synchronously
+    /// under the same lock used to record repaint notices from the helper.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn act_start(&self, slot: OwnedMutexGuard<()>, frame: (u64, u64),
+        binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>, arm: bool,
+    ) -> Result<oneshot::Receiver<Reply>, NotQueued> {
         let mut params = json!({"binding":binding,"proposal":proposal});
         if arm {
             params["arm"] = json!(true);
@@ -201,7 +224,9 @@ impl DriverRpc {
         if let Some(into) = into {
             params["into"] = json!(into);
         }
-        self.call("driver/act", params).await
+        let mut state = self.state.lock().unwrap();
+        if frame != state.frame { return Err(NotQueued::FrameChanged); }
+        self.enqueue(&mut state, "driver/act", params, Some(slot))
     }
 
     pub(super) async fn dial(&self, view: u64, target: &str, op: &str, value: Option<f64>) -> Reply {
@@ -302,7 +327,12 @@ async fn read_loop<R: AsyncRead + Unpin>(
             break;
         }
         let note = match message["method"].as_str() {
-            Some("driver/ended") => Note::Ended,
+            // Revocation is unconditional. Only known diagnostics may reach the activity log.
+            Some("driver/ended") => Note::Ended(match params["reason"].as_str() {
+                Some(reason @ ("tap_loss" | "screen_lock_or_away" | "session_ended" | "app_stop"
+                    | "escape" | "deadline" | "socket_closed" | "protocol_end")) => reason,
+                _ => "unknown",
+            }.into()),
             Some("driver/takeover") => match params["reason"].as_str() {
                 Some(r @ ("pointer" | "keyboard" | "escape" | "tap_lost" | "locked")) => {
                     Note::Takeover(r.into())
@@ -316,7 +346,15 @@ async fn read_loop<R: AsyncRead + Unpin>(
             // Additive: a helper that never sends it still works, and one that does must count up. A
             // helper that sends no generation is generation 1, so an older build's notices still count.
             Some("driver/frame") => match params["revision"].as_u64() {
-                Some(revision) => Note::Frame { generation: params["generation"].as_u64().unwrap_or(1), revision },
+                Some(revision) => {
+                    // Record a repaint before waking any subsequent fence waiter.
+                    // Waiting for the session loop would race the next RPC reply.
+                    let generation = params["generation"].as_u64().unwrap_or(1);
+                    let mut state = state.lock().unwrap();
+                    if (generation, revision) <= state.frame { continue; }
+                    state.frame = (generation, revision);
+                    Note::Frame { generation, revision }
+                }
                 None => break,
             },
             _ => break,
@@ -413,6 +451,32 @@ mod tests {
         send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":"other","reason":"pointer"}})).await;
         assert_eq!(notes.recv().await, None);
         assert_eq!(pending.await.unwrap(), Err(RpcError::Closed));
+    }
+
+    #[tokio::test]
+    async fn a_failed_act_enqueue_is_not_a_sent_action_and_does_not_skip_a_wire_id() {
+        let (host, helper) = UnixStream::pair().unwrap();
+        let mut helper = BufReader::new(helper);
+        let (rpc, _notes) = DriverRpc::start(host, "s");
+        let too_large = "x".repeat(65536);
+        assert_eq!(rpc.act_start(rpc.act_slot().await, rpc.frame(), json!({}), json!({}),
+            Some(&too_large), None, false).unwrap_err(), NotQueued::Unavailable);
+        let _pending = rpc.fence_start(false, 1, 1, None);
+        assert_eq!(line(&mut helper).await["id"], 2);
+        rpc.shutdown();
+        assert_eq!(rpc.act_start(rpc.act_slot().await, rpc.frame(), json!({}), json!({}),
+            None, None, false).unwrap_err(), NotQueued::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn helper_end_accepts_only_fixed_diagnostic_codes() {
+        for (reason, expected) in [(json!("tap_loss"), "tap_loss"), (json!("window name"), "unknown"), (Value::Null, "unknown")] {
+            let (host, helper) = UnixStream::pair().unwrap();
+            let mut helper = BufReader::new(helper);
+            let (_rpc, mut notes) = DriverRpc::start(host, "s");
+            send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/ended","params":{"session":"s","reason":reason}})).await;
+            assert_eq!(notes.recv().await, Some(Note::Ended(expected.into())));
+        }
     }
 
     #[tokio::test]

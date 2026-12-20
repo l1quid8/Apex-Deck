@@ -1,10 +1,147 @@
 #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
 import AppKit
+import CoreMedia
+import ScreenCaptureKit
 import XCTest
 import SpikeCore
 @testable import SpikeApp
 
 final class LiveHelperBackendTests: XCTestCase {
+  func testReplacementWaitsForConfirmedSelectionBeforeSamplingTheBaseline() throws {
+    var time = 0.0, selections = 0
+    try LiveHelperBackend.prepareReplacement(stillOpen: {}, focus: { time < 0.02 ? .absent : .matched },
+      unchanged: { true }, select: {
+        XCTAssertGreaterThanOrEqual(time, 0.02)
+        selections += 1
+      }, selected: { time >= 0.06 }, now: { time }, sleep: { time += $0 })
+    XCTAssertEqual(selections, 1)
+    XCTAssertGreaterThanOrEqual(time, 0.06)
+    var before = ActionView(windowID: 7, focusedElement: 2, selection: time >= 0.06 ? [0, 6] : [6, 0])
+    before.focusedText = "agenda"
+    var after = before
+    after.focusedText = "plan"
+    XCTAssertTrue(ActionCheck.typedExactly(before, after, typed: "plan"))
+  }
+
+  func testReplacementNeverWaitsThroughWrongFocusOrAChangedDraft() {
+    for failure in ["other", "changed", "stop", "stopWhileWaiting", "timeout", "lost", "changedOnSelect"] {
+      var time = 0.0, selected = false, stopped = false
+      XCTAssertThrowsError(try LiveHelperBackend.prepareReplacement(stillOpen: {
+        if stopped { throw LiveNotDelivered(code: "fence_closed") }
+      }, focus: {
+        if failure == "stop" { stopped = true }
+        if failure == "stopWhileWaiting" { stopped = true; return .absent }
+        if failure == "timeout" || (failure == "lost" && selected) { return .absent }
+        return failure == "other" && time == 0 ? .other : .matched
+      }, unchanged: { failure != "changed" && !(failure == "changedOnSelect" && selected) },
+      select: { selected = true }, selected: { failure == "changedOnSelect" },
+      now: { time }, sleep: { time += $0 }))
+      XCTAssertEqual(selected, failure == "lost" || failure == "changedOnSelect", failure)
+      XCTAssertLessThanOrEqual(time, failure == "timeout" ? 0.3 : 0, failure)
+    }
+  }
+
+  func testReplacementRefusesSelectionOrTextChangedDuringPreflight() {
+    for changeSelection in [true, false] {
+      var ready = false, posted = 0
+      XCTAssertThrowsError(try LiveHelperBackend.replaceBatches("new", original: "old", approved: Array("old".utf16),
+        inspect: {
+          .init(value: ready && !changeSelection ? "upd" : "old",
+            selection: NSRange(location: 0, length: ready && changeSelection ? 0 : 3))
+        }, preflight: { ready = true }, post: { _ in posted += 1 })) { error in
+          XCTAssertEqual((error as? LiveNotDelivered)?.code, "field_changed_before_dispatch")
+        }
+      XCTAssertEqual(posted, 0)
+    }
+  }
+
+  func testReplacementPostsEachConfirmedBatchOnce() throws {
+    let original = "agenda", replacement = String(repeating: "x", count: 17)
+    var value = original, caret = NSRange(location: 0, length: original.utf16.count)
+    var events = [String]()
+    try LiveHelperBackend.replaceBatches(replacement, original: original, approved: Array(original.utf16),
+      inspect: { .init(value: value, selection: caret) },
+      preflight: { events.append("checked") }, post: { units in
+        events.append("posted \(units.count)")
+        value = (value as NSString).replacingCharacters(in: caret, with: String(decoding: units, as: UTF16.self))
+        caret = NSRange(location: value.utf16.count, length: 0)
+      })
+    XCTAssertEqual(value, replacement)
+    XCTAssertEqual(events, ["checked", "posted 16", "checked", "posted 1"])
+  }
+
+  func testReplacementRefusesBeforeTheFirstKeyAndNeverDowngradesAnAttempt() {
+    for failure in ["original", "selection", "focus", "post", "second", "readback"] {
+      var posted = 0, reads = 0
+      let original = "old"
+      let replacement = String(repeating: "x", count: 17)
+      XCTAssertThrowsError(try LiveHelperBackend.replaceBatches(replacement,
+        original: failure == "original" ? "changed" : original, approved: Array(original.utf16),
+        inspect: {
+          reads += 1
+          if posted > 0 {
+            if failure == "readback" { throw Refusal("field_not_readable") }
+            return .init(value: String(replacement.prefix(16)), selection: NSRange(location: 16, length: 0))
+          }
+          return .init(value: original, selection: NSRange(location: 0, length: failure == "selection" && reads > 1 ? 1 : 3))
+        }, preflight: {
+          if failure == "focus" || (failure == "second" && posted != 0) { throw Refusal("field_focus_changed") }
+        }, post: { _ in
+          posted += 1
+          if failure == "post" { throw Refusal("dispatch_failed") }
+        })) { error in
+          let expected = ["original": "field_changed", "selection": "field_changed_before_dispatch", "focus": "field_focus_changed"]
+          if let code = expected[failure] {
+            XCTAssertEqual(posted, 0)
+            XCTAssertEqual((error as? LiveNotDelivered)?.code, code)
+          } else {
+            XCTAssertEqual(posted, 1)
+            XCTAssertTrue((error as? Refusal)?.code.contains("delivery_uncertain") == true)
+          }
+        }
+    }
+  }
+
+  private func samplePixels() throws -> CVPixelBuffer {
+    var buffer: CVPixelBuffer?
+    XCTAssertEqual(CVPixelBufferCreate(nil, 96, 64, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+    return try XCTUnwrap(buffer)
+  }
+
+  func testDelayedCaptureCallbackCannotTurnAHoverIntoAPostPressFrame() throws {
+    let capture = LiveCapture(windowID: 0)
+    let displayed = ProcessInfo.processInfo.systemUptime - 0.2
+    let ticks = CMClockConvertHostTimeToSystemUnits(CMTime(seconds: displayed, preferredTimescale: 1_000_000_000))
+    capture.receive(.complete, attachments: [.displayTime: NSNumber(value: ticks)], pixels: try samplePixels())
+    XCTAssertNil(capture.latestFrame(after: displayed + 0.1)?.time)
+    XCTAssertEqual(try XCTUnwrap(capture.latestFrame(after: displayed - 0.1)?.time), displayed, accuracy: 0.000001)
+    XCTAssertEqual(try XCTUnwrap(capture.revisions.lastCompleteFrameAt), displayed, accuracy: 0.000001)
+  }
+
+  func testUnusableDisplayTimeInvalidatesCachedEvidence() throws {
+    let capture = LiveCapture(windowID: 0)
+    let pixels = try samplePixels()
+    for invalid in [nil, UInt64(0), UInt64.max] {
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: pixels)
+      XCTAssertNotNil(capture.latestFrame(after: 0)?.time)
+      capture.receive(.complete, attachments: invalid.map { [.displayTime: $0] } ?? [:], pixels: pixels)
+      XCTAssertNil(capture.latestFrame(after: 0)?.time)
+      XCTAssertNil(capture.envelopeSnapshot()?.newestTime)
+      XCTAssertNil(capture.freeze()?.sample)
+    }
+  }
+
+  func testRepeatedAndOlderDisplayTimesCannotRefreshEvidence() throws {
+    let capture = LiveCapture(windowID: 0)
+    let pixels = try samplePixels()
+    let now = mach_absolute_time()
+    for ticks in [now, now, now - 1_000] {
+      capture.receive(.complete, attachments: [.displayTime: ticks], pixels: pixels)
+    }
+    XCTAssertEqual(capture.revisions.sample, 1)
+    XCTAssertEqual(capture.envelopeSnapshot()?.frameCount, 1)
+  }
+
   func testScreenshotScanRefusesSecureOrIncompleteTreesBeforeTheElementCap() {
     for (role, subrole) in [("AXTextField", "AXSecureTextField"), ("AXSecureTextField", ""),
       ("AXGroup", "AXPassword"), ("", "")] {
@@ -331,7 +468,7 @@ final class LiveHelperBackendTests: XCTestCase {
     let backend = LiveHelperBackend(activity: nil)
     XCTAssertThrowsError(try backend.observe(view: 1, detail: "ax", crop: nil, exempt: []))
     XCTAssertThrowsError(try backend.dial(view: 1, ref: "e1", op: "begin", value: nil))
-    XCTAssertThrowsError(try backend.deliver(.click(ref: "e1"), view: 1, id: String(repeating: "1", count: 32), guardOpen: {}))
+    XCTAssertThrowsError(try backend.deliver(.click(ref: "e1"), view: 1, id: String(repeating: "1", count: 32), checkDelivery: { _ in }))
     backend.abortDial(); backend.close(); backend.close()
   }
 

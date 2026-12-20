@@ -99,9 +99,9 @@ protocol LiveBackend: AnyObject {
   /// had a screenshot, the pixel is inside the window and clear of the Island, the element under it belongs to
   /// the window and is not protected, and the pixels there still match the screenshot. Fails closed by default.
   func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws
-  /// Posts exactly one effect and verifies it. `guardOpen` must be called immediately before every
-  /// posted input event and throws when the fence has closed. Returns ActionCheck's `changed`.
-  func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool?
+  /// Call checkDelivery immediately before every input. Pass false until the first event
+  /// can reach the app, true thereafter (an effect may cause its own repaint).
+  func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool?
   /// AXDial: AX value writes only, never input events. `op` "probe" only reads (no dial opens).
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double)
   /// Onset, takeover, stop: end any open dial with no further write.
@@ -130,7 +130,7 @@ final class LiveUnwiredBackend: LiveBackend {
   func bindTarget() throws -> LiveTargetInfo { throw Refusal("target_unavailable") }
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] { throw Refusal("target_unavailable") }
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
-  func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool? {
+  func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool? {
     throw LiveNotDelivered(code: "target_unavailable")
   }
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) {
@@ -219,6 +219,9 @@ final class LiveSession: @unchecked Sendable {
   /// bind can never let a later fence, cue, observe or dial through.
   private var bound = false
   private var latestView: UInt64 = 0
+  private typealias Frame = (generation: UInt64, revision: UInt64)
+  private var latestFrame: Frame = (0, 0)
+  private var observedFrame: Frame?
   private var maxIntent: UInt64 = 0
   /// The host's exact intent revision when its `driver/fence` carries one (optional, additive to §3.3).
   private var fenceIntent: UInt64?
@@ -269,11 +272,14 @@ final class LiveSession: @unchecked Sendable {
     self.session = session; self.backend = backend; self.capture = capture; self.config = config
     self.actionQueue = actionQueue; self.notifyQueue = notifyQueue
     self.send = send; self.onEscape = onEscape; self.onEnd = onEnd
-    // One notice per material repaint, off the capture queue. The Host keeps only the newest
-    // revision, so a burst cannot outrun it. The generation goes with it: a rebind restarts the
-    // revision, and a late notice from the previous window must not move the new one.
+    // Record the repaint before queueing its notice. The Host may already have sent an
+    // action when the write completes. A rebind restarts the revision in a newer generation.
     backend.onFrameChange { [weak self] generation, revision in
-      self?.notify("driver/frame", ["generation": NSNumber(value: generation), "revision": NSNumber(value: revision)])
+      guard let self else { return }
+      lock.lock(); defer { lock.unlock() }
+      guard !ended, (generation, revision) > latestFrame else { return }
+      latestFrame = (generation, revision)
+      notify("driver/frame", ["generation": NSNumber(value: generation), "revision": NSNumber(value: revision)])
     }
   }
 
@@ -393,7 +399,7 @@ final class LiveSession: @unchecked Sendable {
       hint = LiveTargetHint(pid: Int32(pid), bundle: bundle, windowID: window)
     }
     lock.lock()
-    bound = false; fenceOpen = false; approvedAction = nil; takeoverLatched = false
+    bound = false; observedFrame = nil; fenceOpen = false; approvedAction = nil; takeoverLatched = false
     autopilotFence = false; navigation = nil; browserCue = false; armedReturn = nil; dependentReturn = nil
     lock.unlock()
     backend.abortDial()
@@ -424,6 +430,10 @@ final class LiveSession: @unchecked Sendable {
       lock.unlock(); return .fail(code)
     }
     latestView = view
+    // An observation can itself take long enough to span a repaint. Only a successful
+    // projection can authorize an effect, and only against the frame it started on.
+    let frame = latestFrame
+    observedFrame = nil
     // A fresh observation is how the host resumes after `continue`.
     takeoverLatched = false
     let exempt = islandRects
@@ -432,6 +442,7 @@ final class LiveSession: @unchecked Sendable {
       let projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine
       else { return .fail("too_large") }
+      lock.lock(); observedFrame = frame; lock.unlock()
       return .ok(projection)
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("capture_unavailable") }
   }
@@ -586,6 +597,10 @@ final class LiveSession: @unchecked Sendable {
     // Speech, model output and screen text cannot approve: only the key capture's ⌘↵ for THIS action (or the owner's Autopilot fence).
     guard approved else { lock.unlock(); return fail("refused", "not_approved") }
     guard ledger.record(id) else { lock.unlock(); return fail("refused", "action_replayed") }
+    guard let decisionFrame = observedFrame, decisionFrame == latestFrame else {
+      fenceOpen = false
+      lock.unlock(); return fail("stale", "frame_changed")
+    }
     executing = true
     let exempt = islandRects
     lock.unlock()
@@ -619,19 +634,28 @@ final class LiveSession: @unchecked Sendable {
       else if let at = act.at { try backend.revalidateAt(view: view, at: at, exempt: exempt) }
       else { try backend.revalidateWindow(view: view, exempt: exempt) }
     } catch {
+      if act.ref != nil { return fail("stale", Self.refRevalidationDetail(error)) }
       guard act.at != nil else { return fail("stale", "revalidate_failed") }
       // A pixel act: the pixels changing is stale (the host re-plans); any other refusal ends the goal.
       let code = Self.revalidateCode(error)
       return code == "content_changed" ? fail("stale", "content_changed") : fail("refused", code)
     }
     let pg = binding.planningGeneration
-    let guardOpen: () throws -> Void = { [self] in
-      lock.lock(); let open = fenceOpen && generation == pg && !takeoverLatched && !stopping; lock.unlock()
-      guard open else { throw LiveNotDelivered(code: "fence_closed") }
+    func gate() -> (open: Bool, frame: Frame) {
+      lock.lock(); defer { lock.unlock() }
+      return (fenceOpen && generation == pg && !takeoverLatched && !stopping, latestFrame)
     }
     do {
-      try guardOpen()
-      let changed = try backend.deliver(act, view: view, id: id, guardOpen: guardOpen)
+      // Revalidation can block. Check the frame again at dispatch, before any input.
+      // Once delivery starts, its own repaint cannot prove that nothing was delivered.
+      let final = gate()
+      guard final.open else { return fail("refused", "fence_closed") }
+      guard final.frame == decisionFrame else { return fail("stale", "frame_changed") }
+      let changed = try backend.deliver(act, view: view, id: id) { sent in
+        let current = gate()
+        guard current.open else { throw LiveNotDelivered(code: "fence_closed") }
+        guard sent || current.frame == decisionFrame else { throw LiveNotDelivered(code: "frame_changed") }
+      }
       switch changed {
       case .some(true):
         // A verified replacement arms exactly one Host Return into it, unless anything interrupted meanwhile.
@@ -645,7 +669,7 @@ final class LiveSession: @unchecked Sendable {
       case .none: return receipt(id, view, "not_checked", 1, "not_checked")
       }
     } catch let e as LiveNotDelivered {
-      return fail("refused", e.code)
+      return fail(e.code == "frame_changed" ? "stale" : "refused", e.code)
     } catch {
       // Thrown after delivery may have started: never retry.
       return receipt(id, view, "uncertain", 1, "delivery_uncertain")
@@ -664,6 +688,27 @@ final class LiveSession: @unchecked Sendable {
   /// A Return combo the Host may send `into` a field: Return, optionally held with modifiers.
   static func isReturn(_ keys: String) -> Bool {
     keys.split(separator: "+", omittingEmptySubsequences: false).last == "return" && LiveKeys.isCombo(keys)
+  }
+
+  /// Only exact, known AX failures may leave the helper. Keep these distinct from pixel
+  /// content_changed, which can trigger a fresh plan. Never forward arbitrary error text.
+  private static func refRevalidationDetail(_ error: Error) -> String {
+    switch (error as? Refusal)?.code {
+    case "target_gone": return "ax_target_gone"
+    case "element_changed": return "ax_element_changed"
+    case "role_changed": return "ax_role_changed"
+    case "disabled": return "ax_disabled"
+    case "content_changed": return "ax_content_changed"
+    case "moved": return "ax_moved"
+    case "outside_window": return "ax_outside_window"
+    case "island_area": return "ax_island_area"
+    case "occluded": return "ax_occluded"
+    case "protected_field": return "ax_protected_field"
+    case "capture_unavailable": return "ax_capture_unavailable"
+    case "unknown_ref": return "ax_unknown_ref"
+    case "stale": return "ax_stale"
+    default: return "revalidate_failed"
+    }
   }
 
   /// The refusal code of a failed pixel-act revalidation, short and safe to put in a receipt.

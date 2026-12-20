@@ -71,8 +71,10 @@ struct ApexDriver {
   }
 
   /// Re-read the named control and caret after every wake. Bursts of events
-  /// must not use up the settling budget before the renderer updates.
-  func replace(original: String, inspect: () throws -> State, post: (Key, State) throws -> Void,
+  /// must not use up the settling budget before the renderer updates. `beforeText` may refuse
+  /// without sending a key. Once `post` begins the key may have reached the app, even if it throws.
+  func replace(original: String, inspect: () throws -> State, beforeText: (State) throws -> Void = { _ in },
+    post: (Key, State) throws -> Void,
     wait: () -> Void = { Thread.sleep(forTimeInterval: 0.02) }) throws -> String {
     var sent = false
     var remaining = text[...]
@@ -102,8 +104,10 @@ struct ApexDriver {
         try settle(expected, selection)
         let before = State(value: expected, selection: selection)
         expected = sent ? expected + chunk : chunk
+        let key = Key.text(Array(chunk.utf16))
+        try beforeText(before)
         sent = true
-        try post(.text(Array(chunk.utf16)), before)
+        try post(key, before)
         selection = NSRange(location: expected.utf16.count, length: 0)
       }
       try settle(expected, selection)

@@ -245,7 +245,12 @@ fn title_matches(obs: &Observation, link: &Element, title: &str) -> bool {
     let prefix = link.label.split_whitespace().take(title.split_whitespace().count()).collect::<Vec<_>>().join(" ");
     same_name(&prefix, title) && obs.elements.iter().any(|text| {
         let [l, t, width, height] = text.frame.map(i128::from);
-        text.role == "AXStaticText" && same_name(&text.label, title)
+        // Some accessibility trees expose the visible text in AXValue only.
+        // A conflicting label is never overridden by a matching value.
+        let visible = if link.role == "AXLink" && text.label.trim().is_empty() {
+            text.value.as_deref().unwrap_or("")
+        } else { &text.label };
+        text.role == "AXStaticText" && same_name(visible, title)
             && width > 0 && height > 0 && l >= x && t >= y && l + width <= x + w && t + height <= y + h
     })
 }

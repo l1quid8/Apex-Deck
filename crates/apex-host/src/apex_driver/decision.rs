@@ -5,7 +5,7 @@
 mod progress;
 
 use super::activity::{code, Activity};
-use super::driver_rpc::{DriverRpc, RpcError};
+use super::driver_rpc::{DriverRpc, NotQueued, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
 use super::session::{random_hex, Cue, Goal, Shared, Submit};
 use serde_json::{json, Value};
@@ -22,7 +22,7 @@ use super::screenshots;
 const MAX_STEPS: usize = 12;
 /// Autopilot acts without a per-action OK, so a real task needs more room.
 const MAX_STEPS_AUTOPILOT: usize = 60;
-/// Answers discarded because the window repainted under them, before one is used anyway.
+/// Maximum replans before asking the user to try again on a stable window.
 const MAX_STALE_FRAMES: usize = 3;
 
 // The shared types, the adapter and the capability store are the real ones.
@@ -1205,8 +1205,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         core.fold_sent();
     }
-    // Answers thrown away because the window moved while the model was thinking. Bounded, so a
-    // constantly repainting window still gets to act.
+    // A moving window can exhaust this budget, never authorize a stale answer.
     let mut stale_frames = 0;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
@@ -1322,7 +1321,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             let view = core.next_view;
             core.next_view += 1;
-            (view, (core.frame_generation, core.frame_revision))
+            (view, run.rpc.frame())
         };
         // Only a model that passed the click-by-pixel test at qualification is sent a screenshot.
         let mut allow_image = vision;
@@ -1494,6 +1493,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             // no longer on screen. That answer is never used, so nothing stale can act. Bounded;
             // once the budget is spent and the window moves again, ask instead of acting on a
             // picture already known to be out of date.
+            run.deps.activity.log("model_start", json!({"step":step,"view":view,"screenshot":allow_image,
+                "frame_generation":frame_before.0,"frame_revision":frame_before.1}));
             let decided = {
                 let watching = run.deps.decider.decide(
                     &config,
@@ -1509,10 +1510,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let repainted = async {
                     loop {
                         tokio::time::sleep(Duration::from_millis(30)).await;
-                        let now = {
-                            let core = run.core.lock().unwrap();
-                            (core.frame_generation, core.frame_revision)
-                        };
+                        let now = run.rpc.frame();
                         if now != frame_before {
                             return now;
                         }
@@ -1532,10 +1530,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 // stale picture (review of 2f4756d9).
                 match answer {
                     Some(answer) => {
-                        let now = {
-                            let core = run.core.lock().unwrap();
-                            (core.frame_generation, core.frame_revision)
-                        };
+                        let now = run.rpc.frame();
                         if now != frame_before {
                             run.deps.activity.log("frame_stale", json!({"step":step,
                                 "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true,
@@ -1849,7 +1844,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             core.pending_step = step_act;
             core.pending_scroll = scroll_act;
         }
-        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm).await;
+        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm, frame_before).await;
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
@@ -2037,6 +2032,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
         core.next_view += 1;
         (view, field)
     };
+    let frame_before = run.rpc.frame();
     let observed = run.rpc.observe(view, false).await;
     run.alive(gen)?;
     let Some(observation) = observed.ok().and_then(|v| parse_observation(v, view)) else {
@@ -2066,7 +2062,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     run.deps.activity.log("submit", json!({}));
     let proposal = Proposal { view, verb: Verb::PressKey { keys: keys.into() }, note: None };
     let doing = format!("Pressing {key}");
-    let receipt = confirm_and_act(run, gen, view, &proposal, &doing, &ask, None, Some(&target), false).await?;
+    let receipt = confirm_and_act(run, gen, view, &proposal, &doing, &ask, None, Some(&target), false, frame_before).await?;
     match receipt.status {
         // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
         ReceiptStatus::Verified if receipt.effects >= 1 =>
@@ -2525,6 +2521,7 @@ async fn confirm_and_act(
     value: Option<&str>,
     submit_into: Option<&str>,
     arm: bool,
+    frame_before: (u64, u64),
 ) -> Option<Receipt> {
     let wire = act_json(proposal)?;
     // Only the Host's own Return names a field (`into`, outside the model's proposal grammar): the helper sends it
@@ -2606,6 +2603,8 @@ async fn confirm_and_act(
         };
         Some((request, revision))
     } else { None };
+    let slot = run.rpc.act_slot().await;
+    run.alive(gen)?;
     // A capability pulled while the fence request was outstanding voids the act, read again right before it goes.
     let caps = (run.deps.caps)();
     if !(caps.decide && caps.supervised) || (autopilot && !caps.autopilot) {
@@ -2622,18 +2621,33 @@ async fn confirm_and_act(
     }
     let binding = json!({"owner":{"kind":"driver_session","session":session},
         "planning_generation":gen,"intent_revision":rev,"view":view,"action_id":action_id});
-    {
-        // A one-use step is spent the moment its act goes, never before: a decline, Stop or takeover before this
-        // point sent nothing (review of 7f4ac432).
+    let pending = {
+        // No await or logging between the last generation/frame checks and enqueue.
         let mut core = run.core.lock().unwrap();
-        if core.planning_generation != gen {
+        if core.planning_generation != gen { return None; }
+        let queued = run.rpc.act_start(slot, frame_before, binding, wire, value, submit_into, arm);
+        if queued.is_ok() { core.spend_pending(); }
+        queued
+    };
+    let pending = match pending {
+        Ok(receiver) => receiver,
+        Err(reason) => {
+            let _ = run.rpc.fence(false, gen, rev).await;
+            {
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen { return None; }
+                core.acting = false;
+            }
+            match reason {
+                NotQueued::FrameChanged => run.end(gen, "steer", "frame_changed_before_act", "The window changed before I could act, so I stopped"),
+                NotQueued::Unavailable => run.end(gen, "warn", "act_not_queued", "I couldn't send the action to the helper"),
+            };
             return None;
         }
-        core.spend_pending();
-    }
+    };
     let verb = verb_name(&proposal.verb);
     run.deps.activity.log("act_sent", json!({"verb":verb}));
-    let result = run.rpc.act(binding, wire, value, submit_into, arm).await;
+    let result = DriverRpc::wait(pending).await;
     let receipt = match &result {
         Ok(v) => serde_json::from_value::<Receipt>(v.clone())
             .ok()
@@ -2646,7 +2660,15 @@ async fn confirm_and_act(
         (Err(e), None) => json!({"code":rpc_code(e)}),
     });
     if let Some(r) = &receipt {
-        run.deps.activity.log("verdict", json!({"status":format!("{:?}",r.status).to_lowercase(),"effects":r.effects}));
+        // Never log arbitrary helper detail, even if it looks like a harmless token.
+        let detail = match r.detail.as_str() {
+            known @ ("ax_target_gone" | "ax_element_changed" | "ax_role_changed" | "ax_disabled"
+                | "ax_content_changed" | "ax_moved" | "ax_outside_window" | "ax_island_area"
+                | "ax_occluded" | "ax_protected_field" | "ax_capture_unavailable" | "ax_unknown_ref"
+                | "ax_stale" | "frame_changed" | "view_mismatch" | "binding_mismatch" | "revalidate_failed" | "content_changed") => Some(known),
+            _ => None,
+        };
+        run.deps.activity.log("verdict", json!({"status":format!("{:?}",r.status).to_lowercase(),"effects":r.effects,"detail":detail}));
     }
     {
         // The effect happened even if the person interrupted meanwhile.
