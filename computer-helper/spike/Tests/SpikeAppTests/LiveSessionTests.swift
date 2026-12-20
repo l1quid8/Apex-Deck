@@ -51,6 +51,11 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     duringRevalidation?()
     if let revalidateError { throw revalidateError }
   }
+  var beforeClickCheck: (() throws -> Void)?
+  func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
+    try beforeClickCheck?()
+    try revalidate(view: view, ref: ref, exempt: exempt)
+  }
   var atChecks = [[Int]]()
   func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { atChecks.append(at); if let revalidateError { throw revalidateError } }
   func abortDial() { aborts += 1 }
@@ -619,6 +624,39 @@ final class LiveSessionTests: XCTestCase {
   }
 
   // MARK: act
+  func testLinkReadPrecedesFullRevalidationAndNeverPostsOnItsOwn() {
+    ready()
+    backend.revalidateError = Refusal("occluded")
+    backend.beforeClickCheck = { [unowned self] in
+      XCTAssertTrue(self.backend.delivered.isEmpty)
+      self.backend.revalidateError = nil
+    }
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "verified")
+    XCTAssertEqual(backend.refChecks, 1)
+    XCTAssertEqual(backend.delivered.count, 1)
+  }
+
+  func testLinkChangingAfterPreflightStillRefusesBeforeAnyInput() {
+    ready()
+    backend.beforeClickCheck = { [unowned self] in self.backend.revalidateError = Refusal("moved") }
+    let r = act(click)
+    XCTAssertEqual(r["status"] as? String, "stale")
+    XCTAssertEqual(r["effects"] as? Int, 0)
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testLinkRepaintDuringPreflightClosesTheGateBeforeDispatch() {
+    ready()
+    approve(action1)
+    backend.beforeClickCheck = { [weak backend] in backend?.repaint?(1, 1) }
+    let id = nextID
+    live.receive(line("driver/act", ["binding": binding(), "proposal": click]))
+    drain()
+    expectFrameStale(result(sent.first { $0["id"] as? Int == id }))
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
   func testApprovedClickDeliversOnceAndClosesTheFence() {
     ready()
     let r = act(click)

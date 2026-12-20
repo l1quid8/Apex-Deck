@@ -867,6 +867,73 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     return false
   }
 
+  enum LinkHit { case exact, backdrop, blocked }
+
+  /// A passive container can be returned while AX resolves a web hit asynchronously.
+  /// It can only schedule a second read, never authorize a press.
+  static func linkHit<E>(_ target: E, hit: E?, passiveRole: (E) -> String?,
+    parent: (E) -> E?, same: (E, E) -> Bool) -> LinkHit {
+    guard let hit else { return .blocked }
+    var node = hit, seen = [E]()
+    for _ in 0..<8 {
+      if same(node, target) { return .exact }
+      guard !seen.contains(where: { same($0, node) }), let role = passiveRole(node) else { return .blocked }
+      seen.append(node)
+      guard let next = parent(node) else { return .blocked }
+      if seen.count == 1 && role == "AXGroup" && !same(next, target) && !same(node, next) {
+        return .backdrop
+      }
+      node = next
+    }
+    return .blocked
+  }
+
+  static func passiveLinkPart(role: String?, actions: [String]?) -> String? {
+    guard let role, ["AXGroup", "AXStaticText", "AXImage"].contains(role),
+      let actions, actions.allSatisfy({ $0 == "AXShowMenu" || $0 == "AXScrollToVisible" })
+    else { return nil }
+    return role
+  }
+
+  private func linkHit(_ target: AXUIElement, at point: CGPoint, in t: WindowTarget) -> LinkHit {
+    let hit = hitElement(point, pid: t.app.processIdentifier)
+    guard let hit, belongs(hit, to: t.window), belongs(target, to: t.window) else { return .blocked }
+    return Self.linkHit(target, hit: hit, passiveRole: { node in
+      var actions: CFArray?
+      guard let bounds = rect(node), !bounds.isEmpty, !bounds.isInfinite, bounds.contains(point),
+        !self.protectedElement(node), AXUIElementCopyActionNames(node, &actions) == .success else { return nil }
+      return Self.passiveLinkPart(role: string(node, kAXRoleAttribute), actions: actions as? [String])
+    }, parent: { element($0, kAXParentAttribute) }, same: { CFEqual($0, $1) })
+  }
+
+  static func confirmLink(read: () -> LinkHit, settle: () -> Void, validate: () throws -> Void) throws {
+    switch read() {
+    case .blocked: throw Refusal("occluded")
+    case .backdrop:
+      settle()
+      guard read() == .exact else { throw Refusal("occluded") }
+    case .exact: break
+    }
+    try validate()
+    guard read() == .exact else { throw Refusal("occluded") }
+  }
+
+  func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
+    let entry = try table.resolve(ref: ref, view: view)
+    guard entry.role == "AXLink", entry.recognized == nil else {
+      return try revalidate(view: view, ref: ref, exempt: exempt)
+    }
+    guard let t = target, !t.app.isTerminated, let frame = rect(entry.handle),
+      frame == entry.frame, string(entry.handle, kAXRoleAttribute) == "AXLink"
+    else { throw Refusal("moved") }
+    let point = CGPoint(x: frame.midX, y: frame.midY)
+    try Self.confirmLink(read: { self.linkHit(entry.handle, at: point, in: t) },
+      settle: { Thread.sleep(forTimeInterval: 0.06) }, validate: {
+        try self.revalidate(view: view, ref: ref, exempt: exempt)
+        guard self.resolved?.point == point, rect(entry.handle) == frame else { throw Refusal("moved") }
+      })
+  }
+
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {
     guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID, let windowFrame = rect(t.window)
     else { throw Refusal("target_gone") }
@@ -1118,6 +1185,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // The approved control (or a passive part of it) is what the pointer is over now.
     func landed() throws {
       guard let entry else { throw LiveNotDelivered(code: "stale") }
+      if case .click = act, entry.role == "AXLink", entry.recognized == nil {
+        guard let window = rect(t.window), Self.near(window, observedWindowFrame),
+          rect(entry.handle) == entry.frame, self.linkHit(entry.handle, at: point, in: t) == .exact
+        else { throw LiveNotDelivered(code: "target_changed") }
+        return
+      }
       guard Self.pressLandsOn(entry.handle, hit: self.hitElement(point, pid: pid), role: role, parent: parent,
         same: { CFEqual($0, $1) }) else { throw LiveNotDelivered(code: "target_changed") }
     }

@@ -1,12 +1,59 @@
 #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
 import AppKit
 import CoreMedia
+import os
 import ScreenCaptureKit
 import XCTest
 import SpikeCore
 @testable import SpikeApp
 
 final class LiveHelperBackendTests: XCTestCase {
+  func testLinkReadsRequireExactOwnershipOnBothSidesOfValidation() {
+    typealias Hit = LiveHelperBackend.LinkHit
+    let cases: [([Hit], Bool, Int)] = [
+      ([.exact, .exact], true, 0),
+      ([.backdrop, .exact, .exact], true, 1),
+      ([.backdrop, .backdrop], false, 1),
+      ([.backdrop, .blocked], false, 1),
+      ([.blocked], false, 0),
+      ([.exact, .backdrop], false, 0),
+      ([.backdrop, .exact, .blocked], false, 1),
+    ]
+    for (sequence, allowed, waits) in cases {
+      var hits = sequence, settled = 0, validated = 0
+      let accepted: Void? = try? LiveHelperBackend.confirmLink(
+        read: { hits.isEmpty ? .blocked : hits.removeFirst() },
+        settle: { settled += 1 },
+        validate: { validated += 1 })
+      XCTAssertEqual(accepted != nil, allowed)
+      XCTAssertEqual(settled, waits)
+      XCTAssertEqual(validated, sequence.count - waits - 1)
+      XCTAssertTrue(hits.isEmpty)
+    }
+    var hits: [Hit] = [.backdrop, .exact, .exact]
+    XCTAssertThrowsError(try LiveHelperBackend.confirmLink(read: { hits.removeFirst() },
+      settle: {}, validate: { throw Refusal("moved") }))
+    XCTAssertEqual(hits, [.exact])
+  }
+
+  func testLinkLabelMayNotHideAnotherActionOrUnknownRole() {
+    func classify(_ role: String?, _ actions: [String]?) -> LiveHelperBackend.LinkHit {
+      LiveHelperBackend.linkHit(3, hit: 1, passiveRole: {
+        $0 == 1 ? "AXStaticText" : LiveHelperBackend.passiveLinkPart(role: role, actions: actions)
+      }, parent: { $0 + 1 }, same: ==)
+    }
+    XCTAssertEqual(classify("AXGroup", ["AXShowMenu", "AXScrollToVisible"]), .exact)
+    XCTAssertEqual(classify("AXGroup", ["AXPress"]), .blocked)
+    XCTAssertEqual(classify("AXGroup", nil), .blocked)
+    XCTAssertEqual(classify(nil, []), .blocked)
+    XCTAssertEqual(classify("AXButton", []), .blocked)
+    XCTAssertEqual(classify("AXSecureTextField", []), .blocked)
+    XCTAssertEqual(LiveHelperBackend.linkHit(3, hit: 1, passiveRole: { _ in "AXGroup" },
+      parent: { _ in 2 }, same: ==), .backdrop)
+    XCTAssertEqual(LiveHelperBackend.linkHit(3, hit: 1, passiveRole: { _ in "AXStaticText" },
+      parent: { _ in 1 }, same: ==), .blocked)
+  }
+
   func testReplacementWaitsForConfirmedSelectionBeforeSamplingTheBaseline() throws {
     var time = 0.0, selections = 0
     try LiveHelperBackend.prepareReplacement(stillOpen: {}, focus: { time < 0.02 ? .absent : .matched },
@@ -102,10 +149,212 @@ final class LiveHelperBackendTests: XCTestCase {
     }
   }
 
-  private func samplePixels() throws -> CVPixelBuffer {
+  private func samplePixels(width: Int = 96, height: Int = 64) throws -> CVPixelBuffer {
     var buffer: CVPixelBuffer?
-    XCTAssertEqual(CVPixelBufferCreate(nil, 96, 64, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+    XCTAssertEqual(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
     return try XCTUnwrap(buffer)
+  }
+
+  private func thumbnailSample(patch: Int, grey: UInt8, width: Int = 96, height: Int = 64) throws -> CVPixelBuffer {
+    let buffer = try samplePixels(width: width, height: height)
+    XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+    defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+    let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer))
+    for y in 0..<height {
+      let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt8.self)
+      for x in 0..<width {
+        let shade: UInt8 = y * width + x < patch ? grey : 128
+        row[4 * x] = shade; row[4 * x + 1] = shade; row[4 * x + 2] = shade; row[4 * x + 3] = 255
+      }
+    }
+    return buffer
+  }
+
+  func testMinorCaptureJitterKeepsDecisionButRefreshesActionEvidence() throws {
+    let capture = LiveCapture(windowID: 0)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let shimmer = try thumbnailSample(patch: 48, grey: 130)
+    for pixels in [quiet, shimmer, quiet, shimmer, quiet] {
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time(),
+        .dirtyRects: [CGRect(x: 0, y: 0, width: 48, height: 1)]], pixels: pixels)
+    }
+    XCTAssertEqual(revisions.withLock { $0 }, [1], "Only the initial picture invalidates a decision")
+    XCTAssertEqual(capture.revisions.sample, 5)
+    let frames = try XCTUnwrap(capture.envelopeSnapshot()).frames
+    XCTAssertEqual(frames.count, 5)
+    XCTAssertNotEqual(frames.first?.pixels, frames.dropFirst().first?.pixels, "The raw thumbnails really changed")
+    XCTAssertEqual(frames.first?.pixels, frames.last?.pixels)
+  }
+
+  func testPlannerNoticesOneStrongPixelAndItsReturnEvenWithoutDirtyMetadata() throws {
+    let capture = LiveCapture(windowID: 0)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let control = try thumbnailSample(patch: 1, grey: 255)
+    for pixels in [quiet, control, control, quiet] {
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: pixels)
+    }
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2, 3])
+    capture.receive(.complete, attachments: [:], pixels: quiet)
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: nil)
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2, 3, 4, 5, 6])
+  }
+
+  func testPlannerKeepsAnchorAcrossGradualDriftAndChecksSuddenReversals() {
+    var decisions = LiveCapture.DecisionFrames()
+    var frame = [UInt8](repeating: 128, count: 96 * 64)
+    XCTAssertTrue(decisions.advance(frame))
+    for delta in 1...12 {
+      frame[0] = 128 + UInt8(delta)
+      XCTAssertFalse(decisions.advance(frame))
+    }
+    frame[0] = 141
+    XCTAssertTrue(decisions.advance(frame), "Gradual drift crossed the original anchor")
+    frame[0] = 133
+    XCTAssertFalse(decisions.advance(frame))
+    frame[0] = 149
+    XCTAssertTrue(decisions.advance(frame), "Jumped by 16 levels from the previous picture")
+  }
+
+  func testPlannerRejectsAmbiguousEvidenceAndBroadLowContrastChanges() {
+    let quiet = [UInt8](repeating: 128, count: 96 * 64)
+    var decisions = LiveCapture.DecisionFrames()
+    XCTAssertTrue(decisions.advance(quiet))
+    XCTAssertFalse(decisions.advance(quiet))
+    XCTAssertTrue(decisions.advance(nil))
+    XCTAssertTrue(decisions.advance(nil))
+    XCTAssertTrue(decisions.advance(quiet))
+    XCTAssertTrue(decisions.advance([]))
+    XCTAssertTrue(decisions.advance(quiet))
+    XCTAssertTrue(decisions.advance(Array(quiet.dropLast(96))))
+    for (count, delta) in [(19, 5), (185, 3), (922, 13)] {
+      var animated = quiet
+      for i in 0..<count { animated[i] += UInt8(delta) }
+      XCTAssertTrue(decisions.advance(quiet))
+      XCTAssertTrue(decisions.advance(animated))
+    }
+  }
+
+  func testStreamGeometryInvalidatesEvenWhenNoPixelsAreDirty() throws {
+    let capture = LiveCapture(windowID: 0, generation: 9)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { generation, revision in
+      XCTAssertEqual(generation, 9)
+      revisions.withLock { $0.append(revision) }
+    }
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let large = try thumbnailSample(patch: 0, grey: 128, width: 192, height: 128)
+    var info: [SCStreamFrameInfo: Any] = [.scaleFactor: 1.0, .contentScale: 1.0,
+      .contentRect: CGRect(x: 0, y: 0, width: 96, height: 64).dictionaryRepresentation]
+    func send(_ pixels: CVPixelBuffer, _ revision: UInt64) {
+      info[.displayTime] = mach_absolute_time()
+      capture.receive(.complete, attachments: info, pixels: pixels)
+      XCTAssertEqual(revisions.withLock { $0.last }, revision)
+      XCTAssertEqual(capture.envelopeSnapshot()?.frameCount, 1)
+      info[.dirtyRects] = []
+    }
+    send(quiet, 1)
+    send(large, 2)  // Same aspect ratio and thumbnail grid.
+    info[.scaleFactor] = 2.0
+    send(large, 3)
+    info[.contentScale] = 0.75
+    send(large, 4)
+    info[.contentRect] = CGRect(x: 0, y: 0, width: 80, height: 64)
+    send(large, 5)
+    info[.contentRect] = CGRect(x: 8, y: 0, width: 80, height: 64)
+    send(large, 6)
+    if #available(macOS 13.1, *) {
+      info[.screenRect] = CGRect(x: 8, y: 0, width: 80, height: 64)
+      send(large, 7)
+      info[.screenRect] = CGRect(x: 18, y: 0, width: 80, height: 64)
+      send(large, 8)
+    }
+  }
+
+  func testStreamLossRetiresThePictureAndInvalidatesTheDecision() throws {
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    for status in [SCFrameStatus.blank, .suspended, .started, .stopped] {
+      let capture = LiveCapture(windowID: 0)
+      let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+      capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+      let ticks = mach_absolute_time()
+      capture.receive(.complete, attachments: [.displayTime: ticks], pixels: quiet)
+      capture.receive(.idle, attachments: [:], pixels: nil)
+      XCTAssertEqual(revisions.withLock { $0 }, [1])
+      capture.receive(status, attachments: [:], pixels: nil)
+      XCTAssertEqual(revisions.withLock { $0 }, [1, 2])
+      capture.receive(.complete, attachments: [.displayTime: ticks], pixels: quiet)
+      XCTAssertNil(capture.freeze()?.sample)
+      XCTAssertNil(capture.envelopeSnapshot()?.newestTime)
+      XCTAssertNil(capture.latestFrame(after: 0)?.time)
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+      XCTAssertEqual(revisions.withLock { $0 }, status == .stopped ? [1, 2] : [1, 2, 3])
+      XCTAssertEqual(capture.envelopeSnapshot()?.frameCount, status == .stopped ? nil : 1)
+    }
+  }
+
+  func testSilentStreamExpiresOnceUnlessAnIdleReportKeepsItCurrent() throws {
+    let capture = LiveCapture(windowID: 0)
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+    let displayed = ProcessInfo.processInfo.systemUptime - 1
+    let ticks = CMClockConvertHostTimeToSystemUnits(CMTime(seconds: displayed, preferredTimescale: 1_000_000_000))
+    capture.receive(.complete, attachments: [.displayTime: ticks], pixels: quiet)
+    capture.receive(.idle, attachments: [:], pixels: nil)
+    capture.checkSilence(at: displayed + LiveRevisions.failureAfter + 0.1)
+    XCTAssertEqual(revisions.withLock { $0 }, [1])
+    let expired = ProcessInfo.processInfo.systemUptime + LiveRevisions.failureAfter + 0.1
+    capture.checkSilence(at: expired)
+    capture.checkSilence(at: expired + 1)
+    let queued = CMClockConvertHostTimeToSystemUnits(CMTime(seconds: displayed + 0.5, preferredTimescale: 1_000_000_000))
+    capture.receive(.complete, attachments: [.displayTime: queued], pixels: quiet)
+    XCTAssertNil(capture.freeze()?.sample)
+    XCTAssertNil(capture.envelopeSnapshot()?.newestTime)
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2])
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2, 3])
+  }
+
+  func testMalformedGeometryOrLateFrameCannotRepopulateTheEnvelope() throws {
+    let capture = LiveCapture(windowID: 0)
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let old = ProcessInfo.processInfo.systemUptime - LiveRevisions.failureAfter - 0.5
+    let late = CMClockConvertHostTimeToSystemUnits(CMTime(seconds: old, preferredTimescale: 1_000_000_000))
+    capture.receive(.complete, attachments: [.displayTime: late], pixels: quiet)
+    XCTAssertNil(capture.latestFrame(after: 0)?.time)
+    for var info: [SCStreamFrameInfo: Any] in [[.scaleFactor: Double.nan], [.contentScale: 0], [.contentRect: "bad"]] {
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+      XCTAssertNotNil(capture.latestFrame(after: 0)?.time)
+      info[.displayTime] = mach_absolute_time()
+      capture.receive(.complete, attachments: info, pixels: quiet)
+      XCTAssertNil(capture.freeze()?.sample)
+      XCTAssertNil(capture.latestFrame(after: 0)?.time)
+    }
+  }
+
+  func testWindowMovementAndHidingCannotReuseTheOldGeometry() throws {
+    let capture = LiveCapture(windowID: 0)
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+    let frame = CGRect(x: 10, y: 20, width: 96, height: 64)
+    capture.noteWindow(frame: frame, visible: true)
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+    capture.noteWindow(frame: frame, visible: true)
+    XCTAssertEqual(revisions.withLock { $0 }, [1])
+    let moved = frame.offsetBy(dx: 5, dy: 0)
+    capture.noteWindow(frame: moved, visible: true)
+    XCTAssertNil(capture.freeze())
+    XCTAssertNil(capture.envelopeSnapshot())
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+    capture.noteWindow(frame: moved, visible: false)
+    XCTAssertNil(capture.latestFrame(after: 0))
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2, 3, 4])
   }
 
   func testDelayedCaptureCallbackCannotTurnAHoverIntoAPostPressFrame() throws {

@@ -1083,6 +1083,26 @@ fn rpc_code(error: &RpcError) -> String {
     }
 }
 
+/// Never log arbitrary helper detail, even if it looks like a harmless token.
+fn verdict_detail<'a>(verb: &Verb, receipt: &'a Receipt) -> Option<&'a str> {
+    match receipt.detail.as_str() {
+        // A replacement can fail before the first key, while checking focus, selection or the approved draft.
+        known @ ("not_a_text_field" | "field_not_readable" | "field_not_editable" | "field_already_matches"
+            | "field_focus_failed" | "field_focus_changed" | "selection_failed" | "selection_unverified"
+            | "field_changed" | "field_changed_before_dispatch" | "target_changed" | "window_moved_or_closed"
+            | "moved" | "app_would_not_come_forward" | "stale" | "cancelled_or_stopped" | "human_input_during_action"
+            | "human_event_tap_unavailable" | "bad_value" | "bad_proposal" | "not_approved" | "not_allowed"
+            | "cue_pending" | "action_replayed" | "fence_closed")
+            if matches!(verb, Verb::ReplaceField { .. }) && receipt.status == ReceiptStatus::Refused
+                && receipt.effects == 0 => Some(known),
+        known @ ("ax_target_gone" | "ax_element_changed" | "ax_role_changed" | "ax_disabled"
+            | "ax_content_changed" | "ax_moved" | "ax_outside_window" | "ax_island_area"
+            | "ax_occluded" | "ax_protected_field" | "ax_capture_unavailable" | "ax_unknown_ref"
+            | "ax_stale" | "frame_changed" | "view_mismatch" | "binding_mismatch" | "revalidate_failed" | "content_changed") => Some(known),
+        _ => None,
+    }
+}
+
 fn outcome_code(result: &Result<Decision, DecisionError>) -> String {
     match result {
         Ok(_) => "ok".into(),
@@ -1172,6 +1192,37 @@ pub(super) async fn run_goal(run: Run, gen: u64, cancel: watch::Receiver<bool>) 
         let _ = launch_app(&run, gen, cancel, plan).await;
     } else {
         let _ = drive(&run, gen, cancel).await;
+    }
+}
+
+/// Coalesce a burst after a stale decision. Quiet only schedules a new observation.
+/// It never certifies the old picture, grants approval or extends the retry budget.
+async fn wait_for_repaint(run: &Run, gen: u64, mut cancel: watch::Receiver<bool>) -> Option<bool> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    let mut quiet_since = started;
+    let mut latest = run.rpc.frame();
+    let mut changes = 0;
+    loop {
+        run.alive(gen)?;
+        if *cancel.borrow() { return None; }
+        let current = run.rpc.frame();
+        let now = Instant::now();
+        if current != latest {
+            latest = current;
+            quiet_since = now;
+            changes += 1;
+        }
+        let settled = now.duration_since(quiet_since) >= Duration::from_millis(350) && now < deadline;
+        if settled || now >= deadline {
+            run.deps.activity.log("frame_wait", json!({"ms":now.duration_since(started).as_millis() as u64,
+                "changes":changes,"settled":settled}));
+            return Some(settled);
+        }
+        tokio::select! {
+            _ = cancel.changed() => return None,
+            _ = tokio::time::sleep_until(deadline.min(now + Duration::from_millis(30))) => (),
+        }
     }
 }
 
@@ -1493,9 +1544,15 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             // no longer on screen. That answer is never used, so nothing stale can act. Bounded;
             // once the budget is spent and the window moves again, ask instead of acting on a
             // picture already known to be out of date.
-            run.deps.activity.log("model_start", json!({"step":step,"view":view,"screenshot":allow_image,
-                "frame_generation":frame_before.0,"frame_revision":frame_before.1}));
-            let decided = {
+            let current = run.rpc.frame();
+            let decided = if current != frame_before {
+                // An observation can itself straddle a repaint. Do not send that image.
+                run.deps.activity.log("frame_stale", json!({"step":step,"from":frame_before.1,
+                    "to":current.1,"kept":stale_frames,"dropped":true,"before_request":true}));
+                None
+            } else {
+                run.deps.activity.log("model_start", json!({"step":step,"view":view,"screenshot":allow_image,
+                    "frame_generation":frame_before.0,"frame_revision":frame_before.1}));
                 let watching = run.deps.decider.decide(
                     &config,
                     DecisionRequest {
@@ -1545,7 +1602,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             };
             run.alive(gen)?;
             let Some(decided) = decided else {
-                if stale_frames < MAX_STALE_FRAMES {
+                if stale_frames < MAX_STALE_FRAMES && wait_for_repaint(run, gen, cancel.clone()).await? {
                     stale_frames += 1;
                     continue;
                 }
@@ -2660,14 +2717,7 @@ async fn confirm_and_act(
         (Err(e), None) => json!({"code":rpc_code(e)}),
     });
     if let Some(r) = &receipt {
-        // Never log arbitrary helper detail, even if it looks like a harmless token.
-        let detail = match r.detail.as_str() {
-            known @ ("ax_target_gone" | "ax_element_changed" | "ax_role_changed" | "ax_disabled"
-                | "ax_content_changed" | "ax_moved" | "ax_outside_window" | "ax_island_area"
-                | "ax_occluded" | "ax_protected_field" | "ax_capture_unavailable" | "ax_unknown_ref"
-                | "ax_stale" | "frame_changed" | "view_mismatch" | "binding_mismatch" | "revalidate_failed" | "content_changed") => Some(known),
-            _ => None,
-        };
+        let detail = verdict_detail(&proposal.verb, r);
         run.deps.activity.log("verdict", json!({"status":format!("{:?}",r.status).to_lowercase(),"effects":r.effects,"detail":detail}));
     }
     {
@@ -2735,6 +2785,34 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_verdict_logs_only_known_zero_effect_refusals() {
+        let replace = Verb::ReplaceField { target: "e2".into(), value: "v1".into() };
+        let mut r = Receipt {
+            action_id: "action".into(), view: 1, status: ReceiptStatus::Refused, effects: 0,
+            detail: String::new(), next_view: None,
+        };
+        for code in ["field_focus_failed", "field_focus_changed", "field_not_editable", "field_not_readable",
+            "selection_failed", "selection_unverified", "field_changed", "field_changed_before_dispatch",
+            "field_already_matches", "not_a_text_field", "fence_closed", "target_changed", "bad_value"] {
+            r.detail = code.into();
+            assert_eq!(verdict_detail(&replace, &r), Some(code));
+        }
+        for text in ["private_draft", "field_changed:secret", "field_focus_failed; private", "field_changed\n"] {
+            r.detail = text.into();
+            assert_eq!(verdict_detail(&replace, &r), None);
+        }
+        r.detail = "field_focus_changed".into();
+        assert_eq!(verdict_detail(&Verb::Click { target: "e2".into() }, &r), None);
+        r.effects = 1;
+        assert_eq!(verdict_detail(&replace, &r), None);
+        r.effects = 0;
+        r.status = ReceiptStatus::Stale;
+        assert_eq!(verdict_detail(&replace, &r), None);
+        r.detail = "frame_changed".into();
+        assert_eq!(verdict_detail(&replace, &r), Some("frame_changed"));
+    }
 
     fn el(r: &str, role: &str, label: &str) -> Element {
         Element { element_ref: r.into(), role: role.into(), label: label.into(), enabled: true, frame: [0, 0, 1, 1],

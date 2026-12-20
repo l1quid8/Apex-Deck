@@ -92,6 +92,7 @@ protocol LiveBackend: AnyObject {
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
+  func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws
   /// For acts that name no element (`press_key`, an untargeted `type_text`): the bound window is
   /// still the one observed, in place and clear of the Island. Fails closed by default.
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws
@@ -114,6 +115,9 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
+    try revalidate(view: view, ref: ref, exempt: exempt)
+  }
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { throw Refusal("stale") }
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
@@ -630,7 +634,8 @@ final class LiveSession: @unchecked Sendable {
       act = (into as? String).map { .pressKeyIn(ref: $0, keys: keys) } ?? .pressKey(keys: keys)
     }
     do {
-      if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
+      if case .click(let ref) = act { try backend.revalidateClick(view: view, ref: ref, exempt: exempt) }
+      else if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
       else if let at = act.at { try backend.revalidateAt(view: view, at: at, exempt: exempt) }
       else { try backend.revalidateWindow(view: view, exempt: exempt) }
     } catch {

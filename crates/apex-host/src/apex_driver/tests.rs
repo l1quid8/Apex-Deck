@@ -1451,6 +1451,61 @@ mod live {
         assert_eq!(r.count("driver/observe"), 1);
     }
 
+    #[tokio::test]
+    async fn repaint_burst_waits_for_quiet_and_takes_only_one_fresh_look() {
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let d = holding_decider(|_, req| Ok(click(view_of(req), "e1")), hold.clone());
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
+        }).await.unwrap();
+        for revision in 1..=6 {
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":revision}}));
+            sleep(Duration::from_millis(80)).await;
+        }
+        assert_eq!(r.count("driver/observe"), 1, "no retry on a moving window");
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1, "no speculative inference during motion");
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) < 2 { sleep(Duration::from_millis(10)).await }
+        }).await.expect("fresh request after quiet");
+        assert_eq!(r.count("driver/observe"), 2);
+        // A repaint immediately after the quiet interval invalidates that fresh look too.
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+            "params":{"session":r.app.session,"generation":1,"revision":7}}));
+        sleep(Duration::from_millis(80)).await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover",
+            "params":{"session":r.app.session,"reason":"pointer"}}));
+        r.app.until(|v| v["phase"] == "held").await;
+        hold.add_permits(3);
+        sleep(Duration::from_millis(450)).await;
+        assert_eq!(r.count("driver/observe"), 2, "takeover cancels the pending retry");
+        assert_eq!(r.count("driver/act"), 0);
+    }
+
+    #[tokio::test]
+    async fn repaint_burst_has_a_deadline_and_never_revives_the_old_proposal() {
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let d = holding_decider(|_, req| Ok(click(view_of(req), "e1")), hold.clone());
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "press it").await;
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
+        }).await.unwrap();
+        for revision in 1..=29 {
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":revision}}));
+            sleep(Duration::from_millis(80)).await;
+        }
+        let events = timeout(Duration::from_millis(250), r.app.goal_over()).await.expect("bounded wait");
+        hold.add_permits(1);
+        assert!(last_text(&events).contains("kept changing"));
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r.count("driver/observe"), 1);
+        assert_eq!(r.count("driver/act"), 0);
+    }
+
     /// A window that never stops repainting must still stop safely: the discards are bounded, and
     /// the answer that would land after the budget is spent is never used. The review of 805f34df
     /// reproduced the old code using a known-stale fourth answer.
