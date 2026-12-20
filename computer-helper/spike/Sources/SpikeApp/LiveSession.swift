@@ -53,6 +53,13 @@ enum LiveAct: Equatable {
     case .clickAt, .scrollAt, .typeTextAt, .pressKey: return nil
     }
   }
+  /// Typing of any kind: a Return right after it relies on the field it typed into (`PriorEdit`).
+  var isTyping: Bool {
+    switch self {
+    case .typeText, .typeTextAt: return true
+    default: return false
+    }
+  }
   /// The screenshot pixel this act names, if it names one instead of a ref.
   var at: [Int]? {
     switch self {
@@ -231,6 +238,10 @@ final class LiveSession: @unchecked Sendable {
   /// spent by the next act of any kind, and voided by real input outside the Island (even while no fence is open:
   /// the person may move between the edit and the Return), stop, a rebind or a closing fence.
   private var armedReturn: UInt64?
+  /// The planning generation of an act the Host sent with `arm`: the very next act, if it is a Return, depends on it
+  /// and goes only while `armedReturn` still holds for it (primitive review of 9b2760b5: a Return after a cursor
+  /// typing step went into whatever field held focus next). Spent by the next act of any kind.
+  private var dependentReturn: UInt64?
   // Navigation has a separate one-shot approval. It never authorizes driver/act,
   // opens an input fence, changes the bound window or uses a model proposal.
   private struct NavigationCue {
@@ -332,7 +343,7 @@ final class LiveSession: @unchecked Sendable {
   func shutdown() {
     lock.lock()
     ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1; approvedAction = nil; autopilotFence = false
-    armedReturn = nil
+    armedReturn = nil; dependentReturn = nil
     lock.unlock()
     capture.stop()
     backend.abortDial()
@@ -371,7 +382,7 @@ final class LiveSession: @unchecked Sendable {
     }
     lock.lock()
     bound = false; fenceOpen = false; approvedAction = nil; takeoverLatched = false
-    autopilotFence = false; navigation = nil; browserCue = false; armedReturn = nil
+    autopilotFence = false; navigation = nil; browserCue = false; armedReturn = nil; dependentReturn = nil
     lock.unlock()
     backend.abortDial()
     do {
@@ -437,7 +448,7 @@ final class LiveSession: @unchecked Sendable {
     if let intent { fenceIntent = intent }
     var droppedCue = false
     if gen > generation {
-      armedReturn = nil
+      armedReturn = nil; dependentReturn = nil
       // A new generation voids whatever the old one cued or approved: the approval was for that plan only.
       approvedAction = nil; approvedGeneration = nil; autopilotFence = false
       if cueAction != nil, !browserCue { droppedCue = true; cueAction = nil; cueSerial += 1; releasing = false }
@@ -493,7 +504,16 @@ final class LiveSession: @unchecked Sendable {
     // `arm`: the Host asks for this edit to arm its one Return only when the request goes on after it. An edit with
     // nothing after it arms nothing, so moving the mouse afterwards is not a takeover (review of e3d9064b).
     if let raw = p["arm"] {
-      guard let flag = raw as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), verb == "replace_field"
+      // A named replacement, a cursor typing step, or a key that is not itself a Return (primitive review of 9b2760b5).
+      let armable: Bool = {
+        switch proposal.verb {
+        case .replaceField: return true
+        case .typeText(let ref, _): return ref == nil
+        case .pressKey(let keys): return !Self.isReturn(keys)
+        default: return false
+        }
+      }()
+      guard let flag = raw as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), armable
       else { return fail("refused", "bad_proposal") }
     }
     let arm = p["arm"] as? Bool == true
@@ -519,8 +539,14 @@ final class LiveSession: @unchecked Sendable {
     // The Host's Return spends the edit's arming; any other act voids it. Taken before any refusal below, so a
     // refused or failed Return can never be tried again.
     let armed = armedReturn == binding.planningGeneration
-    if Self.effectVerbs.contains(verb) || into != nil { armedReturn = nil }
+    let dependent = dependentReturn == binding.planningGeneration
+    if Self.effectVerbs.contains(verb) || into != nil { armedReturn = nil; dependentReturn = nil }
+    if arm { dependentReturn = binding.planningGeneration }
     if into != nil, !armed { lock.unlock(); return fail("refused", "submit_unarmed") }
+    // A Return that follows an armed step goes only on that step's arming: verified, and nothing real in between.
+    if dependent, into == nil, case .pressKey(let keys) = proposal.verb, Self.isReturn(keys), !armed {
+      lock.unlock(); return fail("refused", "submit_unarmed")
+    }
     let state = LiveHelperState(session: session, generation: generation, intent: fenceIntent ?? (intentStale ? maxIntent : binding.intentRevision),
       latestView: latestView, fenceOpen: fenceOpen, takeover: takeoverLatched)
     if cueAction != nil { lock.unlock(); return fail("refused", "cue_pending") }
@@ -596,7 +622,7 @@ final class LiveSession: @unchecked Sendable {
       switch changed {
       case .some(true):
         // A verified replacement arms exactly one Host Return into it, unless anything interrupted meanwhile.
-        if case .replace = act, arm {
+        if arm, Self.armable(act) {
           lock.lock()
           if generation == pg, !takeoverLatched, !stopping { armedReturn = pg }
           lock.unlock()
@@ -610,6 +636,15 @@ final class LiveSession: @unchecked Sendable {
     } catch {
       // Thrown after delivery may have started: never retry.
       return receipt(id, view, "uncertain", 1, "delivery_uncertain")
+    }
+  }
+
+  /// The acts whose verification can arm the Host's one Return after them (`arm`).
+  static func armable(_ act: LiveAct) -> Bool {
+    switch act {
+    case .replace, .typeText(nil, _): return true
+    case .pressKey(let keys): return !isReturn(keys)
+    default: return false
     }
   }
 

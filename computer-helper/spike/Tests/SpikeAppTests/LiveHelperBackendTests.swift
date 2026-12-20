@@ -373,7 +373,7 @@ final class LiveHelperBackendTests: XCTestCase {
   /// last, after focus, right before the key's own final check.
   func testTheEditsReturnNeedsExactFocusNowAndTheTextReadLast() {
     let edit = LiveHelperBackend.SubmitRecord(field: 11, windowID: 7, text: "hello")
-    var value: String? = "hello", focused: Int? = 11, front = true, secure = false, stop = false
+    var value: String? = "hello", focused: Int? = 11, front = true, secure = false, stop = false, inWindow = true
     var order: [String] = [], went = 0
     func attempt() -> String? {
       order = []
@@ -381,11 +381,11 @@ final class LiveHelperBackendTests: XCTestCase {
         try LiveHelperBackend.returnMayGo(edit, value: { order.append("value"); return value },
           stillOpen: { if stop { throw LiveNotDelivered(code: "stopped") } },
           focused: { order.append("focus"); return focused }, frontmost: { front },
-          go: { went += 1 }, same: ==, protected: { _ in secure })
+          go: { went += 1 }, same: ==, protected: { _ in secure }, inWindow: { _ in inWindow })
         return nil
       } catch let e as LiveNotDelivered { return e.code } catch { return "other" }
     }
-    XCTAssertNil(attempt()); XCTAssertEqual(went, 1); XCTAssertEqual(order, ["focus", "value", "focus", "focus"])
+    XCTAssertNil(attempt()); XCTAssertEqual(went, 1); XCTAssertEqual(order, ["focus", "focus", "value", "focus", "focus"])
     focused = nil; XCTAssertEqual(attempt(), "field_focus_changed")  // no waiting for it to come back
     focused = 12; XCTAssertEqual(attempt(), "field_focus_changed")   // a child or another control
     focused = 11; value = "other draft"; XCTAssertEqual(attempt(), "field_value_changed")
@@ -393,7 +393,8 @@ final class LiveHelperBackendTests: XCTestCase {
     value = nil; XCTAssertEqual(attempt(), "field_value_changed")
     value = "hello"; secure = true; XCTAssertEqual(attempt(), "field_focus_changed")
     secure = false; front = false; XCTAssertEqual(attempt(), "field_focus_changed")
-    front = true; stop = true; XCTAssertEqual(attempt(), "stopped")
+    front = true; inWindow = false; XCTAssertEqual(attempt(), "field_focus_changed")  // in another window of the app
+    inWindow = true; stop = true; XCTAssertEqual(attempt(), "stopped")
     XCTAssertEqual(went, 1)
     // Exact UTF-16: a precomposed é is not the same text as e + combining accent.
     XCTAssertFalse(LiveHelperBackend.stillTyped("caf\u{E9}", "cafe\u{301}"))
@@ -411,7 +412,7 @@ final class LiveHelperBackendTests: XCTestCase {
       do {
         try LiveHelperBackend.returnMayGo(edit, value: value, stillOpen: {},
           focused: { reads += 1; return focused(reads) }, frontmost: { true },
-          go: { went += 1 }, same: ==, protected: { $0 == 13 })
+          go: { went += 1 }, same: ==, protected: { $0 == 13 }, inWindow: { _ in true })
         return nil
       } catch let e as LiveNotDelivered { return e.code } catch { return "other" }
     }
@@ -421,8 +422,9 @@ final class LiveHelperBackendTests: XCTestCase {
       current = 11
       XCTAssertEqual(attempt(value: { current = moved; return "hello" }, focused: { _ in current }), "field_focus_changed")
     }
-    // Moved to 13 between the second and third focus reads (during the role check).
+    // Moved to 13 after the value read, or during the role check before the last read.
     XCTAssertEqual(attempt(value: { "hello" }, focused: { $0 >= 3 ? 13 : 11 }), "field_focus_changed")
+    XCTAssertEqual(attempt(value: { "hello" }, focused: { $0 >= 4 ? 13 : 11 }), "field_focus_changed")
     // Focus can't be read after the value.
     XCTAssertEqual(attempt(value: { "hello" }, focused: { $0 >= 2 ? nil : 11 }), "field_focus_changed")
     XCTAssertEqual(went, 0)
@@ -450,13 +452,34 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertNil(go(.field(11), nil))
     XCTAssertNil(go(.field(11), 11, front: false))
     XCTAssertNil(go(.field(30), 30), "never a password field")
-    // Typing at the cursor: whatever held focus when typing began, and only that.
-    XCTAssertEqual(go(.cursor(20), 20)?.element, 20)
-    XCTAssertNil(go(.cursor(20), 10))
-    XCTAssertNil(go(.cursor(20), nil))
-    XCTAssertNotNil(go(.cursor(nil), nil), "an app that never says where focus is")
-    XCTAssertNil(go(.cursor(nil), 20))
-    XCTAssertNil(go(.cursor(30), 30))
+    // Typing at the cursor is `.field` of the element focused when the screen was observed (primitive review of the
+    // 9b2760b5 candidate): focus elsewhere, or focus the app doesn't report, takes no keys.
+    XCTAssertEqual(go(.field(20), 20)?.element, 20)
+    XCTAssertNil(go(.field(20), 8))
+    XCTAssertNil(go(.field(20), nil))
+  }
+
+  /// Primitive review of the 9b2760b5 candidate: focus moved to a password field while a batch's role check ran,
+  /// and the batch went there. Focus is read again after the checks; a move, or focus the app doesn't report, sends
+  /// nothing.
+  func testFocusMovingDuringTheRoleCheckSendsNoBatch() {
+    var focus: Int? = 11, sent = 0, clock = 0.0
+    func run(protected: @escaping (Int) -> Bool) -> String? {
+      clock = 0
+      do {
+        _ = try LiveHelperBackend.awaitKeys(LiveHelperBackend.KeyTarget<Int>.field(11), wait: 0.2, stillOpen: {},
+          focused: { focus }, frontmost: { true }, go: { sent += 1 }, same: ==, within: ==, protected: protected,
+          now: { clock }, sleep: { clock += $0 })
+        return nil
+      } catch let e as LiveNotDelivered { return e.code } catch { return "other" }
+    }
+    XCTAssertEqual(run(protected: { _ in focus = 6; return false }), "field_focus_changed")
+    focus = nil
+    XCTAssertEqual(run(protected: { _ in false }), "field_focus_changed")
+    XCTAssertEqual(sent, 0)
+    focus = 11
+    XCTAssertNil(run(protected: { _ in false }))
+    XCTAssertEqual(sent, 1)
   }
 
   /// Review of 5a770b59: reading focus and the front app can each take a busy app's whole AX timeout. Stop, a
@@ -622,7 +645,7 @@ final class LiveHelperBackendTests: XCTestCase {
   private let tree: [Int: (String, Int?)] = [
     1: ("AXWindow", nil), 2: ("AXScrollArea", 1), 3: ("AXList", 2), 4: ("AXButton", 3), 5: ("AXStaticText", 4),
     6: ("AXButton", 4), 7: ("AXScrollArea", 1), 8: ("AXList", 7), 9: ("AXStaticText", 8), 10: ("AXTextArea", 3),
-    11: ("AXStaticText", 3),
+    11: ("AXStaticText", 3), 12: ("AXList", 3), 13: ("AXStaticText", 12),
   ]
   private func role(_ e: Int) -> String? { tree[e]?.0 }
   private func parent(_ e: Int) -> Int? { tree[e]?.1 }
@@ -651,13 +674,24 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(LiveHelperBackend.scrollOwner(from: 5, roles: LiveHelperBackend.wheelOwnerRoles, role: role, parent: parent), 2)
     XCTAssertNil(LiveHelperBackend.scrollOwner(from: 1, roles: LiveHelperBackend.wheelOwnerRoles, role: role, parent: parent))
     XCTAssertNil(LiveHelperBackend.scrollOwner(from: nil, roles: LiveHelperBackend.wheelOwnerRoles, role: role, parent: parent))
+    // The path read before the pointer moved, from the button's label up to its scroll area.
+    let chain = LiveHelperBackend.wheelChain(from: 5, to: 2, parent: parent, same: ==)
+    XCTAssertEqual(chain, [5, 4, 3, 2])
+    XCTAssertEqual(LiveHelperBackend.wheelChain(from: 9, to: 2, parent: parent, same: ==), [])
     let holds = { (owner: Int, container: Bool, hit: Int?) in
-      LiveHelperBackend.wheelOwnerHolds(owner: owner, container: container, hit: hit, role: self.role, parent: self.parent, same: ==)
+      LiveHelperBackend.wheelOwnerHolds(owner: owner, container: container, chain: container ? [] : chain, hit: hit,
+        role: self.role, parent: self.parent, same: ==)
     }
     XCTAssertTrue(holds(2, false, 5))
-    XCTAssertTrue(holds(2, false, 11))
+    XCTAssertTrue(holds(2, false, 11))   // passive text in the list that was already on the path
     XCTAssertFalse(holds(2, false, 9))   // a different list under the pointer after a wheel
     XCTAssertFalse(holds(2, false, nil))
+    // Primitive review of 9b2760b5: an editor or a list that appears under the pointer between wheel events, inside the
+    // same scroll area, would take the next ones. Not on the original path: refused.
+    XCTAssertFalse(holds(2, false, 10))
+    XCTAssertFalse(holds(2, false, 13))
+    // With no path read (no chain), any list or editor between refuses.
+    XCTAssertFalse(LiveHelperBackend.wheelOwnerHolds(owner: 2, container: false, hit: 5, role: role, parent: parent, same: ==))
     // A named list: the first scroller above the hit, never a nested editor or another list.
     XCTAssertTrue(holds(3, true, 5))
     XCTAssertFalse(holds(3, true, 10))
@@ -667,7 +701,7 @@ final class LiveHelperBackendTests: XCTestCase {
   /// Primitive review of c83f2a78: a Return that names no field goes only into what held focus at the look.
   func testAStandaloneReturnIsBoundToTheObservedFocus() {
     let refuse = { (observed: Int?, focused: Int?, secure: Set<Int>, window: Set<Int>) in
-      LiveHelperBackend.standaloneReturnRefusal(observed: observed, focused: focused, same: ==,
+      LiveHelperBackend.standaloneReturnRefusal(observed: observed, focused: { focused }, same: ==,
         protected: { secure.contains($0) }, inWindow: { window.contains($0) })
     }
     XCTAssertNil(refuse(4, 4, [], [4]))
@@ -676,6 +710,15 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(refuse(4, 4, [4], [4]), "protected_field")
     XCTAssertEqual(refuse(nil, 4, [], [4]), "focus_unknown")
     XCTAssertEqual(refuse(4, nil, [], [4]), "focus_unknown")
+    // Primitive review of 9b2760b5: focus moving during the window or protected-field read (to a password field, 6)
+    // is seen by the read after them.
+    for during in ["window", "protected"] {
+      var focus = 4
+      let code = LiveHelperBackend.standaloneReturnRefusal(observed: 4, focused: { focus }, same: ==,
+        protected: { if during == "protected" { focus = 6 }; return $0 == 6 },
+        inWindow: { _ in if during == "window" { focus = 6 }; return true })
+      XCTAssertEqual(code, "field_focus_changed", during)
+    }
     XCTAssertEqual(LiveHelperBackend.effectKind(.pressKey(keys: "return")), .key)
     XCTAssertEqual(LiveHelperBackend.effectKind(.scrollAt(at: [1, 1], direction: "down", steps: 1)), .scroll)
   }

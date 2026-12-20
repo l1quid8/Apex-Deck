@@ -1550,7 +1550,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let at_act = at_of(&proposal.verb).is_some();
         // Only an edit the request goes on from arms the helper's one Return into it; with nothing after it, the
         // edit is the end of the request and leaves nothing pending (review of e3d9064b).
-        let arm = bound_field.is_some() && then.is_some();
+        // A step of a request read whole that a Return follows arms the helper the same way (primitive review of
+        // 9b2760b5): the Return then goes only into the very field that step changed, still holding what it left
+        // there, with real input in between ending the goal.
+        let feeds_return = steps.as_ref().is_some_and(|s| {
+            let done = run.core.lock().unwrap().steps_done;
+            matches!(s.get(done), Some(Step::Typed(_) | Step::Key(_))) && matches!(s.get(done + 1), Some(Step::Return(_)))
+        }) && matches!(&proposal.verb, Verb::TypeText { target: None, .. } | Verb::PressKey { .. });
+        let arm = (bound_field.is_some() && then.is_some()) || feeds_return;
         // Past `step_gate`, an act of a request read whole is its next step: spent the moment it is sent, never
         // before (review of 7f4ac432: a takeover before approval sends nothing).
         let step_act = steps.is_some() && is_effect(&proposal.verb);
@@ -2127,7 +2134,9 @@ async fn confirm_and_act(
     if submit_into.is_some() && !matches!(&proposal.verb, Verb::PressKey { keys } if is_return(keys)) {
         return None;
     }
-    if arm && !matches!(&proposal.verb, Verb::ReplaceField { .. }) {
+    if arm && !matches!(&proposal.verb, Verb::ReplaceField { .. } | Verb::TypeText { target: None, .. })
+        && !matches!(&proposal.verb, Verb::PressKey { keys } if submits(keys).is_none())
+    {
         return None;
     }
     let (action_id, autopilot) = confirm_action(run, gen, ask, None, submit_into.is_some()).await?;

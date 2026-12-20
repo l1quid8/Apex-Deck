@@ -841,6 +841,55 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertFalse(tookOver)
   }
 
+  // Primitive review of 9b2760b5: a Return after a cursor typing step followed whatever field held focus next, and
+  // real input between them was never a takeover.
+
+  private let typing: [String: Any] = ["verb": "type_text", "view": 1, "value": "v1"]
+
+  func testATypingStepTheHostArmsBindsItsReturnAndListensForInput() {
+    ready()
+    XCTAssertEqual(act(typing, value: "hello", id: action2, arm: true)["status"] as? String, "verified")
+    live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 900, y: 900)))
+    drain()
+    sink.lock(); let tookOver = sent.contains { ($0["method"] as? String) == "driver/takeover" }; sink.unlock()
+    XCTAssertTrue(tookOver)
+    // Its Return (no `into`: it names no field) now refuses, even on a fresh view and an Autopilot fence.
+    call("driver/observe", ["view": 2, "detail": "ax"])
+    call("driver/fence", ["open": true, "planning_generation": 1, "autopilot": true])
+    autoApprove = false
+    XCTAssertEqual(act(["verb": "press_key", "view": 2, "keys": "return"], view: 2, id: action3)["detail"] as? String, "submit_unarmed")
+    XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "hello")])
+  }
+
+  func testAnArmedTypingStepsReturnGoesOnceWhenNothingCameBetween() {
+    ready()
+    XCTAssertEqual(act(typing, value: "hello", id: action2, arm: true)["status"] as? String, "verified")
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action3)["status"] as? String, "verified")
+    XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "hello"), .pressKey(keys: "return")])
+  }
+
+  func testAnUnverifiedArmedStepLetsNoReturnFollow() {
+    for result: Bool? in [false, nil] {
+      setUp(); ready(); backend.result = result
+      _ = act(typing, value: "hello", id: action2, arm: true)
+      backend.result = true
+      call("driver/fence", ["open": true, "planning_generation": 1])
+      XCTAssertEqual(act(enter, id: action3)["detail"] as? String, "submit_unarmed", "\(String(describing: result))")
+      XCTAssertEqual(backend.delivered, [.typeText(ref: nil, text: "hello")])
+    }
+    // A key step the Host armed works the same way; a Return itself can't be armed.
+    setUp(); ready()
+    XCTAssertEqual(act(["verb": "press_key", "view": 1, "keys": "minus"], id: action2, arm: true)["status"] as? String, "verified")
+    call("driver/fence", ["open": true, "planning_generation": 1])
+    XCTAssertEqual(act(enter, id: action3)["status"] as? String, "verified")
+    setUp(); ready()
+    XCTAssertEqual(act(enter, id: action2, arm: true)["detail"] as? String, "bad_proposal")
+    XCTAssertEqual(act(["verb": "type_text", "view": 1, "ref": "e2", "value": "v1"], value: "hi", id: action3, arm: true)["detail"] as? String,
+      "bad_proposal")
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
   func testArmIsABoolOnAnEditOnly() {
     ready()
     var p: [String: Any] = ["binding": binding(id: action2), "proposal": click, "arm": true]

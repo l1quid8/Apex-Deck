@@ -124,9 +124,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var lastElementCount = -1
   /// Set by `revalidate`, used by `deliver` for the same ref in the same view.
   private var resolved: (view: UInt64, ref: String, point: CGPoint, entry: LiveEntry<AXUIElement>?)?
-  /// The field the last `deliver` replaced, in which window, and the text it was left holding. One use: every
-  /// `deliver` takes it, so only the act right after the edit can be the Host's Return into it (`pressKeyIn`).
-  private var lastEdit: SubmitRecord<AXUIElement>?
+  /// What the last `deliver` left for a Return right after it. One use: every `deliver` takes it, so only the act
+  /// right after the edit can be its Return (`pressKeyIn`, or a plain Return).
+  private var lastEdit: PriorEdit<AXUIElement>?
   /// What held keyboard focus in the target app when `view` was observed. A standalone Return goes only while that
   /// same element still holds it (primitive review of c83f2a78: focus moved to another field after the look and the
   /// Return followed it).
@@ -475,17 +475,38 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Before every wheel event: the scroller under the pointer is the one captured before the pointer moved. For a
   /// named container, that container is the first scroller above the hit (a nested list or editor takes the wheel
   /// first, so it refuses); for any other route, the nearest scroll area is the same one.
-  static func wheelOwnerHolds<E>(owner: E, container: Bool, hit: E?, role: (E) -> String?, parent: (E) -> E?,
-    same: (E, E) -> Bool) -> Bool {
-    let roles = container ? containerRoles : wheelOwnerRoles
+  /// Anything that can take a wheel event before the owner: a scroller, a list, an editor.
+  static let wheelConsumerRoles: Set<String> = containerRoles.union(["AXTextArea", "AXSecureTextField"])
+
+  /// `chain` is the path from the element under the pointer up to the owner, read before the pointer moved: those
+  /// were there when the scroll was aimed. Any other potential consumer now between the pointer and the owner refuses
+  /// (primitive review of 9b2760b5: an editor or list that appeared under the pointer took the later wheel events).
+  /// A named container passes no chain: nothing nested in it may sit between.
+  static func wheelOwnerHolds<E>(owner: E, container: Bool, chain: [E] = [], hit: E?, role: (E) -> String?,
+    parent: (E) -> E?, same: (E, E) -> Bool) -> Bool {
     var current = hit
     for _ in 0..<64 {
       guard let node = current else { return false }
       if same(node, owner) { return true }
-      if let r = role(node), roles.contains(r) || r == "AXSecureTextField" || (container && r == "AXTextArea") { return false }
+      if let r = role(node), wheelConsumerRoles.contains(r), container || !chain.contains(where: { same($0, node) }) {
+        return false
+      }
       current = parent(node)
     }
     return false
+  }
+
+  /// The path from `hit` up to and including `owner` (empty if `owner` is not above it).
+  static func wheelChain<E>(from hit: E?, to owner: E, parent: (E) -> E?, same: (E, E) -> Bool) -> [E] {
+    var chain = [E]()
+    var current = hit
+    for _ in 0..<64 {
+      guard let node = current else { return [] }
+      chain.append(node)
+      if same(node, owner) { return chain }
+      current = parent(node)
+    }
+    return []
   }
 
   /// At mouse-down: the element under the pointer is the target itself or a passive part of it (its label, an
@@ -510,11 +531,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// record (`returnMayGo`), so `edited` is checked by the caller first. Otherwise it goes only while the element that
   /// held focus when the screen was observed still holds it, in the bound window, unprotected. A focus the app
   /// doesn't report is not one the Return can be bound to. Returns a refusal code, or nil to let it go.
-  static func standaloneReturnRefusal<E>(observed: E?, focused: E?, same: (E, E) -> Bool, protected: (E) -> Bool,
+  /// Focus is read again after the slower window and role reads, and must still be that element (primitive review of
+  /// 9b2760b5: focus moved to a password field during them and the Return followed it).
+  static func standaloneReturnRefusal<E>(observed: E?, focused: () -> E?, same: (E, E) -> Bool, protected: (E) -> Bool,
     inWindow: (E) -> Bool) -> String? {
-    guard let observed, let focused else { return "focus_unknown" }
-    guard same(observed, focused), inWindow(focused) else { return "field_focus_changed" }
-    return protected(focused) ? "protected_field" : nil
+    guard let observed, let first = focused() else { return "focus_unknown" }
+    guard same(observed, first), inWindow(first) else { return "field_focus_changed" }
+    if protected(first) { return "protected_field" }
+    guard let again = focused(), same(again, observed) else { return "field_focus_changed" }
+    return nil
   }
 
   /// What kind of effect an act's verification must find (`ActionCheck.confirmed`).
@@ -683,6 +708,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var sent = false
     // Where a type_text with a ref must type, fixed when its field took focus.
     var keyTarget: KeyTarget<AXUIElement>?
+    // The element a type_text's keys were checked against, once they went.
+    var typedInto: AXUIElement?
+    // The text a typing act must leave in place of the selection (`ActionCheck.typedExactly`).
+    let typed: String? = {
+      switch act {
+      case .replace(_, let text), .typeText(_, let text), .typeTextAt(_, let text): return text
+      default: return nil
+      }
+    }()
     // Stop, a takeover or the input latch. Checked on every pass of a wait.
     func stillOpen() throws {
       try guardOpen()
@@ -733,13 +767,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // The scroller every wheel event must reach, fixed before the pointer moves (primitive review of c83f2a78: a
     // scroll at a button or a pixel reached a different list after the hover or the first wheel event).
     var wheelOwner: AXUIElement?
+    var wheelPath = [AXUIElement]()
     let containerScroll: Bool = {
       if case .scroll = act, let entry, Self.containerRoles.contains(entry.role) { return true }
       return false
     }()
     func aimWheel() throws {
       guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
-      guard Self.wheelOwnerHolds(owner: owner, container: containerScroll, hit: self.hitElement(point, pid: pid),
+      guard Self.wheelOwnerHolds(owner: owner, container: containerScroll, chain: wheelPath, hit: self.hitElement(point, pid: pid),
         role: role, parent: parent, same: { CFEqual($0, $1) }),
         (attr(owner, kAXEnabledAttribute) as? Bool) != false
       else { throw LiveNotDelivered(code: "target_changed") }
@@ -766,18 +801,25 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           if case .replace = act, let entry { try self.focusField(entry.handle, window: t) }
           if case .typeText(let ref, _) = act {
             keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
-              mode: delivery, goingOut: { try goingPress(delivery, at: point) })
+              mode: delivery, goingOut: { try goingPress(delivery, at: point, aim: aimClick) })
           }
           if case .typeTextAt = act {
             keyTarget = try self.prepareTyping(entry: entry, point: point, window: t, input: input, id: id,
-              mode: delivery, goingOut: { try goingPress(delivery, at: point) })
+              mode: delivery, goingOut: { try goingPress(delivery, at: point, aim: aimClick) })
           }
           switch act {
           case .scroll, .scrollAt:
             if containerScroll, let entry { wheelOwner = entry.handle }
             else {
-              wheelOwner = Self.scrollOwner(from: self.hitElement(point, pid: pid), roles: Self.wheelOwnerRoles,
-                role: role, parent: parent)
+              let hit = self.hitElement(point, pid: pid)
+              wheelOwner = Self.scrollOwner(from: hit, roles: Self.wheelOwnerRoles, role: role, parent: parent)
+              if let owner = wheelOwner {
+                wheelPath = Self.wheelChain(from: hit, to: owner, parent: parent, same: { CFEqual($0, $1) })
+                // An editor already under the pointer, below the owner, scrolls itself and would take the wheel first.
+                guard !wheelPath.isEmpty, !wheelPath.dropLast().contains(where: {
+                  ["AXTextArea", "AXSecureTextField"].contains(role($0) ?? "") })
+                else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+              }
             }
             guard wheelOwner != nil else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
           default: break
@@ -816,8 +858,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             try self.replace(text, field: entry.handle, window: t, id: id, input: input, guardOpen: guardOpen,
               goingOut: { try goingOut(delivery) })
           case .typeText(_, let text), .typeTextAt(_, let text):
-            try self.typeText(text, into: keyTarget, window: t, id: id, input: input, mode: delivery,
-              stillOpen: stillOpen, goingOut: goingOut)
+            typedInto = try self.typeText(text, into: keyTarget,
+              observed: self.observedFocus.flatMap { $0.view == view ? $0.element : nil }, window: t, id: id,
+              input: input, mode: delivery, stillOpen: stillOpen, goingOut: goingOut)
           case .pressKey(let keys) where LiveSession.isReturn(keys):
             // A Return that names no field is bound like one that does, never looser (primitive review of c83f2a78).
             // Right after an edit it is that edit's Return: the same checks as `pressKeyIn`. Otherwise only into the
@@ -825,17 +868,22 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             let front: () -> Bool = {
               delivery == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
             }
-            if let edit {
+            switch edit {
+            case .unproven:
+              // The act before it typed or pressed a key, and where that went couldn't be proven: no Return follows
+              // it (primitive review of 9b2760b5: it went into whatever field held focus next).
+              throw LiveNotDelivered(code: "submit_unarmed")
+            case .record(let edit):
               guard edit.windowID == t.windowID else { throw LiveNotDelivered(code: "submit_unarmed") }
               try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
                 try Self.returnMayGo(edit, value: { string(edit.field, kAXValueAttribute) }, stillOpen: stillOpen,
                   focused: { focusedElement(t) }, frontmost: front, go: { try goingOut(delivery) }, same: { CFEqual($0, $1) },
-                  protected: { self.protectedElement($0) })
+                  protected: { self.protectedElement($0) }, inWindow: { self.belongs($0, to: t.window) })
               })
-            } else {
+            case nil:
               let observed = self.observedFocus.flatMap { $0.view == view ? $0.element : nil }
               try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
-                if let code = Self.standaloneReturnRefusal(observed: observed, focused: focusedElement(t),
+                if let code = Self.standaloneReturnRefusal(observed: observed, focused: { self.focusedElement(t) },
                   same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
                   inWindow: { self.belongs($0, to: t.window) }) { throw LiveNotDelivered(code: code) }
                 try goingOut(delivery)
@@ -848,7 +896,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             // name, never proof of identity), in the same window, still holding exactly the typed text, and itself
             // holding focus, unprotected, with the app in front. Checked last before the key.
             guard let entry else { throw LiveNotDelivered(code: "stale") }
-            guard let edit, Self.sameEdit(edit, field: entry.handle, windowID: t.windowID, same: { CFEqual($0, $1) })
+            guard case .record(let edit) = edit, Self.sameEdit(edit, field: entry.handle, windowID: t.windowID, same: { CFEqual($0, $1) })
             else { throw LiveNotDelivered(code: "submit_unarmed") }
             // Exactly that element must hold focus now: no wait for it to come back, and nothing inside it (review
             // of e3d9064b: focus could leave and return during a 0.5 s wait while the draft changed underneath, and
@@ -858,7 +906,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                 focused: { focusedElement(t) },
                 frontmost: { delivery == .background || NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier },
                 go: { try goingOut(delivery) }, same: { CFEqual($0, $1) },
-                protected: { Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") })
+                protected: { Policy.protectedRole(string($0, kAXRoleAttribute) ?? "", string($0, kAXSubroleAttribute) ?? "") },
+                inWindow: { self.belongs($0, to: t.window) })
             })
           }
         },
@@ -867,13 +916,29 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         // Stream-backed reference and after-samples when the bound stream is delivering; otherwise
         // (nil) the one-shot behaviour is unchanged.
         envelope: captureStarted ? { self.capture?.envelopeSnapshot() } : nil,
-        streamAfter: captureStarted ? { time in self.capture?.latestFrame(after: time) } : nil)
-      if case .replace(_, let text) = act, let entry {
-        lastEdit = SubmitRecord(field: entry.handle, windowID: t.windowID, text: text)
-      }
+        streamAfter: captureStarted ? { time in self.capture?.latestFrame(after: time) } : nil,
+        settled: typed.map { text in { ActionCheck.typedExactly($0, $1, typed: text) } })
       // Only the act's own effect verifies it; an unrelated change or another app in front never does.
-      return ActionCheck.confirmed(Self.effectKind(act), before: before, after: after, strayFront: strayFront)
+      let verdict = ActionCheck.confirmed(Self.effectKind(act), before: before, after: after, strayFront: strayFront,
+        typed: typed)
+      if case .replace(_, let text) = act, let entry {
+        lastEdit = .record(SubmitRecord(field: entry.handle, windowID: t.windowID, text: text))
+      } else if LiveSession.armable(act) || act.isTyping {
+        // Typing or a key: a Return right after it goes only into the field this act was verified in, in the bound
+        // window, while it still holds exactly the text the verifying sample saw there. That text is the sample's own,
+        // never read again (primitive review of the 9b2760b5 candidate: a draft that replaced it a moment later was
+        // recorded instead), and for typing it is exactly the expected edit.
+        let field = typedInto ?? focusedElement(t)
+        if verdict == true, after.windowID == t.windowID, let text = after.focusedText, let field,
+          Int(bitPattern: UInt(CFHash(field))) == after.focusedElement, self.belongs(field, to: t.window) {
+          lastEdit = .record(SubmitRecord(field: field, windowID: t.windowID, text: text))
+        } else {
+          lastEdit = .unproven
+        }
+      }
+      return verdict
     } catch {
+      if LiveSession.armable(act) || act.isTyping { lastEdit = .unproven }
       throw Self.settled(error, sent: sent, acting: acting)
     }
   }
@@ -920,9 +985,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: mode, beforePost: goingOut)
     Thread.sleep(forTimeInterval: 0.1)
     guard let focused = focusedElement(t) else { throw Refusal("not_a_text_field") }
-    let named = entry.recognized == nil && within(focused, entry.handle)
-    guard named || Self.clickedInto(point, focused: rect(focused), editable: editable(focused),
-      inWindow: belongs(focused, to: t.window)) else { throw Refusal("not_a_text_field") }
+    // The field that took focus is the one aimed at (primitive review of 9b2760b5: another field took the click).
+    // A named element: focus is it or inside it. A word or pixel: an editable field of this window holding the
+    // point, that is the element under the point or contains it, or sits inside it.
+    let onTarget = entry.recognized == nil ? within(focused, entry.handle)
+      : (within(focused, entry.handle) || within(entry.handle, focused))
+        && Self.clickedInto(point, focused: rect(focused), editable: editable(focused), inWindow: belongs(focused, to: t.window))
+    guard onTarget else { throw Refusal("not_a_text_field") }
     return .field(focused)
   }
 
@@ -935,6 +1004,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       current = element(c, kAXParentAttribute)
     }
     return false
+  }
+
+  /// What a Return right after an act may rely on: the field that act changed and what it left there, or nothing
+  /// proven (a Return refuses).
+  enum PriorEdit<Element> {
+    case record(SubmitRecord<Element>)
+    case unproven
   }
 
   /// A verified replacement the Host's Return may follow (`pressKeyIn`).
@@ -953,9 +1029,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// it, and no waiting for focus to come back), unprotected, its app in front, nothing stopped; then it still holds
   /// exactly the typed text; then focus is read again (still that element, unprotected); and `go` (the key's own
   /// final check: Stop, takeover, app in front) runs last.
+  /// The field must also still sit in the bound window (`inWindow`, primitive review of the 9b2760b5 candidate: the
+  /// app's focused window can be another one of its windows).
   static func returnMayGo<E>(_ edit: SubmitRecord<E>, value: () -> String?, stillOpen: () throws -> Void,
     focused: () -> E?, frontmost: () -> Bool, go: () throws -> Void, same: (E, E) -> Bool,
-    protected: (E) -> Bool) throws {
+    protected: (E) -> Bool, inWindow: (E) -> Bool) throws {
     _ = try awaitKeys(.field(edit.field), wait: 0, stillOpen: stillOpen, focused: focused, frontmost: frontmost,
       go: {
         guard stillTyped(value(), edit.text) else { throw LiveNotDelivered(code: "field_value_changed") }
@@ -963,7 +1041,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         // say) while the old element still answers with the typed text (review of ca416569). Focus is read again
         // after it: the same element, unprotected, and the same element once more after the role reads. Separate
         // AX calls can't be atomic; this narrows the gap to the key's own last check.
-        guard let now = focused(), same(now, edit.field), !protected(now), let again = focused(), same(again, edit.field)
+        guard let now = focused(), same(now, edit.field), !protected(now), inWindow(now), let again = focused(),
+          same(again, edit.field)
         else { throw LiveNotDelivered(code: "field_focus_changed") }
         try go()
       }, same: same, within: { _, _ in false }, protected: protected, now: { 0 }, sleep: { _ in })
@@ -979,17 +1058,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   enum KeyTarget<Element> {
     /// The named element took AXFocused: focus on it or anything inside it. The first key pins the exact element.
     case named(Element)
-    /// Focus went in with a click and was checked: this element exactly.
+    /// This element exactly: the field a click put focus in, or with no field named, the one that held focus when
+    /// the screen was observed.
     case field(Element)
-    /// No field named: whatever held focus when typing began (nil when the app doesn't say).
-    case cursor(Element?)
 
-    /// The element the keys were checked against; nil until a named element's focus is seen, or if the app doesn't say.
+    /// The element the keys were checked against; nil until a named element's focus is seen.
     var element: Element? {
       switch self {
       case .named: return nil
       case .field(let e): return e
-      case .cursor(let e): return e
       }
     }
   }
@@ -1009,12 +1086,6 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     case .field(let e):
       guard let focused, same(focused, e) else { return nil }
       return target
-    case .cursor(let e):
-      switch (focused, e) {
-      case (nil, nil): return target
-      case (let f?, let c?) where same(f, c): return target
-      default: return nil
-      }
     }
   }
 
@@ -1030,8 +1101,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     while true {
       try stillOpen()
       let focus = focused()
+      // Focus is read again after keysMayGo's role and front reads and must not have moved (primitive review of the
+      // 9b2760b5 candidate: it moved to a password field during them and the batch went there). Unknown focus never
+      // takes keys.
       if let next = keysMayGo(to: target, focused: focus, frontmost: frontmost(), same: same, within: within,
-        protected: protected) {
+        protected: protected), let first = focus, let again = focused(), same(again, first) {
         try go()
         return next
       }
@@ -1073,14 +1147,24 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// UCU's own typing (Unicode key events to the target app; a newline is Return, a tab is Tab).
   /// Text is never replaced. Only if no event was posted and the keyboard route is unavailable does a
   /// text area take the text through AXSelectedText at the caret.
-  private func typeText(_ text: String, into prepared: KeyTarget<AXUIElement>?, window t: WindowTarget, id: String,
-    input: Input, mode: DeliveryMode, stillOpen: () throws -> Void, goingOut: (DeliveryMode) throws -> Void) throws {
+  /// With no field named, the keys go only into `observed`, the element that held focus when the screen was observed,
+  /// and only while it sits in the bound window (primitive review of the 9b2760b5 candidate: focus moved to another
+  /// field, or another window of the app, after approval and the keys followed it). Returns the element the keys
+  /// were checked against.
+  private func typeText(_ text: String, into prepared: KeyTarget<AXUIElement>?, observed: AXUIElement?,
+    window t: WindowTarget, id: String, input: Input, mode: DeliveryMode, stillOpen: () throws -> Void,
+    goingOut: (DeliveryMode) throws -> Void) throws -> AXUIElement? {
     let focused = focusedElement(t)
     if let focused {
       let role = string(focused, kAXRoleAttribute) ?? "", subrole = string(focused, kAXSubroleAttribute) ?? ""
       guard !Policy.protectedRole(role, subrole) else { throw LiveNotDelivered(code: "protected_field") }
     }
-    var keys = prepared ?? .cursor(focused)
+    var keys: KeyTarget<AXUIElement>
+    if let prepared { keys = prepared } else {
+      guard let observed else { throw LiveNotDelivered(code: "focus_unknown") }
+      guard belongs(observed, to: t.window) else { throw LiveNotDelivered(code: "field_focus_changed") }
+      keys = .field(observed)
+    }
     var attempted = 0
     do {
       try input.type(text, target: t, id: id, mode: mode, beforePost: {
@@ -1098,7 +1182,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try goingOut(.background)
       guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success
       else { throw LiveNotDelivered(code: "selected_text_failed") }
+      return field
     }
+    return keys.element
   }
 
   private func selectedTextSettable(_ field: AXUIElement) -> Bool {
