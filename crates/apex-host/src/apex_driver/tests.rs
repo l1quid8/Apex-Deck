@@ -2262,9 +2262,10 @@ mod live {
             assert_eq!((keys, n), (vec![], acts), "{said}");
             assert_eq!(says, "I didn't press Return, so that isn't done", "{said}");
         }
-        // Without a named Return, Finish is the model's to say.
-        let (_, _, says) = named_return_run("type “hello”", vec![type_text(1, None, "v1")]).await;
-        assert_eq!(says, "All done");
+        // Without a named Return, Finish is the model's to say (#305 words it "Typed at the cursor").
+        let (_, acts, says) = named_return_run("type “hello”", vec![type_text(1, None, "v1")]).await;
+        assert_eq!(acts, 1);
+        assert_ne!(says, "I didn't press Return, so that isn't done");
     }
 
     /// The keys of every press the helper was asked for, in order.
