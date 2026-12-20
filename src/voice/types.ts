@@ -23,7 +23,7 @@ export type VoiceTurn = {
 };
 /** Saved for one agent in one chat. No voice means the agent's own, then the app default. */
 export type VoicePreferences = { voice?: string; aliases: string[] };
-export type CallEngine = "local" | "realtime" | "meta";
+export type CallEngine = "local" | "realtime" | "live" | "meta";
 export type VoiceSettings = {
   enabled: boolean;
   /** The voice for agents with none of their own (Settings). Unset is Michael. */
@@ -32,12 +32,16 @@ export type VoiceSettings = {
   /** How a running call shows on screen (callView.ts). */
   look: import("./callView.ts").CallLook;
   preferences: Record<string, VoicePreferences>;
-  /** Which speech engine a call uses. Local = Whisper+Kokoro, realtime = GPT-Live via OpenAI, meta = Meta Voice Transcribe + Kokoro TTS. */
+  /** Which speech engine a call uses. Local = Whisper+Kokoro, realtime = GPT-Live (audio-only Realtime API), live = GPT-Live-1.2 (full-duplex + H.264 screen share + client delegation), meta = Meta Voice Transcribe + Kokoro TTS. */
   engine: CallEngine;
   /** Voice for the GPT-Live engine (OpenAI realtime voices). */
   realtimeVoice?: string;
   /** Model for the GPT-Live engine (settings.ts REALTIME_MODELS). */
   realtimeModel?: string;
+  /** Voice for the GPT-Live-1.2 engine (OpenAI voices). */
+  liveVoice?: string;
+  /** Model for the GPT-Live-1.2 engine (settings.ts LIVE_MODELS). */
+  liveModel?: string;
   /** Model for the Meta engine (settings.ts META_MODELS). */
   metaModel?: string;
 };
