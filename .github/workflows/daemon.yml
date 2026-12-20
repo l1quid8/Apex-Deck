@@ -345,8 +345,10 @@ jobs:
         # Blocking. Pure headless unit tests run with --test-concurrency=2,
         # while Electron GUI/integration tests run sequentially
         # (--test-concurrency=1) so Chromium instances never contend on the
-        # 4-core Windows runner. Suites already owned by windows-desktop-ui.yml
-        # are excluded here so PRs and pushes to main never run them twice.
+        # 4-core Windows runner. The 17 UI/integration suites listed in $uiOwned
+        # run as their own blocking job (test-windows-ui) below so every suite
+        # stays gated by all-checks-passed and Windows Nightly without running
+        # twice on PRs.
         if: ${{ !cancelled() }}
         shell: pwsh
         env:
@@ -371,7 +373,7 @@ jobs:
             'desktop-provenance.test.mjs',
             'desktop-updater.test.mjs'
           )
-          $electronPattern = "import.*electron|require\(['""]electron|spawn.*electron"
+          $electronPattern = "import.*electron|require\(['""]electron|spawn.*electron|appearance-app|electron-test"
           $remaining = Get-ChildItem tests/*.test.mjs | Where-Object { $uiOwned -notcontains $_.Name } | Sort-Object Name
           $electronTests = @()
           $unitTests = @()
@@ -400,6 +402,48 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # Blocking Windows desktop UI and integration suites (kept separate from
+  # test-windows-app so they run sequentially without compiling the Rust daemon
+  # or duplicating windows-desktop-ui.yml on PRs).
+  test-windows-ui:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Fetch Electron before tests can race its download
+        run: node -e "import('electron').then(m => console.log(m.default))"
+      # Check the native viewport and motion contract first. A broken fixture
+      # must fail here rather than produce dozens of misleading layout failures.
+      - name: Verify the native fixture environment
+        run: node --experimental-strip-types --test --test-concurrency=1 tests/electron-fixture-environment.test.mjs
+      - name: Test desktop interactions and Windows integrations
+        run: >-
+          node --experimental-strip-types --test --test-concurrency=1
+          tests/browser-view-map.test.mjs
+          tests/browser-view-focus-map.test.mjs
+          tests/pane-map-browser.test.mjs
+          tests/composer-dock-app.test.mjs
+          tests/composer-dock-refit.test.mjs
+          tests/composer-dock-rest.test.mjs
+          tests/multi-composer-browser.test.mjs
+          tests/multi-composer-frame.test.mjs
+          tests/layout-picker.test.mjs
+          tests/pane-head-browser.test.mjs
+          tests/rich-draft-editor-browser.test.mjs
+          tests/desktop-menu.test.mjs
+          tests/local-computer-labels.test.mjs
+          tests/settings-shortcut-labels.test.mjs
+          tests/desktop-provenance.test.mjs
+          tests/desktop-updater.test.mjs
+
   build:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -424,7 +468,7 @@ jobs:
 
   all-checks-passed:
     if: always()
-    needs: [changes, pick-runner, typecheck, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-windows-app, build]
+    needs: [changes, pick-runner, typecheck, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-windows-app, test-windows-ui, build]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any job failed or was cancelled
