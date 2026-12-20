@@ -264,22 +264,66 @@ test('working lines scale and retain turn shapes, with live motion and hex setti
           });
           assert.deepEqual(preview, [56, '1px', 56, 8, 44, true], 'styled phone preview and tiles at 320px');
 
-          // The cycling words must move with the shape, not drift from it.
+          // Compare the actual painted canvas pixels against the computed text
+          // gradient stops so forcing the canvas grey or removing the gradient
+          // fails immediately.
           const readCycle = () => run(() => {
             const line = document.getElementById('cycle-line');
             const phrase = line.querySelector('.lc-phrase');
-            return [
-              getComputedStyle(phrase).getPropertyValue('--lc-shine-base').trim(),
-              line.querySelector('.lc').style.getPropertyValue('--lc-ink').trim(),
-            ];
+            const canvas = line.querySelector('canvas');
+            const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+            let alpha = -1;
+            let pixel = null;
+            for (let i = 0; i < data.length; i += 4) {
+              if (data[i + 3] > alpha) {
+                alpha = data[i + 3];
+                pixel = [data[i], data[i + 1], data[i + 2], data[i + 3]];
+              }
+            }
+            const style = getComputedStyle(phrase);
+            return {
+              pixel,
+              image: style.backgroundImage,
+              clip: style.backgroundClip || style.webkitBackgroundClip,
+              color: style.color,
+            };
           });
+          const parseGradientStops = (image) => {
+            assert.match(image, /^linear-gradient\\(/, 'the words render a linear-gradient shimmer: ' + image);
+            const stops = [];
+            for (const match of image.matchAll(/rgba?\\(([^)]+)\\)|color\\(srgb\\s+([^)]+)\\)/g)) {
+              if (match[1]) {
+                stops.push(match[1].split(/[\\s,/]+/).filter(Boolean).slice(0, 3).map((n) => Math.round(Number(n))));
+              } else {
+                stops.push(match[2].trim().split(/[\\s/]+/).slice(0, 3).map((n) => Math.round(Number(n) * 255)));
+              }
+            }
+            assert.ok(stops.length >= 3, 'the shimmer gradient includes base, highlight and base stops: ' + image);
+            return stops;
+          };
+          const maxDiff = (a, b) => Math.max(...a.map((value, i) => Math.abs(value - b[i])));
+          const chroma = (rgb) => Math.max(...rgb) - Math.min(...rgb);
+          const assertMatches = (sample, label) => {
+            assert.ok(sample.pixel && sample.pixel[3] > 0, label + ': canvas painted visible pixels');
+            assert.equal(sample.clip, 'text', label + ': gradient clips to text');
+            assert.equal(sample.color, 'rgba(0, 0, 0, 0)', label + ': text fill stays transparent so the gradient shows');
+            const canvasRgb = sample.pixel.slice(0, 3);
+            const stops = parseGradientStops(sample.image);
+            assert.ok(chroma(canvasRgb) > 20, label + ': canvas paints a cycling color, not grey (' + JSON.stringify(canvasRgb) + ')');
+            assert.ok(maxDiff(canvasRgb, stops[0]) <= 3, label + ': canvas fill matches gradient start stop (' + JSON.stringify([canvasRgb, stops[0]]) + ')');
+            assert.ok(maxDiff(canvasRgb, stops[stops.length - 1]) <= 3, label + ': canvas fill matches gradient end stop (' + JSON.stringify([canvasRgb, stops[stops.length - 1]]) + ')');
+            const expectedHi = canvasRgb.map((c) => Math.round(c * 0.55 + 255 * 0.45));
+            assert.ok(stops.some((stop) => maxDiff(expectedHi, stop) <= 4), label + ': gradient highlight mixes the live ink toward white (' + JSON.stringify([expectedHi, stops]) + ')');
+            return { canvasRgb, baseStop: stops[0] };
+          };
           const firstCycle = await readCycle();
+          const first = assertMatches(firstCycle, 'initial cycle frame');
           await new Promise((resolve) => setTimeout(resolve, 700));
           await frame();
           const secondCycle = await readCycle();
-          assert.match(firstCycle[0], /^#[0-9A-F]{6}$/, 'cycle tints the words with a real ink');
-          assert.notEqual(firstCycle[0], secondCycle[0], 'the word ink advances with the shape');
-          assert.equal(secondCycle[0], secondCycle[1], 'the words use the exact ink the shape is drawn with');
+          const second = assertMatches(secondCycle, 'advanced cycle frame');
+          assert.ok(maxDiff(first.canvasRgb, second.canvasRgb) > 3, 'the canvas fill advances over time');
+          assert.ok(maxDiff(first.baseStop, second.baseStop) > 3, 'the text gradient advances over time');
           await run(() => document.getElementById('cycle-line').remove());
 
           const dbg = win.webContents.debugger;
