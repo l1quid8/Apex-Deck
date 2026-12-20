@@ -129,6 +129,7 @@ struct LiveWebView {
   let view: UInt64
   let document: Document
   let links: [AXUIElement:LiveWebProof]
+  let editable: LiveWebField?
 
   static func address(_ element: AXUIElement) -> URL? {
     guard let url = attr(element,kAXURLAttribute), CFGetTypeID(url) == CFURLGetTypeID() else { return nil }
@@ -157,9 +158,10 @@ struct LiveWebView {
     },parent:{ element($0,kAXParentAttribute) },same:{CFEqual($0,$1)}) == .exact
   }
 
-  init(view: UInt64, document: Document, nodes: [LiveNode<AXUIElement>]) {
+  init(view: UInt64, document: Document, nodes: [LiveNode<AXUIElement>], responder: AXUIElement?) {
     self.view = view
     self.document = document
+    editable = LiveWebField(document:document,nodes:nodes,responder:responder)
     var bound = [AXUIElement:LiveWebProof]()
     let text = nodes.filter { $0.role == "AXStaticText" && $0.recognized == nil }
     for link in nodes where link.role == "AXLink" && link.enabled && link.recognized == nil {

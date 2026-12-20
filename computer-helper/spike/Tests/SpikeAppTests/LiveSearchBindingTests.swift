@@ -4,6 +4,44 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveSearchBindingTests: XCTestCase {
+  func testOnlyTheExactDocumentPathCanScheduleASecondWebFieldRead() {
+    func path(_ parents:[Int:Int], deny:Int = -1) -> [Int]? {
+      LiveWebField.path(from:0,to:4,parent:{ parents[$0] },group:{ $0 != deny })
+    }
+    XCTAssertEqual(path([0:1,1:2,2:4]),[1,2])
+    XCTAssertNil(path([0:1,1:2,2:4],deny:2))
+    XCTAssertNil(path([0:1,1:2,2:1]))
+    XCTAssertNil(path([0:1,1:0]))
+    XCTAssertNil(path([0:1,1:2]))
+    XCTAssertNil(path([0:3,3:9]))
+  }
+  func testWebFieldHitRequiresTwoDirectReadsWithoutReplayingAnEffect() {
+    typealias Hit = LiveWebField.Hit
+    func run(_ series: [Hit], cancel: Bool = false, mismatch: Bool = false) -> (Bool,Int,Int) {
+      var hits = series, pauses = 0, checks = 0
+      do {
+        try LiveWebField.confirm(read:{ hits.isEmpty ? .blocked : hits.removeFirst() }, check:{
+          if cancel && pauses > 0 { throw Refusal("stale") }
+        }, pause:{ pauses += 1 }, validate:{
+          checks += 1
+          if mismatch { throw Refusal("changed") }
+        })
+        return (true,pauses,checks)
+      } catch { return (false,pauses,checks) }
+    }
+    let delayed = run([.ancestor,.field,.field])
+    XCTAssertTrue(delayed.0)
+    XCTAssertEqual(delayed.1,1)
+    XCTAssertEqual(delayed.2,1)
+    XCTAssertTrue(run([.field,.field]).0)
+    XCTAssertFalse(run([.field,.blocked]).0)
+    XCTAssertFalse(run([.field,.ancestor,.field]).0)
+    XCTAssertFalse(run([.ancestor,.ancestor,.field]).0)
+    XCTAssertFalse(run([.blocked,.field,.field]).0)
+    XCTAssertFalse(run([.ancestor,.field,.field],cancel:true).0)
+    XCTAssertFalse(run([.ancestor,.field,.field],mismatch:true).0)
+  }
+
   func testPlaceholderOnlyNamesUnnamedUnprotectedTextControls() {
     func read(_ role: String, _ title: String?, _ description: String?, subrole: String = "") -> String {
       LiveProjector.label(role:role,subrole:subrole,title:title,description:description,

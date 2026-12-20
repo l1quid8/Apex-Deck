@@ -301,9 +301,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func observeWeb(_ t: WindowTarget, view: UInt64, read: LiveProjector.Read) -> LiveWebView? {
-    guard (searchBinding != nil || read.nodes.contains { $0.role == "AXLink" }),
+    guard (searchBinding != nil || read.nodes.contains { $0.role == "AXLink" || ActionCheck.textRoles.contains($0.role) }),
       ax.browser(t.app), let document = pageInfo(t).1 else { return nil }
-    return ax.withDeadline(0.35) { LiveWebView(view:view,document:document,nodes:read.nodes) }
+    return ax.withDeadline(0.35) {
+      LiveWebView(view:view,document:document,nodes:read.nodes,responder:self.focusedElement(t))
+    }
   }
 
   private func webSample(_ t: WindowTarget, proof: LiveWebProof) -> LiveWebProof.Sample? {
@@ -1262,6 +1264,48 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       })
   }
 
+  private func fieldHit(_ binding: LiveWebField, in t: WindowTarget) -> LiveWebField.Hit {
+    let point = CGPoint(x:binding.frame.midX,y:binding.frame.midY)
+    guard let top = LiveForeground.owner(at:point), top.pid == t.app.processIdentifier,
+      top.number == Int(t.windowID), let hit = hitElement(point,pid:t.app.processIdentifier),
+      belongs(hit,to:t.window), belongs(binding.field,to:t.window),
+      !protectedElement(hit), let bounds = rect(hit), !bounds.isInfinite, bounds.contains(point)
+    else { return .blocked }
+    if CFEqual(hit,binding.field) { return .field }
+    guard binding.groups.contains(hit), string(hit,kAXRoleAttribute) == "AXGroup",
+      bounds.contains(binding.frame) else { return .blocked }
+    return .ancestor
+  }
+
+  func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws {
+    let entry = try table.resolve(ref:ref,view:view)
+    guard let t = target else { throw Refusal("target_gone") }
+    guard ax.browser(t.app) else {
+      return try revalidate(view:view,ref:ref,exempt:exempt)
+    }
+    // A missing document, ambiguous field or mismatch must not downgrade
+    // a browser edit to the generic replacement path.
+    guard let web = webView, let binding = web.editable, CFEqual(binding.field,entry.handle),
+      web.view == view, entry.recognized == nil, belongs(binding.responder,to:t.window),
+      !protectedElement(binding.responder),
+      entry.frame == binding.frame, entry.exact?.value != nil else { throw Refusal("stale") }
+    func open() throws {
+      try check()
+      guard !t.app.isTerminated, t.app.isActive, t.app.launchDate == t.launch,
+        same(element(AXUIElementCreateApplication(t.app.processIdentifier),kAXFocusedWindowAttribute),t.window),
+        same(focusedElement(t),binding.responder)
+      else { throw Refusal("target_gone") }
+    }
+    guard binding.holds(web.document,beforeFocus:true) else { throw Refusal("content_changed") }
+    try LiveWebField.confirm(read:{ self.fieldHit(binding,in:t) }, check:open,
+      pause:{ Thread.sleep(forTimeInterval:0.06) }, validate:{
+        try self.revalidate(view:view,ref:ref,exempt:exempt)
+        guard let fresh = self.pageInfo(t).1, CFEqual(fresh.area,web.document.area),
+          fresh.page == web.document.page, fresh.bounds == web.document.bounds,
+          binding.holds(fresh,beforeFocus:true) else { throw Refusal("content_changed") }
+      })
+  }
+
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {
     guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID, let windowFrame = rect(t.window)
     else { throw Refusal("target_gone") }
@@ -1380,6 +1424,22 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // Keyboard acts may name no element; everything else (and a targeted type_text) needs the
     // ref `revalidate` just resolved, in this view.
     let (entry, point) = try Self.spot(for: act, view: view, resolved: resolved) { try self.table.resolve(ref: $0, view: view) }
+    let webField: LiveWebField? = {
+      guard case .replace = act, let entry, let web, web.view == view, let binding = web.editable,
+        CFEqual(binding.field,entry.handle) else { return nil }
+      return binding
+    }()
+    if case .replace = act, ax.browser(t.app), webField == nil {
+      throw LiveNotDelivered(code:"target_changed")
+    }
+    func verifyField(_ beforeFocus: Bool) throws {
+      guard let web, let webField else { return }
+      guard webField.holds(web.document,beforeFocus:beforeFocus),
+        fieldHit(webField,in:t) == .field, same(element(AXUIElementCreateApplication(t.app.processIdentifier),
+          kAXFocusedWindowAttribute),t.window),
+        same(focusedElement(t),beforeFocus ? webField.responder : webField.field)
+      else { throw LiveNotDelivered(code:"target_changed") }
+    }
     let proof: LiveWebProof? = {
       guard case .click(let ref) = act, let web, web.view == view, let entry, entry.recognized == nil else { return nil }
       if entry.role == "AXLink" { return web.links[entry.handle] }
@@ -1664,8 +1724,19 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           if case .replace = act, let entry {
             // Read before `focusField` holds it to the approved field, so this is what was approved.
             destination = self.fieldKind(entry.handle).flatMap { $0.agrees(entry.exact) ? (entry.handle, $0) : nil }
+            try verifyField(true)
             try self.focusField(entry.handle, approved: entry.exact, window: t, stillOpen: stillOpen,
-              preparing: { try stillOpen(); sent = true })
+              preparing: { beforeFocus in
+                try verifyField(beforeFocus)
+                if let approved = entry.exact, webField != nil {
+                  guard self.fieldHolds(entry.handle,approved,value:true)
+                  else { throw LiveNotDelivered(code:"field_changed") }
+                }
+                // Focus and selection are already effects, including for a
+                // generic field that never receives any subsequent keys.
+                try Self.lastCheck(.foreground,stillOpen:stillOpen,targetInFront:{ t.app.isActive })
+                sent = true
+              })
           }
           if case .typeText(let ref, _) = act {
             keyTarget = try self.prepareTyping(entry: ref == nil ? nil : entry, point: point, window: t, input: input, id: id,
@@ -1752,7 +1823,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           case .replace(_, let text):
             guard let entry, let approved = entry.exact else { throw LiveNotDelivered(code: "stale") }
             try self.replace(text, field: entry.handle, approved: approved, window: t, id: id, input: input,
-              guardOpen: guardOpen, goingOut: { try goingOut(delivery) })
+              guardOpen:guardOpen, webField:webField != nil, verifyField:{ try verifyField(false) },
+              goingOut:{ try goingOut(delivery) })
           case .typeText(_, let text), .typeTextAt(_, let text):
             let typing = try self.typeText(text, into: keyTarget, named: entry,
               observed: observed?.element, observedState: observed?.state, window: t, id: id,
@@ -2396,7 +2468,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// candidate: a draft whose end or line break changed, or one the app restored when focus landed, was selected and
   /// replaced as if it were the approved one, and a field that turned secure on focus was typed into).
   private func focusField(_ field: AXUIElement, approved: LiveExact?, window t: WindowTarget,
-    stillOpen: () throws -> Void, preparing: () throws -> Void) throws {
+    stillOpen: () throws -> Void, preparing: (Bool) throws -> Void) throws {
     let role = string(field, kAXRoleAttribute) ?? ""
     guard ActionCheck.textRoles.contains(role) else { throw Refusal("not_a_text_field") }
     guard let approved, let value = approved.value else { throw Refusal("field_not_readable") }
@@ -2421,7 +2493,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           canFocus.boolValue, let (prior,_,_) = readEditor(t,kind:edit.kind,exempt:edit.exempt),
           edit.scene.matches(prior,same:Self.identical) else { throw Refusal("field_changed") }
         try check()
-        try preparing()
+        try preparing(true)
         guard AXUIElementSetAttributeValue(field,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
         else { throw Refusal("field_focus_failed") }
         try check()
@@ -2431,6 +2503,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         nativeEdit = (edit.view,now,edit.kind,edit.exempt)
       }
     } else {
+      try preparing(true)
       let result = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
       guard result == .success else { throw Refusal("field_focus_failed") }
     }
@@ -2452,8 +2525,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           state.selection == edit.scene.selection
         else { throw Refusal("field_focus_changed") }
         try check()
-        try preparing()
       }
+      try preparing(false)
       var range = CFRange(location: 0, length: length)
       guard let selection = AXValueCreate(.cfRange, &range),
         AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, selection) == .success
@@ -2507,13 +2580,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func replace(_ text: String, field: AXUIElement, approved: LiveExact, window t: WindowTarget, id: String,
-    input: Input, guardOpen: () throws -> Void, goingOut: () throws -> Void) throws {
+    input: Input, guardOpen: () throws -> Void, webField: Bool, verifyField: () throws -> Void,
+    goingOut: () throws -> Void) throws {
     let root = AXUIElementCreateApplication(t.app.processIdentifier)
     func inspect() throws -> ApexDriver.State {
       try guardOpen(); try self.latch.check(id)
       guard same(element(root, kAXFocusedWindowAttribute), t.window), same(element(root, kAXFocusedUIElementAttribute), field)
       else { throw Refusal("field_focus_changed") }
-      if self.nativeEdit != nil {
+      if self.nativeEdit != nil || webField {
         guard let state = LiveFocusedEdit.read(field) else { throw Refusal("field_focus_changed") }
         return state
       }
@@ -2522,6 +2596,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     try Self.replaceBatches(text, original: string(field, kAXValueAttribute), approved: approved.value, inspect: inspect,
       preflight: {
+        // Complete slow web reads before the final value and caret comparison.
+        try verifyField()
         if let edit = self.nativeEdit {
           guard CFEqual(field,edit.scene.field.handle), self.ownsEditor(edit.scene,window:t,exempt:edit.exempt)
           else { throw Refusal("field_focus_changed") }

@@ -98,6 +98,7 @@ protocol LiveBackend: AnyObject {
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws
+  func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws
   /// For acts that name no element (`press_key`, an untargeted `type_text`): the bound window is
   /// still the one observed, in place and clear of the Island. Fails closed by default.
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws
@@ -121,6 +122,10 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws {
+    try check()
+    try revalidate(view:view,ref:ref,exempt:exempt)
+  }
   var captureContinuity: UInt64? { nil }
   func takeMatchingTitle(id:String,view:UInt64) -> Bool { false }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? { nil }
@@ -758,8 +763,20 @@ final class LiveSession: @unchecked Sendable {
       guard LiveKeys.isCombo(keys) else { return fail("refused", "bad_proposal") }
       act = (into as? String).map { .pressKeyIn(ref: $0, keys: keys) } ?? .pressKey(keys: keys)
     }
+    let pg = binding.planningGeneration
+    func gate() -> (open: Bool, frame: Frame) {
+      lock.lock(); defer { lock.unlock() }
+      let covered = editorIsland.map { $0 != islandRevision } ?? false
+      return (fenceOpen && generation == pg && !takeoverLatched && !stopping && !covered, latestFrame)
+    }
     do {
-      if case .click(let ref) = act { try backend.revalidateClick(view: view, ref: ref, exempt: exempt) }
+      if case .replace(let ref, _) = act {
+        try backend.revalidateReplacement(view:view,ref:ref,exempt:exempt) {
+          let current = gate()
+          guard current.open, holds(decisionFrame,current.frame) else { throw Refusal("stale") }
+        }
+      }
+      else if case .click(let ref) = act { try backend.revalidateClick(view: view, ref: ref, exempt: exempt) }
       else if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
       else if let at = act.at { try backend.revalidateAt(view: view, at: at, exempt: exempt) }
       else { try backend.revalidateWindow(view: view, exempt: exempt) }
@@ -769,12 +786,6 @@ final class LiveSession: @unchecked Sendable {
       // A pixel act: the pixels changing is stale (the host re-plans); any other refusal ends the goal.
       let code = Self.revalidateCode(error)
       return code == "content_changed" ? fail("stale", "content_changed") : fail("refused", code)
-    }
-    let pg = binding.planningGeneration
-    func gate() -> (open: Bool, frame: Frame) {
-      lock.lock(); defer { lock.unlock() }
-      let covered = editorIsland.map { $0 != islandRevision } ?? false
-      return (fenceOpen && generation == pg && !takeoverLatched && !stopping && !covered, latestFrame)
     }
     do {
       // Revalidation can block. Check the frame again at dispatch, before any input.
