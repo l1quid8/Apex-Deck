@@ -106,6 +106,7 @@ protocol LiveBackend: AnyObject {
   /// Call checkDelivery immediately before every input. Pass false until the first event
   /// can reach the app, true thereafter (an effect may cause its own repaint).
   func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool?
+  func takeMatchingTitle(id:String,view:UInt64) -> Bool
   /// AXDial: AX value writes only, never input events. `op` "probe" only reads (no dial opens).
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double)
   /// Onset, takeover, stop: end any open dial with no further write.
@@ -118,6 +119,7 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  func takeMatchingTitle(id:String,view:UInt64) -> Bool { false }
   func observeEdit(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? { nil }
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
     try revalidate(view: view, ref: ref, exempt: exempt)
@@ -754,7 +756,11 @@ final class LiveSession: @unchecked Sendable {
         }
         return receipt(id, view, "verified", 1, "changed")
       case .some(false): return receipt(id, view, "no_visible_change", 1, "no_visible_change")
-      case .none: return receipt(id, view, "not_checked", 1, "not_checked")
+      case .none:
+        if case .click = act, backend.takeMatchingTitle(id:id,view:view), gate().open {
+          return receipt(id,view,"not_checked",1,"title_matched")
+        }
+        return receipt(id, view, "not_checked", 1, "not_checked")
       }
     } catch let e as LiveNotDelivered {
       return fail(e.code == "frame_changed" ? "stale" : "refused", e.code)

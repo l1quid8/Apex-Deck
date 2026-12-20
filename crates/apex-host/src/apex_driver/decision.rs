@@ -1106,6 +1106,8 @@ fn rpc_code(error: &RpcError) -> String {
 /// Never log arbitrary helper detail, even if it looks like a harmless token.
 fn verdict_detail<'a>(verb: &Verb, receipt: &'a Receipt) -> Option<&'a str> {
     match receipt.detail.as_str() {
+        "title_matched" if matches!(verb,Verb::Click { .. }) && receipt.status == ReceiptStatus::NotChecked
+            && receipt.effects == 1 => Some("title_matched"),
         // A replacement can fail before the first key, while checking focus, selection or the approved draft.
         known @ ("not_a_text_field" | "field_not_readable" | "field_not_editable" | "field_already_matches"
             | "field_focus_failed" | "field_focus_changed" | "selection_failed" | "selection_unverified"
@@ -2089,6 +2091,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     confirmation = Some(progress::Confirmation { selection: step, before: observation });
                 }
             }
+            ReceiptStatus::NotChecked if browser && receipt.effects == 1 && receipt.detail == "title_matched"
+                && matches!(proposal.verb,Verb::Click { .. })
+                && matches!(selection,Some(progress::Selection::Play { .. } | progress::Selection::Ordinal { .. })) =>
+                return run.end(gen,"status","title_matched","A page with the matching title is open. Playback is unverified."),
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if selection.is_some() =>
                 return run.end(gen, "warn", "selection_unverified", "I couldn't verify that action, so I stopped"),
             ReceiptStatus::Verified if search.is_some() && receipt.effects == 1 => {

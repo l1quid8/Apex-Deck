@@ -65,6 +65,11 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { atChecks.append(at); if let revalidateError { throw revalidateError } }
   func abortDial() { aborts += 1 }
   func close() { closes += 1 }
+  var titleEvidence: (String,UInt64)?
+  func takeMatchingTitle(id:String,view:UInt64) -> Bool {
+    defer { titleEvidence = nil }
+    return titleEvidence?.0 == id && titleEvidence?.1 == view
+  }
   func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool? {
     try checkDelivery(false)
     if let deliverError { throw deliverError }
@@ -675,6 +680,22 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(act(click)["status"] as? String, "no_visible_change")
     call("driver/fence", ["open": true, "planning_generation": 1]); backend.result = nil
     XCTAssertEqual(act(click, id: action2)["status"] as? String, "not_checked")
+  }
+
+  func testTitleEvidenceIsAnUncheckedOneShotReportForThisActionOnly() {
+    ready()
+    backend.result = nil
+    backend.titleEvidence = (action1,1)
+    let first = act(click)
+    XCTAssertEqual(first["status"] as? String,"not_checked")
+    XCTAssertEqual(first["effects"] as? Int,1)
+    XCTAssertEqual(first["detail"] as? String,"title_matched")
+    XCTAssertNil(backend.titleEvidence)
+    call("driver/fence",["open":true,"planning_generation":1])
+    backend.titleEvidence = (action1,1)
+    let other = act(click,id:action2)
+    XCTAssertEqual(other["detail"] as? String,"not_checked")
+    XCTAssertEqual(backend.delivered.count,2)
   }
 
   func testThrowAfterDeliveryStartedIsUncertainNotRetried() {

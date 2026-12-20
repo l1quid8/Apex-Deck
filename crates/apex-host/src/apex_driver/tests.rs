@@ -2325,6 +2325,41 @@ mod live {
     }
 
     #[tokio::test]
+    async fn matching_title_is_terminal_and_never_proves_playback_or_retries() {
+        for mode in ["match", "not_checked", "uncertain", "zero", "other"] {
+            let underlying = selection_reply("ok");
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let mut answer = underlying(m,p)?;
+                if m == "driver/act" {
+                    answer["status"] = if mode == "uncertain" {json!("uncertain")} else {json!("not_checked")};
+                    answer["detail"] = match mode {
+                        "not_checked" => json!("not_checked"),
+                        "other" => json!("title_matched_more"),
+                        _ => json!("title_matched"),
+                    };
+                    if mode == "zero" { answer["effects"] = json!(0); }
+                }
+                Some(answer)
+            });
+            let d = decider(|_,r|Ok(click(view_of(r),"e1")),false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app,"Play “Deep Blue” by Ocean Quartet").await;
+            if mode == "uncertain" {
+                r.app.until(|v| v["phase"] == "held").await;
+                assert!(r.core.lock().unwrap().goal.is_none());
+                r.app.send("continue",json!({})).await;
+                r.app.until(|v| v["phase"] == "ready").await;
+            } else {
+                let done = r.app.goal_over().await;
+                assert_eq!(last_text(&done) == "A page with the matching title is open. Playback is unverified.",mode=="match");
+            }
+            assert_eq!(r.count("driver/act"),1);
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+        }
+    }
+
+    #[tokio::test]
     async fn media_uses_one_local_title_and_nearby_credit_without_exposing_the_handle() {
         for mode in ["ok", "metadata", "static_value", "zero_area", "button_value", "conflict", "outside", "different", "no_credit", "other", "far", "aside", "disabled", "ref", "duplicate", "partial", "unrelated", "wrong"] {
             let d = decider(move |_, r| Ok(click(view_of(r), if mode == "wrong" { "e2" } else { "e1" })), false);

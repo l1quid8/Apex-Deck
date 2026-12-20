@@ -163,6 +163,13 @@ final class LivePageTracker {
 final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private let ax = Accessibility()
   private let pageTracker = LivePageTracker()
+  private var webView: LiveWebView?
+  private var matchedTitle: (id:String,view:UInt64)?
+
+  func takeMatchingTitle(id:String,view:UInt64) -> Bool {
+    defer { matchedTitle = nil }
+    return matchedTitle?.id == id && matchedTitle?.view == view
+  }
   /// The reservation's own latch: real input in the target during an act refuses it.
   private let latch = Latch()
   private weak var activity: ActivityTap?
@@ -245,6 +252,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// host and the browser's own "finished loading" flag. Bounded like `ElectronAccess.webAreaPresent`.
   func page() throws -> LivePage {
     guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID else { throw Refusal("target_gone") }
+    return pageInfo(t).0
+  }
+
+  private func pageInfo(_ t: WindowTarget) -> (LivePage,LiveWebView.Document?) {
     return ax.withDeadline(0.5) {
       var url: URL?, loaded: Bool?
       let result = LivePageTracker.document(t.window, isWebArea: { node in
@@ -264,8 +275,30 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         default: return nil
         }
       })
-      return LivePage(host: url?.host, loaded: loaded, revision: result.unique ? pageTracker.revision(url) : nil)
+      let page = LivePage(host:url?.host,loaded:loaded,revision:result.unique ? pageTracker.revision(url) : nil)
+      guard loaded == true, let area = result.first, let frame = rect(area), frame.intersects(t.frame),
+        let identity = LiveWebProof.Page(url,revision:page.revision) else { return (page,nil) }
+      return (page,LiveWebView.Document(area:area,page:identity,bounds:frame.intersection(t.frame)))
     }
+  }
+
+  private func observeWeb(_ t: WindowTarget, view: UInt64, read: LiveProjector.Read) -> LiveWebView? {
+    guard (searchBinding != nil || read.nodes.contains { $0.role == "AXLink" }),
+      ax.browser(t.app), let document = pageInfo(t).1 else { return nil }
+    return ax.withDeadline(0.35) { LiveWebView(view:view,document:document,nodes:read.nodes) }
+  }
+
+  private func webSample(_ t: WindowTarget, proof: LiveWebProof) -> LiveWebProof.Sample? {
+    guard let doc = pageInfo(t).1, doc.page.host == proof.origin.host,
+      doc.page.revision > proof.origin.revision, let frame = rect(t.window), frame == t.frame else { return nil }
+    let read = projector.read(window:t.window,windowID:t.windowID,frame:frame,checkImage:true,requireWebArea:true)
+    guard read.imageSafe, read.ax.frame == frame else { return nil }
+    let heading = proof.title.flatMap { LiveWebView.visibleHeading($0,in:doc,window:t.window,nodes:read.nodes) }
+    let query = proof.query == nil ? nil : LiveWebView.visibleQuery(in:doc,nodes:read.nodes)
+    guard let outcome = proof.result(doc.page,heading:heading,query:query),
+      let fresh = pageInfo(t).1, CFEqual(doc.area,fresh.area), fresh.page == doc.page,
+      fresh.bounds == doc.bounds else { return nil }
+    return LiveWebProof.Sample(revision:doc.page.revision,outcome:outcome)
   }
 
   // MARK: target
@@ -287,6 +320,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private func releaseTarget() {
     nativeEdit = nil
     pageTracker.reset()
+    webView = nil
+    matchedTitle = nil
     searchBinding = nil
     capture?.stop(); capture = nil; captureStarted = false
     if let listener { activity?.remove(listener); self.listener = nil }
@@ -421,6 +456,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   func observeEdit(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
+    webView = nil
+    matchedTitle = nil
     #if APEX_DRIVER_PRACTICE
     return nil
     #else
@@ -461,6 +498,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] {
     nativeEdit = nil
+    webView = nil
+    matchedTitle = nil
     guard var t = target, let capture else { throw Refusal("target_unavailable") }
     #if APEX_DRIVER_PRACTICE
     try PracticeHelper.check(t)
@@ -537,6 +576,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let observation = try projector.project(view: view, scene: scene, app: appName, title: LiveText.clean(t.title), read: read,
       frozen: frozen, wantImage: wantImage, withheld: withheld, table: &table)
     searchBinding = LiveSearchBinding(observation)
+    if observation.withheld == nil { webView = observeWeb(t,view:view,read:read) }
     resolved = nil
     let focus = focusedElement(t)
     observedFocus = (view, focus, focus.flatMap { focusState($0) })
@@ -1165,10 +1205,24 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool? {
     let edit = lastEdit
     lastEdit = nil
+    let web = webView
+    webView = nil
+    matchedTitle = nil
     guard let t = target else { throw LiveNotDelivered(code: "stale") }
     // Keyboard acts may name no element; everything else (and a targeted type_text) needs the
     // ref `revalidate` just resolved, in this view.
     let (entry, point) = try Self.spot(for: act, view: view, resolved: resolved) { try self.table.resolve(ref: $0, view: view) }
+    let proof: LiveWebProof? = {
+      guard case .click(let ref) = act, let web, web.view == view, let entry, entry.recognized == nil else { return nil }
+      if entry.role == "AXLink" { return web.links[entry.handle] }
+      guard let pair = searchBinding, pair.view == view, pair.button == ref else { return nil }
+      return LiveWebProof(origin:web.document.page,query:pair.query)
+    }()
+    if let proof {
+      guard let web, let entry, let current = pageInfo(t).1, current.page == proof.origin,
+        CFEqual(current.area,web.document.area), web.holds(entry.handle,proof:proof)
+      else { throw LiveNotDelivered(code:"target_changed") }
+    }
     // A screenshot pixel: window z-order must hand the point to the bound window before every press.
     let pixel: CGPoint? = act.at == nil ? nil : point
     #if APEX_DRIVER_PRACTICE
@@ -1307,6 +1361,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // The approved control (or a passive part of it) is what the pointer is over now.
     func landed() throws {
       guard let entry else { throw LiveNotDelivered(code: "stale") }
+      if let proof, web?.holds(entry.handle,proof:proof) != true {
+        throw LiveNotDelivered(code:"target_changed")
+      }
       if case .click = act, entry.role == "AXLink", entry.recognized == nil {
         guard let window = rect(t.window), Self.near(window, observedWindowFrame),
           rect(entry.handle) == entry.frame, self.linkHit(entry.handle, at: point, in: t) == .exact
@@ -1615,6 +1672,25 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         // control's own attributes, and a field whose label, role or state changed is not known to be the field that
         // was approved: the one proof that the click worked is the one that it is unsafe to submit into.
         lastEdit = .unproven
+        // Never issue another click to test an uncertain result. The
+        // delivered act owns this proof, which expires before the reply.
+        if let proof, verdict == nil, sent, dispatchedAt != nil, strayFront == nil,
+          before.windowID == t.windowID, after.windowID == t.windowID,
+          before.frontPID == pid, after.frontPID == pid {
+          let outcome = LiveWebProof.confirm(open:{
+            do { try checkDelivery(true); try self.latch.check(id) } catch { return false }
+            return t.app.isActive && !t.app.isTerminated && t.app.launchDate == t.launch
+              && windowNumber(t.window) == t.windowID && self.windowState(t.windowID).onScreen
+              && same(element(AXUIElementCreateApplication(pid),kAXFocusedWindowAttribute),t.window)
+          },read:{ self.webSample(t,proof:proof) })
+          try checkDelivery(true)
+          try self.latch.check(id)
+          switch outcome {
+          case .address, .results: return true
+          case .title: matchedTitle = (id,view)
+          case nil: break
+          }
+        }
       }
       return verdict
     } catch {
