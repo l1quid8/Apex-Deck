@@ -549,8 +549,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       else { return false }
     }
     if let binding = scene.binding {
-      guard t.app === signedEditor, searchPeerHolds(scene,window:t,exempt:exempt),
-        binding.holds(field:field,tree:scene.tree) else { return false }
+      guard t.app === signedEditor, searchPeerHolds(scene,window:t,exempt:exempt) else { return false }
+      if scene.awaitsDraftFocus {
+        guard binding.beforeFocus(field:field,tree:scene.tree),
+          let prior = scene.field.value, let read = LiveFocusedEdit.transfer(field,binding:binding),
+          !read.focused, read.state.matches(prior,scene.selection) else { return false }
+      } else if !binding.holds(field:field,tree:scene.tree) { return false }
     }
     let live = Self.liveRead(field), state = latch.state()
     return live.readable && !live.secure && live.rawRole == scene.field.role
@@ -562,12 +566,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   private func readEditor(_ t: WindowTarget, kind: String, exempt: [CGRect]) -> (EditScene, LiveProjector.Read, FocusState)? {
     let state = latch.state()
+    let condition: LiveFieldState? = kind == "draft_cursor" ? .draft : LiveFieldState(rawValue:kind)
+    let namedHandoff = condition?.canFocus(from:kind) == true
     guard !state.1, state.2, t.app.isActive, !t.app.isTerminated,
       windowNumber(t.window) == t.windowID, let frame = rect(t.window), frame == t.frame,
       let title = string(t.window,kAXTitleAttribute), t.title.utf16.elementsEqual(title.utf16),
       let responder = focusedElement(t), let initial = focusState(responder),
-      initial.editable || (kind == "replace" && initial.exact.role == "AXButton") else { return nil }
-    let condition: LiveFieldState? = kind == "draft_cursor" ? .draft : LiveFieldState(rawValue:kind)
+      initial.editable || ((kind == "replace" || namedHandoff) && initial.exact.role == "AXButton") else { return nil }
     if condition != nil, signedEditor !== t.app {
       guard LiveFieldBinding.signedOwner(t.app) else { return nil }
       signedEditor = t.app
@@ -578,7 +583,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       requireWebArea:ElectronAccess.bundled(t.app), forEdit:true, identify:condition != nil)
     guard let tree = read.editTree, read.ax.frame == frame,
       let focus = read.nodes.first(where: {
-        ActionCheck.textRoles.contains($0.role) && (condition == nil || $0.focused)
+        ActionCheck.textRoles.contains($0.role) && (condition == nil || $0.focused || (namedHandoff && !initial.editable))
       })?.handle else { return nil }
     let binding = condition.flatMap {
       LiveFieldBinding.read($0,window:t,field:focus,tree:tree,trusted:signedEditor === t.app)
@@ -590,7 +595,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       let scene = EditScene(window:t.window, id:t.windowID, frame:frame, title:title, epoch:state.0,
         tree:tree, nodes:read.nodes, selection:NSRange(location:range[0],length:range[1]), complete:read.imageSafe,
         writableWithoutEnabled:condition == nil && kind != "replace" && before.exact.enabled == nil && Self.writableWithoutEnabled(focus),
-        document:LiveEditDocument.read(focus,window:t.window,operation:kind), namedReplacement:kind == "replace",binding:binding,same:Self.identical),
+        document:LiveEditDocument.read(focus,window:t.window,operation:kind), namedReplacement:kind == "replace",
+        binding:binding,focusFromButtonFor:namedHandoff ? kind : nil,same:Self.identical),
       same(scene.nodes.first(where: { $0.focused })?.handle,responder),
       CFEqual(scene.field.handle, focus), ownsEditor(scene,window:t,exempt:exempt),
       focusUnchanged(focus,before), focusUnchanged(responder,initial), same(focusedElement(t),responder),
@@ -2156,7 +2162,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             || resultClick != nil || resultQuery != nil,holds:{
             if let pin = resultQuery { return self.queryHolds(pin,in:t) }
             if conditionalDraft {
-              guard let edit = self.nativeEdit, edit.view == view, edit.scene.field.focused else { return false }
+              guard let edit = self.nativeEdit, edit.view == view,
+                edit.scene.field.focused || (edit.scene.awaitsDraftFocus && edit.scene.binding?.state.canFocus(from:edit.kind) == true)
+              else { return false }
               return self.ownsEditor(edit.scene,window:t,exempt:edit.exempt)
             }
             if let pin = resultClick { return self.resultHolds(pin,in:t) }
@@ -3134,8 +3142,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       enabled:button.enabledRead, title:button.titleRead, description:button.descriptionRead)
     let old = Self.liveRead(button.handle)
     guard old.readable, !old.secure, !Policy.protectedRole(old.rawRole,old.subrole),
-      Self.exactHolds(expected,old.exact), let responder = focusedElement(t),
-      let current = LiveFocusedEdit.snapshot(field) else { return nil }
+      Self.exactHolds(expected,old.exact), let responder = focusedElement(t) else { return nil }
+    let current: (state:ApexDriver.State,focused:Bool)
+    if let binding = prior.binding {
+      guard prior.awaitsDraftFocus, let read = LiveFocusedEdit.transfer(field,binding:binding) else { return nil }
+      current = read
+    } else {
+      guard let read = LiveFocusedEdit.snapshot(field) else { return nil }
+      current = read
+    }
     return .init(responder:CFEqual(responder,field) ? .field : CFEqual(responder,button.handle) ? .original : .other,
       focused:current.focused,state:current.state)
   }
@@ -3173,6 +3188,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           edit.scene.matches(prior,same:Self.identical),
           let button = prior.nodes.first(where:{ $0.focused }), button.role == "AXButton",
           button.enabledRead == true, !CFEqual(button.handle,field) else { throw Refusal("field_changed") }
+        if let binding = prior.binding {
+          try ax.withDeadline(0.10) {
+            try LiveFocusTransfer.authorizeDraft(check:check,route:{
+              guard prior.awaitsDraftFocus, binding.state.canFocus(from:edit.kind),
+                binding.beforeFocus(field:field,tree:prior.tree),
+                let read = LiveFocusedEdit.transfer(field,binding:binding), !read.focused else { return false }
+              return read.state.selection == prior.selection && read.state.value.utf16.elementsEqual(value)
+            },original:{
+              LiveFocusTransfer.originalButton(button.handle,window:t.window,root:root)
+            })
+          }
+        }
         try check()
         try preparing(true)
         guard AXUIElementSetAttributeValue(field,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success

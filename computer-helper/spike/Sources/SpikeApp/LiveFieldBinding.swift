@@ -10,6 +10,12 @@ enum LiveFieldState: String {
   case draft = "replace_draft"
   case searchVisible = "replace_with_search"
 
+  var supportsFocusTransfer: Bool { self == .draft || self == .empty }
+
+  func canFocus(from kind: String?) -> Bool {
+    supportsFocusTransfer && kind == rawValue
+  }
+
   func permits(value: String, selection: NSRange) -> Bool {
     guard selection.length == 0, LiveFocusedEdit.validSelection(selection,in:value) else { return false }
     switch self {
@@ -79,6 +85,16 @@ struct LiveFieldBinding: Equatable {
   }
 
   func holds(field: AXUIElement, tree: LiveEditScene<AXUIElement>.Tree) -> Bool {
+    matchesRoute(field:field,tree:tree,focused:true)
+  }
+
+  /// Only for the original button-to-editor handoff. All selection,
+  /// input and final effect checks still require a focused field.
+  func beforeFocus(field: AXUIElement, tree: LiveEditScene<AXUIElement>.Tree) -> Bool {
+    state.supportsFocusTransfer && matchesRoute(field:field,tree:tree,focused:false)
+  }
+
+  private func matchesRoute(field: AXUIElement, tree: LiveEditScene<AXUIElement>.Tree, focused: Bool) -> Bool {
     var marked: CFTypeRef?
     switch AXUIElementCopyAttributeValue(field,"AXMarkedTextRange" as CFString,&marked) {
     case .noValue,.attributeUnsupported: break
@@ -92,7 +108,7 @@ struct LiveFieldBinding: Equatable {
     }
     guard let page = tree.first(where: { $0.role == "AXWebArea" })?.handle,
       (attr(page,"AXLoaded") as? Bool) == true, (attr(page,kAXURLAttribute) as? URL)?.absoluteString == "app://deck/",
-      (attr(field,kAXFocusedAttribute) as? Bool) == true else { return false }
+      (attr(field,kAXFocusedAttribute) as? Bool) == focused else { return false }
     // A reused field and a still-live old document are insufficient.
     // Rewalk the field's current AX ancestors before the batched read.
     let owner = pid(field)

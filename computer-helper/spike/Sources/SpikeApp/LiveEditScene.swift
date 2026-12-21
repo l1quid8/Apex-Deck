@@ -10,6 +10,31 @@ enum LiveFocusTransfer {
     let state: ApexDriver.State
   }
 
+  /// Finish the slow recipient reads before confirming the original
+  /// responder. A focus change during that work revokes the transfer.
+  static func authorizeDraft(check: () throws -> Void, route: () -> Bool, original: () -> Bool,
+    now: () -> Double = { ProcessInfo.processInfo.systemUptime }) throws {
+    let deadline = min(now()+0.10,Thread.current.threadDictionary["axDeadline"] as? Double ?? .infinity)
+    try check()
+    guard now() < deadline, route() else { throw Refusal("field_changed") }
+    try check()
+    guard now() < deadline, original() else { throw Refusal("field_focus_changed") }
+    try check()
+    guard now() < deadline else { throw Refusal("field_focus_changed") }
+  }
+
+  static func originalButton(_ button: AXUIElement, window: AXUIElement, root: AXUIElement) -> Bool {
+    let keys = [kAXFocusedWindowAttribute,kAXFocusedUIElementAttribute]
+    var result: CFArray?
+    guard let end = Thread.current.threadDictionary["axDeadline"] as? Double else { return false }
+    let remaining = end - ProcessInfo.processInfo.systemUptime
+    guard remaining >= 0.001, AXUIElementSetMessagingTimeout(root,Float(min(0.10,remaining))) == .success,
+      AXUIElementCopyMultipleAttributeValues(root,keys as CFArray,[],&result) == .success,
+      let nodes = result as? [AnyObject], nodes.count == 2, CFEqual(nodes[0],window), CFEqual(nodes[1],button)
+    else { return false }
+    return true
+  }
+
   static func wait(value: [UInt16], selection: NSRange, until: Double? = nil,
     allowEndOnLanding: Bool = false, read: () -> Sample?,
     check: () throws -> Void, now: () -> Double = { ProcessInfo.processInfo.systemUptime },
@@ -58,6 +83,15 @@ enum LiveFocusedEdit {
 
   static func snapshot(_ field: AXUIElement, proveSelection: Bool = false, binding: LiveFieldBinding? = nil)
     -> (state:ApexDriver.State,focused:Bool)? {
+    guard let items = batch(field,proveSelection:proveSelection,binding:binding) else { return nil }
+    if let binding {
+      return boundField(items,binding:binding,proveSelection:proveSelection).map { ($0,true) }
+    }
+    if proveSelection { return boundSelection(items).map { ($0,true) } }
+    return decode(items)
+  }
+
+  private static func batch(_ field: AXUIElement, proveSelection: Bool, binding: LiveFieldBinding?) -> [AnyObject]? {
     var result: CFArray?
     var names = [kAXValueAttribute,kAXSelectedTextRangeAttribute,kAXFocusedAttribute]
     if proveSelection { names += [kAXSelectedTextAttribute,kAXSelectedTextRangesAttribute] }
@@ -74,11 +108,20 @@ enum LiveFocusedEdit {
     guard AXUIElementCopyMultipleAttributeValues(field,names as CFArray,[],&result) == .success,
       deadline.map({ ProcessInfo.processInfo.systemUptime < $0 }) ?? true,
       let items = result as? [AnyObject] else { return nil }
-    if let binding {
-      return boundField(items,binding:binding,proveSelection:proveSelection).map { ($0,true) }
-    }
-    if proveSelection { return boundSelection(items).map { ($0,true) } }
-    return decode(items)
+    return items
+  }
+
+  static func transfer(_ field: AXUIElement, binding: LiveFieldBinding) -> (state:ApexDriver.State,focused:Bool)? {
+    guard let items = batch(field,proveSelection:false,binding:binding) else { return nil }
+    return transferState(items,binding:binding)
+  }
+
+  static func transferState(_ items: [AnyObject], binding: LiveFieldBinding) -> (state:ApexDriver.State,focused:Bool)? {
+    guard items.count == 5, binding.state.supportsFocusTransfer,
+      binding.matches(items[3] as? String), CFGetTypeID(items[4]) == CFBooleanGetTypeID(),
+      (items[4] as? Bool) == true, let read = decode(Array(items.prefix(3))),
+      binding.state.permits(value:read.state.value,selection:read.state.selection) else { return nil }
+    return read
   }
 
   // All attributes come from a single AX call. No identifier
@@ -292,6 +335,7 @@ struct LiveEditScene<H> {
   let field: LiveNode<H>
   let document: [UInt8]?
   let binding: LiveFieldBinding?
+  var awaitsDraftFocus: Bool { binding != nil && !field.focused }
   let searchPeer: LiveSearchPeer<H>?
 
   // The helper keeps the complete tree and checks both fields. The
@@ -327,7 +371,7 @@ struct LiveEditScene<H> {
   init?(window: H, id: CGWindowID, frame: CGRect, title: String, epoch: UInt64, tree: Tree,
     nodes: [LiveNode<H>], selection: NSRange, complete: Bool, writableWithoutEnabled: Bool = false,
     document: [UInt8]? = nil, namedReplacement: Bool = false, binding: LiveFieldBinding? = nil,
-    same: (H,H) -> Bool = { _,_ in false }) {
+    focusFromButtonFor: String? = nil, same: (H,H) -> Bool = { _,_ in false }) {
     let failures = tree.filter { $0.attributes.values.contains(.absent(AXError.failure.rawValue)) }
     if !failures.isEmpty || document != nil {
       guard document != nil, writableWithoutEnabled, failures.count == 1, failures.first?.role == "AXTextArea",
@@ -348,7 +392,8 @@ struct LiveEditScene<H> {
       let value = field.value, LiveFocusedEdit.validSelection(selection,in:value)
     else { return nil }
     if let binding {
-      guard field.focused, field.enabledRead == true, !namedReplacement, document == nil,
+      guard field.focused || binding.state.canFocus(from:focusFromButtonFor),
+        field.enabledRead == true, !namedReplacement, document == nil,
         !field.label.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
         binding.state.permits(value:value,selection:selection) else { return nil }
     }
@@ -360,7 +405,12 @@ struct LiveEditScene<H> {
     if !field.focused {
       // Only an explicit replacement may request focus. The original
       // responder must also have a stable identity in this exact window.
-      guard namedReplacement, document == nil, field.enabledRead == true,
+      if let binding {
+        let named = tree.filter { binding.matches($0.attributes.identifier) }
+        guard named.count == 1, let destination = named.first, same(destination.handle,field.handle),
+          field.role == "AXTextArea", tree.filter({ $0.role == "AXWebArea" }).count == 1 else { return nil }
+      }
+      guard namedReplacement || binding != nil, document == nil, field.enabledRead == true,
         !field.label.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
         let owner = nodes.first(where: { $0.focused }), owner.role == "AXButton",
         owner.enabledRead == true, let bounds = owner.frame, !bounds.isEmpty,
