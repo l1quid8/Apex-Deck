@@ -1388,7 +1388,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             let source = super::session::WebSource::requested(&request.text);
             match direct::parse(request) {
                 Ok(Some(operation)) if !acted && local_goal.is_none()
-                    && (!source || matches!(operation,direct::Operation::OpenLink(_,Some(_)))) => {
+                    && (!source || matches!(operation,direct::Operation::OpenLink(_,Some(_)) | direct::Operation::Address(..))) => {
                     return direct::execute(run,gen,rev,level,operation).await;
                 }
                 Ok(None) if source && result_position.is_none() && !scoped_search =>

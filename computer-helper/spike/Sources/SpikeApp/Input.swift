@@ -784,9 +784,9 @@ final class Input {
   }
 
   #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
-  /// An already focused document must stay in front on its own. Neither
+  /// The already focused recipient must stay in front on its own. Neither
   /// prepare() nor a global key may restore focus or replace a failed pair.
-  func documentReturn(target: WindowTarget, id: String, verify: () throws -> Void,
+  func focusedReturn(target: WindowTarget, id: String, verify: () throws -> Void,
     recipient: () -> Bool, commit: () throws -> Void) throws {
     #if APEX_DRIVER_PRACTICE
     throw Refusal("not_allowed")

@@ -1741,6 +1741,78 @@ final class LiveSessionTests: XCTestCase {
       other:["action":"select","name":"Cafe\u{301}.pdf"],kind:"item")
   }
 
+  func testBlankAddressRequiresSeparateVerifiedStageThenTheSameDestination() {
+    let stage = ["phase":"stage","address":"https://example.org/","browser":"Brave","source":"blank"]
+    var load = stage
+    load["phase"] = "load"
+    for fault in ["absent","unverified","uncertain","failed","lost","stream","intervening","intent","browser",
+      "address","swapped","declined","changed","human","cross","draft","replay","repeat","ok"] {
+      setUp()
+      backend.repaint?(1,1)
+      call("driver/fence",["open":false,"planning_generation":1,"intent_revision":1])
+      call("driver/target")
+      backend.exactField = "e2"
+      func read(_ view: Int, _ op: [String:String], from: Int? = nil) -> [String:Any] {
+        var params: [String:Any] = ["view":view,"detail":"ax","planning_generation":1,"native_action":"tab","tab":op]
+        if let from { params["native_from"] = from }
+        return result(call("driver/observe",params))
+      }
+      if fault != "absent" {
+        for info in [read(1,stage),read(2,stage,from:1)] {
+          guard info["confirmed_phase"] as? String == "stage" else { XCTFail("Missing stage"); return }
+          XCTAssertEqual(info["confirmed_source"] as? String,"blank")
+          XCTAssertEqual(Set(info.keys),["native_kind","native_ref","view","confirmed_phase","confirmed_source"])
+        }
+        call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+        if fault == "unverified" { backend.result = nil }
+        if fault == "failed" { backend.result = false }
+        approve(action1)
+        let receipt = act(["verb":"tab","operation":stage,"view":2],view:2)
+        XCTAssertEqual(backend.delivered.count,1,fault)
+        backend.result = true
+        XCTAssertEqual(receipt["detail"] as? String == "address_staged",!["unverified","failed"].contains(fault))
+      }
+      let edits = backend.delivered.count
+      if fault == "lost" { backend.captureContinuity = nil }
+      if fault == "stream" { backend.captureFrame = .init(stream:UUID(),generation:1,revision:1,continuity:9) }
+      if fault == "intervening" { _ = call("driver/observe",["view":3,"detail":"ax","planning_generation":1]) }
+      var next = load
+      if fault == "address" { next["address"] = "https://different.org/" }
+      if fault == "browser" { next["browser"] = "Safari" }
+      let draft = read(4,next)
+      if ["absent","unverified","failed","lost","stream","intervening","address","browser"].contains(fault) {
+        XCTAssertTrue(draft.isEmpty,fault)
+        continue
+      }
+      guard draft["confirmed_phase"] as? String == "load" else { XCTFail("Missing load \(fault)"); continue }
+      let view = fault == "draft" ? 4 : 5
+      if view == 5 {
+        let fresh = read(5,fault == "swapped" ? stage : next,from:4)
+        if fault == "swapped" { XCTAssertTrue(fresh.isEmpty); continue }
+        XCTAssertEqual(fresh["confirmed_phase"] as? String,"load")
+      }
+      let intent = fault == "intent" ? 2 : 1
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":intent])
+      if fault == "human" { backend.beforeEffect = { [unowned self] in
+        self.live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:500,y:500)))
+      }}
+      if fault == "changed" { backend.revalidateError = Refusal("changed") }
+      if fault == "uncertain" { backend.result = nil }
+      let id = fault == "replay" ? action1 : action2
+      if fault != "declined" { approve(id) }
+      let proposal: [String:Any] = ["verb":"tab","operation":fault == "cross" ? stage : next,"view":view]
+      let receipt = act(proposal,intent:intent,view:view,id:id)
+      XCTAssertEqual(receipt["detail"] as? String == "address_loaded",["ok","repeat"].contains(fault),fault)
+      if ["repeat","uncertain","declined"].contains(fault) {
+        call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+        let again = String(repeating:"8",count:32)
+        approve(again)
+        _ = act(proposal,view:view,id:again)
+      }
+      XCTAssertEqual(backend.delivered.count,edits + (["ok","repeat","uncertain"].contains(fault) ? 1 : 0),fault)
+    }
+  }
+
   func testTabRequestBindsBothObservationsThroughApprovalAndNeverChangesIntoAClick() {
     checkDocumentAct(["title":"News"],other:["title":"Other"],kind:"tab")
   }

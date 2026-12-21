@@ -3,7 +3,7 @@ import AppKit
 import SpikeCore
 
 enum LiveWebSource: String, Equatable {
-  case results
+  case results, blank
 }
 
 /// Pin the native container and its ordered child handles. The last

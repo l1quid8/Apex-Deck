@@ -1683,15 +1683,121 @@ mod live {
             "Open Brave and search for news with results visible",
             "Search for “news” on the results page and press Enter",
             "From results, open Mail and type “go”",
+            "Go to example.org in Brave, if the current tab is blank",
+            "Open Brave and go to example.org, unless the tab is empty",
+            "Open example.org in Chrome and only if this is a blank tab",
+            "Go to example.org in Brave, with the current tab blank",
+            "Launch Safari, when a tab is empty",
+            "Open example.org in Brave, provided the tab is still blank",
         ] {
+            assert!(super::super::session::WebSource::requested(text),"{text}");
             let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,Arc::new(default_reply),with_vision(true)).await;
             r.autopilot.store(true,Ordering::SeqCst);
             goal(&mut r.app,text).await;
             r.app.goal_over().await;
-            for op in ["driver/act","driver/observe","driver/navigate","driver/resolve_app"] {
+            for op in ["driver/act","driver/observe","driver/navigate","driver/resolve_app","driver/cue"] {
                 assert_eq!(r.count(op),0,"{text} {op}");
             }
             assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blank_tab_needs_the_requested_browser_and_two_bound_address_actions() {
+        for mode in ["ok","manual","alias","empty","scheme","decline","no_browser","other_browser","missing","changed",
+            "phase","extra","swap","failed","unknown","second","bad_submit","lost","compound","path","creds","condition"] {
+            let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+            let panel = panel_helper("matched");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" { return panel(m,p); }
+                if m == "driver/observe" && p["native_action"] == "tab" {
+                    let mut read = json!({"native_kind":"tab","view":p["view"],"native_ref":"e3",
+                        "confirmed_source":"blank","confirmed_phase":p["tab"]["phase"]});
+                    match mode {
+                        "missing" => { read.as_object_mut().unwrap().remove("confirmed_source"); }
+                        "changed" if p["view"]==2 => read["confirmed_source"]=json!("results"),
+                        "phase" => read["confirmed_phase"]=json!("load"),
+                        "extra" => read["title"]=json!("ignored"),
+                        "swap" if p["view"]==2 => read["native_ref"]=json!("e4"),
+                        "second" if p["view"]==4 => read["confirmed_phase"]=json!("stage"),
+                        _=>{}
+                    }
+                    return Some(read);
+                }
+                let mut reply = default_reply(m,p)?;
+                if m == "driver/target" && mode != "no_browser" {
+                    reply["bundle_id"]=json!(if mode=="other_browser" {"com.apple.Safari"} else {"com.brave.Browser"});
+                }
+                if m == "driver/act" {
+                    let first = p["binding"]["view"]==2;
+                    reply["detail"]=json!(if first {"address_staged"} else {"address_loaded"});
+                    if first && mode=="unknown" || !first && mode=="bad_submit" { reply["detail"]=json!("changed"); }
+                    if first && mode=="failed" || !first && mode=="lost" { reply["status"]=json!("not_checked"); }
+                }
+                Some(reply)
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(!matches!(mode,"manual"|"decline"),Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            if matches!(mode,"manual"|"decline") {
+                r.app.send("island_rects",json!({"rects":bar})).await;
+                assert_eq!(r.app.next().await["state"],"ready");
+            }
+            goal(&mut r.app,match mode {
+                "alias" => "From a blank tab, open YouTube in Brave.",
+                "empty" => "In an empty tab, open https://example.org/ in Brave.",
+                "scheme" => "On an empty tab, open https://youtube in Brave.",
+                "path" => "From a blank tab, open example.org/private in Brave.",
+                "creds" => "From a blank tab, open user@example.org in Brave.",
+                "condition" => "From a blank tab with a message open, open example.org in Brave.",
+                "compound" => "From a blank tab, open example.org in Brave and search for lavender.",
+                _ => "From a blank tab, open example.org in Brave.",
+            }).await;
+            if matches!(mode,"manual"|"decline") {
+                let first = approve(&mut r).await;
+                let progress = r.app.event("progress").await;
+                assert_eq!(progress["panel_id"],first["action_id"]);
+                r.app.send("island_rects",json!({"rects":bar,"panel_id":first["action_id"]})).await;
+                let second = r.app.until(is_confirm).await.pop().unwrap();
+                assert_ne!(first["action_id"],second["action_id"]);
+                for cue in [&first,&second] { assert!(cue["message"].to_string().contains("https://example.org/")); }
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":second["action_id"],"approved":mode=="manual"}}));
+                if mode=="manual" {
+                    let progress = r.app.event("progress").await;
+                    assert_eq!(progress["panel_id"],second["action_id"]);
+                    r.app.send("island_rects",json!({"rects":bar,"panel_id":second["action_id"]})).await;
+                }
+            }
+            let done = r.app.goal_over().await;
+            let success = matches!(mode,"ok"|"manual"|"alias"|"empty");
+            let expected = if success || matches!(mode,"lost"|"bad_submit") {2}
+                else if matches!(mode,"failed"|"unknown"|"second"|"decline") {1} else {0};
+            assert_eq!(r.count("driver/act"),expected,"{mode}: {}",last_text(&done));
+            assert_eq!(last_text(&done)=="Opened the requested site in the same tab",success,"{mode}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            assert_eq!(r.count("driver/navigate"),0,"{mode}");
+            let url = if mode=="alias" {"https://youtube.com/"} else {"https://example.org/"};
+            {
+                let log = r.log.lock().unwrap();
+                for (m,p) in log.iter() {
+                    if m=="driver/observe" || m=="driver/act" {
+                        let view = if m=="driver/observe" { &p["view"] } else { &p["binding"]["view"] };
+                        let op = json!({"browser":"Brave","address":url,"source":"blank",
+                            "phase":if view.as_u64().unwrap()<=2 {"stage"} else {"load"}});
+                        if m=="driver/observe" {
+                            assert_eq!(p["detail"],"ax");
+                            assert_eq!(p["tab"],op);
+                        } else {
+                            assert_eq!(p["proposal"],json!({"verb":"tab","view":view,"operation":op}));
+                            assert!(p.get("arm").is_none() && p.get("value").is_none());
+                        }
+                    }
+                }
+            }
+            r.app.send("continue",json!({})).await;
+            r.app.until(|v|v["phase"]=="ready").await;
+            assert_eq!(r.count("driver/act"),expected,"{mode} retried");
         }
     }
 

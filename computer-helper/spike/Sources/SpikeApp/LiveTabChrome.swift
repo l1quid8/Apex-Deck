@@ -28,6 +28,12 @@ struct LiveTabChrome {
       && !prior.isEmpty && !current.isInfinite && current.width.isFinite
   }
 
+  func loadedSameTab(_ other: Self) -> Bool {
+    same(group,other.group) && frame == other.frame && metrics == other.metrics
+      && same(surface,other.surface) && windows.matches(other.windows,afterPress:true)
+      && strip.loadedSameTab(other.strip)
+  }
+
   func addedOne(_ other: Self) -> Bool {
     same(group,other.group) && Self.grew(frame,to:other.frame) && metrics == other.metrics
       && windows.matches(other.windows,afterPress:true) && strip.openedOne(other.strip)
@@ -151,6 +157,17 @@ struct LiveTabChrome {
       }
     }
     return hit
+  }
+
+  func selectedReady(owner: pid_t, window: AXUIElement) -> Bool {
+    guard strip.selected == strip.target, button.selected,
+      let state = LiveTabWindows.capture(app:AXUIElementCreateApplication(owner),main:window,owner:owner,
+        strip:frame,allowHelp:false), windows.matches(state,afterPress:false),
+      rect(group) == frame, let fresh = Self.button(button.handle,group:group,owner:owner,window:window,bounds:frame),
+      fresh.selected, fresh.frame == button.frame, fresh.label.utf16.elementsEqual(button.label.utf16)
+    else { return false }
+    return LiveInventoryCount.recheck(strip.buttons.count,owner:group,attribute:kAXChildrenAttribute,
+      original:strip.buttons.map(\.handle),ordered:true)
   }
 
   /// Never click a point or substitute the strip or any ancestor. The

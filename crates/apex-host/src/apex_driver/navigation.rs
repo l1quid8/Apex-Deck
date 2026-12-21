@@ -64,6 +64,27 @@ fn follow_up(original: &str, at: usize) -> Option<String> {
     (!after.is_empty()).then(|| after.to_string())
 }
 
+/// An explicit precondition on an existing tab never authorizes a
+/// browser launch. Keep this route separate from the open-URL handoff.
+pub(super) fn blank_destination(command: &str) -> Option<Navigation> {
+    let (clause, action) = command.trim().split_once(',')?;
+    let words: Vec<_> = clause.split_whitespace().collect();
+    let words = words.strip_prefix(&["please"]).unwrap_or(&words);
+    if !matches!(words, ["from" | "in" | "on","a" | "an" | "the","blank" | "empty","tab"]) { return None; }
+    let action = action.trim().strip_suffix('.').unwrap_or(action.trim());
+    let (site, browser) = site_after_verb(action)?.rsplit_once(" in ")?;
+    let browser = BROWSERS.iter().find(|(name,_)| *name == browser)?.1;
+    // Stage a canonical HTTPS web root only. No path, arguments,
+    // credentials or follow-up may disappear during URL normalization.
+    let host = site.strip_prefix("https://").unwrap_or(site);
+    let host = host.strip_suffix('/').unwrap_or(host);
+    if host.contains(['/', '?', '#', '@', ':']) || host.ends_with('.')
+        || !host.contains('.') && host != site { return None; }
+    let url = address(host)?;
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() { return None; }
+    Some(Navigation { browser, url, rest:None })
+}
+
 /// None means an ordinary goal. Never fall through to the model for a rejected destination.
 pub(super) fn parse(input: &str) -> Option<Result<Navigation, ()>> {
     let body = input.trim();

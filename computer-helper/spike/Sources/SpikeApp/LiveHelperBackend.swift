@@ -231,6 +231,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
   private var namedWindow: NamedWindow?
   private var nativeTab: TabView?
+  private var nativeAddress: LiveBlankTab?
+  private var stagedAddress: LiveBlankTab?
   private var nativeItem: ItemView?
   private typealias Player = LivePlayer<AXUIElement>
   private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect], pause: Bool, exposed: Bool)
@@ -380,6 +382,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     namedWindow = nil
     nativeEdit = nil
     nativeTab = nil
+    nativeAddress = nil
+    stagedAddress = nil
     nativeItem = nil
     documentMenu = nil
     nativePlayer = nil
@@ -776,6 +780,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     nativeResult = nil
     nativeQuery = nil
     nativeTab = nil
+    nativeAddress = nil
+    stagedAddress = nil
     nativeItem = nil
     webView = nil
     matchedTitle = nil
@@ -844,6 +850,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     nativeResult = nil
     nativeQuery = nil
     nativeTab = nil
+    nativeAddress = nil
+    stagedAddress = nil
     nativeItem = nil
     nativeEdit = nil
     documentMenu = nil
@@ -1539,6 +1547,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     else { throw Refusal("target_gone") }
     guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
     try revalidateEditor(view:view,window:t,exempt:exempt)
+    if var address = nativeAddress {
+      guard address.refreshed, address.view == view, address.checkedExempt == nil,
+        address.stamp.sameStream(as:captureFrame), address.epoch == latch.state().0,
+        !exempt.contains(where:{ $0.intersects(address.bar.frame) || $0.intersects(address.chrome.button.frame) })
+      else { throw Refusal("stale") }
+      address.checkedExempt = address.exempt + exempt
+      nativeAddress = address
+    }
     if var candidate = nativeItem {
       nativeItem = nil
       guard candidate.refreshed, candidate.view == view, !candidate.checked,
@@ -1655,6 +1671,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool? {
+    stagedAddress = nil
     let resultQuery = nativeQuery
     let resultClick = nativeResult
     let nativeSubmit = nativeSearch
@@ -1667,11 +1684,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let web = webView
     webView = nil
     matchedTitle = nil
-    if case .document(let operation) = act {
-      return try applyDocument(operation,view:view,id:id,checkDelivery:checkDelivery)
-    }
     if case .tab(let title) = act {
       return try switchTab(title,view:view,id:id,checkDelivery:checkDelivery)
+    }
+    nativeAddress = nil
+    if case .document(let operation) = act {
+      return try applyDocument(operation,view:view,id:id,checkDelivery:checkDelivery)
     }
     if case .item(let item) = act {
       return try applyItem(item,view:view,id:id,checkDelivery:checkDelivery)
@@ -2363,7 +2381,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               }
               if documentReturn {
                 guard delivery == .foreground, keys == "return" else { throw LiveNotDelivered(code:"bad_proposal") }
-                try input.documentReturn(target:t,id:id,verify:{
+                try input.focusedReturn(target:t,id:id,verify:{
                   try stillOpen()
                   try verifyStandalone()
                   guard let edit = self.nativeEdit, edit.kind == "newline", edit.view == view,
@@ -3492,6 +3510,8 @@ extension LiveHelperBackend {
     nativeSearch = nil
     nativePlayer = nil
     nativeTab = nil
+    nativeAddress = nil
+    stagedAddress = nil
     nativeItem = nil
     documentMenu = nil
     namedWindow = nil
@@ -3920,12 +3940,136 @@ extension LiveHelperBackend {
       epoch:state.0,chrome:chrome,focus:focus,idleField:idleField,document:document,link:link,stamp:stamp)
   }
 
+  private func addressView(_ op: LiveBlankAddress, in t: WindowTarget, view: UInt64,
+    refreshed: Bool, exempt: [CGRect]) -> LiveBlankTab? {
+    let epoch = latch.state()
+    guard !epoch.1, epoch.2, captureStarted, let stamp = captureFrame, ax.browser(t.app),
+      let snapshot = ax.withDeadline(0.65,{
+        LiveBlankTab.read(in:t,operation:op,view:view,epoch:epoch.0,stamp:stamp,refreshed:refreshed,exempt:exempt)
+      }), LiveNativePointer.strictPermit(snapshot.point,in:t,matching:snapshot.bar.field) != nil,
+      epoch == latch.state(), stamp.sameStream(as:captureFrame)
+    else { return nil }
+    return snapshot
+  }
+
+  private func observeAddress(_ op: LiveBlankAddress, in t: WindowTarget, view: UInt64, from: UInt64?,
+    prior: LiveBlankTab?, staged: LiveBlankTab?, exempt: [CGRect]) -> String? {
+    guard BrowserNavigation.verifiedBrowser(t.app) == op.browser,
+      let seen = addressView(op,in:t,view:view,refreshed:from != nil,exempt:exempt) else { return nil }
+    if let from {
+      guard let prior, prior.view == from, !prior.refreshed, prior.matches(seen) else { return nil }
+    } else if op.phase == .load {
+      // The load observation can only consume the readback that followed
+      // our own successful setter, never an independently typed URL.
+      guard let staged, staged.matches(seen) else { return nil }
+    }
+    nativeAddress = seen
+    observedWindowFrame = t.frame
+    return "e" + String(seen.chrome.strip.selected + 1)
+  }
+
+  private func applyAddress(_ op: LiveBlankAddress, view: UInt64, id: String,
+    checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    let prior = nativeAddress
+    nativeAddress = nil
+    stagedAddress = nil
+    guard let t = target, let approved = prior, let launch = t.launch, approved.refreshed,
+      approved.view == view, op == approved.operation, let exempt = approved.checkedExempt
+    else { throw LiveNotDelivered(code:"target_changed") }
+    let owner = t.app.processIdentifier
+    let attempt = LiveAddressAttempt()
+    func open() throws {
+      try checkDelivery(attempt.sent)
+      try latch.check(id,epoch:approved.epoch)
+      guard approved.stamp.sameStream(as:captureFrame) else { throw LiveNotDelivered(code:"frame_changed") }
+    }
+    func front() -> Bool {
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == owner && t.app.isActive
+        && !t.app.isTerminated && t.app.launchDate == launch
+    }
+    func gate() throws {
+      try Self.lastCheck(.foreground,stillOpen:open,targetInFront:front)
+      guard windowNumber(t.window) == t.windowID, rect(t.window) == t.frame,
+        same(element(AXUIElementCreateApplication(owner),kAXFocusedWindowAttribute),t.window)
+      else { throw Refusal("target_changed") }
+      try open()
+    }
+    func idle() -> Bool { Input.keyboardIdle(36) && Input.idlePointer() }
+    func verify() throws {
+      try gate()
+      guard idle(), BrowserNavigation.verifiedBrowser(t.app) == op.browser,
+        let next = addressView(op,in:t,view:view,refreshed:true,exempt:exempt),
+        approved.matches(next) else { throw Refusal("target_changed") }
+      try gate()
+    }
+    func recipient() -> Bool {
+      ax.withDeadline(0.2,{ approved.recipient(in:t) })
+    }
+    func commit() throws {
+      try open()
+      guard let permit = LiveNativePointer.strictPermit(approved.point,in:t,matching:approved.bar.field)
+      else { throw Refusal("target_changed") }
+      try attempt.commit {
+        try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:open,front:front,source:{
+          self.ax.withDeadline(0.10,{
+            approved.page.holds(op) && approved.chrome.selectedReady(owner:owner,window:t.window)
+              && approved.bar.holds(op,in:t)
+          })
+        },idle:idle)
+      }
+    }
+    do {
+      try ax.verify(t)
+      switch op.phase {
+      case .stage:
+        latch.beginAction(id)
+        defer { latch.endAction(id) }
+        try verify()
+        guard recipient() else { throw Refusal("target_changed") }
+        try commit()
+        // A setter timeout is ambiguous. Never retry it or synthesize
+        // keystrokes as a second route to the same field.
+        guard AXUIElementSetAttributeValue(approved.bar.field,kAXValueAttribute as CFString,
+          op.address as CFString) == .success else { throw Refusal("write_failed") }
+        try gate()
+        guard let next = op.load,
+          let after = addressView(next,in:t,view:view,refreshed:true,exempt:exempt),
+          approved.matches(after,staged:true) else { return nil }
+        try gate()
+        stagedAddress = after
+        return true
+      case .load:
+        // Authentication completes before verify, recipient and commit.
+        // The paired key-up is unconditional after the one targeted down.
+        let input = Input(ax:ax,latch:latch,fullAccess:false)
+        try input.focusedReturn(target:t,id:id,verify:verify,recipient:recipient,commit:commit)
+        guard attempt.sent else { throw Refusal("target_changed") }
+        typealias Load = (LiveWebView.Document,LiveTabChrome)
+        let loaded = try LiveOpenedTab.confirm(check:gate,read:{ () -> LiveOpenedTab.Sample<Load> in
+          guard let document = self.pageInfo(t,strictSurface:true).1 else { return .pending }
+          guard document.page.address.utf8.elementsEqual(op.address.utf8),
+            let chrome = self.ax.withDeadline(0.35,{
+              LiveTabChrome.read(goal:nil,owner:owner,window:t.window,area:document.area,metrics:op.browser == "Brave")
+            }), approved.chrome.loadedSameTab(chrome),
+            let after = self.pageInfo(t,strictSurface:true).1, document.matches(after) else { return .conflict }
+          return .loaded((document,chrome))
+        },same:{ $0.0.matches($1.0) && $0.1.sameInventory($1.1) })
+        try gate()
+        return loaded ? true : nil
+      }
+    } catch { throw Self.settled(error,sent:attempt.sent,acting:false) }
+  }
+
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? {
     let previous = nativeTab
+    let prior = nativeAddress
+    let staged = stagedAddress
     nativeResult = nil
     nativeQuery = nil
     nativeItem = nil
     nativeTab = nil
+    nativeAddress = nil
+    stagedAddress = nil
     nativeEdit = nil
     nativePlayer = nil
     documentMenu = nil
@@ -3939,6 +4083,9 @@ extension LiveHelperBackend {
     #if APEX_DRIVER_PRACTICE
     return nil
     #else
+    if let op = title.address, let t = target {
+      return observeAddress(op,in:t,view:view,from:from,prior:prior,staged:staged,exempt:exempt)
+    }
     guard let t = target, captureStarted, let browser = BrowserNavigation.verifiedBrowser(t.app),
       let next = tabView(title,view:view,refreshed:from != nil,browser:browser,in:t,exempt:exempt,afterPress:false)
     else { return nil }
@@ -4069,9 +4216,12 @@ extension LiveHelperBackend {
 
   private func switchTab(_ title: LiveTabTitle, view: UInt64, id: String,
     checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    if let op = title.address { return try applyAddress(op,view:view,id:id,checkDelivery:checkDelivery) }
     guard let t = target, let approved = nativeTab, approved.view == view,
       approved.title == title, approved.refreshed else { throw LiveNotDelivered(code:"target_changed") }
     nativeTab = nil
+    nativeAddress = nil
+    stagedAddress = nil
     if title.opensLink {
       return try openLink(approved,in:t,id:id,checkDelivery:checkDelivery)
     }
@@ -4258,6 +4408,8 @@ extension LiveHelperBackend {
     nativeEdit = nil
     nativeItem = nil
     nativeTab = nil
+    nativeAddress = nil
+    stagedAddress = nil
     documentMenu = nil
     nativePlayer = nil
     pageTracker.reset()

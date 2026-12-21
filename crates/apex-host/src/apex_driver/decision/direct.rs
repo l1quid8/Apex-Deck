@@ -7,10 +7,23 @@ use super::super::session::{DocumentMenu, GuardedEdit, InventoryCount as Count, 
 use apex_core::computer_live::is_element_ref;
 use serde_json::{json, Value};
 mod item;
+use super::super::navigation::{self, Navigation};
 use item::Action as ItemAction;
 
 pub(super) fn names_document(name: &str) -> bool {
     name.split_whitespace().any(item::text_leaf)
+}
+
+#[derive(Clone,Copy,Eq,PartialEq)]
+pub(super) enum AddressPhase { Stage, Load }
+
+impl AddressPhase {
+    fn name(self) -> &'static str {
+        match self { Self::Stage => "stage", Self::Load => "load" }
+    }
+    fn evidence(self) -> &'static str {
+        match self { Self::Stage => "address_staged", Self::Load => "address_loaded" }
+    }
 }
 
 pub(super) enum Operation<'a> {
@@ -24,6 +37,7 @@ pub(super) enum Operation<'a> {
     Save,
     Tab(&'a str, Option<u8>),
     OpenLink(&'a str, Option<WebSource>),
+    Address(Navigation,AddressPhase),
     Item(ItemAction, &'a str),
     OpenDocument { name: &'a str, application: &'a str },
 }
@@ -36,8 +50,16 @@ impl Operation<'_> {
         }
     }
 
-    fn source(&self) -> Option<WebSource> {
-        match self { Self::OpenLink(_,source) => *source, _ => None }
+    fn source(&self) -> Option<&'static str> {
+        match self {
+            Self::OpenLink(_,source) => source.map(WebSource::name),
+            Self::Address(..) => Some("blank"),
+            _ => None,
+        }
+    }
+
+    fn phase(&self) -> Option<AddressPhase> {
+        match self { Self::Address(_,phase) => Some(*phase), _ => None }
     }
 
     fn wire(&self) -> Value {
@@ -61,12 +83,13 @@ impl Operation<'_> {
             Self::Undo => json!({"kind":"undo"}),
             Self::Save => json!({"kind":"save"}),
             Self::Tab(title,_) => json!({"title":title}),
+            Self::Address(nav,phase) => json!({"browser":nav.browser,"address":nav.url.as_str(),"phase":phase.name()}),
             Self::OpenLink(title,_) => json!({"title":title,"disposition":"new_active"}),
             Self::Item(action,name) => json!({"action":action.wire(),"name":name}),
             Self::OpenDocument { name, application } =>
                 json!({"action":"open_document","name":name,"application":application}),
         };
-        if let Some(source) = self.source() { op["source"] = json!(source.name()); }
+        if let Some(source) = self.source() { op["source"] = json!(source); }
         if let Some(n) = self.count() {
             let key = if matches!(self, Self::Tab(..)) { "tab_count" } else { "window_count" };
             op[key] = json!(n);
@@ -101,6 +124,10 @@ impl Operation<'_> {
             Self::Save => "Save the focused document at its current location?".into(),
             Self::Tab(title,None) => format!("Switch to the existing tab “{title}”?"),
             Self::Tab(title,Some(n)) => format!("Switch to “{title}” if this window has exactly {n} tabs?"),
+            Self::Address(nav,AddressPhase::Stage) =>
+                format!("Enter {} in the blank {} tab’s address bar without opening it yet?",nav.url,nav.browser),
+            Self::Address(nav,AddressPhase::Load) =>
+                format!("Open {} in that same {} tab?",nav.url,nav.browser),
             Self::OpenLink(title,None) => format!("Open “{title}” in a new tab and switch to it?"),
             Self::OpenLink(title,Some(WebSource::Results)) =>
                 format!("Open “{title}” from the results in a new tab and switch to it?"),
@@ -159,6 +186,11 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         return Ok(Some(Operation::Guarded(edit)));
     }
     let lower = goal.text.trim().to_ascii_lowercase();
+    if let Some(nav) = navigation::blank_destination(&lower) {
+        if goal.field.is_some() || goal.then.is_some() || !goal.handles.is_empty()
+            || !WebSource::requested(&goal.text) { return Err(()); }
+        return Ok(Some(Operation::Address(nav,AddressPhase::Load)));
+    }
     let (count, action) = Count::split(lower.strip_suffix('.').unwrap_or(&lower))?;
     let words: Vec<_> = action.split_whitespace().collect();
     if count.is_some() && (goal.field.is_some() || goal.then.is_some()) { return Err(()); }
@@ -270,8 +302,11 @@ fn reference<'a>(value: &'a Value, view: u64, kind: &str, locating: bool,
     op: &Operation<'_>) -> Option<(&'a str,bool)> {
     let count = op.count();
     let source = op.source();
-    if value.as_object()?.len() != 3 + usize::from(locating) + usize::from(count.is_some()) + usize::from(source.is_some())
-        || source.is_some_and(|s| value["confirmed_source"].as_str() != Some(s.name()))
+    let phase = op.phase();
+    if value.as_object()?.len() != 3 + usize::from(locating) + usize::from(count.is_some())
+        + usize::from(source.is_some()) + usize::from(phase.is_some())
+        || source.is_some_and(|s| value["confirmed_source"].as_str() != Some(s))
+        || phase.is_some_and(|p| value["confirmed_phase"].as_str() != Some(p.name()))
         || value["view"].as_u64()? != view || value["native_kind"] != kind
         || count.is_some_and(|n| value["confirmed_count"].as_u64() != Some(n.into())) {
         return None;
@@ -350,6 +385,14 @@ pub(super) async fn expose(run: &Run, gen: u64, rev: u64, level: Level,
 }
 
 pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>) -> Option<()> {
+    if let Operation::Address(nav,AddressPhase::Load) = &op {
+        let stream = run.rpc.frame().0;
+        perform(run,gen,rev,level,Operation::Address(nav.clone(),AddressPhase::Stage)).await?;
+        run.alive(gen)?;
+        if run.rpc.frame().0 != stream {
+            return run.end(gen,"warn","address_unverified","The window changed. I left the address unsubmitted");
+        }
+    }
     if let Operation::Append { name, windows, .. } = &op {
         // Only a verified handoff or an exact already-focused destination
         // may proceed. The append always starts a new observation pair.
@@ -364,7 +407,14 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         return run.end(gen,"warn","needs_supervised","This action needs supervised mode");
     }
     let opening = matches!(op, Operation::OpenLink(..));
-    let tab = opening || matches!(op, Operation::Tab(..));
+    let phase = op.phase();
+    let tab = opening || phase.is_some() || matches!(op, Operation::Tab(..));
+    if let Operation::Address(nav,_) = &op {
+        let bundle = run.core.lock().unwrap().target_bundle.clone();
+        if !bundle.as_deref().zip(navigation::bundle_id(nav.browser)).is_some_and(|(a,b)| a.eq_ignore_ascii_case(b)) {
+            return run.end(gen,"steer","address_unavailable","I need the requested browser in front with its blank tab selected");
+        }
+    }
     let item = matches!(op, Operation::Item(..) | Operation::OpenDocument { .. });
     let kind = if item { "item" } else if tab { "tab" } else { "document" };
     if item && run.core.lock().unwrap().target_bundle.as_deref() != Some("com.apple.finder") {
@@ -397,6 +447,9 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         if locating {
             return run.end(gen,"steer","document_unavailable","I couldn't identify one open document with that exact name");
         }
+        if phase.is_some() {
+            return run.end(gen,"steer","address_unavailable","I couldn't confirm the same blank tab and address bar");
+        }
         if opening {
             return run.end(gen,"steer","tab_unavailable","I couldn't confirm one visible link and its new-tab action");
         }
@@ -422,7 +475,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         if tab { return run.end(gen,"steer","tab_changed","The browser changed, so I stopped"); }
         return run.end(gen,"steer","document_changed","The document or selection changed, so I stopped");
     }
-    if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot, if locating { 2 } else { 1 }) {
+    if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot, if locating || phase == Some(AddressPhase::Stage) { 2 } else { 1 }) {
         return run.end(gen,"warn","budget_limit","That's my limit for this session");
     }
     let bound = Ready { view, operation, kind };
@@ -435,6 +488,8 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         Operation::Undo => "Requesting Undo",
         Operation::Save => "Requesting Save",
         Operation::Tab(..) => "Switching tabs",
+        Operation::Address(_,AddressPhase::Stage) => "Entering the address",
+        Operation::Address(_,AddressPhase::Load) => "Opening the address in the same tab",
         Operation::OpenLink(..) => "Opening the link in a new tab",
         Operation::Item(ItemAction::Select,_) => "Selecting the item",
         Operation::Item(ItemAction::OpenFolder,_) => "Opening the folder",
@@ -443,12 +498,23 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     };
     let receipt = confirm_and_act(run,gen,view,Dispatch::Direct(&bound),doing,&op.question(),None,None,false,current,None).await?;
     // A menu dispatch cannot prove the prior undo buffer or the bytes on disk.
-    let confirmed = !menu && receipt.status == ReceiptStatus::Verified && receipt.effects == 1 && receipt.detail == "changed";
+    let evidence = phase.map(AddressPhase::evidence).unwrap_or("changed");
+    let confirmed = !menu && receipt.status == ReceiptStatus::Verified && receipt.effects == 1 && receipt.detail == evidence;
     {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None; }
         core.settle_sent(false,confirmed,receipt.effects == 1 ||
             matches!(receipt.status,ReceiptStatus::Verified|ReceiptStatus::Uncertain));
+    }
+    if let Some(phase) = phase {
+        return match (phase,confirmed) {
+            (AddressPhase::Stage,true) => Some(()),
+            (AddressPhase::Stage,false) => run.end(gen,"warn","address_unverified",
+                "I couldn't verify the address bar. The address may still be there"),
+            (AddressPhase::Load,true) => run.end(gen,"status","address_loaded","Opened the requested site in the same tab"),
+            (AddressPhase::Load,false) => run.end(gen,"warn","address_unverified",
+                "I couldn't verify that the requested site loaded in this tab"),
+        };
     }
     if locating {
         return if confirmed {

@@ -295,6 +295,8 @@ final class LiveSession: @unchecked Sendable {
     var resumeIntent: UInt64? = nil
     var documentRead: LiveCapture.ReadStamp? = nil
     var searchEdit: SearchEdit? = nil
+    var addressStage: AddressStage? = nil
+    var addressStream: LiveCapture.ReadStamp? = nil
     var resultPosition: UInt64? = nil
 
     var rechecksNativeState: Bool {
@@ -337,6 +339,13 @@ final class LiveSession: @unchecked Sendable {
     let frame: LiveCapture.ReadStamp
   }
   private var pendingSearch: SearchEdit?
+  private struct AddressStage {
+    let edit: SearchEdit
+    let operation: LiveBlankAddress
+    let expires: TimeInterval
+    var valid: Bool { ProcessInfo.processInfo.systemUptime < expires }
+  }
+  private var pendingAddress: AddressStage?
   /// One immediately following draft can use this window. The helper also
   /// pins the file, app launch, field and window locally, including across
   /// the stream change caused by an explicitly approved raise.
@@ -532,6 +541,7 @@ final class LiveSession: @unchecked Sendable {
     retireCueLocked()
     bound = false; observedFrame = nil; fenceOpen = false; approvedAction = nil
     pendingSearch = nil
+    pendingAddress = nil
     documentWindow = nil
     nativeView = nil
     watchingPlan = nil
@@ -607,6 +617,21 @@ final class LiveSession: @unchecked Sendable {
     }
     let previous = nativeView
     let continuity = nativeKind == nil ? nil : backend.captureContinuity
+    let address = from == nil ? pendingAddress : previous?.addressStage
+    pendingAddress = nil
+    let stream = tab?.address == nil ? nil : backend.captureFrame
+    if let operation = tab?.address {
+      guard let stream, stream.continuity == continuity,
+        from == nil || previous?.addressStream?.sameStream(as:stream) == true,
+        !fenceOpen, approvedAction == nil, !takeoverLatched
+      else { lock.unlock(); return .fail("stale") }
+      if operation.phase == .load {
+        guard let address, address.valid, operation.follows(address.operation),
+          plan == address.edit.plan, plan == watchingPlan, address.edit.intent == fenceIntent,
+          (from != nil || latestView == address.edit.view), address.edit.frame.sameStream(as:stream)
+        else { lock.unlock(); return .fail("stale") }
+      }
+    }
     let search = from == nil ? pendingSearch : previous?.searchEdit
     pendingSearch = nil
     if nativeKind == "search_submit" {
@@ -687,7 +712,8 @@ final class LiveSession: @unchecked Sendable {
         else { return .fail("stale") }
         projection = ["native_kind":"tab","native_ref":ref,"view":view]
         edit = NativeView(view:view,plan:plan,kind:"tab",ref:ref,refreshed:from != nil,
-          capture:frame.generation,continuity:continuity,document:nil,tab:tab)
+          capture:frame.generation,continuity:continuity,document:nil,tab:tab,
+          addressStage:tab.address?.phase == .load ? address : nil,addressStream:stream)
       } else if let position = resultPosition {
         guard let plan, let continuity,
           let (ref,read) = try backend.observeResult(view:view,position:position,from:from,exempt:exempt),
@@ -732,6 +758,7 @@ final class LiveSession: @unchecked Sendable {
         result["confirmed_count"] = count
       }
       if edit?.kind == "result_query" { result["confirmed_source"] = LiveWebSource.results.rawValue }
+      if let phase = edit?.tab?.address?.phase { result["confirmed_phase"] = phase.rawValue }
       if let source = edit?.tab?.source {
         result["confirmed_source"] = source.rawValue
       }
@@ -755,6 +782,7 @@ final class LiveSession: @unchecked Sendable {
       }
       guard !stopping, !takeoverLatched, plan == nil || (plan == generation && plan == watchingPlan),
         nativeKind != "search_submit" || search?.frame.sameStream(as:backend.captureFrame) == true,
+        tab?.address == nil || stream?.sameStream(as:backend.captureFrame) == true,
         nativeKind != "newline" || frame == latestFrame else {
         lock.unlock(); return .fail("stale")
       }
@@ -801,6 +829,7 @@ final class LiveSession: @unchecked Sendable {
     // Any non-rect fence invalidates a prepared browser action.
     navigation = nil
     pendingSearch = nil
+    pendingAddress = nil
     if let intent { fenceIntent = intent }
     // A late listener must not capture keys for a discarded browser handoff,
     // a closed plan, or any cue queued before this fence.
@@ -949,6 +978,10 @@ final class LiveSession: @unchecked Sendable {
     guard !stopping, bound, navigation == nil else { lock.unlock(); return fail("refused", "not_allowed") }
     revealedIntent = nil
     pendingSearch = nil
+    pendingAddress = nil
+    let staged = nativeView?.addressStage
+    // A refused submission also spends the staged address.
+    nativeView?.addressStage = nil
     guard nativeView?.document == document, nativeView?.tab == tab, nativeView?.item == item,
       (nativeView?.moveOnly == true) == (reveal != nil)
     else { lock.unlock(); return fail("refused","bad_proposal") }
@@ -956,6 +989,8 @@ final class LiveSession: @unchecked Sendable {
       guard !arm, into == nil, edit.plan == generation, watchingPlan == generation,
         edit.view == view, edit.refreshed,
         edit.kind != "search_submit" || edit.searchEdit?.intent == binding.intentRevision,
+        edit.tab?.address?.phase != .load ||
+          (staged?.valid == true && staged?.edit.intent == binding.intentRevision),
         edit.resumeIntent == nil || edit.resumeIntent == binding.intentRevision,
         proposal.map({ edit.permits($0.verb,text:text) }) ??
           ((document != nil && edit.kind == "document") || (tab != nil && edit.kind == "tab")
@@ -1026,6 +1061,8 @@ final class LiveSession: @unchecked Sendable {
     let native = nativeView
     func continuous() -> Bool {
       guard let native else { return true }
+      if native.tab?.address != nil, native.addressStream?.sameStream(as:backend.captureFrame) != true { return false }
+      if native.tab?.address?.phase == .load, staged?.valid != true { return false }
       if native.kind == "newline", native.documentRead?.sameStream(as:backend.captureFrame) != true { return false }
       if native.kind == "search_submit", native.searchEdit?.frame.sameStream(as:backend.captureFrame) != true { return false }
       return backend.captureContinuity == native.continuity
@@ -1168,6 +1205,22 @@ final class LiveSession: @unchecked Sendable {
           // The Host ignores duplicate and out-of-order frame numbers.
           emit(["jsonrpc":"2.0","method":"driver/frame","params":["session":session,
             "generation":NSNumber(value:promoted.generation),"revision":NSNumber(value:promoted.revision)]])
+        }
+        if let operation = native?.tab?.address {
+          lock.lock()
+          defer { lock.unlock() }
+          guard !stopping, !takeoverLatched, fenceOpen, generation == pg, watchingPlan == pg,
+            latestView == view, editorIsland == islandRevision, fenceIntent == binding.intentRevision,
+            latestFrame.generation == decisionFrame.generation, let frame = backend.captureFrame,
+            native?.addressStream?.sameStream(as:frame) == true else {
+            return receipt(id,view,"uncertain",1,"not_checked")
+          }
+          if operation.phase == .stage {
+            pendingAddress = AddressStage(edit:SearchEdit(view:view,plan:pg,intent:binding.intentRevision,frame:frame),
+              operation:operation,expires:ProcessInfo.processInfo.systemUptime + 30)
+            return receipt(id,view,"verified",1,"address_staged")
+          }
+          return receipt(id,view,"verified",1,"address_loaded")
         }
         if case .replace = act, !arm, native == nil || native?.kind == "result_query" {
           lock.lock()

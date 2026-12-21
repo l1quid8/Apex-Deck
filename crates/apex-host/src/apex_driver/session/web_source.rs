@@ -12,6 +12,14 @@ impl WebSource {
         let (masked,_) = super::super::protocol::extract_literals(request);
         let lower = masked.to_ascii_lowercase();
         let words: Vec<_> = lower.split(|c:char| !c.is_alphanumeric()).filter(|s|!s.is_empty()).collect();
+        // Conditions can precede or follow the command. A tab named
+        // outside a literal plus a state predicate must not be discarded
+        // as a browser handoff's optional follow-up.
+        if words.contains(&"tab") && (words.iter().any(|w| super::Goal::condition_marker(w))
+            || words.iter().any(|w| matches!(*w,"blank" | "empty"))
+            || words.windows(2).any(|pair| matches!(pair,["tab","is" | "was" | "has"]))) {
+            return true;
+        }
         (0..words.len()).any(|i| {
             let [place,rest @ ..] = &words[i..] else { return false };
             if !matches!(*place, "from" | "on" | "in" | "with") { return false; }
@@ -23,7 +31,7 @@ impl WebSource {
                 return false;
             }
             let rest = match rest {
-                ["the" | "this" | "that" | "these" | "those" | "a" | "my",rest @ ..] => rest,
+                ["the" | "this" | "that" | "these" | "those" | "a" | "an" | "my",rest @ ..] => rest,
                 rest => rest,
             };
             let rest = rest.strip_prefix(&["search"]).unwrap_or(rest);
@@ -58,6 +66,9 @@ mod tests {
         let dictation = "Type focus on results";
         assert!(!WebSource::requested(dictation));
         assert_eq!(Goal::parse(dictation).unwrap().handles["v1"],"focus on results");
+        for text in ["Type “if the current tab is blank”.", "Search for “blank tab”", "Open Bravo in a new tab"] {
+            assert!(!WebSource::requested(text),"{text}");
+        }
         let request = "Search for “lavender on the results page”.";
         assert!(!WebSource::requested(request));
         let goal = Goal::parse(request).unwrap();

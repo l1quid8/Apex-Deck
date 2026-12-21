@@ -9,7 +9,15 @@ struct LiveTabTitle: Equatable {
   let opensLink: Bool
   private(set) var tabCount: Int?
   private(set) var source: LiveWebSource?
+  private(set) var address: LiveBlankAddress?
   init?(_ value: Any?) {
+    if let object = value as? [String:Any], let destination = LiveBlankAddress(object) {
+      units = []
+      opensLink = false
+      source = .blank
+      address = destination
+      return
+    }
     guard let object = value as? [String:Any], let text = object["title"] as? String,
       text.utf16.count <= 100, Self.valid(text) else { return nil }
     if object.count == 1 { opensLink = false }
@@ -20,7 +28,7 @@ struct LiveTabTitle: Equatable {
     } else {
       guard object["disposition"] as? String == "new_active" else { return nil }
       if let raw = object["source"] {
-        guard object.count == 3, let name = raw as? String, let condition = LiveWebSource(rawValue:name)
+        guard object.count == 3, let name = raw as? String, let condition = LiveWebSource(rawValue:name), condition == .results
         else { return nil }
         source = condition
       } else if object.count != 2 { return nil }
@@ -73,7 +81,7 @@ struct LiveTabStrip<Handle: Equatable> {
   /// A nil goal snapshots the selected tab. Such a snapshot cannot
   /// authorize switching to a tab by title, or vice versa.
   init?(goal: LiveTabTitle?, buttons: [Button], pageTitle: String, metrics: Bool) {
-    guard goal?.opensLink != true, ((goal == nil ? 1 : 2)...64).contains(buttons.count), LiveTabTitle.valid(pageTitle),
+    guard goal?.address == nil, goal?.opensLink != true, ((goal == nil ? 1 : 2)...64).contains(buttons.count), LiveTabTitle.valid(pageTitle),
       goal?.tabCount == nil || goal?.tabCount == buttons.count,
       buttons.indices.allSatisfy({ i in
         let box = buttons[i].frame
@@ -119,6 +127,17 @@ struct LiveTabStrip<Handle: Equatable> {
   func sameSource(_ next: Self) -> Bool {
     inventory && next.inventory && selected == next.selected && decorated == next.decorated && titles == next.titles
       && zip(buttons,next.buttons).allSatisfy { a,b in a.handle == b.handle && a.frame == b.frame }
+  }
+
+  /// Navigation may change the selected tab's title, never its handle,
+  /// the tab order, or any other tab. Check the URL independently.
+  func loadedSameTab(_ next: Self) -> Bool {
+    guard inventory, next.inventory, selected == next.selected, buttons.count == next.buttons.count
+    else { return false }
+    return buttons.indices.allSatisfy { i in
+      buttons[i].handle == next.buttons[i].handle && buttons[i].frame == next.buttons[i].frame
+        && (i == selected || titles[i] == next.titles[i])
+    }
   }
 
   /// Adding a tab reflows the strip. Remove exactly the newly selected
