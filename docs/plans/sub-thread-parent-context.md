@@ -65,6 +65,8 @@ pub struct SeedMessage {
 
 - Written for **every** new child, anchored or menu-created, so the per-turn pointer (§3.2) never has to read live meta. Children created before this ships have no seed and get no pointer block. API agents in them still have the manifest.
 - Lives in the child's room file and is written in the same atomic save as the child (`save_room_with_initial_meta`). There's no second write and no partial state.
+- **Round trip:** `Room::from_snapshot` rebuilds fields one by one (around `room.rs:717`). Add `sub_thread_seed` there and in the matching snapshot export. Otherwise it's silently dropped on reload.
+- **One value, two homes:** `ChatRoomMeta.branch_origin_seq` and `SubThreadSeed.branch_origin_seq` are both set from the single value resolved in §3.1 step 4, in the same `save_room_with_initial_meta` call. Neither is updated afterwards, so they can't drift. The meta copy serves lists and the UI; the seed copy serves the prompt.
 - No new `Speaker` variant. The seed isn't a transcript message, so `seq`, revert, retry, pins and citations are untouched.
 - **Picking the prompt:** if the reply has `reply_to_client_message_id`, use the human message with that `client_message_id`. Otherwise use the nearest earlier human message. If there's none, `prompt = None`.
 - Bounds: 4,000 chars per message, cut at a char boundary with `truncated = true`.
@@ -107,7 +109,7 @@ Build the block once from `SubThreadSeed` (`Room::sub_thread_preface()`) and add
 **Do not** add it at the compaction call site (`room.rs` around `:1079`). The summarizer must not see the block, or it would be summarized into the summary and then prepended again, growing with every compact. Because it's added at render time and never summarized, it survives `/compact` for free.
 
 ```text
-[Sub-thread of "Auth refactor" (room 7f3c…) · started from reply seq:42]
+[Sub-thread started from "Auth refactor" (room 7f3c…) · reply seq:42]
 <quoted-from-parent untrusted="true">
 User: Should we key replay checks on origin_seq or seq?
 Opussy: Yes, switch to origin_seq. seq shifts on revert.
@@ -117,7 +119,9 @@ For more parent context: "$APEX_DECK_BIN" thread parent --help
 
 - This one path covers API agents, Claude Code, Codex and custom CLI agents, because they all build their prompt from these rendered turns (`apex-adapters/src/cli.rs` around `:1175`). No per-adapter hint plumbing is needed.
 - **The block must be byte-stable for the life of the child.** Resumed CLI sessions only continue when the new view begins with the previous one exactly (`live_session.rs::continuation`). Any change at the front throws the live session away. So the block uses only frozen seed data (title at creation, ID, anchor, quoted text). Nothing in it is read live, and a parent rename doesn't restart child sessions. The current parent title is available from `thread parent` and the API manifest.
-- Menu-created children (seed with no reply) get only the first line, without "started from".
+- Menu-created children (seed with no reply) get only the first line, without the reply reference.
+- **Next steps get it too, on purpose.** `request_for_capability` also feeds `next_steps_request` (around `room.rs:1756`). Suggestions in a sub-thread should know where it came from, so the preface is included there as well.
+- **Two titles are expected.** API-tool agents see the preface (the title when the sub-thread *started*) and the manifest (`api_tools/mod.rs:284`, the *current* title). The "started from" wording keeps the frozen title accurate. The room ID is the shared identity, and the manifest is unchanged.
 - Show the last line only when the agent has the Deck CLI at Full access (`has_deck_cli()` and `Access::Full`, the same gate as the `task start` line in `concurrent.rs`). For API-tool agents, point to `query_linked_thread` instead.
 - The title is sanitized once at creation with `sanitize_manifest_title`. The quoted text sits inside untrusted delimiters.
 - The "For more parent context" line depends on the agent's access. Raising an agent to Full changes the block once, which costs one fresh session. That's acceptable and matches what an access change already does.
@@ -171,7 +175,8 @@ No full-context or "include summary" toggle. No automatic refresh of the snapsho
 | Layer | Test |
 |---|---|
 | `sub_threads.rs` | prompt picking (by `reply_to_client_message_id`, nearest human, none); 4,000-char truncation at a char boundary; rejects human anchors, out-of-range `from_seq`, `from_origin_seq` mismatch, child-as-parent |
-| `host.rs` | atomic child + seed + meta; digest idempotency with and without an anchor; seed unchanged after parent revert and compaction; capability advertised |
+| `room.rs` | seed survives snapshot save and `from_snapshot` load; next-steps request contains the preface; compaction request doesn't |
+| `host.rs` | atomic child + seed + meta, with the meta and seed `branch_origin_seq` equal; digest idempotency with and without an anchor; seed unchanged after parent revert and compaction; capability advertised |
 | `view.rs` | pointer-only block for menu children; seed block before summary; CLI line only for Full + Deck CLI; title sanitized; survives the child's own compact |
 | `thread_cli.rs` | parse `parent`, `--recent` bounds, `--message seq:N` and IDs, `--json`, bad flags; request shape; exit codes 0/1/2/3 |
 | `sub_threads::read_parent` | no parent; trashed parent; cross-scope parent refused; bot not in room refused; byte caps and `partial` |
