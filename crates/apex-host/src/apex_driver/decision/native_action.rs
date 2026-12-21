@@ -30,7 +30,8 @@ impl Kind {
     }
 
     pub(super) fn rechecks_native_state(self) -> bool {
-        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Pause | Self::Resume | Self::ResumeRevealed)
+        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Newline
+            | Self::Pause | Self::Resume | Self::ResumeRevealed)
     }
 
     pub(super) fn playback(self) -> Option<bool> {
@@ -181,7 +182,9 @@ impl Draft {
     pub(super) fn validate_refresh(&self, capture: u64, baseline: (u64,u64), current: (u64,u64),
         response: Result<Value,RpcError>, view: u64, original: &Observation) -> Result<(), &'static str> {
         if capture != baseline.0 || baseline.0 != current.0 { return Err("capture_changed"); }
-        if !self.kind.rechecks_native_state() && self.kind != Kind::Reveal && baseline != current {
+        // Only a completed read can authorize a later native recheck. An
+        // explicit Return still requires an uninterrupted document read.
+        if self.kind == Kind::Newline && baseline != current {
             return Err("repaint_during_read");
         }
         let raw = response.map_err(|e| match e {
@@ -226,9 +229,8 @@ pub(super) struct Refreshed {
 
 impl Refreshed {
     pub(super) fn bind(draft: Draft, view: u64, literal: Option<&String>) -> Option<Self> {
-        if !draft.kind.rechecks_native_state()
-            || draft.kind.playback().is_some() != literal.is_none()
-        {
+        let no_value = draft.kind.playback().is_some() || draft.kind == Kind::Newline;
+        if !draft.kind.rechecks_native_state() || no_value != literal.is_none() {
             return None;
         }
         Some(Self { view, draft, literal: literal.cloned() })

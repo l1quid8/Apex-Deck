@@ -1806,10 +1806,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 if playback.is_some() { return run.end(gen,"steer","player_changed","I couldn't confirm the playback control"); }
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm a single edit in the focused field");
             }
-            // A bare key requires the exact frame through delivery. If the
-            // native draft saw a repaint, give one pending paint a chance
-            // to arrive before the one fresh read. Arrival or timeout only
-            // schedules the read. Neither one establishes a fresh proof.
+            // A document Return needs an uninterrupted read. If a paint
+            // is pending, coalesce it before that one read. Only the fresh
+            // proof and the helper's final checks can authorize the key.
             let started = Instant::now();
             let prior = run.rpc.frame();
             let mut changed = cancel.clone();

@@ -1931,7 +1931,7 @@ mod live {
                     "params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
                 r.app.goal_over().await;
                 assert_eq!(r.count("driver/observe"), 2);
-                assert_eq!(r.count("driver/act"), usize::from(stream == 1 && kind != "newline"), "{kind} {stream}");
+                assert_eq!(r.count("driver/act"), usize::from(stream == 1), "{kind} {stream}");
             }
         }
     }

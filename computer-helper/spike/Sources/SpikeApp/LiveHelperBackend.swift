@@ -1448,6 +1448,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     resolved = nil
   }
 
+  func revalidateDocumentReturn(view: UInt64, exempt: [CGRect]) throws {
+    guard let edit = nativeEdit, edit.view == view, edit.kind == "newline",
+      edit.scene.document != nil, edit.scene.field.focused, edit.scene.selection.length == 0
+    else { throw Refusal("stale") }
+    try revalidateWindow(view:view,exempt:exempt)
+  }
+
   /// A click, scroll or type_text on a pixel of the screenshot the model was shown (docs/apexdriver/click-anywhere.md).
   /// Refuses unless the window is alive and unmoved, `view` is the last one observed with a published screenshot,
   /// the pixel maps inside the window and clear of the Island, the element under it is the bound window's and not
@@ -2063,8 +2070,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                   inWindow: { self.belongs($0, to: t.window) },
                   unchanged: { self.focusUnchanged($0, observed?.state) }) { throw LiveNotDelivered(code: code) }
                 if let edit = self.nativeEdit {
-                  guard edit.kind == "newline", keys == "return",
-                    self.ownsEditor(edit.scene,window:t,exempt:edit.exempt), self.canReturn(edit.scene,in:t)
+                  // Preparation can run AX work and wait for the keyboard.
+                  // Rebuild the *whole* document proof inside beforePost.
+                  guard edit.kind == "newline", keys == "return", edit.view == view,
+                    let (now,_,_) = self.readEditor(t,kind:"newline",exempt:edit.exempt),
+                    edit.scene.matches(now,same:Self.identical), self.ownsEditor(now,window:t,exempt:edit.exempt),
+                    self.canReturn(now,in:t), self.sameFocusedDocument(now,in:t)
                   else { throw LiveNotDelivered(code:"field_focus_changed") }
                 }
                 try goingOut(delivery)
@@ -2662,6 +2673,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private func selectedTextSettable(_ field: AXUIElement) -> Bool {
     var settable: DarwinBoolean = false
     return AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue
+  }
+
+  private func sameFocusedDocument(_ scene: EditScene, in t: WindowTarget) -> Bool {
+    let field = scene.field.handle
+    guard scene.field.focused, let original = scene.document,
+      LiveEditDocument.read(field,window:t.window,operation:"newline") == original,
+      !protectedElement(field), let text = scene.field.value,
+      LiveFocusedEdit.read(field)?.matches(text,scene.selection) == true else { return false }
+    return same(focusedElement(t),field)
   }
 
   private func pressKey(_ keys: String, window t: WindowTarget, id: String, input: Input, mode: DeliveryMode,

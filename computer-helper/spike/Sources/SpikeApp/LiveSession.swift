@@ -111,6 +111,7 @@ protocol LiveBackend: AnyObject {
   /// For acts that name no element (`press_key`, an untargeted `type_text`): the bound window is
   /// still the one observed, in place and clear of the Island. Fails closed by default.
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws
+  func revalidateDocumentReturn(view: UInt64, exempt: [CGRect]) throws
   /// For acts that name a screenshot pixel: window alive and unmoved, the view is the last one observed and
   /// had a screenshot, the pixel is inside the window and clear of the Island, the element under it belongs to
   /// the window and is not protected, and the pixels there still match the screenshot. Fails closed by default.
@@ -147,6 +148,7 @@ extension LiveBackend {
     try revalidate(view: view, ref: ref, exempt: exempt)
   }
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
+  func revalidateDocumentReturn(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { throw Refusal("stale") }
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
   func preserveTarget() throws -> LiveTargetInfo { throw Refusal("target_unavailable") }
@@ -279,7 +281,7 @@ final class LiveSession: @unchecked Sendable {
     var resumeIntent: UInt64? = nil
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "selection", "pause", "resume", "resume_revealed", "document", "tab"].contains(kind)
+      refreshed && ["insert", "replace", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
@@ -655,7 +657,10 @@ final class LiveSession: @unchecked Sendable {
         result["visual_timing"] = timing
       }
       lock.lock()
-      guard !stopping, !takeoverLatched, plan == nil || (plan == generation && plan == watchingPlan) else {
+      // A local document Return must first finish BOTH reads without a
+      // repaint. Only a completed approval candidate can be checked again.
+      guard !stopping, !takeoverLatched, plan == nil || (plan == generation && plan == watchingPlan),
+        nativeKind != "newline" || frame == latestFrame else {
         lock.unlock(); return .fail("stale")
       }
       nativeView = edit
@@ -960,6 +965,10 @@ final class LiveSession: @unchecked Sendable {
       }
       else if case .click(let ref) = act { try backend.revalidateClick(view: view, ref: ref, exempt: exempt) }
       else if case .reveal(let ref) = act { try backend.revalidateClick(view:view,ref:ref,exempt:exempt) }
+      else if native?.kind == "newline" {
+        guard case .pressKey("return") = act else { return fail("refused","bad_proposal") }
+        try backend.revalidateDocumentReturn(view:view,exempt:exempt)
+      }
       else if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
       else if let at = act.at { try backend.revalidateAt(view: view, at: at, exempt: exempt) }
       else { try backend.revalidateWindow(view: view, exempt: exempt) }

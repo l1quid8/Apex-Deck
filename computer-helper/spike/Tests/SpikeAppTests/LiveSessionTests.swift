@@ -50,6 +50,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var timing: [String: Any]?
   func observationTiming(for view: UInt64) -> [String: Any]? { timing }
   var exactField: String?
+  var duringNativeRead: (() -> Void)?
   var documentFront: Bool?
   var focusStream = true
   var promotedContinuity: UInt64 = 0
@@ -60,6 +61,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { exactField != nil }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
     guard let exactField else { return nil }
+    duringNativeRead?()
     return (exactField, ["view": view, "image": NSNull(), "withheld": NSNull()])
   }
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] {
@@ -68,6 +70,12 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var exempt = [CGRect]()
   var aborts = 0, closes = 0
   var windowChecks = 0, refChecks = 0
+  var documentChecks = 0
+  func revalidateDocumentReturn(view: UInt64, exempt: [CGRect]) throws {
+    documentChecks += 1
+    guard exactField != nil else { throw Refusal("stale") }
+    try revalidateWindow(view:view,exempt:exempt)
+  }
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws {
     windowChecks += 1
     duringRevalidation?()
@@ -1420,7 +1428,7 @@ final class LiveSessionTests: XCTestCase {
   }
 
   func testNativeEditNeedsOneUnbrokenStreamThroughLastGate() {
-    for kind in ["insert", "replace"] {
+    for kind in ["insert", "replace", "newline"] {
       for fault in ["paint", "beforeRefresh", "duringCheck", "duringDelivery", "gone", "takeover"] {
         setUp()
         backend.repaint?(3, 1)
@@ -1446,7 +1454,8 @@ final class LiveSessionTests: XCTestCase {
         }
         var p: [String:Any] = ["verb":"type_text","value":"v1","view":2]
         if kind == "replace" { p["verb"] = "replace_field"; p["ref"] = "e2" }
-        _ = act(p, value:"A", view:2)
+        if kind == "newline" { p = ["verb":"press_key","keys":"return","view":2] }
+        _ = act(p, value:kind == "newline" ? nil : "A", view:2)
         XCTAssertEqual(backend.delivered.count, fault == "paint" ? 1 : 0, kind + " " + fault)
       }
     }
@@ -1596,19 +1605,39 @@ final class LiveSessionTests: XCTestCase {
     }
   }
 
-  func testDocumentReturnAdmitsOnlyTheRecheckedStandaloneKey() {
-    for fault in ["draft","arm","other","chord","text","frame","ok"] {
+  func testDocumentReturnRejectsPaintInsideEitherRead() {
+    for view in [1,2] {
       setUp()
+      backend.repaint?(1,1)
+      call("driver/fence", ["open":false, "planning_generation":1])
+      call("driver/target")
+      backend.exactField = "e2"
+      if view == 2 { XCTAssertNotNil(readEdit(1,"newline")?["result"]) }
+      backend.duringNativeRead = { [weak backend] in backend?.repaint?(1,2) }
+      XCTAssertNil(readEdit(view,"newline",from:view == 2 ? 1 : nil)?["result"])
+      call("driver/fence",["open":true,"planning_generation":1])
+      _ = act(["verb":"press_key","keys":"return","view":view],view:view)
+      XCTAssertTrue(backend.delivered.isEmpty)
+    }
+  }
+
+  func testDocumentReturnAdmitsOnlyTheRecheckedStandaloneKey() {
+    for fault in ["draft","arm","other","chord","text","frame","rebind","missing","ok"] {
+      setUp()
+      backend.repaint?(1,1)
       beginEdit("newline")
       let view = fault == "draft" ? 1 : 2
       if view == 2 { XCTAssertEqual(result(readEdit(2,"newline",from:1))["native_ref"] as? String,"e2") }
       call("driver/fence",["open":true,"planning_generation":1])
       if fault == "frame" { backend.repaint?(1,2) }
+      if fault == "rebind" { backend.repaint?(2,1) }
+      if fault == "missing" { backend.exactField = nil }
       let keys = fault == "chord" ? "shift+return" : fault == "other" ? "tab" : "return"
       let key: [String:Any] = ["verb":"press_key","keys":keys,"view":view]
       let proposal = fault == "text" ? ["verb":"type_text","value":"v1","view":view] as [String:Any] : key
       _ = act(proposal,value:fault == "text" ? "line" : nil,view:view,arm:fault == "arm")
-      XCTAssertEqual(backend.delivered.count,fault == "ok" ? 1 : 0,fault)
+      XCTAssertEqual(backend.delivered.count,["ok","frame"].contains(fault) ? 1 : 0,fault)
+      XCTAssertEqual(backend.documentChecks,["ok","frame","missing"].contains(fault) ? 1 : 0,fault)
     }
   }
 
