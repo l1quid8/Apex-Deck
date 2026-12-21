@@ -176,6 +176,8 @@ mod command_wake_runtime;
 
 #[path = "agent_instances.rs"]
 mod agent_instances;
+#[path = "telemetry_layer.rs"]
+mod telemetry_layer;
 
 pub(crate) enum ClientTurn {
     Normal,
@@ -243,6 +245,7 @@ pub struct Host {
     runner_workers: Mutex<std::collections::HashSet<String>>,
     /// Copies started for a message that isn't admitted yet; the sweep leaves them.
     pub(crate) agent_instances: agent_instances::AgentInstances,
+    pub(crate) telemetry_layer: telemetry_layer::TelemetryLayer,
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
     pub(crate) finance: Arc<crate::finance::Finance>,
@@ -381,6 +384,7 @@ impl Host {
         }
         let store = Store::new(paths.data.join("saved-chats-v1"));
         let agent_instances = agent_instances::AgentInstances::new(store.settings().ok().flatten().as_ref());
+        let telemetry_layer = telemetry_layer::TelemetryLayer::new(store.settings().ok().flatten().as_ref());
         store.interrupt_client_messages()?;
         store.settle_promotes()?;
         let snapshots = Arc::new(checkpoints::Snapshots::new(paths.data.join("snapshots")));
@@ -474,7 +478,7 @@ impl Host {
             steps: Default::default(),
             phone,
             fold_queue,
-            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances,
+            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer,
             finance,
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
@@ -2238,7 +2242,8 @@ impl Host {
         let client_message_id = batch.client_message_id().map(str::to_owned);
         let delegated = batch.is_delegated();
         let error = Mutex::new(None);
-        let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off);
+        let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off)
+            .with_telemetry_layer(self.telemetry_layer.mode());
         // Unattended Read turns may emit ordinary text only. The saved profile
         // can be Full and must never lend its Git authority to a print reply.
         let allow_receipts = batch.access_override().is_none()
@@ -4109,7 +4114,7 @@ impl Host {
     pub fn settings_save(&self, mut settings: serde_json::Value) -> Result<(), String> {
         let _write = self.settings_write.lock().unwrap();
         // Machine preferences an older client does not know are kept, not dropped.
-        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING] {
+        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING] {
             if settings.is_object() && settings.get(key).is_none() {
                 if let Some(kept) = self.settings_load()?.and_then(|s| s.get(key).cloned()) {
                     settings[key] = kept;
@@ -4153,6 +4158,7 @@ impl Host {
         self.store.save_settings(&settings)?;
         self.reply_suggestions.set_mode(crate::reply_suggestions::Mode::from_settings(Some(&settings)));
         self.agent_instances.follow_settings(&settings);
+        self.telemetry_layer.follow_settings(&settings);
         apex_adapters::set_code_mode_enabled(&self.paths.data, settings["apexCodeMode"].as_str() != Some("off"));
         apply_user_identity(&settings);
         // Card guidance stays on across settings saves.

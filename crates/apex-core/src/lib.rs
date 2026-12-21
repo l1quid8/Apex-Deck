@@ -15,6 +15,7 @@ mod print_scope;
 pub use print_scope::PrintScope;
 pub mod computer_live;
 pub mod concurrent;
+pub mod telemetry_layer;
 mod continuation;
 pub mod curation;
 pub use curation::{journal_text, journal_section,Curation, CurationUndo, CurateOutcome, hidden_line, keep_valid, merge_ranges, stands};

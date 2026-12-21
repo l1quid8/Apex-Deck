@@ -46,6 +46,8 @@ pub enum Command {
     SettingsSave { settings: Value },
     SettingsCodeModeSet { enabled: bool },
     SettingsReplySuggestionsSet { mode: crate::reply_suggestions::Mode },
+    /// The Emoji Telemetry & Simplification layer on this machine: off, minimal or full.
+    SettingsTelemetryLayerSet { mode: apex_core::telemetry_layer::TelemetryLayerMode },
     /// Agent copies on this machine: on or off, and 1 to 4 per agent per thread.
     SettingsAgentCopiesSet { enabled: bool, max_per_agent: usize },
     /// With `withRevision: true`, `{revision, file}`; otherwise the raw saved file or null.
@@ -539,7 +541,7 @@ impl Command {
             // Provenance
             ProvenanceExecute { .. } => Policy::OPEN,
             // Session
-            SessionLoad { .. } | SessionSave { .. } | SessionSaveLayout { .. } | SettingsLoad { .. } | SettingsSave { .. } | SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsAgentCopiesSet { .. } => Policy::OPEN,
+            SessionLoad { .. } | SessionSave { .. } | SessionSaveLayout { .. } | SettingsLoad { .. } | SettingsSave { .. } | SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsTelemetryLayerSet { .. } | SettingsAgentCopiesSet { .. } => Policy::OPEN,
             // Agent
             AgentProfileList { .. } | AgentsDetect { .. } | PersonaDraft { .. } | ModelMetrics { .. } | AgentModels { .. } | AgentBotModels { .. } => Policy::OPEN,
             // Artifacts
@@ -952,6 +954,7 @@ impl Host {
             SettingsSave { settings } => reply(self.settings_save(settings)?),
             SettingsCodeModeSet { enabled } => reply(self.settings_code_mode_set(enabled)?),
             SettingsReplySuggestionsSet { mode } => reply(self.settings_reply_suggestions_set(mode)?),
+            SettingsTelemetryLayerSet { mode } => reply(self.settings_telemetry_layer_set(mode)?),
             SettingsAgentCopiesSet { enabled, max_per_agent } => reply(self.settings_agent_copies_set(enabled, max_per_agent)?),
             ArtifactsLoad { room, with_revision: true } => reply(self.artifacts_load_with_revision(room)?),
             ArtifactsLoad { room, with_revision: false } => reply(self.artifacts_load(room)?),
