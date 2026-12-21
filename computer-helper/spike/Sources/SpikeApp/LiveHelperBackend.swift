@@ -559,8 +559,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       scene.window == t.window, pid(scene.button) == owner, pid(scene.slider) == owner,
       belongs(scene.button,to:t.window), belongs(scene.slider,to:t.window),
       !exempt.contains(where:{ $0.intersects(scene.buttonFrame) }),
-      let top = LiveForeground.owner(at:point),
-      top.pid == owner, top.number == Int(t.windowID),
+      LiveNativePointer.owns(point,in:t),
       same(element(AXUIElementCreateApplication(owner),kAXFocusedWindowAttribute),t.window),
       same(focusedElement(t),scene.focus), rect(scene.button) == scene.buttonFrame,
       rect(scene.slider) == scene.sliderFrame,
@@ -684,8 +683,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try input.revealPlayer(at:point,target:t,id:id) {
         try gate()
         guard self.ownsPlayer(before,window:t,exempt:approved.exempt,pause:false),
-          let front = LiveForeground.owner(at:point), front.pid == t.app.processIdentifier,
-          front.number == Int(t.windowID), same(self.hitElement(point,pid:front.pid),before.button)
+          LiveNativePointer.owns(point,in:t), same(self.hitElement(point,pid:t.app.processIdentifier),before.button)
         else { throw Refusal("target_changed") }
         try gate(posting:true)
       }
@@ -1391,8 +1389,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private func fieldHit(_ binding: LiveWebField, in t: WindowTarget, at frame: CGRect? = nil) -> LiveWebField.Hit {
     let aim = frame ?? binding.frame
     let point = CGPoint(x:aim.midX,y:aim.midY)
-    guard let top = LiveForeground.owner(at:point), top.pid == t.app.processIdentifier,
-      top.number == Int(t.windowID), let hit = hitElement(point,pid:t.app.processIdentifier),
+    guard LiveNativePointer.owns(point,in:t), let hit = hitElement(point,pid:t.app.processIdentifier),
       belongs(hit,to:t.window), belongs(binding.field,to:t.window),
       !protectedElement(hit), let bounds = rect(hit), !bounds.isInfinite, bounds.contains(point)
     else { return .blocked }
@@ -1754,9 +1751,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       if mode == .foreground || pixel != nil {
         if mode == .foreground {
-          guard let top = LiveForeground.owner(at:pixel ?? spot),
-            top.number == Int(t.windowID), top.pid == t.app.processIdentifier
-          else { throw LiveNotDelivered(code:"window_covered") }
+          if case .click = act, pixel == nil, let entry, entry.recognized == nil,
+            nativeSubmit != nil || nativePlayer != nil || proof?.target != nil {
+            guard LiveNativePointer.owns(spot,in:t) else { throw LiveNotDelivered(code:"window_covered") }
+          } else {
+            guard let top = LiveForeground.owner(at:pixel ?? spot),
+              top.number == Int(t.windowID), top.pid == t.app.processIdentifier
+            else { throw LiveNotDelivered(code:"window_covered") }
+          }
         } else {
           do { try Input.requireTopWindow(at: pixel ?? spot, windowID: t.windowID) } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
         }
@@ -3061,7 +3063,7 @@ extension LiveHelperBackend {
       rect(field) == form.field.frame, rect(button) == box, !exempt.contains(where:{ $0.intersects(box) }),
       let doc = pageInfo(t).1, doc.matches(source.document),
       form.stillOwned(in:doc.area),
-      let row = LiveForeground.owner(at:spot), row.pid == owner, row.number == Int(t.windowID),
+      LiveNativePointer.owns(spot,in:t),
       hit(spot,is:button,pid:owner), Self.exactHolds(form.button.exact,Self.liveRead(button).exact),
       let current = LiveFocusedEdit.read(field),
       current.matches(source.query,NSRange(location:source.query.utf16.count,length:0)),
@@ -3203,8 +3205,7 @@ extension LiveHelperBackend {
       let fresh = pageInfo(t).1, document.matches(fresh), same(focusedElement(t),focus)
     else { return nil }
     let frame = chrome.button.frame
-    guard let row = LiveForeground.owner(at:CGPoint(x:frame.midX,y:frame.midY)),
-      row.pid == owner, row.number == Int(t.windowID) else { return nil }
+    guard LiveNativePointer.owns(CGPoint(x:frame.midX,y:frame.midY),in:t) else { return nil }
     return TabView(title:title,view:view,refreshed:refreshed,browser:browser,exempt:exempt,
       epoch:state.0,chrome:chrome,focus:focus,document:document)
   }
@@ -3264,8 +3265,7 @@ extension LiveHelperBackend {
           }
         }),
         same(focusedElement(t),now.focus),
-        let row = LiveForeground.owner(at:CGPoint(x:now.chrome.button.frame.midX,y:now.chrome.button.frame.midY)),
-        row.pid == t.app.processIdentifier, row.number == Int(t.windowID)
+        LiveNativePointer.owns(CGPoint(x:now.chrome.button.frame.midX,y:now.chrome.button.frame.midY),in:t)
       else { throw Refusal("target_changed") }
       try attempt.set(gate:gate) {
         AXUIElementPerformAction(now.chrome.button.handle,kAXPressAction as CFString)

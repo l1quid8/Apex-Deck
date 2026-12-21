@@ -64,8 +64,8 @@ enum LiveForeground {
     return current
   }
 
-  static func owner(at point: CGPoint) -> Row? {
-    owner(at:point,rows:Input.windowRows(),location:{ CGEvent(source:nil)?.location },
+  static func owner(at point: CGPoint, rows: [Row] = Input.windowRows()) -> Row? {
+    owner(at:point,rows:rows,location:{ CGEvent(source:nil)?.location },
       system:windowServer,resample:Input.windowRows)
   }
 }
