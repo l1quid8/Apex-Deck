@@ -64,7 +64,15 @@ const PAST_REFERENCE =
 const QUESTION_START =
   /^(?:what|how|why|which|who|when|where|does|do|did|is|are|can|could|would|should|shall|will|any)\b/i;
 
-const EXPLICIT_START = /^(?:start|begin)\b/i;
+/** "can you ..." asks but also requests, so it still counts as a request. */
+const REQUEST_QUESTION = /^(?:can|could|would|will)\s+(?:you|we)\b/i;
+
+/** "start a goal ...", "loop: ...", "begin a loop that ...". */
+const EXPLICIT_GOAL = /^(?:goal\s*:|(?:start|begin)\s+(?:a\s+|an\s+)?goal\b)/i;
+const EXPLICIT_LOOP = /^(?:loop\s*:|(?:start|begin)\s+(?:a\s+|an\s+)?loop\b)/i;
+
+/** Bare "start"/"begin" only counts when the message names a goal, a loop or a cadence. */
+const BARE_START = /^(?:start|begin)\b/i;
 
 function parseCadence(text: string): number | null {
   const m = CADENCE.exec(text);
@@ -115,25 +123,32 @@ export function detectRunnerProposal(
   const words = body.split(/\s+/).filter(Boolean);
   if (words.length < 2) return null;
 
-  const explicit = EXPLICIT_START.test(body) || /^(?:goal|loop)\s*:/i.test(body);
+  const explicitGoal = EXPLICIT_GOAL.test(body);
+  const explicitLoop = EXPLICIT_LOOP.test(body);
   const goalMarker = GOAL_MARKERS.test(body);
+  const loopMarker = LOOP_MARKERS.test(body);
   const cadence = parseCadence(body);
+  // "start the server" is ordinary chat; "start a goal" is not.
+  const explicit =
+    explicitGoal || explicitLoop || (BARE_START.test(body) && (goalMarker || loopMarker || cadence != null));
 
   if (!explicit) {
     // "I started a loop yesterday to check CI" is history, not a new request.
     if (PAST_REFERENCE.test(body)) return null;
-    // "what does the loop do?" is a question unless it names a cadence or a goal.
+    // A question stays quiet unless it names a cadence or actually asks for one.
+    // "why did it keep working until noon?" asks; "can you check CI every 10m?" requests.
     const asks = body.endsWith('?') || QUESTION_START.test(body);
-    if (asks && cadence == null && !STRONG_GOAL.test(body)) return null;
+    if (asks && cadence == null && !REQUEST_QUESTION.test(body)) return null;
   }
 
-  const wantsLoopExplicitly = /^(?:loop\s*:|(?:start|begin)\s+(?:a\s+|an\s+)?loop\b)/i.test(body) || LOOP_MARKERS.test(body) && explicit;
-
+  // A concrete cadence beats goal wording, so "keep working on CI every 10m" stays a loop.
   let kind: RunnerKind | null = null;
-  if (wantsLoopExplicitly && cadence != null) kind = 'loop';
+  if (explicitLoop) kind = 'loop';
+  else if (cadence != null && !explicitGoal) kind = 'loop';
+  else if (explicitGoal) kind = 'goal';
+  else if (loopMarker && explicit) kind = 'loop';
   else if (goalMarker) kind = 'goal';
   else if (cadence != null) kind = 'loop';
-  else if (explicit && /\b(?:goal|loop)\b/i.test(body)) kind = LOOP_MARKERS.test(body) ? 'loop' : 'goal';
   else if (explicit) kind = 'goal';
   if (!kind) return null;
 

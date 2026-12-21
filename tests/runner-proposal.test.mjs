@@ -105,6 +105,55 @@ test('ordinary chat is ignored', () => {
   }
 });
 
+// --- regression: bare "start"/"begin" is not a goal ----------------------
+
+test('a bare start or begin without goal wording stays quiet', () => {
+  for (const text of [
+    'start the server',
+    'start a timer',
+    'begin reading the docs',
+    'start it again',
+    'begin with the second file',
+  ]) {
+    assert.equal(detectRunnerProposal(text), null, text);
+  }
+});
+
+test('start still proposes when it names a goal, a loop or a cadence', () => {
+  assert.equal(detectRunnerProposal('start a goal to fix the build').kind, 'goal');
+  assert.equal(detectRunnerProposal('start a loop that checks CI every 10 minutes').kind, 'loop');
+  assert.equal(detectRunnerProposal('start checking CI every 10 minutes').kind, 'loop');
+});
+
+// --- regression: questions with goal wording stay quiet -------------------
+
+test('questions about past or ongoing work do not propose', () => {
+  for (const text of [
+    'why did it keep working until noon?',
+    'why is it still going until now?',
+    'did it keep going until the end?',
+    'was it working until 3?',
+  ]) {
+    assert.equal(detectRunnerProposal(text), null, text);
+  }
+});
+
+// --- regression: a cadence beats goal wording -----------------------------
+
+test('keep plus a cadence makes a loop, not a goal', () => {
+  const p = detectRunnerProposal('keep checking CI every 10 minutes');
+  assert.ok(p);
+  assert.equal(p.kind, 'loop');
+  assert.equal(p.intervalSeconds, 600);
+  assert.ok(p.label.includes('every 10m'), p.label);
+});
+
+test('explicit goal wording still wins over a cadence', () => {
+  const p = detectRunnerProposal('goal: get CI green every time');
+  assert.ok(p);
+  assert.equal(p.kind, 'goal');
+});
+
 test('an active runner suppresses proposals', () => {
   assert.equal(
     detectRunnerProposal('keep working until the tests pass', { hasActiveRunner: true }),
