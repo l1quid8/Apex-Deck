@@ -344,8 +344,13 @@ mod tests {
         let script = format!(
             "#!/bin/sh\n\
              IFS= read -r line\n\
-             case \"$line\" in\n\
-               *'\"type\":\"image\"'*'\"media_type\":\"image/jpeg\"'*)\n\
+             # JSON key order is not guaranteed: check each field on its own.\n\
+             seen=no\n\
+             case \"$line\" in *'\"type\":\"image\"'*)\n\
+               case \"$line\" in *'\"media_type\":\"image/jpeg\"'*) seen=yes ;; esac ;;\n\
+             esac\n\
+             case \"$seen\" in\n\
+               yes)\n\
                  echo \"image_exists=yes\" >> '{log}' 2>/dev/null || true\n\
                  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"{{\\\"verb\\\":\\\"click\\\",\\\"view\\\":1,\\\"at\\\":[10,10]}}\"}}'\n\
                  ;;\n\
