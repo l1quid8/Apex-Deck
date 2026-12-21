@@ -7,6 +7,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import net.schmizz.sshj.SSHClient;
+import net.schmizz.sshj.common.Buffer;
 import net.schmizz.sshj.common.KeyType;
 import net.schmizz.sshj.connection.channel.direct.Session;
 import net.schmizz.sshj.transport.verification.HostKeyVerifier;
@@ -282,7 +283,14 @@ public class ApexSshPlugin extends Plugin {
             call.reject("Missing sign-in.");
             return;
         }
-        prefs().edit().putString(id, text).apply();
+        String sealed;
+        try {
+            sealed = Sealed.seal(text);
+        } catch (Exception e) {
+            call.reject("This phone's Keystore wouldn't seal the sign-in.");
+            return;
+        }
+        prefs().edit().putString(id, sealed).apply();
         call.resolve();
     }
 
@@ -294,9 +302,16 @@ public class ApexSshPlugin extends Plugin {
             call.reject("Missing machine.");
             return;
         }
-        String text = prefs().getString(id, null);
-        if (text == null) {
+        String sealed = prefs().getString(id, null);
+        if (sealed == null) {
             call.reject("Nothing saved for this machine.");
+            return;
+        }
+        String text;
+        try {
+            text = Sealed.open(sealed);
+        } catch (Exception e) {
+            call.reject("This sign-in can't be read on this phone. Save it again.");
             return;
         }
         JSObject out = new JSObject();
@@ -405,7 +420,10 @@ public class ApexSshPlugin extends Plugin {
         }
     }
 
-    /** Accepts the key, records its fingerprint, and flags a changed one. */
+    /**
+     * Checks the server's key against the one saved for it and refuses a
+     * changed key, so sign-in never happens against an untrusted server.
+     */
     private static class Seen implements HostKeyVerifier {
         private final String known;
         String seen = "";
@@ -420,7 +438,8 @@ public class ApexSshPlugin extends Plugin {
             String fingerprint = fingerprint(key);
             seen = fingerprint;
             changed = known != null && !known.isEmpty() && !known.equals(fingerprint);
-            return true;
+            // False stops the connection here; connect() reports it as "key".
+            return !changed;
         }
 
         @Override
@@ -428,9 +447,16 @@ public class ApexSshPlugin extends Plugin {
             return java.util.Collections.emptyList();
         }
 
+        /**
+         * OpenSSH's format: SHA-256 over the key's wire blob, base64, no
+         * padding. The same string the iPhone shows, so a saved key matches
+         * on either phone.
+         */
         private static String fingerprint(PublicKey key) {
             try {
-                byte[] digest = MessageDigest.getInstance("SHA-256").digest(key.getEncoded());
+                Buffer.PlainBuffer blob = new Buffer.PlainBuffer();
+                KeyType.fromKey(key).putPubKeyIntoBuffer(key, blob);
+                byte[] digest = MessageDigest.getInstance("SHA-256").digest(blob.getCompactData());
                 return "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(digest);
             } catch (Exception e) {
                 return "";

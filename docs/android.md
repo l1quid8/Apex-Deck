@@ -10,7 +10,7 @@ are per platform.
 - `android/` is the Capacitor Android project. `@capacitor/android` is a dev
 dependency and `capacitor.config.json` is shared, so the app ID stays
 `dev.apexdeck.phone`.
-- `crates/iroh-mobile/src/jni.rs` is the Android face of the bridge. It is a thin
+- `crates/iroh-mobile/src/android.rs` is the Android face of the bridge. It is a thin
 shim over the same C functions iOS uses (`apex_remote_init`, `_call`, …) with
 JNI names, and it forwards bridge events back onto the JVM. It builds only for
 `target_os = "android"`, and only then is the `jni` crate pulled in.

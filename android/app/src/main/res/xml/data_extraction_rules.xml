@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ replacement for backup_rules.xml: the sealed sign-ins are left
+     out of both cloud backups and phone-to-phone transfers. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="dev.apexdeck.ssh.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="dev.apexdeck.ssh.xml" />
+    </device-transfer>
+</data-extraction-rules>

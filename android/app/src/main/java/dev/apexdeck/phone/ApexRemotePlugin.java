@@ -13,6 +13,8 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import dev.apexdeck.remote.ApexRemoteNative;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -27,7 +29,7 @@ import javax.crypto.spec.GCMParameterSpec;
 
 /**
  * The Android face of ApexRemote: a thin Capacitor layer over the Rust bridge
- * in crates/iroh-mobile (src/jni.rs). The endpoint key is kept in
+ * in crates/iroh-mobile (src/android.rs). The endpoint key is kept in
  * EncryptedSharedPreferences-equivalent storage: a Keystore-held AES key seals
  * it, and JavaScript never sees it. Every Rust event is forwarded to
  * JavaScript as an "event" notification.
@@ -35,7 +37,7 @@ import javax.crypto.spec.GCMParameterSpec;
  * Mirrors iphone/ApexRemote/Sources/ApexRemote/ApexRemotePlugin.swift.
  */
 @CapacitorPlugin(name = "ApexRemote")
-public class ApexRemotePlugin extends Plugin {
+public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listener {
 
     private static final String KEYSTORE = "AndroidKeyStore";
     private static final String KEY_ALIAS = "dev.apexdeck.remote.identity.seal";
@@ -44,10 +46,8 @@ public class ApexRemotePlugin extends Plugin {
     private static final int SIZE = 32;
     private static final int GCM_TAG_BITS = 128;
 
-    // libapex_remote.so is the Rust bridge (crates/iroh-mobile), packed in jniLibs.
-    static {
-        System.loadLibrary("apex_remote");
-    }
+    // The Rust bridge (crates/iroh-mobile) is reached through ApexRemoteNative,
+    // which loads libapex_remote.so.
 
     private final Object keyLock = new Object();
     private final Object nativeLock = new Object();
@@ -58,7 +58,7 @@ public class ApexRemotePlugin extends Plugin {
     @Override
     public void load() {
         synchronized (nativeLock) {
-            registered = nativeInit(this);
+            registered = ApexRemoteNative.nativeInit(this);
         }
     }
 
@@ -72,19 +72,19 @@ public class ApexRemotePlugin extends Plugin {
         synchronized (nativeLock) {
             if (!registered) return;
             registered = false;
-            nativeShutdown();
+            ApexRemoteNative.nativeShutdown();
         }
     }
 
     private void ensureRegistered() {
         synchronized (nativeLock) {
-            if (!registered) registered = nativeInit(this);
+            if (!registered) registered = ApexRemoteNative.nativeInit(this);
         }
     }
 
     /** Called from Rust on a Rust thread; Capacitor wants notifications on the bridge thread. */
-    @SuppressWarnings("unused")
-    private void onEvent(final String json) {
+    @Override
+    public void onEvent(final String json) {
         final JSObject event;
         try {
             event = JSObject.fromJSONObject(new JSONObject(json));
@@ -101,7 +101,7 @@ public class ApexRemotePlugin extends Plugin {
     public void identity(PluginCall call) {
         new Thread(() -> {
             try {
-                String id = requireOkString(nativeEndpointId(loadKey()));
+                String id = requireOkString(ApexRemoteNative.nativeEndpointId(loadKey()));
                 JSObject out = new JSObject();
                 out.put("endpointId", id);
                 call.resolve(out);
@@ -122,7 +122,7 @@ public class ApexRemotePlugin extends Plugin {
         new Thread(() -> {
             try {
                 ensureRegistered();
-                String id = requireOkString(nativeSetMode(loadKey(), mode));
+                String id = requireOkString(ApexRemoteNative.nativeSetMode(loadKey(), mode));
                 JSObject out = new JSObject();
                 out.put("endpointId", id);
                 call.resolve(out);
@@ -256,7 +256,7 @@ public class ApexRemotePlugin extends Plugin {
     private void forward(PluginCall call, JSONObject input) {
         String reply;
         try {
-            reply = nativeCall(input.toString());
+            reply = ApexRemoteNative.nativeCall(input.toString());
         } catch (Exception e) {
             call.reject(message(e));
             return;
@@ -349,12 +349,4 @@ public class ApexRemotePlugin extends Plugin {
         }
         return (SecretKey) store.getKey(KEY_ALIAS, null);
     }
-
-    // ---- Native ------------------------------------------------------------
-
-    private static native boolean nativeInit(ApexRemotePlugin plugin);
-    private static native String nativeEndpointId(byte[] key);
-    private static native String nativeSetMode(byte[] key, String mode);
-    private static native String nativeCall(String input);
-    private static native void nativeShutdown();
 }

@@ -1,5 +1,6 @@
 ext {
-    minSdkVersion = 24
+    // The Rust bridge is built for API 26, so the app starts there too.
+    minSdkVersion = 26
     compileSdkVersion = 36
     targetSdkVersion = 36
     androidxActivityVersion = '1.11.0'
