@@ -82,6 +82,7 @@ struct LiveNotDelivered: Error { let code: String }
 /// must be cheap, lock-protected and free of AX/IO (they run on tap callbacks and the registry).
 protocol LiveBackend: AnyObject {
   var captureContinuity: UInt64? { get }
+  var captureFrame: LiveCapture.ReadStamp? { get }
   func bindTarget() throws -> LiveTargetInfo
   /// Binds the hinted app's window instead of whatever is in front. Called once per goal.
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo
@@ -142,6 +143,7 @@ extension LiveBackend {
     try revalidate(view:view,ref:ref,exempt:exempt)
   }
   var captureContinuity: UInt64? { nil }
+  var captureFrame: LiveCapture.ReadStamp? { nil }
   func takeMatchingTitle(id:String,view:UInt64) -> Bool { false }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? { nil }
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
@@ -279,6 +281,7 @@ final class LiveSession: @unchecked Sendable {
     let tab: LiveTabTitle?
     var moveOnly = false
     var resumeIntent: UInt64? = nil
+    var documentRead: LiveCapture.ReadStamp? = nil
 
     var rechecksNativeState: Bool {
       refreshed && ["insert", "replace", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab"].contains(kind)
@@ -600,6 +603,12 @@ final class LiveSession: @unchecked Sendable {
     takeoverLatched = false
     let exempt = islandRects
     lock.unlock()
+    // Accepted frames are stamped under the capture lock before the
+    // asynchronous notice that advances latestFrame. Check both sources.
+    let readStart = nativeKind == "newline" ? backend.captureFrame : nil
+    if nativeKind == "newline", readStart == nil || readStart?.continuity != continuity { return .fail("stale") }
+    if nativeKind == "newline", from != nil,
+      previous?.documentRead?.sameStream(as:readStart) != true { return .fail("stale") }
     do {
       let projection: [String:Any]
       var edit: NativeView?
@@ -659,6 +668,12 @@ final class LiveSession: @unchecked Sendable {
       lock.lock()
       // A local document Return must first finish BOTH reads without a
       // repaint. Only a completed approval candidate can be checked again.
+      if let readStart {
+        guard let readEnd = backend.captureFrame, readStart == readEnd else {
+          lock.unlock(); return .fail("stale")
+        }
+        edit?.documentRead = readStart
+      }
       guard !stopping, !takeoverLatched, plan == nil || (plan == generation && plan == watchingPlan),
         nativeKind != "newline" || frame == latestFrame else {
         lock.unlock(); return .fail("stale")
@@ -903,6 +918,7 @@ final class LiveSession: @unchecked Sendable {
     let native = nativeView
     func continuous() -> Bool {
       guard let native else { return true }
+      if native.kind == "newline", native.documentRead?.sameStream(as:backend.captureFrame) != true { return false }
       return backend.captureContinuity == native.continuity
     }
     func holds(_ expected: Frame, _ live: Frame) -> Bool {

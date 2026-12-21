@@ -117,14 +117,27 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
   /// A material repaint need not change native AX state. A lost, expired
   /// or resized stream always retires the previous native observation.
-  var continuity: UInt64? {
+  struct ReadStamp: Equatable {
+    let stream: UUID
+    let generation, revision, continuity: UInt64
+    func sameStream(as next: Self?) -> Bool {
+      guard let next else { return false }
+      return stream == next.stream && generation == next.generation && continuity == next.continuity
+        && revision <= next.revision
+    }
+  }
+  private let streamID = UUID()
+  var currentStamp: ReadStamp? {
     lock.lock(); defer { lock.unlock() }
     guard !stopped, latest != nil else { return nil }
     switch revs.snapshot(at: ProcessInfo.processInfo.systemUptime).state {
-    case .live, .idle: return continuityRevision
+    case .live, .idle: return ReadStamp(stream:streamID,generation:generation,
+      revision:frameRevision,continuity:continuityRevision)
     default: return nil
     }
   }
+
+  var continuity: UInt64? { currentStamp?.continuity }
 
   private func clearEvidenceLocked() {
     continuityRevision &+= 1

@@ -199,6 +199,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var capture: LiveCapture? { streams.current }
   private var captureStarted = false
   var captureContinuity: UInt64? { captureStarted ? capture?.continuity : nil }
+  var captureFrame: LiveCapture.ReadStamp? { captureStarted ? capture?.currentStamp : nil }
   /// Called on the capture queue for each material repaint, already bound to the session's notice. It carries the
   /// capture's generation as well as its revision: a new capture starts counting again from one (review of 805f34df).
   private var onFrame: (@Sendable (UInt64, UInt64) -> Void)?
@@ -1625,6 +1626,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // Even a preparatory click or pointer move can affect the app. From then on nothing
     // thrown is "not delivered" (`settled`).
     let exposed = nativePlayer?.exposed == true
+    let documentReturn = nativeEdit?.kind == "newline"
     var sent = false
     func guardOpen() throws { try checkDelivery(sent) }
     // Visual evidence starts only at the requested press, wheel, key or write, after preparation.
@@ -1875,7 +1877,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         },
         focus: {
           try guardOpen()
-          try Self.focusForAction(exposed:exposed,holds:{
+          try Self.focusForAction(passive:exposed || documentReturn,holds:{
+            if documentReturn {
+              guard let edit = self.nativeEdit, edit.kind == "newline", edit.view == view else { return false }
+              return self.ownsEditor(edit.scene,window:t,exempt:edit.exempt)
+                && self.sameFocusedDocument(edit.scene,in:t)
+            }
             guard let player = self.nativePlayer, player.exposed else { return false }
             return self.ownsPlayer(player.scene,window:t,exempt:player.exempt,pause:false)
           },focus:{
@@ -2055,7 +2062,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               // it (primitive review of 9b2760b5: it went into whatever field held focus next).
               throw LiveNotDelivered(code: "submit_unarmed")
             case .record(let edit):
-              guard edit.windowID == t.windowID else { throw LiveNotDelivered(code: "submit_unarmed") }
+              guard !documentReturn, edit.windowID == t.windowID else { throw LiveNotDelivered(code: "submit_unarmed") }
               try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, finalCheck:stillOpen, goingOut: {
                 try Self.returnMayGo(edit, value: { string(edit.field, kAXValueAttribute) },
                   selection: { selectedRange(edit.field).map { [$0.location, $0.length] } }, stillOpen: stillOpen,
@@ -2064,22 +2071,29 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                   kind: { self.fieldKind($0) })
               })
             case nil:
-              try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, finalCheck:stillOpen, goingOut: {
+              func verifyStandalone() throws {
                 if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
                   same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
                   inWindow: { self.belongs($0, to: t.window) },
                   unchanged: { self.focusUnchanged($0, observed?.state) }) { throw LiveNotDelivered(code: code) }
-                if let edit = self.nativeEdit {
-                  // Preparation can run AX work and wait for the keyboard.
-                  // Rebuild the *whole* document proof inside beforePost.
-                  guard edit.kind == "newline", keys == "return", edit.view == view,
+              }
+              if documentReturn {
+                guard delivery == .foreground, keys == "return" else { throw LiveNotDelivered(code:"bad_proposal") }
+                try input.documentReturn(target:t,id:id,verify:{
+                  try stillOpen()
+                  try verifyStandalone()
+                  guard let edit = self.nativeEdit, edit.kind == "newline", edit.view == view,
                     let (now,_,_) = self.readEditor(t,kind:"newline",exempt:edit.exempt),
                     edit.scene.matches(now,same:Self.identical), self.ownsEditor(now,window:t,exempt:edit.exempt),
                     self.canReturn(now,in:t), self.sameFocusedDocument(now,in:t)
                   else { throw LiveNotDelivered(code:"field_focus_changed") }
-                }
-                try goingOut(delivery)
-              })
+                },commit:{ try goingOut(delivery) })
+              } else {
+                try self.pressKey(keys, window:t,id:id,input:input,mode:delivery,finalCheck:stillOpen,goingOut:{
+                  try verifyStandalone()
+                  try goingOut(delivery)
+                })
+              }
             }
           case .pressKey(let keys):
             // Any other key that names no field goes under the same binding as a plain Return: only into what held
@@ -2256,8 +2270,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     return acting || sent ? error : LiveNotDelivered(code: shortCode(error))
   }
 
-  static func focusForAction(exposed: Bool, holds: () -> Bool, focus: () throws -> Void) throws {
-    if exposed {
+  static func focusForAction(passive: Bool, holds: () -> Bool, focus: () throws -> Void) throws {
+    if passive {
       guard holds() else { throw LiveNotDelivered(code:"target_changed") }
     } else { try focus() }
   }

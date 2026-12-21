@@ -1385,7 +1385,7 @@ final class LiveHelperBackendTests: XCTestCase {
   func testExposedPlayerNeverRestoresFocusOrChargesAnInterruptedPointerEvent() throws {
     var focusWrites = 0, reads = 0, sent = 0, stopped = false
     func focus(_ exposed: Bool, _ holds: Bool) throws {
-      try LiveHelperBackend.focusForAction(exposed:exposed,
+      try LiveHelperBackend.focusForAction(passive:exposed,
         holds:{ reads += 1; return holds },focus:{ focusWrites += 1 })
     }
     XCTAssertThrowsError(try focus(true,false))

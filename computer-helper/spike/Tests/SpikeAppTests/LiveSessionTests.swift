@@ -6,6 +6,7 @@ import XCTest
 
 final class FakeBackend: LiveBackend, @unchecked Sendable {
   var captureContinuity: UInt64? = 9
+  var captureFrame: LiveCapture.ReadStamp? = .init(stream:UUID(),generation:1,revision:1,continuity:9)
   var repaint: (@Sendable (UInt64, UInt64) -> Void)?
   var duringRevalidation: (() -> Void)?
   var beforeEffect: (() -> Void)?
@@ -1602,6 +1603,44 @@ final class LiveSessionTests: XCTestCase {
         _ = act(actWire,view:2)
       }
       XCTAssertEqual(backend.delivered.count,["ok","autopilot","replay"].contains(mode) ? 1 : 0,mode)
+    }
+  }
+
+  func testDocumentReturnSeesCaptureChangesBeforeAnAsynchronousNotice() {
+    let stream = UUID()
+    for frame: LiveCapture.ReadStamp? in [.init(stream:stream,generation:1,revision:2,continuity:9),
+      .init(stream:stream,generation:2,revision:1,continuity:9),
+      .init(stream:stream,generation:1,revision:1,continuity:10),
+      .init(stream:UUID(),generation:1,revision:1,continuity:9),nil] {
+      setUp()
+      backend.captureFrame = .init(stream:stream,generation:1,revision:1,continuity:9)
+      backend.repaint?(1,1)
+      beginEdit("newline")
+      backend.duringNativeRead = { [weak backend] in backend?.captureFrame = frame }
+      XCTAssertNil(readEdit(2,"newline",from:1)?["result"])
+      call("driver/fence",["open":true,"planning_generation":1])
+      _ = act(["verb":"press_key","keys":"return","view":2],view:2)
+      XCTAssertTrue(backend.delivered.isEmpty)
+    }
+  }
+
+  func testDocumentReturnRetainsStreamAcrossRefreshAndAtDispatch() {
+    for fault in ["refresh","dispatch","paint","rollback"] {
+      setUp()
+      let id = UUID()
+      backend.captureFrame = .init(stream:id,generation:1,revision:3,continuity:9)
+      beginEdit("newline")
+      backend.captureFrame = .init(stream:fault == "refresh" ? UUID() : id,generation:1,revision:4,continuity:9)
+      let second = readEdit(2,"newline",from:1)
+      if fault == "refresh" { XCTAssertNil(second?["result"]); continue }
+      XCTAssertNotNil(second?["result"])
+      call("driver/fence",["open":true,"planning_generation":1])
+      backend.beforeEffect = { [weak backend] in
+        backend?.captureFrame = .init(stream:fault == "dispatch" ? UUID() : id,generation:1,
+          revision:fault == "rollback" ? 3 : 5,continuity:9)
+      }
+      _ = act(["verb":"press_key","keys":"return","view":2],view:2)
+      XCTAssertEqual(backend.delivered.count,fault == "paint" ? 1 : 0,fault)
     }
   }
 

@@ -4,6 +4,46 @@ import SpikeCore
 @testable import SpikeApp
 
 final class ForegroundShortcutTests: XCTestCase {
+  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  func testDocumentReturnOnlyCommitsOneUnmodifiedPairAfterAuthenticationAndPassiveProof() throws {
+    let source = try XCTUnwrap(CGEventSource(stateID:.privateState))
+    for fault in ["preheld","front","auth","focus","late","modifier","stop","ok"] {
+      var front = fault != "front", idle = fault != "preheld"
+      var trace = [String]()
+      do {
+        try Input.sendDocumentReturn(93,source:source,idle:{ code in
+          XCTAssertEqual(code,36)
+          return idle
+        },front:{ front },verify:{
+          trace.append("verify")
+          if fault == "focus" { throw Refusal("target_changed") }
+          if fault == "late" { front = false }
+          if fault == "modifier" { idle = false }
+        },commit:{
+          if fault == "stop" { throw Refusal("fence_closed") }
+          trace.append("commit")
+        },pair:{ pid,down,up,gate in
+          trace.append("auth")
+          if fault == "auth" { throw Refusal("background_keyboard_auth_unavailable") }
+          try SkyLight.deliverPair(pid,down:down,up:up,check:gate,post:{ recipient,event in
+            XCTAssertEqual(recipient,93)
+            XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode),36)
+            XCTAssertTrue(event.flags.isEmpty)
+            trace.append(event.type == .keyDown ? "down" : "up")
+          },hold:{ front = false })
+        })
+        XCTAssertEqual(fault,"ok")
+      } catch { XCTAssertNotEqual(fault,"ok") }
+      switch fault {
+      case "preheld","front": XCTAssertTrue(trace.isEmpty)
+      case "auth": XCTAssertEqual(trace,["auth"])
+      case "ok": XCTAssertEqual(trace,["auth","verify","commit","down","up"])
+      default: XCTAssertEqual(trace,["auth","verify"],fault)
+      }
+    }
+  }
+  #endif
+
   func testPreheldModifierOrPrimaryKeyAtEitherSourcePreventsTheShortcut() {
     let code = CGKeyCode(17)
     let modifiers: [CGEventFlags] = [.maskShift,.maskAlternate,.maskControl,.maskCommand,.maskSecondaryFn]
