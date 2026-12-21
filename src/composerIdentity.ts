@@ -6,17 +6,31 @@
 export function composerRef(
   bind: (node: HTMLTextAreaElement | null) => void,
   active: boolean,
+  label: { readonly current: HTMLSpanElement | null },
 ) {
-  let current: HTMLTextAreaElement | null = null;
-  let identity: string | undefined;
+  let retire: (() => void) | undefined;
   return (node: HTMLTextAreaElement | null) => {
-    if (current && identity && current.id === identity) current.removeAttribute("id");
-    current = null;
-    identity = undefined;
+    retire?.();
+    retire = undefined;
     bind(node);
-    if (!node || node.id || !active || !globalThis.crypto?.randomUUID) return;
-    current = node;
-    identity = globalThis.crypto.randomUUID();
-    node.id = identity;
+    const name = label.current;
+    if (!node || node.id || !active || !globalThis.crypto?.randomUUID || !name || name.id
+      || !name.hidden || !name.parentElement || name.parentElement !== node.parentElement
+      || !name.textContent || name.textContent !== node.getAttribute("aria-label")
+      || node.getAttribute("aria-labelledby") !== null) return;
+
+    // Chromium can retain the previous AXDOMIdentifier after an id-only
+    // mutation. Rebind the accessible name in the same turn. The visible
+    // value, focus, selection and undo stack stay on the mounted control.
+    const id = globalThis.crypto.randomUUID();
+    const nameID = "label-" + id;
+    name.id = nameID;
+    node.id = id;
+    node.setAttribute("aria-labelledby", nameID);
+    retire = () => {
+      if (node.id === id) node.removeAttribute("id");
+      if (node.getAttribute("aria-labelledby") === nameID) node.removeAttribute("aria-labelledby");
+      if (name.id === nameID) name.removeAttribute("id");
+    };
   };
 }

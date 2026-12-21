@@ -3049,7 +3049,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     && !backend.demo && participants.length > 0 && !runnerMode && !("command" in parseComposer(text.trim()))
     && resolvedRoute?.request.owner === draftOwner && !resolvedRoute.error;
   const audience = JSON.stringify(serverTargets);
-  const bindComposer = useMemo(() => composerRef(bindInput, activeEditor), [
+  const composerName = useRef<HTMLSpanElement>(null);
+  const bindComposer = useMemo(() => composerRef(bindInput, activeEditor, composerName), [
     bindInput, activeEditor, draftOwner, dock?.target, dock?.slot, audience,
   ]);
   const checkSend = (to: string[], servers: string[], pictures: boolean): string | null => {
@@ -4656,6 +4657,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             input.current?.focus();
           }} />
           <div className="composer-field">
+        <span hidden ref={composerName}>Message the room</span>
         <textarea
           ref={bindComposer}
           aria-label="Message the room"

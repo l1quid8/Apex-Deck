@@ -53,6 +53,9 @@ async function verify() {
     const id = ready();
     assert(/^[0-9a-f-]{36}$/.test(id), "missing");
     assert(!ids.has(id), "reused");
+    const label = document.getElementById(editor().getAttribute("aria-labelledby"));
+    assert(label && label.hidden && label.textContent === editor().getAttribute("aria-label")
+      && label.parentElement === editor().parentElement && label.id !== id,"wrong-label");
     ids.add(id);
   };
   render();
@@ -108,7 +111,7 @@ async function verify() {
   paused = true;
   const old = editor();
   render({pane:{...props.pane,workspaceId:"other"}});
-  assert(!old.id && !ready(), "stale");
+  assert(!old.id && !ready() && !old.hasAttribute("aria-labelledby"), "stale");
   await release();
   check();
   stage = "account";
@@ -122,7 +125,7 @@ async function verify() {
   paused = true;
   const previous = editor();
   render({pane:{...props.pane,id:"two"}});
-  assert(!previous.id && !ready(),"stale");
+  assert(!previous.id && !ready() && !previous.hasAttribute("aria-labelledby"),"stale");
   await release();
   check();
   stage = "roster";
