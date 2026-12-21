@@ -265,7 +265,13 @@ def update(system, root):
         state.pop("last_error", None)
         write_json(state_path, state)
         journal.unlink()
-        return {"status": "updated", "release": tag, "candidate": candidate, "backup": backup}
+        result = {"status": "updated", "release": tag, "candidate": candidate, "backup": backup}
+        try:
+            system.clear_build_cache()
+        except Exception as error:
+            # The update is installed and recorded: disk housekeeping can't undo it.
+            result["build_cache"] = "not cleared: " + str(error)
+        return result
     finally:
         system.cancel(lease)
 
@@ -477,6 +483,10 @@ class System:
             metadata.update(identity, tag=tag)
         write_json(stage / "candidate.json", metadata)
         return metadata
+
+    def clear_build_cache(self):
+        """Drop Cargo's output (tens of GB). The installed candidate is staged elsewhere."""
+        self.command(["rm", "-rf", "--", self.work / "target"], user=True, timeout=600)
 
     def begin(self, live):
         parent = self.request.parent

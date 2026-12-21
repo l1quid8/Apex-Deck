@@ -7,6 +7,7 @@ use std::process::Command;
 
 use crate::folder_trust;
 mod command;
+pub(crate) mod homes;
 pub use command::{ProjectCommand, ProjectAsyncCommand, ProjectChild, prepare};
 
 /// The design's Full-gate message, centralized here so UI can reuse it.
@@ -184,6 +185,24 @@ pub fn tokio_command_in(data: &Path, program: &str, folder: &Path) -> Result<Pro
     Ok(ProjectAsyncCommand::new(command_in(data, program, folder)?))
 }
 
+/// Ask GitHub something with the person's own `gh` login, outside any jail: a
+/// jail's empty home has no login, and the login must never enter one that
+/// holds project code. `args` must name the repository and be checked by the
+/// caller; `gh` runs in an empty folder of Deck's, so no checkout configures it.
+pub(crate) async fn signed_in_gh(data: &Path, args: &[String]) -> Result<String, String> {
+    let folder = data.join("github-queries");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("gh");
+    for key in inherited_git_envs() { cmd.env_remove(key); }
+    cmd.current_dir(&folder).args(args).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(path) = crate::agents::login_path() { cmd.env("PATH", path); }
+    let out = command::host_output(cmd, std::time::Duration::from_secs(60)).await.map_err(|e| format!("gh: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("gh failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 /// Carry the protected data context into blocking project work without lending
 /// a request-local reference to the worker thread.
 pub(crate) fn spawn_blocking<T, F>(data: &Path, work: F) -> tokio::task::JoinHandle<T>
@@ -314,5 +333,27 @@ mod tests {
             assert!(out.status.success(), "git status failed: {}", String::from_utf8_lossy(&out.stderr));
             assert!(!marker.exists(), "planted fsmonitor ran: {}", String::from_utf8_lossy(&out.stderr));
         }
+    }
+
+    /// The real jail, start to finish: commands that succeed, fail and time
+    /// out each leave no home behind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jailed_commands_leave_no_homes_behind() {
+        let t = tmp();
+        let (data, project) = (t.0.join("data"), t.0.join("project"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let sh = |script: &str| {
+            let mut cmd = command_in(&data, "sh", &project).unwrap();
+            cmd.args(["-c", script]);
+            cmd
+        };
+        assert!(sh("mkdir -p ~/.cache/x && echo hi > ~/.cache/x/y").output().unwrap().status.success());
+        assert!(!sh("exit 3").output().unwrap().status.success());
+        assert!(sh("sleep 60").output_bounded(std::time::Duration::from_secs(1), 1024, 1024).is_err());
+        let homes = data.join("jail-homes").join(homes::ROOM);
+        assert!(homes.is_dir(), "the commands ran in the jail");
+        assert_eq!(std::fs::read_dir(&homes).unwrap().count(), 0);
     }
 }
