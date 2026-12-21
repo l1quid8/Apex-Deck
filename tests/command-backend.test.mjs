@@ -348,8 +348,19 @@ test('every method is accounted for in this file', () => {
   const backend = commandBackend(recording(), stubShell());
   const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
     'onAssistantNavigate', 'onAssistantStream', 'onFinanceChanged',
-    'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone']);
+    'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone', 'roomRunnersList']);
   assert.deepEqual(Object.keys(backend).filter(k => !known.has(k)), []);
+});
+
+test('roomRunnersList unwraps host response and falls back to empty object', async () => {
+  const runners = { 'room-1': { id: 'r1', revision: 2 } };
+  const transport = recording();
+  transport.call = async (cmd, args) => { transport.calls.push({ cmd, args }); return { runners, hostNow: 1234 }; };
+  assert.deepEqual(await commandBackend(transport, stubShell()).roomRunnersList(), runners);
+  assert.deepEqual(transport.calls, [{ cmd: 'room_runners_list', args: {} }]);
+  assert.deepEqual(await commandBackend({ ...transport, call: async () => { throw new Error('unknown command'); } }, stubShell()).roomRunnersList(), {});
+  assert.deepEqual(await commandBackend({ ...transport, call: async () => runners }, stubShell()).roomRunnersList(), {});
+  assert.deepEqual(await commandBackend({ ...transport, call: async () => null }, stubShell()).roomRunnersList(), {});
 });
 
 test('Assistant navigation and streamed receipts preserve their conversation target', async () => {

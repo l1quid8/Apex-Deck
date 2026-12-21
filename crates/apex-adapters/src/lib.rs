@@ -94,6 +94,8 @@ pub(crate) fn report(steps: Vec<events::Step>, on_progress: apex_core::ProgressS
     }
 }
 
+pub use api_tools::LinkedThreadReader;
+
 /// Where and how command-line participants run.
 #[derive(Debug, Clone, Default)]
 pub struct BuildContext {
@@ -134,6 +136,8 @@ pub struct BuildContext {
     pub data_dir: Option<PathBuf>,
     /// Observed public IP addresses of this host (e.g. from iroh).
     pub observed_addrs: Vec<std::net::IpAddr>,
+    /// Optional host-supplied read-only linked sub-thread query hook.
+    pub linked_threads: Option<Arc<dyn LinkedThreadReader>>,
 }
 
 impl BuildContext {
@@ -382,6 +386,7 @@ fn tool_free_agy(mut config: ParticipantConfig, context: &BuildContext) -> Arc<d
         deck: None,
         data_dir: context.data_dir.clone(),
         observed_addrs: context.observed_addrs.clone(),
+        linked_threads: None,
     };
     Arc::new(CliParticipant::new(config).with_context(&chat_context).with_own_login_agy())
 }
@@ -403,9 +408,16 @@ fn tool_free(mut config: ParticipantConfig, context: &BuildContext, live_session
         deck: None,
         data_dir: context.data_dir.clone(),
         observed_addrs: context.observed_addrs.clone(),
+        linked_threads: if !own_login { context.linked_threads.clone() } else { None },
     };
     match &config.backend {
-        Backend::OpenAiCompatible { .. } => Arc::new(OpenAiCompatParticipant::new(config)),
+        Backend::OpenAiCompatible { .. } => {
+            let mut p = OpenAiCompatParticipant::new(config);
+            if chat_context.linked_threads.is_some() {
+                p = p.with_linked_threads_only(&chat_context);
+            }
+            Arc::new(p)
+        }
         Backend::Cli { .. } | Backend::Agent { .. } => Arc::new(
             if own_login {
                 CliParticipant::new(config).with_context(&chat_context).with_own_login()

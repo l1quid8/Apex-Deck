@@ -158,7 +158,10 @@ impl Host {
                 self.bulk_delete_check(assistant_id, task_id, op, &targets, &journal.completed_ids)?;
                 Ok(Some(guard))
             };
-            let result = self.room_delete_owned_checked(target.id.clone(), &check).await;
+            let result = match self.ensure_no_sub_threads(&target.id) {
+                Ok(()) => self.room_delete_owned_checked(target.id.clone(), &check).await,
+                Err(why) => Err(why),
+            };
             // A deletion may have removed the room before later cleanup failed.
             // Record only the observed absence, and preserve an uncertain
             // marker if it still exists rather than attempting it twice.

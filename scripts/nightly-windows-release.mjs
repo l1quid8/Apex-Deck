@@ -59,7 +59,7 @@ export function parseWindowsFeed(value) {
 // dropping a check: the planner then finds no eligible commit and says why.
 export const REQUIRED_WINDOWS_JOBS = [
   'test-windows', 'test-windows-ipc', 'test-windows-checks', 'test-windows-daemon',
-  'test-app-unit',
+  'test-app-unit', 'test-windows-native',
   'test-windows-app (1/3)', 'test-windows-app (2/3)', 'test-windows-app (3/3)',
 ];
 const OTHER_PLATFORM_JOB = /\((?:ubuntu|macos)[^)]*\)/i;

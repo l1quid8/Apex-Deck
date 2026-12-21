@@ -142,7 +142,7 @@ test("closing keeps the conversation, and a chat can be closed as well as a thre
 });
 
 test("deleting a thread also takes it out of the open set", () => {
-  const remove = between("async function deleteThread(pane: Pane) {", "/** Take a project and its threads out of the list on the Mac.");
+  const remove = between("async function deleteThread(pane: Pane, preview?: SubThreadDeletePreview) {", "/** Take a project and its threads out of the list on the Mac.");
   assert.match(remove, /withoutOpenThread\(list, threadKey\(\{ id: pane\.id, hostId \}, hostId\)\)/);
 });
 

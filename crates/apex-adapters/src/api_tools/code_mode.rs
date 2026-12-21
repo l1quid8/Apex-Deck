@@ -83,6 +83,7 @@ impl Turn<'_> {
             approver: self.approver, progress: &progress, jobs: shell::Jobs::default(),
             servers: self.servers.clone(), cwd: self.cwd.clone(), roots: self.roots.clone(),
             refused: AtomicBool::new(false),
+            linked_query_calls: Default::default(),
         };
         batch.execute_code_mode(parent, value).await
     }
@@ -209,6 +210,7 @@ impl Turn<'_> {
                             cwd: self.cwd.clone(),
                             roots: self.roots.clone(),
                             refused: AtomicBool::new(false),
+                            linked_query_calls: Default::default(),
                         })
                         .collect();
                     futures::future::join_all(children.into_iter().zip(group).map(

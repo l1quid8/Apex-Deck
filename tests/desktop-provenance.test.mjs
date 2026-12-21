@@ -257,6 +257,10 @@ test('remote device management reaches the host while local Mac grants require a
   for (const cmd of ['search', 'search_cancel']) for (const remote of [false, true]) assert.equal(mod.needsAttestation(cmd, remote), false, cmd);
   assert.equal(mod.needsAttestation('room_create', true), false);
   assert.equal(mod.needsAttestation('room_create', false), true);
+  assert.equal(mod.needsAttestation('sub_thread_create', false), true);
+  assert.equal(mod.needsAttestation('sub_thread_create', true), false);
+  assert.equal(mod.needsAttestation('linked_thread_query', false), true);
+  assert.equal(mod.needsAttestation('linked_thread_query', true), false);
   assert.equal(mod.needsAttestation('devices_revoke', false), false);
 });
 

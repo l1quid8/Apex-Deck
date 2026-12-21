@@ -97,7 +97,7 @@ impl Journal {
             | "room_remove_participant"
             | "room_set_options"
             | "room_forget_allowed"
-            | "room_create" | "room_import" | "room_fork" | "chat_promote" | "project_triage_feedback" | "project_triage_queue" | "project_triage_diff" | "project_triage_review"
+            | "room_create" | "room_import" | "room_fork" | "sub_thread_create" | "linked_thread_query" | "chat_promote" | "project_triage_feedback" | "project_triage_queue" | "project_triage_diff" | "project_triage_review"
             | "project_triage_reviewers" | "project_triage_dispatch_review" | "project_triage_merge" | "project_triage_ready" | "room_thread_git_action" => {}
             // Search reads every thread; a granted phone has full access.
             "search_open" | "refresh_tool_servers" => {}

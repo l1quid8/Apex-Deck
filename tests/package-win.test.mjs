@@ -268,17 +268,23 @@ test('the installer stops the old service before it copies files', () => {
 
 test('the Windows CI job checks the app, not just the service', () => {
   const daemon = read('.github/workflows/daemon.yml');
-  const unitJob = daemon.slice(daemon.indexOf('  test-app-unit:'), daemon.indexOf('  test-windows-app:'));
+  const unitJob = daemon.slice(daemon.indexOf('  test-app-unit:'), daemon.indexOf('  test-windows-native:'));
   assert.match(unitJob, /runs-on: ubuntu-latest/);
   assert.match(unitJob, /run: npm ci/);
   assert.match(unitJob, /run: npx tsc --noEmit/);
   assert.match(unitJob, /run: node scripts\/partition-app-tests\.mjs run --bucket linux-unit --concurrency 4/);
 
+  const nativeJob = daemon.slice(daemon.indexOf('  test-windows-native:'), daemon.indexOf('  test-windows-app:'));
+  assert.match(nativeJob, /runs-on: windows-latest/);
+  assert.match(nativeJob, /run: cargo build --locked -p apex-daemon/);
+  assert.match(nativeJob, /run: npm ci/);
+  assert.match(nativeJob, /run: node scripts\/partition-app-tests\.mjs run --bucket windows-native --concurrency 2/);
+  assert.ok(!/continue-on-error/.test(nativeJob), 'a Windows-native app-test failure must fail the run');
+
   const job = daemon.slice(daemon.indexOf('  test-windows-app:'), daemon.indexOf('  build:'));
   assert.match(job, /run: npm ci/);
-  // Electron and Windows-native app tests run across three Windows shards, with
-  // Electron suites serialized per shard and apex-daemon built only on shard 1.
-  assert.match(job, /run: node scripts\/partition-app-tests\.mjs run --bucket windows-shard --shard \$\{\{ matrix\.shard \}\} --total-shards 3 --concurrency 1 --native-concurrency 2/);
+  // Electron app tests run across three balanced Windows shards, serialized per shard.
+  assert.match(job, /run: node scripts\/partition-app-tests\.mjs run --bucket windows-shard --shard \$\{\{ matrix\.shard \}\} --total-shards 3 --concurrency 1/);
   assert.match(job, /shard: \[1, 2, 3\]/, 'every shard must run, or a third of the Windows app tests are skipped');
   assert.match(job, /actions\/setup-node@/, 'the Node checks need a known Node, not the runner default');
 

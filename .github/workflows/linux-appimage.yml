@@ -13,6 +13,14 @@ on:
         type: string
   push:
     branches: [main, feat/linux-appimage]
+    paths:
+      - .github/workflows/linux-appimage.yml
+      - desktop/linuxService.mjs
+      - scripts/*linux*
+      - scripts/vps*
+      - packaging/systemd/**
+      - crates/apex-provenance/src/**/linux*
+      - crates/apex-daemon/src/maintenance.rs
   pull_request:
     paths:
       - .github/workflows/linux-appimage.yml
@@ -27,8 +35,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-appimage-${{ github.ref }}-${{ inputs.channel || 'ci' }}
-  cancel-in-progress: true
+  group: linux-appimage-${{ github.event.pull_request.number || github.ref }}-${{ inputs.channel || 'ci' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   appimage:

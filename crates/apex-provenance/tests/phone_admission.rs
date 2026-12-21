@@ -29,6 +29,8 @@ fn command(name: &str) -> Value {
         "room_create" => {
             json!({"id":"r","participants":[],"options":{"policy":"mention","max_bot_hops":0},"cwd":null})
         }
+        "sub_thread_create" => json!({"parentId":"parent-1","id":"sub-1"}),
+        "linked_thread_query" => json!({"sourceId":"parent-1","targetId":"sub-1","question":"what changed?"}),
         "room_decide" => json!({"id":"r","request":"approval-1","approve":true,"always":false}),
         "room_answer" => json!({"id":"r","request":"question-1","answers":[["yes"]]}),
         "personal_todo" => json!({"assistantId":"a","expectedRevision":2,"action":"add","text":"Buy cable"}),
@@ -63,7 +65,13 @@ fn claim(
 fn authenticated_full_phone_can_create_and_approve_without_desktop_receipt() {
     let mut j = Journal::new();
     grant(&mut j, false);
-    for (id, name) in ["room_create", "room_decide", "room_answer"]
+    for (id, name) in [
+        "room_create",
+        "sub_thread_create",
+        "linked_thread_query",
+        "room_decide",
+        "room_answer",
+    ]
         .iter()
         .enumerate()
     {

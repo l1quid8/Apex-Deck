@@ -22,6 +22,7 @@ permissions:
   actions: write
   checks: read
   contents: read
+  pull-requests: read
 
 jobs:
   retry:
@@ -39,7 +40,9 @@ jobs:
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_EVENT: ${{ github.event.workflow_run.event }}
         run: |
           set -euo pipefail
           # Jobs from the latest attempt that failed or were cancelled without running a step.
@@ -68,6 +71,24 @@ jobs:
             if [ "$head" != "$HEAD_SHA" ]; then
               echo "$HEAD_BRANCH has moved on to $head. Not retrying $HEAD_SHA."
               exit 0
+            fi
+          fi
+          # Do not waste runners retrying a pull request that is closed or has merge conflicts.
+          if [ "$WORKFLOW_EVENT" = "pull_request" ] && [ -n "$HEAD_BRANCH" ] && [ -n "$HEAD_OWNER" ]; then
+            head_query=$(jq -rn --arg h "${HEAD_OWNER}:${HEAD_BRANCH}" '$h | @uri')
+            pr_meta=$(gh api "repos/$REPO/pulls?state=all&head=${head_query}&per_page=1" --jq '.[0] | "\(.number // "")\t\(.state // "")"' 2>/dev/null || true)
+            IFS=$'\t' read -r pr_num pr_state <<< "$pr_meta"
+            if [ -n "$pr_num" ]; then
+              if [ "$pr_state" != "open" ]; then
+                echo "PR #$pr_num is $pr_state. Not retrying $HEAD_SHA."
+                exit 0
+              fi
+              pr_merge=$(gh api "repos/$REPO/pulls/$pr_num" --jq '"\(.mergeable)\t\(.mergeable_state // "")"' 2>/dev/null || true)
+              IFS=$'\t' read -r mergeable mergeable_state <<< "$pr_merge"
+              if [ "$mergeable" = "false" ] || [ "$mergeable_state" = "dirty" ]; then
+                echo "PR #$pr_num has merge conflicts (mergeable=$mergeable, state=$mergeable_state). Not retrying $HEAD_SHA."
+                exit 0
+              fi
             fi
           fi
           echo "Re-running failed jobs of run $RUN (attempt $ATTEMPT)."
