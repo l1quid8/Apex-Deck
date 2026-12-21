@@ -8,6 +8,50 @@ import SpikeCore
 struct LiveWebField {
   enum Hit { case field, ancestor, blocked }
 
+  struct Layout: Equatable {
+    let frame: CGRect
+    let selection: NSRange
+  }
+
+  /// A focus border can consume one point on the right. Some fields also move
+  /// an initial caret to the end. Only bind this transition once, after our
+  /// successful AX focus write and immediately before selecting the full value.
+  static func pinReplacement(_ original: Layout, approved: [UInt16], transferred: Bool,
+    read: () -> Layout?, direct: (CGRect) -> Bool, check: () throws -> Void,
+    pause: () -> Void) throws -> Layout {
+    let text = String(decoding:approved,as:UTF16.self)
+    guard text.utf16.elementsEqual(approved), LiveFocusedEdit.validSelection(original.selection,in:text)
+    else { throw Refusal("field_changed") }
+    func sample() throws -> Layout {
+      try check()
+      guard let now = read(), LiveFocusedEdit.validSelection(now.selection,in:text) else { throw Refusal("field_changed") }
+      let a = original.frame, b = now.frame
+      guard !a.isEmpty, !b.isEmpty, !a.isInfinite, !b.isInfinite,
+        a.width > 0, b.width > 0, a.height > 0, b.height > 0, a.origin == b.origin, a.height == b.height,
+        a.width == b.width || (transferred && b.width < a.width && a.width-b.width <= 1),
+        now.selection == original.selection || (transferred && original.selection == NSRange(location:0,length:0)
+          && now.selection == NSRange(location:approved.count,length:0)) else { throw Refusal("field_changed") }
+      try check()
+      guard direct(a) else { throw Refusal("occluded") }
+      try check()
+      guard a == b || direct(b) else { throw Refusal("occluded") }
+      try check()
+      return now
+    }
+    let current = try sample()
+    pause()
+    guard try sample() == current, read() == current else { throw Refusal("field_changed") }
+    try check()
+    return current
+  }
+
+  static func selectedAll(_ original: [UInt16], selected: String?) -> Bool {
+    // For an empty field, the exact empty value and (0,0) range already
+    // prove that no text can be selected. AX can omit AXSelectedText.
+    guard let selected else { return original.isEmpty }
+    return selected.utf16.elementsEqual(original)
+  }
+
   static func confirm(read: () -> Hit, check: () throws -> Void, pause: () -> Void,
     validate: () throws -> Void) throws {
     try check()
@@ -87,10 +131,10 @@ struct LiveWebField {
     self.selection = selection
   }
 
-  func holds(_ document: Document, beforeFocus: Bool) -> Bool {
+  func holds(_ document: Document, beforeFocus: Bool, pinned: CGRect? = nil) -> Bool {
     guard LiveWebView.address(document.area)?.absoluteString.utf8.elementsEqual(document.page.address.utf8) == true,
       attr(document.area,"AXLoaded") as? Bool == true,
-      rect(field) == frame, Self.groups(field,document) == groups else { return false }
+      rect(field) == (beforeFocus ? frame : pinned ?? frame), Self.groups(field,document) == groups else { return false }
     guard beforeFocus else { return true }
     guard let range = selectedRange(field) else { return false }
     return selection == NSRange(location:range.location,length:range.length)

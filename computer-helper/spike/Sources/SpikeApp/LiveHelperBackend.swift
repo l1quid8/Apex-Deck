@@ -1299,8 +1299,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       })
   }
 
-  private func fieldHit(_ binding: LiveWebField, in t: WindowTarget) -> LiveWebField.Hit {
-    let point = CGPoint(x:binding.frame.midX,y:binding.frame.midY)
+  private func fieldHit(_ binding: LiveWebField, in t: WindowTarget, at frame: CGRect? = nil) -> LiveWebField.Hit {
+    let aim = frame ?? binding.frame
+    let point = CGPoint(x:aim.midX,y:aim.midY)
     guard let top = LiveForeground.owner(at:point), top.pid == t.app.processIdentifier,
       top.number == Int(t.windowID), let hit = hitElement(point,pid:t.app.processIdentifier),
       belongs(hit,to:t.window), belongs(binding.field,to:t.window),
@@ -1308,7 +1309,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     else { return .blocked }
     if CFEqual(hit,binding.field) { return .field }
     guard binding.groups.contains(hit), string(hit,kAXRoleAttribute) == "AXGroup",
-      bounds.contains(binding.frame) else { return .blocked }
+      bounds.contains(aim) else { return .blocked }
     return .ancestor
   }
 
@@ -1472,14 +1473,23 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if case .replace = act, ax.browser(t.app), webField == nil {
       throw LiveNotDelivered(code:"target_changed")
     }
-    func verifyField(_ beforeFocus: Bool) throws {
-      guard let web, let webField else { return }
+    var replacementPin: LiveWebField.Layout?
+    func checkedDocument(_ binding: LiveWebField, beforeFocus: Bool) -> LiveWebView.Document? {
+      guard let web else { return nil }
       guard !t.app.isTerminated, t.app.isActive, t.app.launchDate == t.launch,
         windowNumber(t.window) == t.windowID, rect(t.window) == t.frame,
         let fresh = pageInfo(t).1, web.document.matches(fresh),
-        webField.holds(fresh,beforeFocus:beforeFocus),
-        fieldHit(webField,in:t) == .field, same(element(AXUIElementCreateApplication(t.app.processIdentifier),
-          kAXFocusedWindowAttribute),t.window),
+        same(element(AXUIElementCreateApplication(t.app.processIdentifier),kAXFocusedWindowAttribute),t.window),
+        same(focusedElement(t),beforeFocus ? binding.responder : binding.field) else { return nil }
+      return fresh
+    }
+    func verifyField(_ beforeFocus: Bool) throws {
+      guard let webField else { return }
+      guard beforeFocus == (replacementPin == nil),
+        let fresh = checkedDocument(webField,beforeFocus:beforeFocus),
+        webField.holds(fresh,beforeFocus:beforeFocus,pinned:replacementPin?.frame),
+        fieldHit(webField,in:t,at:replacementPin?.frame) == .field,
+        same(element(AXUIElementCreateApplication(t.app.processIdentifier),kAXFocusedWindowAttribute),t.window),
         same(focusedElement(t),beforeFocus ? webField.responder : webField.field)
       else { throw LiveNotDelivered(code:"target_changed") }
     }
@@ -1770,10 +1780,29 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             try verifyField(true)
             try self.focusField(entry.handle, approved: entry.exact, window: t, stillOpen: stillOpen,
               preparing: { beforeFocus in
-                try verifyField(beforeFocus)
-                if let approved = entry.exact, webField != nil {
-                  guard self.fieldHolds(entry.handle,approved,value:true)
-                  else { throw LiveNotDelivered(code:"field_changed") }
+                if let binding = webField {
+                  guard let approved = entry.exact, let value = approved.value, replacementPin == nil
+                  else { throw Refusal("field_changed") }
+                  if beforeFocus {
+                    try verifyField(true)
+                    guard self.fieldHolds(entry.handle,approved,value:true) else { throw Refusal("field_changed") }
+                  } else {
+                    // The sole call after focusField's successful AX focus
+                    // write. No later batch can rebase this pinned geometry.
+                    replacementPin = try LiveWebField.pinReplacement(
+                      .init(frame:binding.frame,selection:binding.selection),approved:value,
+                      transferred:!CFEqual(binding.responder,binding.field), read:{
+                        guard let fresh = checkedDocument(binding,beforeFocus:false), let bounds = rect(binding.field),
+                          binding.holds(fresh,beforeFocus:false,pinned:bounds),
+                          self.fieldHolds(binding.field,approved,value:true),
+                          let current = LiveFocusedEdit.read(binding.field), current.value.utf16.elementsEqual(value)
+                        else { return nil }
+                        return .init(frame:bounds,selection:current.selection)
+                      }, direct:{ self.fieldHit(binding,in:t,at:$0) == .field },check:{
+                        try Self.lastCheck(.foreground,stillOpen:stillOpen,targetInFront:{
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+                      },pause:{ Thread.sleep(forTimeInterval:0.02) })
+                  }
                 }
                 // Focus and selection are already effects, including for a
                 // generic field that never receives any subsequent keys.
@@ -2640,6 +2669,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard let value = string(field, kAXValueAttribute), let caret = selectedRange(field) else { throw Refusal("field_not_readable") }
       return ApexDriver.State(value: value, selection: NSRange(location: caret.location, length: caret.length))
     }
+    var firstBatch = true
     try Self.replaceBatches(text, original: string(field, kAXValueAttribute), approved: approved.value, inspect: inspect,
       preflight: {
         // Complete slow web reads before the final value and caret comparison.
@@ -2649,6 +2679,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           else { throw Refusal("field_focus_changed") }
         }
         guard self.fieldHolds(field, approved, value: false) else { throw Refusal("field_changed") }
+        if webField && firstBatch {
+          guard let original = approved.value,
+            LiveWebField.selectedAll(original,selected:string(field,kAXSelectedTextAttribute))
+          else { throw Refusal("selection_unverified") }
+          firstBatch = false
+        }
         guard same(element(root, kAXFocusedWindowAttribute), t.window), same(element(root, kAXFocusedUIElementAttribute), field),
           NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
         else { throw Refusal("field_focus_changed") }

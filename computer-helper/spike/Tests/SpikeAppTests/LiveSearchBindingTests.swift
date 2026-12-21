@@ -4,6 +4,61 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveSearchBindingTests: XCTestCase {
+  private typealias Layout = LiveWebField.Layout
+  private func layout(_ width: CGFloat = 491, _ caret: Int = 0, _ length: Int = 0,
+    x: CGFloat = 368, y: CGFloat = 126, height: CGFloat = 24) -> Layout {
+    Layout(frame:CGRect(x:x,y:y,width:width,height:height),selection:NSRange(location:caret,length:length))
+  }
+
+  private func pin(_ focused: Layout, prior: Layout? = nil, text: String = "a🌻b",
+    transfer: Bool = true, later: Layout? = nil, last: Layout? = nil,
+    reject: CGRect? = nil, stop: Bool = false) throws -> Layout {
+    var reads = [focused,later ?? focused,last ?? focused], paused = false
+    return try LiveWebField.pinReplacement(prior ?? layout(),approved:Array(text.utf16),transferred:transfer,
+      read:{ reads.isEmpty ? nil : reads.removeFirst() }, direct:{ $0 != reject },
+      check:{ if paused && stop { throw Refusal("stopped") } },pause:{ paused = true })
+  }
+
+  func testOnlyAnOwnedReplacementCanPinTheFocusInsetOrEndCaret() throws {
+    let query = String(repeating:"v",count:23)
+    XCTAssertEqual(try pin(layout(490,23),text:query),layout(490,23))
+    XCTAssertEqual(try pin(layout(514),prior:layout(515),text:""),layout(514))
+    XCTAssertEqual(try pin(layout(490)),layout(490))
+    XCTAssertEqual(try pin(layout(491,4)),layout(491,4))
+    XCTAssertEqual(try pin(layout(491,1,2),prior:layout(491,1,2)),layout(491,1,2))
+    XCTAssertEqual(try pin(layout(),transfer:false),layout())
+    XCTAssertThrowsError(try pin(layout(490),transfer:false))
+    XCTAssertThrowsError(try pin(layout(491,4),transfer:false))
+    XCTAssertThrowsError(try pin(layout(491,4),prior:layout(491,1)))
+    XCTAssertThrowsError(try pin(layout(491,4),prior:layout(491,0,4)))
+    XCTAssertThrowsError(try pin(layout(491,2),prior:layout(491,2)))
+    for invalid in [layout(489),layout(492),layout(490,x:369),layout(490,y:125),layout(490,height:23),
+      layout(490,3),layout(490,1,2),layout(491,1),layout(491,0,4),layout(491,5)] {
+      XCTAssertThrowsError(try pin(invalid))
+    }
+  }
+
+  func testReplacementPinRequiresBothDirectHitsAndOneUnchangingSelection() {
+    let next = layout(490,4)
+    XCTAssertThrowsError(try pin(next,reject:layout().frame))
+    XCTAssertThrowsError(try pin(next,reject:next.frame))
+    XCTAssertThrowsError(try pin(next,later:layout(491,4)))
+    XCTAssertThrowsError(try pin(next,later:layout(490)))
+    XCTAssertThrowsError(try pin(next,last:layout(490)))
+    XCTAssertThrowsError(try pin(next,stop:true))
+    XCTAssertThrowsError(try pin(layout(),stop:true))
+  }
+
+  func testSelectingTheFullWebValueNeedsTheExactRawText() {
+    let approved = Array("é🌻".utf16)
+    XCTAssertTrue(LiveWebField.selectedAll(approved,selected:"é🌻"))
+    XCTAssertFalse(LiveWebField.selectedAll(approved,selected:"e\u{301}🌻"))
+    XCTAssertFalse(LiveWebField.selectedAll(approved,selected:"é"))
+    XCTAssertFalse(LiveWebField.selectedAll(approved,selected:nil))
+    XCTAssertTrue(LiveWebField.selectedAll([],selected:nil))
+    XCTAssertFalse(LiveWebField.selectedAll([],selected:"x"))
+  }
+
   func testASecondNamedFieldDoesNotDisableTheFirstOrConfuseEqualNames() {
     let bounds = CGRect(x:0,y:40,width:500,height:400)
     func field(_ label: String, _ index: Int) -> LiveNode<Int> {
