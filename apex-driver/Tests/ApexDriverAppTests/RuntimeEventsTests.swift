@@ -11,6 +11,42 @@ private func event(_ json: String) -> RuntimeEvent? {
 }
 
 struct RuntimeEventsTests {
+    @Test func onlyStructuredProgressKeepsTheActingPanelCompact() throws {
+        let body = #"{"kind":"status","spans":[{"text":"Switching tabs"}],"cue":null}"#
+        let update = try #require(event(#"{"event":"progress","message":\#(body)}"#))
+        guard case .shelf(let progress) = update else { Issue.record("Wrong event"); return }
+        var m = IslandModel()
+        _ = m.reveal()
+        _ = m.reserved()
+        _ = m.consentGiven()
+        m.consentAccepted()
+        m.hostShelf(progress)
+        #expect(m.shelf == nil)
+        m.driverPhase(.acting)
+        m.hostShelf(progress)
+        #expect(m.shelf?.words == "Switching tabs")
+        #expect(m.shelf?.progress == .working)
+        m.hostShelf(ShelfMessage(.status,"Switching tabs"))
+        #expect(m.shelf?.progress == nil)
+        m.hostShelf(progress)
+        #expect(m.shelf?.progress == nil)
+        m.driverPhase(.acting)
+        m.hostShelf(ShelfMessage(.warn,"Wait"))
+        m.hostShelf(progress)
+        #expect(m.shelf?.kind == .warn)
+        m.confirmRequested(actionID:action,message:.confirm("Switch?"))
+        m.hostShelf(progress)
+        #expect(m.shelf?.kind == .confirm)
+        m.tookOver(.keyboard)
+        m.hostShelf(progress)
+        #expect(m.shelf?.progress == nil)
+        for bad in [#"{"kind":"warn","spans":[{"text":"Wait"}]}"#,
+                    #"{"kind":"status","spans":[{"text":"A"},{"text":"B"}]}"#,
+                    #"{"kind":"confirm","spans":[{"text":"Switch?"}],"cue":"⌘↵ · Esc"}"#] {
+            #expect(line(#"{"event":"progress","message":\#(bad)}"#) == .ignoredEvent)
+        }
+    }
+
     @Test func decodesEveryEvent() {
         #expect(event(#"{"event":"phase","phase":"thinking"}"#) == .phase(.thinking))
         #expect(event(#"{"version":1,"event":"takeover","reason":"tap_lost"}"#) == .takeover(.tapLost))
@@ -299,7 +335,7 @@ struct RuntimeSessionEventTests {
         let daemon = try pair(), helper = try pair()
         let session = RuntimeSession(connections: .init(
             service: { daemon.client }, activate: {}, helper: { helper.client }
-        ), onEvent: { inbox.add($0) }, onLoss: {})
+        ), onEvent: { event, _ in inbox.add(event) }, onLoss: {})
         func answer(_ state: String) throws {
             try daemon.server.sendLine(Data(#"{"version":1,"state":"\#(state)","session":"\#(sid)"}"#.utf8) + [10])
         }
@@ -308,6 +344,67 @@ struct RuntimeSessionEventTests {
         let r2 = Task.detached { _ = try daemon.server.nextLine(timeout: .seconds(2)); try answer("ready") }
         try await session.perform(.consent); try await r2.value
         return (session, daemon.server, helper.server)
+    }
+
+    @Test func pendingTakeoverPreventsStaleTextWithoutConsumingASequence() async throws {
+        let inbox = Inbox()
+        let (session, daemon, helper) = try await start(inbox)
+        defer { session.stop(); _ = helper }
+        let takeover = Data(#"{"event":"takeover","reason":"keyboard"}"#.utf8) + [10]
+        try daemon.sendLine(takeover)
+        for _ in 0..<100 where inbox.all.isEmpty { try await Task.sleep(for:.milliseconds(2)) }
+        #expect(inbox.all == [.takeover(.keyboard)])
+        // The reader has seen takeover but the submitting UI still has its
+        // previous state. The only request on this socket must be Pause.
+        let peer = Task.detached { () -> (String?,Int?) in
+            let request = try daemon.nextLine(timeout:.seconds(2))
+            let data = try JSONSerialization.jsonObject(with:request) as? [String:Any]
+            let op = data?["op"] as? String
+            let answer = op == "pause" ? "paused" : "ready"
+            try daemon.sendLine(Data(#"{"version":1,"state":"\#(answer)","session":"\#(sid)","seq":2}"#.utf8) + [10])
+            return (op,data?["seq"] as? Int)
+        }
+        do {
+            try await session.perform(.text("old draft"))
+            Issue.record("Sent stale draft")
+        } catch is RuntimeSession.TextSuperseded {
+            try await session.perform(.pause)
+        }
+        let (op,seq) = try await peer.value
+        #expect(op == "pause" && seq == 2)
+    }
+
+    @Test func bufferedTakeoverAndLaterGeometryChangeEachInvalidateOnlyTheOlderDraft() async throws {
+        let inbox = Inbox()
+        let (session, daemon, helper) = try await start(inbox)
+        defer { session.stop(); _ = helper }
+        let initial = session.textFence(observedEvents:0)
+        let updating = Task { try await session.perform(.islandRects([[11,0,400,28]])) }
+        let first = try await Task.detached { try daemon.nextLine(timeout:.seconds(2)) }.value
+        let initialMessage = try JSONSerialization.jsonObject(with:first) as? [String:Any]
+        #expect(initialMessage?["op"] as? String == "island_rects")
+        let submitting = Task { try await session.perform(.text("interrupted"),textFence:initial) }
+        try daemon.sendLine(Data(#"{"event":"takeover","reason":"pointer"}"#.utf8) + [10])
+        try daemon.sendLine(Data(#"{"version":1,"state":"ready","session":"\#(sid)","seq":2}"#.utf8) + [10])
+        try await updating.value
+        await #expect(throws: RuntimeSession.TextSuperseded.self) { try await submitting.value }
+        #expect(inbox.all == [.takeover(.pointer)])
+        let afterTakeover = session.textFence(observedEvents:1)
+        session.invalidateQueuedText()
+        await #expect(throws: RuntimeSession.TextSuperseded.self) {
+            try await session.perform(.text("previous geometry"),textFence:afterTakeover)
+        }
+        #expect(!daemon.hasPendingInput())
+        let peer = Task.detached {
+            let line = try daemon.nextLine(timeout:.seconds(2))
+            let current = try JSONSerialization.jsonObject(with:line) as? [String:Any]
+            #expect(current?["text"] as? String == "new draft")
+            #expect(current?["seq"] as? Int == 3)
+            #expect(current?["events"] == nil && current?["local"] == nil)
+            try daemon.sendLine(Data(#"{"version":1,"state":"ready","session":"\#(sid)","seq":3}"#.utf8) + [10])
+        }
+        try await session.perform(.text("new draft"),textFence:session.textFence(observedEvents:1))
+        try await peer.value
     }
 
     @Test func idleEventsAreDeliveredAndUnknownOnesCounted() async throws {

@@ -2811,7 +2811,14 @@ async fn confirm_and_act(
         (core.intent_revision, core.session.clone())
     };
     run.emit(phase_event("acting"));
-    run.emit(shelf_event("status", doing));
+    // Only the direct operation descriptors are fixed, local progress.
+    // Model-driven actions may name the target and keep their full shelf.
+    // Older shells ignore the optional event and retain the acting phase.
+    run.emit(if local.is_some() {
+        super::protocol::event("progress", json!({"message":super::protocol::shelf_message("status", doing)}))
+    } else {
+        shelf_event("status", doing)
+    });
 
     let opened = if autopilot { run.rpc.fence_autopilot(gen, rev).await } else { run.rpc.fence(true, gen, rev).await };
     if run.alive(gen).is_none() {

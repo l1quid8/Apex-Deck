@@ -840,6 +840,61 @@ struct IslandControllerTests {
         return defaults
     }
 
+    @Test(arguments: ["send","takeover","geometry","pause","stop","failure"])
+    func typedGoalWaitsForTheActualPanelFrame(_ mode: String) async throws {
+        let (ui, daemon, helper) = try await reserve(defaults: voiceDefaults("off"))
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        ui.openText()
+        ui.updateDraft("test input")
+        ui.updateIslandRects([[468,0,416,66]])
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "island_rects")
+        // Dismissing typing changes the panel before the previous bounds
+        // have been acknowledged. Text must not skip ahead of this update.
+        ui.updateIslandRects([[468,0,416,28]])
+        ui.submitDraft()
+        try await Task.sleep(for: .milliseconds(20))
+        try daemon.answer("ready")
+        try await waitUntil { daemon.server.hasPendingInput() }
+        let frame = try daemon.request()
+        try #require(frame["op"] as? String == "island_rects")
+        #expect(frame["rects"] as? [[Int]] == [[468,0,416,28]])
+        switch mode {
+        case "stop":
+            ui.stop()
+            #expect(!ui.isLive && !ui.busy)
+            return
+        case "failure":
+            try daemon.answer("ended")
+            try await waitUntil { !ui.isLive && !ui.busy }
+            return
+        case "pause": ui.togglePause()
+        case "takeover": ui.handle(.takeover(.keyboard))
+        case "geometry": ui.updateIslandRects([[468,0,416,66]])
+        default: break
+        }
+        try daemon.answer("ready")
+        if mode != "takeover" {
+            try await waitUntil { daemon.server.hasPendingInput() }
+            let next = try daemon.request()
+            let expected = mode == "pause" ? "pause" : mode == "geometry" ? "island_rects" : "text"
+            try #require(next["op"] as? String == expected)
+            if mode == "send" { #expect(next["text"] as? String == "test input") }
+            try daemon.answer(mode == "pause" ? "paused" : "ready")
+        }
+        try await waitUntil { !ui.busy }
+        try await Task.sleep(for:.milliseconds(25))
+        #expect(!daemon.server.hasPendingInput())
+        if mode == "takeover" { #expect(ui.model.phase == .held) }
+        if mode == "pause" { #expect(ui.paused) }
+        #expect(ui.draft == (mode == "send" ? "" : "test input"))
+    }
+
     @Test func typingDuringListeningDropsASpeechGoalWaitingBehindOnset() async throws {
         let engine = MuteEngine()
         let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("local"))

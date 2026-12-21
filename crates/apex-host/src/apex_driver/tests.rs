@@ -1490,6 +1490,12 @@ mod live {
             let done = r.app.goal_over().await;
             assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
             assert_eq!(last_text(&done).contains("Switched"),mode == "ok","{mode}: {:?}",last_text(&done));
+            let progress: Vec<_> = done.iter().filter(|v| v["event"] == "progress").collect();
+            if matches!(mode,"ok"|"uncertain") {
+                assert_eq!(progress.len(),1);
+                assert_eq!(progress[0]["message"],super::super::protocol::shelf_message("status","Switching tabs"));
+                assert!(done.windows(2).any(|w| w[0]["phase"] == "acting" && w[1]["event"] == "progress"));
+            } else { assert!(progress.is_empty()); }
             if mode == "uncertain" {
                 r.app.send("continue",json!({})).await;
                 r.app.until(|v|v["phase"]=="ready").await;

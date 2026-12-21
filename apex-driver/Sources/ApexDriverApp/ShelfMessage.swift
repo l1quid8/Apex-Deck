@@ -20,6 +20,23 @@ enum ShelfSpan: Equatable, Sendable {
 
 /// One shelf message, kept structured rather than pre-rendered.
 struct ShelfMessage: Equatable, Sendable {
+    enum Progress: String, Sendable { case thinking = "Thinking", working = "Working" }
+    // Only locally rendered phase changes may use the compact display.
+    // Host messages always retain their complete shelf, even with identical text.
+    private(set) var progress: Progress?
+
+    init(progress: Progress) {
+        self.init(.status, progress == .thinking ? "Thinking…" : "Working on it…")
+        self.progress = progress
+    }
+
+    init?(actionProgress: ShelfMessage) {
+        guard actionProgress.kind == .status, actionProgress.cue == nil, actionProgress.dials.isEmpty,
+              actionProgress.spans.count == 1, case .text = actionProgress.spans[0] else { return nil }
+        self = actionProgress
+        progress = .working
+    }
+
     static let confirmCue = "⌘↵ · Esc"
     static let maxWords = 160
     static let maxSpans = 12

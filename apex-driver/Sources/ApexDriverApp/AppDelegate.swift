@@ -337,17 +337,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             return
         }
         guard let layout = currentLayout() else { stop(); return }
-        let open = controller.shelf != nil
-        let bounds = layout.exclusion
-        let height = IslandLayout.barHeight + (open ? IslandLayout.shelfHeight : 0)
-        let frame = NSRect(x: bounds.minX, y: bounds.maxY - height, width: bounds.width, height: height)
+        let open = controller.shelf != nil && controller.model.compactProgress(in: layout) == nil
+        let frame = layout.panelFrame(shelfOpen: open)
         let view = IslandView(controller: controller, layout: layout, shelfOpen: open)
         let panel = self.panel ?? IslandPanel()
         self.panel = panel
         panel.setFrame(frame, display: true)
         // The helper must not read the Island's own pixels as a takeover.
         controller.updateIslandRects([IslandRects.global(
-            frame: frame, primaryScreenHeight: NSScreen.screens.first?.frame.height ?? frame.maxY)])
+            frame: panel.frame, primaryScreenHeight: NSScreen.screens.first?.frame.height ?? frame.maxY)])
         if let hosting {
             hosting.rootView = view
         } else {

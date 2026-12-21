@@ -95,7 +95,7 @@ import Testing
     @Test func theSessionEncoderProducesExactlyTheCommittedLines() async throws {
         let daemon = try Self.pair(), helper = try Self.pair()
         let session = RuntimeSession(connections: .init(service: { daemon.client }, activate: {}, helper: { helper.client }),
-                                     onEvent: { _ in }, onLoss: {})
+                                     onEvent: { _, _ in }, onLoss: {})
         session.setConsentOptions(.init(profile: "profile-1", voice: .local))
         let commands: [(RuntimeSession.Command, String)] = [
             (.reserve, "reserved"), (.consent, "ready"),
