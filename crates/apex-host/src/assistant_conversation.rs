@@ -57,6 +57,7 @@ mod tests {
                     plan: false,
                     checklists: Default::default(),
                     plan_runs: Default::default(),
+                    sub_thread_seed: None,
                 },
             }],
             evidence: vec![ConversationEvidence {
@@ -726,6 +727,7 @@ mod tests {
                 plan: false,
                 checklists: Default::default(),
                 plan_runs: Default::default(),
+                sub_thread_seed: None,
             },
         }
     }

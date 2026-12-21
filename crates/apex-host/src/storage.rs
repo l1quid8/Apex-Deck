@@ -172,6 +172,10 @@ pub struct ChatRoomMeta {
     /// Host-private idempotency digest for `sub_thread_create` retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_thread_create_digest: Option<String>,
+    /// Where in the parent this sub-thread was started: the reply's `origin_seq`.
+    /// Written once, with the same value as the room's `SubThreadSeed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_origin_seq: Option<usize>,
 }
 
 /// The Work room a chat is being moved into, saved before that room exists.
@@ -235,6 +239,9 @@ pub struct ChatListEntry {
     /// Explicit one-level parent room ID (omitted for top-level roots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// The parent reply it was started from, as `ChatRoomMeta::branch_origin_seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_origin_seq: Option<usize>,
 }
 
 /// The folders a paired phone may turn a chat into a Work thread inside. Only
@@ -1809,6 +1816,7 @@ impl Store {
                 promoted_to: meta.promoted_to,
                 moved_to: meta.moved_to,
                 profiles,
+                branch_origin_seq: parent_id.as_ref().and(meta.branch_origin_seq),
                 parent_id,
             });
         }

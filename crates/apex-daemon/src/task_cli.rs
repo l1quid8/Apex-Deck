@@ -95,6 +95,17 @@ fn endpoint(socket: &std::path::Path) -> std::path::PathBuf {
     socket.to_path_buf()
 }
 
+/// The daemon's socket with this agent's room and id, from the environment.
+/// The socket is given only at Full access; without it there is nothing to ask.
+pub(crate) fn connect() -> Result<(crate::ipc::BlockingStream, String, String), String> {
+    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let (Some(socket), Some(room), Some(bot)) = (env("APEX_DECK_PHONE_SOCKET"), env("APEX_DECK_ROOM"), env("APEX_DECK_BOT")) else {
+        return Err(NOT_IN_A_TURN.into());
+    };
+    let stream = crate::ipc::connect_blocking(&endpoint(std::path::Path::new(&socket))).map_err(|_| NOT_REACHABLE)?;
+    Ok((stream, room, bot))
+}
+
 /// Runs `task <args>` and returns the exit code.
 pub fn main(args: &[String]) -> i32 {
     let parsed = match parse(args) {
@@ -104,15 +115,12 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    // The socket is given only at Full access; without it there is nothing to ask.
-    let (Some(socket), Some(room), Some(bot)) = (env("APEX_DECK_PHONE_SOCKET"), env("APEX_DECK_ROOM"), env("APEX_DECK_BOT")) else {
-        eprintln!("{NOT_IN_A_TURN}");
-        return 1;
-    };
-    let Ok(stream) = crate::ipc::connect_blocking(&endpoint(std::path::Path::new(&socket))) else {
-        eprintln!("{NOT_REACHABLE}");
-        return 1;
+    let (stream, room, bot) = match connect() {
+        Ok(connected) => connected,
+        Err(why) => {
+            eprintln!("{why}");
+            return 1;
+        }
     };
     let cwd = std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
     // The command runs with this agent's environment, minus Deck's socket.

@@ -23,6 +23,7 @@ mod mention;
 mod participant;
 mod participant_holds;
 mod room;
+mod sub_thread_seed;
 pub mod testing;
 mod types;
 mod view;
@@ -38,6 +39,7 @@ pub use participant::{
     AdminTurn, ComputerTurn, DeltaSink, Participant, ParticipantError, Progress, ProgressSink, Reply, TurnRequest,
 };
 pub use participant_holds::{HeldMessage, ParticipantHold, ParticipantHolds};
+pub use sub_thread_seed::{quote, SeedMessage, SubThreadSeed, MAX_SEED_CHARS};
 pub use room::{decide_room_action, ChangeRecord, ClientMessageRecord, ClientMessageRequest, ClientMessageState, Compaction, Room, RoomEvent, RoomKind, RoomOptions, RoomSnapshot, TurnPolicy};
 pub use write_gate::{CheckoutWriteGate, WriteLease, WriteWaitError};
 pub use types::{

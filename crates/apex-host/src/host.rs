@@ -2013,8 +2013,9 @@ impl Host {
         parent_id: String,
         id: String,
         title: Option<String>,
+        anchor: Option<crate::sub_threads::SubThreadAnchor>,
     ) -> Result<RoomSnapshot, String> {
-        let digest = crate::sub_threads::create_request_digest(&parent_id, &id, title.as_deref());
+        let digest = crate::sub_threads::create_request_digest(&parent_id, &id, title.as_deref(), anchor);
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         let parent_deleted = self.store.deleted_threads()?.contains(&parent_id);
         let parent_saved = self.store.room(&parent_id)?;
@@ -2044,6 +2045,19 @@ impl Host {
             }
             return Err("A thread with that id already exists.".into());
         }
+        // After the retry check: a retry must find its sub-thread even when the parent has moved on.
+        if let Some(anchor) = &anchor {
+            anchor.check(&parent_saved.snapshot.transcript)?;
+        }
+        let now = now_millis();
+        let seed = apex_core::SubThreadSeed::new(
+            parent_id.clone(),
+            crate::sub_threads::sanitize_manifest_title(parent_meta.as_ref().map_or("", |meta| &meta.title)),
+            now,
+            &parent_saved.snapshot.transcript,
+            &parent_saved.snapshot.participants,
+            anchor.map(|anchor| anchor.seq),
+        );
         // Start with an empty child using parent's participants reset to least-privilege Read access.
         let options = apex_core::RoomOptions::default();
         let cwd = if parent_saved.snapshot.kind == apex_core::RoomKind::Work {
@@ -2058,10 +2072,10 @@ impl Host {
                 p.media = None;
             }
         }
-        let now = now_millis();
         let mut initial_meta = crate::storage::ChatRoomMeta {
             parent_id: Some(parent_id.clone()),
             sub_thread_create_digest: Some(digest.clone()),
+            branch_origin_seq: seed.branch_origin_seq,
             updated_at: now,
             metadata_revision: 1,
             ..Default::default()
@@ -2082,7 +2096,7 @@ impl Host {
             false,
             true,
             None,
-            Some(initial_meta),
+            Some((initial_meta, seed)),
         )?;
         drop(_lifecycle);
         self.emit(HostEvent::ThreadCatalogChanged {});
@@ -2173,6 +2187,55 @@ impl Host {
             &saved.snapshot.transcript,
             &question,
         ))
+    }
+
+    /// `"$APEX_DECK_BIN" thread parent`: what the parent of `room` says now.
+    /// Only for an agent that is working in `room` at Full access, as for
+    /// `task start`; the socket this arrives on is given to no one else.
+    pub fn thread_parent_read(
+        &self,
+        room: String,
+        bot: String,
+        recent: Option<usize>,
+        message: Option<String>,
+    ) -> Result<crate::parent_read::ParentRead, String> {
+        const WORKING: &str = "Only an agent that is working in this thread can read its parent.";
+        let pick = crate::parent_read::Pick::from_request(recent, message)?;
+        let handle = self.handle(&room).map_err(|_| WORKING.to_string())?;
+        if !handle.live.lock().unwrap().view.active.contains(bot.as_str()) {
+            return Err(WORKING.into());
+        }
+        let access = handle.checkpoint.lock().unwrap().snapshot.participants.iter()
+            .find(|p| p.id.as_str() == bot).map(|p| p.access).ok_or(WORKING)?;
+        if access != Access::Full || handle.plan.load(Ordering::SeqCst) {
+            return Err("Reading the parent thread needs Full access, outside Plan mode.".into());
+        }
+        drop(handle);
+        self.parent_page(&room, &pick)
+    }
+
+    /// The parent of `room`, under the same rules as `linked_thread_query`.
+    fn parent_page(&self, room: &str, pick: &crate::parent_read::Pick) -> Result<crate::parent_read::ParentRead, String> {
+        use crate::parent_read::{read, ParentRead};
+        let metas = self.store.chat_metas_held()?;
+        let Some(meta) = metas.get(room) else { return Ok(ParentRead::NotSubThread) };
+        let Some(parent_id) = crate::sub_threads::clean_parent_id(room, meta.parent_id.as_deref()) else {
+            return Ok(ParentRead::NotSubThread);
+        };
+        let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+        if crate::sub_threads::direct_link_direction(room, &parent_id, &metas, &deleted)
+            != Some(crate::sub_threads::LinkedThreadDirection::Parent)
+        {
+            return Ok(ParentRead::Unavailable);
+        }
+        let (Some(child), Some(parent)) = (self.store.room(room)?, self.store.room(&parent_id)?) else {
+            return Ok(ParentRead::Unavailable);
+        };
+        if !self.linked_rooms_compatible(room, &child, &parent_id, &parent) {
+            return Ok(ParentRead::Unavailable);
+        }
+        let title = metas.get(&parent_id).map_or("", |meta| &meta.title);
+        Ok(read(&parent_id, title, meta.branch_origin_seq, &parent.snapshot, pick))
     }
 
     fn room_set_trashed_checked(&self, id: String, trashed: bool, expected: Option<u64>, created_room: Option<&str>) -> Result<crate::storage::ChatRoomMeta, String> {
@@ -2478,8 +2541,9 @@ impl Host {
         saved_only: bool,
         create_only: bool,
         chat_project: Option<crate::personal_workspace::ProjectRef>,
-        initial_meta: Option<crate::storage::ChatRoomMeta>,
+        sub_thread: Option<(crate::storage::ChatRoomMeta, apex_core::SubThreadSeed)>,
     ) -> Result<RoomSnapshot, String> {
+        let (initial_meta, seed) = sub_thread.unzip();
         if chat_project.is_some() && (!create_only || !default_kind.is_chat()) {
             return Err("A chat project can only be assigned when creating a talk-only thread.".into());
         }
@@ -2642,7 +2706,7 @@ impl Host {
                 settled_plan_runs = saved.snapshot.settle_plan_runs();
                 Room::restore(roster, saved.snapshot)
             }
-            None => Room::new(roster, options).with_kind(kind),
+            None => Room::new(roster, options).with_kind(kind).with_sub_thread_seed(seed),
         };
         let snapshot = room.snapshot();
         let deleted = Arc::<AtomicBool>::default();
@@ -8901,6 +8965,11 @@ impl Host {
         let mut clean = snapshot.fork(snapshot.transcript.len());
         clean.changes.clear();
         clean.baseline = None;
+        // A sub-thread that changes folder is still that sub-thread. The seed comes
+        // from this host's copy, never from the caller's snapshot.
+        if replace {
+            clean.sub_thread_seed = self.store.room(&id)?.and_then(|saved| saved.snapshot.sub_thread_seed);
+        }
         let saved = SavedRoom {
             mounts: vec![],
             cwd: cwd.filter(|c| !c.is_empty()),
@@ -20569,19 +20638,19 @@ mod assistant_permission_delivery_tests {
 
         // 1. Metadata save failure during creation leaves zero room, zero meta, zero tombstone.
         host.store.fail_next_meta_save();
-        assert!(host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into())).is_err());
+        assert!(host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into()), None).is_err());
         assert!(host.store.room("child-1").unwrap().is_none());
         assert!(host.store.chat_meta("child-1").unwrap().is_none());
         assert!(!host.store.deleted_threads().unwrap().iter().any(|id| id == "child-1"));
 
         // 2. Room file save failure during creation rolls back chat-meta-v1.json cleanly.
         host.store.fail_next_room_save();
-        assert!(host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into())).is_err());
+        assert!(host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into()), None).is_err());
         assert!(host.store.room("child-1").unwrap().is_none());
         assert!(host.store.chat_meta("child-1").unwrap().is_none());
 
         // 3. Successful creation clamps participant access to Read (never copies parent's Full).
-        let snap = host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into())).unwrap();
+        let snap = host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into()), None).unwrap();
         assert!(snap.transcript.is_empty());
         assert_eq!(snap.participants.len(), 1);
         assert_eq!(snap.participants[0].access, Access::Read);
@@ -20590,19 +20659,126 @@ mod assistant_permission_delivery_tests {
         assert_eq!(meta.title, "Auth");
 
         // 4. Identical retry is idempotent; conflicting request fails closed; depth-2 fails closed.
-        let retry = host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into())).unwrap();
+        let retry = host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into()), None).unwrap();
         assert_eq!(retry.participants[0].access, Access::Read);
-        assert!(host.sub_thread_create("parent".into(), "child-1".into(), Some("Different".into())).is_err());
-        assert!(host.sub_thread_create("child-1".into(), "grandchild".into(), None).is_err());
+        assert!(host.sub_thread_create("parent".into(), "child-1".into(), Some("Different".into()), None).is_err());
+        assert!(host.sub_thread_create("child-1".into(), "grandchild".into(), None, None).is_err());
 
         // 5. Concurrent identical creation serializes cleanly with zero orphans.
         let h1 = Arc::clone(&host);
         let h2 = Arc::clone(&host);
-        let t1 = std::thread::spawn(move || h1.sub_thread_create("parent".into(), "child-race".into(), Some("Race".into())));
-        let t2 = std::thread::spawn(move || h2.sub_thread_create("parent".into(), "child-race".into(), Some("Race".into())));
+        let t1 = std::thread::spawn(move || h1.sub_thread_create("parent".into(), "child-race".into(), Some("Race".into()), None));
+        let t2 = std::thread::spawn(move || h2.sub_thread_create("parent".into(), "child-race".into(), Some("Race".into()), None));
         assert!(t1.join().unwrap().is_ok());
         assert!(t2.join().unwrap().is_ok());
         assert_eq!(host.store.chat_meta("child-race").unwrap().unwrap().parent_id.as_deref(), Some("parent"));
+
+        host.shutdown();
+        drop(host);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// A Work thread "parent" titled Auth, with one question and one reply, on disk.
+    fn anchored_parent(host: &Arc<Host>, data: &Path) -> String {
+        let project = data.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_string_lossy().into_owned();
+        let bot: ParticipantConfig = serde_json::from_value(serde_json::json!({
+            "id": "bot-a", "display_name": "Bot A", "access": "full", "backend": { "kind": "scripted", "lines": [] }
+        })).unwrap();
+        let mut snapshot = Room::new(vec![], RoomOptions::default()).snapshot();
+        snapshot.participants = vec![bot];
+        for (seq, speaker, text) in [(0, apex_core::Speaker::Human, "Which key?"), (1, apex_core::Speaker::Bot(ParticipantId::new("bot-a")), "origin_seq")] {
+            snapshot.transcript.push(serde_json::from_value(serde_json::json!({
+                "seq": seq, "originSeq": seq + 10, "speaker": serde_json::to_value(speaker).unwrap(), "text": text
+            })).unwrap());
+        }
+        host.room_import("parent".into(), snapshot, Some(cwd.clone()), false).unwrap();
+        host.chat_update_meta("parent".into(), Some("Auth".into()), None, None).unwrap();
+        cwd
+    }
+
+    #[test]
+    fn a_sub_thread_started_from_a_reply_keeps_a_frozen_copy_in_one_save() {
+        let (host, runtime, data) = sub_thread_test_host("sub-thread-anchor");
+        let cwd = anchored_parent(&host, &data);
+        let at = |seq, origin_seq| Some(crate::sub_threads::SubThreadAnchor { seq, origin_seq });
+        let create = |id: &str, anchor| host.sub_thread_create("parent".into(), id.into(), None, anchor);
+
+        assert!(create("c", at(0, 10)).unwrap_err().contains("agent's reply"));
+        assert!(create("c", at(1, 1)).unwrap_err().contains("moved"));
+        host.store.fail_next_room_save();
+        assert!(create("c", at(1, 11)).is_err());
+        assert!(host.store.room("c").unwrap().is_none() && host.store.chat_meta("c").unwrap().is_none());
+
+        let seed = create("c", at(1, 11)).unwrap().sub_thread_seed.unwrap();
+        assert_eq!((seed.parent_id.as_str(), seed.parent_title.as_str(), seed.branch_origin_seq), ("parent", "Auth", Some(11)));
+        assert_eq!((seed.prompt.as_ref().unwrap().text.as_str(), seed.reply.as_ref().unwrap().text.as_str()), ("Which key?", "origin_seq"));
+        assert_eq!(seed.reply.as_ref().unwrap().speaker_label, "Bot A");
+        assert_eq!(host.store.chat_meta("c").unwrap().unwrap().branch_origin_seq, seed.branch_origin_seq);
+        let listed = |id: &str| host.store.chat_list().unwrap().into_iter().find(|row| row.id == id).unwrap();
+        assert_eq!((listed("c").branch_origin_seq, listed("parent").branch_origin_seq), (Some(11), None));
+        let menu = create("menu", None).unwrap().sub_thread_seed.unwrap();
+        assert_eq!((menu.parent_title.as_str(), menu.branch_origin_seq, menu.prompt, menu.reply), ("Auth", None, None, None));
+
+        // The parent is renamed and emptied: the copy stays, and a retry still finds its sub-thread.
+        host.chat_update_meta("parent".into(), Some("Renamed".into()), None, None).unwrap();
+        let mut emptied = host.store.room("parent").unwrap().unwrap();
+        emptied.snapshot.transcript.clear();
+        host.store.save_room("parent", &emptied).unwrap();
+        assert_eq!(create("c", at(1, 11)).unwrap().sub_thread_seed.as_ref(), Some(&seed));
+        assert!(create("c", None).is_err());
+        assert!(create("c", at(1, 12)).is_err());
+
+        // Choosing another folder replaces the room but not where it came from.
+        let mut sent = host.store.room("c").unwrap().unwrap().snapshot;
+        sent.sub_thread_seed.as_mut().unwrap().parent_title = "Forged".into();
+        host.room_import("c".into(), sent, Some(cwd), true).unwrap();
+        assert_eq!(host.store.room("c").unwrap().unwrap().snapshot.sub_thread_seed, Some(seed));
+
+        host.shutdown();
+        drop(host);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn thread_parent_answers_only_a_working_full_agent_about_its_own_parent() {
+        use crate::parent_read::ParentRead;
+        let (host, runtime, data) = sub_thread_test_host("thread-parent-read");
+        anchored_parent(&host, &data);
+        host.sub_thread_create("parent".into(), "c".into(), None, Some(crate::sub_threads::SubThreadAnchor { seq: 1, origin_seq: 11 })).unwrap();
+        let ask = |room: &str, bot: &str| host.thread_parent_read(room.into(), bot.into(), None, None);
+        let work = |room: &str, bot: &str| host.handle(room).unwrap().live.lock().unwrap().view.active.insert(bot.into());
+        let raise = |room: &str| host.handle(room).unwrap().checkpoint.lock().unwrap().snapshot.participants[0].access = Access::Full;
+
+        assert!(ask("c", "bot-a").unwrap_err().contains("working in this thread"));
+        work("c", "bot-a");
+        work("c", "stranger");
+        assert!(ask("c", "bot-a").unwrap_err().contains("needs Full access"), "sub-thread agents start at Read");
+        raise("c");
+        assert!(ask("c", "stranger").is_err());
+        let ParentRead::Ok(page) = ask("c", "bot-a").unwrap() else { panic!("the parent is readable") };
+        assert_eq!((page.title.as_str(), page.branch_origin_seq), ("Auth", Some(11)));
+        assert_eq!(page.messages.iter().map(|m| (m.seq, m.speaker.as_str())).collect::<Vec<_>>(), [(10, "User"), (11, "Bot A")]);
+        host.handle("c").unwrap().plan.store(true, Ordering::SeqCst);
+        assert!(ask("c", "bot-a").is_err(), "a planning turn has no command line");
+        host.handle("c").unwrap().plan.store(false, Ordering::SeqCst);
+
+        host.room_open("parent".into(), vec![], RoomOptions::default(), None, true).unwrap();
+        work("parent", "bot-a");
+        raise("parent");
+        assert_eq!(ask("parent", "bot-a").unwrap(), ParentRead::NotSubThread);
+        // The parent goes to the trash on its own record, as after a crash part way.
+        host.store.update_chat_meta("parent", |meta| meta.trashed_at = Some(1)).unwrap();
+        assert_eq!(ask("c", "bot-a").unwrap(), ParentRead::Unavailable);
+        host.store.update_chat_meta("parent", |meta| meta.trashed_at = None).unwrap();
+        // A parent in another folder is out of scope, as for linked-thread questions.
+        let mut elsewhere = host.store.room("parent").unwrap().unwrap();
+        elsewhere.cwd = Some(data.to_string_lossy().into_owned());
+        host.store.save_room("parent", &elsewhere).unwrap();
+        assert_eq!(ask("c", "bot-a").unwrap(), ParentRead::Unavailable);
 
         host.shutdown();
         drop(host);
@@ -20619,9 +20795,9 @@ mod assistant_permission_delivery_tests {
             "backend": { "kind": "scripted", "reply": "ok" }
         })).unwrap();
         host.room_open_with_kind("p".into(), apex_core::RoomKind::Chat, vec![bot], RoomOptions::default(), None, false, true, None).unwrap();
-        host.sub_thread_create("p".into(), "a".into(), Some("Active A".into())).unwrap();
-        host.sub_thread_create("p".into(), "b".into(), Some("Archived B".into())).unwrap();
-        host.sub_thread_create("p".into(), "c".into(), Some("Trashed C".into())).unwrap();
+        host.sub_thread_create("p".into(), "a".into(), Some("Active A".into()), None).unwrap();
+        host.sub_thread_create("p".into(), "b".into(), Some("Archived B".into()), None).unwrap();
+        host.sub_thread_create("p".into(), "c".into(), Some("Trashed C".into()), None).unwrap();
 
         host.chat_update_meta("b".into(), None, Some(true), None).unwrap();
         host.room_set_trashed("c".into(), true).unwrap();
@@ -20693,8 +20869,8 @@ mod assistant_permission_delivery_tests {
         })).unwrap();
         host.room_open_with_kind("p".into(), apex_core::RoomKind::Chat, vec![bot.clone()], RoomOptions::default(), None, false, true, None).unwrap();
         host.room_open_with_kind("unrelated".into(), apex_core::RoomKind::Chat, vec![bot], RoomOptions::default(), None, false, true, None).unwrap();
-        host.sub_thread_create("p".into(), "c1".into(), Some("Child 1".into())).unwrap();
-        host.sub_thread_create("p".into(), "c2".into(), Some("Child 2".into())).unwrap();
+        host.sub_thread_create("p".into(), "c1".into(), Some("Child 1".into()), None).unwrap();
+        host.sub_thread_create("p".into(), "c2".into(), Some("Child 2".into()), None).unwrap();
 
         // Direct room_delete and unconfirmed room_delete_owned both fail closed.
         assert!(host.room_delete("p".into()).is_err());
@@ -20705,7 +20881,7 @@ mod assistant_permission_delivery_tests {
         // Preview bound to 2 children becomes stale once a 3rd child is created.
         let stale_preview = host.room_delete_preview("p".into()).unwrap();
         assert_eq!(stale_preview.count, 2);
-        host.sub_thread_create("p".into(), "c3".into(), Some("Child 3".into())).unwrap();
+        host.sub_thread_create("p".into(), "c3".into(), Some("Child 3".into()), None).unwrap();
         assert!(host.room_delete_owned_confirmed("p".into(), Some(stale_preview.token)).await.is_err());
         assert!(host.store.room("p").unwrap().is_some());
         assert!(host.store.room("c3").unwrap().is_some());
@@ -20738,8 +20914,8 @@ mod assistant_permission_delivery_tests {
             "backend": { "kind": "scripted", "reply": "ok" }
         })).unwrap();
         host.room_create("parent".into(), vec![bot.clone()], RoomOptions::default(), Some(proj1.to_string_lossy().into_owned())).unwrap();
-        host.sub_thread_create("parent".into(), "child-1".into(), Some("Token reuse test".into())).unwrap();
-        host.sub_thread_create("parent".into(), "child-2".into(), Some("Sibling thread".into())).unwrap();
+        host.sub_thread_create("parent".into(), "child-1".into(), Some("Token reuse test".into()), None).unwrap();
+        host.sub_thread_create("parent".into(), "child-2".into(), Some("Sibling thread".into()), None).unwrap();
         host.room_create("other-proj".into(), vec![bot], RoomOptions::default(), Some(proj2.to_string_lossy().into_owned())).unwrap();
 
         // Save visible evidence message into child-1 without touching parent.

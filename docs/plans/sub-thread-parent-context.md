@@ -122,7 +122,7 @@ For more parent context: "$APEX_DECK_BIN" thread parent --help
 - Menu-created children (seed with no reply) get only the first line, without the reply reference.
 - **Next steps get it too, on purpose.** `request_for_capability` also feeds `next_steps_request` (around `room.rs:1756`). Suggestions in a sub-thread should know where it came from, so the preface is included there as well.
 - **Two titles are expected.** API-tool agents see the preface (the title when the sub-thread *started*) and the manifest (`api_tools/mod.rs:284`, the *current* title). The "started from" wording keeps the frozen title accurate. The room ID is the shared identity, and the manifest is unchanged.
-- Show the last line only when the agent has the Deck CLI at Full access (`has_deck_cli()` and `Access::Full`, the same gate as the `task start` line in `concurrent.rs`). For API-tool agents, point to `query_linked_thread` instead.
+- Show the last line only when the agent has the Deck CLI at Full access (`has_deck_cli()` and `Access::Full`, the same gate as the `task start` line in `concurrent.rs`). API-tool agents don't get it: their manifest already describes `query_linked_thread`, and only on turns where that tool exists.
 - The title is sanitized once at creation with `sanitize_manifest_title`. The quoted text sits inside untrusted delimiters.
 - The "For more parent context" line depends on the agent's access. Raising an agent to Full changes the block once, which costs one fresh session. That's acceptable and matches what an access change already does.
 - The API-tool manifest (`format_manifest_instructions`) stays as it is. Don't duplicate the pointer there.
@@ -142,14 +142,14 @@ A new noun beside `task` and `phone`: `crates/apex-daemon/src/thread_cli.rs`, ro
 - **Host:** `Host::linked_thread_read(source_id, mode)` delegates to a pure `sub_threads::read_parent(...)`, which reuses the `LinkedThreadQuery` authorization: same scope, `linked_rooms_compatible`, and not trashed or deleted. It's read-only. It takes no room lock longer than a snapshot read. The calling bot must be a participant in `room`.
 - **Output:** title, ID, anchor ref, the summary if one exists (≤ 8 KB), then messages as `seq:<n> · <speaker> · <time>` followed by the text (≤ 2,000 chars each, ≤ 32 KB total, with `partial: true` when cut). All parent text goes inside the same untrusted delimiters used for linked-thread excerpts.
 - **Exit codes:** `0` ok. `2` "This thread isn't a sub-thread." (no parent). `3` "The parent thread is in the trash or no longer exists." `1` usage error, not in a turn, or Deck unreachable. None of these crash. Messages go to stderr.
-- **Authority:** if this is added as a host `Command`, classify it in `crates/apex-daemon/src/authority.rs` exactly like `LinkedThreadQuery`.
+- **Authority:** classify `ThreadParentRead` like `TaskStatus`: `Policy::OPEN`, and `Need::Never` for paired devices. `LinkedThreadQuery` is `Policy::PROTECTED`, which needs a receipt from the app's own UI, so a command line could never call it. `Host::thread_parent_read` adds the `task start` gate instead: the bot must be working in `room` right now, at Full access and outside Plan mode. No text becomes newly reachable, because `RoomState` is already open on the same socket.
 - **Out of scope:** reading children (`thread children`), writes, and any other thread than your own parent.
 
-### 4.1 Access: decision for the user
+### 4.1 Access: Full-only (decided 2026-12-21)
 
 The CLI reaches Deck through `APEX_DECK_PHONE_SOCKET`, which only **Full** agents get (`phone_env.rs::shell_vars`). That socket is full-trust, so it can't be handed to lower-access agents. Sub-thread participants are created at **Read** access (`host.rs`, clamp on inherit). So with v1 as written, `thread parent` works only after the person raises an agent to Full.
 
-- **Recommended v1:** Full-only. It adds no new IPC surface. Read agents still get the pointer and seed every turn (§3.2), and API agents keep `query_linked_thread` at any access.
+- **v1:** Full-only. It adds no new IPC surface. Read agents still get the pointer and seed every turn (§3.2), and API agents keep `query_linked_thread` at any access.
 - **Later, if needed:** a separate read-only endpoint that accepts only `thread_parent_read`, with a per-turn token. It's a new listener, so it's high-risk and gets its own spec.
 
 ## 5. UI
