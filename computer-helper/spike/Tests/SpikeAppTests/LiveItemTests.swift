@@ -5,6 +5,33 @@ import XCTest
 @testable import SpikeApp
 
 final class LiveItemTests: XCTestCase {
+  func testFinderPublicationSeparatesMissingEvidenceFromConflict() {
+    func state(_ active: Int? = 2, _ control: Int? = 22, _ owner: Int? = 2,
+      _ role: String? = "AXOutline", _ name: String? = "Hill", _ id: CGWindowID? = 24,
+      _ frame: CGRect? = CGRect(x:1,y:2,width:300,height:240)) -> LiveItemReader.Publication {
+      LiveItemReader.publication(source:1,outline:11,sourceID:23,destination:2,
+        active:active,control:control,owner:owner,role:role,expected:Array("Hill".utf16),
+        title:name,id:id,frame:frame)
+    }
+    XCTAssertEqual(state(),.ready)
+    XCTAssertEqual(state(1,11,1),.pending)
+    XCTAssertEqual(state(nil,nil,nil,nil,nil,nil,nil),.pending)
+    XCTAssertEqual(state(2,22,2,"AXOutline",nil),.pending)
+    XCTAssertEqual(state(2,22,2,"AXOutline","Hill",nil),.pending)
+    XCTAssertEqual(state(2,22,2,"AXOutline","Hill",24,nil),.pending)
+    XCTAssertEqual(state(2,22,2,"AXTextField",nil,nil,nil),.conflict)
+    XCTAssertEqual(state(1,12,1),.conflict)
+    XCTAssertEqual(state(2,11,1),.conflict)
+    XCTAssertEqual(state(3,22,2),.conflict)
+    XCTAssertEqual(state(2,22,3),.conflict)
+    XCTAssertEqual(state(2,22,2,"AXOutline","Hill",23),.conflict)
+    XCTAssertEqual(state(nil,nil,nil,nil,"Other"),.conflict)
+    XCTAssertTrue(LiveItemReader.held(41,source:[41],destination:[]))
+    XCTAssertFalse(LiveItemReader.held(41,source:[42],destination:[]))
+    XCTAssertFalse(LiveItemReader.held(41,source:[41],destination:[9]))
+    XCTAssertFalse(LiveItemReader.held(41,source:nil,destination:[]))
+  }
+
   func testAnUnknownRoleInsideTheWindowCannotBeTheCollapsedStatusStrip() {
     let window = CGRect(x:12,y:32,width:640,height:410)
     let box = CGRect(x:12,y:442,width:640,height:28)
@@ -96,21 +123,74 @@ final class LiveItemTests: XCTestCase {
     XCTAssertTrue(before.matches(opened,for:open))
     XCTAssertFalse(before.matches(result,for:open))
     XCTAssertFalse(before.matches(opened,for:pick))
+
+    let other = try XCTUnwrap(List(window:8,outline:9,frame:frame,parent:folder,path:[volume]+parts+[label],
+      rows:[],all:[],visible:[],selected:[]))
+    let replaced = try XCTUnwrap(List(window:8,outline:9,frame:frame,parent:rebound.location,
+      path:[volume]+parts+[label],rows:[],all:[],visible:[],selected:[]))
+    let wrongRow = try XCTUnwrap(read(main,selected:[51]))
+    let newSource = try XCTUnwrap(read([rebound,second],selected:[41]))
+    typealias Effect = List.Effect
+    let desired = Effect.pair(source:result,destination:other,id:11)
+    func verify(_ inputs: [Effect?], _ reply: AXError = .attributeUnsupported,
+      _ request: LiveItemRequest? = nil) -> Bool {
+      var reads = inputs
+      return before.confirmEffect(request ?? open,sourceID:10,reply:reply,check:{},
+        read:{ reads.isEmpty ? nil : reads.removeFirst() },wait:{})
+    }
+    XCTAssertTrue(verify([.single(before),nil,.single(result),desired,desired]))
+    XCTAssertTrue(verify([desired,desired],.success))
+    XCTAssertTrue(verify([.single(opened),.single(opened)],.success))
+    XCTAssertFalse(verify([.single(opened),.single(opened)]))
+    XCTAssertFalse(verify([desired,desired],.attributeUnsupported,pick))
+    XCTAssertFalse(verify([.single(result),.single(result)],.attributeUnsupported,pick))
+    for status: AXError in [.actionUnsupported,.apiDisabled,.cannotComplete,.illegalArgument,.failure,.invalidUIElement] {
+      XCTAssertFalse(verify([desired,desired],status))
+    }
+    for wrong: Effect in [
+      .conflict, .pair(source:result,destination:opened,id:11),
+      .pair(source:result,destination:other,id:10), .pair(source:result,destination:other,id:0),
+      .pair(source:result,destination:replaced,id:11), .pair(source:wrongRow,destination:other,id:11),
+      .pair(source:before,destination:other,id:11), .pair(source:newSource,destination:other,id:11)
+    ] {
+      XCTAssertFalse(verify([wrong,desired,desired]))
+      XCTAssertFalse(verify([wrong,wrong],.success))
+    }
+    XCTAssertFalse(verify([desired,nil,desired,desired]))
+    XCTAssertFalse(verify([desired,.pair(source:result,destination:other,id:12)]))
+    XCTAssertFalse(verify([desired]))
+    var stopped = 0
+    XCTAssertThrowsError(try before.confirmEffect(open,sourceID:10,reply:.attributeUnsupported,check:{
+      stopped += 1
+      if stopped == 4 { throw Refusal("stop") }
+    },read:{ desired },wait:{}))
+    let attempt = LiveItemAttempt()
+    var sent = 0
+    XCTAssertEqual(try attempt.invoke(check:{},{ sent += 1; return .attributeUnsupported }),.attributeUnsupported)
+    XCTAssertTrue(attempt.sent)
+    XCTAssertThrowsError(try attempt.invoke(check:{},{ sent += 1; return .success }))
+    XCTAssertEqual(sent,1)
+    let early = LiveItemAttempt()
+    XCTAssertThrowsError(try early.invoke(check:{ throw Refusal("stop") },{ sent += 1; return .success }))
+    XCTAssertFalse(early.sent)
+    XCTAssertEqual(sent,1)
     var series: [List?] = [before,nil,result,result]
     func next() -> List? { series.isEmpty ? nil : series.removeFirst() }
-    XCTAssertTrue(before.confirm(pick,check:{},read:next,wait:{}))
+    func sample() -> Effect? { next().map(Effect.single) }
+    XCTAssertTrue(before.confirmEffect(pick,sourceID:10,reply:.success,check:{},read:sample,wait:{}))
     series = [result,nil,result]
-    XCTAssertFalse(before.confirm(pick,check:{},read:next,wait:{}))
+    XCTAssertFalse(before.confirmEffect(pick,sourceID:10,reply:.success,check:{},read:sample,wait:{}))
     series = [opened,opened]
-    XCTAssertTrue(before.confirm(open,check:{},read:next,wait:{}))
+    XCTAssertTrue(before.confirmEffect(open,sourceID:10,reply:.success,check:{},read:sample,wait:{}))
     series = [result,result]
     var checks = 0
-    XCTAssertThrowsError(try before.confirm(pick,check:{
+    XCTAssertThrowsError(try before.confirmEffect(pick,sourceID:10,reply:.success,check:{
       checks += 1
       if checks == 4 { throw Refusal("cancelled") }
-    },read:next,wait:{}))
+    },read:sample,wait:{}))
     var clock = 0.0
-    XCTAssertFalse(before.confirm(pick,check:{},read:{ clock += 0.85; return result },now:{ clock },wait:{}))
+    XCTAssertFalse(before.confirmEffect(pick,sourceID:10,reply:.success,check:{},
+      read:{ clock += 0.85; return .single(result) },now:{ clock },wait:{}))
   }
 
   func testFullLocalIdentityAndPathBarRequired() throws {

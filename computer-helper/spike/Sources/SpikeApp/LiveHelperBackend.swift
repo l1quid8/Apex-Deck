@@ -3546,7 +3546,7 @@ extension LiveHelperBackend {
     else { throw LiveNotDelivered(code:"target_changed") }
     let row = approved.list.rows[index]
     let point = CGPoint(x:row.field.midX,y:row.field.midY)
-    let attempt = LiveDocumentAttempt()
+    let attempt = LiveItemAttempt()
     latch.beginAction(id)
     defer { latch.endAction(id) }
     func front() -> Bool {
@@ -3574,7 +3574,7 @@ extension LiveHelperBackend {
         try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:check,
           front:front,idle:{ Input.idlePointer() })
       }
-      try attempt.set(gate:last) {
+      let reply = try attempt.invoke(check:last) {
         switch request.action {
         case .select:
           return AXUIElementSetAttributeValue(latest.outline,"AXSelectedRows" as CFString,selected)
@@ -3582,7 +3582,14 @@ extension LiveHelperBackend {
           return AXUIElementPerformAction(row.label,"AXOpen" as CFString)
         }
       }
-      guard try latest.confirm(request,check:gate,read:{ self.itemList(t) }) else { throw Refusal("target_changed") }
+      guard try latest.confirmEffect(request,sourceID:t.windowID,reply:reply,check:gate,read:{
+        self.ax.withDeadline(0.50) {
+          guard let end = Thread.current.threadDictionary["axDeadline"] as? Double,
+            let result = LiveItemReader.effect(t,original:latest,request:request),
+            ProcessInfo.processInfo.systemUptime < end else { return nil }
+          return result
+        }
+      }) else { throw Refusal("target_changed") }
       try gate()
       return true
     } catch { throw Self.settled(error,sent:attempt.sent,acting:false) }

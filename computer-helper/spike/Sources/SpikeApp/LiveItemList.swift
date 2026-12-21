@@ -1,5 +1,21 @@
 #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
 import Foundation
+import ApplicationServices
+import SpikeCore
+
+/// Preserve the actual native reply. An error can arrive after the effect.
+final class LiveItemAttempt {
+  private(set) var sent = false
+
+  func invoke(check: () throws -> Void, _ submit: () -> AXError) throws -> AXError {
+    guard !sent else { throw Refusal("action_replayed") }
+    try check()
+    sent = true
+    let reply = submit()
+    try check()
+    return reply
+  }
+}
 
 /// Complete, unscrolled list and the native handles used to address it.
 /// A visible name alone cannot authorize either operation.
@@ -57,23 +73,54 @@ struct LiveItemList<H: Equatable>: Equatable {
     }
   }
 
+  enum Effect: Equatable {
+    case single(LiveItemList)
+    case pair(source: LiveItemList, destination: LiveItemList, id: CGWindowID)
+    case conflict
+  }
+
+  private func chosen(_ later: Self, _ index: Int) -> Bool {
+    later.window == window && later.frame == frame && later.parent == parent
+      && later.outline == outline && later.rows == rows && later.selected == index
+  }
+
   /// No second write. An interrupted read or a different result cannot
   /// turn a successful API return into proof of the requested effect.
-  func confirm(_ request: LiveItemRequest, check: () throws -> Void, read: () -> Self?,
+  func confirmEffect(_ request: LiveItemRequest, sourceID: CGWindowID, reply: AXError,
+    check: () throws -> Void, read: () -> Effect?,
     now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
     wait: () -> Void = { Thread.sleep(forTimeInterval:0.045) }) rethrows -> Bool {
+    // An advertised AXOpen can return attributeUnsupported even after
+    // selecting the directory and opening a second window. Accept only
+    // that independent two-window proof, never that status by itself.
+    guard sourceID != 0, let index = target(request),
+      reply == .success || (request.action == .openFolder && reply == .attributeUnsupported)
+    else { return false }
     let end = now() + 1.6
-    var confirmed: Self?
+    var confirmed: Effect?
     for _ in 0..<18 {
       try check()
       guard now() < end else { return false }
       let next = read()
       try check()
       guard now() < end else { return false }
-      if let next, matches(next,for:request) {
-        if let confirmed { return next == confirmed }
-        confirmed = next
-      } else if confirmed != nil || (next != nil && next != self) { return false }
+      let matched: Bool
+      switch next {
+      case nil: matched = false
+      case .conflict: return false
+      case .single(let current):
+        matched = reply == .success && matches(current,for:request)
+        if !matched && current != self && !(request.action == .openFolder && chosen(current,index)) {
+          return false
+        }
+      case .pair(let source,let destination,let id):
+        guard request.action == .openFolder, id != 0, id != sourceID, chosen(source,index),
+          destination.window != window, destination.outline != outline,
+          destination.parent == rows[index].location, destination.selected == nil else { return false }
+        matched = true
+      }
+      if let confirmed { return matched && next == confirmed }
+      if matched { confirmed = next }
       wait()
     }
     return false

@@ -22,22 +22,34 @@ enum LiveItemReader {
     return true
   }
 
-  static func window(_ t: WindowTarget, focus: AXUIElement) -> Bool {
-    let owner = t.app.processIdentifier
+  /// A desktop surface never counts as a standard window. Do not
+  /// descend into it, or ignore any other kind of extra surface.
+  private static func inventory(_ owner: pid_t) -> [AXUIElement]? {
     let app = AXUIElementCreateApplication(owner)
+    guard let all = attr(app,kAXWindowsAttribute) as? [AXUIElement], all.count <= 3,
+      all.allSatisfy({ pid($0) == owner }) else { return nil }
+    let windows = all.filter {
+      !(string($0,kAXRoleAttribute) == "AXScrollArea" && string($0,kAXSubroleAttribute) == "AXDesktop")
+    }
+    return all.count - windows.count <= 1 ? windows : nil
+  }
+
+  private static func bound(_ t: WindowTarget, outline: AXUIElement) -> Bool {
+    let owner = t.app.processIdentifier
     guard t.app.isActive, !t.app.isTerminated, t.app.launchDate == t.launch,
       pid(t.window) == owner, windowNumber(t.window) == t.windowID, rect(t.window) == t.frame,
-      let windows = attr(app,kAXWindowsAttribute) as? [AXUIElement],
-      windows.count <= 2, windows.filter({ same($0,t.window) }).count == 1,
-      windows.allSatisfy({ same($0,t.window) || (pid($0) == owner &&
-        string($0,kAXRoleAttribute) == "AXScrollArea" && string($0,kAXSubroleAttribute) == "AXDesktop") }),
       string(t.window,kAXRoleAttribute) == kAXWindowRole, string(t.window,kAXSubroleAttribute) == "AXStandardWindow",
       attr(t.window,kAXMinimizedAttribute) as? Bool == false, attr(t.window,kAXModalAttribute) as? Bool == false,
-      same(element(app,kAXFocusedWindowAttribute),t.window), same(element(app,kAXFocusedUIElementAttribute),focus),
-      pid(focus) == owner, same(element(focus,kAXWindowAttribute),t.window),
-      string(focus,kAXRoleAttribute) == "AXOutline", attr(focus,kAXEnabledAttribute) as? Bool == true,
-      safe(focus,root:owner) else { return false }
+      pid(outline) == owner, same(element(outline,kAXWindowAttribute),t.window),
+      string(outline,kAXRoleAttribute) == "AXOutline", attr(outline,kAXEnabledAttribute) as? Bool == true,
+      safe(outline,root:owner) else { return false }
     return true
+  }
+
+  static func window(_ t: WindowTarget, focus: AXUIElement) -> Bool {
+    let app = AXUIElementCreateApplication(t.app.processIdentifier)
+    return inventory(t.app.processIdentifier) == [t.window] && bound(t,outline:focus)
+      && same(element(app,kAXFocusedWindowAttribute),t.window) && same(element(app,kAXFocusedUIElementAttribute),focus)
   }
 
   private static func children(_ node: AXUIElement) -> [AXUIElement]? {
@@ -142,6 +154,10 @@ enum LiveItemReader {
     let app = AXUIElementCreateApplication(t.app.processIdentifier)
     guard trusted(t.app), let focus = element(app,kAXFocusedUIElementAttribute), window(t,focus:focus)
     else { return nil }
+    return list(t,focus:focus,verify:{ window(t,focus:focus) })
+  }
+
+  private static func list(_ t: WindowTarget, focus: AXUIElement, verify: () -> Bool) -> List? {
     var lists = 0, visits = 0, strips = 0, menus = 0
     var bar: AXUIElement?
     func find(_ node: AXUIElement, depth: Int) -> Bool {
@@ -194,9 +210,79 @@ enum LiveItemReader {
     let selected = rows.first(where:{ selection.contains($0.row) })?.location
     guard selection.isEmpty == (selected == nil), let (directory,path) = listPath(bar,selected:selected,in:t),
       let list = List(window:t.window,outline:focus,frame:t.frame,parent:directory,path:path,rows:rows,
-      all:all,visible:visible,selected:selection), window(t,focus:focus),
+      all:all,visible:visible,selected:selection), verify(),
       attr(focus,"AXSelectedRows") as? [AXUIElement] == selection else { return nil }
     return list
+  }
+
+  enum Publication { case pending, ready, conflict }
+
+  /// Finder may advertise a new window before it publishes the new
+  /// title and focused outline. A known different recipient is terminal.
+  static func publication<H: Equatable>(source: H, outline: H, sourceID: CGWindowID, destination: H,
+    active: H?, control: H?, owner: H?, role: String?, expected: [UInt16],
+    title: String?, id: CGWindowID?, frame: CGRect?) -> Publication {
+    if let title, !title.isEmpty && !title.utf16.elementsEqual(expected) { return .conflict }
+    if let id, id == sourceID || id == 0 { return .conflict }
+    if let role, role != "AXOutline" { return .conflict }
+    if let active, active != source && active != destination { return .conflict }
+    if let owner, owner != source && owner != destination { return .conflict }
+    if let owner, let active, owner != active { return .conflict }
+    if let control, let window = owner ?? active, (window == source) != (control == outline) {
+      return .conflict
+    }
+    guard active == destination, control != nil, owner == destination, role != nil,
+      let title, !title.isEmpty, id != nil, let frame, !frame.isEmpty, !frame.isInfinite else { return .pending }
+    return .ready
+  }
+
+  static func held<H: Equatable>(_ selected: H, source: [H]?, destination: [H]?) -> Bool {
+    source == [selected] && destination == []
+  }
+
+  /// Read-only proof after one invocation. The second window is never
+  /// promoted to a target and cannot authorize further input.
+  static func effect(_ t: WindowTarget, original: List, request: LiveItemRequest) -> List.Effect? {
+    let owner = t.app.processIdentifier
+    let app = AXUIElementCreateApplication(owner)
+    guard trusted(t.app), let windows = inventory(owner), windows.contains(t.window) else { return .conflict }
+    let active = element(app,kAXFocusedWindowAttribute)
+    let control = element(app,kAXFocusedUIElementAttribute)
+    let focusWindow = control.flatMap { element($0,kAXWindowAttribute) }
+    let role = control.flatMap { string($0,kAXRoleAttribute) }
+    if windows == [t.window] {
+      if let active, !same(active,t.window) { return .conflict }
+      if let focusWindow, !same(focusWindow,t.window) { return .conflict }
+      if let role, role != "AXOutline" { return .conflict }
+      if request.action == .select, let control, !same(control,original.outline) { return .conflict }
+      return read(t).map(List.Effect.single)
+    }
+    guard request.action == .openFolder, windows.count == 2, original.window == t.window,
+      let index = original.target(request), let other = windows.first(where:{ !same($0,t.window) })
+    else { return .conflict }
+    let id = windowNumber(other), frame = rect(other), title = string(other,kAXTitleAttribute)
+    switch publication(source:t.window,outline:original.outline,sourceID:t.windowID,destination:other,
+      active:active,control:control,owner:focusWindow,role:role,expected:request.name,title:title,id:id,frame:frame) {
+    case .conflict: return .conflict
+    case .pending: return nil
+    case .ready: break
+    }
+    guard let id, let frame, let title, let outline = control else { return nil }
+    let destination = WindowTarget(app:t.app,launch:t.launch,window:other,windowID:id,frame:frame,title:title)
+    func pair() -> Bool {
+      inventory(owner) == windows && bound(t,outline:original.outline) && bound(destination,outline:outline)
+        && string(other,kAXTitleAttribute)?.utf16.elementsEqual(request.name) == true
+        && same(element(app,kAXFocusedWindowAttribute),other) && same(element(app,kAXFocusedUIElementAttribute),outline)
+    }
+    guard pair() else { return .conflict }
+    guard let source = list(t,focus:original.outline,verify:pair),
+      let opened = list(destination,focus:outline,verify:pair) else { return pair() ? nil : .conflict }
+    let selected = original.rows[index]
+    guard held(selected.row,source:attr(original.outline,"AXSelectedRows") as? [AXUIElement],
+      destination:attr(outline,"AXSelectedRows") as? [AXUIElement]),
+      attr(selected.row,kAXSelectedAttribute) as? Bool == true, location(selected.label) == selected.location,
+      pair() else { return .conflict }
+    return .pair(source:source,destination:opened,id:id)
   }
 
   static func ready(_ expected: List, request: LiveItemRequest, in t: WindowTarget, exempt: [CGRect]) -> Bool {
