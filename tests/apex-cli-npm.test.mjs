@@ -14,6 +14,7 @@ function runLauncher({ standaloneDir, platformDir, args = [], env = {} }) {
     env: {
       ...process.env,
       APEX_CLI_NPM_TEST: '1',
+      APEX_CLI_NPM_TEST_UNAME: 'Darwin-arm64',
       APEX_CLI_NPM_TEST_STANDALONE: standaloneDir,
       APEX_CLI_NPM_TEST_PLATFORM: platformDir,
       ...env,
@@ -155,6 +156,7 @@ test('launcher finds platform dir via sibling layout', UNIX_ONLY, () => {
     env: {
       ...process.env,
       APEX_CLI_NPM_TEST: '1',
+      APEX_CLI_NPM_TEST_UNAME: 'Darwin-arm64',
       APEX_CLI_NPM_TEST_STANDALONE: provRoot,
       // No platform override, should find via sibling
     },
