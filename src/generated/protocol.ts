@@ -960,6 +960,8 @@ export type RunPlan = {
 
 export type RunnerActionPayload = {
   action: string;
+  /** Only read by `update_interval`: the new loop cadence in seconds. */
+  intervalSeconds?: number | null;
   limits?: RunnerLimits | null;
 };
 
@@ -985,6 +987,12 @@ export type RunnerCriteria = {
 
 export type RunnerKind = "goal" | "loop";
 
+/**
+ * Which guard stopped a run. `check_in` is soft: resume extends the window.
+ * `cost` and `invocations` are walls: the number has to change first.
+ */
+export type RunnerLimitKind = "check_in" | "cost" | "invocations";
+
 export type RunnerLimits = {
   lifetimeMs: number;
   maxCostMicros?: number | null;
@@ -1000,6 +1008,8 @@ export type RunnerReason = "human" | "approval" | "question" | "blocked" | "stuc
 export type RunnerSnapshot = {
   accounted?: Array<string>;
   changedPaths?: Array<string>;
+  /** Automatic check-ins so far, so each thread line reads differently. */
+  checkInCount?: number;
   checkResults?: Array<RunnerCheckResult>;
   checker?: string | null;
   checkpoint?: RunnerCheckpoint | null;
@@ -1012,6 +1022,11 @@ export type RunnerSnapshot = {
   inFlight?: string | null;
   intervalSeconds?: number | null;
   kind: RunnerKind;
+  /**
+   * Which guard the pause was, so a soft check-in and a hard wall read
+   * differently. Cleared on resume.
+   */
+  limitKind?: RunnerLimitKind | null;
   limits: RunnerLimits;
   madeChange?: boolean;
   nextRunAt?: number | null;
@@ -1026,6 +1041,14 @@ export type RunnerSnapshot = {
   schemaVersion: number;
   startedAt: number;
   usage: RunnerUsage;
+  /**
+   * Start of the current check-in window. `usage` stays cumulative while this
+   * moves forward on every soft resume, so a long run keeps its totals and
+   * still gets a fresh window instead of re-pausing on the same numbers.
+   */
+  windowStartedAt?: number;
+  /** Turns or runs spent inside the current window. */
+  windowTurns?: number;
   workerIndex?: number;
   workers?: Array<string>;
 };
@@ -3406,6 +3429,9 @@ export type Command = {
   };
   cmd: "room_runner_state";
 } | {
+  args: Record<string, never>;
+  cmd: "room_runners_list";
+} | {
   args: {
     request: number;
   };
@@ -5243,6 +5269,7 @@ export interface Commands {
   room_runner_state: {
     id: string;
   };
+  room_runners_list: Record<string, never>;
   room_set_options: {
     id: string;
     options: RoomOptions;
