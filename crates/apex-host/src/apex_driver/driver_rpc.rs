@@ -191,10 +191,10 @@ impl DriverRpc {
         self.call("driver/observe", params).await
     }
 
-    /// A local range operation never publishes the document or its contents.
-    pub(super) async fn observe_document(&self, view: u64, gen: u64, operation: &Value, from: Option<u64>) -> Reply {
+    /// Direct operations keep the document and other tab titles in the helper.
+    pub(super) async fn observe_direct(&self, view: u64, gen: u64, kind: &'static str, operation: &Value, from: Option<u64>) -> Reply {
         let mut params = json!({"view":view,"detail":"ax","planning_generation":gen,
-            "native_action":"document","document":operation});
+            "native_action":kind,(kind):operation});
         if let Some(from) = from { params["native_from"] = json!(from); }
         self.call("driver/observe",params).await
     }

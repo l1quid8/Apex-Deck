@@ -1,5 +1,5 @@
-//! One local document operation, initiated by an unambiguous request.
-//! The helper alone knows the file, original contents and resolved range.
+//! One local operation, initiated by an unambiguous request. Only the
+//! helper sees the original document contents or the rest of the tab list.
 //! A model cannot propose this operation or choose any of its arguments.
 
 use super::{confirm_and_act, Dispatch, Goal, Level, ReceiptStatus, Run};
@@ -12,6 +12,7 @@ pub(super) enum Operation<'a> {
     Select(&'a str, u32),
     Undo,
     Save,
+    Tab(&'a str),
 }
 
 impl Operation<'_> {
@@ -22,6 +23,7 @@ impl Operation<'_> {
             Self::Select(find, n) => json!({"kind":"select","find":find,"ordinal":n}),
             Self::Undo => json!({"kind":"undo"}),
             Self::Save => json!({"kind":"save"}),
+            Self::Tab(title) => json!({"title":title}),
         }
     }
 
@@ -32,6 +34,7 @@ impl Operation<'_> {
             Self::Select(find, n) => format!("Select occurrence {n} of “{find}” in this document?"),
             Self::Undo => "Ask the focused document to undo its last typing edit?".into(),
             Self::Save => "Save the focused document at its current location?".into(),
+            Self::Tab(title) => format!("Switch to the existing tab “{title}”?"),
         }
     }
 }
@@ -66,6 +69,9 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         }).ok_or(())
     };
     let op = match words.as_slice() {
+        ["switch" | "go", "to", "the", "tab", "titled" | "named", "v1"]
+            if goal.handles.len() == 1 => Operation::Tab(literal("v1")?),
+        ["switch" | "go", "to", "the", "tab", "titled" | "named", ..] => return Err(()),
         ["undo"] | ["undo", "the", "last", "edit" | "change"]
             if goal.handles.is_empty() => Operation::Undo,
         ["save"] | ["save", "this" | "the", "document" | "file"]
@@ -99,16 +105,17 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
 pub(super) struct Ready {
     view: u64,
     operation: Value,
+    pub(super) kind: &'static str,
 }
 
 impl Ready {
     pub(super) fn proposal(&self, view: u64) -> Option<Value> {
-        (self.view == view).then(|| json!({"verb":"document","view":view,"operation":self.operation}))
+        (self.view == view).then(|| json!({"verb":self.kind,"view":view,"operation":self.operation}))
     }
 }
 
-fn reference(value: &Value, view: u64) -> Option<&str> {
-    if value.as_object()?.len() != 3 || value["view"].as_u64()? != view || value["native_kind"] != "document" {
+fn reference<'a>(value: &'a Value, view: u64, kind: &str) -> Option<&'a str> {
+    if value.as_object()?.len() != 3 || value["view"].as_u64()? != view || value["native_kind"] != kind {
         return None;
     }
     value["native_ref"].as_str().filter(|s| is_element_ref(s))
@@ -117,7 +124,12 @@ fn reference(value: &Value, view: u64) -> Option<&str> {
 pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>) -> Option<()> {
     let caps = (run.deps.caps)();
     if !caps.decide || !caps.supervised || level != Level::Supervised {
-        return run.end(gen,"warn","needs_supervised","Editing a document needs supervised mode");
+        return run.end(gen,"warn","needs_supervised","This action needs supervised mode");
+    }
+    let tab = matches!(op, Operation::Tab(_));
+    let kind = if tab { "tab" } else { "document" };
+    if tab && !run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::super::navigation::browser_bundle) {
+        return run.end(gen,"steer","tab_unavailable","I need a browser in front to switch tabs");
     }
     let next = || {
         let mut core = run.core.lock().unwrap();
@@ -130,37 +142,42 @@ pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Ope
     let menu = matches!(op, Operation::Undo | Operation::Save);
     let initial = next()?;
     let frame = run.rpc.frame();
-    let draft = run.rpc.observe_document(initial,gen,&operation,None).await.ok();
+    let draft = run.rpc.observe_direct(initial,gen,kind,&operation,None).await.ok();
     run.alive(gen)?;
-    let field = draft.as_ref().and_then(|v| reference(v,initial));
+    let field = draft.as_ref().and_then(|v| reference(v,initial,kind));
     run.deps.activity.log("observe",json!({"view":initial,"parsed":field.is_some()}));
     if field.is_none() {
+        if tab {
+            return run.end(gen,"steer","tab_unavailable","I couldn't confirm one other tab with that exact title");
+        }
         if menu {
             return run.end(gen,"steer","document_unavailable","I couldn't confirm that command in a focused local document");
         }
         return run.end(gen,"steer","document_unavailable","I couldn't identify the requested range in a focused local document");
     }
     let view = next()?;
-    let fresh = run.rpc.observe_document(view,gen,&operation,Some(initial)).await.ok();
+    let fresh = run.rpc.observe_direct(view,gen,kind,&operation,Some(initial)).await.ok();
     run.alive(gen)?;
     let current = run.rpc.frame();
-    let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view)) == field;
+    let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view,kind)) == field;
     run.deps.activity.log("native_refresh",json!({"view":view,"matched":matched,"repainted":frame.1!=current.1}));
     if !matched {
+        if tab { return run.end(gen,"steer","tab_changed","The browser changed, so I stopped"); }
         return run.end(gen,"steer","document_changed","The document or selection changed, so I stopped");
     }
     if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
         return run.end(gen,"warn","budget_limit","That's my limit for this session");
     }
-    let bound = Ready { view, operation };
+    let bound = Ready { view, operation, kind };
     let selecting = matches!(op,Operation::Select(..));
     let doing = match op {
         Operation::Select(..) => "Selecting text",
         Operation::Undo => "Requesting Undo",
         Operation::Save => "Requesting Save",
+        Operation::Tab(..) => "Switching tabs",
         _ => "Editing the document",
     };
-    let receipt = confirm_and_act(run,gen,view,Dispatch::Document(&bound),doing,&op.question(),None,None,false,current,None).await?;
+    let receipt = confirm_and_act(run,gen,view,Dispatch::Direct(&bound),doing,&op.question(),None,None,false,current,None).await?;
     // A menu dispatch cannot prove the prior undo buffer or the bytes on disk.
     let confirmed = !menu && receipt.status == ReceiptStatus::Verified && receipt.effects == 1 && receipt.detail == "changed";
     {
@@ -168,6 +185,13 @@ pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Ope
         if core.planning_generation != gen { return None; }
         core.settle_sent(false,confirmed,receipt.effects == 1 ||
             matches!(receipt.status,ReceiptStatus::Verified|ReceiptStatus::Uncertain));
+    }
+    if tab {
+        return if confirmed {
+            run.end(gen,"status","tab_verified","Switched to the requested tab")
+        } else {
+            run.end(gen,"warn","tab_unverified","I couldn't verify the tab switch, so I stopped")
+        };
     }
     if confirmed {
         let done = if selecting { "Selected the requested occurrence" } else { "Updated the document" };

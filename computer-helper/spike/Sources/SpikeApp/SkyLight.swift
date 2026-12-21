@@ -259,10 +259,17 @@ enum SkyLight {
   static func postKeyPair(_ pid: pid_t, down: CGEvent, up: CGEvent, check: () throws -> Void) throws {
     guard let post = symbols.postToPid, authenticate(down, pid: pid), authenticate(up, pid: pid)
     else { throw Refusal("background_keyboard_auth_unavailable") }
+    try deliverPair(pid,down:down,up:up,check:check,post:post,hold:{ Thread.sleep(forTimeInterval:0.008) })
+  }
+
+  /// Once the primary key is down, only its matching release goes to
+  /// this same process, including when a hold ends in cancellation.
+  static func deliverPair(_ pid: pid_t, down: CGEvent, up: CGEvent, check: () throws -> Void,
+    post: (pid_t,CGEvent) -> Void, hold: () throws -> Void) throws {
     try check()
     post(pid, down)
     defer { post(pid, up) }
-    Thread.sleep(forTimeInterval: 0.008)
+    try hold()
   }
 
   /// One window-local click for a hit-tested text field. No move, off-screen

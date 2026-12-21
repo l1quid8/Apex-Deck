@@ -47,6 +47,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
   var projection: ((UInt64) -> [String: Any])?
   var exactField: String?
+  func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { exactField }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { exactField != nil }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
     guard let exactField else { return nil }
@@ -1441,22 +1442,26 @@ final class LiveSessionTests: XCTestCase {
     checkDocumentAct(["kind":"undo"],other:["kind":"save"])
   }
 
-  private func checkDocumentAct(_ op: [String:String], other: [String:String]) {
+  func testTabRequestBindsBothObservationsThroughApprovalAndNeverChangesIntoAClick() {
+    checkDocumentAct(["title":"News"],other:["title":"Other"],kind:"tab")
+  }
+
+  private func checkDocumentAct(_ op: [String:String], other: [String:String], kind: String = "document") {
     for mode in ["ok","noField","changed","injected","other","noApproval","arm","stale","takeover","replay",
-      "autopilot","revoked","wrongIntent"] {
+      "autopilot","revoked","wrongIntent","click","cross"] {
       setUp()
       call("driver/fence", ["open":false,"planning_generation":1])
       call("driver/target")
       if mode != "noField" { backend.exactField = "e2" }
       var read: [String:Any] = ["view":1,"detail":"ax","planning_generation":1,
-        "native_action":"document","document":op]
+        "native_action":kind,kind:op]
       let draft = result(call("driver/observe",read))
       if mode == "noField" { XCTAssertTrue(draft.isEmpty); continue }
       guard draft["native_ref"] as? String == "e2" else { XCTFail("No draft"); return }
       XCTAssertEqual(Set(draft.keys),Set(["view","native_ref","native_kind"]))
       read["native_from"] = 1
       read["view"] = 2
-      if mode == "changed" { read["document"] = other }
+      if mode == "changed" { read[kind] = other }
       let fresh = result(call("driver/observe",read))
       if mode == "changed" { XCTAssertTrue(fresh.isEmpty); continue }
       XCTAssertEqual(fresh["view"] as? UInt64,2)
@@ -1473,7 +1478,12 @@ final class LiveSessionTests: XCTestCase {
           self.live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:500,y:500)))
         }
       }
-      var actWire: [String:Any] = ["view":2,"verb":"document","operation":mode == "other" ? other : op]
+      var actWire: [String:Any] = ["view":2,"verb":kind,"operation":mode == "other" ? other : op]
+      if mode == "click" { actWire = ["view":2,"verb":"click","ref":"e2"] }
+      if mode == "cross" {
+        actWire = kind == "tab" ? ["view":2,"verb":"document","operation":["kind":"undo"]]
+                               : ["view":2,"verb":"tab","operation":["title":"News"]]
+      }
       if mode == "injected" { actWire["keys"] = "return" }
       _ = act(actWire,intent:mode == "wrongIntent" ? 2 : 1,view:2,arm:mode == "arm")
       if mode == "replay" {
@@ -1660,7 +1670,11 @@ final class LiveSessionTests: XCTestCase {
       func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) { (0, 0, 1) }
     }
     let blocking = Blocking(started, gate)
-    live = LiveSession(session: session, backend: blocking, capture: capture, send: { [unowned self] in sink.lock(); sent.append($0); sink.unlock() }, onEnd: {})
+    // The replacement session uses the same fake approval keys as the
+    // original. A key on the test Mac cannot satisfy or delay this test.
+    var config = LiveSession.Config()
+    config.keysUp = { [unowned self] in keysUp }
+    live = LiveSession(session: session, backend: blocking, capture: capture, config:config, send: { [unowned self] in sink.lock(); sent.append($0); sink.unlock() }, onEnd: {})
     nextID = 2
     call("driver/target"); call("driver/observe", ["view": 1, "detail": "ax"])
     call("driver/fence", ["open": true, "planning_generation": 1])

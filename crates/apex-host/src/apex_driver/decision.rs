@@ -2,7 +2,7 @@
 //! (supervised) cue → approval → one act → receipt → next observation.
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
-mod document;
+mod direct;
 mod native_action;
 mod progress;
 
@@ -1329,12 +1329,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         let goal = local_goal.clone().or(goal);
         if let Some(request) = &goal {
-            match document::parse(request) {
+            match direct::parse(request) {
                 Ok(Some(operation)) if !acted && local_goal.is_none() => {
-                    return document::execute(run,gen,rev,level,operation).await;
+                    return direct::execute(run,gen,rev,level,operation).await;
                 }
                 Ok(None) => {}
-                _ => return run.end(gen,"steer","document_unclear","Give me one exact document edit"),
+                _ => return run.end(gen,"steer","document_unclear","Give me one exact action"),
             }
         }
         let scrolling = goal.as_ref().is_some_and(progress::latest_message);
@@ -2687,7 +2687,7 @@ async fn confirm_action(
 
 enum Dispatch<'a> {
     Model(&'a Proposal),
-    Document(&'a document::Ready),
+    Direct(&'a direct::Ready),
 }
 
 /// Cue → wait for the helper's key capture → fence open → act → receipt.
@@ -2705,12 +2705,13 @@ async fn confirm_and_act(
     frame_before: (u64, u64),
     refreshed: Option<native_action::Refreshed>,
 ) -> Option<Receipt> {
+    let local = match dispatch { Dispatch::Direct(request) => Some(request.kind), Dispatch::Model(_) => None };
     let (wire, verb) = match dispatch {
         Dispatch::Model(p) => (act_json(p)?,Some(&p.verb)),
-        Dispatch::Document(d) if value.is_none() && !arm && submit_into.is_none() && refreshed.is_none()
+        Dispatch::Direct(d) if value.is_none() && !arm && submit_into.is_none() && refreshed.is_none()
             && run.search_origin.get().is_none() && run.search_page.get().is_none() && run.back.get().is_none() =>
                 (d.proposal(view)?,None),
-        Dispatch::Document(_) => return None,
+        Dispatch::Direct(_) => return None,
     };
     // Only the Host's own Return names a field (`into`, outside the model's proposal grammar): the helper sends it
     // only while that field holds focus.
@@ -2833,7 +2834,7 @@ async fn confirm_and_act(
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None; }
         let rechecked = match (refreshed,verb) {
-            (None,None) => true, // the two matching observations in document::Ready
+            (None,None) => true, // the two matching observations in direct::Ready
             (Some(proof),Some(action)) => proof.matches(view,action,value) && !arm && submit_into.is_none(),
             _ => false,
         };
@@ -2861,7 +2862,7 @@ async fn confirm_and_act(
             return None;
         }
     };
-    run.deps.activity.log("act_sent", json!({"verb":verb.map(verb_name).unwrap_or("document")}));
+    run.deps.activity.log("act_sent", json!({"verb":verb.map(verb_name).or(local)}));
     let result = DriverRpc::wait(pending).await;
     let receipt = match &result {
         Ok(v) => serde_json::from_value::<Receipt>(v.clone())

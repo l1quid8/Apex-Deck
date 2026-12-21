@@ -23,6 +23,8 @@ public enum LiveEffect: Equatable {
   /// An operation separately bound by a refreshed local document view.
   /// This is never decoded as a model proposal.
   case document
+  /// A separately bound native tab, never a model-proposed selector.
+  case tab
   case click(ref: String)
   /// A pixel of the screenshot the model was shown (image space).
   case clickAt([Int])
@@ -106,6 +108,12 @@ public enum LivePolicy {
     view: UInt64, ledger: LiveActionLedger) -> LiveDecision {
     if let error = invalidBinding(binding,state:state,view:view) { return error }
     return checked(.document,level:level,binding:binding,state:state,ledger:ledger)
+  }
+
+  public static func checkTab(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
+    view: UInt64, ledger: LiveActionLedger) -> LiveDecision {
+    if let error = invalidBinding(binding,state:state,view:view) { return error }
+    return checked(.tab,level:level,binding:binding,state:state,ledger:ledger)
   }
 
   /// Decide without recording anything.

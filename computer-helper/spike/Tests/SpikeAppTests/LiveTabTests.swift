@@ -1,0 +1,95 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import XCTest
+import AppKit
+@testable import SpikeApp
+
+final class LiveTabTests: XCTestCase {
+  typealias Tabs = LiveTabStrip<Int>
+  let suffix = " - Memory usage - 52.3 MB"
+  private func strip(_ names: [String], title: String = "Review", selected: [Int] = [0],
+    page: String = "Start", ids: [Int] = [1,2,3], metrics: Bool = true) -> Tabs? {
+    guard let goal = LiveTabTitle(["title":title]) else { return nil }
+    let buttons = names.enumerated().map { index, label in
+      Tabs.Button(handle:ids[index],label:label,selected:selected.contains(index),
+        frame:CGRect(x:index*120,y:25,width:120,height:36))
+    }
+    return Tabs(goal:goal,buttons:buttons,pageTitle:page,metrics:metrics)
+  }
+  func testExactTitlesOnlyWithUniformIndependentDecorationProof() {
+    let names = ["Start","Review","Review again"]
+    XCTAssertEqual(strip(names)?.target,1)
+    XCTAssertNil(strip(names,title:"Rev"))
+    XCTAssertNil(strip(names,title:"review"))
+    XCTAssertNil(strip(names,title:"Review…"))
+    XCTAssertNil(strip(["Start","Résumé"],title:"Re\u{301}sume\u{301}"))
+    XCTAssertNil(strip(["Start","Review","Review"]))
+    XCTAssertNil(strip(names,ids:[1,1,3]))
+    XCTAssertNil(strip(names,page:"Other"))
+    XCTAssertNil(strip(names,selected:[]))
+    XCTAssertNil(strip(names,selected:[0,2]))
+    let decorated = names.map { $0 + suffix }
+    XCTAssertEqual(strip(decorated)?.target,1)
+    XCTAssertNil(strip(decorated,metrics:false))
+    XCTAssertNil(strip(decorated,page:"Start"+suffix))
+    XCTAssertNil(strip([decorated[0],"Review",decorated[2]]))
+    XCTAssertNil(strip([decorated[0],decorated[1]+suffix]))
+    XCTAssertNil(strip([decorated[0],decorated[1],decorated[1]]))
+    XCTAssertNil(strip([decorated[0],"Review - Memory usage - 22 MB ad"]))
+    XCTAssertNil(strip([decorated[0],"Review - Memory usage - -1 MB"]))
+    XCTAssertNil(strip(decorated,title:decorated[1]))
+  }
+  func testTabOperationHasNoDestinationAddressKeysOrFallback() {
+    for bad in ["","   "," title","title ","title\n","title\u{2028}x","Review…","Review...","a\u{202e}b",String(repeating:"x",count:101)] {
+      XCTAssertNil(LiveTabTitle(["title":bad]),bad)
+    }
+    for extra in ["url","ref","index","keys","verb","text"] {
+      XCTAssertNil(LiveTabTitle(["title":"Review",extra:"extra"]))
+    }
+  }
+  func testOccludedOrInvalidButtonGeometryIsRefused() throws {
+    let goal = try XCTUnwrap(LiveTabTitle(["title":"Review"]))
+    let first = Tabs.Button(handle:1,label:"Start",selected:true,frame:CGRect(x:0,y:0,width:120,height:34))
+    for box in [CGRect.zero,.null,.infinite,CGRect(x:1,y:1,width:120,height:34)] {
+      let second = Tabs.Button(handle:2,label:"Review",selected:false,frame:box)
+      XCTAssertNil(Tabs(goal:goal,buttons:[first,second],pageTitle:"Start",metrics:true))
+    }
+  }
+  func testSameOrderedHandlesWithOneProvenActivationAndNoNewTab() throws {
+    let before = try XCTUnwrap(strip(["Start","Review"]))
+    XCTAssertTrue(before.matches(before,afterPress:false))
+    XCTAssertFalse(before.matches(before,afterPress:true))
+    let changed = try XCTUnwrap(strip(["Start","Review"],selected:[1],page:"Review"))
+    XCTAssertTrue(before.matches(changed,afterPress:true))
+    XCTAssertFalse(before.matches(changed,afterPress:false))
+    for next in [strip(["Start","Review","Other"]),strip(["Start","Review"],ids:[3,2,1]),
+      strip(["Start","Review"],ids:[1,3,2]),strip(["Start"+suffix,"Review"+suffix])] {
+      XCTAssertFalse(before.matches(try XCTUnwrap(next),afterPress:false))
+    }
+    let updated = try XCTUnwrap(strip(["Start","Review"],selected:[1],page:"Review",ids:[1,3,2]))
+    XCTAssertFalse(before.matches(updated,afterPress:true))
+    let dynamic = try XCTUnwrap(strip(["Start"+suffix,"Review"+suffix]))
+    let fresh = try XCTUnwrap(strip(["Start"+suffix,"Review - Memory usage - 634 MB"]))
+    XCTAssertTrue(dynamic.matches(fresh,afterPress:false))
+  }
+
+  func testSlowSwitchAllowsOnlyUnchangedPendingObservationsAndHonorsStop() {
+    enum Stop: Error { case now }
+    for outcome in ["slow","timeout","late","third","stop"] {
+      var clock: TimeInterval = 0, samples = 0
+      do {
+        let ok = try LiveTabReadback.verify(check:{
+          if outcome == "stop" && samples == 2 { throw Stop.now }
+        },read:{
+          samples += 1
+          if outcome == "third" && samples == 1 { return .conflict }
+          if outcome == "late" { clock = 2; return .selected }
+          return outcome == "timeout" || samples < 2 ? .pending : .selected
+        },now:{ clock },wait:{ clock += 0.2 })
+        XCTAssertNotEqual(outcome,"stop")
+        XCTAssertEqual(ok,outcome == "slow")
+        if outcome == "third" { XCTAssertEqual(samples,1) }
+      } catch { XCTAssertEqual(outcome,"stop") }
+    }
+  }
+}
+#endif

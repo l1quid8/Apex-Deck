@@ -222,6 +222,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private typealias EditScene = LiveEditScene<AXUIElement>
   private var nativeEdit: (view: UInt64, scene: EditScene, kind: String, exempt: [CGRect])?
   private var documentMenu: (view: UInt64, menu: LiveDocumentMenu, refreshed: Bool)?
+  private var nativeTab: TabView?
   private typealias Player = LivePlayer<AXUIElement>
   private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect], pause: Bool)
   private var nativePlayer: PlayerView?
@@ -340,6 +341,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Drops the previous binding (capture, input latch, tap listener) before a new goal binds its own.
   private func releaseTarget() {
     nativeEdit = nil
+    nativeTab = nil
     documentMenu = nil
     nativePlayer = nil
     pageTracker.reset()
@@ -615,6 +617,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
+    nativeTab = nil
     webView = nil
     matchedTitle = nil
     #if APEX_DRIVER_PRACTICE
@@ -669,6 +672,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any] {
+    nativeTab = nil
     nativeEdit = nil
     documentMenu = nil
     nativePlayer = nil
@@ -1143,7 +1147,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// What kind of effect an act's verification must find (`ActionCheck.confirmed`).
   static func effectKind(_ act: LiveAct) -> ActionCheck.EffectKind {
     switch act {
-    case .click, .clickAt: return .click
+    case .click, .clickAt, .tab: return .click
     case .scroll, .scrollAt: return .scroll
     case .replace, .typeText, .typeTextAt, .document: return .text
     case .pressKey, .pressKeyIn: return .key
@@ -1430,6 +1434,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     matchedTitle = nil
     if case .document(let operation) = act {
       return try applyDocument(operation,view:view,id:id,checkDelivery:checkDelivery)
+    }
+    if case .tab(let title) = act {
+      return try switchTab(title,view:view,id:id,checkDelivery:checkDelivery)
     }
     guard let t = target else { throw LiveNotDelivered(code: "stale") }
     // Keyboard acts may name no element; everything else (and a targeted type_text) needs the
@@ -1811,7 +1818,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
           #endif
           switch act {
-          case .document: throw LiveNotDelivered(code:"bad_proposal")
+          case .document, .tab: throw LiveNotDelivered(code:"bad_proposal")
           case .click, .clickAt:
             do {
               try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
@@ -1860,7 +1867,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               throw LiveNotDelivered(code: "submit_unarmed")
             case .record(let edit):
               guard edit.windowID == t.windowID else { throw LiveNotDelivered(code: "submit_unarmed") }
-              try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+              try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, finalCheck:stillOpen, goingOut: {
                 try Self.returnMayGo(edit, value: { string(edit.field, kAXValueAttribute) },
                   selection: { selectedRange(edit.field).map { [$0.location, $0.length] } }, stillOpen: stillOpen,
                   focused: { focusedElement(t) }, frontmost: front, go: { try goingOut(delivery) }, same: { CFEqual($0, $1) },
@@ -1868,7 +1875,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                   kind: { self.fieldKind($0) })
               })
             case nil:
-              try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+              try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, finalCheck:stillOpen, goingOut: {
                 if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
                   same: { CFEqual($0, $1) }, protected: { self.protectedElement($0) },
                   inWindow: { self.belongs($0, to: t.window) },
@@ -1885,7 +1892,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             // Any other key that names no field goes under the same binding as a plain Return: only into what held
             // focus when the screen was observed, still holding it in this window, unprotected and reading as it did
             // (primitive review of 0a262acf: a minus went to another field, a password field or an unknown focus).
-            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, finalCheck:stillOpen, goingOut: {
               // Read before the check that holds it to what was observed, so this is what was approved.
               let kind = observed?.element.flatMap { self.fieldKind($0) }.flatMap { $0.agrees(observed?.state?.exact) ? $0 : nil }
               if let code = Self.standaloneReturnRefusal(observed: observed?.element, focused: { self.focusedElement(t) },
@@ -1905,7 +1912,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             // Exactly that element must hold focus now: no wait for it to come back, and nothing inside it (review
             // of e3d9064b: focus could leave and return during a 0.5 s wait while the draft changed underneath, and
             // a focused child could take the key). The text is read again last, right before the key's own checks.
-            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, goingOut: {
+            try self.pressKey(keys, window: t, id: id, input: input, mode: delivery, finalCheck:stillOpen, goingOut: {
               try Self.returnMayGo(edit, value: { string(edit.field, kAXValueAttribute) },
                 selection: { selectedRange(edit.field).map { [$0.location, $0.length] } }, stillOpen: stillOpen,
                 focused: { focusedElement(t) },
@@ -2469,10 +2476,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func pressKey(_ keys: String, window t: WindowTarget, id: String, input: Input, mode: DeliveryMode,
-    goingOut: () throws -> Void) throws {
+    finalCheck: () throws -> Void, goingOut: () throws -> Void) throws {
     guard let name = LiveKeys.ucuName(keys) else { throw LiveNotDelivered(code: "unsupported_key") }
-    do { try input.key(name, target: t, id: id, mode: mode, beforePost: goingOut) }
-    catch let e as Refusal where e.code.hasPrefix("unsupported_key") || e.code.hasPrefix("shortcut_blocked") {
+    do { try input.key(name, target: t, id: id, mode: mode, finalCheck:finalCheck, beforePost: goingOut) }
+    catch let e as Refusal where e.code.hasPrefix("unsupported_key") || e.code.hasPrefix("shortcut_blocked")
+      || e.code == "foreground_keyboard_busy" || e.code == "background_keyboard_auth_unavailable" {
       throw LiveNotDelivered(code: Self.shortCode(e))
     }
   }
@@ -2684,6 +2692,119 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if let listener { activity?.remove(listener) }
     latch.stop()
     pages?.close()
+  }
+}
+
+extension LiveHelperBackend {
+  private struct TabView {
+    let title: LiveTabTitle
+    let view: UInt64
+    let refreshed: Bool
+    let browser: String
+    let exempt: [CGRect]
+    let epoch: UInt64
+    let chrome: LiveTabChrome
+    let focus: AXUIElement
+    let document: LiveWebView.Document
+
+    func matches(_ next: Self, afterPress: Bool) -> Bool {
+      guard title == next.title, epoch == next.epoch, browser == next.browser,
+        exempt == next.exempt, chrome.matches(next.chrome,afterPress:afterPress) else { return false }
+      if afterPress {
+        return document.page.revision < next.document.page.revision &&
+          !document.page.address.utf8.elementsEqual(next.document.page.address.utf8)
+      }
+      return CFEqual(focus,next.focus) && document.matches(next.document)
+    }
+  }
+
+  private func tabView(_ title: LiveTabTitle, view: UInt64, refreshed: Bool, browser: String,
+    in t: WindowTarget, exempt: [CGRect], afterPress: Bool) -> TabView? {
+    let state = latch.state()
+    let owner = t.app.processIdentifier
+    guard !state.1, state.2, t.app.isActive, !t.app.isTerminated, let launch = t.launch,
+      t.app.launchDate == launch, ax.browser(t.app), rect(t.window) == t.frame,
+      windowNumber(t.window) == t.windowID, string(t.window,kAXSubroleAttribute) == "AXStandardWindow",
+      let windowTitle = string(t.window,kAXTitleAttribute), afterPress || windowTitle.utf16.elementsEqual(t.title.utf16),
+      let focus = focusedElement(t), pid(focus) == owner, belongs(focus,to:t.window),
+      !protectedElement(focus), !editable(focus), let document = pageInfo(t).1,
+      let chrome = ax.withDeadline(0.35,{
+        LiveTabChrome.read(goal:title,owner:owner,window:t.window,area:document.area,
+          metrics:browser == "Brave")
+      }),
+      afterPress || chrome.strip.target != chrome.strip.selected,
+      CFEqual(focus,document.area) || CFEqual(focus,chrome.strip.buttons[chrome.strip.selected].handle)
+        || (string(focus,kAXRoleAttribute) == kAXButtonRole && LiveWebView.topDocument(focus,is:document.area)),
+      !exempt.contains(where:{ $0.intersects(chrome.button.frame) }),
+      let fresh = pageInfo(t).1, document.matches(fresh), same(focusedElement(t),focus)
+    else { return nil }
+    let frame = chrome.button.frame
+    guard let row = LiveForeground.owner(at:CGPoint(x:frame.midX,y:frame.midY)),
+      row.pid == owner, row.number == Int(t.windowID) else { return nil }
+    return TabView(title:title,view:view,refreshed:refreshed,browser:browser,exempt:exempt,
+      epoch:state.0,chrome:chrome,focus:focus,document:document)
+  }
+
+  func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? {
+    let previous = nativeTab
+    nativeTab = nil
+    nativeEdit = nil
+    nativePlayer = nil
+    documentMenu = nil
+    webView = nil
+    frozen = nil
+    resolved = nil
+    observedFocus = nil
+    searchBinding = nil
+    matchedTitle = nil
+    table = ViewTable<AXUIElement>()
+    #if APEX_DRIVER_PRACTICE
+    return nil
+    #else
+    guard let t = target, captureStarted, let browser = BrowserNavigation.verifiedBrowser(t.app),
+      let next = tabView(title,view:view,refreshed:from != nil,browser:browser,in:t,exempt:exempt,afterPress:false)
+    else { return nil }
+    if let from {
+      guard let previous, !previous.refreshed, previous.view == from,
+        previous.matches(next,afterPress:false) else { return nil }
+    }
+    nativeTab = next
+    observedWindowFrame = t.frame
+    // A view-scoped identifier only. The position is never used to act.
+    return "e" + String(next.chrome.strip.target + 1)
+    #endif
+  }
+
+  private func switchTab(_ title: LiveTabTitle, view: UInt64, id: String,
+    checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    guard let t = target, let approved = nativeTab, approved.view == view,
+      approved.title == title, approved.refreshed else { throw LiveNotDelivered(code:"target_changed") }
+    nativeTab = nil
+    let attempt = LiveDocumentAttempt()
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    func gate() throws {
+      try Self.lastCheck(.foreground,stillOpen:{ try checkDelivery(attempt.sent); try self.latch.check(id,epoch:approved.epoch) },
+        targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+    }
+    func read(_ after: Bool) -> TabView? {
+      tabView(title,view:view,refreshed:true,browser:approved.browser,in:t,exempt:approved.exempt,afterPress:after)
+    }
+    do {
+      try gate()
+      guard BrowserNavigation.verifiedBrowser(t.app) == approved.browser,
+        let now = read(false), approved.matches(now,afterPress:false),
+        now.chrome.ready(owner:t.app.processIdentifier,window:t.window) else { throw Refusal("target_changed") }
+      try attempt.set(gate:gate) {
+        AXUIElementPerformAction(now.chrome.button.handle,kAXPressAction as CFString)
+      }
+      guard try LiveTabReadback.verify(check:gate,read:{
+        guard let next = read(true) else { return .pending }
+        if approved.matches(next,afterPress:true) { return .selected }
+        return approved.matches(next,afterPress:false) ? .pending : .conflict
+      }) else { throw Refusal("target_changed") }
+      return true
+    } catch { throw Self.settled(error,sent:attempt.sent,acting:false) }
   }
 }
 

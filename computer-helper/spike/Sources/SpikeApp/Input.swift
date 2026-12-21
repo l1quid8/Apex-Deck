@@ -144,7 +144,7 @@ final class ActivityTap {
 enum DeliveryMode: String {
   /// Posted straight to the app's process: the person's pointer, keyboard and front app stay put.
   case background
-  /// Real HID events after bringing the window forward. Only when an agent asks for it.
+  /// Require the foreground window. Shortcuts stay scoped to that app.
   case foreground
 }
 
@@ -465,20 +465,61 @@ final class Input {
     }
   }
 
-  private func press(code: UInt16, flags: CGEventFlags = [], pid: pid_t, mode: DeliveryMode) throws {
+  static func keyPair(code: UInt16, flags: CGEventFlags, source: CGEventSource?, mode: DeliveryMode) throws -> (CGEvent,CGEvent) {
     guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
     else { throw Refusal("event_creation_failed") }
     down.flags = flags
+    // Some apps latch Command on background release. A foreground
+    // shortcut must release all its own flags, without a modifier event.
+    up.flags = mode == .background ? flags.subtracting(.maskCommand) : []
+    return (down,up)
+  }
+
+  static func keyboardIdle(_ code: UInt16, flags: (CGEventSourceStateID) -> CGEventFlags = CGEventSource.flagsState,
+    down: (CGEventSourceStateID,CGKeyCode) -> Bool = { CGEventSource.keyState($0,key:$1) }) -> Bool {
+    let modifiers: CGEventFlags = [.maskCommand,.maskControl,.maskAlternate,.maskShift,.maskSecondaryFn]
+    return [CGEventSourceStateID.combinedSessionState,.hidSystemState].allSatisfy {
+      flags($0).intersection(modifiers).isEmpty && !down($0,code)
+    }
+  }
+
+  /// Authentication may block. Check the keyboard, responder and the
+  /// delivery fence inside the pair's last pre-down callback. No global
+  /// shortcut or modifier event is posted, even on an unavailable route.
+  static func shortcut(_ pid: pid_t, down: CGEvent, up: CGEvent, idle: () -> Bool,
+    front: () -> Bool, beforePost: () throws -> Void, finalCheck: () throws -> Void,
+    pair: @escaping (pid_t,CGEvent,CGEvent,() throws -> Void) throws -> Void = SkyLight.postKeyPair) throws {
+    try pair(pid,down,up) {
+      guard idle(), front() else { throw Refusal("foreground_keyboard_busy") }
+      // The caller's last check includes the delivery fence and window
+      // ownership after slow reads. Do not introduce a new AX wait after it.
+      try beforePost()
+      guard front(), idle() else { throw Refusal("foreground_keyboard_busy") }
+      try finalCheck()
+    }
+  }
+
+  private func press(code: UInt16, flags: CGEventFlags = [], pid: pid_t, mode: DeliveryMode,
+    beforePost: () throws -> Void = {}, finalCheck: () throws -> Void = {}) throws {
+    let (down,up) = try Self.keyPair(code:code,flags:flags,source:source,mode:mode)
     if mode == .background {
-      // Omit Command on background key-up so Catalyst/AppKit apps don't latch the chord.
-      up.flags = flags.subtracting(.maskCommand)
+      try beforePost()
       try postBackground(down, pid: pid, attachAuth: true)
       pause(0.012)
       try postBackground(up, pid: pid, attachAuth: true)
       return
     }
-    up.flags = flags
+    if !flags.isEmpty {
+      #if APEX_DRIVER_PRACTICE
+      throw Refusal("not_allowed")
+      #else
+      try Self.shortcut(pid,down:down,up:up,idle:{ Self.keyboardIdle(code) },
+        front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },beforePost:beforePost,finalCheck:finalCheck)
+      return
+      #endif
+    }
+    try beforePost()
     try postGlobal(down)
     pause(0.03) // Chromium can drop a key whose up arrives with its down.
     try postGlobal(up)
@@ -649,13 +690,15 @@ final class Input {
     try flush()
   }
 
-  func key(_ name: String, target: WindowTarget, id: String, mode: DeliveryMode, beforePost: () throws -> Void = {}) throws {
+  func key(_ name: String, target: WindowTarget, id: String, mode: DeliveryMode,
+    finalCheck: () throws -> Void = {}, beforePost: () throws -> Void = {}) throws {
     let (code, flags) = try InputRequest.key(name)
+    if mode == .foreground && !Self.keyboardIdle(code) { throw Refusal("foreground_keyboard_busy") }
     try prepare(target, id: id, mode: mode)
     latch.beginAction(id)
     defer { latch.endAction(id) }
-    try beforePost()
-    try press(code: code, flags: CGEventFlags(rawValue: flags), pid: target.app.processIdentifier, mode: mode)
+    try press(code:code,flags:CGEventFlags(rawValue:flags),pid:target.app.processIdentifier,mode:mode,beforePost:beforePost,
+      finalCheck:{ try self.latch.check(id); try finalCheck() })
   }
 
   #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
