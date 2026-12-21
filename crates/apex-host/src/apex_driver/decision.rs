@@ -2,6 +2,7 @@
 //! (supervised) cue → approval → one act → receipt → next observation.
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
+mod admission;
 mod direct;
 mod native_action;
 mod playback;
@@ -539,7 +540,7 @@ fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
 /// it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Request {
-    /// Nothing that sends: no Return or Enter, no clause that is sending or submitting. The model's own plan.
+    /// No delivery clause. Action authority is still required at dispatch.
     Free,
     /// Exactly these steps in this order and nothing else, each once: at most one step before a Return and at most
     /// one after it, or one step that sends and no Return ("click Send"). Each goes only once the one before it was
@@ -1433,7 +1434,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             Request::Free | Request::Steps(_) => {}
         }
         // The only acts this request allows, in order, when its words were read whole.
-        let steps = match request { Request::Steps(s) => Some(s), _ => None };
+        let browser_target = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
+        let intent = admission::Intent::read(&goal_text,&handles,browser_target);
+        let steps = match request {
+            Request::Steps(s) => Some(s),
+            Request::Free if field.is_none() => match &intent {
+                admission::Intent::Ordered(step) => Some(vec![step.clone()]),
+                _ => None,
+            },
+            _ => None,
+        };
         if steps.as_deref().is_some_and(click_then_return) {
             return click_return(run, gen);
         }
@@ -1963,6 +1973,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             Verb::Finish { .. } if run.core.lock().unwrap().unproven => {
                 return run.end(gen, "warn", "finish_unconfirmed", "I stopped there, but I couldn't confirm every step went in")
             }
+            Verb::Finish { .. } if intent.action(run.core.lock().unwrap().steps_done).is_some() => {
+                return run.end(gen, "steer", "action_skipped", "I didn't complete every requested action")
+            }
             Verb::Finish { .. } => return run.end(gen, "status", "finish", "All done"),
             Verb::Stop { reason } => {
                 let text = match reason {
@@ -2020,6 +2033,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             Verb::PressKey { keys } => {
                 if let Some(combo) = submits(keys) {
+                    // A previous field edit can arm a destination. It cannot
+                    // authorize a Return the person never requested.
+                    if steps.is_none() {
+                        return run.end(gen,"steer","submit_not_requested","I didn't press Return because you didn't ask me to");
+                    }
                     let armed = run.core.lock().unwrap().submit != Submit::None;
                     // After a named edit in this goal, the model never sends Return or Enter itself: it goes through
                     // the Host's one-use `submit` into that box, and once tried never again, Continue included
@@ -2065,12 +2083,36 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "not_a_text_box", "That isn't somewhere I can type, so I didn't type anything");
             }
         }
-        // This step is a scroll (not `scrolling`, which says the request is a scroll to the latest message).
         let scroll_act = matches!(&proposal.verb, Verb::Scroll { .. } | Verb::ScrollAt { .. });
         if scroll_act && run.core.lock().unwrap().blind_scroll {
             run.deps.activity.log("notice", json!({"code":"scroll_no_progress"}));
             return run.end(gen, "steer", "scroll_no_progress", "I couldn't confirm the last scroll moved anything, so I stopped");
         }
+        use admission::Authority;
+        let source = if let Some(steps) = &steps {
+            Authority::Ordered(steps.get(run.core.lock().unwrap().steps_done)?)
+        } else if let Some(field) = direct_target {
+            Authority::Field(field)
+        } else if let Some(step) = &selection {
+            Authority::Selection(step)
+        } else if let Some(step) = &search {
+            Authority::Search(step)
+        } else if scrolling { Authority::Latest }
+        else if cursor_only { Authority::Cursor }
+        else {
+            let action = {
+                let core = run.core.lock().unwrap();
+                if core.step_tried { None } else { intent.action(core.steps_done) }
+            };
+            let Some(action) = action else {
+                return run.end(gen,"steer","action_unbound","I couldn't match that action to your request, so I stopped");
+            };
+            Authority::General(action)
+        };
+        let ordinary = matches!(source,Authority::General(_));
+        let Some(bound) = admission::Bound::check(&proposal,&observation,source) else {
+            return run.end(gen,"steer","action_unbound","I couldn't match that action to your request, so I stopped");
+        };
         if let Some(progress::Search::Submit { tail, .. }) = &search {
             if !tail.is_empty() {
                 let bundle = run.core.lock().unwrap().target_bundle.clone();
@@ -2129,10 +2171,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             if core.planning_generation != gen {
                 return None;
             }
-            core.pending_step = step_act;
+            core.pending_step = step_act || ordinary;
             core.pending_scroll = scroll_act;
         }
-        let receipt = confirm_and_act(run, gen, view, Dispatch::Model(&proposal), &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
+        let receipt = confirm_and_act(run, gen, view, Dispatch::Model(bound), &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
@@ -2152,6 +2194,21 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             core.settle_sent(scroll_act, confirmed,
                 receipt.effects >= 1 || matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::Uncertain));
+            if ordinary && confirmed && receipt.effects == 1 {
+                core.steps_done += 1;
+                core.step_tried = false;
+                // Keep the read-only follow-up for a clicked control
+                // (including its adjustable handle), never for typed text.
+                if matches!(proposal.verb,Verb::TypeText{..} | Verb::TypeTextAt{..})
+                    && intent.action(core.steps_done).is_none() {
+                    let unproven = core.unproven;
+                    drop(core);
+                    if unproven {
+                        return run.end(gen,"warn","finish_unconfirmed","I stopped there, but I couldn't confirm every step went in");
+                    }
+                    return run.end(gen,"status","done","All done");
+                }
+            }
         }
         // A step of a request read whole counts only on the helper's verified receipt with an effect: nothing else
         // (not checked, no visible change, uncertain) is success or lets the next step go, and nothing is retried.
@@ -2183,7 +2240,13 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         match receipt.status {
             // The helper re-checked the pixels at the spot right before pressing and they had
             // changed (a page loaded, a list moved): nothing was done. Look again and re-plan.
-            ReceiptStatus::Stale if at_act && receipt.detail == "content_changed" && replans < 2 => {
+            ReceiptStatus::Stale if ordinary && at_act && receipt.effects==0 && receipt.detail == "content_changed" && replans < 2 => {
+                // Only the synchronous, definitive no-input pixel receipt
+                // permits a fresh look. A late reply never rearms a step.
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen { return None; }
+                core.step_tried = false;
+                drop(core);
                 replans += 1;
                 run.deps.activity.log("notice", json!({"code":"content_changed","replan":replans}));
                 last_receipt = Some(receipt);
@@ -2266,6 +2329,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if cursor_only =>
                 return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the text"),
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange
+                if ordinary && matches!(proposal.verb,Verb::TypeText{..} | Verb::TypeTextAt{..}) =>
+                    return run.end(gen,"warn","finish_unconfirmed","I stopped there, but I couldn't confirm every step went in"),
             ReceiptStatus::Verified | ReceiptStatus::NotChecked => {}
             // A scroll after this one is stopped before it goes (`blind_scroll`).
             ReceiptStatus::NoVisibleChange => {
@@ -2355,7 +2421,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     run.deps.activity.log("submit", json!({}));
     let proposal = Proposal { view, verb: Verb::PressKey { keys: keys.into() }, note: None };
     let doing = format!("Pressing {key}");
-    let receipt = confirm_and_act(run, gen, view, Dispatch::Model(&proposal), &doing, &ask, None, Some(&target), false, frame_before, None).await?;
+    let receipt = confirm_and_act(run, gen, view, Dispatch::Submit(&proposal), &doing, &ask, None, Some(&target), false, frame_before, None).await?;
     match receipt.status {
         // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
         ReceiptStatus::Verified if receipt.effects >= 1 =>
@@ -2828,7 +2894,8 @@ async fn await_published_cue(run: &Run, gen: u64, action_id: &str, typed: bool,
 }
 
 enum Dispatch<'a> {
-    Model(&'a Proposal),
+    Model(admission::Bound<'a>),
+    Submit(&'a Proposal),
     Direct(&'a direct::Ready),
 }
 
@@ -2862,9 +2929,15 @@ async fn confirm_and_act(
     frame_before: (u64, u64),
     refreshed: Option<native_action::Refreshed>,
 ) -> Option<Receipt> {
-    let local = match dispatch { Dispatch::Direct(request) => Some(request.kind), Dispatch::Model(_) => None };
+    let local = match &dispatch { Dispatch::Direct(request) => Some(request.kind), _ => None };
     let (wire, verb) = match dispatch {
-        Dispatch::Model(p) => (act_json(p)?,Some(&p.verb)),
+        Dispatch::Model(bound) if submit_into.is_none() => {
+            let (wire,verb) = bound.wire()?;
+            (wire,Some(verb))
+        }
+        Dispatch::Submit(p) if submit_into.is_some() && value.is_none() && !arm && refreshed.is_none() =>
+            (act_json(p)?,Some(&p.verb)),
+        Dispatch::Submit(_) | Dispatch::Model(_) => return None,
         Dispatch::Direct(d) if value.is_none() && !arm && submit_into.is_none() && refreshed.is_none()
             && run.search_origin.get().is_none() && run.search_page.get().is_none() && run.back.get().is_none() =>
                 (d.proposal(view)?,None),

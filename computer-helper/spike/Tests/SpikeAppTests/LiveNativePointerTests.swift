@@ -66,6 +66,19 @@ final class LiveNativePointerTests: XCTestCase {
     }
   }
 
+  func testAnOverlayDuringTheLastAccessibilityReadBlocksThePixel() {
+    var top: Int? = 59
+    var current = true
+    let proof = LiveNativePointer.Permit(number:59,onTime:{ current },recipient:{ top })
+    XCTAssertTrue(LiveNativePointer.strictRecipient(proof,systemHit:{ true }))
+    XCTAssertFalse(LiveNativePointer.strictRecipient(proof,systemHit:{ false }))
+    XCTAssertFalse(LiveNativePointer.strictRecipient(proof,systemHit:{ top=60; return true }))
+    top = 59
+    XCTAssertFalse(LiveNativePointer.strictRecipient(proof,systemHit:{ top=nil; return true }))
+    top = 59
+    XCTAssertFalse(LiveNativePointer.strictRecipient(proof,systemHit:{ current=false; return true }))
+  }
+
   func testARecipientFlipDuringFinalControlReadBlocksBeforePosting() throws {
     var window = 59, open = true
     let proof = LiveNativePointer.Permit(number:59,onTime:{ open },recipient:{ window })

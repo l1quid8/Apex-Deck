@@ -1506,12 +1506,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try revalidateWindow(view:view,exempt:exempt)
   }
 
-  /// A click, scroll or type_text on a pixel of the screenshot the model was shown (docs/apexdriver/click-anywhere.md).
-  /// Refuses unless the window is alive and unmoved, `view` is the last one observed with a published screenshot,
-  /// the pixel maps inside the window and clear of the Island, the element under it is the bound window's and not
-  /// protected, and the pixels around it still match that screenshot. On success `resolved` holds a synthetic entry
-  /// backed by that element, with the spot as `recognized`, so `deliver` runs the same paths as a word on the frame.
-  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws {
+  /// Checking the image alone never prepares an action. Only the exact
+  /// original Accessibility recipient can supply a dispatchable entry.
+  func checkPixel(view: UInt64, at: [Int], exempt: [CGRect]) throws -> CGPoint {
     resolved = nil
     guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID, let windowFrame = rect(t.window)
     else { throw Refusal("target_gone") }
@@ -1519,7 +1516,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard let shot = frozen else { throw Refusal("no_screenshot") }
     guard shot.view == view, table.view == view, let geometry = table.geometry else { throw Refusal("stale") }
     let point = try LiveClickAt.map(at, geometry: geometry, view: view, window: windowFrame, exempt: exempt)
-    let hit = try elementUnder(point, root: AXUIElementCreateApplication(t.app.processIdentifier), window: t.window)
+    _ = try elementUnder(point, root: AXUIElementCreateApplication(t.app.processIdentifier), window: t.window)
     guard #available(macOS 14.0, *), let capture else { throw Refusal("capture_unavailable") }
     try LiveClickAt.recheck(frozen: shot.sample.image, geometry: geometry, point: point, view: view,
       capture: { global in
@@ -1527,10 +1524,32 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           windowSize: geometry.windowFrame.size, timeout: 0.5)
       },
       pause: { Thread.sleep(forTimeInterval: $0) })
-    let spot = LiveRecognized(point: point, box: CGRect(x: point.x - 1, y: point.y - 1, width: 2, height: 2), text: "",
-      backingRole: hit.role, backingFrame: hit.frame, backingSignature: hit.signature, backingExact: hit.exact)
-    let entry = LiveEntry(handle: hit.element, role: hit.role, frame: hit.frame, signature: hit.signature, recognized: spot,
-      exact: hit.exact)
+    return point
+  }
+
+  static func pixelRecipient<H>(_ entry: LiveEntry<H>, point: CGPoint, hit: H?, frame: CGRect,
+    role: String, signature: String, exact: LiveExact?, same: (H,H) -> Bool) -> Bool {
+    guard let hit, entry.recognized == nil, same(entry.handle,hit),
+      frame == entry.frame, frame.contains(point), role == entry.role,
+      entry.signature == signature, exactHolds(entry.exact,exact) else { return false }
+    return true
+  }
+
+  private func checkRecipient(_ entry: LiveEntry<AXUIElement>, point: CGPoint, in t: WindowTarget) throws {
+    let pid = t.app.processIdentifier
+    let hit = try elementUnder(point,root:AXUIElementCreateApplication(pid),window:t.window)
+    guard Self.pixelRecipient(entry,point:point,hit:hit.element,frame:hit.frame,
+      role:hit.role,signature:hit.signature,exact:hit.exact,same:Self.identical),
+      let final = hitElement(point,pid:pid), CFEqual(final,entry.handle)
+    else { throw Refusal("target_changed") }
+  }
+
+  func revalidateAt(view: UInt64, at: [Int], ref: String, exempt: [CGRect]) throws {
+    resolved = nil
+    let entry = try table.resolve(ref:ref,view:view)
+    let point = try checkPixel(view:view,at:at,exempt:exempt)
+    guard let t = target else { throw Refusal("target_gone") }
+    try checkRecipient(entry,point:point,in:t)
     resolved = (view, LiveClickAt.pseudoRef(at), point, entry)
   }
 
@@ -1818,6 +1837,21 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         try stillOpen()
       }
       try hold()
+      // Hover, a new child, or a changed responder can invalidate the
+      // target during the earlier image and window checks.
+      if let pixel {
+        guard let entry else { throw LiveNotDelivered(code:"target_changed") }
+        do { try self.checkRecipient(entry,point:pixel,in:t) }
+        catch { throw LiveNotDelivered(code:"target_changed") }
+        if mode == .foreground {
+          guard let proof = LiveNativePointer.strictPermit(pixel,in:t,matching:entry.handle)
+          else { throw LiveNotDelivered(code:"window_covered") }
+          pointerPermit = proof
+        } else {
+          do { try Input.requireTopWindow(at:pixel,windowID:t.windowID) }
+          catch { throw LiveNotDelivered(code:Self.shortCode(error)) }
+        }
+      }
       // The window list and hit reads are slow: the front app is read again after them, with Stop and a takeover
       // around it (primitive review of the 0a262acf candidate: another app came forward during the window read).
       try Self.lastCheck(mode, stillOpen: stillOpen,
@@ -1932,6 +1966,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }()
     let containerScroll: Bool = {
       if case .scroll = act, let entry, Self.containerRoles.contains(entry.role) { return true }
+      if case .scrollAt = act, let entry, Self.containerRoles.contains(entry.role) { return true }
       return false
     }()
     // The one guard for delivery and proof: the owner reads as it was bound, and so does the area it sits in.
@@ -1948,6 +1983,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     func aimWheel() throws {
       guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+      if pixel != nil, !sent { try self.pixelsStill(view:view,point:point) }
       guard Self.wheelOwnerHolds(owner: owner, ownerRole: wheelOwnerRole, container: containerScroll, chain: wheelPath,
         hit: self.hitElement(point, pid: pid), role: role, parent: parent, same: { CFEqual($0, $1) }),
         wheelBound()
@@ -2040,11 +2076,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               mode: delivery, goingOut: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
           }
           if case .typeTextAt = act {
-            keyTarget = try self.prepareTyping(entry: entry, point: point, window: t, input: input, id: id,
+            keyTarget = try self.prepareTyping(entry: entry, point: point, window: t, input: input, id: id, pixel:true,
               mode: delivery, goingOut: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
           }
           switch act {
           case .scroll, .scrollAt:
+            if act.at != nil && !containerScroll { throw LiveNotDelivered(code:"scroll_owner_unknown") }
             if containerScroll, let entry { wheelOwner = entry.handle }
             else {
               let hit = self.hitElement(point, pid: pid)
@@ -2423,7 +2460,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// the clicked point — or nothing is typed. A field elsewhere that merely kept focus (the address bar) never gets
   /// the text. Returns where the keys must land, which `typeText` checks again before every key. Nothing here types.
   private func prepareTyping(entry: LiveEntry<AXUIElement>?, point: CGPoint, window t: WindowTarget, input: Input,
-    id: String, mode: DeliveryMode, goingOut: () throws -> Void) throws -> KeyTarget<AXUIElement>? {
+    id: String, pixel: Bool = false, mode: DeliveryMode, goingOut: () throws -> Void) throws -> KeyTarget<AXUIElement>? {
     guard let entry else { return nil }
     let role = string(entry.handle, kAXRoleAttribute) ?? ""
     let subrole = string(entry.handle, kAXSubroleAttribute) ?? ""
@@ -2434,7 +2471,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard Self.typingSpot(entry.handle, named: entry.recognized == nil, role: { string($0, kAXRoleAttribute) },
       parent: { element($0, kAXParentAttribute) }, editable: { self.editable($0) })
     else { throw Refusal("not_a_text_field") }
-    if entry.recognized == nil {
+    if entry.recognized == nil && !pixel {
       var settable: DarwinBoolean = false
       if AXUIElementIsAttributeSettable(entry.handle, kAXFocusedAttribute as CFString, &settable) == .success, settable.boolValue,
         AXUIElementSetAttributeValue(entry.handle, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
@@ -2444,8 +2481,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: mode, beforePost: goingOut)
     Thread.sleep(forTimeInterval: 0.1)
     guard let focused = focusedElement(t) else { throw Refusal("not_a_text_field") }
+    if pixel {
+      guard CFEqual(focused,entry.handle), Self.clickedInto(point,focused:rect(focused),
+        editable:editable(focused),inWindow:belongs(focused,to:t.window)) else { throw Refusal("not_a_text_field") }
+      return .field(focused)
+    }
     // The field that took focus is the one aimed at (primitive review of 9b2760b5: another field took the click).
-    // A named element: focus is it or inside it. A word or pixel: an editable field of this window holding the
+    // A named element: focus is it or inside it. A word: an editable field of this window holding the
     // point, that is the element under the point or contains it, or sits inside it.
     let onTarget = entry.recognized == nil ? within(focused, entry.handle)
       : (within(focused, entry.handle) || within(entry.handle, focused))

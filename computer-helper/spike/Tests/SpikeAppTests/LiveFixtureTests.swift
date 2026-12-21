@@ -141,23 +141,25 @@ final class LiveFixtureTests: XCTestCase {
         colour.redComponent > 0.8, colour.blueComponent < 0.3 else { return nil }   // it really is the orange disc
       return (view, at, CGPoint(x: Double(frame.minX) + ptX, y: Double(frame.minY) + ptY))
     }
-    // No word and no accessibility element names it, yet its pixel is a valid target.
-    XCTAssertNoThrow(try backend.revalidateAt(view: shot.view, at: shot.at, exempt: []))
+    // The screenshot can still be checked for freshness, but this disc
+    // has no named recipient and cannot authorize a pixel action.
+    XCTAssertNoThrow(try backend.checkPixel(view: shot.view, at: shot.at, exempt: []))
+    XCTAssertThrowsError(try backend.revalidateAt(view:shot.view,at:shot.at,ref:"e9999",exempt:[]))
     XCTAssertNoThrow(try Input.requireTopWindow(at: shot.global, windowID: number))
     XCTAssertThrowsError(try Input.requireTopWindow(at: CGPoint(x: frame.minX - 4, y: frame.minY - 4), windowID: number)) {
       XCTAssertEqual(($0 as? Refusal)?.code, "window_covered")
     }
-    XCTAssertThrowsError(try backend.revalidateAt(view: shot.view, at: shot.at, exempt: [frame])) {
+    XCTAssertThrowsError(try backend.checkPixel(view: shot.view, at: shot.at, exempt: [frame])) {
       XCTAssertEqual(($0 as? Refusal)?.code, "island_area")
     }
-    XCTAssertThrowsError(try backend.revalidateAt(view: shot.view, at: [100_000, 0], exempt: []))
-    XCTAssertThrowsError(try backend.revalidateAt(view: shot.view + 1, at: shot.at, exempt: [])) {
+    XCTAssertThrowsError(try backend.checkPixel(view: shot.view, at: [100_000, 0], exempt: []))
+    XCTAssertThrowsError(try backend.checkPixel(view: shot.view + 1, at: shot.at, exempt: [])) {
       XCTAssertEqual(($0 as? Refusal)?.code, "stale")
     }
     // The disc turns blue under an unchanged window: the screenshot no longer describes the spot.
     guard FileManager.default.createFile(atPath: trigger.path, contents: Data()) else { throw Refusal("trigger_not_written") }
     let refusal: String = try eventually {
-      do { try backend.revalidateAt(view: shot.view, at: shot.at, exempt: []); return nil }
+      do { _ = try backend.checkPixel(view: shot.view, at: shot.at, exempt: []); return nil }
       catch { return (error as? Refusal)?.code }
     }
     XCTAssertEqual(refusal, "content_changed")

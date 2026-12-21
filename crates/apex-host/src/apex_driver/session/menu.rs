@@ -46,10 +46,15 @@ impl DocumentMenu {
             let after = &tokens[i..];
             let head = before.strip_suffix(&["the"]).unwrap_or(before);
             let head = head.strip_suffix(&["on"]).unwrap_or(head);
-            let control = matches!(head.last(), Some(&"click" | &"press" | &"tap" | &"hit" | &"select" | &"choose" | &"pick"));
-            // Only resolve a quoted value if it is the direct object of
-            // a control action. Never inspect what is being typed or searched.
-            if !label(w) && !(control && w.strip_prefix('v')
+            let activates = |word: &&str| matches!(*word, "click" | "press" | "tap" | "hit" | "select" | "choose" | "pick");
+            let control = head.last().is_some_and(activates);
+            // The name can follow a description of the control ("press
+            // the button named …"). Look back only within its own action.
+            // Values in a later typing or search clause remain opaque.
+            let names_control = control || head.iter().rev()
+                .take_while(|word| !matches!(**word, "and" | "then" | "but" | "type" | "write" | "search" | "find"))
+                .any(activates);
+            if !label(w) && !(names_control && w.strip_prefix('v')
                 .and_then(|id| id.parse::<usize>().ok()?.checked_sub(1))
                 .and_then(|n| values.get(n)).is_some_and(|v| control_label(v))) {
                 return false;

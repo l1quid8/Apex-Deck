@@ -119,7 +119,7 @@ protocol LiveBackend: AnyObject {
   /// For acts that name a screenshot pixel: window alive and unmoved, the view is the last one observed and
   /// had a screenshot, the pixel is inside the window and clear of the Island, the element under it belongs to
   /// the window and is not protected, and the pixels there still match the screenshot. Fails closed by default.
-  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws
+  func revalidateAt(view: UInt64, at: [Int], ref: String, exempt: [CGRect]) throws
   /// Call checkDelivery immediately before every input. Pass false until the first event
   /// can reach the app, true thereafter (an effect may cause its own repaint).
   func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool?
@@ -156,7 +156,7 @@ extension LiveBackend {
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateDocumentReturn(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
-  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { throw Refusal("stale") }
+  func revalidateAt(view: UInt64, at: [Int], ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
   func preserveTarget() throws -> LiveTargetInfo { throw Refusal("target_unavailable") }
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome { .refused }
@@ -810,7 +810,7 @@ final class LiveSession: @unchecked Sendable {
   private static let actVerbs: Set<String> = ["click", "scroll", "replace_field", "type_text", "press_key", "point", "inspect"]
 
   private func act(_ p: [String: Any]) -> Reply {
-    guard let rawBinding = p["binding"] as? [String: Any], let rawProposal = p["proposal"] as? [String: Any],
+    guard let rawBinding = p["binding"] as? [String: Any], var rawProposal = p["proposal"] as? [String: Any],
       let verb = rawProposal["verb"] as? String,
       let bindingData = try? JSONSerialization.data(withJSONObject: rawBinding),
       let binding = try? LiveBinding.decode(bindingData),
@@ -818,6 +818,20 @@ final class LiveSession: @unchecked Sendable {
     else { return .end }
     let id = binding.actionID, view = binding.view
     func fail(_ status: String, _ detail: String) -> Reply { receipt(id, view, status, 0, detail) }
+    // The Host supplies the independently resolved recipient inside the
+    // strict wire proposal. Older helpers (and the model parser) reject
+    // the extra key. Older Hosts cannot issue unpinned pixel actions.
+    guard p["at_ref"] == nil else { return fail("refused","bad_proposal") }
+    let atRef: String?
+    if rawProposal["at"] != nil && Self.effectVerbs.contains(verb) {
+      guard ["click","scroll","type_text"].contains(verb),
+        let ref = rawProposal.removeValue(forKey:"at_ref") as? String, LiveProposal.isRef(ref),
+        rawProposal["ref"] == nil else { return fail("refused","bad_proposal") }
+      atRef = ref
+    } else {
+      guard rawProposal["at_ref"] == nil else { return fail("refused","bad_proposal") }
+      atRef = nil
+    }
     let value = p["value"]
     if value != nil, !(value is String) { return fail("refused", "bad_value") }
     let proposal: LiveProposal?
@@ -1052,7 +1066,10 @@ final class LiveSession: @unchecked Sendable {
         try backend.revalidateDocumentReturn(view:view,exempt:exempt)
       }
       else if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
-      else if let at = act.at { try backend.revalidateAt(view: view, at: at, exempt: exempt) }
+      else if let at = act.at {
+        guard let ref = atRef else { return fail("refused","bad_proposal") }
+        try backend.revalidateAt(view:view, at:at, ref:ref, exempt:exempt)
+      }
       else { try backend.revalidateWindow(view: view, exempt: exempt) }
     } catch {
       if act.ref != nil { return fail("stale", Self.refRevalidationDetail(error)) }

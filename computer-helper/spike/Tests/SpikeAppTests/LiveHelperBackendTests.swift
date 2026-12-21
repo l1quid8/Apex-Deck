@@ -8,6 +8,43 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveHelperBackendTests: XCTestCase {
+  func testPixelActionRequiresTheOriginalRecipientNotJustTheSameRectangle() {
+    let box = CGRect(x:10,y:30,width:90,height:18)
+    let point = CGPoint(x:50,y:37)
+    func state(_ label:String = "Draft", enabled:Bool = true) -> LiveExact {
+      LiveExact(role:"AXButton",subrole:"",label:label,value:nil,enabled:enabled,title:label,description:nil)
+    }
+    let original = LiveEntry(handle:3,role:"AXButton",frame:box,signature:"approved",exact:state())
+    func matches(_ hit:Int?, point now:CGPoint? = nil, frame:CGRect? = nil, role:String = "AXButton",
+      signature:String = "approved", exact:LiveExact? = nil) -> Bool {
+      LiveHelperBackend.pixelRecipient(original,point:now ?? point,hit:hit,frame:frame ?? box,
+        role:role,signature:signature,exact:exact ?? state(),same:==)
+    }
+    XCTAssertTrue(matches(3))
+    XCTAssertFalse(matches(nil))
+    XCTAssertFalse(matches(4), "A new AX child must not receive the approved click")
+    XCTAssertFalse(matches(3,point:CGPoint(x:box.maxX,y:box.midY)))
+    XCTAssertFalse(matches(3,frame:box.offsetBy(dx:1,dy:0)))
+    XCTAssertFalse(matches(3,role:"AXStaticText"))
+    XCTAssertFalse(matches(3,signature:"other"))
+    XCTAssertFalse(matches(3,exact:state("Send")))
+    XCTAssertFalse(matches(3,exact:state(enabled:false)))
+    XCTAssertFalse(LiveHelperBackend.pixelRecipient(original,point:point,hit:3,frame:box,
+      role:"AXButton",signature:"approved",exact:nil,same:==))
+  }
+
+  func testANestedWheelOwnerUnderAnApprovedPixelCannotInheritTheOuterList() {
+    let frame = CGRect(x:10,y:10,width:100,height:80)
+    let exact = LiveExact(role:"AXList",subrole:"",label:"Items",value:nil,enabled:true,title:"Items",description:nil)
+    let captured = LiveEntry(handle:1,role:"AXList",frame:frame,signature:"Items",exact:exact)
+    for hit in [1,2] {
+      XCTAssertEqual(LiveHelperBackend.pixelRecipient(captured,point:CGPoint(x:60,y:60),hit:hit,
+        frame:frame,role:"AXList",signature:"Items",exact:exact,same:==), hit==1)
+      XCTAssertEqual(LiveHelperBackend.wheelOwnerHolds(owner:1,ownerRole:"AXList",container:true,hit:hit,
+        role:{_ in "AXList"},parent:{$0 == 2 ? 1 : nil},same:==),hit==1)
+    }
+  }
+
   func testARejectedCaptureCannotLendItsGenerationToANewBinding() throws {
     let slot = LiveCaptureSlot()
     let initial = try XCTUnwrap(slot.reserveGeneration())

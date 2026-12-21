@@ -3,8 +3,8 @@ import AppKit
 import Security
 import SpikeCore
 
-/// Only for native controls whose identity and hit are rechecked by
-/// the caller. No pixel, keyboard, wheel, background or capture authority.
+/// Window routing evidence for controls already identified by the caller.
+/// The strict coordinate path never grants an exception for a covering surface.
 enum LiveNativePointer {
   typealias Row = LiveClickAt.WindowRow
 
@@ -73,6 +73,9 @@ enum LiveNativePointer {
   private final class Reply: @unchecked Sendable {
     let ready = DispatchSemaphore(value:0)
     var number: Int?
+    // The background task may compare this retained handle but never mutates it.
+    let expected: AXUIElement?
+    init(expected: AXUIElement? = nil) { self.expected = expected }
   }
 
   private static func recipient(at point: CGPoint, until deadline: DispatchTime) -> Int? {
@@ -95,15 +98,17 @@ enum LiveNativePointer {
   // entire process. Bound the read without changing that shared setting.
   // A stuck read occupies the only slot and all further calls fail closed.
   private static let axAvailable = DispatchSemaphore(value:1)
-  private static func hitWindow(_ point: CGPoint, owner: pid_t, frame: CGRect, until deadline: DispatchTime) -> Int? {
+  private static func hitWindow(_ point: CGPoint, owner: pid_t, frame: CGRect, until deadline: DispatchTime,
+    expected: AXUIElement? = nil) -> Int? {
     guard DispatchTime.now() < deadline, axAvailable.wait(timeout:.now()) == .success else { return nil }
-    let reply = Reply()
+    let reply = Reply(expected:expected)
     DispatchQueue.global(qos:.userInitiated).async {
       defer { axAvailable.signal(); reply.ready.signal() }
       var found: AXUIElement?
       guard DispatchTime.now() < deadline,
         AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),Float(point.x),Float(point.y),&found) == .success,
         DispatchTime.now() < deadline, let hit = found, pid(hit) == owner,
+        reply.expected.map({ CFEqual(hit,$0) }) ?? true,
         let window = element(hit,kAXWindowAttribute), pid(window) == owner,
         let number = windowNumber(window), DispatchTime.now() < deadline, rect(window) == frame,
         DispatchTime.now() < deadline,
@@ -132,6 +137,26 @@ enum LiveNativePointer {
 
   static func owns(_ point: CGPoint, in t: WindowTarget) -> Bool {
     permit(point,in:t) != nil
+  }
+
+  /// Both stacking reads must agree around the system-wide AX lookup.
+  /// The foreground process alone cannot detect a nonactivating overlay.
+  static func strictRecipient(_ proof: Permit, systemHit: () -> Bool) -> Bool {
+    proof.holds() && systemHit() && proof.holds()
+  }
+
+  static func strictPermit(_ point: CGPoint, in t: WindowTarget, matching element: AXUIElement) -> Permit? {
+    let deadline = expiry(start:.now(),uptime:ProcessInfo.processInfo.systemUptime,
+      outer:Thread.current.threadDictionary["axDeadline"] as? Double)
+    let owner = t.app.processIdentifier
+    let proof = Permit(number:Int(t.windowID),onTime:{ DispatchTime.now() < deadline },recipient:{
+      guard let top = LiveForeground.owner(at:point), top.pid == owner else { return nil }
+      return top.number
+    })
+    guard strictRecipient(proof, systemHit:{
+      hitWindow(point,owner:owner,frame:t.frame,until:deadline,expected:element) == Int(t.windowID)
+    }) else { return nil }
+    return proof
   }
 
   static func permit(_ point: CGPoint, in t: WindowTarget) -> Permit? {
