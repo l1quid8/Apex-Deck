@@ -1263,7 +1263,7 @@ export function PhoneApp() {
     if(!runnerBackend||!openPane||!runner)return;
     const clear=action==='end'&&runnerClear.current===runner.id;
     runnerClear.current=null;
-    void runnerAction(runnerBackend,openPane.id,runner,action,limits,clear).then(next=>{setRunner(next);}).catch(e=>setNotice(words(e)));
+    void runnerAction(runnerBackend,openPane.id,runner,action,limits,clear).then(next=>{setRunner(next);if(!next||next.dismissed)setRunnerSheet(false);}).catch(e=>setNotice(words(e)));
   };
   const armRunner=(kind:RunnerKind)=>{
     if(runnerUnfinished){setNotice(`A ${runner!.kind} is unfinished here. End it first.`);return;}
@@ -5807,7 +5807,7 @@ function ThreadView(props: {
         {props.imageNotice && <p role="status" className="ph-caption warn">{props.imageNotice}</p>}
         {paused && <p className="ph-caption warn">{props.gate.reason}</p>}
       </form>
-      {props.runner && props.runnerSheetOpen && (
+      {props.runner && !props.runner.dismissed && props.runnerSheetOpen && (
         <RunnerSheet snapshot={props.runner} hostNowOffsetMs={props.runnerHostOffset} nameOf={(id) => person(id).display_name}
           onAction={props.onRunnerAction} onReviewChanges={props.onRunnerReview} onClose={() => props.onRunnerSheet(false)}
           onUpdateInterval={props.onRunnerInterval} />

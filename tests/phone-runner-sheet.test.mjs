@@ -195,3 +195,8 @@ test("swipe-to-dismiss tracks displacement from the starting pointer position", 
   assert.equal(sheetDragDismissed(200, 264), true);
   assert.equal(sheetDragDismissed(200, 320), true);
 });
+
+test("dismissing a runner closes the bottom sheet and guards rendering", () => {
+  assert.match(phone, /then\(next=>\{setRunner\(next\);if\(!next\|\|next\.dismissed\)setRunnerSheet\(false\);\}\)/);
+  assert.match(phone, /props\.runner && !props\.runner\.dismissed && props\.runnerSheetOpen/);
+});
