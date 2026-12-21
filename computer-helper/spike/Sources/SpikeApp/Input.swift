@@ -757,7 +757,7 @@ final class Input {
   /// An already focused document must stay in front on its own. Neither
   /// prepare() nor a global key may restore focus or replace a failed pair.
   func documentReturn(target: WindowTarget, id: String, verify: () throws -> Void,
-    commit: () throws -> Void) throws {
+    recipient: () -> Bool, commit: () throws -> Void) throws {
     #if APEX_DRIVER_PRACTICE
     throw Refusal("not_allowed")
     #else
@@ -768,18 +768,21 @@ final class Input {
     let pid = target.app.processIdentifier
     try Self.sendDocumentReturn(pid,source:source,idle:{ Self.keyboardIdle($0) },
       front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
-      verify:verify,commit:{ try self.latch.check(id); try commit() })
+      verify:verify,recipient:recipient,commit:{ try self.latch.check(id); try commit() })
     #endif
   }
 
   static func sendDocumentReturn(_ pid: pid_t, source: CGEventSource?, idle: (UInt16) -> Bool,
-    front: () -> Bool, verify: () throws -> Void, commit: () throws -> Void,
+    front: () -> Bool, verify: () throws -> Void, recipient: () -> Bool, commit: () throws -> Void,
     pair: @escaping (pid_t,CGEvent,CGEvent,() throws -> Void) throws -> Void = SkyLight.postKeyPair) throws {
     let (code,flags) = try InputRequest.key("Return")
     guard flags == 0, idle(code), front() else { throw Refusal("foreground_keyboard_busy") }
     let (down,up) = try keyPair(code:code,flags:[],source:source,mode:.foreground)
     try shortcut(pid,down:down,up:up,idle:{ idle(code) },front:front,
-      beforePost:verify,finalCheck:commit,pair:pair)
+      beforePost:verify,finalCheck:{
+        guard recipient() else { throw Refusal("field_focus_changed") }
+        try commit()
+      },pair:pair)
   }
 
   /// Live replace_field only (foreground). Posts one Unicode key event pair with the real keyboard;

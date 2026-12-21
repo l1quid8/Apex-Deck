@@ -2087,6 +2087,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                     edit.scene.matches(now,same:Self.identical), self.ownsEditor(now,window:t,exempt:edit.exempt),
                     self.canReturn(now,in:t), self.sameFocusedDocument(now,in:t)
                   else { throw LiveNotDelivered(code:"field_focus_changed") }
+                },recipient:{
+                  guard let edit = self.nativeEdit, edit.kind == "newline", edit.view == view else { return false }
+                  let app = AXUIElementCreateApplication(t.app.processIdentifier)
+                  return same(element(app,kAXFocusedWindowAttribute),t.window)
+                    && self.sameFocusedDocument(edit.scene,in:t)
                 },commit:{ try goingOut(delivery) })
               } else {
                 try self.pressKey(keys, window:t,id:id,input:input,mode:delivery,finalCheck:stillOpen,goingOut:{
@@ -2227,8 +2232,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       return verdict
     } catch {
       if LiveSession.armable(act) || act.isTyping || Self.effectKind(act) == .click { lastEdit = .unproven }
-      // The exposed path has no focus or pointer write before willPress.
-      throw Self.settled(error, sent: sent, acting: acting && !exposed)
+      // Passive preparation never raises a window or writes input before
+      // the dedicated commit callback. A refusal there spent no effect.
+      throw Self.settled(error, sent:sent, acting:acting, passive:exposed || documentReturn)
     }
   }
 
@@ -2265,9 +2271,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// have gone out (`sent`), whatever threw is uncertain: Stop between two batches of keys is not "nothing sent"
   /// (review of 5a770b59). Before that: before the act phase, a clean refusal; inside it, only the cases the caller
   /// already proved come before posting (`LiveNotDelivered`) stay refusals.
-  static func settled(_ error: Error, sent: Bool, acting: Bool) -> Error {
+  static func settled(_ error: Error, sent: Bool, acting: Bool, passive: Bool = false) -> Error {
     if let e = error as? LiveNotDelivered { return sent ? Refusal("\(e.code); delivery_uncertain") : e }
-    return acting || sent ? error : LiveNotDelivered(code: shortCode(error))
+    return (acting && !passive) || sent ? error : LiveNotDelivered(code: shortCode(error))
   }
 
   static func focusForAction(passive: Bool, holds: () -> Bool, focus: () throws -> Void) throws {

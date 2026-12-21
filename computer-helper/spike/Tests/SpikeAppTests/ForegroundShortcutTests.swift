@@ -7,7 +7,7 @@ final class ForegroundShortcutTests: XCTestCase {
   #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
   func testDocumentReturnOnlyCommitsOneUnmodifiedPairAfterAuthenticationAndPassiveProof() throws {
     let source = try XCTUnwrap(CGEventSource(stateID:.privateState))
-    for fault in ["preheld","front","auth","focus","late","modifier","stop","ok"] {
+    for fault in ["preheld","front","auth","focus","late","modifier","responder","stop","ok"] {
       var front = fault != "front", idle = fault != "preheld"
       var trace = [String]()
       do {
@@ -19,6 +19,9 @@ final class ForegroundShortcutTests: XCTestCase {
           if fault == "focus" { throw Refusal("target_changed") }
           if fault == "late" { front = false }
           if fault == "modifier" { idle = false }
+        },recipient:{
+          trace.append("recipient")
+          return fault != "responder"
         },commit:{
           if fault == "stop" { throw Refusal("fence_closed") }
           trace.append("commit")
@@ -37,7 +40,8 @@ final class ForegroundShortcutTests: XCTestCase {
       switch fault {
       case "preheld","front": XCTAssertTrue(trace.isEmpty)
       case "auth": XCTAssertEqual(trace,["auth"])
-      case "ok": XCTAssertEqual(trace,["auth","verify","commit","down","up"])
+      case "ok": XCTAssertEqual(trace,["auth","verify","recipient","commit","down","up"])
+      case "responder","stop": XCTAssertEqual(trace,["auth","verify","recipient"])
       default: XCTAssertEqual(trace,["auth","verify"],fault)
       }
     }

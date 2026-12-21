@@ -1382,6 +1382,14 @@ final class LiveHelperBackendTests: XCTestCase {
     }
   }
 
+  func testPassivePreparationOnlyChargesAnAttemptedDispatch() {
+    for cause in ["foreground_keyboard_busy","background_keyboard_auth_unavailable","field_focus_changed","fence_closed"] {
+      XCTAssertTrue(LiveHelperBackend.settled(Refusal(cause),sent:false,acting:true,passive:true) is LiveNotDelivered)
+      XCTAssertTrue(LiveHelperBackend.settled(Refusal(cause),sent:true,acting:true,passive:true) is Refusal)
+      XCTAssertTrue(LiveHelperBackend.settled(Refusal(cause),sent:false,acting:true) is Refusal)
+    }
+  }
+
   func testExposedPlayerNeverRestoresFocusOrChargesAnInterruptedPointerEvent() throws {
     var focusWrites = 0, reads = 0, sent = 0, stopped = false
     func focus(_ exposed: Bool, _ holds: Bool) throws {
