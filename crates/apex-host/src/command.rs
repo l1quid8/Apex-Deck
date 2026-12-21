@@ -1742,8 +1742,9 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 299);
+        assert_eq!(names.len(), 300);
         for name in [
+            "settings_telemetry_layer_set",
             "usage_snapshot",
             "usage_plan_reset",
             "finance_snapshot",
