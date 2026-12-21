@@ -288,11 +288,17 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     return pageInfo(t).0
   }
 
-  private func pageInfo(_ t: WindowTarget) -> (LivePage,LiveWebView.Document?) {
+  private func pageInfo(_ t: WindowTarget, strictSurface: Bool = false) -> (LivePage,LiveWebView.Document?) {
     return ax.withDeadline(0.5) {
       var url: URL?, loaded: Bool?
       let result = LivePageTracker.document(t.window, isWebArea: { node in
-        string(node, kAXRoleAttribute).map { $0 == "AXWebArea" }
+        guard let role = string(node,kAXRoleAttribute) else { return nil }
+        if strictSurface {
+          guard pid(node) == t.app.processIdentifier,
+            !["AXSheet","AXDrawer","AXDialog","AXPopover","AXMenu"].contains(role),
+            role != "AXWindow" || same(node,t.window) else { return nil }
+        }
+        return role == "AXWebArea"
       }, onFirst: { node in
         // Preserve the first page's handoff result even when checking the
         // rest of the window for a second top-level document exhausts the budget.
@@ -324,16 +330,26 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func webSample(_ t: WindowTarget, proof: LiveWebProof) -> LiveWebProof.Sample? {
-    guard let doc = pageInfo(t).1, doc.page.host == proof.origin.host,
-      doc.page.revision > proof.origin.revision, let frame = rect(t.window), frame == t.frame else { return nil }
+    guard let doc = pageInfo(t,strictSurface:true).1, doc.page.host == proof.origin.host,
+      doc.page.revision > proof.origin.revision, let frame = rect(t.window), frame == t.frame,
+      attr(t.window,kAXModalAttribute) as? Bool == false, belongs(doc.area,to:t.window),
+      let stamp = captureFrame else { return nil }
+    // A loaded address match needs no new pixels or page contents. Reading
+    // thousands of unrelated descendants twice can exhaust the deadline.
+    // Full window and native document identity must match on both samples.
+    if let exact = proof.sample(doc,window:t.windowID,stamp:stamp,heading:nil,query:nil),
+      exact.outcome == .address {
+      guard let fresh = pageInfo(t,strictSurface:true).1, doc.matches(fresh),
+        stamp.sameStream(as:captureFrame) else { return nil }
+      return exact
+    }
     let read = projector.read(window:t.window,windowID:t.windowID,frame:frame,checkImage:true,requireWebArea:true)
     guard read.imageSafe, read.ax.frame == frame else { return nil }
     let heading = proof.title.flatMap { LiveWebView.visibleHeading($0,in:doc,window:t.window,nodes:read.nodes) }
     let query = proof.query == nil ? nil : LiveWebView.visibleQuery(in:doc,nodes:read.nodes)
-    guard let outcome = proof.result(doc.page,heading:heading,query:query),
-      let fresh = pageInfo(t).1, CFEqual(doc.area,fresh.area), fresh.page == doc.page,
-      fresh.bounds == doc.bounds else { return nil }
-    return LiveWebProof.Sample(revision:doc.page.revision,outcome:outcome)
+    guard let fresh = pageInfo(t,strictSurface:true).1, doc.matches(fresh),
+      stamp.sameStream(as:captureFrame) else { return nil }
+    return proof.sample(doc,window:t.windowID,stamp:stamp,heading:heading,query:query)
   }
 
   // MARK: target
@@ -1617,6 +1633,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard let pair = searchBinding, pair.view == view, pair.button == ref else { return nil }
       return LiveWebProof(origin:web.document.page,query:pair.query)
     }()
+    let webStamp = proof == nil ? nil : captureFrame
     if let nativeSubmit {
       guard nativeSubmit.view == view, nativeSubmit.refreshed, case .click(let ref) = act,
         nativeSubmit.button == ref, let query = proof?.query,
@@ -2276,17 +2293,19 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         // Never issue another click to test an uncertain result. The
         // delivered act owns this proof, which expires before the reply.
         if let proof {
-          guard sent, dispatchedAt != nil, strayFront == nil,
+          guard sent, dispatchedAt != nil, strayFront == nil, let webStamp, t.launch != nil,
             before.windowID == t.windowID, after.windowID == t.windowID,
             before.frontPID == pid, after.frontPID == pid else { return nil }
           let outcome = LiveWebProof.confirm(open:{
-            do { try checkDelivery(true); try self.latch.check(id) } catch { return false }
-            return t.app.isActive && !t.app.isTerminated && t.app.launchDate == t.launch
+            do { try checkDelivery(true); try self.latch.check(id,epoch:pointerEpoch) } catch { return false }
+            return webStamp.sameStream(as:self.captureFrame) && t.app.isActive && !t.app.isTerminated
+              && t.app.launchDate == t.launch && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
               && windowNumber(t.window) == t.windowID && self.windowState(t.windowID).onScreen
               && same(element(AXUIElementCreateApplication(pid),kAXFocusedWindowAttribute),t.window)
           },read:{ self.webSample(t,proof:proof) })
           try checkDelivery(true)
-          try self.latch.check(id)
+          try self.latch.check(id,epoch:pointerEpoch)
+          guard webStamp.sameStream(as:captureFrame) else { return nil }
           if outcome == .title { matchedTitle = (id,view) }
           return proof.verdict(verdict,outcome:outcome)
         }

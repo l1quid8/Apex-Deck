@@ -6,9 +6,17 @@ import SpikeCore
 /// address, page text, query or digest is part of the action receipt.
 struct LiveWebProof {
   enum Outcome { case title, address, results }
-  struct Sample: Equatable {
-    let revision: UInt32
+  struct Sample {
+    let document: LiveWebView.Document
+    let window: CGWindowID
+    let stamp: LiveCapture.ReadStamp
     let outcome: Outcome
+
+    func followed(by next: Self?) -> Bool {
+      guard let next else { return false }
+      return window == next.window && outcome == next.outcome && document.matches(next.document)
+        && stamp.sameStream(as:next.stamp)
+    }
   }
   struct Page: Equatable {
     let address: String
@@ -88,6 +96,13 @@ struct LiveWebProof {
     return page == origin && page.address.utf8.elementsEqual(origin.address.utf8)
   }
 
+  func sample(_ document: LiveWebView.Document, window: CGWindowID, stamp: LiveCapture.ReadStamp,
+    heading: String?, query: String?) -> Sample? {
+    guard window != 0, !document.bounds.isEmpty, !document.bounds.isInfinite,
+      let outcome = result(document.page,heading:heading,query:query) else { return nil }
+    return Sample(document:document,window:window,stamp:stamp,outcome:outcome)
+  }
+
   /// A generic click can change a label without navigating. Once a
   /// destination has been bound, only its own readback verifies the act.
   func verdict(_ generic: Bool?, outcome: Outcome?) -> Bool? {
@@ -109,7 +124,7 @@ struct LiveWebProof {
       guard open(), now() < limit else { return nil }
       let sample = read()
       guard open(), now() < limit else { return nil }
-      if let prior { return prior == sample ? prior.outcome : nil }
+      if let prior { return prior.followed(by:sample) ? prior.outcome : nil }
       prior = sample
       wait(0.09)
     }

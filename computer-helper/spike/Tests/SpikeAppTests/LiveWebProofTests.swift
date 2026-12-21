@@ -1,5 +1,6 @@
 #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
 import XCTest
+import AppKit
 @testable import SpikeApp
 
 final class LiveWebProofTests: XCTestCase {
@@ -56,10 +57,45 @@ final class LiveWebProofTests: XCTestCase {
     }
   }
 
-  func testConfirmationNeedsTwoStableFreshReadsAndMustStopOnInterruption() {
+  func testOneRevisionCannotHideAReplacedNativeDocumentOrReadStream() throws {
+    let startPage = try XCTUnwrap(LiveWebProof.Page(URL(string:start),revision:1))
+    let link = try XCTUnwrap(LiveWebProof(origin:startPage,link:URL(string:destination),title:"Blue"))
+    let page = try XCTUnwrap(LiveWebProof.Page(URL(string:destination),revision:2))
+    let other = try XCTUnwrap(LiveWebProof.Page(URL(string:destination+"0"),revision:2))
+    let expected = AXUIElementCreateApplication(getpid())
+    let stream = UUID()
+    for fault in ["none","handle","address","bounds","window","generation","stream","continuity","rewind"] {
+      var reads = 0
+      func sample() -> LiveWebProof.Sample? {
+        let second = reads > 0
+        reads += 1
+        func breakAt(_ name: String) -> Bool { second && fault == name }
+        let stamp = LiveCapture.ReadStamp(stream:breakAt("stream") ? UUID() : stream,
+          generation:breakAt("generation") ? 8 : 7,revision:breakAt("rewind") ? 1 : UInt64(3+reads),
+          continuity:breakAt("continuity") ? 2 : 1)
+        let doc = LiveWebView.Document(area:breakAt("handle") ? AXUIElementCreateSystemWide() : expected,
+          page:breakAt("address") ? other : page,
+          bounds:CGRect(x:0,y:100,width:breakAt("bounds") ? 790 : 800,height:600))
+        return link.sample(doc,window:breakAt("window") ? 13 : 12,stamp:stamp,heading:nil,query:nil)
+      }
+      XCTAssertEqual(LiveWebProof.confirm(open:{ true },read:sample,wait:{ _ in }) == .address,fault=="none",fault)
+      XCTAssertEqual(reads,2)
+    }
+  }
+
+  func testConfirmationNeedsTwoStableFreshReadsAndMustStopOnInterruption() throws {
     typealias Sample = LiveWebProof.Sample
-    let a = Sample(revision:2,outcome:.title)
-    let b = Sample(revision:3,outcome:.title)
+    let origin = try XCTUnwrap(LiveWebProof.Page(URL(string:start),revision:1))
+    let proof = try XCTUnwrap(LiveWebProof(origin:origin,link:URL(string:destination),title:"Blue"))
+    let stream = LiveCapture.ReadStamp(stream:UUID(),generation:1,revision:1,continuity:1)
+    func title(_ revision: UInt32) throws -> Sample {
+      let page = try XCTUnwrap(LiveWebProof.Page(URL(string:"https://example.org/movie?id=a"),revision:revision))
+      let doc = LiveWebView.Document(area:AXUIElementCreateApplication(getpid()),page:page,
+        bounds:CGRect(x:0,y:50,width:800,height:600))
+      return try XCTUnwrap(proof.sample(doc,window:1,stamp:stream,heading:"Blue",query:nil))
+    }
+    let a = try title(2)
+    let b = try title(3)
     for fault in ["none","cancel","moved","timeout","unclear","lost"] {
       var time=0.0, reads=0
       let result = LiveWebProof.confirm(open:{fault != "cancel" || reads<2},
