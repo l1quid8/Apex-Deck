@@ -43,7 +43,7 @@ fn mentions_item(goal: &Goal, words: &[&str]) -> bool {
             .windows(2)
             .any(|pair| pair[0] == object && matches!(pair[1], "named" | "called"))
     };
-    if tokens.contains(&"open") && named("folder") {
+    if tokens.contains(&"open") && tokens.contains(&"folder") {
         return true;
     }
     if !tokens.contains(&"select") {
@@ -64,8 +64,14 @@ fn mentions_item(goal: &Goal, words: &[&str]) -> bool {
 pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str]) -> Result<Option<Operation<'a>>, ()> {
     let parts = words.strip_prefix(&["please"]).unwrap_or(words);
     let (action, rest, bare) = match parts {
-        ["open", "the", "folder", "named" | "called", rest @ ..]
-        | ["open", "folder", "named" | "called", rest @ ..] => (Action::OpenFolder, rest, false),
+        ["open", "the", "folder", rest @ ..] | ["open", "folder", rest @ ..] => {
+            let name = match rest {
+                ["named" | "called", name @ ..] => name,
+                ["v1"] if goal.handles.len() == 1 => rest,
+                _ => return Err(()),
+            };
+            (Action::OpenFolder, name, false)
+        }
         ["select", "the", "item" | "file", "named" | "called", rest @ ..]
         | ["select", "item" | "file", "named" | "called", rest @ ..] => {
             (Action::Select, rest, false)
@@ -146,6 +152,9 @@ mod tests {
             "Now select the item called “North”",
             "Please select “Annual budget.csv” and share",
             "First, open-the-folder named “Maps”",
+            "Can you open the folder “Maps”",
+            "Open folder “Maps” and select the first item",
+            "Please open the folder",
         ] {
             assert!(
                 Goal::parse(text).is_none_or(|g| super::super::parse(&g).is_err()),
@@ -160,6 +169,8 @@ mod tests {
             ("Select Alpine map.PDF.", "Alpine map.PDF"),
             ("Select “Alpine map.PDF”.", "Alpine map.PDF"),
             ("Please open the folder named Lake View.", "Lake View"),
+            ("Open the folder “Lake View”.", "Lake View"),
+            ("Open folder “Lake View”.", "Lake View"),
             (
                 "Select the item named “May and June.txt”",
                 "May and June.txt",
