@@ -83,6 +83,8 @@ mod tests {
         assert_eq!(space(Path::new("/no/such/folder")), None);
     }
 
+    // Windows can't open a folder to set its time, and never reads as low.
+    #[cfg(unix)]
     #[test]
     fn a_recent_build_anywhere_cargo_writes_is_not_settled() {
         let dir = TestDataDir::new();
