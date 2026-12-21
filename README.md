@@ -113,6 +113,7 @@ To keep a dev build apart, set `APEX_DECK_DATA_DIR` to a folder of its own.
 | `npm run desktop:package` | Builds `release/mac-arm64/Apex Deck.app` |
 | `npm run desktop:dmg` | Builds `release/Apex-Deck_<version>_arm64.dmg` |
 | `npm run iphone:open` | Builds the phone app and opens it in Xcode |
+| `npm run android:run` | Builds the phone app and runs it on an Android device |
 | `npm run dev` | The interface alone in a browser, with a stand-in backend |
 
 Builds use a Developer ID certificate when your keychain has one, so macOS
@@ -227,6 +228,7 @@ progress.
 | `desktop` | The Electron app |
 | `src` | The interface (React, TypeScript, xterm.js); `src/phone` is the phone app |
 | `iphone` | The iPhone (Capacitor) project |
+| `android` | The Android (Capacitor) project — see `docs/android.md` |
 | `docs` | Design notes, setup guides and release notes |
 
 ## Tests

@@ -702,22 +702,28 @@ fn guarded(f: impl FnOnce() -> Result<Value, String>) -> *mut std::ffi::c_char {
     out(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("the remote bridge failed".into())))
 }
 
-/// Register the event callback. Returns false if one is already registered
-/// (call `apex_remote_shutdown` first).
-#[no_mangle]
-pub extern "C" fn apex_remote_init(callback: EventCallback, ctx: *mut std::ffi::c_void) -> bool {
+/// Start the bridge with this sink. False if one is already registered.
+/// Shared by the C ABI (iOS) and the JNI exports (Android).
+fn register(sink: Sink) -> bool {
     let mut slot = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_some() {
         return false;
     }
+    *slot = Some(Bridge::new(runtime().handle().clone(), Some(RELAY.parse().expect("our relay URL parses")), sink));
+    true
+}
+
+/// Register the event callback. Returns false if one is already registered
+/// (call `apex_remote_shutdown` first).
+#[no_mangle]
+pub extern "C" fn apex_remote_init(callback: EventCallback, ctx: *mut std::ffi::c_void) -> bool {
     let ctx = Ctx(ctx);
     let sink: Sink = Arc::new(move |event: &str| {
         if let Ok(c) = std::ffi::CString::new(event) {
             callback(ctx.ptr(), c.as_ptr());
         }
     });
-    *slot = Some(Bridge::new(runtime().handle().clone(), Some(RELAY.parse().expect("our relay URL parses")), sink));
-    true
+    register(sink)
 }
 
 /// The endpoint ID for a 32-byte key, as `{"ok":"<hex>"}`.
@@ -811,6 +817,9 @@ pub unsafe extern "C" fn apex_remote_string_free(s: *mut std::ffi::c_char) {
         drop(std::ffi::CString::from_raw(s));
     }
 }
+
+#[cfg(target_os = "android")]
+mod android;
 
 #[cfg(test)]
 mod tests;
