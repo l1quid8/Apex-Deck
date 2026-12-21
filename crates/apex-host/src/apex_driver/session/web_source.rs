@@ -15,8 +15,13 @@ impl WebSource {
         // Conditions can precede or follow the command. A tab named
         // outside a literal plus a state predicate must not be discarded
         // as a browser handoff's optional follow-up.
+        let place = |word: &&str| matches!(*word, "from" | "on" | "in" | "with" | "inside" | "within");
+        let state = words.iter().any(|w| matches!(*w,"blank" | "empty"));
+        let location = words.iter().any(place)
+            || words.first().is_some_and(|w| matches!(*w,"blank" | "empty" | "tab"))
+            || lower.contains([',',';',':','—']);
         if words.contains(&"tab") && (words.iter().any(|w| super::Goal::condition_marker(w))
-            || words.iter().any(|w| matches!(*w,"blank" | "empty"))
+            || (state && location)
             || words.windows(2).any(|pair| matches!(pair,["tab","is" | "was" | "has"]))) {
             return true;
         }
@@ -63,6 +68,13 @@ mod tests {
 
     #[test]
     fn quoted_page_description_remains_data() {
+        for (request,query) in [
+            ("Search for blank tab","blank tab"), ("Look up empty tab","empty tab"),
+            ("Search for the blank tab icon","the blank tab icon")
+        ] {
+            assert!(!WebSource::requested(request),"{request}");
+            assert_eq!(Goal::parse(request).unwrap().handles["v1"],query);
+        }
         let dictation = "Type focus on results";
         assert!(!WebSource::requested(dictation));
         assert_eq!(Goal::parse(dictation).unwrap().handles["v1"],"focus on results");
