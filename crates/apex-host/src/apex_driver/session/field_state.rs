@@ -35,17 +35,24 @@ impl FieldState {
         false
     }
 
-    /// Check the *payload* after removing the destination and any next
-    /// step. A field subject with following words can be a condition on
-    /// the edit. We cannot infer the end of that condition from a list of
-    /// familiar verbs. Literal quotes disambiguate it without clipping.
+    /// Check only the remaining unquoted payload, after removing the
+    /// destination and the next step. A subordinate clause can change
+    /// whether input is allowed. A noun by itself ("a box of tea") cannot.
     pub(super) fn ambiguous_payload(value: &str) -> bool {
         let lower = value.to_ascii_lowercase();
         let words = lower.split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty()).collect::<Vec<_>>();
-        words.windows(2).enumerate().any(|(i,pair)| {
-            i > 0 && (Goal::box_role(pair[0]) || matches!(pair[0], "composer" | "draft")
-                || matches!((words[i-1],pair[0]), ("search","bar") | ("text","area")))
+        (1..words.len()).any(|i| {
+            let rest = match &words[i..] {
+                ["as","long","as",rest @ ..] | ["now","that",rest @ ..] => rest,
+                [lead,rest @ ..] if Goal::condition_marker(lead)
+                    || matches!(*lead, "provided" | "assuming" | "after" | "before" | "once" | "until") => rest,
+                _ => return false,
+            };
+            let rest = rest.strip_prefix(&["that"]).unwrap_or(rest);
+            // A subject and a possible predicate are enough to make
+            // dictation ambiguous. Do not guess the verb or truncate it.
+            matches!(rest, [_,_,..])
         })
     }
 
@@ -149,6 +156,11 @@ mod tests {
             "assuming the notes field looks blank",
             "provided the second text input exists",
             "after the subject textbox clears",
+            "provided the message stays empty",
+            "as long as the message contains no text",
+            "provided the editor stays blank",
+            "provided the text area stays empty",
+            "provided the search bar remains open",
         ] {
             for suffix in ["", " in the message box", " in the message box and press enter"] {
                 let request = format!("Type tea {phrase}{suffix}.");
@@ -159,6 +171,18 @@ mod tests {
             let goal = Goal::parse(&request).unwrap();
             assert_eq!(goal.handles["v1"],data);
             assert_eq!(goal.field.as_deref(),Some("message box"));
+        }
+    }
+
+    #[test]
+    fn ordinary_control_words_inside_dictation_remain_literal() {
+        for value in ["bring a box of tea", "the first draft looks good", "book the field trip",
+            "the film composer won", "pack the first aid box", "draft a short memo", "lunch at noon"] {
+            for suffix in [""," in the Note box"] {
+                let goal = Goal::parse(&format!("Type {value}{suffix}")).unwrap_or_else(|| panic!("{value} {suffix}"));
+                assert_eq!(goal.handles["v1"],value);
+                assert_eq!(goal.field.is_some(),!suffix.is_empty());
+            }
         }
     }
 
