@@ -3836,8 +3836,9 @@ mod tests {
             }));
 
             // Wait for the watcher to retry past the transient exchange error and complete.
+            // Up to 30 s: a loaded Windows CI runner can take more than 2 s. Exits as soon as it links.
             let mut linked = false;
-            for _ in 0..80 {
+            for _ in 0..1200 {
                 if changed_count.load(Ordering::SeqCst) > 0 {
                     linked = true;
                     break;
