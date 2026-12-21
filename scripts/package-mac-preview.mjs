@@ -54,7 +54,11 @@ export function buildDriverApp(identity, destDir) {
   const out = join(destDir, 'ApexDriver.app');
   if (existsSync(out)) rmSync(out, { recursive: true, force: true });
   mkdirSync(join(out, 'Contents', 'MacOS'), { recursive: true });
+  mkdirSync(join(out, 'Contents', 'Resources'), { recursive: true });
   run('cp', [join(bin, 'ApexDriverApp'), join(out, 'Contents', 'MacOS', 'ApexDriverApp')]);
+  run('cp', [resolve('branding/apexdriver/macOS/ApexDriver.icns'), join(out, 'Contents', 'Resources', 'ApexDriver.icns')]);
+  run('cp', [resolve('branding/apexdriver/menu/ApexDriverTemplate.png'), join(out, 'Contents', 'Resources', 'ApexDriverTemplate.png')]);
+  run('cp', [resolve('branding/apexdriver/menu/ApexDriverTemplate@2x.png'), join(out, 'Contents', 'Resources', 'ApexDriverTemplate@2x.png')]);
   writeFileSync(join(out, 'Contents', 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -64,6 +68,7 @@ export function buildDriverApp(identity, destDir) {
   <key>CFBundleName</key><string>ApexDriver</string>
   <key>CFBundleDisplayName</key><string>ApexDriver</string>
   <key>CFBundleExecutable</key><string>ApexDriverApp</string>
+  <key>CFBundleIconFile</key><string>ApexDriver</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
