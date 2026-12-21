@@ -3288,7 +3288,13 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     let launch = if !conditional && navigation.is_none() {
         super::launch::parse(text).filter(|l| !direct::names_document(&l.app))
     } else { None };
+    let blocked = navigation.as_ref().and_then(|value| value.as_ref().ok())
+        .and_then(|nav| nav.rest.as_deref())
+        .or_else(|| launch.as_ref().and_then(|app| app.rest.as_deref()))
+        .is_some_and(Goal::qualified_handoff);
     let goal = if navigation.is_none() && launch.is_none() { Goal::parse(text) } else { None };
+    let navigation = navigation.filter(|_| !blocked);
+    let launch = launch.filter(|_| !blocked);
     let launch = launch.map(|l| super::session::LaunchPlan {
         app: l.app,
         has_rest: l.rest.is_some(),

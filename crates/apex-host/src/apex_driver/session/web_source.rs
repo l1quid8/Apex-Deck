@@ -11,6 +11,7 @@ impl WebSource {
     pub(in crate::apex_driver) fn requested(request: &str) -> bool {
         let (masked,_) = super::super::protocol::extract_literals(request);
         let lower = masked.to_ascii_lowercase();
+        let lower = super::Goal::condition_subject(&lower);
         let words: Vec<_> = lower.split(|c:char| !c.is_alphanumeric()).filter(|s|!s.is_empty()).collect();
         // Conditions can precede or follow the command. A tab named
         // outside a literal plus a state predicate must not be discarded

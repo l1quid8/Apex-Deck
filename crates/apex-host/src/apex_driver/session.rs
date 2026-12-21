@@ -219,6 +219,39 @@ impl Goal {
         })
     }
 
+    /// A complete, independently recognized single-field destination
+    /// isn't the source of an unrelated tab or folder operation. Preserve
+    /// the whole payload and fail closed on any ambiguous trailing words.
+    fn condition_subject(masked: &str) -> &str {
+        let body = masked.trim().strip_prefix("please ").unwrap_or(masked.trim());
+        let Some(rest) = body.strip_prefix("type ") else { return masked };
+        let Some(edit) = Self::spoken_field(rest) else { return masked };
+        let Some(value) = edit.handles.get("v1") else { return masked };
+        let Some(tail) = rest.strip_prefix(value) else { return masked };
+        if edit.then.is_some() || !Self::masked_field(&format!("type v1{tail}"))
+            || tail.split_whitespace().any(|word| matches!(word,
+                "has" | "have" | "is" | "are" | "was" | "were" | "before" | "after" | "unless"))
+        {
+            return masked;
+        }
+        &body[..body.len()-tail.len()]
+    }
+
+    /// A callback to open a different app must not run before we know
+    /// that its trailing clause is an action rather than a restriction.
+    /// Inspect the actual split made by either handoff parser. Quoted
+    /// values, including a complete sentence after "type", are opaque.
+    pub(super) fn qualified_handoff(tail: &str) -> bool {
+        let (masked, _) = super::protocol::extract_literals(tail);
+        let lower = masked.to_ascii_lowercase();
+        let mut tokens = lower.split(|c: char| !c.is_alphanumeric()).filter(|v| !v.is_empty())
+            .skip_while(|s| matches!(*s,"and" | "then" | "please" | "only" | "but"));
+        let Some(first) = tokens.next() else { return true };
+        Self::condition_marker(first)
+            || matches!(first, "with" | "without" | "under" | "from" | "inside" | "within" | "in" | "on"
+                | "after" | "before" | "once" | "until" | "provided" | "assuming" | "as")
+    }
+
     fn condition_marker(word: &str) -> bool {
         matches!(word, "if" | "unless" | "when" | "given" | "while")
     }

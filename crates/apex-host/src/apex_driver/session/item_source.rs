@@ -21,6 +21,7 @@ impl<'a> ItemSource<'a> {
     pub(in crate::apex_driver) fn requested(text: &str) -> bool {
         let (masked, _) = super::super::protocol::extract_literals(text);
         let lower = masked.to_ascii_lowercase();
+        let lower = super::Goal::condition_subject(&lower);
         let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
         let folder = words.contains(&"folder");
         let similar = words.contains(&"similar") && words.iter().any(|w|
@@ -80,6 +81,31 @@ impl<'a> ItemSource<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spoken_field_suffix_is_not_a_location_for_another_action() {
+        for tail in ["then type “if needed”", "search for “with stars”", "click the green button"] {
+            assert!(!Goal::qualified_handoff(tail),"{tail}");
+        }
+        for value in ["blank tab","an empty tab icon","stored in the folder","a file from the folder"] {
+            let text = format!("Type {value} in the Note box");
+            let edit = Goal::parse(&text).expect(&text);
+            assert_eq!(edit.handles["v1"],value);
+            assert_eq!(edit.field.as_deref(),Some("Note box"));
+            assert!(edit.then.is_none());
+        }
+        for request in [
+            "Type blue in a blank tab in the Note box",
+            "Type blue from the test folder in the Note box",
+            "Type red when the folder is open in the Note box",
+            "Type blue with similar filenames visible in the Note box",
+            "Type red in the Note box, with the tab blank",
+            "Type red in the Note box if this tab is empty",
+            "Type Ready into the Note box if the folder has a Search field",
+        ] {
+            assert!(Goal::parse(request).is_none_or(|g| g.field.is_none() && g.handles.is_empty()),"{request}");
+        }
+    }
 
     #[test]
     fn qualifiers_do_not_change_case_or_convert_literal_values_into_locations() {
