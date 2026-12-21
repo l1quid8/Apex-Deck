@@ -3324,11 +3324,13 @@ fn handoff_goal(tail: &str, bundle: Option<&str>, domain: Option<&str>) -> Optio
                 let words: Vec<_> = lower.split_whitespace().collect();
                 let (_, name) = words.strip_prefix(&["please"]).unwrap_or(&words).split_first()?;
                 let name = name.strip_prefix(&["on"]).unwrap_or(name);
+                let introduced = name.first() == Some(&"the");
                 let name = name.strip_prefix(&["the"]).unwrap_or(name);
                 let name = name.strip_suffix(&["button"]).unwrap_or(name);
-                if !matches!(name, [_] | [_,_]) || name.iter().any(|word| {
-                    !word.chars().all(char::is_alphanumeric)
-                }) { return None; }
+                if name.is_empty() || name.len() > if introduced { 2 } else { 1 }
+                    || name.iter().any(|word| !word.chars().all(char::is_alphanumeric)) {
+                    return None;
+                }
             }
             Some(goal)
         },
@@ -3410,7 +3412,10 @@ mod tests {
             let click = format!("click {label}");
             assert!(handoff_goal(&click,browser,None).is_none(),"{click}");
         }
-        for statement in ["click blue adapter","click on the blue adapter button",
+        for statement in ["click blue adapter","click upon approval","click on approval needed"] {
+            assert!(handoff_goal(statement,browser,None).is_none(),"{statement}");
+        }
+        for statement in ["click “blue adapter”","click on the blue adapter button","click “upon approval”",
             "search for “required reading”", "type “don't continue”"] {
             assert!(handoff_goal(statement,browser,None).is_some(),"{statement}");
         }
