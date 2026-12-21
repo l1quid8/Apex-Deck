@@ -121,6 +121,7 @@ fn challenge(x: u32, y: u32) -> Option<DecisionRequest> {
             withheld: None,
         },
         allow_image: true,
+        planned: None,
     })
 }
 
