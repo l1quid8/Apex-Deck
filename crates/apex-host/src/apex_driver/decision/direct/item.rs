@@ -7,6 +7,7 @@ use super::{Goal, ItemSource, Operation};
 pub(in super::super) enum Action {
     Select,
     OpenFolder,
+    CreateFolder,
 }
 
 impl Action {
@@ -14,6 +15,7 @@ impl Action {
         match self {
             Self::Select => "select",
             Self::OpenFolder => "open_folder",
+            Self::CreateFolder => "create_folder",
         }
     }
 }
@@ -44,7 +46,7 @@ fn mentions_item(goal: &Goal, words: &[&str]) -> bool {
             .windows(2)
             .any(|pair| pair[0] == object && matches!(pair[1], "named" | "called"))
     };
-    if tokens.contains(&"open") && tokens.contains(&"folder") {
+    if (tokens.contains(&"open") || tokens.contains(&"create")) && tokens.contains(&"folder") {
         return true;
     }
     if !tokens.contains(&"select") {
@@ -117,6 +119,12 @@ pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str], source: Option<ItemSourc
     }
     let parts = words.strip_prefix(&["please"]).unwrap_or(words);
     let (action, rest, bare) = match parts {
+        ["create", "a", "folder", "called" | "named", name] => {
+            if !matches!(source, Some(ItemSource::Folder(_))) || name.is_empty() {
+                return Err(());
+            }
+            (Action::CreateFolder, &parts[4..], false)
+        }
         ["open", "the", "folder", rest @ ..] | ["open", "folder", rest @ ..] => {
             let name = match rest {
                 ["named" | "called", name @ ..] => name,
@@ -192,6 +200,14 @@ pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str], source: Option<ItemSourc
         text
     };
     if !valid(name) {
+        return Err(());
+    }
+    // A new leaf cannot carry a suffix, path or unquoted extra clause.
+    // Longer names must arrive as one opaque literal.
+    if action == Action::CreateFolder
+        && (name.contains("  ") || !name.as_bytes()[0].is_ascii_alphanumeric()
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b" _-".contains(&c)))
+    {
         return Err(());
     }
     if source == Some(ItemSource::SimilarFiles) && (action != Action::Select ||

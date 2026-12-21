@@ -29,11 +29,12 @@ struct LiveItemList<H: Equatable>: Equatable {
   let window, outline: H
   let frame: CGRect
   let parent: LiveItemLocation
+  let directoryLabel: H?
   let rows: [Row]
   let selected: Int?
 
   init?(window: H, outline: H, frame: CGRect, parent: LiveItemLocation, path: [String],
-    rows: [Row], all: [H], visible: [H], selected: [H]) {
+    rows: [Row], all: [H], visible: [H], selected: [H], directoryLabel: H? = nil) {
     guard !frame.isEmpty, !frame.isInfinite, rows.count <= 32, all == visible, rows.map(\.row) == all,
       selected.count <= 1, selected.allSatisfy(all.contains) else { return nil }
     for (i,item) in rows.enumerated() {
@@ -53,6 +54,7 @@ struct LiveItemList<H: Equatable>: Equatable {
     self.outline = outline
     self.frame = frame
     self.parent = parent
+    self.directoryLabel = directoryLabel
     self.rows = rows
     self.selected = index
   }
@@ -68,7 +70,7 @@ struct LiveItemList<H: Equatable>: Equatable {
   }
 
   func target(_ request: LiveItemRequest) -> Int? {
-    guard selected == nil, let i = rows.firstIndex(where:{ $0.name == request.name }),
+    guard request.action != .createFolder, selected == nil, let i = rows.firstIndex(where:{ $0.name == request.name }),
       request.action != .openFolder || rows[i].location.directory,
       request.action != .openDocument || !rows[i].location.directory else { return nil }
     switch request.source {
@@ -104,7 +106,7 @@ struct LiveItemList<H: Equatable>: Equatable {
       return later.parent == parent && later.outline == outline && later.rows == rows && later.selected == i
     case .openFolder:
       return later.parent == rows[i].location && later.selected == nil
-    case .openDocument: return false
+    case .openDocument, .createFolder: return false
     }
   }
 

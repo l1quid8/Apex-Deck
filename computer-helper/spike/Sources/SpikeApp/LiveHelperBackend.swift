@@ -1559,8 +1559,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       nativeItem = nil
       guard candidate.refreshed, candidate.view == view, !candidate.checked,
         candidate.capture.sameStream(as:captureFrame), candidate.epoch == latch.state().0,
-        let i = candidate.list.target(candidate.request),
-        !exempt.contains(where:{ $0.intersects(candidate.list.rows[i].field) }) else { throw Refusal("stale") }
+        candidate.list.permitsCreation(candidate.request) || candidate.list.target(candidate.request) != nil,
+        !exempt.contains(where:{ $0.intersects(candidate.field) }) else { throw Refusal("stale") }
       candidate.exempt += exempt
       candidate.checked = true
       nativeItem = candidate
@@ -4274,6 +4274,8 @@ extension LiveHelperBackend {
     let view, epoch: UInt64
     let capture: LiveCapture.ReadStamp
     let list: LiveItemReader.List
+    let directory: LiveDirectoryRevision?
+    let field: CGRect
     let editor: LiveItemEditor?
     let refreshed: Bool
     var exempt: [CGRect]
@@ -4305,24 +4307,42 @@ extension LiveHelperBackend {
     #else
     let state = latch.state()
     guard !state.1, state.2, let t = target, let stamp = captureFrame,
-      let list = itemList(t), let index = list.target(item),
-      ax.withDeadline(0.25,{ LiveItemReader.ready(list,request:item,in:t,exempt:exempt) })
-    else { return nil }
+      let list = itemList(t) else { return nil }
     let editor: LiveItemEditor?
-    if item.action == .openDocument {
-      guard let match = LiveItemEditor.resolve(item,selection:list.rows[index].location) else { return nil }
-      editor = match
-    } else { editor = nil }
+    let index: Int
+    let field: CGRect
+    var directory: LiveDirectoryRevision?
+    if item.action == .createFolder {
+      guard let proof = LiveFolderCreation.proof(item,in:list),
+        let anchor = ax.withDeadline(0.25,{
+          LiveItemReader.creationField(list,request:item,in:t,exempt:exempt)
+        }), ax.withDeadline(0.25,{
+          LiveItemReader.creationPermit(list,request:item,in:t,field:anchor,exempt:exempt) != nil
+        }) else { return nil }
+      field = anchor
+      directory = proof
+      index = list.rows.count // container reference outside the set of existing rows
+      editor = nil
+    } else {
+      guard let i = list.target(item),
+        ax.withDeadline(0.25,{ LiveItemReader.ready(list,request:item,in:t,exempt:exempt) }) else { return nil }
+      index = i
+      field = list.rows[i].field
+      if item.action == .openDocument {
+        guard let match = LiveItemEditor.resolve(item,selection:list.rows[i].location) else { return nil }
+        editor = match
+      } else { editor = nil }
+    }
     if let from {
       guard let previous, !previous.refreshed, previous.request == item, previous.view == from,
-        previous.list == list, previous.editor == editor, previous.epoch == state.0, previous.capture.sameStream(as:stamp)
+        previous.list == list, previous.field == field, previous.directory == directory, previous.editor == editor,
+        previous.epoch == state.0, previous.capture.sameStream(as:stamp)
       else { return nil }
     }
-    let field = list.rows[index].field
     guard LiveNativePointer.owns(CGPoint(x:field.midX,y:field.midY),in:t),
       stamp.sameStream(as:captureFrame), latch.state().0 == state.0 else { return nil }
     nativeItem = ItemView(request:item,view:view,epoch:state.0,capture:stamp,list:list,
-      editor:editor,refreshed:from != nil,exempt:exempt)
+      directory:directory,field:field,editor:editor,refreshed:from != nil,exempt:exempt)
     observedWindowFrame = t.frame
     return "e" + String(index+1)
     #endif
@@ -4333,10 +4353,9 @@ extension LiveHelperBackend {
     let candidate = nativeItem
     nativeItem = nil
     guard let t = target, let approved = candidate, approved.refreshed, approved.checked,
-      approved.view == view, approved.request == request, let index = approved.list.target(request)
+      approved.view == view, approved.request == request
     else { throw LiveNotDelivered(code:"target_changed") }
-    let row = approved.list.rows[index]
-    let point = CGPoint(x:row.field.midX,y:row.field.midY)
+    let creation = approved.directory.map { LiveFolderCreation(approved:$0) }
     let attempt = LiveItemAttempt()
     let transfer = LiveItemTransfer<LiveItemEditor.Destination>()
     latch.beginAction(id)
@@ -4347,7 +4366,7 @@ extension LiveHelperBackend {
     }
     func check() throws {
       guard approved.capture.sameStream(as:captureFrame) else { throw LiveNotDelivered(code:"frame_changed") }
-      try checkDelivery(attempt.sent || transfer.sent)
+      try checkDelivery(attempt.sent || transfer.sent || creation?.sent == true)
       try latch.check(id,epoch:approved.epoch)
     }
     func gate() throws {
@@ -4357,6 +4376,35 @@ extension LiveHelperBackend {
       try gate()
       guard let latest = itemList(t), latest == approved.list else { throw Refusal("target_changed") }
       try gate()
+      if request.action == .createFolder {
+        guard let creation else { throw LiveNotDelivered(code:"target_changed") }
+        var finalPermit: LiveNativePointer.Permit?
+        let confirmed = try creation.perform(request,in:latest,authorize:{ current in
+          guard let permit = ax.withDeadline(0.20,{
+            LiveItemReader.creationPermit(latest,request:request,in:t,field:approved.field,exempt:approved.exempt)
+          }) else { throw LiveNotDelivered(code:"target_changed") }
+          try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:check,front:front,source:{
+            ax.withDeadline(0.10) {
+              LiveItemReader.read(t) == latest &&
+                LiveItemReader.creationField(latest,request:request,in:t,exempt:approved.exempt) == approved.field &&
+                current() && LiveItemReader.focusedAndEmpty(latest,in:t) && permit.holds()
+            }
+          },idle:{ Input.idlePointer() })
+          finalPermit = permit
+        },check:gate,seal:{
+          // Only the in-process cancellation and time checks remain
+          // after the final descriptor read. Never repeat AX routing.
+          try check()
+          guard finalPermit?.onTime() == true else { throw LiveNotDelivered(code:"target_changed") }
+          try latch.check(id,epoch:approved.epoch)
+        },read:{ self.itemList(t) })
+        guard confirmed else { throw Refusal("target_changed") }
+        try gate()
+        return true
+      }
+      guard let index = latest.target(request) else { throw LiveNotDelivered(code:"target_changed") }
+      let row = latest.rows[index]
+      let point = CGPoint(x:row.field.midX,y:row.field.midY)
       if request.action == .openDocument {
         guard let editor = approved.editor, editor.file.location == row.location else {
           throw Refusal("target_changed")
@@ -4381,7 +4429,7 @@ extension LiveHelperBackend {
           return AXUIElementSetAttributeValue(latest.outline,"AXSelectedRows" as CFString,selected)
         case .openFolder:
           return AXUIElementPerformAction(row.label,"AXOpen" as CFString)
-        case .openDocument:
+        case .openDocument, .createFolder:
           return .actionUnsupported
         }
       }
@@ -4395,7 +4443,7 @@ extension LiveHelperBackend {
       }) else { throw Refusal("target_changed") }
       try gate()
       return true
-    } catch { throw Self.settled(error,sent:attempt.sent || transfer.sent,acting:false) }
+    } catch { throw Self.settled(error,sent:attempt.sent || transfer.sent || creation?.sent == true,acting:false) }
   }
 }
 

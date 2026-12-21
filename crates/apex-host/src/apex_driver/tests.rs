@@ -1599,6 +1599,8 @@ mod live {
     #[tokio::test]
     async fn folder_and_peer_conditions_are_checked_twice_before_the_exact_finder_action() {
         for (request, action, name, source, folder) in [
+            ("In the test folder, create a folder called April.", "create_folder","April","folder",Some("test")),
+            ("Inside the Maps folder, create a folder named “Spring Plan-3”.", "create_folder","Spring Plan-3","folder",Some("Maps")),
             ("Inside the test folder, open the folder named Receipts.", "open_folder","Receipts","folder",Some("test")),
             ("In the MAPS folder, select “Field Trip.pdf”.", "select","Field Trip.pdf","folder",Some("MAPS")),
             ("With similar filenames visible, select Report Final.pdf.", "select","Report Final.pdf","similar_files",None),
@@ -1634,7 +1636,11 @@ mod live {
                         "session":r.app.session,"action_id":cue["action_id"],"approved":false}}));
                 }
                 let done = r.app.goal_over().await;
-                let success = if action=="select" { "Selected the requested item" } else { "Opened the requested folder" };
+                let success = match action {
+                    "select" => "Selected the requested item",
+                    "create_folder" => "Created the requested folder",
+                    _ => "Opened the requested folder",
+                };
                 assert_eq!(last_text(&done).contains(success),mode=="ok","{request} {mode}: {}",last_text(&done));
                 r.app.send("continue",json!({})).await;
                 r.app.until(|v|v["phase"]=="ready").await;
@@ -1711,6 +1717,14 @@ mod live {
     #[tokio::test]
     async fn an_unverified_folder_condition_cannot_become_a_launch_search_or_selection() {
         for request in [
+            "In the Home folder, create a folder called “../Inbox”.",
+            "In the Maps folder, create a folder named Tmp.app.",
+            "In the Maps folder, create a folder called .Draft.",
+            "In the Maps folder, create a folder called Blue and open it.",
+            "In the Maps folder, create a folder called Work if possible.",
+            "In the Maps folder, create a folder called Work over the existing one.",
+            "In the Maps folder, create a folder called Work in Apps.",
+            "With similar filenames visible, create a folder called Mine.",
             "Inside a folder, open the folder named Maps.",
             "Inside the ../Sales folder, open the folder named Maps.",
             "Inside the sales folder, open the folder named Maps then open Mail.",

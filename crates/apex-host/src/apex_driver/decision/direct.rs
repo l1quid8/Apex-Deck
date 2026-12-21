@@ -142,6 +142,7 @@ impl Operation<'_> {
                 let verb = match action {
                     ItemAction::Select => format!("Select “{name}”"),
                     ItemAction::OpenFolder => format!("Open the folder “{name}”"),
+                    ItemAction::CreateFolder => format!("Create a new empty folder “{name}”"),
                 };
                 match source {
                     Some(ItemSource::Folder(parent)) => format!("{verb} if the current folder is named “{parent}”?"),
@@ -464,6 +465,9 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     run.deps.activity.log("observe",json!({"view":initial,"parsed":field.is_some()}));
     if field.is_some_and(|(_,focused)| focused) { return Some(()); }
     if field.is_none() {
+        if matches!(op, Operation::Item(ItemAction::CreateFolder,_,_)) {
+            return run.end(gen,"steer","item_unavailable","I need the named private local folder in front and a new, unused folder name");
+        }
         if item {
             return run.end(gen,"steer","item_unavailable","I couldn't confirm one visible local item with that exact name");
         }
@@ -516,6 +520,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         Operation::OpenLink(..) => "Opening the link in a new tab",
         Operation::Item(ItemAction::Select,_,_) => "Selecting the item",
         Operation::Item(ItemAction::OpenFolder,_,_) => "Opening the folder",
+        Operation::Item(ItemAction::CreateFolder,_,_) => "Creating the folder",
         Operation::OpenDocument { .. } => "Opening the document in the requested app",
         _ => "Editing the document",
     };
@@ -551,6 +556,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
             let result = match op {
                 Operation::Item(ItemAction::Select,_,_) => "Selected the requested item",
                 Operation::Item(ItemAction::OpenFolder,_,_) => "Opened the requested folder",
+                Operation::Item(ItemAction::CreateFolder,_,_) => "Created the requested folder",
                 Operation::OpenDocument { .. } => "Opened the requested document in the named app",
                 _ => unreachable!(),
             };

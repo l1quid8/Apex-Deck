@@ -5,7 +5,9 @@ import SpikeCore
 /// One user-authored leaf. Neither file URLs, paths nor row indexes
 /// cross the bridge. Do not allow Swift to normalize two different names.
 struct LiveItemRequest: Equatable {
-  enum Action: String { case select, openFolder = "open_folder", openDocument = "open_document" }
+  enum Action: String {
+    case select, openFolder = "open_folder", openDocument = "open_document", createFolder = "create_folder"
+  }
   enum Source: String { case folder, similarFiles = "similar_files" }
   private(set) var source: Source?
   private(set) var parent: [UInt16]?
@@ -42,6 +44,9 @@ struct LiveItemRequest: Equatable {
       } else if obj.count != 2 { return nil }
       application = nil
     }
+    if action == .createFolder {
+      guard source == .folder, Self.newFolderName(text) else { return nil }
+    }
     self.action = action
     self.name = Array(text.utf16)
   }
@@ -62,6 +67,13 @@ struct LiveItemRequest: Equatable {
       a.suffix == b.suffix, a.stem.utf16.count != b.stem.utf16.count else { return false }
     let (short,long) = a.stem.utf16.count < b.stem.utf16.count ? (a.stem,b.stem) : (b.stem,a.stem)
     return long.prefix(short.count).utf16.elementsEqual(short.utf16)
+  }
+
+  static func newFolderName(_ name: String) -> Bool {
+    guard leaf(name), name.utf16.count <= 100, !name.contains("  "),
+      name.first?.isASCII == true, name.first?.isLetter == true || name.first?.isNumber == true
+    else { return false }
+    return name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || " -_".contains($0)) }
   }
 
   static func leaf(_ text: String) -> Bool {

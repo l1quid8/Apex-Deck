@@ -1739,6 +1739,16 @@ final class LiveSessionTests: XCTestCase {
     checkDocumentAct(siblings,other:current,kind:"item")
   }
 
+  func testNewDirectoryProofDoesNotAuthorizeAChangedNameOrOpen() {
+    let create = ["action":"create_folder","source":"folder","parent":"Work","name":"North"]
+    for (key,value) in [("parent","work"),("name","north"),("action","open_folder")] {
+      var other = create
+      other[key] = value
+      checkDocumentAct(create,other:other,kind:"item")
+      checkDocumentAct(other,other:create,kind:"item")
+    }
+  }
+
   func testListItemProofSeparatesSelectionAndFolderNavigation() {
     let pick = ["action":"select","name":"Folder"]
     let open = ["action":"open_folder","name":"Folder"]

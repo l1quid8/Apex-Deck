@@ -229,7 +229,8 @@ enum LiveItemReader {
     let selected = rows.first(where:{ selection.contains($0.row) })?.location
     guard selection.isEmpty == (selected == nil), let (directory,path) = listPath(bar,selected:selected,in:t),
       let list = List(window:t.window,outline:focus,frame:t.frame,parent:directory,path:path,rows:rows,
-      all:all,visible:visible,selected:selection), verify(),
+      all:all,visible:visible,selected:selection,
+      directoryLabel:selection.isEmpty ? children(bar)?.last : nil), verify(),
       attr(focus,"AXSelectedRows") as? [AXUIElement] == selection else { return nil }
     return list
   }
@@ -313,6 +314,31 @@ enum LiveItemReader {
   private static func visible(_ row: List.Row, in t: WindowTarget) -> Bool {
     let point = CGPoint(x:row.field.midX,y:row.field.midY)
     return LiveNativePointer.strictPermit(point,in:t,matching:row.label) != nil
+  }
+
+  /// Creation concerns the visible directory itself. Use the path bar's
+  /// exact local URL and native label rather than any of its child rows.
+  static func creationField(_ list: List, request: LiveItemRequest, in t: WindowTarget,
+    exempt: [CGRect]) -> CGRect? {
+    guard list.permitsCreation(request), let label = list.directoryLabel,
+      let bar = element(label,kAXParentAttribute), string(bar,kAXRoleAttribute) == "AXList",
+      child(label,of:bar,in:t), children(bar)?.last == label,
+      string(label,kAXRoleAttribute) == "AXStaticText", location(label) == list.parent,
+      let name = request.parent, string(label,kAXValueAttribute)?.utf16.elementsEqual(name) == true,
+      string(t.window,kAXTitleAttribute)?.utf16.elementsEqual(name) == true,
+      let field = rect(label), !field.isEmpty, t.frame.contains(field),
+      !exempt.contains(where:{ $0.intersects(field) || $0.intersects(CGRect(
+        x:t.frame.minX,y:t.frame.minY,width:t.frame.width,height:36)) }),
+      !list.rows.contains(where:{ row in exempt.contains { $0.intersects(row.field) } }),
+      focusedAndEmpty(list,in:t) else { return nil }
+    return field
+  }
+
+  static func creationPermit(_ list: List, request: LiveItemRequest, in t: WindowTarget,
+    field: CGRect, exempt: [CGRect]) -> LiveNativePointer.Permit? {
+    guard let label = list.directoryLabel,
+      creationField(list,request:request,in:t,exempt:exempt) == field else { return nil }
+    return LiveNativePointer.strictPermit(CGPoint(x:field.midX,y:field.midY),in:t,matching:label)
   }
 
   static func ready(_ expected: List, request: LiveItemRequest, in t: WindowTarget, exempt: [CGRect]) -> Bool {
