@@ -30,12 +30,14 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
   const [request, setRequest] = useState<WorktreeAdd>(initialRequest());
   const [confirm, setConfirm] = useState<{ path: string; action: "prune" | "remove" } | null>(null);
   const loadId = useRef(0);
+  const pendingRead = useRef<number | null>(null);
   const copyTimer = useRef<number | undefined>(undefined);
   const load = async () => {
     if (!root || !backend) return;
-    const id = ++loadId.current; setError("");
+    const id = ++loadId.current; pendingRead.current = id; setError("");
     try { const result = await backend.worktreeList(root); if (id === loadId.current) setListing(result); }
     catch (reason) { if (id === loadId.current) { setError(worktreeErrorMessage(reason)); setListing(null); } }
+    finally { if (pendingRead.current === id) pendingRead.current = null; }
   };
   useEffect(() => { if (visible) void load(); return () => { loadId.current++; }; }, [visible, root, backend]);
   useEffect(() => {
@@ -44,7 +46,7 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
   }, [root, backend]);
   useEffect(() => {
     if (!visible || !listing?.items.some(item => item.copy && item.copy.state !== "needs_you")) return;
-    const timer = window.setInterval(() => void load(), 10000);
+    const timer = window.setInterval(() => { if (pendingRead.current === null) void load(); }, 10000);
     return () => window.clearInterval(timer);
   }, [visible, listing, root, backend]);
   const copyPathname = async (path: string) => {

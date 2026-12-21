@@ -11,7 +11,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'phone-assistant-layout-'));
   const html=`<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div><script type="module">
     import React from 'react';import {createRoot} from 'react-dom/client';
-    import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
+    import {setAssistantComposerField} from '/src/assistantComposerDrafts.ts';import '/src/styles.css';import '/src/thinkingGlyph.css';import {ApexAgentAll} from '/src/ApexAgentAll.tsx';import '/src/phone/phone.css';
     const f=window.fixture={sent:[],reactions:[],stopped:[],phone:true};f.setPlan=()=>setAssistantComposerField('layout-test','planOn',true);
     const personal={name:'Alfred',hostName:'MacBook Pro with a long destination name',offline:false,
       assistant:{id:'a',name:'Alfred',hostId:'mac',revision:1,allowedFolders:[],tasks:[],messages:[
@@ -31,7 +31,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
       f.render();
     };
     const root=createRoot(document.getElementById('root'));
-    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{phone:f.phone,phoneTab:f.phoneTab,draftKey:'layout-test',taskContext:f.taskContext,workspaces:[],monitors:[],personal,onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){},onReact:async(...args)=>f.reactions.push(args),saveAttachment:async(_lane,name)=>'/attachments/'+name}))));
+    f.render=()=>root.render(React.createElement('div',{className:f.phone?'ph-app':''},React.createElement('div',{className:'apex-agent-backdrop'},React.createElement(ApexAgentAll,{embedded:f.embedded,phone:f.phone,phoneTab:f.phoneTab,draftKey:'layout-test',taskContext:f.taskContext,workspaces:[],monitors:[],personal,onReply:async()=>{},onMutate:async()=>{},onSetUp(){},onClose(){},onReact:async(...args)=>f.reactions.push(args),saveAttachment:async(_lane,name)=>'/attachments/'+name}))));
     f.render();
   </script></body></html>`;
   const server=await createServer({cacheDir:path.join(temp,'cache'),logLevel:'error',server:{port:0},plugins:[{name:'assistant-layout-fixture',configureServer(server){server.middlewares.use('/assistant-layout',async(_req,res)=>{res.setHeader('Content-Type','text/html');res.end(await server.transformIndexHtml('/assistant-layout',html));});}}]});
@@ -144,6 +144,8 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.equal(await run(()=>document.querySelectorAll('.assistant-reply-progress').length),0);
         assert.ok(await run(()=>!!document.querySelector('.assistant-chat-transcript .ph-live')));
         assert.match(await run(()=>document.querySelector('.ph-live').textContent),/Alfred is working.*1 queued/);
+        assert.ok(await run(()=>!!document.querySelector('.ph-live .thinking-glyph + .lc-phrase[aria-hidden=true]')));
+        assert.equal(await run(()=>document.querySelector('.ph-live [role=status]').textContent),'Alfred is working…');
         assert.ok(await run(()=>!!document.querySelector('.ph-live .identicon.working')));
         for(const [width,height] of [[320,640],[393,852],[430,932],[393,430]]){
           await resize(width,height);
@@ -428,6 +430,8 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await run(()=>{window.fixture.personal.assistant.events=[{id:'desktop-active',source:{kind:'human'},state:'processing'}];window.fixture.render()});
         await wait(()=>!!document.querySelector('.assistant-reply-progress'));
         assert.equal(await run(()=>document.querySelectorAll('.ph-live').length),0);
+        await run(()=>{window.fixture.embedded=true;window.fixture.render()});
+        await wait(()=>!!document.querySelector('.assistant-chat-message .thinking-glyph + .lc-phrase[aria-hidden=true]'));
         win.destroy();app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);

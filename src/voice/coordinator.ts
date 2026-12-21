@@ -12,9 +12,17 @@ import type {
 } from "./types.ts";
 import { createRealtimeVoiceController } from "./realtimeController.ts";
 import { createMetaVoiceController } from "./metaController.ts";
+import { createLiveVoiceController, type LiveDelegationMeta } from "./liveController.ts";
 import { joinVoiceEngines } from "./engineController.ts";
 import { mintForScope } from "./realtimeMint.ts";
 import { mintMetaForScope } from "./metaMint.ts";
+import { exchangeLiveForScope, type LiveExchangeArgs } from "./liveMint.ts";
+import {
+  hasMatchingVerificationReceipt,
+  type LiveDelegationOutcome,
+  type LiveDelegationRequest,
+  type LiveSessionExchangeResult,
+} from "./liveClient.ts";
 import { getSpeech } from "../personalSpeech.ts";
 
 export interface VoiceRegistration {
@@ -38,6 +46,14 @@ export interface VoiceRegistration {
     participant?: string;
     model?: string;
   }): Promise<{ token: string; model: string }>;
+  /** Exchange a GPT-Live-1.2 WebRTC SDP offer via daemon (keeps OPENAI_API_KEY server-side). */
+  liveSession?(args: LiveExchangeArgs): Promise<LiveSessionExchangeResult>;
+  /** Optional ApexDriver Host verifier for GPT-Live-1.2 client delegation requests. */
+  onDelegation?(
+    req: LiveDelegationRequest,
+    scope: CallScope,
+    meta?: LiveDelegationMeta,
+  ): Promise<LiveDelegationOutcome>;
 }
 
 const registry = new Map<string, VoiceRegistration>();
@@ -152,6 +168,85 @@ const metaController = createMetaVoiceController({
   focus: (scope: CallScope) => lookup(scope).focus(),
 } as any);
 
+/* ---- live engine (GPT-Live-1.2) ---- */
+async function selectDisplayScreen(): Promise<MediaStream | null> {
+  if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.getDisplayMedia !== "function") {
+    return null;
+  }
+  return navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+}
+
+async function handleLiveDelegation(
+  req: LiveDelegationRequest,
+  scope: CallScope,
+  meta?: LiveDelegationMeta,
+): Promise<LiveDelegationOutcome> {
+  let entry: VoiceRegistration;
+  try {
+    entry = lookup(scope);
+  } catch (err) {
+    return {
+      approved: false,
+      verifiedByHost: false,
+      reason: err instanceof Error ? err.message : "The call thread is no longer open",
+    };
+  }
+
+  // Never route unverified desktop delegation requests through a general chat/agent queue.
+  // An explicit ApexDriver Host verifier must be registered for the thread.
+  if (!entry.onDelegation) {
+    return {
+      approved: false,
+      verifiedByHost: false,
+      reason: "Delegated request refused: no explicit ApexDriver Host verifier is registered for this thread.",
+    };
+  }
+
+  if (meta?.signal.aborted) {
+    return {
+      approved: false,
+      verifiedByHost: false,
+      reason: "Call ended before delegation could execute.",
+    };
+  }
+
+  const outcome = await entry.onDelegation(req, scope, meta);
+  if (outcome.approved === true && outcome.verifiedByHost === true) {
+    if (!hasMatchingVerificationReceipt(req.delegationId, outcome, scope.hostId)) {
+      return {
+        approved: false,
+        verifiedByHost: false,
+        reason: "Delegated request refused: missing or mismatched ApexDriver Host verification receipt.",
+      };
+    }
+  }
+  return outcome;
+}
+
+const liveController = createLiveVoiceController({
+  candidates: () => [...registry.values()].flatMap((r) => r.candidates),
+  bridge: (scope) => lookup(scope).bridge(scope.participantId),
+  voiceSettings: () => {
+    const scope = liveController.getState().scope ?? realtimeController.getState().scope ?? localController.getState().scope;
+    if (scope) {
+      try {
+        return lookup(scope).settings;
+      } catch {}
+    }
+    const any = [...registry.values()][0]?.settings;
+    return any ?? readVoiceSettings(undefined);
+  },
+  exchangeSdp: (args) => exchangeLiveForScope((hostId, roomId) => registry.get(scopeKey({ hostId, roomId })), args),
+  focus: (scope) => lookup(scope).focus(),
+  selectScreen: selectDisplayScreen,
+  shareScreenOnStart: false,
+  onDelegation: handleLiveDelegation,
+});
+
+export const startScreenShare = () => liveController.startScreenShare();
+export const stopScreenShare = () => liveController.stopScreenShare();
+export const setScreenStream = (stream: MediaStream | null) => liveController.setScreenStream(stream);
+
 /* ---- unified controller that picks engine based on settings ---- */
 function currentEngineFor(scope: CallScope): CallEngine {
   try {
@@ -161,7 +256,14 @@ function currentEngineFor(scope: CallScope): CallEngine {
   }
 }
 
-const joined = joinVoiceEngines(localController as VoiceController, realtimeController, currentEngineFor, () => localController.stopSample(), metaController as any);
+const joined = joinVoiceEngines(
+  localController as VoiceController,
+  realtimeController,
+  currentEngineFor,
+  () => localController.stopSample(),
+  metaController as any,
+  liveController as any,
+);
 export const voiceController: VoiceController = joined.controller;
 export const callEngine = joined.engine;
 
@@ -217,7 +319,7 @@ export function readResponseAloud(text: string) {
   const owner = { cut() {} };
   reading = owner;
   const done = (async () => {
-    const inCall = [localController, realtimeController, metaController]
+    const inCall = [localController, realtimeController, metaController, liveController]
       .some(c => !["off", "error"].includes(c.getState().status));
     if (inCall) throw Error("End the voice call before reading aloud.");
     // Read Settings at click time so changing the selection affects the next reply.
@@ -252,6 +354,8 @@ export function registerVoiceThread(key: string, entry: VoiceRegistration) {
     },
     realtimeSession: entry.realtimeSession,
     metaSession: entry.metaSession,
+    liveSession: entry.liveSession,
+    onDelegation: entry.onDelegation,
   };
   registry.set(key, registration);
 }

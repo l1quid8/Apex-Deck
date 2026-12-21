@@ -13,6 +13,15 @@ export const REALTIME_MODELS = [
 export const DEFAULT_REALTIME_MODEL = REALTIME_MODELS[0].id;
 export const readRealtimeModel = (raw: unknown): string | undefined =>
   REALTIME_MODELS.some((m) => m.id === raw) ? (raw as string) : undefined;
+/** The OpenAI Live API models (WebRTC SDP exchange via POST /v1/live/sessions). */
+export const LIVE_MODELS = [
+  { id: "gpt-live-1.2", label: "GPT-Live-1.2" },
+] as const;
+export const DEFAULT_LIVE_MODEL = LIVE_MODELS[0].id;
+export const readLiveModel = (raw: unknown): string | undefined =>
+  LIVE_MODELS.some((m) => m.id === raw) ? (raw as string) : undefined;
+export const LIVE_SUBSCRIPTION_NOTICE =
+  "Requires an OpenAI Platform API key (OPENAI_API_KEY from platform.openai.com). ChatGPT and Codex subscriptions are rejected by OpenAI's Live API.";
 /** "verse" → "Verse": GPT-Live voices have no accent tag like the local ones. */
 export const realtimeVoiceLabel = (id: string) => id ? id[0].toUpperCase() + id.slice(1) : id;
 export const META_MODELS = [
@@ -25,10 +34,11 @@ export const readMetaModel = (raw: unknown): string | undefined =>
 export const CALL_ENGINES: { id: CallEngine; label: string }[] = [
   { id: "local", label: "Local" },
   { id: "realtime", label: "GPT-Live" },
+  { id: "live", label: "GPT-Live-1.2" },
   { id: "meta", label: "Meta Voice" },
 ];
 export const readCallEngine = (raw: unknown): CallEngine =>
-  raw === "realtime" ? "realtime" : raw === "meta" ? "meta" : "local";
+  raw === "realtime" ? "realtime" : raw === "live" ? "live" : raw === "meta" ? "meta" : "local";
 export const readRealtimeVoice = (raw: unknown): string | undefined =>
   typeof raw === "string" && /^[a-z]{2,20}$/.test(raw.trim().toLowerCase()) ? raw.trim().toLowerCase() : undefined;
 export const DEFAULT_VOICE = "am_adam";
@@ -80,6 +90,8 @@ export function readVoiceSettings(raw: unknown): VoiceSettings {
   const defaultVoice = readVoiceId(r.defaultVoice);
   const realtimeVoice = readRealtimeVoice(r.realtimeVoice);
   const realtimeModel = readRealtimeModel(r.realtimeModel);
+  const liveVoice = readRealtimeVoice(r.liveVoice);
+  const liveModel = readLiveModel(r.liveModel);
   const metaModel = readMetaModel(r.metaModel);
   return {
     enabled: r.enabled === true,
@@ -95,6 +107,8 @@ export function readVoiceSettings(raw: unknown): VoiceSettings {
     engine: readCallEngine(r.engine),
     ...(realtimeVoice ? { realtimeVoice } : {}),
     ...(realtimeModel ? { realtimeModel } : {}),
+    ...(liveVoice ? { liveVoice } : {}),
+    ...(liveModel ? { liveModel } : {}),
     ...(metaModel ? { metaModel } : {}),
   };
 }

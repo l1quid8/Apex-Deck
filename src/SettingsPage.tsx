@@ -15,7 +15,7 @@ import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { CREDENTIAL_LOADING, canOfferAddKey, credentialNote, statusesFromLookup, type CredentialStatus } from "./credentialStatus.ts";
 import { withFinanceTimeout } from "./moreDataStore.ts";
 import { providerEnabled } from "./providers";
-import { CALL_VOICES, DEFAULT_META_MODEL, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, META_MODELS, REALTIME_MODELS, REALTIME_VOICES, defaultVoiceOf, readVoiceSettings, realtimeVoiceLabel } from "./voice/settings";
+import { CALL_VOICES, DEFAULT_LIVE_MODEL, DEFAULT_META_MODEL, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, LIVE_MODELS, LIVE_SUBSCRIPTION_NOTICE, META_MODELS, REALTIME_MODELS, REALTIME_VOICES, defaultVoiceOf, readVoiceSettings, realtimeVoiceLabel } from "./voice/settings";
 import { VoiceSampleButton } from "./voice/VoiceSampleButton";
 import { CALL_LOOKS, voiceLabel } from "./voice/callView";
 import { FONT_SIZES, MAX_ROUNDS, SCROLLBACK_CHOICES, keyNamesIn, type AppSettings } from "./settings";
@@ -943,8 +943,9 @@ function CallsSection({ settings, onChange, backend, highlightId }: { settings: 
   useEffect(()=>{ refreshKeys(); },[refreshKeys]);
   const canRealtime=keyState==="saved" || keyState==="environment";
   const canMeta=metaKeyState==="saved" || metaKeyState==="environment";
-  const setEngine=(engine:"local"|"realtime"|"meta")=>onChange({ ...settings, voice: { ...voice, engine } });
+  const setEngine=(engine:"local"|"realtime"|"live"|"meta")=>onChange({ ...settings, voice: { ...voice, engine } });
   const setRealtimeVoice=(v:string)=>onChange({ ...settings, voice: { ...voice, realtimeVoice: v } });
+  const setLiveVoice=(v:string)=>onChange({ ...settings, voice: { ...voice, liveVoice: v } });
   const saveKey=async()=>{
     const v=draft.trim(); if(!v||busy) return;
     setBusy(true); setErr("");
@@ -955,13 +956,24 @@ function CallsSection({ settings, onChange, backend, highlightId }: { settings: 
     try{ await backend.apiKeyRemove(keyName); refreshKeys(); } catch(e){ setErr(e instanceof Error ? e.message : String(e)); } finally{ setBusy(false); }
   };
   return <div className="settings-card">
-    <Row id="engine" label="Call engine" note={"Local uses Whisper+Kokoro on this machine. GPT-Live uses OpenAI Realtime. Meta Voice uses Meta transcription + Kokoro TTS."} highlight={highlightId==='engine'}>
+    <Row id="engine" label="Call engine" note={"Local uses Whisper+Kokoro on this machine. GPT-Live uses OpenAI Realtime (audio-only). GPT-Live-1.2 adds full-duplex audio and H.264 screen share via OPENAI_API_KEY (desktop delegation is not wired yet and is refused). Meta Voice uses Meta transcription + Kokoro TTS."} highlight={highlightId==='engine'}>
       <span className="voice-seg" role="group" aria-label="Call engine">
         <button type="button" aria-pressed={voice.engine==="local"} onClick={()=>setEngine("local")}>Local</button>
-        <button type="button" aria-pressed={voice.engine==="realtime"} disabled={!canRealtime} title={!canRealtime ? "Add an OpenAI key first" : undefined} onClick={()=>setEngine("realtime")}>GPT-Live</button>
+        <button type="button" aria-pressed={voice.engine==="realtime"} disabled={!canRealtime} title={!canRealtime ? "Add an OpenAI Platform API key first" : undefined} onClick={()=>setEngine("realtime")}>GPT-Live</button>
+        <button type="button" aria-pressed={voice.engine==="live"} disabled={!canRealtime} title={!canRealtime ? LIVE_SUBSCRIPTION_NOTICE : "GPT-Live-1.2 via OpenAI Platform API key (ChatGPT/Codex subscriptions rejected)"} onClick={()=>setEngine("live")}>GPT-Live-1.2</button>
         <button type="button" aria-pressed={voice.engine==="meta"} disabled={!canMeta} title={!canMeta ? "Add a Meta API key first" : undefined} onClick={()=>setEngine("meta")}>Meta Voice</button>
       </span>
     </Row>
+    {voice.engine==="live" && <Row id="live-1-2-voice" label="GPT-Live-1.2 voice" note={LIVE_SUBSCRIPTION_NOTICE} highlight={highlightId==='live-1-2-voice'}>
+      <select aria-label="GPT-Live-1.2 voice" value={voice.liveVoice ?? DEFAULT_REALTIME_VOICE} onChange={e=>setLiveVoice(e.target.value)}>
+        {REALTIME_VOICES.map(v=><option key={v} value={v}>{realtimeVoiceLabel(v)}</option>)}
+      </select>
+    </Row>}
+    {voice.engine==="live" && <Row label="GPT-Live-1.2 model" note="OpenAI Live API model (WebRTC SDP via /v1/live/sessions). Voice and screen sharing only in this build; desktop control delegation is refused until ApexDriver Host wiring is added. Applies next call.">
+      <select aria-label="GPT-Live-1.2 model" value={voice.liveModel ?? DEFAULT_LIVE_MODEL} onChange={e=>onChange({ ...settings, voice: { ...voice, liveModel: e.target.value } })}>
+        {LIVE_MODELS.map(m=><option key={m.id} value={m.id}>{m.label}</option>)}
+      </select>
+    </Row>}
     {voice.engine==="realtime" && <Row id="live-voice" label="GPT-Live voice" note="Voice GPT-Live speaks with (OpenAI realtime voices)." highlight={highlightId==='live-voice'}>
       <select aria-label="GPT-Live voice" value={voice.realtimeVoice ?? DEFAULT_REALTIME_VOICE} onChange={e=>setRealtimeVoice(e.target.value)}>
         {REALTIME_VOICES.map(v=><option key={v} value={v}>{realtimeVoiceLabel(v)}</option>)}
@@ -1011,7 +1023,7 @@ function CallsSection({ settings, onChange, backend, highlightId }: { settings: 
         {CALL_LOOKS.map(l=><button type="button" key={l.id} aria-pressed={l.id===voice.look} onClick={()=>onChange({ ...settings, voice: { ...voice, look: l.id as any } })}>{l.label}</button>)}
       </span>
     </Row>
-    {!canRealtime && <p className="settings-note">Get a key at platform.openai.com with Realtime access. The long-lived key stays in the daemon (Keychain); the renderer only ever gets an ephemeral client_secret.</p>}
+    {!canRealtime && <p className="settings-note">Get an OpenAI Platform API key at platform.openai.com. {LIVE_SUBSCRIPTION_NOTICE} The long-lived key stays in the daemon (Keychain); the renderer never receives the raw API key.</p>}
     <p className="settings-note">Your Local and GPT-Live preferences are remembered separately. OpenAI key management now has one canonical location in Models & providers — this row links there.</p>
   </div>;
 }

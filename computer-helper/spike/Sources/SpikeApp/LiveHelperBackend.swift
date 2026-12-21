@@ -176,6 +176,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var target: WindowTarget?
   private var capture: LiveCapture?
   private var captureStarted = false
+  /// Called on the capture queue for each material repaint, already bound to the session's notice. It carries the
+  /// capture's generation as well as its revision: a new capture starts counting again from one (review of 805f34df).
+  private var onFrame: (@Sendable (UInt64, UInt64) -> Void)?
+  /// Which capture this binding is, handed to the new `LiveCapture`. Only ever counts up, so a late notice from the
+  /// window before it is told apart from the current one.
+  private var frameGeneration: UInt64 = 0
   private var appName = ""
   private var observedWindowFrame = CGRect.zero
   private var lastTitle = ""
@@ -199,6 +205,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// UCU's switch for Electron apps and Chromium browsers (Deck, Slack, VS Code, Brave...): their page
   /// is invisible to accessibility until it is on. Shared with UCU so the two never fight over an app.
   private let pages: DriverPageAccess?
+
+  /// Wired by `Server` to the session's `driver/frame` notice, so the backend needs no session handle.
+  func onFrameChange(_ handler: @escaping @Sendable (UInt64, UInt64) -> Void) { onFrame = handler }
 
   init(activity: ActivityTap?, electron: ElectronAccess? = nil) {
     self.activity = activity
@@ -321,7 +330,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     latch.setTarget(row.pid); latch.start()
     listener = activity?.add(latch)
     // Capture is optional: without Screen Recording the AX-only projection still works.
-    let capture = LiveCapture(windowID: CGWindowID(row.windowID))
+    frameGeneration &+= 1
+    let capture = LiveCapture(windowID: CGWindowID(row.windowID), generation: frameGeneration)
+    capture.onFrameChange = onFrame
     self.capture = capture
     let started = DispatchSemaphore(value: 0)
     var ok = false
@@ -986,6 +997,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // Set by `goingOut` right before the first click, wheel event, key or text write could reach the app, including
     // a click made only to focus a field. From then on nothing thrown is "not delivered" (`settled`).
     var sent = false
+    // The same instant, for the visual check. `dispatch` runs before `act`, and `act` still has to move and settle
+    // the pointer, so its stamp can predate the first event by the whole hover delay.
+    var dispatchedAt: Double?
     // Where a type_text with a ref must type, fixed when its field took focus.
     var keyTarget: KeyTarget<AXUIElement>?
     // The element a type_text's keys were checked against, once they went.
@@ -1068,6 +1082,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
+      // The first event, not the last: a frame captured before it cannot be the act's effect.
+      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
     }
     // `goingOut` for every click or wheel event, including a click made only to focus a field: in the foreground
     // (and always on a screenshot pixel) the first window at the point, past our cursor overlay, must be the bound
@@ -1090,6 +1106,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
+      // The instant the press really goes: this is the last thing before mouse-down or the first
+      // wheel event, after the pointer has moved and settled. `dispatch`'s own stamp was taken
+      // before that move, so a hover repaint could otherwise be read as the click's effect
+      // (review of 805f34df).
+      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
     }
     let pid = t.app.processIdentifier
     let role: (AXUIElement) -> String? = { string($0, kAXRoleAttribute) }
@@ -1357,6 +1378,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             })
           }
         },
+        // The instant the input really goes out: the last check, then one clock read. A frame
+        // captured before this cannot be the action's effect (review of 9c8bb0f3). `sent` is put
+        // back so `act` still marks delivery itself and a refusal before the post stays a refusal.
+        dispatch: {
+          try goingOut(delivery)
+          sent = false
+          return ProcessInfo.processInfo.systemUptime
+        },
+        // The instant the first event really went, recorded by `goingOut` inside `act`.
+        dispatched: { dispatchedAt },
         wait: { seconds in if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } },
         now: { ProcessInfo.processInfo.systemUptime },
         // Stream-backed reference and after-samples when the bound stream is delivering; otherwise

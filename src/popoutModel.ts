@@ -45,6 +45,7 @@ export interface ChatBundle {
   chipParts: ChipParts;
   landingTexture: LandingTextureSettings;
   thinkingIndicator: ThinkingIndicator;
+  workingPhrases?: readonly string[];
   /** Settings → General "Run buttons on code blocks". */
   codeRunButtons: boolean;
   /** Call look, pause and voices, so a popped thread's call matches the owner's. */

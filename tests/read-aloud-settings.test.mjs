@@ -6,6 +6,27 @@ import * as settings from '../src/voice/settings.ts';
 
 const { transform } = createRequire(import.meta.url)('sucrase');
 
+// coordinator.ts now builds a GPT-Live-1.2 controller at load time. These tests
+// only exercise read-aloud, so hand it an inert engine and pass-through helpers.
+const liveStubs = {
+  createLiveVoiceController: () => ({
+    getState: () => ({ status: 'off', muted: false, voices: [] }),
+    subscribe: () => () => {},
+    start: async () => {},
+    end: async () => {},
+    switchAgent: async () => {},
+    mute() {},
+    startScreenShare: async () => false,
+    stopScreenShare: async () => {},
+    setScreenStream: async () => {},
+    preview() {},
+    sample: async () => {},
+    stopSample: async () => {},
+  }),
+  exchangeLiveForScope: async () => ({ sdp: 'v=0\r\n', model: 'gpt-live-1.2', voice: 'verse', delegation: { type: 'client' } }),
+  hasMatchingVerificationReceipt: () => true,
+};
+
 test('Read aloud reads the current Settings voice on every click, with Adam as default', async () => {
   // Keep registration and selection real; replace the audio engines at their boundary.
   const voices = [];
@@ -16,6 +37,7 @@ test('Read aloud reads the current Settings voice on every click, with Adam as d
     createRealtimeVoiceController: () => engine,
     createMetaVoiceController: () => engine,
     joinVoiceEngines: () => ({ controller: engine }),
+    ...liveStubs,
     openVoiceAudio() {}, playVoiceSample() {}, connectLocalVoice() {},
     publishPlaybackLevel() {}, mintForScope() {}, mintMetaForScope() {},
     getSpeech() { throw Error('desktop must not use the device voice'); },
@@ -53,6 +75,7 @@ test('Read aloud on the phone uses the device voice instead of the desktop-only 
     createRealtimeVoiceController: () => engine,
     createMetaVoiceController: () => engine,
     joinVoiceEngines: () => ({ controller: engine }),
+    ...liveStubs,
     openVoiceAudio() {}, playVoiceSample() {}, connectLocalVoice() {},
     publishPlaybackLevel() {}, mintForScope() {}, mintMetaForScope() {},
     getSpeech: () => ({ speak: async (text) => { spoken.push(text); }, cancelSpeak: () => { cancelled++; } }),
@@ -82,6 +105,7 @@ test('Read aloud on the phone: a newer reply replaces the older one, and only it
     createRealtimeVoiceController: () => engine,
     createMetaVoiceController: () => engine,
     joinVoiceEngines: () => ({ controller: engine }),
+    ...liveStubs,
     openVoiceAudio() {}, playVoiceSample() {}, connectLocalVoice() {},
     publishPlaybackLevel() {}, mintForScope() {}, mintMetaForScope() {},
     getSpeech: () => {
@@ -121,6 +145,7 @@ function phoneCoordinator() {
     createRealtimeVoiceController: () => engine,
     createMetaVoiceController: () => engine,
     joinVoiceEngines: () => ({ controller: engine }),
+    ...liveStubs,
     openVoiceAudio() {}, playVoiceSample() {}, connectLocalVoice() {},
     publishPlaybackLevel() {}, mintForScope() {}, mintMetaForScope() {},
     getSpeech: () => ({

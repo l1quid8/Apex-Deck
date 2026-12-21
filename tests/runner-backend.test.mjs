@@ -19,3 +19,17 @@ test('runner state included in room_state', async () => {
   const content = fs.readFileSync('src/types.ts', 'utf8');
   assert.ok(content.includes('runner?'));
 });
+
+test('the action protocol carries an optional cadence for update_interval', async () => {
+  const { default: fs } = await import('node:fs');
+  const types = fs.readFileSync('src/runner/types.ts', 'utf8');
+  assert.match(types, /'update_interval'/);
+  assert.match(types, /intervalSeconds\?: number/);
+});
+
+test('the transport passes the cadence through to the host action', async () => {
+  const { default: fs } = await import('node:fs');
+  const client = fs.readFileSync('src/runner/client.ts', 'utf8');
+  assert.match(client, /intervalSeconds/);
+  assert.match(client, /\{action, limits, intervalSeconds\}/);
+});

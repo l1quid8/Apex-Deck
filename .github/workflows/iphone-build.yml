@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # `iphone` is required on main, so this workflow has to report on every pull
   # request. It cannot use an `on.pull_request.paths` filter for that: a workflow
@@ -57,24 +61,39 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v4
+        if: runner.environment != 'self-hosted'
         with:
           node-version: 24
           cache: npm
-      # On the Mac, keep CI's Rust toolchains and cargo registry inside this runner's own
-      # folder: rust-toolchain would otherwise change the user's rustup default, and
-      # rust-cache prunes the cargo registry it finds.
-      - name: Keep Rust inside the runner on a self-hosted Mac
+      - uses: actions/setup-node@v4
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: 24
+      # On the Mac, keep CI's Rust toolchains, cargo registry, npm cache, and
+      # build target dir inside this runner's own folder on local SSD:
+      # rust-toolchain would otherwise change the user's rustup default, and
+      # GitHub's cloud npm/rust caches would waste minutes uploading gigabytes
+      # over home internet on every run.
+      - name: Keep Rust and npm caches inside the runner on a self-hosted Mac
         if: runner.environment == 'self-hosted'
         run: |
+          target_dir="$RUNNER_TOOL_CACHE/cargo-target/iphone"
+          if [ -d "$target_dir" ] && [ "$(du -sk "$target_dir" | awk '{print $1}')" -gt 12582912 ]; then
+            rm -rf "$target_dir"
+          fi
+          mkdir -p "$target_dir" "$RUNNER_TOOL_CACHE/npm-cache"
           {
             echo "RUSTUP_HOME=$RUNNER_TOOL_CACHE/rustup"
             echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo"
+            echo "CARGO_TARGET_DIR=$target_dir"
+            echo "npm_config_cache=$RUNNER_TOOL_CACHE/npm-cache"
           } >> "$GITHUB_ENV"
           echo "$RUNNER_TOOL_CACHE/cargo/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
         with:
           workspaces: crates/iroh-mobile
       - run: npm ci

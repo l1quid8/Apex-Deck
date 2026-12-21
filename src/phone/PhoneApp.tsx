@@ -3610,6 +3610,7 @@ export function PhoneApp() {
               Connecting to the worker thread… <button type="button" onClick={() => setQuestionLink(null)}>Dismiss</button>
             </div>}
             {showAlfredConversation ? <ApexAgentAll
+              thinkingIndicator={thinkingIndicator}
               phone phoneTab phoneCovered={covered} phoneVoiceBusy={Boolean(activeCall)} key={personal?.draftKey ?? 'legacy'} draftKey={personal?.draftKey} assistantAvatar={alfredAvatar}
               alfredAvatarActions={{ computers: links.map(link => {
                 const assistant = personal?.assistant;
@@ -3694,6 +3695,7 @@ export function PhoneApp() {
             toIds={openRoom && answerers?.paneId === openRoom.id ? answerers.ids : null}
             crewShut={viewingPending ? false : crewShut}
             chipStyle={chipStyle}
+            workingPhrases={openPane ? findRoom(catalog, openHostId, openPane.id)?.workingPhrases : undefined}
             thinkingIndicator={thinkingIndicator}
             onCrew={foldCrew}
             onBots={() => { if (viewingPending) setMenu({ kind: "draft-bots" }); else if (openPane) { setBotChange(null); setMenu({ kind: "bots", id: openPane.id }); } }}
@@ -4018,12 +4020,10 @@ export function PhoneApp() {
               {chipSaveError && <p className="ph-banner" role="alert">This chip style is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
               <ChipStylePicker value={chipStyle} onChange={changeChipStyle} />
             </section>
-            <section className="appearance-section ph-chip-preview" aria-labelledby="phone-thinking-heading">
-              <h3 id="phone-thinking-heading">Thinking indicator</h3>
-              <p>The shape and color beside a working agent. Saved on this phone.</p>
+            <div className="appearance-settings">
               {thinkingSaveError && <p className="ph-banner" role="alert">This indicator is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
-              <ThinkingIndicatorControls value={thinkingIndicator} onChange={changeThinkingIndicator} />
-            </section>
+              <ThinkingIndicatorControls phone value={thinkingIndicator} onChange={changeThinkingIndicator} />
+            </div>
           </main>
         ) : tab === "machines" ? (
           <Machines
@@ -4940,6 +4940,7 @@ function ThreadView(props: {
   to: string | null;
   /** The same, as bot ids, for the bar to light up. */
   toIds: string[] | null;
+  workingPhrases?: readonly string[];
   /** The bot bar is folded into the title bar; the phone remembers this for every thread. */
   crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator | null; onCrew(shut: boolean): void;
   botOpen: string | null; onBot(id: string, pull: BotPull | null): void;
@@ -5538,14 +5539,19 @@ function ThreadView(props: {
           const open = Boolean(watching[id]);
           const words = toolLine(turnWords(turn, asking(id), props.plan));
           // "Null is writing…", but a named step reads as itself: "Running: npm test".
-          const doing = /^(Thinking|Writing|Working|Planning|Waiting for you)$/.test(words) ? `${name} is ${words.toLowerCase()}…` : words;
+          const phaseLabel = /^(Thinking|Writing|Working|Planning|Waiting for you)$/.test(words);
+          const doing = paused ? "Waiting for connection" : phaseLabel ? `${name} is ${words.toLowerCase()}…` : words;
           const stepCount = turn.work.structured ? turn.work.steps.length : turn.steps.length;
-          const companion = phoneCompanionMode({ asking: asking(id), planning: Boolean(props.plan), phase: turn.phase });
+          const companion = phoneCompanionMode({
+            asking: asking(id), planning: Boolean(props.plan), phase: turn.phase, offline: paused,
+            toolOutsideWindow: !structured && !phaseLabel,
+          });
           return (
             <PhoneWorkingTurn key={`w-${id}`} name={name} doing={doing} header={by(id, true)} open={open}
               progressId={`ph-progress-${id}`} onToggle={() => watch(id)} stepCount={stepCount}
               time={elapsed(Math.max(0, now - turn.startedAt))} asking={asking(id)}
               companion={companion} thinkingIndicator={props.thinkingIndicator ?? null}
+              workingPhrases={props.workingPhrases} activity={phaseLabel ? null : words}
               runKey={`${props.paneId}:${id}:${turn.startedAt}`}
               onStop={!paused ? () => props.onStop(id) : undefined}>
               {structured && <div className="ph-progress"><WorkSteps turn={turn.work} live maxShown={MAX_STEPS_SHOWN} renderText={(text) => <Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />} /></div>}

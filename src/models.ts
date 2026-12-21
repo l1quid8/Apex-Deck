@@ -100,6 +100,7 @@ export const AGENT_MODELS: Record<AgentTool, ModelGroup[]> = {
       label: "Current",
       models: [
         { id: "gpt-6.1-sol", label: "GPT-6.1 Sol, close to Astra at lower cost" },
+        { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
         { id: "gpt-6-astra", label: "Astra, the most capable" },
         { id: "gpt-6-luna", label: "GPT-6 Luna, fastest", efforts: ["low", "medium", "high", "max"] },
       ],

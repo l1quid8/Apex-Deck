@@ -1,5 +1,6 @@
 pub mod helper;
 pub mod install;
+pub mod live;
 pub mod manifest;
 pub mod meta;
 pub mod realtime;
