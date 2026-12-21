@@ -6,6 +6,7 @@ pub(in crate::apex_driver) enum GuardedEdit {
     LineAfter { expected: String, text: String },
     InsertAfter { expected: String, text: String },
     ReplaceSelection { unit: SelectionUnit, text: String },
+    ReplaceLine { heading: String, named: bool, find: String, text: String },
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +62,30 @@ impl GuardedEdit {
             if values.len() != 1 || !Self::selection_action(action) { return Err(()); }
             return Ok(Some(Self::ReplaceSelection { unit, text: literal(0)? }));
         }
+        // Keep the document description with the replacement. Only the
+        // native reader can establish a unique matching first line and
+        // a separate, unambiguous body line in the currently focused file.
+        let body = lower.strip_suffix('.').unwrap_or(lower);
+        let body = body.strip_prefix("please ").unwrap_or(body);
+        let descriptor = if body == "in the document headed v1, replace v2 with v3" {
+            Some((literal(0)?.to_ascii_lowercase(),1))
+        } else {
+            body.strip_prefix("in the ").and_then(|s| s.strip_suffix(", replace v1 with v2"))
+                .map(|label| (label.to_owned(),0))
+        };
+        if let Some((label,start)) = descriptor {
+            let named = start == 0;
+            if values.len() != start + 2 || label.len() > 64 || Self::conditional_edit(lower)
+                || named && (super::Goal::named_box(&format!("the {label}"))
+                    || matches!(label.as_str(),"message" | "subject" | "title"))
+                || label.split(' ').any(|w| w.is_empty() || !w.bytes().all(|c| c.is_ascii_lowercase())) {
+                return Err(());
+            }
+            let (find,text) = (literal(start)?,literal(start+1)?);
+            if find == text || find.trim() != find || text.trim() != text { return Err(()); }
+            return Ok(Some(Self::ReplaceLine { heading:label,named,find,text }));
+        }
+        if Self::declares_heading(body) { return Err(()); }
         match words {
             ["in", "a" | "the", "blank" | "empty", "document,", "type" | "insert", "v1"]
                 if values.len() == 1 => Ok(Some(Self::FillBlank { text: literal(0)? })),
@@ -72,6 +97,24 @@ impl GuardedEdit {
             _ if Self::conditional_edit(lower) => Err(()),
             _ => Ok(None),
         }
+    }
+
+    /// Check the masked request as a whole, including a condition after
+    /// an action. Only the two exact forms above can authorize a write.
+    fn declares_heading(masked: &str) -> bool {
+        let words: Vec<_> = masked.split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty()).collect();
+        let location = |prefix: &[&str]| prefix.iter().any(|w|
+            matches!(*w, "in" | "under" | "inside" | "within"));
+        if words.windows(2).any(|w| w == ["document","headed"]) {
+            return true;
+        }
+        words.iter().enumerate().any(|(i,w)| match *w {
+            "heading" | "headed" => location(&words[..i]),
+            "replace" | "change" => location(&words[..i])
+                || words.contains(&"v2") && location(&words[i+1..]),
+            _ => false,
+        })
     }
 
     /// Recognize unsupported or compound conditions independently of the

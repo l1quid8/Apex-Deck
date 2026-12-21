@@ -24,8 +24,9 @@ impl Count {
     // Detection can refuse an unsupported condition but never authorizes
     // an operation. The requested count must survive the exact grammar.
     fn declared(masked: &str) -> bool {
-        let body = masked.trim().strip_suffix('.').unwrap_or(masked.trim());
-        let words = body.split_whitespace().collect::<Vec<_>>();
+        let body = masked.trim().trim_end_matches(['.', '!', '?']);
+        let label_body = super::Goal::no_submission(body).map_or(body, |(prefix,_)| prefix);
+        let words = label_body.split_whitespace().collect::<Vec<_>>();
         let words = words.strip_prefix(&["please"]).unwrap_or(&words);
         // In a complete field command, the label belongs to the field.
         // Every later read and the write still have to match that label.
@@ -43,7 +44,7 @@ impl Count {
         }
         // A bare direct object is not a description of existing state.
         // This is not a grant to open or close anything.
-        if matches!(words, ["open" | "close", n, "tabs" | "windows"] if number(n).is_some()) {
+        if label_body == body && matches!(words, ["open" | "close", n, "tabs" | "windows"] if number(n).is_some()) {
             return false;
         }
         condition_clauses(masked).any(|clause| {
@@ -119,6 +120,22 @@ mod tests {
             let g = super::super::Goal::parse(&format!("Type “Done” into the {label}.")).unwrap();
             assert!(g.field.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(label)));
             assert_eq!(g.handles["v1"], "Done");
+        }
+    }
+
+    #[test]
+    fn inventory_count_never_weakens_a_no_submit_instruction() {
+        for suffix in ["without submitting", "without pressing Enter", "and do not send"] {
+            let text = format!("Type “Done” into the Two Windows field {suffix}.");
+            assert!(!Count::requested(&text),"{suffix}");
+            let g = super::super::Goal::parse(&text).unwrap();
+            assert_eq!(g.field.as_deref(),Some("Two Windows field"));
+            assert!(g.then.is_none());
+            assert_eq!(g.handles["v1"],"Done");
+            assert!(g.text.ends_with(" without submitting") || g.text.ends_with(" without pressing Return"));
+            assert!(!Count::requested(&g.text));
+            assert!(super::super::Goal::parse(&format!(
+                "Type “Done” into the Notes field with two windows open {suffix}.")).is_none());
         }
     }
 }

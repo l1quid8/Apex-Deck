@@ -2017,8 +2017,62 @@ mod live {
     }
 
     #[tokio::test]
+    async fn heading_replacement_never_drops_a_document_or_offers_a_planner_fallback() {
+        let mut unexpected = Vec::new();
+        for request in [
+            "In the agenda, replace “Monday” with “Thursday”.",
+            "In the report, replace “West” with “East” then send it.",
+            "In the summary, replace “Title” with “News” if ready.",
+            "In the budget.txt, replace “draft” with “final”.",
+            "In the “Schedule”, replace “Feb” with “Mar”.",
+            "In the log, replace v1 with “text”.",
+            "If open, in the log, replace “A” with “B”.",
+            "In the report: replace “Trip” with “Meeting”.",
+            "In the report — replace “Trip” with “Meeting”.",
+            "In the folder/notes, replace “Jan” with “June”.",
+            "Replace “May” with “June” in the schedule.",
+            "In the schedule, replace Friday with Tuesday.",
+            "In the title field, replace “Draft” with “Final”.",
+            "In the message box, replace “Left” with “Right”.",
+            "In the contact form field, replace “No” with “Yes”.",
+            "Under the Schedule heading, change “Monday” to “Friday”.",
+            "Change “Monday” to “Friday” under the Schedule heading.",
+            "Could you, please under the Schedule heading, change “A” to “B”?",
+            "Please use the document headed “Titles” and click “Done”.",
+            "Replace “Item” with “Next” within the meeting heading.",
+            "In the report, change “First” to “Last”.",
+            "Open the document headed “Weekly”, then type “hi”.",
+            "Inside the heading “Schedule”, click “Next”.",
+            "In the document headed “Log”, replace “A” with “B” then save.",
+            "In the document headed “”, replace “A” with “B”.",
+            "In the document headed v1, replace “A” with “B”.",
+            "In the document headed “Plan”, replace “A” with “A”.",
+            "In the blank document, replace “A” with “B”.",
+            "“In the schedule, replace \"Feb\" with \"Mar\".”",
+        ] {
+            let d = decider(click_then_finish,false);
+            let mut r = rig(d.clone(),Level::Supervised,true,Arc::new(default_reply),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let acted = r.count("driver/act");
+            let reads = r.count("driver/observe");
+            let expected = usize::from(request.starts_with("In the agenda,"));
+            if calls + acted != 0 || reads != expected { unexpected.push((request,calls,reads,acted)); }
+        }
+        assert!(unexpected.is_empty(),"Unexpected requests: {unexpected:?}");
+    }
+
+    #[tokio::test]
     async fn document_commands_require_two_equivalent_reads_and_one_native_act() {
         for (request, operation) in [
+            ("In the schedule, replace “Monday” with “Friday”.",
+                json!({"kind":"replace_line","scope":"named","heading":"schedule","find":"Monday","text":"Friday"})),
+            ("In the Meeting Notes, replace “June 1” with “June 2”.",
+                json!({"kind":"replace_line","scope":"named","heading":"meeting notes","find":"June 1","text":"June 2"})),
+            ("In the document headed “Notes”, replace “Dawn” with “Dusk”.",
+                json!({"kind":"replace_line","scope":"heading","heading":"notes","find":"Dawn","text":"Dusk"})),
             ("With a sentence selected, replace the selection with “All set.”",
                 json!({"kind":"replace_selection","unit":"sentence","text":"All set."})),
             ("With a word selected, replace the selected text with “ready”.",

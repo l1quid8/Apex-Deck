@@ -46,6 +46,9 @@ impl Operation<'_> {
                 json!({"kind":"fill_blank","text":text}),
             Self::Guarded(GuardedEdit::ReplaceSelection { unit, text }) =>
                 json!({"kind":"replace_selection","unit":unit.name(),"text":text}),
+            Self::Guarded(GuardedEdit::ReplaceLine { heading, named, find, text }) =>
+                json!({"kind":"replace_line","scope":if *named { "named" } else { "heading" },
+                    "heading":heading,"find":find,"text":text}),
             Self::NewLine(text) => json!({"kind":"new_line","text":text}),
             Self::Focus(name,_) => json!({"kind":"focus","name":name}),
             Self::Append { name, text, .. } => json!({"kind":"append","name":name,"text":text}),
@@ -76,6 +79,10 @@ impl Operation<'_> {
                 format!("Type “{text}” in this blank document?"),
             Self::Guarded(GuardedEdit::ReplaceSelection { unit, text }) =>
                 format!("Replace the selected {} with “{text}”?", unit.name()),
+            Self::Guarded(GuardedEdit::ReplaceLine { heading, named:true, find, text }) =>
+                format!("Replace the line “{find}” with “{text}” in the file named and headed “{heading}”?"),
+            Self::Guarded(GuardedEdit::ReplaceLine { heading, named:false, find, text }) =>
+                format!("Replace the line “{find}” with “{text}” in the document headed “{heading}”?"),
             Self::NewLine(text) => format!("Add “{text}” on a new line at the end of this document?"),
             Self::Focus(name,None) => format!("Bring the open document “{name}” to the front?"),
             Self::Focus(name,Some(n)) =>

@@ -9,7 +9,7 @@ enum LiveInventoryCount {
   // neither duplicates nor a different set of window handles are allowed.
   static func matches<T: Equatable>(_ expected: Int, original: [T], ordered: Bool,
     deadline: Double, now: () -> Double, total: () -> Int?, members: () -> [T]?) -> Bool {
-    guard (2...64).contains(expected), original.count == expected,
+    guard (1...64).contains(expected), original.count == expected,
       original.indices.allSatisfy({ !original[..<$0].contains(original[$0]) }),
       now() < deadline, total() == expected, now() < deadline,
       let current = members(), current.count == expected else { return false }

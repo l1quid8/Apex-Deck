@@ -8,6 +8,18 @@ import SpikeCore
 struct LiveDocumentName: Equatable {
   let units: [UInt16]
   let windowCount: Int?
+
+  /// Pin the already focused URL. This internal one-window constraint
+  /// cannot be supplied to a named focus or append from the wire.
+  init?(focusedDocument: [UInt8]?) {
+    guard let bytes = focusedDocument, let raw = String(bytes:bytes,encoding:.utf8),
+      let url = URL(string:raw), LiveDocumentWindow.plausible(url),
+      url.absoluteString.utf8.elementsEqual(bytes),
+      let leaf = Self(url.lastPathComponent) else { return nil }
+    units = leaf.units
+    windowCount = 1
+  }
+
   init?(_ raw: Any?, windowCount: Any? = nil) {
     if let windowCount {
       guard let n = LiveInventoryCount.read(windowCount,maximum:12) else { return nil }
@@ -31,6 +43,7 @@ struct LiveDocumentOperation: Equatable {
     case newLine = "new_line", focus, append, replace, select, undo, save
     case lineAfter = "line_after", insertAfter = "insert_after", fillBlank = "fill_blank"
     case replaceSelection = "replace_selection"
+    case replaceLine = "replace_line"
   }
   var menu: LiveDocumentMenu.Command? {
     switch kind {
@@ -46,7 +59,8 @@ struct LiveDocumentOperation: Equatable {
   /// Part of the operation's synthesized equality for both reads and dispatch.
   /// Never a search string, selection candidate, or fallback insertion.
   private(set) var expected: [UInt16]?
-  var requiresSingleRange: Bool { expected != nil || kind == .replaceSelection || kind == .append }
+  private(set) var heading: LiveDocumentHeading?
+  var requiresSingleRange: Bool { expected != nil || heading != nil || kind == .replaceSelection || kind == .append }
   let find: [UInt16]
   let text: [UInt16]
   let ordinal: Int
@@ -106,8 +120,18 @@ struct LiveDocumentOperation: Equatable {
       self.find = []
       self.text = text
       self.ordinal = 0
-    case .replace:
-      guard fields.count == 3, let find = literal("find"), let text = literal("text"), find != text else { return nil }
+    case .replace, .replaceLine:
+      guard fields.count == (kind == .replaceLine ? 5:3),
+        let find = literal("find"), let text = literal("text"), find != text else { return nil }
+      if kind == .replaceLine {
+        guard let heading = LiveDocumentHeading(fields["heading"],scope:fields["scope"]),
+          [find,text].allSatisfy({ units in
+            let line = String(decoding:units,as:UTF16.self)
+            return units.count <= 100 && !line.contains(where:\.isNewline)
+              && line.trimmingCharacters(in:.whitespacesAndNewlines).utf16.elementsEqual(units)
+          }) else { return nil }
+        self.heading = heading
+      }
       self.find = find
       self.text = text
       self.ordinal = 1
@@ -188,10 +212,11 @@ struct LiveDocumentOperation: Equatable {
         guard ranges.last.map({ NSMaxRange($0) <= start }) ?? true else { return nil }
         if ranges.count < ordinal, !LiveFocusedEdit.validSelection(candidate,in:value) { return nil }
         ranges.append(candidate)
-        if kind == .replace && ranges.count > 1 { return nil }
+        if kind != .select && ranges.count > 1 { return nil }
       }
       guard ranges.count >= ordinal else { return nil }
       range = ranges[ordinal-1]
+      if let heading, !heading.permits(range,in:value) { return nil }
       insert = text
     }
     if kind == .select {

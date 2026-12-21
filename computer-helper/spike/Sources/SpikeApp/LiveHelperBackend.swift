@@ -3766,6 +3766,22 @@ extension LiveHelperBackend {
 
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool {
     guard let t = target else { return false }
+    if let heading = operation.heading {
+      let prior = namedWindow
+      namedWindow = nil
+      guard operation.kind == .replaceLine, let (scene,_) = documentPlan(operation,view:view,in:t),
+        let name = heading.focusedName(scene.document),
+        let current = documentProof(name,front:t), current.source == current.destination.windowID,
+        current.epoch == scene.epoch, CFEqual(current.field,scene.field.handle),
+        scene.document == current.inventory.file.address, let value = scene.field.value,
+        current.original.matches(value,scene.selection) else { return false }
+      if let from {
+        guard let prior, prior.view == from, prior.ready, !prior.refreshed,
+          prior.proof.matches(current,raised:false) else { return false }
+      }
+      namedWindow = NamedWindow(view:view,proof:current,ready:true,refreshed:from != nil)
+      return true
+    }
     if let name = operation.name {
       let located = namedWindow
       namedWindow = nil
@@ -3810,8 +3826,9 @@ extension LiveHelperBackend {
     let scene = edit.scene
     let approved = documentMenu
     let destination: LiveDocumentWindow.Proof?
-    if let name = operation.name {
-      guard operation.kind == .append, let located, located.ready, located.refreshed, located.view == view,
+    if operation.kind == .append || operation.kind == .replaceLine {
+      let requested = operation.kind == .append ? operation.name : operation.heading?.focusedName(scene.document)
+      guard let name = requested, let located, located.ready, located.refreshed, located.view == view,
         located.proof.name == name, located.proof.epoch == scene.epoch, located.proof.source == t.windowID,
         CFEqual(located.proof.field,scene.field.handle), located.proof.original.matches(value,scene.selection)
       else { throw LiveNotDelivered(code:"target_changed") }
@@ -3893,6 +3910,10 @@ extension LiveHelperBackend {
         try check(value,range)
       }, select:{ range in
         guard !replacingSelection else { throw Refusal("field_changed") }
+        if operation.heading != nil {
+          guard let (now,_,_) = self.readEditor(t,kind:"document",exempt:edit.exempt),
+            scene.matches(now,same:Self.identical) else { throw Refusal("field_changed") }
+        }
         var r = CFRange(location:range.location,length:range.length)
         guard let data = AXValueCreate(.cfRange,&r) else { throw Refusal("selection_failed") }
         try check(value,scene.selection)

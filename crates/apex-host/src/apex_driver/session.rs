@@ -143,20 +143,10 @@ impl Goal {
                 return edit.cursor_only().then_some(edit);
             }
             if let Some(result) = Self::edit_clause(body, lower) { return result; }
-            for suffix in ["without submitting", "without sending", "without pressing enter", "without pressing return",
-                           "don't press enter", "don't press return", "don’t press enter", "don’t press return",
-                           "never press enter", "never press return", "never submit", "never send",
-                           "dont press enter", "dont press return", "don’t submit", "don’t send",
-                           "do not press enter", "do not press return", "don't submit", "do not submit", "don't send", "do not send"] {
-                let Some(before) = lower.strip_suffix(suffix) else { continue };
-                if !before.ends_with([' ', ',']) { continue; }
-                let before = before.trim_end_matches([',', ' ']);
-                let before = before.strip_suffix(" please").unwrap_or(before);
-                let before = before.strip_suffix(" and").or_else(|| before.strip_suffix(" but")).unwrap_or(before);
+            if let Some((before,no_return)) = Self::no_submission(lower) {
                 let prefix = body[..before.len()].trim_end_matches([',', ' ']);
                 let mut goal = Self::parse_command(prefix)?;
                 if goal.field.is_some() && goal.then.is_none() {
-                    let no_return = suffix.ends_with("enter") || suffix.ends_with("return");
                     goal.text.push_str(if no_return { " without pressing Return" } else { " without submitting" });
                     return Some(goal);
                 }
@@ -169,6 +159,24 @@ impl Goal {
             }
         }
         Self::parse_command(text)
+    }
+
+    /// Share only the boundary of the existing prohibition. Classification
+    /// of a named field must never remove this restriction from the request.
+    fn no_submission(lower: &str) -> Option<(&str,bool)> {
+        for suffix in ["without submitting", "without sending", "without pressing enter", "without pressing return",
+                       "don't press enter", "don't press return", "don’t press enter", "don’t press return",
+                       "never press enter", "never press return", "never submit", "never send",
+                       "dont press enter", "dont press return", "don’t submit", "don’t send",
+                       "do not press enter", "do not press return", "don't submit", "do not submit", "don't send", "do not send"] {
+            let Some(before) = lower.strip_suffix(suffix) else { continue };
+            if !before.ends_with([' ', ',']) { continue; }
+            let before = before.trim_end_matches([',', ' ']);
+            let before = before.strip_suffix(" please").unwrap_or(before);
+            let before = before.strip_suffix(" and").or_else(|| before.strip_suffix(" but")).unwrap_or(before);
+            return Some((before.trim_end_matches([',',' ']),suffix.ends_with("enter") || suffix.ends_with("return")));
+        }
+        None
     }
 
     /// A quoted edit already has an unambiguous end. Additional commentary

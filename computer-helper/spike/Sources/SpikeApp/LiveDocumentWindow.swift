@@ -62,7 +62,7 @@ enum LiveDocumentWindow {
     let nanos: Int
   }
 
-  private static func plausible(_ url: URL) -> Bool {
+  static func plausible(_ url: URL) -> Bool {
     guard url.baseURL == nil, url.isFileURL, url.user == nil, url.password == nil,
       url.port == nil, url.host?.isEmpty != false, url.fragment == nil, url.query == nil,
       !url.hasDirectoryPath, let components = URLComponents(url:url,resolvingAgainstBaseURL:false),
@@ -136,7 +136,7 @@ enum LiveDocumentWindow {
       let windows = attr(root,kAXWindowsAttribute) as? [AXUIElement], (1...12).contains(windows.count) else { return nil }
     var count = 0
     guard AXUIElementGetAttributeValueCount(root,kAXWindowsAttribute as CFString,&count) == .success,
-      count == windows.count else { return nil }
+      count == windows.count, name.windowCount == nil || name.windowCount == count else { return nil }
     let rows = LiveHelperBackend.windowRows()
     let visible = rows.filter { $0.pid == owner && LiveTargetChoice.visible($0) && LiveTargetChoice.roomy($0) }
     guard visible.count == count, LiveTargetChoice.preserved(rows:rows,ownPID:getpid(),pid:owner,windowID:front.windowID,

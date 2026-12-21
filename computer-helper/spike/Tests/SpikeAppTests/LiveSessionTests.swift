@@ -1563,6 +1563,14 @@ final class LiveSessionTests: XCTestCase {
     }
   }
 
+  func testHeadingMustMatchAcrossApprovalAndCannotBeRemoved() {
+    let edit = ["kind":"replace_line","scope":"named","heading":"tasks","find":"A","text":"B"]
+    checkDocumentAct(edit,other:["kind":"replace_line","scope":"heading","heading":"tasks","find":"A","text":"B"])
+    checkDocumentAct(edit,other:["kind":"replace_line","scope":"named","heading":"notes","find":"A","text":"B"])
+    checkDocumentAct(edit,other:["kind":"replace","find":"A","text":"B"])
+    checkDocumentAct(edit,other:["kind":"replace_line","scope":"named","heading":"tasks","find":"A","text":"C"])
+  }
+
   func testGuardedSelectionBindsItsUnitAndValueToBothReads() {
     let op = ["kind":"replace_selection","unit":"sentence","text":"Done."]
     checkDocumentAct(op,other:["kind":"replace_selection","unit":"text","text":"Done."])
