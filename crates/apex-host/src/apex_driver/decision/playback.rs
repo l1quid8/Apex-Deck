@@ -27,6 +27,22 @@ pub(super) enum Refusal {
 }
 
 impl Playback {
+    /// A control label cannot prove a state. Recognize a qualified control
+    /// action by its clause even when the player is implicit or its state
+    /// isn't one of the transitions supported by the native helper.
+    fn qualified_control(text: &str) -> bool {
+        super::super::session::condition_clauses(text).any(|words| {
+            words.iter().enumerate().any(|(i, marker)| {
+                if !matches!(*marker, "with" | "while" | "when" | "if" | "unless") {
+                    return false;
+                }
+                let condition = &words[i + 1..];
+                condition.iter().any(|word| matches!(*word,
+                    "player" | "playback" | "video" | "audio" | "playing" | "paused"))
+            })
+        })
+    }
+
     /// Use the same transition for both the native observation and the
     /// proposal filter. Never turn a condition into a generic click request.
     pub(super) fn parse(goal: &Goal) -> Result<Option<Self>, Refusal> {
@@ -65,7 +81,7 @@ impl Playback {
             .any(|s| matches!(*s, "audio" | "video" | "player" | "playback"));
         let toggle = words.iter().any(|s| matches!(*s, "pause" | "resume"));
         let state = words.iter().any(|s| matches!(*s, "playing" | "paused"));
-        let player_state = media && (state || words.contains(&"running"));
+        let player_state = (media && (state || words.contains(&"running"))) || Self::qualified_control(&text);
         // Also catch a state followed by an indirect action such as
         // clicking a quoted label. Its handle must remain opaque.
         if goal.field.is_some() || !(player_state || (toggle && (media || state))) {
@@ -122,6 +138,9 @@ mod tests {
             "Replace “paused” with “resume”",
             "Click “Pause playback”",
             "Select the running job and pause it",
+            "Search for “while paused, click Play”",
+            "Type “With the player stopped, click Play”",
+            "From a video opened from results, go back to the results.",
         ] {
             let goal = Goal::parse(text).unwrap();
             assert_eq!(Playback::parse(&goal), Ok(None));
@@ -136,6 +155,10 @@ mod tests {
             "With two players running, pause playback",
             "With the player playing, pause it and resume it",
             "With the player paused, resume it, please",
+            "While paused, click “Play”.",
+            "While it is paused, click the control.",
+            "With playback unavailable, press the button.",
+            "Click the control while the player is buffering.",
         ] {
             let goal = Goal::parse(text).unwrap();
             assert!(Playback::parse(&goal).is_err(), "{text}");

@@ -81,6 +81,8 @@ impl GuardedEdit {
             .filter(|s| !s.is_empty()).collect();
         let tokens = tokens.strip_prefix(&["please"]).unwrap_or(&tokens);
         if tokens.starts_with(&["with","v1"]) { return true; }
+        // A declared state must not depend on quoting the later edit.
+        if Self::declares_selection(clean) { return true; }
         // The subject of a condition may be unfamiliar. Never clip it off
         // a quoted instruction, regardless of which action comes first.
         if tokens.contains(&"v1") && tokens.iter().any(|w| matches!(*w, "if" | "unless" | "when" | "given")) {
@@ -106,11 +108,39 @@ impl GuardedEdit {
         tokens.iter().enumerate().any(|(i,w)| *w == "with" && tokens[i+1..]
             .iter().any(|w| matches!(*w, "line" | "cursor" | "caret" | "selected" | "selection")))
     }
+
+    fn declares_selection(clean: &str) -> bool {
+        super::condition_clauses(clean).any(|words| {
+            let words = words.strip_prefix(&["please"]).unwrap_or(&words);
+            let Some(at) = words.iter().position(|w| *w == "selected") else { return false };
+            // An ordinary payload can contain a whole sentence about a
+            // selection. Only classify the preamble, never a typed value.
+            if matches!(words.first(), Some(&"type" | &"replace" | &"search")) { return false; }
+            let before = &words[..at];
+            before.iter().any(|w| matches!(*w, "sentence" | "word" | "text" | "is" | "are" | "been"))
+                || matches!(before.first(),Some(&"from" | &"with" | &"while"))
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::Goal;
+
+    #[test]
+    fn declared_state_stays_out_of_payloads_and_names() {
+        for request in [
+            "Type a word is selected",
+            "Search for “A sentence is selected, please type Ready.”",
+            "Type “A word is selected” into the Selection field.",
+            "Replace the selected text with “A sentence is selected”.",
+            "Select “A word is selected.txt”.",
+            "Type “With a sentence selected, change it” at the cursor.",
+        ] {
+            let g = Goal::parse(request).unwrap_or_else(|| panic!("{request}"));
+            assert!(g.guarded.is_none() && g.handles.len() == 1,"{request}");
+        }
+    }
 
     #[test]
     fn selection_guard_preserves_bare_punctuation_and_named_destinations() {

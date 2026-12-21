@@ -3177,6 +3177,34 @@ mod live {
     }
 
     #[tokio::test]
+    async fn declared_state_never_leaves_a_generic_click_for_the_planner() {
+        let mut unexpected = Vec::new();
+        for request in [
+            "A sentence is selected, type Ready.", "A word is selected, please type Ready.",
+            "A sentence is currently selected. Paste Ready.", "Type “Done” while a sentence is selected.",
+            "While paused, click “Play”.", "While it is paused, click “Play”.",
+            "With the player stopped, click “Play”.", "With the video stopped, click “Play”.",
+            "With playback unavailable, press the button.", "While the player is buffering, click “Toggle”.",
+            "Click “Play” while paused.", "Press the button while playback is interrupted.",
+            "Click the icon with the player stopped.",
+            "While (paused), click “Play”.", "While it’s paused, click “Play”.",
+            "A sentence has been selected, paste Ready.", "A sentence is selected! Paste Ready.",
+            "While it's paused, click the button.", "With a (video) stopped, click “Play”.",
+        ] {
+            let d = decider(click_then_finish,false);
+            let mut r = rig(d.clone(),Level::Supervised,true,Arc::new(default_reply),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let observed = r.count("driver/observe");
+            let acted = r.count("driver/act");
+            if calls + observed + acted != 0 { unexpected.push((request,calls,observed,acted)); }
+        }
+        assert!(unexpected.is_empty(), "Unexpected (command, planner, observed, dispatched): {unexpected:?}");
+    }
+
+    #[tokio::test]
     async fn stateful_playback_rejects_unprovable_media_and_reordered_conditions() {
         for request in [
             "If the video is playing, resume it", "Resume it while the video is playing",

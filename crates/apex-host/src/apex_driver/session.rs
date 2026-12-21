@@ -12,6 +12,15 @@ use tokio::sync::oneshot;
 mod guarded;
 pub(super) use guarded::GuardedEdit;
 
+/// Only for recognizing potential preconditions in already masked text.
+/// Punctuation can separate a subject and its predicate, but can never
+/// make an unsupported command eligible for a native action.
+pub(super) fn condition_clauses(text: &str) -> impl Iterator<Item = Vec<&str>> {
+    text.split([',', '.', ':', ';', '!', '?', '\n', '—']).map(|part| {
+        part.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect()
+    })
+}
+
 pub(super) const MAX_EFFECTS: u32 = 20;
 pub(super) const MAX_EFFECTS_AUTOPILOT: u32 = 300;
 pub(super) const MAX_SESSION: Duration = Duration::from_secs(600);
