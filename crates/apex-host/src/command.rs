@@ -4282,7 +4282,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 305);
+        assert_eq!(names.len(), 306);
         for name in [
             "folder_create",
             "settings_telemetry_layer_set",
