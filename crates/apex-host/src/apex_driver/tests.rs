@@ -1682,6 +1682,15 @@ mod live {
             "Open Safari and search for jazz on youtube.com",
             "Open Safari and click the blue adapter a green badge required",
             "Open Safari and click Save required",
+            "Open Safari and click the Badge required",
+            "Open Safari and click on the Badge required button",
+            "Go to example.org in Safari and click Badge required!",
+            "Open Safari and click the badge—required",
+            "Open Safari and type hello unless authorized",
+            "Open Safari and click Never Continue",
+            "Open Safari and search for jazz approval required",
+            "Open Safari and type the badge required in the Note box",
+            "Open TextEdit and click don’t continue",
             "Open Safari and click Badge required",
             "Open Safari and click “Save required”",
             "Open Safari and select report.txt",
@@ -4674,6 +4683,38 @@ mod live {
                 assert_eq!(d.calls.load(Ordering::SeqCst), 1);
                 assert!(d.goals.lock().unwrap()[0].contains("search field e2"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn site_and_revision_stay_bound_after_edit_and_through_submit_and_result_approval() {
+        for (mode,effects) in [("after_edit",1),("submit",1),("site",1),("ordinal",2),("away",2),("ok",3)] {
+            let base = search_reply("result");
+            let delivered = AtomicUsize::new(0);
+            let opened = AtomicUsize::new(0);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/act" { delivered.fetch_add(1,Ordering::SeqCst); }
+                if m == "driver/fence" && p["open"] == true { opened.fetch_add(1,Ordering::SeqCst); }
+                if m != "driver/page" { return base(m,p); }
+                let done = delivered.load(Ordering::SeqCst);
+                let approved = opened.load(Ordering::SeqCst);
+                let wrong_site = mode == "site" && approved >= 2 || mode == "away" && approved >= 3;
+                let revision = if mode == "ordinal" && approved >= 3 { 11 }
+                    else if done >= 2 || mode == "after_edit" && done >= 1 || mode == "submit" && approved >= 2 { 10 }
+                    else { 9 };
+                let host = if wrong_site { "other.org" } else { "www.example.org" };
+                Some(json!({"host":host,"loaded":true,"revision":revision}))
+            });
+            let d = decider(|n,r| Ok(if n==0 {replace_field(view_of(r),"e2","v1")}
+                else {click(view_of(r),"e9")}),false);
+            let mut r = rig(d,Level::Supervised,true,reply,|_|{}).await;
+            goal(&mut r.app,"On example.org, search for “jazz trio” and play the first result.").await;
+            approve(&mut r).await;
+            if mode != "after_edit" { approve(&mut r).await; }
+            if effects >= 2 { approve(&mut r).await; }
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),effects,"{mode}: {}",last_text(&done));
+            assert_eq!(last_text(&done)=="Clicked the result",mode=="ok");
         }
     }
 

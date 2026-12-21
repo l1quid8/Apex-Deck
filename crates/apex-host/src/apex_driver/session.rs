@@ -259,10 +259,10 @@ impl Goal {
         body.is_empty() || body.contains([',', ';', ':', '“', '”', '"'])
             || body.chars().any(char::is_control)
             || Self::delayed_step(body) || FieldState::ambiguous_payload(body)
+            || super::decision::restricted_handoff(body)
             || body.split(|c: char| !c.is_alphanumeric()).any(|word| {
                 Self::condition_marker(word) || matches!(word,
-                    "with" | "without" | "under" | "provided" | "assuming" | "before" | "after"
-                    | "once" | "until" | "must" | "only" | "but")
+                    "with" | "under" | "provided" | "assuming" | "once" | "only" | "but")
             })
     }
 

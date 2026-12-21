@@ -608,6 +608,15 @@ fn is_neg(w: &str) -> bool {
     subwords(w).any(|w| NEG_WORDS.contains(&w) || w.ends_with("n't"))
 }
 
+/// Inspect the masked syntax before an app switch. The same
+/// prohibitions used for keys and Return apply to every follow-up,
+/// including a bare label or unquoted dictated operand.
+pub(super) fn restricted_handoff(masked: &str) -> bool {
+    fold_keys(masked).split_whitespace().any(|word| {
+        is_neg(word) || subwords(word).any(|part| matches!(part, "must" | "required"))
+    })
+}
+
 /// A word's parts between punctuation, apostrophes kept: "send—wait" is "send" and "wait" (review of c83f2a78).
 fn subwords(w: &str) -> impl Iterator<Item = &str> {
     w.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|p| !p.is_empty())
@@ -3315,8 +3324,11 @@ fn handoff_goal(tail: &str, bundle: Option<&str>, domain: Option<&str>) -> Optio
                 let words: Vec<_> = lower.split_whitespace().collect();
                 let (_, name) = words.strip_prefix(&["please"]).unwrap_or(&words).split_first()?;
                 let name = name.strip_prefix(&["on"]).unwrap_or(name);
+                let name = name.strip_prefix(&["the"]).unwrap_or(name);
                 let name = name.strip_suffix(&["button"]).unwrap_or(name);
-                if !matches!(name, [_] | ["the",_] | ["the",_,_]) { return None; }
+                if !matches!(name, [_] | [_,_]) || name.iter().any(|word| {
+                    !word.chars().all(char::is_alphanumeric)
+                }) { return None; }
             }
             Some(goal)
         },
@@ -3389,7 +3401,19 @@ mod tests {
         assert!(handoff_goal(tail,browser,Some("news.example.org")).is_none());
         assert!(handoff_goal("select notes.txt",Some("com.apple.finder"),None).is_some());
         assert!(handoff_goal("select notes.txt",browser,None).is_none());
-        assert!(handoff_goal("click “the blue adapter a green badge required”",browser,None).is_some());
+        for label in ["Badge required","the Badge required","the blue adapter a green badge required",
+            "don't continue","never","required reading"] {
+            let click = format!("click “{label}”");
+            assert!(handoff_goal(&click,browser,None).is_some(),"{click}");
+        }
+        for label in ["Badge required","the Badge required","the blue adapter a green badge required"] {
+            let click = format!("click {label}");
+            assert!(handoff_goal(&click,browser,None).is_none(),"{click}");
+        }
+        for statement in ["click blue adapter","click on the blue adapter button",
+            "search for “required reading”", "type “don't continue”"] {
+            assert!(handoff_goal(statement,browser,None).is_some(),"{statement}");
+        }
     }
 
     #[test]
