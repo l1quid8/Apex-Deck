@@ -18,6 +18,7 @@ import { DeckIcon } from "./DeckIcon";
 import { ThreadName } from "./ThreadName";
 import { WorkspaceHostMenu } from "./WorkspaceHostMenu";
 import { shortcutList } from "./shortcuts";
+import type { ScheduledLoop } from "./scheduledSidebar.ts";
 
 // The rail, as in Codex: Pinned, Projects and Recents. Projects mixes This
 // Mac's folders and servers' folders in host groups. App owns the data and the actions; this
@@ -76,6 +77,10 @@ export interface ProjectSidebarProps {
   search?: ReactNode;
   /** The Chats section, drawn above Projects. */
   chats?: ReactNode;
+  /** Recurring loops still going, drawn above Pinned. The section hides when it is empty. */
+  scheduled?: ScheduledLoop[];
+  /** Open the thread a scheduled loop belongs to. */
+  onOpenScheduled?(roomId: string): void;
   /** Host-owned recoverable thread Trash, distinct from the local archive. */
   trash?: ReactNode;
   style?: CSSProperties;
@@ -377,6 +382,20 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
       <div className="rail-sec"><span>Your team</span><button type="button" className="icon" aria-label="Add teammate" onClick={props.onCreateAssistant}>+</button></div>
       {props.assistants?.map(assistant => <AssistantTeamRow key={assistantIdentityKey(assistant.ref)} assistant={assistant} status={props.assistantStatusFor?.(assistant.ref) ?? assistantStatus({offline:assistant.offline,paused:assistant.paused,personalTasks:assistant.personalTasks,delegatedTasks:[]})} selected={!!props.selectedAssistant && assistantIdentityKey(props.selectedAssistant)===assistantIdentityKey(assistant.ref)} backend={props.assistantBackend?.(assistant.ref)} floated={!!props.floatingAssistant && assistantIdentityKey(props.floatingAssistant)===assistantIdentityKey(assistant.ref)} onPopOut={props.onPopOutAssistant} onOpen={ref=>props.onOpenAssistant?.(ref)}/>)}
       {!props.assistants?.length && <p className="assistant-team-empty">{props.rosterProblem ?? 'No assistants yet.'}</p>}
+      {/* Loops live here, not in the composer: a quiet line per loop, nothing when there are none. */}
+      {props.scheduled && props.scheduled.length > 0 && <>
+        <div className="rail-sec" data-sec="scheduled">Scheduled</div>
+        {props.scheduled.map((item) => (
+          <button type="button" key={`scheduled:${item.roomId}`} className="scheduled-row" data-scheduled-room={item.roomId}
+            title={`${item.title} · ${item.status}${item.cadence ? ` · every ${item.cadence}` : ""}`}
+            onClick={() => props.onOpenScheduled?.(item.roomId)}>
+            <span className={`scheduled-dot ${item.status.toLowerCase().replace(" ", "-")}`} aria-hidden="true" />
+            <span className="scheduled-title">{item.title}</span>
+            {item.cadence && <span className="scheduled-cadence">{item.cadence}</span>}
+            <span className="scheduled-status">{item.status}</span>
+          </button>
+        ))}
+      </>}
       {lists.pinned.length > 0 && <>
         <div className="rail-sec" data-sec="pinned">Pinned</div>
         {lists.pinned.map((pane) => row(pane, "pinned"))}

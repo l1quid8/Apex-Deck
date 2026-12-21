@@ -76,6 +76,34 @@ test('the Tasks flag shows while tasks wait, whether or not Tasks is in front', 
   assert.equal(tabClassOf(quiet, 'tasks').includes('has-attention'), false, 'no flag when nothing waits');
 });
 
+test('the runner tab is labelled Goal by default and says so when the thread has none', () => {
+  const html = render({ ...model.openTab(model.defaultPanel(), 'runner', 1), open: true });
+  assert.match(html, /aria-label="Goal"/);
+  assert.match(html, />Goal</);
+  assert.match(render({ ...model.openTab(model.defaultPanel(), 'runner', 1), open: true }), /No active goal or loop in this thread\./);
+  assert.match(renderMenu({ ...model.defaultPanel(), open: true }), /role="menuitem" class="indent"><span class="right-panel-menu-glyph"><svg[^>]*>.*?<\/svg><\/span>Goal</);
+});
+
+test('the runner tab takes the thread\'s own word, Goal or Loop', () => {
+  const state = { ...model.openTab(model.defaultPanel(), 'runner', 1), open: true };
+  assert.match(render(state, {}, { runnerTabLabel: 'Loop' }), /aria-label="Loop"/);
+  assert.doesNotMatch(render(state, {}, { runnerTabLabel: 'Loop' }), /aria-label="Goal"/);
+  // Without an active run it falls back to the plain word.
+  assert.match(render(state, {}, { runnerTabLabel: undefined }), /aria-label="Goal"/);
+});
+
+test('the runner flag shows while a goal needs you, from another tab too, in the Tasks amber style', async () => {
+  const state = { ...model.openTab(model.defaultPanel(), 'runner', 1), open: true, active: 'details' };
+  const flagged = render(state, {}, { runnerAttention: { active: true, details: 'This goal needs you' } });
+  assert.ok(tabClassOf(flagged, 'runner').includes('has-attention'), 'the runner tab is flagged while Details is in front');
+  assert.equal(tabClassOf(flagged, 'runner').includes('active'), false);
+  assert.equal(tabClassOf(flagged, 'details').includes('has-attention'), false, 'only the runner tab carries it');
+  const quiet = render(state, {}, { runnerAttention: { active: false } });
+  assert.equal(tabClassOf(quiet, 'runner').includes('has-attention'), false, 'no flag when nothing waits');
+  const css = await fs.readFile(new URL('../src/right-panel.css', import.meta.url), 'utf8');
+  assert.match(css, /\.right-panel-tab\.has-attention::after \{[^}]*var\(--warn/, 'the same amber underline as Tasks');
+});
+
 test('details tab without a thread says so', () => {
   const s = { ...model.defaultPanel(), open: true, active: 'details' };
   const html = render(s, {});
