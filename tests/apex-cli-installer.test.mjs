@@ -32,7 +32,7 @@ case " $* " in
     [[ -f "$f" ]] || exit 1
     exit 0 ;;
   *" --entitlements "*) exit 0 ;;
-  *) echo "CodeDirectory flags=0x10000(runtime)"; echo "CDHash=$(/usr/bin/shasum "$f" | /usr/bin/cut -c1-40)" ;;
+  *) echo "CodeDirectory flags=0x10000(runtime)"; echo "CDHash=$(/usr/bin/python3 -I -c 'import hashlib,sys;print(hashlib.sha1(open(sys.argv[1],"rb").read()).hexdigest())' "$f")" ;;
 esac`);
   shim('lipo', 'exit 0');
   shim('chown', 'exit 0');
@@ -54,6 +54,7 @@ exit 0`);
   sub(`[[ $EUID == 0 ]] ||`, `true ||`);
   sub(`s.st_uid!=0`, `s.st_uid!=os.getuid()`, true);
   sub(`/usr/bin/install -o root -g wheel`, `/usr/bin/install`, true);
+  sub(`/usr/bin/install -d -o root -g wheel`, `/usr/bin/install -d`, true);
   sub(`/usr/bin/codesign`, `${bin}/codesign`, true);
   sub(`/usr/bin/lipo`, `${bin}/lipo`);
   sub(`/bin/launchctl`, `${bin}/launchctl`, true);
@@ -64,6 +65,7 @@ exit 0`);
   const script = join(t, 'install.sh');
   writeFileSync(script, s);
   mkdirSync(join(t, 'usr'));
+  chmodSync(join(t, 'usr'), 0o755);
 
   // The broker readiness probe only needs connect() to succeed. spawnSync blocks
   // the event loop, but the kernel still completes connects into the backlog.
