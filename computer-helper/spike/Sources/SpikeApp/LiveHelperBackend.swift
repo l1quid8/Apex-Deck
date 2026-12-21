@@ -2972,7 +2972,15 @@ extension LiveHelperBackend {
       try gate()
       guard BrowserNavigation.verifiedBrowser(t.app) == approved.browser,
         let now = read(false), approved.matches(now,afterPress:false),
-        now.chrome.ready(owner:t.app.processIdentifier,window:t.window) else { throw Refusal("target_changed") }
+        ax.withDeadline(0.25,{
+          LiveTabReadback.bounded(deadline:Thread.current.threadDictionary["axDeadline"] as? Double) {
+            now.chrome.ready(owner:t.app.processIdentifier,window:t.window)
+          }
+        }),
+        same(focusedElement(t),now.focus),
+        let row = LiveForeground.owner(at:CGPoint(x:now.chrome.button.frame.midX,y:now.chrome.button.frame.midY)),
+        row.pid == t.app.processIdentifier, row.number == Int(t.windowID)
+      else { throw Refusal("target_changed") }
       try attempt.set(gate:gate) {
         AXUIElementPerformAction(now.chrome.button.handle,kAXPressAction as CFString)
       }

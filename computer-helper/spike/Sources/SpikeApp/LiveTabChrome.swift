@@ -11,11 +11,13 @@ struct LiveTabChrome {
   let strip: Strip
   private let surface: AXUIElement
   private let metrics: Bool
+  private let windows: LiveTabWindows<AXUIElement>
   var button: Strip.Button { strip.buttons[strip.target] }
 
   func matches(_ candidate: Self, afterPress: Bool) -> Bool {
     CFEqual(group,candidate.group) && frame == candidate.frame && metrics == candidate.metrics
       && CFEqual(surface,candidate.surface)
+      && windows.matches(candidate.windows,afterPress:afterPress)
       && strip.matches(candidate.strip,afterPress:afterPress)
   }
 
@@ -77,13 +79,13 @@ struct LiveTabChrome {
 
   static func read(goal: LiveTabTitle, owner: pid_t, window: AXUIElement, area: AXUIElement, metrics: Bool) -> Self? {
     let root = AXUIElementCreateApplication(owner)
-    guard let windows = attr(root,kAXWindowsAttribute) as? [AXUIElement], windows.count == 1,
-      same(windows.first,window), same(element(root,kAXFocusedWindowAttribute),window),
+    guard same(element(root,kAXFocusedWindowAttribute),window),
       attr(window,kAXModalAttribute) as? Bool == false,
       let title = string(area,kAXTitleAttribute), attr(area,"AXLoaded") as? Bool == true,
       let group = uniqueGroup(window,owner:owner,area:area), same(element(group,kAXWindowAttribute),window),
       let frame = rect(group), let bounds = rect(window), bounds.contains(frame),
       let page = rect(area), !frame.intersects(page),
+      let windows = LiveTabWindows.capture(app:root,main:window,owner:owner,strip:frame,allowHelp:metrics),
       let tabs = children(group), (2...64).contains(tabs.count) else { return nil }
     let buttons = tabs.compactMap { button($0,group:group,owner:owner,window:window,bounds:frame) }
     guard buttons.count == tabs.count,
@@ -92,7 +94,7 @@ struct LiveTabChrome {
       string(area,kAXTitleAttribute)?.utf16.elementsEqual(title.utf16) == true,
       let surface = visible(group,strip.buttons[strip.target],owner:owner,window:window,frame:frame,metrics:metrics)
     else { return nil }
-    return Self(group:group,frame:frame,strip:strip,surface:surface,metrics:metrics)
+    return Self(group:group,frame:frame,strip:strip,surface:surface,metrics:metrics,windows:windows)
   }
 
   /// A signed browser can expose an inert, coextensive peer as the
@@ -128,7 +130,10 @@ struct LiveTabChrome {
   /// Never click a point or substitute the strip or any ancestor. The
   /// event goes only to the original, still-unselected AXTabButton.
   func ready(owner: pid_t, window: AXUIElement) -> Bool {
-    guard rect(group) == frame, same(surface,Self.visible(group,button,owner:owner,window:window,frame:frame,metrics:metrics)),
+    let root = AXUIElementCreateApplication(owner)
+    guard let state = LiveTabWindows.capture(app:root,main:window,owner:owner,strip:frame,allowHelp:metrics),
+      windows.matches(state,afterPress:false),
+      rect(group) == frame, same(surface,Self.visible(group,button,owner:owner,window:window,frame:frame,metrics:metrics)),
       let fresh = Self.button(button.handle,group:group,owner:owner,window:window,bounds:frame),
       !fresh.selected, fresh.frame == button.frame, fresh.label.utf16.elementsEqual(button.label.utf16)
     else { return false }
