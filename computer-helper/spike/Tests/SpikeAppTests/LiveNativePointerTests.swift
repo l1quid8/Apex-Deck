@@ -124,5 +124,22 @@ final class LiveNativePointerTests: XCTestCase {
       XCTAssertEqual(sent,phase == "valid",phase)
     }
   }
+
+  func testIdleReadFollowsTheBlockingRecipientCheckAndPrecedesTheFinalEpochCheck() {
+    let latch = Latch()
+    latch.start()
+    latch.setTap(true)
+    var ready = true, seen = [String]()
+    let proof = LiveNativePointer.Permit(number:59,onTime:{ true },recipient:{
+      seen.append("recipient")
+      ready = false
+      return 59
+    })
+    XCTAssertThrowsError(try LiveHelperBackend.finalRecipient(proof,id:"pair",latch:latch,
+      epoch:latch.state().0,open:{},front:{ true },idle:{ seen.append("idle"); return ready }))
+    XCTAssertEqual(seen,["recipient","idle"])
+    XCTAssertThrowsError(try LiveHelperBackend.finalRecipient(proof,id:"pair",latch:latch,
+      epoch:latch.state().0,open:{},front:{ true },idle:{ latch.invalidate(); return true }))
+  }
 }
 #endif

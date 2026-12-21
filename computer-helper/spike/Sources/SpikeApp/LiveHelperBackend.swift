@@ -2373,9 +2373,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   static func finalRecipient(_ permit: LiveNativePointer.Permit, id: String, latch: Latch, epoch: UInt64,
-    open: () throws -> Void, front: () -> Bool) throws {
+    open: () throws -> Void, front: () -> Bool, idle: () -> Bool = { true }) throws {
     try latch.check(id,epoch:epoch)
     guard permit.holds() else { throw LiveNotDelivered(code:"window_covered") }
+    // The routing query may block. Sample the physical input state only
+    // after it returns, then bracket the final front check with the fence.
+    guard idle() else { throw LiveNotDelivered(code:"target_changed") }
     try lastCheck(.foreground,stillOpen:{ try open(); try latch.check(id,epoch:epoch) },targetInFront:front)
     guard permit.onTime() else { throw LiveNotDelivered(code:"window_covered") }
     try open()
@@ -3395,9 +3398,9 @@ extension LiveHelperBackend {
         guard Input.idlePointer(), same(focusedElement(t),approved.focus),
           self.tabFocus(approved.focus,owner:owner,document:approved.document,chrome:chrome,afterPress:false),
           self.linkHolds(link,document:approved.document,in:t) else { throw Refusal("target_changed") }
-        try Input.commitPointer(idle:{ Input.idlePointer() },finalCheck:{
-          try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:open,front:front)
-        },willSend:{ sent = true })
+        try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:open,
+          front:front,idle:{ Input.idlePointer() })
+        sent = true
       }
       guard sent else { throw Refusal("target_changed") }
       let verified = try LiveOpenedTab.confirm(check:gate,read:{ () -> LiveOpenedTab.Sample<TabView> in

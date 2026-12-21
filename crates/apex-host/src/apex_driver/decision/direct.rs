@@ -72,9 +72,8 @@ fn link_disposition(words: &[&str]) -> Result<bool, ()> {
     // Detect the requested disposition independently of whether the
     // entire instruction is admissible. A compound or qualified form
     // cannot fall through to a planner-generated blank-tab shortcut.
-    let has = |word: &str| words.iter().any(|part| {
-        part.trim_matches(|c: char| c.is_ascii_punctuation()) == word
-    });
+    let has = |word: &str| words.iter().any(|part|
+        part.split(|c: char| !c.is_alphanumeric()).any(|token| token == word));
     if !has("open") || !has("new") || !has("tab") { return Ok(false); }
     let words = words.strip_prefix(&["please"]).unwrap_or(words);
     let rest = words.strip_prefix(&["open"]).ok_or(())?;
@@ -396,6 +395,7 @@ mod tests {
         for text in ["Open “left” and “right” in a new active tab","Open that in a new active tab",
                      "Can you open “left” in a new active tab and then delete it",
                      "First open “left” in a new active tab", "Could you please open “left” in a new tab",
+                     "Open “left” in a new-tab and switch to it", "Open “left” in a new—active—tab",
                      "Open “left” in a new tab and close it", "Open “left” in a new tab and switch to it if available",
                      "Open “left” in a new background tab", "Open “…” in a new active tab",
                      "Open v1 in a new tab and switch to it", "Open “  left” in a new active tab"] {
