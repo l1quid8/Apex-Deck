@@ -80,6 +80,7 @@ import { getReviewAttention, reviewUnavailable } from "./reviewQueue";
 import { copyMenuItems, paneMenuItems, projectMenuItems, type CopyKind, type PaneMenuAction, type ProjectMenuAction } from "./paneMenu";
 import { ProjectSidebar } from "./Sidebar";
 import { scheduledLoops } from "./scheduledSidebar.ts";
+import { runnerView } from "./runner/viewModel.ts";
 import type { RunnerSnapshot } from "./runner/types.ts";
 import { ConnectionDialog, type ConnectionMode } from "./ConnectionDialog";
 import { MenuList, type MenuAnchor, type MenuEntry } from "./Menu";
@@ -1141,9 +1142,10 @@ export function App() {
   detailsTargetRef.current = detailsTarget;
   // The runner tab follows the thread in front, so its label and body always describe the same run.
   const runnerSnapshot = detailsTarget ? roomRunners[detailsTarget] ?? null : null;
-  const runnerTabLabel = runnerSnapshot ? (runnerSnapshot.kind === "loop" ? "Loop" : "Goal") : undefined;
-  const runnerAttention = runnerSnapshot && (runnerSnapshot.phase === "waiting" || (runnerSnapshot.phase === "paused" && !!runnerSnapshot.reason && runnerSnapshot.reason !== "human"))
-    ? { active: true, details: runnerSnapshot.kind === "loop" ? "This loop needs you" : "This goal needs you" }
+  const runnerVm = runnerSnapshot && !runnerSnapshot.dismissed ? runnerView(runnerSnapshot, Date.now()) : null;
+  const runnerTabLabel = runnerVm ? (runnerVm.kind === "loop" ? "Loop" : "Goal") : undefined;
+  const runnerAttention = runnerVm && !runnerVm.isTerminal && runnerVm.needsYou
+    ? { active: true, details: runnerVm.kind === "loop" ? "This loop needs you" : "This goal needs you" }
     : undefined;
   /** The rail's Scheduled section: only loops that are still going, named by their thread. */
   const scheduled = useMemo(() => scheduledLoops(roomRunners, (roomId) => viewPanes.find((p) => p.id === roomId && p.kind === "chat")?.title), [roomRunners, viewPanes]);
@@ -3721,7 +3723,7 @@ export function App() {
                 ? <div ref={setArtifactsSlot} tabIndex={-1} className="right-artifacts-slot" hidden={!visible} />
                 : <p className="muted right-panel-empty">Open a thread to see its artifacts.</p>,
               runner: (_tab, visible) => <div ref={setRunnerSlot} tabIndex={-1} className="right-runner-slot" hidden={!visible}>
-                {detailsTarget ? null : <p className="muted right-panel-empty">No active goal or loop in this thread.</p>}
+                {detailsTarget && runnerSnapshot && !runnerSnapshot.dismissed ? null : <p className="muted right-panel-empty">No active goal or loop in this thread.</p>}
               </div>,
               details: (_tab, visible) => mainView.kind === "assistant" && selectedAssistant
                 ? <AssistantDetails lane={selectedAssistant} backend={assistantBackend??undefined} profiles={profiles} tasks={selectedDelegatedTasks} outputs={assistantOutputsState.outputs} outputsLoading={assistantOutputsState.loading} outputsProblem={assistantOutputsState.problem} onOpenFile={(path, cwd) => { void assistantBackend?.openTarget(path, cwd, false); }} onClose={closeDetails} onNavigate={navigateAssistant} onOpenBrowser={openAssistantBrowser} onOpenBrowserTab={openAssistantBrowserTab} onRefresh={() => void assistants.refresh()} onStartCall={startAssistantCall} onGoToChat={() => { if (overlayDetails) closeDetails(); }} />

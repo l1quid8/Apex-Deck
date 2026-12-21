@@ -79,3 +79,29 @@ test('no map and no titles give an empty list, never a crash', () => {
   assert.deepEqual(scheduledLoops({ a: loop() }, () => undefined), []);
   assert.deepEqual(scheduledLoops({ a: loop() }, () => '   '), []);
 });
+
+test('paused loops needing attention rank as Needs you, ordinary pauses stay Paused', () => {
+  assert.equal(loopStatus('paused', 'none'), 'Paused');
+  assert.equal(loopStatus('paused', 'human'), 'Paused');
+  assert.equal(loopStatus('paused', 'limit', 'check_in'), 'Needs you');
+  assert.equal(loopStatus('paused', 'limit', 'cost'), 'Needs you');
+  assert.equal(loopStatus('paused', 'limit', 'invocations'), 'Needs you');
+  assert.equal(loopStatus('paused', 'limit'), 'Needs you');
+  assert.equal(loopStatus('paused', 'blocked'), 'Needs you');
+  assert.equal(loopStatus('paused', 'stuck'), 'Needs you');
+  assert.equal(loopStatus('paused', 'provider_error'), 'Needs you');
+
+  const runners = {
+    human: loop({ phase: 'paused', reason: 'human' }),
+    checkIn: loop({ phase: 'paused', reason: 'limit', limitKind: 'check_in' }),
+    cost: loop({ phase: 'paused', reason: 'limit', limitKind: 'cost' }),
+    running: loop({ phase: 'running' }),
+  };
+  const rows = scheduledLoops(runners, titles({ human: 'Human pause', checkIn: 'Check-in', cost: 'Cost cap', running: 'Running' }));
+  assert.deepEqual(rows.map((r) => [r.roomId, r.status, r.rank]), [
+    ['checkIn', 'Needs you', 3],
+    ['cost', 'Needs you', 3],
+    ['running', 'Running', 2],
+    ['human', 'Paused', 0],
+  ]);
+});

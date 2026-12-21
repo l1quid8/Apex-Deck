@@ -27,11 +27,25 @@ export function formatCadence(seconds: number | null | undefined): string {
 }
 
 /** The one word a loop's state gets in the rail. Finished loops return null. */
-export function loopStatus(phase: RunnerSnapshot["phase"] | undefined): ScheduledStatus | null {
+export function loopStatus(
+  phase: RunnerSnapshot["phase"] | undefined,
+  reason?: RunnerSnapshot["reason"],
+  limitKind?: RunnerSnapshot["limitKind"],
+): ScheduledStatus | null {
   if (phase === "waiting") return "Needs you";
+  if (phase === "paused") {
+    const hardLimit = limitKind === "cost" || limitKind === "invocations" || (reason === "limit" && limitKind == null);
+    const needsAttention = hardLimit
+      || limitKind === "check_in"
+      || reason === "blocked"
+      || reason === "stuck"
+      || reason === "provider_error"
+      || reason === "provider_usage"
+      || reason === "configuration";
+    return needsAttention ? "Needs you" : "Paused";
+  }
   if (phase === "running") return "Running";
   if (phase === "scheduled") return "Scheduled";
-  if (phase === "paused") return "Paused";
   return null;
 }
 
@@ -54,7 +68,7 @@ export function scheduledLoops(
   const out: ScheduledLoop[] = [];
   for (const [roomId, snapshot] of Object.entries(runners)) {
     if (!snapshot || snapshot.kind !== "loop" || snapshot.dismissed) continue;
-    const status = loopStatus(snapshot.phase);
+    const status = loopStatus(snapshot.phase, snapshot.reason, snapshot.limitKind);
     if (!status) continue;
     const paneTitle = titleOf(roomId)?.trim();
     if (!paneTitle) continue;
