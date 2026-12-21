@@ -24,6 +24,28 @@ impl Count {
     // Detection can refuse an unsupported condition but never authorizes
     // an operation. The requested count must survive the exact grammar.
     fn declared(masked: &str) -> bool {
+        let body = masked.trim().strip_suffix('.').unwrap_or(masked.trim());
+        let words = body.split_whitespace().collect::<Vec<_>>();
+        let words = words.strip_prefix(&["please"]).unwrap_or(&words);
+        // In a complete field command, the label belongs to the field.
+        // Every later read and the write still have to match that label.
+        let label = match words {
+            ["type", _, "into" | "in" | "on" | "inside", label @ ..] => Some(label),
+            ["replace", "the", label @ .., "with", "v1"] => Some(label),
+            _ => None,
+        };
+        if label.is_some_and(|label| {
+            super::Goal::named_box(&label.join(" "))
+                && label.iter().all(|w| w.chars().all(char::is_alphabetic)
+                    && !matches!(*w,"if" | "when" | "while" | "with" | "unless" | "then" | "and"))
+        }) {
+            return false;
+        }
+        // A bare direct object is not a description of existing state.
+        // This is not a grant to open or close anything.
+        if matches!(words, ["open" | "close", n, "tabs" | "windows"] if number(n).is_some()) {
+            return false;
+        }
         condition_clauses(masked).any(|clause| {
             let quantity = |w: &str| {
                 matches!(w, "one" | "zero") || number(w).is_some() || w.chars().all(|c| c.is_numeric())
@@ -36,12 +58,10 @@ impl Count {
                 let condition = prefix.iter().any(|w| {
                     matches!(*w, "with" | "if" | "when" | "while" | "unless" | "exactly" | "after" | "before")
                 });
-                // Distinguish a stated size from an operand, such as a
-                // field name or a request to create a number of tabs.
-                let counted = prefix.iter().any(|w| quantity(w));
-                condition && (counted || matches!(*word, "windows" | "tabs"))
-                    || counted && (prefix.first().is_some_and(|w| quantity(w) || *w == "in")
-                        || clause[i + 1..].contains(&"open"))
+                // Count declarations can use an unknown introductory
+                // phrase. Their meaning must never depend on its wording.
+                prefix.iter().any(|w| quantity(w))
+                    || condition && matches!(*word, "windows" | "tabs")
             })
         })
     }
@@ -80,6 +100,8 @@ mod tests {
     fn inventory_count_keeps_ordinary_titles_and_quoted_data_opaque() {
         for text in [
             "Type “Done” into the Two Windows field.",
+            "Type “Done” into the Two Tabs Open field.",
+            "Replace the Two Windows field with “Done”.",
             "Open 2 tabs.",
             "Open a new tab with the search results.",
             "Switch to the tab titled “Two windows open”.",
@@ -93,8 +115,10 @@ mod tests {
 
     #[test]
     fn inventory_count_never_treats_a_named_field_as_a_window_condition() {
-        let g = super::super::Goal::parse("Type “Done” into the Two Windows field.").unwrap();
-        assert!(g.field.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("two windows field")));
-        assert_eq!(g.handles["v1"], "Done");
+        for label in ["Two Windows field", "Three Tabs field", "Two Tabs Open field"] {
+            let g = super::super::Goal::parse(&format!("Type “Done” into the {label}.")).unwrap();
+            assert!(g.field.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(label)));
+            assert_eq!(g.handles["v1"], "Done");
+        }
     }
 }
