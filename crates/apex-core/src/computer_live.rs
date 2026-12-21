@@ -112,6 +112,11 @@ pub enum Verb {
     TypeTextAt { at: [u32; 2], value: String },
     /// A key or shortcut such as `return` or `cmd+t`; always passes `is_key_combo`.
     PressKey { keys: String },
+    /// Planned tasks only (`decode_planned`): typing words copied out of the person's own request. Never sent to
+    /// the helper as it is: the host proves the words are the person's and turns it into one of the verbs above.
+    TypeWords { target: Option<String>, words: String, replace: bool },
+    /// Planned tasks only: bring forward an app the person named. The host opens it, never the helper's act path.
+    OpenApp { name: String },
     Wait { predicate: WaitPredicate, target: Option<String>, seconds: u8 },
     Ask { reason: AskReason, candidates: Vec<String> },
     Finish { refs: Vec<String> },
@@ -214,6 +219,16 @@ impl<'de> Deserialize<'de> for Strict {
 
 /// Decode exactly one proposal. Any deviation is a typed error; nothing is repaired.
 pub fn decode_proposal(bytes: &[u8]) -> Result<Proposal, ProposalError> {
+    decode(bytes, false)
+}
+
+/// `decode_proposal` for a planned task: the same strict grammar, plus `open_app` and typing `words` (a span of the
+/// person's own request) in place of a value handle.
+pub fn decode_planned(bytes: &[u8]) -> Result<Proposal, ProposalError> {
+    decode(bytes, true)
+}
+
+fn decode(bytes: &[u8], planned: bool) -> Result<Proposal, ProposalError> {
     use ProposalError as E;
     if bytes.len() > MAX_PROPOSAL_BYTES {
         return Err(E::TooLarge);
@@ -248,7 +263,7 @@ pub fn decode_proposal(bytes: &[u8]) -> Result<Proposal, ProposalError> {
         return Err(E::BadValue);
     }
     let Strict::Obj(fields) = tree else { return Err(E::BadValue) };
-    build(fields)
+    build(fields, planned)
 }
 
 type Fields = Vec<(String, Strict)>;
@@ -387,15 +402,35 @@ pub fn is_key_combo(s: &str) -> bool {
 /// Longest literal `type_text` may carry, in UTF-16 units.
 pub const TYPE_TEXT_MAX_UNITS: usize = 4000;
 
-fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
+/// Longest span of the person's request a planned step may type, and longest app name it may open, in characters.
+/// A request is at most 1,024 characters.
+pub const PLANNED_WORDS_MAX: usize = 1024;
+const APP_NAME_MAX: usize = 64;
+
+/// Plain words: not blank, no control characters, within `max` characters.
+fn plain_words(v: Strict, max: usize) -> Result<String, ProposalError> {
+    let s = text(v)?;
+    let plain = !s.trim().is_empty() && s.chars().count() <= max
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
+    if plain { Ok(s) } else { Err(ProposalError::BadValue) }
+}
+
+fn build(mut f: Fields, planned: bool) -> Result<Proposal, ProposalError> {
     use ProposalError as E;
     let verb_name = match need(&mut f, "verb")? {
         Strict::Str(s) => s,
         _ => return Err(E::BadValue),
     };
-    if !PROPOSAL_VERBS.contains(&verb_name.as_str()) {
+    if !PROPOSAL_VERBS.contains(&verb_name.as_str()) && !(planned && verb_name == "open_app") {
         return Err(E::UnknownVerb);
     }
+    // `words` stands in for `value`, never beside it.
+    let words = match take(&mut f, "words") {
+        None => None,
+        Some(_) if !planned || !matches!(verb_name.as_str(), "replace_field" | "type_text") => return Err(E::UnknownKey),
+        Some(_) if f.iter().any(|(k, _)| k == "value") => return Err(E::BadValue),
+        Some(v) => Some(plain_words(v, PLANNED_WORDS_MAX)?),
+    };
     let allowed: &[&str] = match verb_name.as_str() {
         "inspect" => &["view", "ref", "crop"],
         "point" => &["view", "ref", "at"],
@@ -404,6 +439,7 @@ fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
         "replace_field" => &["view", "ref", "value"],
         "type_text" => &["view", "ref", "at", "value"],
         "press_key" => &["view", "keys"],
+        "open_app" => &["view", "name"],
         "wait" => &["view", "predicate", "ref", "seconds"],
         "ask" => &["view", "reason", "candidates"],
         "finish" => &["view", "refs"],
@@ -443,6 +479,21 @@ fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
             match target {
                 Spot::Ref(target) => Verb::Scroll { target, direction, steps },
                 Spot::At(at) => Verb::ScrollAt { at, direction, steps },
+            }
+        }
+        "open_app" => Verb::OpenApp { name: plain_words(need(&mut f, "name")?, APP_NAME_MAX)? },
+        "replace_field" if words.is_some() => Verb::TypeWords {
+            target: Some(element_ref(need(&mut f, "ref")?)?),
+            words: words.unwrap_or_default(),
+            replace: true,
+        },
+        // Words go into a listed element or at the cursor, never at a bare pixel.
+        "type_text" if words.is_some() => {
+            if f.iter().any(|(k, _)| k == "at") { return Err(E::BadValue); }
+            Verb::TypeWords {
+                target: take(&mut f, "ref").map(element_ref).transpose()?,
+                words: words.unwrap_or_default(),
+                replace: false,
             }
         }
         "replace_field" => {
@@ -759,6 +810,35 @@ mod tests {
     const FIXTURE: &str = include_str!("../../../docs/apexdriver/fixtures/proposals.json");
 
     /// The Swift helper's decoder test reads its own copy of the file; the two must never drift.
+    #[test]
+    fn planned_words_and_open_app_exist_only_in_a_planned_task() {
+        let type_words = br#"{"verb":"type_text","view":4,"words":"jazz piano"}"#;
+        let open = br#"{"verb":"open_app","view":4,"name":"System Settings"}"#;
+        assert_eq!(decode_proposal(type_words), Err(ProposalError::UnknownKey));
+        assert_eq!(decode_proposal(open), Err(ProposalError::UnknownVerb));
+        assert_eq!(decode_planned(type_words).unwrap().verb,
+            Verb::TypeWords { target: None, words: "jazz piano".into(), replace: false });
+        assert_eq!(decode_planned(open).unwrap().verb, Verb::OpenApp { name: "System Settings".into() });
+        assert_eq!(decode_planned(br#"{"verb":"replace_field","view":4,"ref":"e2","words":"jazz"}"#).unwrap().verb,
+            Verb::TypeWords { target: Some("e2".into()), words: "jazz".into(), replace: true });
+        // Everything else keeps the strict grammar.
+        for (bad, why) in [
+            (r#"{"verb":"type_text","view":4,"words":"a","value":"v1"}"#, ProposalError::BadValue),
+            (r#"{"verb":"type_text","view":4,"words":"a\nb"}"#, ProposalError::BadValue),
+            (r#"{"verb":"type_text","view":4,"words":"  "}"#, ProposalError::BadValue),
+            (r#"{"verb":"type_text","view":4,"at":[3,4],"words":"a"}"#, ProposalError::BadValue),
+            (r#"{"verb":"replace_field","view":4,"words":"a"}"#, ProposalError::MissingKey),
+            (r#"{"verb":"click","view":4,"ref":"e1","words":"a"}"#, ProposalError::UnknownKey),
+            (r#"{"verb":"open_app","view":4}"#, ProposalError::MissingKey),
+            (r#"{"verb":"open_app","view":4,"name":"Notes","ref":"e1"}"#, ProposalError::UnknownKey),
+            (r#"{"verb":"run_shell","view":4}"#, ProposalError::UnknownVerb),
+        ] {
+            assert_eq!(decode_planned(bad.as_bytes()), Err(why), "{bad}");
+        }
+        assert_eq!(decode_planned(br#"{"verb":"click","view":21,"ref":"e12"}"#),
+            decode_proposal(br#"{"verb":"click","view":21,"ref":"e12"}"#));
+    }
+
     #[test]
     fn swift_fixture_copy_is_byte_identical() {
         const SWIFT: &str =

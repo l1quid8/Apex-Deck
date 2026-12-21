@@ -889,6 +889,8 @@ pub(super) struct Core {
     /// An act was sent and its receipt not yet settled: `Some(scroll)`. Set the moment it goes, so an act whose receipt
     /// never came (a takeover, Stop or timeout meanwhile) counts as unproven in the next generation (`fold_sent`).
     pub sent: Option<bool>,
+    /// The planned side of this goal (`decision::planned`). Kept across Continue; only a new goal replaces it.
+    pub plan: super::decision::Plan,
 }
 
 impl Core {
@@ -900,6 +902,26 @@ impl Core {
         }
         self.fold_sent();
         self.sent = Some(std::mem::take(&mut self.pending_scroll));
+        self.plan.spend();
+    }
+
+    /// Every act this session sent, settled or not.
+    pub(super) fn acts_sent(&self) -> u32 { self.effects.saturating_add(self.unresolved_effects) }
+
+    /// Passes a request no exact command can finish to the planned path. Never once this goal has sent anything the
+    /// Host didn't verify itself, so nothing is done twice.
+    pub(super) fn hand_over(&mut self, why: &str) -> bool {
+        let clean = self.submit == Submit::None && self.steps_done == 0 && !self.step_tried && !self.unproven && self.sent.is_none();
+        let sent = self.acts_sent();
+        if !clean || !self.plan.takes_over(why, sent) { return false }
+        self.goal = Some(self.plan.goal());
+        true
+    }
+
+    /// A Host-verified handoff of this goal finished: a later handover starts after it.
+    pub(super) fn plan_did(&mut self, what: String) {
+        let sent = self.acts_sent();
+        self.plan.did(what, sent);
     }
 
     /// An act sent with no receipt settled for it went in as far as anyone knows, unproven.
@@ -967,6 +989,7 @@ impl Core {
             blind_scroll: false,
             pending_scroll: false,
             sent: None,
+            plan: Default::default(),
         }
     }
 

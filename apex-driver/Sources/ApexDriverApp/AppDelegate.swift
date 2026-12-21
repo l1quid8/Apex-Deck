@@ -649,6 +649,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             controller.setCapability("autopilot", on: false)
         } else if confirm("Turn on Autopilot?",
                           "ApexDriver will click, scroll and fill fields in the app you are using without waiting for ⌘↵. " +
+                          "When it works out the steps itself, it still asks before anything that looks like sending, deleting or paying. " +
                           "Moving the mouse, typing, Esc or Stop takes control back at once.", button: "Turn on") {
             controller.setCapability("autopilot", on: true)
         }

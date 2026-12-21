@@ -315,6 +315,7 @@ async fn disabled_never_starts_helper_and_cutoff_drops_stalled_session_before_sa
 
 // ───────────────────────── session loop: fake app + fake helper ─────────────
 mod live {
+    mod planned;
     use super::*;
     use crate::apex_driver::decision::{
         BoxFut, Capabilities, Decider, Decision, DecisionConfig, DecisionError, DecisionRequest,
@@ -368,6 +369,27 @@ mod live {
                            {"ref":"e2","role":"AXTextField","label":"Note","enabled":true,"frame":[1,9,5,5],"value":null,"actions":[]}]})
     }
 
+    /// With `APEX_DRIVER_TEST_AUDIT=<file>`, one line per act the host sent: its fence, its target as last shown, and
+    /// the test. For reading what a handover does across every scenario here, not an assertion.
+    fn audit(method: &str, params: &serde_json::Value, result: &serde_json::Value) {
+        thread_local!(static SEEN: std::cell::RefCell<(serde_json::Value, bool)> = Default::default());
+        let Some(path) = std::env::var_os("APEX_DRIVER_TEST_AUDIT") else { return };
+        SEEN.with_borrow_mut(|(shown, auto)| match method {
+            "driver/observe" => *shown = result["elements"].clone(),
+            "driver/fence" => *auto = params["autopilot"] == true,
+            "driver/act" => {
+                let p = &params["proposal"];
+                let id = if p["ref"].is_null() { &p["at_ref"] } else { &p["ref"] };
+                let target = shown.as_array().and_then(|l| l.iter().find(|e| &e["ref"] == id)).cloned();
+                let line = json!({"test":std::thread::current().name(),"autopilot":*auto,"act":p,"value":params["value"],"target":target});
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+                file.write_all(format!("{line}\n").as_bytes()).unwrap();
+            }
+            _ => {}
+        });
+    }
+
     fn default_reply(method: &str, p: &serde_json::Value) -> Option<serde_json::Value> {
         Some(match method {
             "driver/target" if p["preserve_window"] == true =>
@@ -410,6 +432,7 @@ mod live {
                         let mut params = req["params"].clone();
                         params["__id"] = req["id"].clone();
                         if let Some(result) = reply(&method, &params) {
+                            audit(&method, &params, &result);
                             // `{"__error": "<code>"}` stands for the helper refusing with that code.
                             let answer = match result["__error"].as_str() {
                                 Some(code) => json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":code}}),
@@ -603,6 +626,9 @@ mod live {
             })),
             saved_agents: Arc::new(Vec::new),
             activity: crate::apex_driver::activity::Activity::off(),
+            // Exact commands are proved by themselves here. `tests/live/planned.rs` turns this on; the variable runs
+            // every exact test with planning on, to see what a handover changes.
+            general: std::env::var_os("APEX_DRIVER_TEST_GENERAL").is_some(),
         };
         prep(&mut preview);
         let core = preview.core.clone();

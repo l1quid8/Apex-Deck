@@ -23,7 +23,7 @@ enum ConsentCopy {
         }
         // Autopilot ("Act without asking") is the person's own switch; the sheet says what it really means.
         lines.append(!(decide && supervised) ? "It cannot click or type; it can only point."
-            : autopilot ? "Autopilot is on: it clicks and types without asking. Move the mouse or press Stop to end it."
+            : autopilot ? "Autopilot is on: it clicks and types without asking. When it works out the steps itself, it still asks before anything that looks like sending, deleting or paying. Move the mouse or press Stop to end it."
             : "It can click and type, but only after you press ⌘↵ for each action.")
         return lines.joined(separator: " ")
     }

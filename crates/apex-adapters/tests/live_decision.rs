@@ -39,7 +39,7 @@ fn request() -> DecisionRequest {
         "view": 3, "scene": 1, "app": "A", "window_title": "A", "image_size": [100, 100],
         "elements": [], "image": {"format":"jpeg","base64":"QUJD"}, "withheld": null
     })).unwrap();
-    DecisionRequest { goal: "do it".into(), intent_revision: 4, last_receipt: None, observation, allow_image: true }
+    DecisionRequest { goal: "do it".into(), intent_revision: 4, last_receipt: None, observation, allow_image: true, planned: None }
 }
 fn chat(args: &str) -> Vec<u8> {
     json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"type":"function","function":{"name":"propose","arguments":args}}]}}],
