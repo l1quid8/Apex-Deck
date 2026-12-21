@@ -7,6 +7,47 @@ import XCTest
 final class LivePlayerTests: XCTestCase {
   typealias Player = LivePlayer<Int>
   private let box = CGRect(x:10,y:50,width:80,height:40)
+  private func button(_ text: String, description: String? = nil, title: String? = nil,
+    value: String? = "", enabled: Bool? = true, role: String = "AXButton", subrole: String = "",
+    actions: [String] = ["AXPress"]) -> LivePlayerButton {
+    LivePlayerButton(exact:LiveExact(role:role,subrole:subrole,label:text,value:value,enabled:enabled,
+      title:title ?? text,description:description ?? text),actions:actions)
+  }
+
+  func testOnlyOwnHoverMayExpandTheExactSamePlayerShortcutOnce() {
+    for pause in [true,false] {
+      let name = pause ? "Pause" : "Play"
+      let small = name + " (q)", full = name + " keyboard shortcut q"
+      let original = button(small), changed = button(full)
+      let state: [String?] = ["AXButton",nil,full,full,"","1"]
+      XCTAssertEqual(changed.pressBaseline(state),state)
+      XCTAssertNil(original.pressBaseline(state))
+      XCTAssertNil(changed.pressBaseline(nil))
+      XCTAssertNil(changed.pressBaseline(Array(state.dropLast())))
+      for i in state.indices {
+        var next = state
+        next[i] = i == 1 ? "AXSecureTextField" : nil
+        XCTAssertNil(changed.pressBaseline(next))
+      }
+      XCTAssertTrue(original.holds(original,pause:pause,afterHover:false))
+      XCTAssertFalse(original.holds(changed,pause:pause,afterHover:false))
+      XCTAssertTrue(original.holds(changed,pause:pause,afterHover:true))
+      XCTAssertFalse(original.holds(changed,pause:!pause,afterHover:true))
+      XCTAssertFalse(changed.holds(original,pause:pause,afterHover:true))
+      XCTAssertFalse(changed.holds(original,pause:pause,afterHover:false))
+      for unexpected in [button(full,description:small),button(full,title:small),button(full,title:""),
+        button(full,value:"other"),button(full,value:nil),button(full,enabled:false),button(full,enabled:nil),
+        button(full,role:"AXLink"),button(full,subrole:"AXSecureTextField"),
+        button(full,actions:[]),button(full,actions:["AXPress","AXShowMenu"]),
+        button(name + " keyboard shortcut p"),button(full + " "),button(full.uppercased()),button(full + "\n"),
+        button(name + "  keyboard shortcut q"),button(name + " keyboard shortcut ɋ")] {
+        XCTAssertFalse(original.holds(unexpected,pause:pause,afterHover:true))
+      }
+      XCTAssertFalse(button(small,title:"").holds(changed,pause:pause,afterHover:true))
+      XCTAssertFalse(button(name + " (1)").holds(button(name + " keyboard shortcut 1"),pause:pause,afterHover:true))
+      XCTAssertFalse(button(name + " (Q)").holds(button(name + " keyboard shortcut Q"),pause:pause,afterHover:true))
+    }
+  }
   private func node(_ role: String, _ label: String, _ handle: Int) -> LiveNode<Int> {
     LiveNode(role:role,label:label,frame:box,actions:["AXPress"],handle:handle)
   }
@@ -36,14 +77,51 @@ final class LivePlayerTests: XCTestCase {
 
   func testSamePlayerAndTimeAreRequiredAcrossRefreshAndAfterPress() {
     func sample(time: Double = 10, end: Double = 60, epoch: UInt64 = 1, slider: Int = 2,
-      focus: Int = 8, path: [Int] = [3,4], revision: UInt32 = 1, shifted: Bool = false) -> Player {
+      focus: Int = 8, path: [Int] = [3,4], revision: UInt32 = 1, shifted: Bool = false,
+      control: LivePlayerButton? = nil) -> Player {
       let page = LiveWebProof.Page(URL(string:"https://example.org/video"),revision:revision)!
       return Player(window:5,frame:box,document:6,page:page,bounds:box,focus:focus,epoch:epoch,
-        button:1,buttonFrame:shifted ? box.offsetBy(dx:1,dy:0) : box,slider:slider,sliderFrame:box,
+        button:1,buttonFrame:shifted ? box.offsetBy(dx:1,dy:0) : box,control:control ?? button("Play (q)"),
+        slider:slider,sliderFrame:box,
         groups:path,playerFrame:box,playerName:[65],duration:end,position:time)
     }
     let initial = sample()
-    XCTAssertNotNil(initial.paused(since:10,open:{true},read:{initial},wait:{ _ in }))
+    let expanded = button("Play keyboard shortcut q")
+    for failure in ["none","static","noHint","large","fraction","rewind","seek","expiry","cancel",
+      "revert","newAction","newSlider","focus","shift","newEpoch"] {
+      var elapsed = 0.0, reads = 0
+      let landed = initial.paused(since:10,open:{ failure != "cancel" || elapsed < 0.4 },read:{
+        reads += 1
+        if failure == "expiry" { elapsed += 3 }
+        if failure == "noHint" { return sample(time:11) }
+        if failure == "large" { return sample(time:17,control:expanded) }
+        if failure == "fraction" { return sample(time:10.5,control:expanded) }
+        if failure == "rewind" { return sample(time:9,control:expanded) }
+        if failure == "static" { return sample(control:expanded) }
+        if reads >= 2 {
+          switch failure {
+          case "seek": return sample(time:12,control:expanded)
+          case "revert": return sample(time:11)
+          case "newAction": return sample(time:11,control:button("Play keyboard shortcut q",actions:["AXPress","AXOpen"]))
+          case "newSlider": return sample(time:11,slider:9,control:expanded)
+          case "focus": return sample(time:11,focus:1,control:expanded)
+          case "shift": return sample(time:11,shifted:true,control:expanded)
+          case "newEpoch": return sample(time:11,epoch:2,control:expanded)
+          default: break
+          }
+        }
+        return sample(time:11,control:expanded)
+      },now:{ elapsed },wait:{ elapsed += $0 })
+      XCTAssertEqual(landed != nil,["none","static"].contains(failure),failure)
+      if failure == "none" {
+        XCTAssertGreaterThanOrEqual(elapsed,1.1)
+        XCTAssertGreaterThanOrEqual(reads,3)
+        XCTAssertEqual(landed?.position,11)
+      }
+    }
+    var time = 0.0
+    XCTAssertNotNil(initial.paused(since:10,open:{true},read:{initial},now:{time},wait:{ time += $0 }))
+    XCTAssertGreaterThanOrEqual(time,1.1)
     XCTAssertNil(initial.paused(since:9,open:{true},read:{initial},wait:{ _ in }))
     for fault in ["control","advanced","closed","lost"] {
       var waiting = false
@@ -58,7 +136,8 @@ final class LivePlayerTests: XCTestCase {
       },wait:{ _ in waiting = true }),fault)
     }
     for pause in [true,false] {
-      for mode in ["ok","wrongMotion","lost","switched","cancelled","restart","end","changedFocus","stalledRead"] {
+      for mode in ["ok","wrongMotion","lost","switched","cancelled","restart","end","changedFocus","stalledRead",
+        "oneJump","renamed"] {
         var clock = 0.0, count = 0
         let ok = initial.confirmed(pause:pause,open:{ mode != "cancelled" || count < 2 },opposite:{
           count += 1
@@ -69,12 +148,30 @@ final class LivePlayerTests: XCTestCase {
           if mode == "switched" { return sample(time:pause ? 10 : 11,slider:4,focus:1) }
           if mode == "restart" { return sample(time:1,focus:1) }
           if mode == "end" { return sample(time:60,focus:1) }
+          if mode == "oneJump" { return sample(time:11,focus:1) }
+          if mode == "renamed" { return sample(time:pause ? 10 : Double(10+count),focus:1,control:button("Play (h)")) }
           let moving = pause == (mode == "wrongMotion")
-          return sample(time:moving && clock >= 0.4 ? 11 : 10,focus:1)
+          return sample(time:moving && clock >= 0.4 ? (clock >= 1.4 ? 12 : 11) : 10,focus:1)
         },now:{clock},wait:{ clock += $0 })
         XCTAssertEqual(ok,mode=="ok","\(pause) \(mode)")
         if ok { XCTAssertGreaterThanOrEqual(clock,pause ? 1.1 : 0.4) }
       }
+    }
+    for mode in ["advances","firstJumpOnly","withdrawn","differentKey","lost","rewind"] {
+      let hidden = sample(control:button("Pause (j)"))
+      var clock = 0.0, reads = 0
+      let result = hidden.waitForMotion(since:10,open:{true},read:{
+        reads += 1
+        if reads > 1 {
+          if mode == "lost" { return nil }
+          if mode == "withdrawn" { return sample(time:17,control:hidden.control) }
+          if mode == "differentKey" { return sample(time:17,control:button("Pause keyboard shortcut l")) }
+          if mode == "rewind" { return sample(time:14,control:button("Pause keyboard shortcut j")) }
+        }
+        return sample(time:mode == "advances" && clock >= 0.4 ? 17 : 16,control:button("Pause keyboard shortcut j"))
+      },now:{clock},wait:{ clock += $0 })
+      XCTAssertEqual(result != nil,mode == "advances",mode)
+      if mode == "advances" { XCTAssertEqual(result?.position,17) }
     }
     for fault in ["late","lost","changed","interrupted","static"] {
       var elapsed = 0.0, reads = 0

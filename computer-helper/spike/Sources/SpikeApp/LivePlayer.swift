@@ -2,6 +2,41 @@
 import AppKit
 import SpikeCore
 
+struct LivePlayerButton: Equatable {
+  let exact: LiveExact
+  let actions: [String]
+
+  /// Keep the optional subrole exactly as read for ActionCheck. The
+  /// projector represents its absence with an empty subrole.
+  func pressBaseline(_ raw: [String?]?) -> [String?]? {
+    guard let raw, raw.count == 6, exact.enabled == true, raw[5] == "1",
+      exact.role == "AXButton", raw[0] == exact.role, (raw[1] ?? "") == exact.subrole,
+      raw[2].map({Array($0.utf16)}) == exact.title,
+      raw[3].map({Array($0.utf16)}) == exact.description,
+      raw[4].map({Array($0.utf16)}) == exact.value else { return nil }
+    return raw
+  }
+
+  /// Only the first sample after the authorized pointer move may expand
+  /// the button's existing, single-letter shortcut hint. Pin that sample.
+  func holds(_ next: Self, pause: Bool, afterHover: Bool) -> Bool {
+    guard exact.role == "AXButton", exact.enabled == true, !Policy.protectedRole(exact.role,exact.subrole),
+      actions.contains("AXPress"), actions == next.actions else { return false }
+    if exact == next.exact { return true }
+    let current = next.exact
+    let verb = pause ? "Pause" : "Play"
+    let prefix = Array((verb + " (").utf16)
+    guard afterHover, current.role == exact.role, current.subrole == exact.subrole,
+      current.enabled == true, current.value == exact.value,
+      exact.title == exact.label, exact.description == exact.label,
+      current.title == current.label, current.description == current.label,
+      exact.label.count == prefix.count + 2, exact.label.starts(with:prefix), exact.label.last == 41
+    else { return false }
+    let key = exact.label[prefix.count]
+    return (97...122).contains(key) && current.label == Array((verb + " keyboard shortcut ").utf16) + [key]
+  }
+}
+
 /// A player observed through Accessibility. No images, addresses, timing
 /// values or handles from this proof leave the helper. Only the exact
 /// button is proposed. The seek bar supplies independent motion evidence.
@@ -15,6 +50,7 @@ struct LivePlayer<H: Equatable> {
   let epoch: UInt64
   let button: H
   let buttonFrame: CGRect
+  let control: LivePlayerButton
   let slider: H
   let sliderFrame: CGRect
   let groups: [H]
@@ -54,23 +90,38 @@ struct LivePlayer<H: Equatable> {
     window == next.window && frame == next.frame && epoch == next.epoch
       && document == next.document && page == next.page && bounds == next.bounds
       && (focus == next.focus || (afterPress && button == next.focus))
-      && button == next.button && buttonFrame == next.buttonFrame
+      && button == next.button && buttonFrame == next.buttonFrame && control.actions == next.control.actions
       && slider == next.slider && sliderFrame == next.sliderFrame
       && groups == next.groups && playerFrame == next.playerFrame && playerName == next.playerName
       && duration.isFinite && duration == next.duration && position > 0 && position < duration
       && (advance ? next.position > position : next.position >= position) && next.position < duration
   }
 
-  /// A Play button at a moving position can be buffering or belong to a
-  /// different item. Require the same paused position through the last read.
+  /// A hidden whole-second clock may finish one tick on the same hover
+  /// that expands its shortcut. That tick cannot prove playback. Establish
+  /// a fresh stationary baseline across a full tick before allowing Play.
   func paused(since start: Double, open: () -> Bool, read: () -> Self?,
+    now: () -> Double = { ProcessInfo.processInfo.systemUptime },
     wait: (Double) -> Void = { Thread.sleep(forTimeInterval:$0) }) -> Self? {
+    let deadline = now() + 2.2
     guard position == start, open(), let before = read(), matches(before,advance:false),
-      before.position == start, open() else { return nil }
-    wait(0.3)
-    guard open(), let after = read(), before.matches(after,advance:false),
-      after.position == start, open() else { return nil }
-    return after
+      control.holds(before.control,pause:false,afterHover:true), open(), now() < deadline else { return nil }
+    let tick = before.position != start
+    if tick {
+      guard control != before.control, start.rounded() == start, before.position - start == 1 else { return nil }
+    }
+    let stable = now()
+    for index in 1...18 {
+      guard open(), now() < deadline else { return nil }
+      wait(0.1)
+      guard open(), now() < deadline, let current = read(), before.matches(current,advance:false),
+        current.control == before.control, current.position == before.position, open(), now() < deadline
+      else { return nil }
+      if index >= 2 && now() - stable >= (before.position.rounded() == before.position ? 1.1 : 0.3) {
+        return current
+      }
+    }
+    return nil
   }
 
   /// Require the opposite control on the same player, plus actual progress
@@ -79,18 +130,23 @@ struct LivePlayer<H: Equatable> {
   func confirmed(pause: Bool, open: () -> Bool, opposite: () -> Self?,
     now: () -> Double = { ProcessInfo.processInfo.systemUptime },
     wait: (Double) -> Void = { Thread.sleep(forTimeInterval:$0) }) -> Bool {
-    let started = now(), deadline = started + 2.6
+    let started = now(), deadline = started + (pause ? 2.6 : 3.6)
     var previous: Self?
     var stable = started
-    for _ in 0..<20 {
+    var advances = 0
+    for _ in 0..<25 {
       guard open(), now() < deadline, let current = opposite(), open(), now() < deadline,
         matches(current,advance:false,afterPress:true),
         previous?.matches(current,advance:false) != false else { return false }
       if let previous {
+        guard previous.control == current.control else { return false }
         if pause {
           guard previous.position == current.position else { return false }
           if now() - stable >= 1.1 { return true }
-        } else if current.position > position { return true }
+        } else if current.position > previous.position {
+          advances += 1
+          if advances >= 2 && now() - stable >= 0.3 { return true }
+        }
       } else { stable = now() }
       previous = current
       wait(0.15)
@@ -104,10 +160,18 @@ struct LivePlayer<H: Equatable> {
     now: () -> Double = { ProcessInfo.processInfo.systemUptime },
     wait: (Double) -> Void = { Thread.sleep(forTimeInterval:$0) }) -> Self? {
     let deadline = now() + 1.4
+    var pin: LivePlayerButton?
+    var last = position
     for _ in 0..<30 {
       guard open(), now() < deadline, let current = read(),
-        matches(current,advance:false), open(), now() < deadline else { return nil }
-      if current.position > start { return current }
+        matches(current,advance:false), current.position >= last,
+        (pin ?? control).holds(current.control,pause:true,afterHover:pin == nil),
+        open(), now() < deadline else { return nil }
+      // Revealing hidden controls can flush a stale timestamp. Only a
+      // subsequent advance with that same control is evidence of motion.
+      if pin != nil, current.position > start, current.position > last { return current }
+      pin = current.control
+      last = current.position
       wait(0.05)
     }
     return nil
@@ -153,7 +217,10 @@ extension LivePlayer where H == AXUIElement {
       let position = number(kAXValueAttribute), position > 0, position < duration else { return nil }
     let groups = Array(buttons.prefix(joined)) + [common] + Array(sliders.prefix(other)) + [player]
     return (Self(window:window,frame:read.ax.frame,document:doc.area,page:doc.page,bounds:doc.bounds,
-      focus:focus,epoch:epoch,button:button.handle,buttonFrame:buttonFrame,slider:seek.handle,sliderFrame:sliderFrame,
+      focus:focus,epoch:epoch,button:button.handle,buttonFrame:buttonFrame,
+      control:LivePlayerButton(exact:LiveExact(role:button.role,subrole:button.subrole,label:button.label,
+        value:button.value,enabled:button.enabledRead,title:button.titleRead,description:button.descriptionRead),
+        actions:button.actions),slider:seek.handle,sliderFrame:sliderFrame,
       groups:groups,playerFrame:box,playerName:Array(name.utf16),duration:duration,position:position),button)
   }
 }

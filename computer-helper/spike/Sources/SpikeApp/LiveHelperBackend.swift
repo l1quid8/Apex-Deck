@@ -556,7 +556,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       let address = attr(scene.document,kAXURLAttribute) as? URL,
       address.absoluteString.utf8.elementsEqual(scene.page.address.utf8),
       same(hitElement(point,pid:owner),scene.button) else { return false }
-    let control = Self.liveRead(scene.button), state = latch.state()
+    let control = Self.liveRead(scene.button)
+    guard scene.control.actions == actions(scene.button), scene.control.actions.contains("AXPress"),
+      Self.exactHolds(scene.control.exact,control.exact),
+      let value = attr(scene.slider,kAXValueAttribute), CFGetTypeID(value) == CFNumberGetTypeID(),
+      let position = (value as? NSNumber)?.doubleValue, position.isFinite, position < scene.duration,
+      pause ? position >= scene.position : position == scene.position else { return false }
+    let state = latch.state()
     return control.readable && !control.secure && control.role == "AXButton" && control.exact.enabled == true
       && Player.pauseLabel(String(decoding:control.exact.label,as:UTF16.self)) == pause
       && state.0 == scene.epoch && !state.1 && state.2
@@ -580,7 +586,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard let capture, let (player,read) = readPlayer(t,exempt:exempt,pause:pause) else { return nil }
     if let from {
       guard let previous, previous.view == from, previous.pause == pause, previous.scene.matches(player,advance:false),
-        pause || player.position == previous.start
+        previous.scene.control == player.control, pause || player.position == previous.start
         else { throw Refusal("stale") }
     }
     var fresh = ViewTable<AXUIElement>()
@@ -603,7 +609,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Some players stop updating the accessible position while their controls
   /// are hidden. Hover is part of the already approved click. Never send a
   /// down event unless that exact player has advanced (Pause) or held the
-  /// original position with an unchanged Play control (Resume).
+  /// verified stationary position with a pinned Play control (Resume).
   private func checkPlayer(_ t: WindowTarget, view: UInt64, exempt: [CGRect], afterHover: Bool,
     open: () -> Bool = { true }) throws {
     guard let approved = nativePlayer else { return }
@@ -613,9 +619,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if !afterHover { next = read() }
     else if approved.pause { next = approved.scene.waitForMotion(since:approved.start,open:open,read:read) }
     else { next = approved.scene.paused(since:approved.start,open:open,read:read) }
-    guard let now = next, approved.scene.matches(now,advance:false), approved.pause || now.position == approved.start
+    guard let now = next, approved.scene.matches(now,advance:false),
+      approved.scene.control.holds(now.control,pause:approved.pause,afterHover:afterHover),
+      approved.pause || afterHover || now.position == approved.start
     else { throw Refusal("target_changed") }
-    nativePlayer = (view,now,approved.start,exempt,approved.pause)
+    nativePlayer = (view,now,approved.pause ? approved.start : now.position,exempt,approved.pause)
   }
 
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
@@ -1647,14 +1655,17 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // as it did, and for a screenshot pixel the pixels there still match (primitive review of c83f2a78: a swapped,
     // relabelled, disabled or nested button, or a protected field under a pixel, still got mouse-down).
     // The approved control (or a passive part of it) is what the pointer is over now.
+    var pressState: [String?]?
     func landed() throws {
       guard let entry else { throw LiveNotDelivered(code: "stale") }
       if let player = self.nativePlayer {
         guard case .click = act, entry.handle == player.scene.button,
           self.ownsPlayer(player.scene,window:t,exempt:player.exempt,pause:player.pause),
-          Self.exactHolds(entry.exact,Self.liveRead(entry.handle).exact),
-          same(self.hitElement(point,pid:pid),entry.handle)
+          Self.exactHolds(player.scene.control.exact,Self.liveRead(entry.handle).exact),
+          same(self.hitElement(point,pid:pid),entry.handle),
+          let baseline = player.scene.control.pressBaseline(Self.liveState(entry.handle))
         else { throw LiveNotDelivered(code:"target_changed") }
+        pressState = baseline
         return
       }
       if let proof {
@@ -1675,17 +1686,19 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // What the clicked control read as at mouse-down: the baseline its effect is judged from, never the state before
     // the pointer moved (primitive review of the ab9f59fb candidate: a hover that changed the label counted as the
     // click's effect).
-    var pressState: [String?]?
-    var playerAimed = false
+    var playerChecks = 0
     func aimClick() throws {
       guard let entry else { throw LiveNotDelivered(code: "stale") }
       if let player = self.nativePlayer {
+        guard delivery == .foreground, playerChecks < 2, entry.handle == player.scene.button,
+          Self.exactHolds(entry.exact,player.scene.control.exact)
+        else { throw LiveNotDelivered(code:"target_changed") }
         do {
-          try self.checkPlayer(t,view:view,exempt:player.exempt,afterHover:playerAimed,
+          try self.checkPlayer(t,view:view,exempt:player.exempt,afterHover:playerChecks == 1,
             open:{ (try? stillOpen()) != nil })
         }
         catch { throw LiveNotDelivered(code:"target_changed") }
-        playerAimed = true
+        playerChecks += 1
         try stillOpen()
       }
       try landed()
@@ -1694,7 +1707,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // that stopped reading, still got mouse-down).
       let live = Self.liveRead(entry.handle)
       guard live.readable, live.role == entry.role, !live.secure, !Policy.protectedRole(live.rawRole, live.subrole),
-        Self.exactHolds(entry.exact, live.exact)
+        Self.exactHolds(self.nativePlayer?.scene.control.exact ?? entry.exact, live.exact)
       else { throw LiveNotDelivered(code: "target_changed") }
       do {
         if act.at != nil { try self.pixelsStill(view: view, point: point) }
@@ -1702,7 +1715,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       } catch let e as LiveNotDelivered { throw e } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
       // The reads above are slow; another control can take the point meanwhile (primitive review of 0a262acf).
       try landed()
-      pressState = Self.liveState(entry.handle)
+      if self.nativePlayer == nil { pressState = Self.liveState(entry.handle) }
       guard pressState != nil else { throw LiveNotDelivered(code: "target_changed") }
     }
     // The scroller every wheel event must reach, fixed before the pointer moves (primitive review of c83f2a78: a
