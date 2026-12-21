@@ -69,8 +69,8 @@ async fn installed_version() -> Option<String> {
             return Some(version);
         }
     }
-    let home = std::env::var_os("HOME")?;
-    let mut entries = tokio::fs::read_dir(std::path::Path::new(&home).join(".local/share/claude/versions")).await.ok()?;
+    let home = crate::catalog::home_dir()?;
+    let mut entries = tokio::fs::read_dir(home.join(".local/share/claude/versions")).await.ok()?;
     let mut newest: Option<(Vec<u64>, String)> = None;
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -181,10 +181,7 @@ pub(crate) fn claim_outcome(body: &Value) -> Result<ResetOutcome, String> {
 /// The organization Claude Code is signed in to, from `.claude.json` in
 /// `CLAUDE_CONFIG_DIR` or the home folder.
 async fn organization() -> Option<String> {
-    let path = match std::env::var_os("CLAUDE_CONFIG_DIR") {
-        Some(dir) => std::path::PathBuf::from(dir).join(".claude.json"),
-        None => std::path::Path::new(&std::env::var_os("HOME")?).join(".claude.json"),
-    };
+    let path = crate::catalog::claude_config()?;
     let config: Value = serde_json::from_str(&tokio::fs::read_to_string(path).await.ok()?).ok()?;
     config["oauthAccount"]["organizationUuid"]
         .as_str()
@@ -275,7 +272,7 @@ async fn access_token() -> Option<String> {
     }
     if saved.is_none() {
         let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from)
-            .or_else(||std::env::var_os("HOME").map(|h|std::path::PathBuf::from(h).join(".claude")))?;
+            .or_else(|| crate::catalog::home_dir().map(|home| home.join(".claude")))?;
         let path = dir.join(".credentials.json");
         saved = tokio::fs::read_to_string(path).await.ok();
     }
@@ -340,6 +337,15 @@ mod tests {
         assert_eq!(plan.windows[0].used_percent, 6);
         assert_eq!(plan.windows[0].resets_at, Some(1_791_165_600));
         assert_eq!(plan.windows[1].resets_at, Some(1_791_396_000));
+    }
+
+    /// Needs a signed-in Claude Code: `cargo test -p apex-adapters live_ -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "asks Anthropic with this computer's Claude login"]
+    async fn live_account_models_are_listed() {
+        let models = account_models().await;
+        println!("{}", models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join("\n"));
+        assert!(!models.is_empty(), "no models came back for the signed-in account");
     }
 
     #[test]
