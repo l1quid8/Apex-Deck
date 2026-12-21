@@ -6,9 +6,15 @@ import SpikeCore
 /// identity, including distinctions Swift's normalized String equality loses.
 struct LiveTabTitle: Equatable {
   let units: [UInt16]
+  let opensLink: Bool
   init?(_ value: Any?) {
-    guard let object = value as? [String:Any], object.count == 1, let text = object["title"] as? String,
+    guard let object = value as? [String:Any], let text = object["title"] as? String,
       text.utf16.count <= 100, Self.valid(text) else { return nil }
+    if object.count == 1 { opensLink = false }
+    else {
+      guard object.count == 2, object["disposition"] as? String == "new_active" else { return nil }
+      opensLink = true
+    }
     units = Array(text.utf16)
   }
 
@@ -35,6 +41,7 @@ struct LiveTabStrip<Handle: Equatable> {
   let selected: Int
   private let titles: [[UInt16]]
   private let decorated: Bool
+  private let inventory: Bool
 
   // Some signed Chromium browsers append a live memory measurement to
   // *every* tab's accessible name. Strip it only as a complete group when
@@ -52,8 +59,10 @@ struct LiveTabStrip<Handle: Equatable> {
     return fields[0]
   }
 
-  init?(goal: LiveTabTitle, buttons: [Button], pageTitle: String, metrics: Bool) {
-    guard (2...64).contains(buttons.count), LiveTabTitle.valid(pageTitle),
+  /// A nil goal snapshots the selected tab. Such a snapshot cannot
+  /// authorize switching to a tab by title, or vice versa.
+  init?(goal: LiveTabTitle?, buttons: [Button], pageTitle: String, metrics: Bool) {
+    guard goal?.opensLink != true, ((goal == nil ? 1 : 2)...64).contains(buttons.count), LiveTabTitle.valid(pageTitle),
       buttons.indices.allSatisfy({ i in
         let box = buttons[i].frame
         let center = CGPoint(x:box.midX,y:box.midY)
@@ -72,20 +81,41 @@ struct LiveTabStrip<Handle: Equatable> {
       return Array(button.label.utf16)
     }
     guard titles.count == buttons.count, titles[selected].elementsEqual(pageTitle.utf16),
-      Set(titles).count == titles.count, let target = titles.firstIndex(of:goal.units)
-    else { return nil }
+      Set(titles).count == titles.count else { return nil }
+    if let goal {
+      guard let index = titles.firstIndex(of:goal.units) else { return nil }
+      target = index
+    } else { target = selected }
+    inventory = goal == nil
     self.buttons = buttons
     self.titles = titles
     self.decorated = decorated
-    self.target = target
     self.selected = selected
   }
 
   func matches(_ next: Self, afterPress: Bool) -> Bool {
-    guard selected != target, target == next.target, decorated == next.decorated,
+    guard !inventory, !next.inventory, selected != target, target == next.target, decorated == next.decorated,
       next.selected == (afterPress ? target : selected),
       titles == next.titles, buttons.count == next.buttons.count else { return false }
     return zip(buttons,next.buttons).allSatisfy { a,b in a.handle == b.handle && a.frame == b.frame }
+  }
+
+  func sameSource(_ next: Self) -> Bool {
+    inventory && next.inventory && selected == next.selected && decorated == next.decorated && titles == next.titles
+      && zip(buttons,next.buttons).allSatisfy { a,b in a.handle == b.handle && a.frame == b.frame }
+  }
+
+  /// Adding a tab reflows the strip. Remove exactly the newly selected
+  /// handle from the comparison, retaining every previous handle and title
+  /// in order. The destination document must also independently match.
+  func openedOne(_ next: Self) -> Bool {
+    guard inventory, next.inventory, decorated == next.decorated,
+      buttons.count + 1 == next.buttons.count,
+      !buttons.contains(where:{ $0.handle == next.buttons[next.selected].handle }) else { return false }
+    return buttons.indices.allSatisfy { original in
+      let index = original < next.selected ? original : original + 1
+      return buttons[original].handle == next.buttons[index].handle && titles[original] == next.titles[index]
+    }
   }
 }
 

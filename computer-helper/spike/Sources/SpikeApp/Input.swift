@@ -291,6 +291,35 @@ final class Input {
   }
 
   #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  /// Only the window-local mouse events carry the disposition. Never
+  /// hold a modifier, send a shortcut, move the pointer or post globally.
+  static func activeTabEvents(at point: CGPoint) throws -> (down: CGEvent,up: CGEvent) {
+    guard point.x.isFinite, point.y.isFinite, point != CGPoint(x:-1,y:-1),
+      let source = CGEventSource(stateID:.privateState),
+      let down = CGEvent(mouseEventSource:source,mouseType:.leftMouseDown,mouseCursorPosition:point,mouseButton:.left),
+      let up = CGEvent(mouseEventSource:source,mouseType:.leftMouseUp,mouseCursorPosition:point,mouseButton:.left)
+    else { throw Refusal("event_creation_failed") }
+    down.flags = [.maskCommand,.maskShift]
+    up.flags = down.flags
+    return (down,up)
+  }
+
+  func openActiveTab(at point: CGPoint, target: WindowTarget, id: String,
+    beforeDown: () throws -> Void) throws {
+    try validPoint(point,target)
+    try ax.verify(target)
+    try guardSelfApproval(point)
+    let pair = try Self.activeTabEvents(at:point)
+    let location = SkyLight.stampedWindowLocation(screen:point,windowOrigin:target.frame.origin)
+    try SkyLight.postWindowClick(target.app.processIdentifier,windowID:target.windowID,
+      location:location,down:pair.down,up:pair.up) {
+      guard target.app.isActive, Self.idlePointer(), pair.down.flags == [.maskCommand,.maskShift],
+        pair.up.flags == pair.down.flags else { throw Refusal("target_changed") }
+      try latch.check(id)
+      try beforeDown()
+    }
+  }
+
   func revealPlayer(at point: CGPoint, target: WindowTarget, id: String,
     beforePost: () throws -> Void) throws {
     try validPoint(point,target)
@@ -633,7 +662,7 @@ final class Input {
         let up = mouseEvent(.leftMouseUp, point, .left) else { throw Refusal("event_creation_failed") }
       guard point != CGPoint(x: -1, y: -1) else { throw Refusal("field_focus_changed") }
       let location = SkyLight.stampedWindowLocation(screen: point, windowOrigin: target.frame.origin)
-      try SkyLight.postFocusClick(owner, windowID: target.windowID, location: location, down: down, up: up) {
+      try SkyLight.postWindowClick(owner, windowID: target.windowID, location: location, down: down, up: up) {
         try check()
         try ax.verify(target)
         _ = try self.mode(for: target, foreground: false)

@@ -1546,6 +1546,64 @@ mod live {
     }
 
     #[tokio::test]
+    async fn opening_a_named_link_does_not_create_a_blank_tab_or_lose_the_link() {
+        for mode in ["ok","unsupported","changed","untrusted","extra","decline","uncertain","bare","invalid"] {
+            // A model may propose a blank tab before preserving the source
+            // link. It must never be asked to improvise this operation.
+            let d = decider(|n,r| Ok(if n==0 { press_key(view_of(r),"cmd+t") } else { finish(view_of(r)) }),false);
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/observe" && p["native_action"] == "tab" {
+                    if mode=="unsupported" { return Some(json!({})); }
+                    let mut v = json!({"native_kind":"tab","view":p["view"],"native_ref":"e4"});
+                    if p["view"]==2 && mode=="changed" { v["native_ref"] = json!("e5"); }
+                    if mode=="extra" { v["image"] = json!(true); }
+                    return Some(v);
+                }
+                let mut reply = default_reply(m,p)?;
+                if m=="driver/target" && mode!="untrusted" { reply["bundle_id"] = json!("com.brave.Browser"); }
+                if m=="driver/act" && mode!="bare" {
+                    reply["detail"] = json!("changed");
+                    if mode=="uncertain" { reply["status"] = json!("uncertain"); }
+                }
+                Some(reply)
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(mode!="decline",Ordering::SeqCst);
+            goal(&mut r.app,if mode=="invalid" {
+                "Open “Brief | Harbor” in a new tab and switch to it, then close the original."
+            } else { "Open “Brief | Harbor” in a new tab and switch to it." }).await;
+            if mode=="decline" {
+                let cue = r.app.until(|v| is_confirm(v) || v["phase"]=="ready").await.pop().unwrap();
+                assert!(is_confirm(&cue));
+                assert_eq!(cue["message"]["spans"][0]["text"],"Open “Brief | Harbor” in a new tab and switch to it?");
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":cue["action_id"],"approved":false}}));
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            assert_eq!(last_text(&done).contains("Opened the link in a new tab"),mode=="ok","{mode}: {}",last_text(&done));
+            r.app.send("continue",json!({})).await;
+            r.app.until(|v|v["phase"]=="ready").await;
+            assert_eq!(r.count("driver/act"),usize::from(matches!(mode,"ok"|"uncertain"|"bare")),"{mode}");
+            assert_eq!(r.count("driver/observe"),match mode {
+                "untrusted"|"invalid"=>0,"unsupported"|"extra"=>1,_=>2
+            },"{mode}");
+            assert_eq!(r.count("driver/navigate"),0);
+            let operation = json!({"title":"Brief | Harbor","disposition":"new_active"});
+            for (method,p) in r.log.lock().unwrap().iter() {
+                if method=="driver/observe" {
+                    assert_eq!(p["detail"],"ax");
+                    assert_eq!(p["tab"],operation);
+                    if p["view"]==2 { assert_eq!(p["native_from"],1); }
+                } else if method=="driver/act" {
+                    assert_eq!(p["proposal"],json!({"verb":"tab","view":2,"operation":operation}));
+                    assert_eq!(p.as_object().unwrap().len(),3);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_named_tab_has_two_local_proofs_and_one_outcome_without_a_model() {
         for mode in ["ok","untrusted","stale","extra","missing","uncertain","declined","duplicate"] {
             let d = decider(|_,r| Ok(finish(view_of(r))),false);

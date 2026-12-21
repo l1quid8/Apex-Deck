@@ -15,6 +15,7 @@ pub(super) enum Operation<'a> {
     Undo,
     Save,
     Tab(&'a str),
+    OpenLink(&'a str),
 }
 
 impl Operation<'_> {
@@ -28,6 +29,7 @@ impl Operation<'_> {
             Self::Undo => json!({"kind":"undo"}),
             Self::Save => json!({"kind":"save"}),
             Self::Tab(title) => json!({"title":title}),
+            Self::OpenLink(title) => json!({"title":title,"disposition":"new_active"}),
         }
     }
 
@@ -41,6 +43,7 @@ impl Operation<'_> {
             Self::Undo => "Ask the focused document to undo its last typing edit?".into(),
             Self::Save => "Save the focused document at its current location?".into(),
             Self::Tab(title) => format!("Switch to the existing tab “{title}”?"),
+            Self::OpenLink(title) => format!("Open “{title}” in a new tab and switch to it?"),
         }
     }
 }
@@ -62,6 +65,22 @@ fn ordinal(s: &str) -> Option<u32> {
     (format!("{n}{suffix}") == s).then_some(n)
 }
 
+/// Opening a named link with an explicit disposition is one operation.
+/// Losing the link by opening a blank tab first cannot satisfy it. A bare
+/// request for an empty tab retains its normal path.
+fn link_disposition(words: &[&str]) -> Result<bool, ()> {
+    let Some(rest) = words.strip_prefix(&["open"]) else { return Ok(false) };
+    if !rest.contains(&"new") || !rest.contains(&"tab") { return Ok(false); }
+    if matches!(rest, ["a","new","tab"] | ["new","tab"]) { return Ok(false); }
+    let rest = rest.strip_prefix(&["the","link"]).or_else(||rest.strip_prefix(&["link"])).unwrap_or(rest);
+    let tail = rest.strip_prefix(&["v1","in","a","new"]).ok_or(())?;
+    match tail {
+        ["active" | "foreground","tab"] => Ok(true),
+        ["tab","and","switch","to","it"] => Ok(true),
+        _ => Err(()),
+    }
+}
+
 /// No inference about content, app, focus or ranges here. A compound,
 /// conditional or malformed document request never falls back to free planning.
 pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
@@ -74,6 +93,13 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
                 && !s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '“' | '”' | '"'))
         }).ok_or(())
     };
+    if link_disposition(&words)? {
+        let title = literal("v1")?;
+        if title != title.trim() || goal.handles.len() != 1 || title.contains('…') || title.ends_with("...") {
+            return Err(());
+        }
+        return Ok(Some(Operation::OpenLink(title)));
+    }
     let op = match words.as_slice() {
         ["add" | "append" | "insert","v1","at","the","end","of",target] |
         ["append","v1","to",target] => {
@@ -236,7 +262,8 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     if !caps.decide || !caps.supervised || level != Level::Supervised {
         return run.end(gen,"warn","needs_supervised","This action needs supervised mode");
     }
-    let tab = matches!(op, Operation::Tab(_));
+    let opening = matches!(op, Operation::OpenLink(_));
+    let tab = opening || matches!(op, Operation::Tab(_));
     let kind = if tab { "tab" } else { "document" };
     if tab && !run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::super::navigation::browser_bundle) {
         return run.end(gen,"steer","tab_unavailable","I need a browser in front to switch tabs");
@@ -261,6 +288,9 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     if field.is_none() {
         if locating {
             return run.end(gen,"steer","document_unavailable","I couldn't identify one open document with that exact name");
+        }
+        if opening {
+            return run.end(gen,"steer","tab_unavailable","I couldn't confirm one visible link and its new-tab action");
         }
         if tab {
             return run.end(gen,"steer","tab_unavailable","I couldn't confirm one other tab with that exact title");
@@ -292,6 +322,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         Operation::Undo => "Requesting Undo",
         Operation::Save => "Requesting Save",
         Operation::Tab(..) => "Switching tabs",
+        Operation::OpenLink(..) => "Opening the link in a new tab",
         _ => "Editing the document",
     };
     let receipt = confirm_and_act(run,gen,view,Dispatch::Direct(&bound),doing,&op.question(),None,None,false,current,None).await?;
@@ -308,6 +339,13 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
             Some(())
         } else {
             run.end(gen,"warn","document_unverified","I couldn't verify the window switch, so I stopped before editing")
+        };
+    }
+    if opening {
+        return if confirmed {
+            run.end(gen,"status","tab_verified","Opened the link in a new tab and switched to it")
+        } else {
+            run.end(gen,"warn","tab_unverified","I couldn't verify the link in a new active tab, so I stopped")
         };
     }
     if tab {
@@ -334,6 +372,25 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_named_link_and_explicit_active_destination() {
+        for text in ["Open “Route 5” in a new tab and switch to it.",
+                     "Open the link \"Route 5\" in a new active tab",
+                     "Open link “Route 5” in a new foreground tab"] {
+            let goal = Goal::parse(text).unwrap();
+            assert!(matches!(parse(&goal),Ok(Some(Operation::OpenLink("Route 5")))),"{text}");
+        }
+        for text in ["Open a new tab","Open new tab","Open “Route 5”"] {
+            assert!(matches!(parse(&Goal::parse(text).unwrap()),Ok(None)),"{text}");
+        }
+        for text in ["Open “left” and “right” in a new active tab","Open that in a new active tab",
+                     "Open “left” in a new tab and close it", "Open “left” in a new tab and switch to it if available",
+                     "Open “left” in a new background tab", "Open “…” in a new active tab",
+                     "Open v1 in a new tab and switch to it", "Open “  left” in a new active tab"] {
+            assert!(Goal::parse(text).is_none_or(|g|parse(&g).is_err()),"{text}");
+        }
+    }
 
     #[test]
     fn parse_only_complete_single_operations() {

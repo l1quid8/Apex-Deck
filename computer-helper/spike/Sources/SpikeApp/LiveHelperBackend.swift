@@ -3174,10 +3174,24 @@ extension LiveHelperBackend {
     let focus: AXUIElement
     let idleField: LiveTabSource<AXUIElement>?
     let document: LiveWebView.Document
+    let link: LiveTabLink<AXUIElement>?
+    let stamp: LiveCapture.ReadStamp?
 
     func matches(_ next: Self, afterPress: Bool) -> Bool {
       guard title == next.title, epoch == next.epoch, browser == next.browser,
-        exempt == next.exempt, chrome.matches(next.chrome,afterPress:afterPress) else { return false }
+        exempt == next.exempt else { return false }
+      if title.opensLink {
+        guard stamp?.sameStream(as:next.stamp) == true else { return false }
+        if afterPress {
+          guard let link, next.link == nil, chrome.addedOne(next.chrome),
+            !CFEqual(document.area,next.document.area), next.document.page.revision > document.page.revision
+          else { return false }
+          return next.document.page.address.utf8.elementsEqual(link.address)
+        }
+        return link == next.link && chrome.sameInventory(next.chrome)
+          && same(focus,next.focus) && document.matches(next.document)
+      }
+      guard chrome.matches(next.chrome,afterPress:afterPress) else { return false }
       if afterPress {
         return document.page.revision < next.document.page.revision &&
           !document.page.address.utf8.elementsEqual(next.document.page.address.utf8)
@@ -3228,20 +3242,22 @@ extension LiveHelperBackend {
     let state = latch.state()
     let owner = t.app.processIdentifier
     var idleField: LiveTabSource<AXUIElement>?
+    let stamp = title.opensLink ? captureFrame : nil
+    let opening = title.opensLink
     guard !state.1, state.2, t.app.isActive, !t.app.isTerminated, let launch = t.launch,
       t.app.launchDate == launch, ax.browser(t.app), rect(t.window) == t.frame,
       windowNumber(t.window) == t.windowID, string(t.window,kAXSubroleAttribute) == "AXStandardWindow",
       let windowTitle = string(t.window,kAXTitleAttribute), afterPress || windowTitle.utf16.elementsEqual(t.title.utf16),
       let focus = focusedElement(t), pid(focus) == owner, belongs(focus,to:t.window),
-      let document = pageInfo(t).1,
+      let document = pageInfo(t,strictSurface:opening).1,
       let chrome = ax.withDeadline(0.35,{
-        LiveTabChrome.read(goal:title,owner:owner,window:t.window,area:document.area,
+        LiveTabChrome.read(goal:opening ? nil : title,owner:owner,window:t.window,area:document.area,
           metrics:browser == "Brave")
       }),
-      afterPress || chrome.strip.target != chrome.strip.selected,
+      opening || afterPress || chrome.strip.target != chrome.strip.selected,
       ax.withDeadline(0.25,{
         LiveTabReadback.bounded(deadline:Thread.current.threadDictionary["axDeadline"] as? Double) {
-          if !afterPress, string(focus,kAXRoleAttribute) == "AXComboBox" {
+          if !opening, !afterPress, string(focus,kAXRoleAttribute) == "AXComboBox" {
             idleField = LiveTabSource.read(focus,owner:owner,document:document)
             return idleField != nil
           }
@@ -3249,12 +3265,23 @@ extension LiveHelperBackend {
         }
       }),
       !exempt.contains(where:{ $0.intersects(chrome.button.frame) }),
-      let fresh = pageInfo(t).1, document.matches(fresh), same(focusedElement(t),focus)
+      let fresh = pageInfo(t,strictSurface:opening).1, document.matches(fresh), same(focusedElement(t),focus)
     else { return nil }
     let frame = chrome.button.frame
     guard LiveNativePointer.owns(CGPoint(x:frame.midX,y:frame.midY),in:t) else { return nil }
+    var link: LiveTabLink<AXUIElement>?
+    if opening {
+      if !afterPress {
+        guard let verified = tabLink(title,in:t,document:document,view:view,focus:focus,exempt:exempt)
+        else { return nil }
+        link = verified
+      }
+      guard stamp?.sameStream(as:captureFrame) == true, latch.state().0 == state.0,
+        same(focusedElement(t),focus), let current = pageInfo(t,strictSurface:true).1,
+        document.matches(current) else { return nil }
+    }
     return TabView(title:title,view:view,refreshed:refreshed,browser:browser,exempt:exempt,
-      epoch:state.0,chrome:chrome,focus:focus,idleField:idleField,document:document)
+      epoch:state.0,chrome:chrome,focus:focus,idleField:idleField,document:document,link:link,stamp:stamp)
   }
 
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? {
@@ -3287,11 +3314,112 @@ extension LiveHelperBackend {
     #endif
   }
 
+  private func tabLink(_ title: LiveTabTitle, in t: WindowTarget, document: LiveWebView.Document,
+    view: UInt64, focus: AXUIElement, exempt: [CGRect]) -> LiveTabLink<AXUIElement>? {
+    let read = projector.read(window:t.window,windowID:t.windowID,frame:t.frame,checkImage:true,requireWebArea:true)
+    guard read.imageSafe, read.ax.frame == t.frame, read.ax.childSurfaces == 0,
+      read.nodes.count < LiveObservationBuilder.maxElements else { return nil }
+    let web = LiveWebView(view:view,document:document,nodes:read.nodes,responder:focus)
+    guard let link = LiveTabLink(title,origin:document.page,bounds:document.bounds,nodes:read.nodes,
+      proof:{ web.links[$0] },safe:{ node in
+        pid(node) == t.app.processIdentifier && self.belongs(node,to:t.window) && !self.protectedElement(node)
+          && LiveWebView.topDocument(node,is:document.area)
+      }), !exempt.contains(where:{ $0.intersects(link.frame) }) else { return nil }
+    do {
+      try Self.confirmLink(read:{ self.linkHit(link.handle,at:link.point,in:t) },
+        settle:{ Thread.sleep(forTimeInterval:0.055) },validate:{
+          guard LiveNativePointer.owns(link.point,in:t), self.linkHolds(link,document:document,in:t)
+          else { throw Refusal("target_changed") }
+        })
+      return link
+    } catch { return nil }
+  }
+
+  private func linkHolds(_ link: LiveTabLink<AXUIElement>, document: LiveWebView.Document,
+    in t: WindowTarget) -> Bool {
+    let node = link.handle
+    guard pid(node) == t.app.processIdentifier, belongs(node,to:t.window),
+      rect(node) == link.frame, LiveWebView.topDocument(node,is:document.area),
+      attr(document.area,"AXLoaded") as? Bool == true,
+      LiveWebView.address(document.area)?.absoluteString.utf8.elementsEqual(document.page.address.utf8) == true,
+      actions(node) == link.actions else { return false }
+    let current = Self.liveRead(node)
+    return current.readable && !current.secure && current.role == "AXLink"
+      && Self.exactHolds(link.exact,current.exact)
+      && LiveWebView.address(node)?.absoluteString.utf8.elementsEqual(link.address) == true
+      && linkHit(node,at:link.point,in:t) == .exact
+  }
+
+  private func openLink(_ approved: TabView, in t: WindowTarget, id: String,
+    checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    guard approved.title.opensLink, let link = approved.link, let stamp = approved.stamp,
+      approved.idleField == nil, let launch = t.launch else { throw LiveNotDelivered(code:"target_changed") }
+    let owner = t.app.processIdentifier
+    var sent = false
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    func open() throws {
+      try checkDelivery(sent)
+      try self.latch.check(id,epoch:approved.epoch)
+      guard stamp.sameStream(as:self.captureFrame) else { throw Refusal("stale") }
+    }
+    func front() -> Bool {
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == owner && t.app.isActive
+        && !t.app.isTerminated && t.app.launchDate == launch
+    }
+    func gate() throws {
+      try Self.lastCheck(.foreground,stillOpen:open,targetInFront:front)
+      guard windowNumber(t.window) == t.windowID, rect(t.window) == t.frame,
+        same(element(AXUIElementCreateApplication(owner),kAXFocusedWindowAttribute),t.window)
+      else { throw Refusal("target_changed") }
+      try open()
+    }
+    func read(_ after: Bool) -> TabView? {
+      tabView(approved.title,view:approved.view,refreshed:true,browser:approved.browser,in:t,
+        exempt:approved.exempt,afterPress:after)
+    }
+    do {
+      try gate()
+      guard BrowserNavigation.verifiedBrowser(t.app) == approved.browser, Input.idlePointer()
+      else { throw Refusal("target_changed") }
+      let input = Input(ax:ax,latch:latch,fullAccess:false)
+      try input.openActiveTab(at:link.point,target:t,id:id) {
+        try gate()
+        guard let fresh = read(false), approved.matches(fresh,afterPress:false),
+          let chrome = ax.withDeadline(0.35,{
+            LiveTabChrome.read(goal:nil,owner:owner,window:t.window,area:approved.document.area,
+              metrics:approved.browser == "Brave")
+          }), approved.chrome.sameInventory(chrome),
+          let permit = LiveNativePointer.permit(link.point,in:t) else { throw Refusal("target_changed") }
+        try gate()
+        guard Input.idlePointer(), same(focusedElement(t),approved.focus),
+          self.tabFocus(approved.focus,owner:owner,document:approved.document,chrome:chrome,afterPress:false),
+          self.linkHolds(link,document:approved.document,in:t) else { throw Refusal("target_changed") }
+        try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:open,front:front)
+        sent = true
+      }
+      guard sent else { throw Refusal("target_changed") }
+      let verified = try LiveOpenedTab.confirm(check:gate,read:{ () -> LiveOpenedTab.Sample<TabView> in
+        guard let next = read(true) else { return .pending }
+        if approved.matches(next,afterPress:true) { return .loaded(next) }
+        if approved.document.matches(next.document), approved.chrome.sameInventory(next.chrome) {
+          return .pending
+        }
+        return .conflict
+      },same:{ $0.matches($1,afterPress:false) })
+      try gate()
+      return verified ? true : nil
+    } catch { throw Self.settled(error,sent:sent,acting:false) }
+  }
+
   private func switchTab(_ title: LiveTabTitle, view: UInt64, id: String,
     checkDelivery: (Bool) throws -> Void) throws -> Bool? {
     guard let t = target, let approved = nativeTab, approved.view == view,
       approved.title == title, approved.refreshed else { throw LiveNotDelivered(code:"target_changed") }
     nativeTab = nil
+    if title.opensLink {
+      return try openLink(approved,in:t,id:id,checkDelivery:checkDelivery)
+    }
     let attempt = LiveDocumentAttempt()
     latch.beginAction(id)
     defer { latch.endAction(id) }

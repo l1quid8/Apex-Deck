@@ -272,9 +272,9 @@ enum SkyLight {
     try hold()
   }
 
-  /// One window-local click for a hit-tested text field. No move, off-screen
+  /// One window-local click for a hit-tested control. No move, off-screen
   /// primer, global input or fallback when routing symbols are unavailable.
-  static func postFocusClick(_ pid: pid_t, windowID: CGWindowID, location: CGPoint,
+  static func postWindowClick(_ pid: pid_t, windowID: CGWindowID, location: CGPoint,
     down: CGEvent, up: CGEvent, check: () throws -> Void) throws {
     guard let post = symbols.postToPid, symbols.setWindowLoc != nil, symbols.setIntField != nil,
       windowID != 0 else { throw Refusal("background_click_unavailable") }

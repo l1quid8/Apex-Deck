@@ -83,6 +83,55 @@ final class LiveTabTests: XCTestCase {
     XCTAssertNil(strip([decorated[0],"Review - Memory usage - -1 MB"]))
     XCTAssertNil(strip(decorated,title:decorated[1]))
   }
+  func testForegroundLinkCannotBeAnExistingTabOrArbitraryAddress() throws {
+    let title = "Northern route"
+    let link = try XCTUnwrap(LiveTabTitle(["title":title,"disposition":"new_active"]))
+    let existing = try XCTUnwrap(LiveTabTitle(["title":title]))
+    XCTAssertNotEqual(link,existing)
+    XCTAssertTrue(link.opensLink)
+    XCTAssertFalse(existing.opensLink)
+    XCTAssertEqual(link.units,Array(title.utf16))
+    for wrong in ["existing","background","new","NEW_ACTIVE","","new_active "] {
+      XCTAssertNil(LiveTabTitle(["title":title,"disposition":wrong]))
+    }
+    XCTAssertNil(LiveTabTitle(["title":title,"disposition":true]))
+    for extra in ["address","url","index","keys","verb","text","ref","target"] {
+      XCTAssertNil(LiveTabTitle(["title":title,"disposition":"new_active",extra:"x"]))
+    }
+    let tabs = try XCTUnwrap(strip(["Start",title],title:title))
+    XCTAssertNil(Tabs(goal:link,buttons:tabs.buttons,pageTitle:"Start",metrics:false))
+  }
+
+  func testForegroundLinkRequiresOneNewSelectedHandleAndEveryOriginalTab() throws {
+    func inventory(_ rows:[(Int,String)], _ selected:Int, width:Int=100) throws -> Tabs {
+      let buttons = rows.enumerated().map { i,row in
+        Tabs.Button(handle:row.0,label:row.1,selected:i==selected,
+          frame:CGRect(x:i*width,y:28,width:width,height:26))
+      }
+      return try XCTUnwrap(Tabs(goal:nil,buttons:buttons,pageTitle:rows[selected].1,metrics:false))
+    }
+    let left = (1,"Start"), right = (2,"Reference"), added = (3,"New site")
+    let before = try inventory([left,right],0)
+    let correct = try inventory([left,added,right],1,width:85)
+    XCTAssertTrue(before.sameSource(before))
+    XCTAssertFalse(before.sameSource(correct))
+    XCTAssertFalse(before.sameSource(try inventory([left,right],1)))
+    XCTAssertFalse(before.sameSource(try inventory([left,right],0,width:99)))
+    XCTAssertFalse(before.sameSource(try inventory([left,(2,"Other")],0)))
+    XCTAssertTrue(before.openedOne(correct))
+    XCTAssertTrue(try inventory([left],0).openedOne(inventory([added,left],0)))
+    for candidate in [before,try inventory([left,added,right],0),try inventory([left,added,right],2),
+                      try inventory([left,added,right,(4,"Extra")],1),try inventory([right,added,left],1),
+                      try inventory([left,added,(2,"Replaced")],1),try inventory([(5,"Start"),added,right],1),
+                      try inventory([left,added],1),try inventory([left,(2,"Renamed")],1)] {
+      XCTAssertFalse(before.openedOne(candidate))
+    }
+    let named = try XCTUnwrap(strip(["Start","Reference"],title:"Reference"))
+    XCTAssertFalse(named.sameSource(before))
+    XCTAssertFalse(named.openedOne(correct))
+    XCTAssertFalse(before.openedOne(named))
+  }
+
   func testTabOperationHasNoDestinationAddressKeysOrFallback() {
     for bad in ["","   "," title","title ","title\n","title\u{2028}x","Review…","Review...","a\u{202e}b",String(repeating:"x",count:101)] {
       XCTAssertNil(LiveTabTitle(["title":bad]),bad)

@@ -14,6 +14,17 @@ struct LiveTabChrome {
   private let windows: LiveTabWindows<AXUIElement>
   var button: Strip.Button { strip.buttons[strip.target] }
 
+  func sameInventory(_ other: Self) -> Bool {
+    same(group,other.group) && frame == other.frame && metrics == other.metrics
+      && same(surface,other.surface) && windows.matches(other.windows,afterPress:false)
+      && strip.sameSource(other.strip)
+  }
+
+  func addedOne(_ other: Self) -> Bool {
+    same(group,other.group) && frame == other.frame && metrics == other.metrics
+      && windows.matches(other.windows,afterPress:true) && strip.openedOne(other.strip)
+  }
+
   func matches(_ candidate: Self, afterPress: Bool) -> Bool {
     CFEqual(group,candidate.group) && frame == candidate.frame && metrics == candidate.metrics
       && CFEqual(surface,candidate.surface)
@@ -77,7 +88,7 @@ struct LiveTabChrome {
     return .init(handle:tab,label:title,selected:selected,frame:frame)
   }
 
-  static func read(goal: LiveTabTitle, owner: pid_t, window: AXUIElement, area: AXUIElement, metrics: Bool) -> Self? {
+  static func read(goal: LiveTabTitle?, owner: pid_t, window: AXUIElement, area: AXUIElement, metrics: Bool) -> Self? {
     let root = AXUIElementCreateApplication(owner)
     guard same(element(root,kAXFocusedWindowAttribute),window),
       attr(window,kAXModalAttribute) as? Bool == false,
@@ -86,7 +97,7 @@ struct LiveTabChrome {
       let frame = rect(group), let bounds = rect(window), bounds.contains(frame),
       let page = rect(area), !frame.intersects(page),
       let windows = LiveTabWindows.capture(app:root,main:window,owner:owner,strip:frame,allowHelp:metrics),
-      let tabs = children(group), (2...64).contains(tabs.count) else { return nil }
+      let tabs = children(group), ((goal == nil ? 1 : 2)...64).contains(tabs.count) else { return nil }
     let buttons = tabs.compactMap { button($0,group:group,owner:owner,window:window,bounds:frame) }
     guard buttons.count == tabs.count,
       let strip = Strip(goal:goal,buttons:buttons,pageTitle:title,metrics:metrics),

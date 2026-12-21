@@ -1562,6 +1562,14 @@ final class LiveSessionTests: XCTestCase {
     checkDocumentAct(["title":"News"],other:["title":"Other"],kind:"tab")
   }
 
+  func testOpeningANewTabCannotUseASwitchApprovalForTheSameTitle() {
+    let link = ["title":"News","disposition":"new_active"]
+    let existing = ["title":"News"]
+    checkDocumentAct(link,other:existing,kind:"tab")
+    checkDocumentAct(existing,other:link,kind:"tab")
+    checkDocumentAct(link,other:["title":"Other","disposition":"new_active"],kind:"tab")
+  }
+
   private func checkDocumentAct(_ op: [String:String], other: [String:String], kind: String = "document") {
     for mode in ["ok","noField","changed","injected","other","noApproval","arm","stale","takeover","replay",
       "autopilot","revoked","wrongIntent","click","cross"] {
