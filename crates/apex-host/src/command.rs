@@ -64,15 +64,11 @@ pub enum Command {
         session: Value,
     },
     SettingsLoad {},
-    SettingsSave {
-        settings: Value,
-    },
-    SettingsCodeModeSet {
-        enabled: bool,
-    },
-    SettingsReplySuggestionsSet {
-        mode: crate::reply_suggestions::Mode,
-    },
+    SettingsSave { settings: Value },
+    SettingsCodeModeSet { enabled: bool },
+    SettingsReplySuggestionsSet { mode: crate::reply_suggestions::Mode },
+    /// The Emoji Telemetry & Simplification layer on this machine: off, minimal or full.
+    SettingsTelemetryLayerSet { mode: apex_core::telemetry_layer::TelemetryLayerMode },
     /// Agent copies on this machine: on or off, and 1 to 4 per agent per thread.
     SettingsAgentCopiesSet {
         enabled: bool,
@@ -1580,14 +1576,7 @@ impl Command {
             // Provenance
             ProvenanceExecute { .. } => Policy::OPEN,
             // Session
-            SessionLoad { .. }
-            | SessionSave { .. }
-            | SessionSaveLayout { .. }
-            | SettingsLoad { .. }
-            | SettingsSave { .. }
-            | SettingsCodeModeSet { .. }
-            | SettingsReplySuggestionsSet { .. }
-            | SettingsAgentCopiesSet { .. } => Policy::OPEN,
+            SessionLoad { .. } | SessionSave { .. } | SessionSaveLayout { .. } | SettingsLoad { .. } | SettingsSave { .. } | SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsTelemetryLayerSet { .. } | SettingsAgentCopiesSet { .. } => Policy::OPEN,
             // Agent
             AgentProfileList { .. }
             | AgentsDetect { .. }
@@ -2227,31 +2216,13 @@ impl Host {
             SettingsLoad {} => reply(self.settings_load()?),
             SettingsSave { settings } => reply(self.settings_save(settings)?),
             SettingsCodeModeSet { enabled } => reply(self.settings_code_mode_set(enabled)?),
-            SettingsReplySuggestionsSet { mode } => {
-                reply(self.settings_reply_suggestions_set(mode)?)
-            }
-            SettingsAgentCopiesSet {
-                enabled,
-                max_per_agent,
-            } => reply(self.settings_agent_copies_set(enabled, max_per_agent)?),
-            ArtifactsLoad {
-                room,
-                with_revision: true,
-            } => reply(self.artifacts_load_with_revision(room)?),
-            ArtifactsLoad {
-                room,
-                with_revision: false,
-            } => reply(self.artifacts_load(room)?),
-            ArtifactsSave {
-                room,
-                artifacts,
-                revision: Some(revision),
-            } => reply(self.artifacts_save_if(room, artifacts, revision)?),
-            ArtifactsSave {
-                room,
-                artifacts,
-                revision: None,
-            } => reply(self.artifacts_save(room, artifacts)?),
+            SettingsReplySuggestionsSet { mode } => reply(self.settings_reply_suggestions_set(mode)?),
+            SettingsTelemetryLayerSet { mode } => reply(self.settings_telemetry_layer_set(mode)?),
+            SettingsAgentCopiesSet { enabled, max_per_agent } => reply(self.settings_agent_copies_set(enabled, max_per_agent)?),
+            ArtifactsLoad { room, with_revision: true } => reply(self.artifacts_load_with_revision(room)?),
+            ArtifactsLoad { room, with_revision: false } => reply(self.artifacts_load(room)?),
+            ArtifactsSave { room, artifacts, revision: Some(revision) } => reply(self.artifacts_save_if(room, artifacts, revision)?),
+            ArtifactsSave { room, artifacts, revision: None } => reply(self.artifacts_save(room, artifacts)?),
             AnswersLoad { room } => reply(self.answers_load(room)?),
             RoomSteps { room, seq, ended } => reply(self.steps_load(room, seq, ended)?),
             AnswerSave {
@@ -4256,8 +4227,9 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 300);
+        assert_eq!(names.len(), 301);
         for name in [
+            "settings_telemetry_layer_set",
             "usage_snapshot",
             "usage_plan_reset",
             "finance_snapshot",

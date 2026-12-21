@@ -94,7 +94,7 @@ test("Windows x64 selects the Windows manifest and reports unsupported nowhere",
   }
 });
 test("the interpreter is python.exe on Windows and bin/python3 elsewhere", () => {
-  assert.equal(interpreterPath("C:\\voice\\1", "win32"), path.join("C:\\voice\\1", "python", "python.exe"));
+  assert.equal(interpreterPath("C:\\voice\\1", "win32"), path.win32.join("C:\\voice\\1", "python", "python.exe"));
   assert.equal(interpreterPath("/voice/1", "darwin"), "/voice/1/python/bin/python3");
 });
 test("extraction uses System32 tar.exe on Windows and /usr/bin/tar elsewhere", () => {
@@ -139,7 +139,7 @@ test("the Windows helper env is private, offline and keeps no system Python", ()
   assert.equal(env.HF_HUB_OFFLINE, "1");
   assert.equal(env.TRANSFORMERS_OFFLINE, "1");
   assert.equal(env.TOKENIZERS_PARALLELISM, "false");
-  assert.equal(env.HF_HOME, path.join("C:\\voice\\1", "cache"));
+  assert.equal(env.HF_HOME, path.win32.join("C:\\voice\\1", "cache"));
   assert.equal(env.RANDOM_THING, undefined);
   assert.deepEqual(env.PATH.split(";"), [
     "C:\\voice\\1\\python",
@@ -296,7 +296,7 @@ test("the Windows helper launch passes the CPU engine and a hidden console", asy
       return child;
     };
     await assert.rejects(m.launch(), /helper stopped/);
-    assert.equal(seen.program, path.join(root, "1", "python", "python.exe"));
+    assert.equal(seen.program, path.win32.join(root, "1", "python", "python.exe"));
     const engine = seen.args.indexOf("--engine");
     assert.equal(seen.args[engine + 1], "cpu");
     const parent = seen.args.indexOf("--parent-pid");
@@ -304,7 +304,7 @@ test("the Windows helper launch passes the CPU engine and a hidden console", asy
     assert.equal(seen.args[parent + 1], String(process.pid));
     assert.equal(seen.options.windowsHide, true);
     assert.equal(seen.options.env.PYTHONNOUSERSITE, "1");
-    assert.equal(seen.options.env.HOME, process.env.USERPROFILE);
+    assert.equal(seen.options.env.HOME, process.env.USERPROFILE ?? process.env.HOME);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

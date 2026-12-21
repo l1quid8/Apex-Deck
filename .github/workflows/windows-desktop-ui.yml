@@ -1,5 +1,5 @@
 # Manual diagnostic workflow for Windows desktop UI tests.
-# The blocking PR and main suite runs in daemon.yml (test-windows-ui).
+# The blocking PR and main suite runs in daemon.yml (test-windows-app shards).
 name: windows-desktop-ui
 
 on:

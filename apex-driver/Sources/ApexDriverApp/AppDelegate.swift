@@ -421,10 +421,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             item?.button?.image = icon
             item?.button?.toolTip = "ApexDriver · \(agent.name)"
         } else {
-            item?.button?.image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "ApexDriver")
+            item?.button?.image = Self.idleStatusIcon()
             item?.button?.toolTip = "ApexDriver"
         }
         #endif
+    }
+
+    static func idleStatusIcon(from bundle: Bundle = .main) -> NSImage? {
+        if let image = bundle.image(forResource: "ApexDriverTemplate") {
+            image.isTemplate = true
+            image.size = NSSize(width: 18, height: 18)
+            image.accessibilityDescription = "ApexDriver"
+            return image
+        }
+        return NSImage(systemSymbolName: "sparkle", accessibilityDescription: "ApexDriver")
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {

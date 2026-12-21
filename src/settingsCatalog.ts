@@ -95,6 +95,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'user-nickname', section: 'general', label: 'What agents should call you', keywords: ['nickname','name','profile','call','address'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'user-nickname' },
   { id: 'artifacts', section: 'general', label: 'New artifacts Open pane / Just notify', keywords: ['artifacts','files','pane','open','notify','new'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'artifacts' },
   { id: 'reply-suggestions', section: 'general', label: 'Suggestions after a reply', keywords: ['decision','card','next','steps','off','merge'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'reply-suggestions' },
+  { id: 'telemetry-layer', section: 'general', label: 'Emoji Telemetry & Simplification', keywords: ['emoji','telemetry','simplification','concise','persona','minimal','full','off'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'telemetry-layer' },
   { id: 'run-buttons', section: 'general', label: 'Run buttons on code blocks', keywords: ['run','code','blocks','shell'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'run-buttons' },
   // General no longer holds storage, remembered models, import or version: those
   // rows live on Data & storage and About, so the entries point at their real homes.

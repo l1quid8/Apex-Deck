@@ -581,6 +581,39 @@ fn full_access_asks_only_the_persons_decisions() {
 }
 
 #[test]
+fn telemetry_layer_follows_the_persona_once_and_off_changes_nothing() {
+    use apex_core::telemetry_layer::{TelemetryLayerMode, FULL_TELEMETRY_PROMPT, MINIMAL_TELEMETRY_PROMPT};
+
+    fn system_for(mode: Option<TelemetryLayerMode>, persona: &str) -> String {
+        block_on(async {
+            let mut config = ScriptedParticipant::new("bot", &["done"]).config().clone();
+            config.persona = persona.to_string();
+            let bot = Arc::new(ScriptedParticipant::from_config(config));
+            let runtime = ConcurrentRoom::new(Room::new(vec![bot.clone()], RoomOptions::default()));
+            let mut batch = runtime.begin_post("continue", None, &|_| {}).await.unwrap();
+            if let Some(mode) = mode { batch = batch.with_telemetry_layer(mode); }
+            runtime.run(batch, &|_| {}).await;
+            bot.requests()[0].system.clone()
+        })
+    }
+
+    // A persona just under 2,000 characters: the layer never counts against it.
+    let persona = format!("PERSONA-START {} PERSONA-END", "p".repeat(1995 - 26));
+    assert_eq!(persona.chars().count(), 1995);
+    let baseline = system_for(None, &persona);
+    assert_eq!(system_for(Some(TelemetryLayerMode::Off), &persona), baseline, "Off must be byte-for-byte unchanged");
+    assert!(!baseline.contains("APEX DECK NATIVE LAYER"));
+
+    for (mode, layer) in [(TelemetryLayerMode::Minimal, MINIMAL_TELEMETRY_PROMPT), (TelemetryLayerMode::Full, FULL_TELEMETRY_PROMPT)] {
+        let system = system_for(Some(mode), &persona);
+        assert_eq!(system.matches("[APEX DECK NATIVE LAYER").count(), 1, "{mode:?} must appear once");
+        let layer_at = system.find(layer).expect("verbatim layer");
+        assert!(system.find("PERSONA-END").unwrap() < layer_at, "{mode:?} must follow the persona");
+        assert!(system.contains(&persona), "the persona is kept whole");
+    }
+}
+
+#[test]
 fn answer_guidance_is_captured_when_a_batch_is_accepted() {
     block_on(async {
         let bot = Arc::new(ScriptedParticipant::new("bot", &["first", "second"]));
