@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -251,6 +251,7 @@ export type ClientMessageRecord = {
 };
 
 export type ClientMessageRequest = {
+  skills?: Array<string>;
   targets: Array<ParticipantId>;
   textSha256: string;
   voice: boolean;
@@ -554,6 +555,7 @@ export type HeldMessage = {
   id: string;
   interactiveAnswers?: boolean | null;
   keepDefault?: boolean;
+  skills?: Array<string>;
   text: string;
 };
 
@@ -565,6 +567,7 @@ export type HeldRequest = {
   interactiveAnswers?: boolean | null;
   keepDefault?: boolean;
   participant: ParticipantId;
+  skills?: Array<string>;
   textSha256: string;
 };
 
@@ -630,6 +633,8 @@ export type Message = {
    */
   at?: number | null;
   clientMessageId?: string | null;
+  /** Unavailable skill IDs dropped when sending a queued or stale draft. */
+  droppedSkills?: Array<string>;
   /** Display label for a reply merged after the chat moved to another host. */
   lateReplyFrom?: string | null;
   origin?: MessageOrigin | null;
@@ -639,6 +644,8 @@ export type Message = {
   /** Position in the transcript, starting at 0. */
   seq: number;
   servers?: Array<string>;
+  /** Bundled Deck skill IDs applied to this human message's turn only. */
+  skills?: Array<string>;
   speaker: Speaker;
   text: string;
 };
@@ -953,6 +960,8 @@ export type RunPlan = {
 
 export type RunnerActionPayload = {
   action: string;
+  /** Only read by `update_interval`: the new loop cadence in seconds. */
+  intervalSeconds?: number | null;
   limits?: RunnerLimits | null;
 };
 
@@ -978,6 +987,12 @@ export type RunnerCriteria = {
 
 export type RunnerKind = "goal" | "loop";
 
+/**
+ * Which guard stopped a run. `check_in` is soft: resume extends the window.
+ * `cost` and `invocations` are walls: the number has to change first.
+ */
+export type RunnerLimitKind = "check_in" | "cost" | "invocations";
+
 export type RunnerLimits = {
   lifetimeMs: number;
   maxCostMicros?: number | null;
@@ -993,6 +1008,8 @@ export type RunnerReason = "human" | "approval" | "question" | "blocked" | "stuc
 export type RunnerSnapshot = {
   accounted?: Array<string>;
   changedPaths?: Array<string>;
+  /** Automatic check-ins so far, so each thread line reads differently. */
+  checkInCount?: number;
   checkResults?: Array<RunnerCheckResult>;
   checker?: string | null;
   checkpoint?: RunnerCheckpoint | null;
@@ -1005,6 +1022,11 @@ export type RunnerSnapshot = {
   inFlight?: string | null;
   intervalSeconds?: number | null;
   kind: RunnerKind;
+  /**
+   * Which guard the pause was, so a soft check-in and a hard wall read
+   * differently. Cleared on resume.
+   */
+  limitKind?: RunnerLimitKind | null;
   limits: RunnerLimits;
   madeChange?: boolean;
   nextRunAt?: number | null;
@@ -1019,6 +1041,14 @@ export type RunnerSnapshot = {
   schemaVersion: number;
   startedAt: number;
   usage: RunnerUsage;
+  /**
+   * Start of the current check-in window. `usage` stays cumulative while this
+   * moves forward on every soft resume, so a long run keeps its totals and
+   * still gets a fresh window instead of re-pausing on the same numbers.
+   */
+  windowStartedAt?: number;
+  /** Turns or runs spent inside the current window. */
+  windowTurns?: number;
   workerIndex?: number;
   workers?: Array<string>;
 };
@@ -1164,6 +1194,8 @@ export type TaskRef = {
   source: string;
   taskId: string;
 };
+
+export type TelemetryLayerMode = "off" | "minimal" | "full";
 
 export type ThreadGitAction = {
   expected: State;
@@ -1458,6 +1490,11 @@ export type Command = {
     mode: Mode;
   };
   cmd: "settings_reply_suggestions_set";
+} | {
+  args: {
+    mode: TelemetryLayerMode;
+  };
+  cmd: "settings_telemetry_layer_set";
 } | {
   args: {
     enabled: boolean;
@@ -2847,6 +2884,7 @@ export type Command = {
     clientMessageId?: string | null;
     id: string;
     interactiveAnswers?: boolean | null;
+    skills?: Array<string>;
     text: string;
   };
   cmd: "room_post";
@@ -2906,6 +2944,7 @@ export type Command = {
     keepDefault?: boolean;
     maxBotHops?: number | null;
     respectParticipantHolds?: boolean;
+    skills?: Array<string>;
     targets: Array<ParticipantId>;
     text: string;
   };
@@ -2923,6 +2962,7 @@ export type Command = {
     keepDefault?: boolean;
     messageId: string;
     participant: ParticipantId;
+    skills?: Array<string>;
     text: string;
   };
   cmd: "room_hold_post";
@@ -3394,6 +3434,9 @@ export type Command = {
     id: string;
   };
   cmd: "room_runner_state";
+} | {
+  args: Record<string, never>;
+  cmd: "room_runners_list";
 } | {
   args: {
     request: number;
@@ -5135,6 +5178,7 @@ export interface Commands {
     keepDefault?: boolean;
     messageId: string;
     participant: ParticipantId;
+    skills?: Array<string>;
     text: string;
   };
   room_hold_remove: {
@@ -5173,6 +5217,7 @@ export interface Commands {
     clientMessageId?: string | null;
     id: string;
     interactiveAnswers?: boolean | null;
+    skills?: Array<string>;
     text: string;
   };
   room_post_to: {
@@ -5184,6 +5229,7 @@ export interface Commands {
     keepDefault?: boolean;
     maxBotHops?: number | null;
     respectParticipantHolds?: boolean;
+    skills?: Array<string>;
     targets: Array<ParticipantId>;
     text: string;
   };
@@ -5233,6 +5279,7 @@ export interface Commands {
   room_runner_state: {
     id: string;
   };
+  room_runners_list: Record<string, never>;
   room_set_options: {
     id: string;
     options: RoomOptions;
@@ -5331,6 +5378,9 @@ export interface Commands {
   };
   settings_save: {
     settings: unknown;
+  };
+  settings_telemetry_layer_set: {
+    mode: TelemetryLayerMode;
   };
   startup_folders: Record<string, never>;
   task_delegate: {

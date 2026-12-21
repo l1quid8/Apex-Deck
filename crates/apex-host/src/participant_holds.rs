@@ -64,11 +64,21 @@ impl Host {
         // provider call. Another writer may already have the runner gate while
         // waiting for that mutex. Signal their cancellation before either wait.
         let current = self.hold_handle(&id)?;
-        if !current.checkpoint.lock().unwrap().snapshot.participants.iter().any(|p| p.id == participant) {
+        if !current
+            .checkpoint
+            .lock()
+            .unwrap()
+            .snapshot
+            .participants
+            .iter()
+            .any(|p| p.id == participant)
+        {
             return Err("This participant is no longer in the thread".into());
         }
         if !current.runtime.busy() {
-            current.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            current
+                .stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let gate = self.runner_gate(&id);
         let _runner = gate.lock().await;
@@ -144,19 +154,27 @@ impl Host {
                 // A message that only asks for a new copy of this agent goes
                 // to the copy, not into the paused original's queue. One that
                 // also names the paused original can't run it past its hold.
-                let asks_copy = apex_core::agent_copies::requested_originals(&room, &message.text).contains(&participant);
-                let names_original = match apex_core::parse_mentions(&message.text, &room.configs()) {
+                let asks_copy = apex_core::agent_copies::requested_originals(&room, &message.text)
+                    .contains(&participant);
+                let names_original = match apex_core::parse_mentions(&message.text, &room.configs())
+                {
                     apex_core::MentionTarget::None => false,
                     apex_core::MentionTarget::Everyone => true,
                     apex_core::MentionTarget::Some(ids) => ids.contains(&participant),
                 };
-                let starts_copy = asks_copy && !names_original
-                    && apex_core::agent_copies::preview_targets(&room, &message.text) == [participant.clone()];
+                let starts_copy = asks_copy
+                    && !names_original
+                    && apex_core::agent_copies::preview_targets(&room, &message.text)
+                        == [participant.clone()];
                 let held = room.participant_holds().get(&participant).is_some();
                 if held && asks_copy && !starts_copy {
                     return Err("A selected agent is paused. Send to each agent separately.".into());
                 }
-                if let Some(hold) = room.participant_holds().get(&participant).filter(|_| !starts_copy) {
+                if let Some(hold) = room
+                    .participant_holds()
+                    .get(&participant)
+                    .filter(|_| !starts_copy)
+                {
                     let pause_id = hold.pause_id.clone();
                     room.enqueue_held_message(
                         &participant,
@@ -182,14 +200,39 @@ impl Host {
             // A retry repeats what was accepted: this agent, or the copy of it
             // the first send started. Anything else is a reused id, which
             // admission refuses.
-            let prior = handle.checkpoint.lock().unwrap().snapshot.client_messages
-                .get(&message.id).and_then(|record| record.request.as_ref().map(|request| request.targets.clone()));
-            let family = |t: &ParticipantId| t == &participant
-                || apex_core::agent_copies::original_in_copy_id(t.as_str()) == Some(participant.as_str());
-            (prior.filter(|ids| !ids.is_empty() && ids.iter().all(family)).unwrap_or_else(|| vec![participant.clone()]), Default::default())
+            let prior = handle
+                .checkpoint
+                .lock()
+                .unwrap()
+                .snapshot
+                .client_messages
+                .get(&message.id)
+                .and_then(|record| {
+                    record
+                        .request
+                        .as_ref()
+                        .map(|request| request.targets.clone())
+                });
+            let family = |t: &ParticipantId| {
+                t == &participant
+                    || apex_core::agent_copies::original_in_copy_id(t.as_str())
+                        == Some(participant.as_str())
+            };
+            (
+                prior
+                    .filter(|ids| !ids.is_empty() && ids.iter().all(family))
+                    .unwrap_or_else(|| vec![participant.clone()]),
+                Default::default(),
+            )
         } else {
             let (targets, copies) = self
-                .recipients_with_copies(&id, &handle, &message.text, Some(vec![participant.clone()]), false)
+                .recipients_with_copies(
+                    &id,
+                    &handle,
+                    &message.text,
+                    Some(vec![participant.clone()]),
+                    false,
+                )
                 .await?;
             (targets.unwrap_or_else(|| vec![participant.clone()]), copies)
         };
@@ -213,14 +256,23 @@ impl Host {
                 batch.with_answer_guidance(message.interactive_answers, capability),
             );
         }
-        let recipients = record.request.as_ref().map(|request| request.targets.clone()).unwrap_or_else(|| vec![participant]);
-        Ok(json!({"messageId": message.id, "state": record.state, "replySeqs": record.reply_seqs, "recipients": recipients}))
+        let recipients = record
+            .request
+            .as_ref()
+            .map(|request| request.targets.clone())
+            .unwrap_or_else(|| vec![participant]);
+        Ok(
+            json!({"messageId": message.id, "state": record.state, "replySeqs": record.reply_seqs, "recipients": recipients}),
+        )
     }
 
     fn yield_runner_to_work_post(&self, id: &str, handle: &RoomHandle) -> Result<(), String> {
-        if self.runner_service.lock().unwrap().yield_to_human(id)? {
+        let yielded = self.runner_service.lock().unwrap().yield_to_human(id)?;
+        if yielded.interrupted {
             handle.runtime.stop(None);
-            handle.approvals.reject_all();
+        }
+        if let Some(request) = &yielded.awaiting {
+            handle.approvals.withdraw(request);
         }
         self.runner_changed(id);
         Ok(())
@@ -394,19 +446,32 @@ impl Host {
                 let gate = self.runner_gate(id);
                 let _runner = gate.lock().await;
                 let Ok(handle) = self.handle(id) else { return };
-                let Ok(_checkout) = handle.lock_checkout().await else { return };
+                let Ok(_checkout) = handle.lock_checkout().await else {
+                    return;
+                };
                 let mut room = handle.room.lock().await;
                 match room.update_participant_holds(
-                    |holds| Ok(holds.stop_drain(participant, pause_id, new_pause_id()?, error.clone())),
+                    |holds| {
+                        Ok(holds.stop_drain(participant, pause_id, new_pause_id()?, error.clone()))
+                    },
                     &|snapshot| self.commit_hold_snapshot(id, &handle, snapshot),
                 ) {
-                    Ok(true) => { self.emit_hold_state(id, &handle); return; }
+                    Ok(true) => {
+                        self.emit_hold_state(id, &handle);
+                        return;
+                    }
                     Ok(false) => return,
                     Err(save_error) => save_error,
                 }
             };
             if !reported {
-                self.room_event(id, RoomEvent::Failed { id: ParticipantId::new("storage"), error: result });
+                self.room_event(
+                    id,
+                    RoomEvent::Failed {
+                        id: ParticipantId::new("storage"),
+                        error: result,
+                    },
+                );
                 reported = true;
             }
             tokio::time::sleep(delay).await;
@@ -427,6 +492,7 @@ mod tests {
             text: text.into(),
             interactive_answers: None,
             keep_default: false,
+            skills: vec![],
         }
     }
 
@@ -468,7 +534,9 @@ mod tests {
             let gate = host.runner_gate(&room_id);
             let other_writer = gate.lock().await;
             let compact = handle.room.lock().await;
-            handle.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+            handle
+                .stop
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             let stop_host = host.clone();
             let (thread, target) = (room_id.clone(), sam_id.clone());
             let stop = tokio::spawn(async move { stop_host.room_hold_pause(thread, target).await });
@@ -476,7 +544,9 @@ mod tests {
                 while !handle.stop.load(std::sync::atomic::Ordering::SeqCst) {
                     tokio::task::yield_now().await;
                 }
-            }).await.expect("Stop must cancel Compact even with another writer waiting");
+            })
+            .await
+            .expect("Stop must cancel Compact even with another writer waiting");
             drop(compact);
             drop(other_writer);
             let pause = stop.await.unwrap().unwrap();
@@ -487,7 +557,8 @@ mod tests {
                     "id": room_id, "text": "Compare notes", "targets": [sam_id, maya_id],
                     "respectParticipantHolds": true
                 }
-            })).unwrap();
+            }))
+            .unwrap();
             assert!(host.call(group_send).await.unwrap_err().contains("paused"));
             let first = message("mac-message", "Reply PINE");
             let second = message("mac-message-two", "Reply SECOND");
@@ -614,19 +685,29 @@ mod tests {
                 room.update_participant_holds(
                     |holds| Ok(holds.resume(&sam_id, interrupted_pause)),
                     &|snapshot| host.commit_hold_snapshot(&room_id, &handle, snapshot),
-                ).unwrap();
+                )
+                .unwrap();
             }
             host.store.fail_next_room_save();
-            tokio::time::timeout(Duration::from_secs(5), host.fail_held_drain(
-                &room_id, &sam_id, interrupted_pause, "Could not save the message".into()
-            )).await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                host.fail_held_drain(
+                    &room_id,
+                    &sam_id,
+                    interrupted_pause,
+                    "Could not save the message".into(),
+                ),
+            )
+            .await
+            .unwrap();
             let saved = handle.checkpoint.lock().unwrap();
             let recovered = saved.snapshot.participant_holds.get(&sam_id).unwrap();
             assert!(!recovered.draining);
             assert_ne!(recovered.pause_id, interrupted_pause);
             assert_eq!(recovered.queue[0].id, "held-new");
             assert_eq!(sam.requests().len(), 2);
-        });        runtime.block_on(host.wind_down(Duration::from_secs(2)));
+        });
+        runtime.block_on(host.wind_down(Duration::from_secs(2)));
         drop(host);
         std::fs::remove_dir_all(data).unwrap();
     }

@@ -95,6 +95,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'user-nickname', section: 'general', label: 'What agents should call you', keywords: ['nickname','name','profile','call','address'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'user-nickname' },
   { id: 'artifacts', section: 'general', label: 'New artifacts Open pane / Just notify', keywords: ['artifacts','files','pane','open','notify','new'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'artifacts' },
   { id: 'reply-suggestions', section: 'general', label: 'Suggestions after a reply', keywords: ['decision','card','next','steps','off','merge'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'reply-suggestions' },
+  { id: 'telemetry-layer', section: 'general', label: 'Emoji Telemetry & Simplification', keywords: ['emoji','telemetry','simplification','concise','persona','minimal','full','off'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'telemetry-layer' },
   { id: 'run-buttons', section: 'general', label: 'Run buttons on code blocks', keywords: ['run','code','blocks','shell'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'run-buttons' },
   // General no longer holds storage, remembered models, import or version: those
   // rows live on Data & storage and About, so the entries point at their real homes.
@@ -164,7 +165,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'extension-list', section: 'extensions', label: 'Installed extensions', keywords: ['extensions','mods','plugin','status','purpose','commands','capabilities','permissions'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-list' },
   { id: 'extension-manage', section: 'extensions', label: 'Manage extension & permissions', keywords: ['add','reload','reinstall','remove','enable','options','file','folder','picker'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-manage', advanced: true },
   { id: 'extension-mcp', section: 'extensions', label: 'MCP servers add or remove', keywords: ['mcp','server','add','remove','tools','claude','codex','url','command','http','sse','by hand','manual'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-mcp' },
-  { id: 'extension-skills', section: 'extensions', label: 'Skills add or remove', keywords: ['skill','skills','folder','add','remove','SKILL.md','claude','codex','by hand','manual'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'extension-mcp' },
+  { id: 'extension-skills', section: 'extensions', label: 'Deck skills library', keywords: ['skill','skills','library','instructions','prompts','tools','SKILL.md','design','engineering','quality'], scope: 'app', scopeLabel: SCOPE_LABEL.app, anchorId: 'extension-skills' },
 
   // Data & storage
   { id: 'storage-location', section: 'data', label: 'Saved work location', keywords: ['storage','saved','work','location','folder','data'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'storage-location' },

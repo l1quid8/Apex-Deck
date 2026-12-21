@@ -293,7 +293,7 @@ with tempfile.TemporaryDirectory() as directory:
  assert manual.exists() and failed.exists()
 `));
 
-test('staging unpacks a real package without running its scripts and leaves only the staged app', () => python(String.raw`
+test('staging unpacks a real package without running its scripts and leaves only the staged app', { skip: process.platform !== 'darwin' ? 'macOS-only: requires /usr/bin/pkgbuild' : false }, () => python(String.raw`
 with tempfile.TemporaryDirectory() as directory:
  base=pathlib.Path(directory);payload=base/'payload/Apex Deck.app/Contents';payload.mkdir(parents=True);(payload/'Info.plist').write_text('x');(payload/'link').symlink_to('Info.plist')
  scripts=base/'scripts';scripts.mkdir();marker=base/'ran'

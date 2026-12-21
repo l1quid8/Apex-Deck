@@ -1,0 +1,2 @@
+# Prompt text compiled into Rust string constants: CRLF would change the prompt bytes.
+crates/apex-core/src/telemetry_layer.rs text eol=lf

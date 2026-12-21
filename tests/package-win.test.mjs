@@ -268,18 +268,24 @@ test('the installer stops the old service before it copies files', () => {
 
 test('the Windows CI job checks the app, not just the service', () => {
   const daemon = read('.github/workflows/daemon.yml');
-  const job = daemon.slice(daemon.indexOf('  test-windows:'), daemon.indexOf('  build:'));
+  const unitJob = daemon.slice(daemon.indexOf('  test-app-unit:'), daemon.indexOf('  test-windows-app:'));
+  assert.match(unitJob, /runs-on: ubuntu-latest/);
+  assert.match(unitJob, /run: npm ci/);
+  assert.match(unitJob, /run: npx tsc --noEmit/);
+  assert.match(unitJob, /run: node scripts\/partition-app-tests\.mjs run --bucket linux-unit --concurrency 4/);
+
+  const job = daemon.slice(daemon.indexOf('  test-windows-app:'), daemon.indexOf('  build:'));
   assert.match(job, /run: npm ci/);
-  assert.match(job, /run: npx tsc --noEmit/);
-  // The app tests run as four shards, still two test files at a time in each.
-  assert.match(job, /run: node --experimental-strip-types --test --test-concurrency=2 --test-shard=\$\{\{ matrix\.shard \}\}\/4 tests\/\*\.test\.mjs/);
-  assert.match(job, /shard: \[1, 2, 3, 4\]/, 'every shard must run, or a quarter of the tests are skipped');
+  // Electron and Windows-native app tests run across three Windows shards, with
+  // Electron suites serialized per shard and apex-daemon built only on shard 1.
+  assert.match(job, /run: node scripts\/partition-app-tests\.mjs run --bucket windows-shard --shard \$\{\{ matrix\.shard \}\} --total-shards 3 --concurrency 1 --native-concurrency 2/);
+  assert.match(job, /shard: \[1, 2, 3\]/, 'every shard must run, or a third of the Windows app tests are skipped');
   assert.match(job, /actions\/setup-node@/, 'the Node checks need a known Node, not the runner default');
 
   // electron unzips itself on the first import, so two test files doing it at
   // once raced on electron.exe and the loser got `spawn EBUSY`.
   const fetchAt = job.indexOf("import('electron')");
-  const testAt = job.indexOf('run: node --experimental-strip-types');
+  const testAt = job.indexOf('node scripts/partition-app-tests.mjs run --bucket windows-shard');
   assert.ok(fetchAt > 0, 'the binary must be fetched in its own step');
   assert.ok(fetchAt < testAt, 'and before any test file can import electron');
 

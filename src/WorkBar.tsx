@@ -4,6 +4,8 @@ import { pickerMatches, type PickerRow, type WorkRow } from "./destinations.ts";
 import { fileKind, findFiles, type RecentFile } from "./recentFiles.ts";
 import { Glyph, ProjectFolder } from "./SidebarIcons";
 import { LOCAL_HOST_NAME } from "./hostFacts.ts";
+import { deckSkillCategory, MAX_MESSAGE_SKILLS, searchDeckSkills } from "./deckSkills";
+import "./deck-skills.css";
 
 // Codex's Work bar, on top of the message box: the project, Files, Tools,
 // and at the far right where the thread runs. A thread that hasn't started
@@ -68,7 +70,7 @@ function Searchable<T>({ label, placeholder, items, keyOf, matches, row, onPick,
   </>;
 }
 
-export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLastChecked, toolsError, refreshingTools, onRefreshTools, canCopyFolder, onAttach, onCopyFolder, onTool }: {
+export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLastChecked, toolsError, refreshingTools, onRefreshTools, selectedSkills = [], onToggleSkill, onClearSkills, onManageSkills, canCopyFolder, onAttach, onCopyFolder, onTool }: {
   work: WorkContext;
   attachedCount: number;
   files: RecentFile[];
@@ -79,12 +81,17 @@ export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLa
   toolsLastChecked?: string | null;
   refreshingTools?: boolean;
   onRefreshTools?(): void;
+  selectedSkills?: readonly string[];
+  onToggleSkill?(id: string): void;
+  onClearSkills?(): void;
+  onManageSkills?(): void;
   canCopyFolder: boolean;
   onAttach(path: string): void;
   onCopyFolder(): void;
   onTool(token: string): void;
 }) {
   const [pop, setPop] = useState<Pop>(null);
+  const [toolsTab, setToolsTab] = useState<"skills" | "servers">("skills");
   const [serverStep, setServerStep] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
@@ -199,31 +206,75 @@ export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLa
     </div>
   );
 
-  const toolsPop = () => (
-    <div className="proj-picker tools-pop" role="dialog" aria-label="Tools">
-      <Searchable label="Search tools" placeholder="Search tools…" items={tools} keyOf={(t) => `${t.bot}:${t.token}`}
-        matches={(t, q) => `${t.label} ${t.token} ${t.bot}`.toLowerCase().includes(q.trim().toLowerCase())}
-        none={tools.length ? "No tools match." : "No tools found."}
-        onPick={(t) => { close(); onTool(t.token); }}
-        row={(t, lit) => (
-          <button className={`pk-row ${lit ? "hl" : ""}`} role="option" aria-selected={false} onClick={() => { close(); onTool(t.token); }}>
-            <Glyph name="plug" size={15} /><span className="nm">{t.label}</span><span className="host mono">!{t.token}</span><span className="end">{t.bot}</span>
-          </button>
-        )}>
-        <div className="pop-head">
-          From the agents in this thread, {toolsWhere}
-          {toolsError && <div role="status">{toolsError}</div>}
-          {toolsLastChecked && <div className="pop-meta">{toolsLastChecked}</div>}
-        </div>
-        {onRefreshTools && <div className="foot">
-          <button type="button" className="pk-row" disabled={refreshingTools} onClick={() => onRefreshTools()}>
-            <Glyph name="refresh" size={14} style={refreshingTools ? { animation: "spin 1s linear infinite" } : undefined} />
-            <span>{refreshingTools ? "Refreshing tools…" : "Refresh tools"}</span>
-          </button>
+  const toolsPop = () => {
+    const showSkills = Boolean(onToggleSkill) && toolsTab === "skills";
+    const allSkills = searchDeckSkills();
+    const atCap = selectedSkills.length >= MAX_MESSAGE_SKILLS;
+    return (
+      <div className="proj-picker tools-pop" role="dialog" aria-label="Tools">
+        {onToggleSkill && <div className="tools-subhead">
+          <div className="tools-tabs" role="tablist" aria-label="Tools sections">
+            <button type="button" role="tab" aria-selected={showSkills} className={`tools-tab${showSkills ? " active" : ""}`} onClick={() => setToolsTab("skills")}>
+              Skills{selectedSkills.length > 0 && <span className="tools-tab-count">{selectedSkills.length}</span>}
+            </button>
+            <button type="button" role="tab" aria-selected={!showSkills} className={`tools-tab${!showSkills ? " active" : ""}`} onClick={() => setToolsTab("servers")}>
+              Servers{tools.length > 0 && <span className="tools-tab-count">{tools.length}</span>}
+            </button>
+          </div>
         </div>}
-      </Searchable>
-    </div>
-  );
+        {showSkills ? (
+          <Searchable key="skills" label="Search skills" placeholder="Search skills…" items={allSkills} keyOf={(s) => s.id}
+            matches={(s, q) => searchDeckSkills(q).some(item => item.id === s.id)}
+            none="No skills match."
+            onPick={(s) => { if (selectedSkills.includes(s.id) || !atCap) onToggleSkill?.(s.id); }}
+            row={(s, lit) => {
+              const checked = selectedSkills.includes(s.id);
+              const blocked = !checked && atCap;
+              return (
+                <button type="button" className={`pk-row skills-picker-row${checked ? " checked" : ""}${lit ? " hl" : ""}`} role="option" aria-selected={checked} disabled={blocked}
+                  onClick={() => { if (!blocked) onToggleSkill?.(s.id); }}>
+                  <span className="skills-picker-check" aria-hidden="true">✓</span>
+                  <span className="skills-picker-copy">
+                    <span className="skills-picker-title"><span>{s.title}</span><span className="skills-cat-pill">{deckSkillCategory(s.id)}</span></span>
+                    <span className="skills-picker-desc">{s.description}</span>
+                  </span>
+                </button>
+              );
+            }}>
+            <div className="skills-picker-foot">
+              <span className="muted">{selectedSkills.length}/{MAX_MESSAGE_SKILLS} selected</span>
+              <span className="skills-picker-foot-actions">
+                {selectedSkills.length > 0 && onClearSkills && <button type="button" className="ghost small" onClick={() => onClearSkills()}>Clear</button>}
+                {onManageSkills && <button type="button" className="ghost small" onClick={() => { close(); onManageSkills(); }}>Manage skills</button>}
+              </span>
+            </div>
+          </Searchable>
+        ) : (
+          <Searchable key="servers" label="Search tools" placeholder="Search tools…" items={tools} keyOf={(t) => `${t.bot}:${t.token}`}
+            matches={(t, q) => `${t.label} ${t.token} ${t.bot}`.toLowerCase().includes(q.trim().toLowerCase())}
+            none={tools.length ? "No tools match." : "No tools found."}
+            onPick={(t) => { close(); onTool(t.token); }}
+            row={(t, lit) => (
+              <button className={`pk-row ${lit ? "hl" : ""}`} role="option" aria-selected={false} onClick={() => { close(); onTool(t.token); }}>
+                <Glyph name="plug" size={15} /><span className="nm">{t.label}</span><span className="host mono">!{t.token}</span><span className="end">{t.bot}</span>
+              </button>
+            )}>
+            <div className="pop-head">
+              From the agents in this thread, {toolsWhere}
+              {toolsError && <div role="status">{toolsError}</div>}
+              {toolsLastChecked && <div className="pop-meta">{toolsLastChecked}</div>}
+            </div>
+            {onRefreshTools && <div className="foot">
+              <button type="button" className="pk-row" disabled={refreshingTools} onClick={() => onRefreshTools()}>
+                <Glyph name="refresh" size={14} style={refreshingTools ? { animation: "spin 1s linear infinite" } : undefined} />
+                <span>{refreshingTools ? "Refreshing tools…" : "Refresh tools"}</span>
+              </button>
+            </div>}
+          </Searchable>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="tray" data-dock-extra ref={root}>
@@ -234,8 +285,8 @@ export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLa
       <button type="button" className={`tray-chip files ${pop === "files" ? "on" : ""}`} aria-haspopup="dialog" aria-expanded={pop === "files"} title="Attach files" onClick={() => toggle("files")}>
         <Glyph name="doc" size={14} /><span className="lbl">Files</span>{attachedCount > 0 && <span className="count">{attachedCount}</span>}
       </button>
-      <button type="button" className={`tray-chip tools ${pop === "tools" ? "on" : ""}`} aria-haspopup="dialog" aria-expanded={pop === "tools"} title="Use a server, app or plugin" onClick={() => toggle("tools")}>
-        <Glyph name="plug" size={14} /><span className="lbl">Tools</span>
+      <button type="button" className={`tray-chip tools ${pop === "tools" ? "on" : ""}`} aria-haspopup="dialog" aria-expanded={pop === "tools"} title="Pick skills, servers, apps or plugins" onClick={() => toggle("tools")}>
+        <Glyph name="plug" size={14} /><span className="lbl">Tools</span>{selectedSkills.length > 0 && <span className="count">{selectedSkills.length}</span>}
       </button>
       <span className="tray-gap" />
       <button type="button" className={`tray-chip work ${pop === "work" ? "on" : ""}`} aria-haspopup="menu" aria-expanded={pop === "work"}

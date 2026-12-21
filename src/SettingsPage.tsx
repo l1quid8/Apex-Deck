@@ -2,6 +2,7 @@
 import { artifactAutoOpen, setArtifactAutoOpen } from "./artifacts";
 import { AppearanceStudio } from "./AppearanceStudio";
 import { ReplySuggestionsSetting } from "./ReplySuggestionsSetting";
+import { TelemetryLayerSetting } from "./TelemetryLayerSetting";
 import { CodeModeControl } from "./CodeModeControl";
 import { AgentCopiesControl, COPIES_HINT } from "./AgentCopiesControl";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
@@ -25,6 +26,7 @@ import { ModelGatewaySettings } from "./ModelGatewaySettings";
 import { gatewayOwner } from "./modelGateway";
 import { ModsSettings } from "./ModsSettings";
 import { ExtensionsToolsSettings } from "./ExtensionsToolsSettings";
+import { DeckSkillsSettings } from "./DeckSkillsSettings";
 import { PhonesSettings } from "./PhonesSettings";
 import { PrintGrantSettings } from "./PrintGrantSettings";
 import { ComputerUseSettings } from "./ComputerUseSettings";
@@ -534,6 +536,9 @@ function General({ settings, onChange, backend: _backend, updates: _updates, onR
       <div className="settings-row" id="reply-suggestions" tabIndex={-1}>
         <ReplySuggestionsSetting backend={_backend} />
       </div>
+      <div className="settings-row" id="telemetry-layer" tabIndex={-1}>
+        <TelemetryLayerSetting backend={_backend} />
+      </div>
       <Row id="run-buttons" label="Run buttons on code blocks" note="Shell blocks in an agent's reply get a Run button. Clicking it runs the block in the thread's folder on the thread's host.">
         <input type="checkbox" aria-label="Run buttons on code blocks" checked={settings.codeRunButtons} onChange={e=>onChange({ ...settings, codeRunButtons: e.target.checked })} />
       </Row>
@@ -593,8 +598,9 @@ function GatewaySection({ backend, highlightId }: { backend: Backend; highlightI
 
 function ExtensionsSection({ backend, highlightId }: { backend: Backend; highlightId: string | null }) {
   return <>
-    <div className={highlightId?.startsWith('extension') ? 'search-highlight' : ''} id="extension-list"><ModsSettings backend={backend} /></div>
-    <div className={highlightId==='extension-mcp' || highlightId==='extension-skills' ? 'search-highlight' : ''} id="extension-mcp"><ExtensionsToolsSettings backend={backend} /></div>
+    <div className={highlightId==='extension-list' || highlightId==='extension-manage' ? 'search-highlight' : ''} id="extension-list"><ModsSettings backend={backend} /></div>
+    <div className={highlightId==='extension-skills' ? 'search-highlight' : ''} id="extension-skills"><DeckSkillsSettings /></div>
+    <div className={highlightId==='extension-mcp' ? 'search-highlight' : ''} id="extension-mcp"><ExtensionsToolsSettings backend={backend} /></div>
   </>;
 }
 

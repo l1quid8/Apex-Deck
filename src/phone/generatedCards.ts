@@ -12,7 +12,9 @@ interface NativeCards {
   addListener(name: "cardEvent", receive: (event: CardEvent) => void): Promise<PluginListenerHandle>;
 }
 
-export const nativeCards = Capacitor.getPlatform() === "ios" && Capacitor.isPluginAvailable("ApexGeneratedCards")
+// Any native platform, not just iOS: isPluginAvailable is what keeps this null
+// where the ApexGeneratedCards plugin doesn't exist yet (Android for now).
+export const nativeCards = Capacitor.isNativePlatform() && Capacitor.isPluginAvailable("ApexGeneratedCards")
   ? registerPlugin<NativeCards>("ApexGeneratedCards") : null;
 
 /** The native view keeps its full layout while UIKit clips it to the chat scrollport. */

@@ -270,6 +270,12 @@ pub struct Message {
     pub late_reply_from: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<String>,
+    /// Bundled Deck skill IDs applied to this human message's turn only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Unavailable skill IDs dropped when sending a queued or stale draft.
+    #[serde(default, rename = "droppedSkills", skip_serializing_if = "Vec::is_empty")]
+    pub dropped_skills: Vec<String>,
     /// Position in the transcript, starting at 0.
     pub seq: usize,
     pub speaker: Speaker,

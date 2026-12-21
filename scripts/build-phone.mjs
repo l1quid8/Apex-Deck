@@ -2,8 +2,10 @@
 import { build } from "vite";
 import { buildWrapperDocument } from "../desktop/generated-ui/frame-content.mjs";
 import { renameSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
-const outDir = new URL("../dist-phone/", import.meta.url).pathname;
+// fileURLToPath, not .pathname: on Windows .pathname gives "/D:/..." which Vite can't write.
+const outDir = fileURLToPath(new URL("../dist-phone/", import.meta.url));
 await build({
   build: {
     outDir,

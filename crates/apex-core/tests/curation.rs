@@ -17,6 +17,8 @@ fn seed(n: usize) -> (Room, Arc<ScriptedParticipant>) {
             reply_to_client_message_id: None,
             late_reply_from: None,
             servers: vec![],
+        skills: vec![],
+        dropped_skills: vec![],
         })
         .collect();
     (Room::restore(vec![bot.clone()], snap), bot)

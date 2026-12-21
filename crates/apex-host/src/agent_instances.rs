@@ -600,7 +600,7 @@ mod tests {
         let text = "@jigga-2 take this";
         let lane = runtime.block_on(host.room_targets("r".into(), text.into())).unwrap();
         assert_eq!(lane, vec![ParticipantId::new("jigga")], "a new copy's mention names its original's lane, not the fallback");
-        let held = |id: &str, text: &str| apex_core::HeldMessage { id: id.into(), text: text.into(), interactive_answers: None, keep_default: false };
+        let held = |id: &str, text: &str| apex_core::HeldMessage { id: id.into(), text: text.into(), interactive_answers: None, keep_default: false, skills: vec![] };
         let receipt = runtime.block_on(host.room_hold_post("r".into(), ParticipantId::new("jigga"), held("m1", text), apex_core::GeneratedUiCapability::Unsupported)).unwrap();
         // The scripted copy answers at once and the sweep may already have
         // removed it, so the receipt, not the live roster, names the copy.
@@ -622,7 +622,7 @@ mod tests {
         host.room_create("r".into(), vec![scripted("null", &["from null"]), scripted("jigga", &["from jigga"])], RoomOptions::default(), None).unwrap();
         let jigga = ParticipantId::new("jigga");
         runtime.block_on(host.room_hold_pause("r".into(), jigga.clone())).unwrap();
-        let held = |id: &str, text: &str| apex_core::HeldMessage { id: id.into(), text: text.into(), interactive_answers: None, keep_default: false };
+        let held = |id: &str, text: &str| apex_core::HeldMessage { id: id.into(), text: text.into(), interactive_answers: None, keep_default: false, skills: vec![] };
         let post = |id: &str, text: &str| runtime.block_on(host.room_hold_post("r".into(), jigga.clone(), held(id, text), apex_core::GeneratedUiCapability::Unsupported));
         // Naming the paused original and a new copy can't run the original.
         let both = post("m1", "@jigga @jigga-2 look").unwrap_err();

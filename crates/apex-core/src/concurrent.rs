@@ -128,6 +128,7 @@ pub struct TurnBatch {
     answers: bool,
     generated_ui: GeneratedUiCapability,
     reply_decisions: bool,
+    telemetry_layer: crate::telemetry_layer::TelemetryLayerMode,
     runner_context: Option<(String, bool)>,
     /// A sole human request may get one private follow-up if the reply
     /// explicitly leaves work unfinished. Kept separate from runner context.
@@ -172,6 +173,11 @@ impl TurnBatch {
     }
     pub fn with_reply_decisions(mut self, enabled: bool) -> Self {
         self.reply_decisions = enabled;
+        self
+    }
+    /// The Emoji Telemetry & Simplification layer for this chain. Off adds nothing.
+    pub fn with_telemetry_layer(mut self, mode: crate::telemetry_layer::TelemetryLayerMode) -> Self {
+        self.telemetry_layer = mode;
         self
     }
     /// Private host-supplied continuation context, bound to this batch only.
@@ -482,13 +488,23 @@ impl ConcurrentRoom {
         commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
         sink: Sink<'_>,
     ) -> Result<(Option<TurnBatch>, crate::ClientMessageRecord), String> {
+        self.begin_client_post_with_skills(text, vec![], targets, request_id, voice, hops, keep_default, commit, sink).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_client_post_with_skills(
+        &self, text: &str, skills: Vec<String>, targets: Option<Vec<ParticipantId>>, request_id: String,
+        voice: bool, hops: Option<usize>, keep_default: bool,
+        commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
+        sink: Sink<'_>,
+    ) -> Result<(Option<TurnBatch>, crate::ClientMessageRecord), String> {
         let mut room = self.room.lock().await;
         self.check_open()?;
         // Check the tombstone before resolving recipients: removed bots and
         // later roster edits cannot make an old request executable again.
         if let Some(record) = room.client_message(&request_id) {
             if record.state == crate::ClientMessageState::Fenced { return Err("this message moved to another machine".into()); }
-            if record.request.as_ref().is_some_and(|prior| !prior.matches_text(text) || prior.voice != voice || targets.as_ref().is_some_and(|ids| ids != &prior.targets)) { return Err("client message ID reused with different content".into()); }
+            if record.request.as_ref().is_some_and(|prior| !prior.matches_text(text) || prior.voice != voice || !prior.matches_skills(&skills) || targets.as_ref().is_some_and(|ids| ids != &prior.targets)) { return Err("client message ID reused with different content".into()); }
             return Ok((None, record.clone()));
         }
         let targets = targets.unwrap_or_else(|| room.resolve_targets(text));
@@ -496,7 +512,7 @@ impl ConcurrentRoom {
         let mut unique = Vec::new();
         for id in targets { if !unique.contains(&id) { unique.push(id); } }
         if voice && unique.len() != 1 { return Err("voice requires one recipient".into()); }
-        let message = room.accept_client_message(&request_id, text, unique.clone(), voice, keep_default, commit)?.expect("new request accepted");
+        let message = room.accept_client_message_with_skills(&request_id, text, skills, unique.clone(), voice, keep_default, commit)?.expect("new request accepted");
         let record = room.client_message(&request_id).unwrap().clone();
         let mut batch = self.client_post_batch(&room, &message, unique.clone(), request_id.clone(), voice, hops);
         if voice {
@@ -591,6 +607,15 @@ impl ConcurrentRoom {
         commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
         sink: Sink<'_>,
     ) -> Result<TurnBatch, String> {
+        self.begin_post_with_skills(speaker, text, vec![], targets, keep_default, commit, sink).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_post_with_skills(
+        &self, speaker: Speaker, text: &str, skills: Vec<String>, targets: Option<Vec<ParticipantId>>, keep_default: bool,
+        commit: &(dyn Fn(&crate::RoomSnapshot) -> Result<(), String> + Send + Sync),
+        sink: Sink<'_>,
+    ) -> Result<TurnBatch, String> {
         let mut room = self.room.lock().await;
         self.check_open()?;
         let resolved = room.resolve_targets(text);
@@ -602,7 +627,7 @@ impl ConcurrentRoom {
         for id in targets { if !unique.contains(&id) { unique.push(id); } }
         let targets = unique;
         let is_human = speaker == Speaker::Human;
-        let message = room.accept_post(speaker, text, targets.clone(), keep_default, commit)?;
+        let message = room.accept_post_with_skills(speaker, text, skills, targets.clone(), keep_default, commit)?;
         let human_seq = message.seq;
         sink(RoomEvent::MessageAdded { message });
         let mut batch = self.batch(
@@ -874,6 +899,7 @@ impl ConcurrentRoom {
             answers,
             generated_ui: GeneratedUiCapability::Unsupported,
             reply_decisions: false,
+            telemetry_layer: crate::telemetry_layer::TelemetryLayerMode::Off,
             runner_context: None,
             direct_request: None,
             access_override: None,
@@ -1489,7 +1515,17 @@ impl ConcurrentRoom {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
             return (Vec::new(), Vec::new());
         }
-        if ticket.origin.as_ref().is_some_and(|(_, _, is_voice)| *is_voice) { request.system.push_str("\nThis is a voice call. Begin with a concise speakable sentence. End with a short plain-language result. Keep code in the thread.\n"); }
+        let is_voice = ticket.origin.as_ref().is_some_and(|(_, _, is_voice)| *is_voice);
+        // A native Deck layer: after the persona, once per turn, and never
+        // spoken aloud. Off leaves the instructions exactly as before.
+        if !is_voice {
+            if let Some(layer) = crate::telemetry_layer::get_telemetry_layer_prompt(batch.telemetry_layer) {
+                request.system.push_str("\n\n");
+                request.system.push_str(layer);
+                request.system.push('\n');
+            }
+        }
+        if is_voice { request.system.push_str("\nThis is a voice call. Begin with a concise speakable sentence. End with a short plain-language result. Keep code in the thread.\n"); }
         if batch.reply_decisions && ticket.origin.is_none() && runner_context.is_none() {
             request.system.push('\n');
             request.system.push_str(if effective_access == Access::Full {
@@ -1794,7 +1830,7 @@ mod tests {
                 }, &|_| Ok(())).unwrap();
                 room.enqueue_held_message(&agent, "pause-1", crate::HeldMessage {
                     id: "message-1".into(), text: "Please follow up".into(),
-                    interactive_answers: None, keep_default: false,
+                    interactive_answers: None, keep_default: false, skills: vec![],
                 }, &|_| Ok(())).unwrap();
                 room.update_participant_holds(|holds| {
                     assert!(holds.resume(&agent, "pause-1"));
