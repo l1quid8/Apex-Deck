@@ -1024,7 +1024,7 @@ mod tests {
         assert!(SubThreadAnchor::from_request(Some(1), None).is_err());
         assert!(SubThreadAnchor::from_request(None, Some(1)).is_err());
         let mut transcript = vec![msg("User", "ask", 1, None), msg("bot", "reply", 2, None)];
-        transcript[0].seq = 0;
+        transcript[0].speaker = Speaker::Human;
         transcript[1].seq = 1;
         let check = |transcript: &[Message], seq, origin_seq| SubThreadAnchor { seq, origin_seq }.check(transcript);
         assert_eq!(check(&transcript, 1, 1), Ok(()));
