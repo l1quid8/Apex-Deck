@@ -1,7 +1,7 @@
 //! A single edit or playback toggle can use Accessibility alone. The proposal
 //! cannot authorize input. Require a new helper view with identical native
 //! identity, selection and projection before presenting anything for approval.
-use super::{is_text_box, parse_observation, Goal, Observation, Value, Verb};
+use super::{is_text_box, parse_observation, Goal, Observation, RpcError, Value, Verb};
 use apex_core::computer_live::is_element_ref;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,6 +15,18 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    /// Only a previously repainted AX-only Return can wait. The first
+    /// newer notice ends the wait, and a duplicate never restarts it.
+    pub(super) fn next_poll(self, original: (u64,u64), prior: (u64,u64), current: (u64,u64),
+        elapsed: std::time::Duration) -> Option<std::time::Duration> {
+        use std::time::Duration;
+        if self != Self::Newline || prior.0 != original.0 || prior.1 <= original.1 || current != prior {
+            return None;
+        }
+        let remaining = Duration::from_millis(110).saturating_sub(elapsed);
+        (!remaining.is_zero()).then(|| remaining.min(Duration::from_millis(5)))
+    }
+
     pub(super) fn rechecks_native_state(self) -> bool {
         matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Pause | Self::Resume)
     }
@@ -156,7 +168,21 @@ impl Draft {
         }
     }
 
-    pub(super) fn matches(&self, raw: Value, view: u64, original: &Observation) -> bool {
+    /// Report only fixed categories. Helper messages and observed contents
+    /// never enter the activity record.
+    pub(super) fn validate_refresh(&self, capture: u64, baseline: (u64,u64), current: (u64,u64),
+        response: Result<Value,RpcError>, view: u64, original: &Observation) -> Result<(), &'static str> {
+        if capture != baseline.0 || baseline.0 != current.0 { return Err("capture_changed"); }
+        if !self.kind.rechecks_native_state() && baseline != current { return Err("repaint_during_read"); }
+        let raw = response.map_err(|e| match e {
+            RpcError::Refused(_) => "refused",
+            RpcError::Closed => "closed",
+            RpcError::Timeout => "timeout",
+        })?;
+        self.matches(raw, view, original).then_some(()).ok_or("projection_changed")
+    }
+
+    fn matches(&self, raw: Value, view: u64, original: &Observation) -> bool {
         let Some((mut fresh, Some(proof))) = Self::read(raw, view, Some(self.kind)) else {
             return false;
         };
@@ -191,6 +217,44 @@ impl Refreshed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn return_scheduling_has_one_fixed_deadline_even_with_duplicate_notices() {
+        use std::time::Duration;
+        let poll = |now,ms| Kind::Newline.next_poll((1,1),(1,2),now,Duration::from_millis(ms));
+        assert_eq!(poll((1,2),0),Some(Duration::from_millis(5)));
+        assert_eq!(poll((1,2),109),Some(Duration::from_millis(1)));
+        assert_eq!(poll((1,2),110),None);
+        assert_eq!(poll((1,3),110),None);
+        assert_eq!(poll((1,3),12),None);
+        assert_eq!(poll((2,1),3),None);
+        assert_eq!(Kind::Newline.next_poll((1,1),(1,1),(1,1),Duration::ZERO),None);
+        assert_eq!(Kind::Newline.next_poll((1,1),(2,2),(2,2),Duration::ZERO),None);
+        for kind in [Kind::Replace,Kind::Insert,Kind::Selection,Kind::Pause,Kind::Resume] {
+            assert_eq!(kind.next_poll((1,1),(1,2),(1,2),Duration::ZERO),None);
+        }
+    }
+
+    #[test]
+    fn native_refresh_rejects_a_mid_read_repaint_and_logs_only_fixed_reasons() {
+        use serde_json::json;
+        let observation = |view| json!({"view":view,"scene":1,"app":"Editor","window_title":"Scratch",
+            "image_size":[100,100],"image":null,"withheld":null,
+            "elements":[{"ref":"e1","role":"AXTextArea","label":"","enabled":true,
+                "frame":[1,9,5,5],"value":"prior","actions":[]}]});
+        let original = parse_observation(observation(1),1).unwrap();
+        let raw = json!({"observation":observation(2),"native_kind":"newline","native_ref":"e1"});
+        let draft = Draft { kind:Kind::Newline,field:"e1".into() };
+        let check = |current,response| draft.validate_refresh(7,(7,2),current,response,2,&original);
+        assert_eq!(check((7,2),Ok(raw.clone())),Ok(()));
+        assert_eq!(check((7,3),Ok(raw.clone())),Err("repaint_during_read"));
+        assert_eq!(check((8,2),Ok(raw.clone())),Err("capture_changed"));
+        assert_eq!(draft.validate_refresh(6,(7,2),(7,2),Ok(raw),2,&original),Err("capture_changed"));
+        assert_eq!(check((7,2),Err(RpcError::Refused("PRIVATE".into()))),Err("refused"));
+        assert_eq!(check((7,2),Err(RpcError::Timeout)),Err("timeout"));
+        assert_eq!(check((7,2),Err(RpcError::Closed)),Err("closed"));
+        assert_eq!(check((7,2),Ok(json!({"body":"PRIVATE"}))),Err("projection_changed"));
+    }
 
     #[test]
     fn a_selection_request_needs_a_single_literal_and_no_other_action() {

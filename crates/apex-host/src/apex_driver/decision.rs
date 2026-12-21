@@ -1462,7 +1462,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let mut allow_image = vision && !replaces_selection;
         let observe_started = std::time::Instant::now();
         let mut observed = run.rpc.observe_for_action(view, allow_image, gen,
-            native_request.map(native_action::Kind::name), None, true).await;
+            native_request.map(native_action::Kind::name), true).await;
         let observed_at = std::time::Instant::now();
         run.alive(gen)?;
         let timing = observed.as_mut().ok().and_then(|raw| take_visual_timing(raw, view, allow_image));
@@ -1791,23 +1791,42 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 if playback.is_some() { return run.end(gen,"steer","player_changed","I couldn't confirm the playback control"); }
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm a single edit in the focused field");
             }
-            let fresh = {
+            // A bare key requires the exact frame through delivery. If the
+            // native draft saw a repaint, give one pending paint a chance
+            // to arrive before the one fresh read. Arrival or timeout only
+            // schedules the read. Neither one establishes a fresh proof.
+            let started = Instant::now();
+            let prior = run.rpc.frame();
+            let mut changed = cancel.clone();
+            while let Some(delay) = draft.kind.next_poll(frame_before,prior,run.rpc.frame(),started.elapsed()) {
+                run.alive(gen)?;
+                if *changed.borrow() { return None; }
+                tokio::select! {
+                    _ = changed.changed() => return None,
+                    _ = tokio::time::sleep(delay) => (),
+                }
+            }
+            let slot = run.rpc.act_slot().await;
+            let (fresh,baseline,pending) = {
                 let mut core = run.core.lock().unwrap();
-                if core.planning_generation != gen || core.intent_revision != rev { return None; }
+                if core.planning_generation != gen || core.intent_revision != rev || *cancel.borrow() { return None; }
                 let next = core.next_view;
                 core.next_view += 1;
-                next
+                let (baseline,pending) = run.rpc.refresh_start(slot,frame_before.0,next,gen,draft.kind.name(),view);
+                (next,baseline,pending)
             };
-            let baseline = run.rpc.frame();
-            let response = run.rpc.observe_for_action(fresh, false, gen, Some(draft.kind.name()), Some(view), false).await;
+            let queued = Instant::now();
+            let response = match pending {
+                Ok(rx) => DriverRpc::wait(rx).await,
+                Err(_) => Err(RpcError::Closed),
+            };
             run.alive(gen)?;
             let current = run.rpc.frame();
-            let matched = baseline.0 == frame_before.0 && baseline.0 == current.0
-                && (draft.kind.rechecks_native_state() || baseline == current)
-                && response.ok().is_some_and(|v| draft.matches(v, fresh, &observation));
-            run.deps.activity.log("native_refresh", json!({"view":fresh,"matched":matched,
-                "repainted":frame_before.1 != baseline.1}));
-            if !matched {
+            let result = draft.validate_refresh(frame_before.0,baseline,current,response,fresh,&observation);
+            run.deps.activity.log("native_refresh", json!({"view":fresh,"matched":result.is_ok(),
+                "repainted":frame_before.1 != baseline.1,"detail":result.err().unwrap_or("ok"),
+                "ms":queued.duration_since(started).as_millis() as u64}));
+            if result.is_err() {
                 if playback.is_some() { return run.end(gen,"steer","player_changed","The player changed, so I stopped"); }
                 return run.end(gen, "steer", "field_changed", "I couldn't verify the same field and selection, so I stopped");
             }

@@ -186,21 +186,33 @@ impl DriverRpc {
     }
 
     pub(super) async fn observe(&self, view: u64, image: bool, planning_generation: u64) -> Reply {
-        self.observe_for_action(view, image, planning_generation, None, None, false).await
+        self.observe_for_action(view, image, planning_generation, None, false).await
     }
 
     /// The helper may opt into a strictly native, single-field projection. A
     /// second read names the draft view it must match and cannot use a picture.
     pub(super) async fn observe_for_action(&self, view: u64, image: bool, planning_generation: u64,
-        kind: Option<&str>, from: Option<u64>, timing: bool) -> Reply {
+        kind: Option<&str>, timing: bool) -> Reply {
         // A previous signed helper accepted ax+image without the two secure
         // tree checks. Its strict parser rejects this new detail instead.
         let detail = if image { "ax+safe-image-v1" } else { "ax" };
         let mut params = json!({"view":view,"detail":detail,"planning_generation":planning_generation});
-        if timing && from.is_none() { params["visual_timing"] = json!(true); }
+        if timing { params["visual_timing"] = json!(true); }
         if let Some(kind) = kind { params["native_action"] = json!(kind); }
-        if let Some(from) = from { params["native_from"] = json!(from); }
         self.call("driver/observe", params).await
+    }
+
+    /// A repaint while waiting for the ordinary RPC slot precedes the fresh
+    /// proof. Once the read is queued, no newer revision can replace its
+    /// baseline. A different capture never receives this refresh.
+    pub(super) fn refresh_start(&self, slot: OwnedMutexGuard<()>, capture: u64, view: u64,
+        gen: u64, kind: &str, from: u64) -> ((u64,u64), Result<oneshot::Receiver<Reply>, NotQueued>) {
+        let mut state = self.state.lock().unwrap();
+        let baseline = state.frame;
+        if baseline.0 != capture { return (baseline,Err(NotQueued::FrameChanged)); }
+        let params = json!({"view":view,"detail":"ax","planning_generation":gen,
+            "native_action":kind,"native_from":from});
+        (baseline,self.enqueue(&mut state,"driver/observe",params,Some(slot),None))
     }
 
     /// Direct operations keep the document and other tab titles in the helper.
@@ -546,6 +558,42 @@ mod tests {
         assert_eq!(next["params"]["view"], 2);
         send(&mut helper, json!({"jsonrpc":"2.0","id":next["id"],"result":{"view":2}})).await;
         assert!(b.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn native_refresh_pins_the_frame_at_enqueue_even_when_the_slot_was_busy() {
+        let (host, helper) = UnixStream::pair().unwrap();
+        let mut helper = BufReader::new(helper);
+        let (rpc, mut notes) = DriverRpc::start(host, "s");
+        let frame = |g,r| json!({"jsonrpc":"2.0","method":"driver/frame",
+            "params":{"session":"s","generation":g,"revision":r}});
+        let busy = rpc.act_slot().await;
+        let slot = rpc.act_slot();
+        tokio::pin!(slot);
+        assert!(tokio::time::timeout(Duration::from_millis(10),&mut slot).await.is_err());
+        send(&mut helper,frame(7,2)).await;
+        assert_eq!(notes.recv().await,Some(Note::Frame { generation:7,revision:2 }));
+        drop(busy);
+        let (baseline,pending) = rpc.refresh_start(slot.await,7,5,12,"newline",4);
+        assert_eq!(baseline,(7,2));
+        let request = line(&mut helper).await;
+        assert_eq!(request["method"],"driver/observe");
+        assert_eq!(request["params"],json!({"session":"s","native_action":"newline",
+            "detail":"ax","native_from":4,"view":5,"planning_generation":12}));
+        send(&mut helper,frame(7,3)).await;
+        send(&mut helper,json!({"jsonrpc":"2.0","id":request["id"],"result":{}})).await;
+        assert!(DriverRpc::wait(pending.unwrap()).await.is_ok());
+        assert_eq!(baseline,(7,2));
+        assert_eq!(rpc.frame(),(7,3));
+        send(&mut helper,frame(8,1)).await;
+        assert_eq!(notes.recv().await,Some(Note::Frame { generation:7,revision:3 }));
+        assert_eq!(notes.recv().await,Some(Note::Frame { generation:8,revision:1 }));
+        let (_,pending) = rpc.refresh_start(rpc.act_slot().await,7,6,12,"newline",4);
+        assert_eq!(pending.unwrap_err(),NotQueued::FrameChanged);
+        let _fence = rpc.fence_start(false,13,2,None);
+        let next = line(&mut helper).await;
+        assert_eq!(next["method"],"driver/fence");
+        assert_eq!(next["id"],3);
     }
 
     #[tokio::test]

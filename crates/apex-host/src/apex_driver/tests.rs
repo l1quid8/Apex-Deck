@@ -1937,6 +1937,43 @@ mod live {
     }
 
     #[tokio::test]
+    async fn repaint_before_return_schedules_one_proof_and_never_outlives_a_pause_or_rebind() {
+        for event in ["same", "replace", "pause", "timeout"] {
+            let hold = Arc::new(tokio::sync::Semaphore::new(0));
+            let d = holding_decider(|_, r| Ok(press_key(view_of(r), "return")), hold.clone());
+            let mut r = rig(d.clone(),Level::Supervised,true,exact_edit_helper(""),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            let session = r.app.session.clone();
+            let frame = |generation,revision| json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":session,"generation":generation,"revision":revision}});
+            r.helper_says(frame(1,1));
+            sleep(Duration::from_millis(40)).await;
+            goal(&mut r.app,"Press Return").await;
+            timeout(Duration::from_secs(2), async {
+                while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(5)).await }
+            }).await.unwrap();
+            r.helper_says(frame(1,2));
+            sleep(Duration::from_millis(40)).await;
+            hold.add_permits(1);
+            match event {
+                "same" => r.helper_says(frame(1,3)),
+                "replace" => r.helper_says(frame(2,1)),
+                "pause" => { r.app.send("pause",json!({})).await; },
+                _ => r.helper_says(frame(1,2)),
+            }
+            if event == "pause" {
+                r.app.until(|v|v["phase"]=="paused").await;
+            } else {
+                r.app.goal_over().await;
+            }
+            let can_read = matches!(event,"same" | "timeout");
+            assert_eq!(r.count("driver/observe"),1 + usize::from(can_read),"{event}");
+            assert_eq!(r.count("driver/act"),usize::from(can_read),"{event}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+        }
+    }
+
+    #[tokio::test]
     async fn exact_document_return_needs_a_second_proof_and_only_one_bare_key() {
         for mode in ["ok","modifier","other","draft","fallback"] {
             let d = decider(move |_,r| Ok(press_key(view_of(r),match mode {
