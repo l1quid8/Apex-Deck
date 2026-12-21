@@ -27,6 +27,10 @@ pub(super) enum RpcError {
 pub(super) enum Note {
     Takeover(String),
     Confirmed { action_id: String, approved: bool },
+    /// The bound window materially repainted. `generation` is the helper's binding, and `revision` its own
+    /// increasing count within it: a new binding counts from one again, so the generation decides whether a
+    /// notice is even about the window on screen, and out-of-order revisions can't move the count backwards.
+    Frame { generation: u64, revision: u64 },
     Ended,
 }
 
@@ -154,7 +158,9 @@ impl DriverRpc {
     }
 
     pub(super) async fn observe(&self, view: u64, image: bool) -> Reply {
-        let detail = if image { "ax+image" } else { "ax" };
+        // A previous signed helper accepted ax+image without the two secure
+        // tree checks. Its strict parser rejects this new detail instead.
+        let detail = if image { "ax+safe-image-v1" } else { "ax" };
         self.call("driver/observe", json!({"view":view,"detail":detail})).await
     }
 
@@ -184,10 +190,16 @@ impl DriverRpc {
         self.call("driver/navigate", json!({"action_id":id,"planning_generation":gen,"intent_revision":rev})).await
     }
 
-    pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>) -> Reply {
+    pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>, arm: bool) -> Reply {
         let mut params = json!({"binding":binding,"proposal":proposal});
+        if arm {
+            params["arm"] = json!(true);
+        }
         if let Some(value) = value {
             params["value"] = json!(value);
+        }
+        if let Some(into) = into {
+            params["into"] = json!(into);
         }
         self.call("driver/act", params).await
     }
@@ -300,6 +312,12 @@ async fn read_loop<R: AsyncRead + Unpin>(
             Some("driver/confirmed") => match (params["action_id"].as_str(), params["approved"].as_bool()) {
                 (Some(id), Some(approved)) => Note::Confirmed { action_id: id.into(), approved },
                 _ => break,
+            },
+            // Additive: a helper that never sends it still works, and one that does must count up. A
+            // helper that sends no generation is generation 1, so an older build's notices still count.
+            Some("driver/frame") => match params["revision"].as_u64() {
+                Some(revision) => Note::Frame { generation: params["generation"].as_u64().unwrap_or(1), revision },
+                None => break,
             },
             _ => break,
         };

@@ -6,7 +6,7 @@ enum ConsentCopy {
     static let sessionMinutes = 10
 
     static func text(voice: VoiceMode, provider: CloudProvider, modelName: String?,
-                     decide: Bool, supervised: Bool) -> String {
+                     decide: Bool, supervised: Bool, screenshots: Bool = false, autopilot: Bool = false) -> String {
         var lines = ["This preview reserves the desktop for up to \(sessionMinutes) minutes."]
         switch voice {
         case .off: lines.append("The microphone stays off.")
@@ -17,24 +17,29 @@ enum ConsentCopy {
         }
         if decide, let modelName, !modelName.isEmpty {
             lines.append("The words in the window you are using, and what you ask, are sent to \(modelName) to decide each step.")
+            if screenshots { lines.append("Each step also sends a screenshot of that window to \(modelName). It may contain private information.") }
         } else {
             lines.append("No model is used, and no window text leaves this Mac.")
         }
-        lines.append(decide && supervised
-            ? "It can click and type, but only after you press ⌘↵ for each action."
-            : "It cannot click or type; it can only point.")
+        // Autopilot ("Act without asking") is the person's own switch; the sheet says what it really means.
+        lines.append(!(decide && supervised) ? "It cannot click or type; it can only point."
+            : autopilot ? "Autopilot is on: it clicks and types without asking. Move the mouse or press Stop to end it."
+            : "It can click and type, but only after you press ⌘↵ for each action.")
         return lines.joined(separator: " ")
     }
 
     /// One short line for the Island's details: what is on right now.
-    static func summary(voice: VoiceMode, modelName: String?, decide: Bool, supervised: Bool) -> String {
+    static func summary(voice: VoiceMode, modelName: String?, decide: Bool, supervised: Bool, screenshots: Bool = false,
+                        autopilot: Bool = false) -> String {
         let mic: String
         switch voice {
         case .off: mic = "Microphone off"
         case .local: mic = "Microphone on this Mac"
         case .cloud: mic = "Microphone to the cloud"
         }
-        let model = decide && modelName?.isEmpty == false ? "Model decides" : "No model"
-        return [mic, model, decide && supervised ? "Clicks need ⌘↵" : "Points only"].joined(separator: " · ")
+        let model = decide && modelName?.isEmpty == false
+            ? (screenshots ? "Window screenshots to \(modelName ?? "the model")" : "Model decides") : "No model"
+        let acts = !(decide && supervised) ? "Points only" : autopilot ? "Autopilot: acts without asking" : "Clicks need ⌘↵"
+        return [mic, model, acts].joined(separator: " · ")
     }
 }

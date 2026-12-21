@@ -114,6 +114,7 @@ pub fn builtin_agent_models(tool: AgentTool) -> &'static [&'static str] {
         ],
         AgentTool::Codex => &[
             "gpt-6.1-sol",
+            "gpt-6.1-terra",
             "gpt-6-astra",
             "gpt-6-luna",
             "gpt-5.5",
@@ -1051,9 +1052,14 @@ async fn handle_chat_completions(
         return;
     }
 
-    // API payloads may contain only image/audio parts. Flatten only the
-    // legacy CLI chat route; the API provider validates its own wire content.
-    let flattened = if matches!(resolved.config.backend, Backend::OpenAiCompatible { .. }) {
+    // API payloads may contain only image/audio parts. Codex image turns also
+    // bypass text flattening and route through the Codex model-only proxy so
+    // `image_url` data URLs are forwarded as real `input_image` parts.
+    let codex_vision = matches!(
+        resolved.config.backend,
+        Backend::Agent { tool: AgentTool::Codex, .. }
+    ) && codex::has_image_url(&wire);
+    let flattened = if matches!(resolved.config.backend, Backend::OpenAiCompatible { .. }) || codex_vision {
         if parsed.messages.is_empty() {
             write_openai_error(stream, 400, "invalid_request_error", "messages array must not be empty").await;
             return;
@@ -1089,7 +1095,7 @@ async fn handle_chat_completions(
         return;
     }
 
-    if tools::has_tools(&wire) || gemini::configured(&resolved.config.backend) {
+    if tools::has_tools(&wire) || gemini::configured(&resolved.config.backend) || codex_vision {
         emulation::respond(stream, state, &reserved_key, &resolved, wire).await;
         return;
     }
@@ -1800,6 +1806,25 @@ esac
             "built-in duplicate of reported model must be deduplicated"
         );
         assert_eq!(merged.last().unwrap(), "claude/default");
+    }
+
+    #[test]
+    fn codex_gpt_6_1_terra_resolves_and_is_listed_in_builtins() {
+        assert!(builtin_agent_models(AgentTool::Codex).contains(&"gpt-6.1-terra"));
+        let merged = merged_agent_model_ids(AgentTool::Codex, &[]);
+        assert!(merged.iter().any(|id| id == "codex/gpt-6.1-terra"));
+
+        let resolved =
+            resolve_model_target(&std::env::temp_dir(), "codex/gpt-6.1-terra", None).unwrap();
+        assert_eq!(resolved.canonical_model, "codex/gpt-6.1-terra");
+        assert_eq!(resolved.scope, KeyScope::Sub);
+        assert_eq!(
+            resolved.config.backend,
+            Backend::Agent {
+                tool: AgentTool::Codex,
+                model: Some("gpt-6.1-terra".to_string()),
+            }
+        );
     }
 
     #[tokio::test]

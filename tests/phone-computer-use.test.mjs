@@ -10,7 +10,10 @@ import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const FIXTURE_BIN = path.join(repo, 'target/debug/apex-daemon-fixture');
+const cargoTargetDir = process.env.CARGO_TARGET_DIR
+  ? path.resolve(repo, process.env.CARGO_TARGET_DIR)
+  : path.join(repo, 'target');
+const FIXTURE_BIN = path.join(cargoTargetDir, 'debug/apex-daemon-fixture');
 
 function ensureFixtureDaemon() {
   if (!fs.existsSync(FIXTURE_BIN)) {

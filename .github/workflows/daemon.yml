@@ -11,12 +11,19 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Which parts of the repository a pull request touches. A push to main always
-  # runs everything. The lists are deliberately wide, because the suites read
-  # across the tree:
-  #   - Rust tests read crates/, shared/, src/, tests/ and voice-sidecar/, and
-  #     the Linux job runs the VPS updater checks in scripts/ and tests/.
+  # runs everything.
+  #   - Rust/Swift tests read crates/, apex-driver/, computer-helper/, shared/,
+  #     voice-sidecar/, desktop/channels.json, docs/apexdriver/fixtures/, and the
+  #     specific src/ and tests/ fixtures embedded or executed by Cargo tests.
+  #   - The Linux updater suite also checks scripts/vps_update*.py,
+  #     scripts/check-vps-candidate.py, tests/test_vps_update*.py, and
+  #     tests/fixtures/vps-update/.
   #   - The app tests read nearly everything (crates/, docs/, mockups/,
   #     branding/, npm/, .github/ and the root Markdown files), so they are
   #     skipped only for changes confined to artifacts/ and screenshots/.
@@ -26,7 +33,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      updater: ${{ steps.filter.outputs.updater }}
       app: ${{ steps.filter.outputs.app }}
+      test_matrix: ${{ steps.filter.outputs.test_matrix }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -38,14 +47,24 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           rust=true
+          updater=true
           app=true
           if [ "$EVENT" = "pull_request" ] && files=$(git diff --name-only "$BASE...$HEAD") && [ -n "$files" ]; then
             rust=false
+            updater=false
             app=false
             while IFS= read -r file; do
               echo "$file"
               case "$file" in
-                apex-driver/*|crates/*|computer-helper/*|shared/*|src/*|tests/*|voice-sidecar/*|scripts/*|Cargo.toml|Cargo.lock|.github/workflows/daemon.yml) rust=true ;;
+                apex-driver/*|crates/*|computer-helper/*|shared/*|voice-sidecar/*|desktop/channels.json|docs/apexdriver/fixtures/*|src/commandBackend.ts|src/electronShell.ts|src/mods/host.ts|tests/linux-jail/*|tests/fixtures/assistant-handoff-replies.tsv|tests/e2e/desktop-lifecycle-client.mjs|Cargo.toml|Cargo.lock|.github/workflows/daemon.yml|.github/workflows/pick-mac-runner.yml)
+                  rust=true
+                  updater=true
+                  ;;
+              esac
+              case "$file" in
+                scripts/vps_update*.py|scripts/check-vps-candidate.py|tests/test_vps_update*.py|tests/fixtures/vps-update/*)
+                  updater=true
+                  ;;
               esac
               case "$file" in
                 artifacts/*|screenshots/*) ;;
@@ -53,9 +72,34 @@ jobs:
               esac
             done <<< "$files"
           fi
-          echo "rust=$rust app=$app"
+          if [ "$rust" = "true" ]; then
+            test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04","suite":"host"},{"os":"ubuntu-22.04","suite":"daemon"},{"os":"ubuntu-22.04-arm","suite":"updater"},{"os":"ubuntu-22.04-arm","suite":"host"},{"os":"ubuntu-22.04-arm","suite":"daemon"},{"os":"macos-latest","suite":"host"},{"os":"macos-latest","suite":"daemon"},{"os":"macos-latest","suite":"mobile"}]'
+          elif [ "$updater" = "true" ]; then
+            test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04-arm","suite":"updater"}]'
+          else
+            test_matrix='[]'
+          fi
+          echo "rust=$rust updater=$updater app=$app"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "updater=$updater" >> "$GITHUB_OUTPUT"
           echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "test_matrix=$test_matrix" >> "$GITHUB_OUTPUT"
+
+  # Fast TypeScript type-check on Linux so type errors fail in seconds instead
+  # of waiting for a Windows shard.
+  typecheck:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
 
   # One release version everywhere it is written: Cargo workspace, both
   # lockfiles, package.json, package-lock.json and the npm CLI packages.
@@ -116,34 +160,43 @@ jobs:
 
   test:
     needs: [changes, pick-runner]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.updater == 'true'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-22.04, suite: updater }
-          - { os: ubuntu-22.04, suite: host }
-          - { os: ubuntu-22.04, suite: daemon }
-          - { os: ubuntu-22.04-arm, suite: updater }
-          - { os: ubuntu-22.04-arm, suite: host }
-          - { os: ubuntu-22.04-arm, suite: daemon }
-          - { os: macos-latest, suite: host }
-          - { os: macos-latest, suite: daemon }
-          - { os: macos-latest, suite: mobile }
+        include: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
     # The check name keeps saying macos-latest wherever the job runs, so required checks still match.
     name: test (${{ matrix.os }}, ${{ matrix.suite }})
     runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.pick-runner.outputs.runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      # On the Mac, keep CI's Rust toolchains and cargo registry inside this runner's own
-      # folder: rust-toolchain would otherwise change the user's rustup default, and
-      # rust-cache prunes the cargo registry it finds.
-      - name: Keep Rust inside the runner on a self-hosted Mac
+      # On the Mac, keep CI's Rust toolchains, cargo registry, and incremental
+      # Cargo/Swift build outputs inside this runner's own folder on local SSD:
+      # rust-toolchain would otherwise change the user's rustup default, and
+      # actions/checkout wipes in-tree target/ and .build/ on every job.
+      - name: Keep Rust and Swift caches inside the runner on a self-hosted Mac
         if: runner.environment == 'self-hosted'
         run: |
+          if [ "${{ matrix.suite }}" = "mobile" ]; then
+            target_dir="$RUNNER_TOOL_CACHE/cargo-target/daemon-mobile"
+            cap_kib=6291456
+          else
+            target_dir="$RUNNER_TOOL_CACHE/cargo-target/daemon"
+            cap_kib=16777216
+          fi
+          if [ -d "$target_dir" ] && [ "$(du -sk "$target_dir" | awk '{print $1}')" -gt "$cap_kib" ]; then
+            rm -rf "$target_dir"
+          fi
+          swift_dir="$RUNNER_TOOL_CACHE/swift-build"
+          if [ -d "$swift_dir" ] && [ "$(du -sk "$swift_dir" | awk '{print $1}')" -gt 6291456 ]; then
+            rm -rf "$swift_dir"
+          fi
+          mkdir -p "$target_dir" "$swift_dir"
           {
             echo "RUSTUP_HOME=$RUNNER_TOOL_CACHE/rustup"
             echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo"
+            echo "CARGO_TARGET_DIR=$target_dir"
+            echo "SWIFT_SCRATCH_BASE=$swift_dir"
           } >> "$GITHUB_ENV"
           echo "$RUNNER_TOOL_CACHE/cargo/bin" >> "$GITHUB_PATH"
       # A self-hosted Mac runs the job from a background launchd session, which has
@@ -157,6 +210,7 @@ jobs:
             || echo "::warning::Could not unlock the login Keychain; the Muse sign-in test may fail."
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       # Linux gateway and talk-only integration tests require the real sandbox.
       - name: Install bubblewrap
         if: runner.os == 'Linux'
@@ -176,12 +230,24 @@ jobs:
         run: cargo test --locked -p apex-core -p apex-adapters -p apex-host
       - name: Test macOS Computer Use helper TurnRegistry
         if: runner.os == 'macOS' && matrix.suite == 'host'
-        run: swift test --package-path computer-helper/spike --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
+        run: |
+          if [ -n "${SWIFT_SCRATCH_BASE:-}" ]; then
+            swift test --package-path computer-helper/spike --scratch-path "$SWIFT_SCRATCH_BASE/computer-helper-spike" --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
+          else
+            swift test --package-path computer-helper/spike --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
+          fi
       - name: Test ApexDriver preview with local fixtures
         if: runner.os == 'macOS' && matrix.suite == 'host'
         run: |
-          swift test --package-path apex-driver -Xswiftc -DAPEXDRIVER_PREVIEW
-          swift test --package-path computer-helper/spike -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
+          # Run apex-driver tests serially: socket peers use blocking poll() in Task.detached,
+          # which starves Swift's cooperative thread pool on 3-4 core runners under parallel load.
+          if [ -n "${SWIFT_SCRATCH_BASE:-}" ]; then
+            swift test --package-path apex-driver --scratch-path "$SWIFT_SCRATCH_BASE/apex-driver" --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW
+            swift test --package-path computer-helper/spike --scratch-path "$SWIFT_SCRATCH_BASE/computer-helper-spike-preview" -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
+          else
+            swift test --package-path apex-driver --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW
+            swift test --package-path computer-helper/spike -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
+          fi
           cargo test --locked -p apex-host --lib --features apexdriver-preview apex_driver::
           cargo check --locked -p apex-daemon --bin apex-daemon --features apexdriver-preview
       - if: matrix.suite == 'daemon'
@@ -194,7 +260,7 @@ jobs:
         run: cargo test --locked -p apex-host-production-check
       - name: Test the standalone mobile bridge with its committed lockfile
         if: matrix.suite == 'mobile'
-        run: CARGO_TARGET_DIR=target cargo test --locked --manifest-path crates/iroh-mobile/Cargo.toml
+        run: CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}" cargo test --locked --manifest-path crates/iroh-mobile/Cargo.toml
 
   # The crate checks and checkpoint stress loop run independently of the Rust suites.
   test-windows:
@@ -321,27 +387,58 @@ jobs:
       # once, before any test file starts.
       - name: Fetch the Electron binary once, so the tests cannot race for it
         run: node -e "import('electron').then((m) => console.log(m.default))"
-      # Type-checking does not depend on the shard, so one shard does it.
-      - name: Type-check the app
-        if: ${{ !cancelled() && matrix.shard == 1 }}
-        run: npx tsc --noEmit
       - name: Test the app
-        # Blocking. The suite never ran off this Mac until M4: it started at
-        # 2,468 of 2,550 failing on run 40233880246, and the merged Windows
-        # branch now reads 0 failures (run 40253047144: 2,529 of 2,564 passed,
-        # 35 gated). What it took, in case a future break looks familiar:
-        #   - electron unzips itself on the first import, so the step above
-        #     fetches it once instead of letting test files race for it.
-        #   - 30 macOS-only suites and 1 posix-only premise are gated, not
-        #     deleted, so they still run where they mean something.
-        #   - /tmp is not a folder on Windows (it is C:\tmp, if anything);
-        #     fixtures that need a short socket path keep /tmp on posix.
-        # Two test files at a time: four cores booting four Chromiums at once
-        # crashed scenarios silently, which reads as a failure with no output.
+        # Blocking. Pure headless unit tests run with --test-concurrency=2,
+        # while Electron GUI/integration tests run sequentially
+        # (--test-concurrency=1) so Chromium instances never contend on the
+        # 4-core Windows runner. The 17 UI/integration suites listed in $uiOwned
+        # run as their own blocking job (test-windows-ui) below so every suite
+        # stays gated by all-checks-passed and Windows Nightly without running
+        # twice on PRs.
         if: ${{ !cancelled() }}
+        shell: pwsh
         env:
           APEX_MENU_DIAGNOSTICS_DIR: ${{ runner.temp }}/native-menu-diagnostics
-        run: node --experimental-strip-types --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/4 tests/*.test.mjs
+        run: |
+          $uiOwned = @(
+            'electron-fixture-environment.test.mjs',
+            'browser-view-map.test.mjs',
+            'browser-view-focus-map.test.mjs',
+            'pane-map-browser.test.mjs',
+            'composer-dock-app.test.mjs',
+            'composer-dock-refit.test.mjs',
+            'composer-dock-rest.test.mjs',
+            'multi-composer-browser.test.mjs',
+            'multi-composer-frame.test.mjs',
+            'layout-picker.test.mjs',
+            'pane-head-browser.test.mjs',
+            'rich-draft-editor-browser.test.mjs',
+            'desktop-menu.test.mjs',
+            'local-computer-labels.test.mjs',
+            'settings-shortcut-labels.test.mjs',
+            'desktop-provenance.test.mjs',
+            'desktop-updater.test.mjs'
+          )
+          $electronPattern = "import.*electron|require\(['""]electron|spawn.*electron|appearance-app|electron-test"
+          $remaining = Get-ChildItem tests/*.test.mjs | Where-Object { $uiOwned -notcontains $_.Name } | Sort-Object Name
+          $electronTests = @()
+          $unitTests = @()
+          foreach ($file in $remaining) {
+            if (Select-String -Path $file.FullName -Pattern $electronPattern -Quiet) {
+              $electronTests += "tests/$($file.Name)"
+            } else {
+              $unitTests += "tests/$($file.Name)"
+            }
+          }
+          Write-Host "Shard ${{ matrix.shard }}/4: $($unitTests.Count) headless unit tests (concurrency=2), $($electronTests.Count) Electron tests (concurrency=1)"
+          if ($unitTests.Count -gt 0) {
+            node --experimental-strip-types --test --test-concurrency=2 --test-shard=${{ matrix.shard }}/4 @unitTests
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if ($electronTests.Count -gt 0) {
+            node --experimental-strip-types --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/4 @electronTests
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Preserve native menu crash evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
@@ -350,6 +447,48 @@ jobs:
           path: ${{ runner.temp }}/native-menu-diagnostics
           if-no-files-found: ignore
           retention-days: 7
+
+  # Blocking Windows desktop UI and integration suites (kept separate from
+  # test-windows-app so they run sequentially without compiling the Rust daemon
+  # or duplicating windows-desktop-ui.yml on PRs).
+  test-windows-ui:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Fetch Electron before tests can race its download
+        run: node -e "import('electron').then(m => console.log(m.default))"
+      # Check the native viewport and motion contract first. A broken fixture
+      # must fail here rather than produce dozens of misleading layout failures.
+      - name: Verify the native fixture environment
+        run: node --experimental-strip-types --test --test-concurrency=1 tests/electron-fixture-environment.test.mjs
+      - name: Test desktop interactions and Windows integrations
+        run: >-
+          node --experimental-strip-types --test --test-concurrency=1
+          tests/browser-view-map.test.mjs
+          tests/browser-view-focus-map.test.mjs
+          tests/pane-map-browser.test.mjs
+          tests/composer-dock-app.test.mjs
+          tests/composer-dock-refit.test.mjs
+          tests/composer-dock-rest.test.mjs
+          tests/multi-composer-browser.test.mjs
+          tests/multi-composer-frame.test.mjs
+          tests/layout-picker.test.mjs
+          tests/pane-head-browser.test.mjs
+          tests/rich-draft-editor-browser.test.mjs
+          tests/desktop-menu.test.mjs
+          tests/local-computer-labels.test.mjs
+          tests/settings-shortcut-labels.test.mjs
+          tests/desktop-provenance.test.mjs
+          tests/desktop-updater.test.mjs
 
   build:
     needs: changes
@@ -375,7 +514,7 @@ jobs:
 
   all-checks-passed:
     if: always()
-    needs: [changes, pick-runner, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-windows-app, build]
+    needs: [changes, pick-runner, typecheck, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-windows-app, test-windows-ui, build]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any job failed or was cancelled

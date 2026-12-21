@@ -31,18 +31,42 @@ struct LiveTargetHint: Equatable {
 /// One effect the helper may deliver. Refs are scoped to a view.
 enum LiveAct: Equatable {
   case click(ref: String)
+  /// A pixel of the screenshot the model was shown; resolved by `revalidateAt`, not by a ref.
+  case clickAt(at: [Int])
   case scroll(ref: String, direction: String, steps: Int)
+  case scrollAt(at: [Int], direction: String, steps: Int)
   case replace(ref: String, text: String)
   /// Insert at the caret; `ref` (optional) is focused first.
   case typeText(ref: String?, text: String)
+  /// Clicks the pixel first; the click must land in an editable field.
+  case typeTextAt(at: [Int], text: String)
   /// A wire combo such as `cmd+t`, sent to the target app. No element involved.
   case pressKey(keys: String)
+  /// Return into `ref`: revalidated like a click target, then sent only into the very field the session's last act
+  /// replaced (the backend's one-use edit record: same native element, same window, still holding exactly the typed
+  /// text), while it alone holds keyboard focus, is not secure, and the app is in front. Never focused or clicked first.
+  case pressKeyIn(ref: String, keys: String)
   /// The element this act names, if any. Keyboard acts may name none.
   var ref: String? {
     switch self {
     case .click(let r), .scroll(let r, _, _), .replace(let r, _): return r
     case .typeText(let r, _): return r
-    case .pressKey: return nil
+    case .pressKeyIn(let r, _): return r
+    case .clickAt, .scrollAt, .typeTextAt, .pressKey: return nil
+    }
+  }
+  /// Typing of any kind: a Return right after it relies on the field it typed into (`PriorEdit`).
+  var isTyping: Bool {
+    switch self {
+    case .typeText, .typeTextAt: return true
+    default: return false
+    }
+  }
+  /// The screenshot pixel this act names, if it names one instead of a ref.
+  var at: [Int]? {
+    switch self {
+    case .clickAt(let at), .scrollAt(let at, _, _), .typeTextAt(let at, _): return at
+    default: return nil
     }
   }
 }
@@ -71,6 +95,10 @@ protocol LiveBackend: AnyObject {
   /// For acts that name no element (`press_key`, an untargeted `type_text`): the bound window is
   /// still the one observed, in place and clear of the Island. Fails closed by default.
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws
+  /// For acts that name a screenshot pixel: window alive and unmoved, the view is the last one observed and
+  /// had a screenshot, the pixel is inside the window and clear of the Island, the element under it belongs to
+  /// the window and is not protected, and the pixels there still match the screenshot. Fails closed by default.
+  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws
   /// Posts exactly one effect and verifies it. `guardOpen` must be called immediately before every
   /// posted input event and throws when the fence has closed. Returns ActionCheck's `changed`.
   func deliver(_ act: LiveAct, view: UInt64, id: String, guardOpen: () throws -> Void) throws -> Bool?
@@ -78,17 +106,22 @@ protocol LiveBackend: AnyObject {
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double)
   /// Onset, takeover, stop: end any open dial with no further write.
   func abortDial()
+  /// Wired to the session's `driver/frame` notice. A backend without capture ignores it. The handler gets the
+  /// capture's generation and its revision: a new binding counts from one again.
+  func onFrameChange(_ handler: @escaping @Sendable (UInt64, UInt64) -> Void)
   /// Session over: release capture, observers and the input latch. Idempotent.
   func close()
 }
 
 extension LiveBackend {
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
+  func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { throw Refusal("stale") }
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
   func navigate(_ request: BrowserNavigation, guardOpen: () -> Bool) -> BrowserNavigation.Outcome { .refused }
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { .failure(Refusal("app_not_found")) }
   func page() throws -> LivePage { throw Refusal("not_allowed") }
   func abortDial() {}
+  func onFrameChange(_ handler: @escaping @Sendable (UInt64, UInt64) -> Void) {}
   func close() {}
 }
 
@@ -200,9 +233,21 @@ final class LiveSession: @unchecked Sendable {
   private let ledger = LiveActionLedger()
   /// The one action ⌘↵ approved and no act has spent yet. Set only by the key capture.
   private var approvedAction: String?
+  /// The planning generation the cue behind `approvedAction` was raised in. An approval never crosses a generation:
+  /// a cue pending when the Host moved on can't later deliver under a new one (primitive review of c83f2a78).
+  private var cueGeneration: UInt64 = 0
+  private var approvedGeneration: UInt64?
   /// Owner-enabled Autopilot: set only by a `driver/fence` open that says so, and cleared by everything that
   /// clears `approvedAction` or closes the fence (takeover, onset, stop, cue change, act).
   private var autopilotFence = false
+  /// The planning generation of a verified `replace_field` whose Return the Host may still send (`into`). One use:
+  /// spent by the next act of any kind, and voided by real input outside the Island (even while no fence is open:
+  /// the person may move between the edit and the Return), stop, a rebind or a closing fence.
+  private var armedReturn: UInt64?
+  /// The planning generation of an act the Host sent with `arm`: the very next act, if it is a Return, depends on it
+  /// and goes only while `armedReturn` still holds for it (primitive review of 9b2760b5: a Return after a cursor
+  /// typing step went into whatever field held focus next). Spent by the next act of any kind.
+  private var dependentReturn: UInt64?
   // Navigation has a separate one-shot approval. It never authorizes driver/act,
   // opens an input fence, changes the bound window or uses a model proposal.
   private struct NavigationCue {
@@ -224,6 +269,12 @@ final class LiveSession: @unchecked Sendable {
     self.session = session; self.backend = backend; self.capture = capture; self.config = config
     self.actionQueue = actionQueue; self.notifyQueue = notifyQueue
     self.send = send; self.onEscape = onEscape; self.onEnd = onEnd
+    // One notice per material repaint, off the capture queue. The Host keeps only the newest
+    // revision, so a burst cannot outrun it. The generation goes with it: a rebind restarts the
+    // revision, and a late notice from the previous window must not move the new one.
+    backend.onFrameChange { [weak self] generation, revision in
+      self?.notify("driver/frame", ["generation": NSNumber(value: generation), "revision": NSNumber(value: revision)])
+    }
   }
 
   // MARK: Test/inspection helpers
@@ -304,6 +355,7 @@ final class LiveSession: @unchecked Sendable {
   func shutdown() {
     lock.lock()
     ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1; approvedAction = nil; autopilotFence = false
+    armedReturn = nil; dependentReturn = nil
     lock.unlock()
     capture.stop()
     backend.abortDial()
@@ -342,7 +394,7 @@ final class LiveSession: @unchecked Sendable {
     }
     lock.lock()
     bound = false; fenceOpen = false; approvedAction = nil; takeoverLatched = false
-    autopilotFence = false; navigation = nil; browserCue = false
+    autopilotFence = false; navigation = nil; browserCue = false; armedReturn = nil; dependentReturn = nil
     lock.unlock()
     backend.abortDial()
     do {
@@ -359,7 +411,7 @@ final class LiveSession: @unchecked Sendable {
 
   private func observe(_ p: [String: Any]) -> Reply {
     guard let view = Self.uint(p["view"]), view >= 1, let detail = p["detail"] as? String,
-      detail == "ax" || detail == "ax+image" else { return .end }
+      detail == "ax" || detail == "ax+safe-image-v1" else { return .end }
     var crop: [Int]?
     if let raw = p["crop"] {
       guard let a = raw as? [Int], a.count == 4, a[2] >= 1, a[3] >= 1, a.allSatisfy({ $0 >= 0 }) else { return .end }
@@ -406,8 +458,17 @@ final class LiveSession: @unchecked Sendable {
     // Any non-rect fence invalidates a prepared browser action.
     navigation = nil
     if let intent { fenceIntent = intent }
+    var droppedCue = false
+    if gen > generation {
+      armedReturn = nil; dependentReturn = nil
+      // A new generation voids whatever the old one cued or approved: the approval was for that plan only.
+      approvedAction = nil; approvedGeneration = nil; autopilotFence = false
+      if cueAction != nil, !browserCue { droppedCue = true; cueAction = nil; cueSerial += 1; releasing = false }
+    }
     if gen >= generation { generation = gen }
+    defer { if droppedCue { capture.stop() } }
     if !open {
+      armedReturn = nil
       fenceOpen = false; autopilotFence = false
       // Onset closes the fence first: whatever was approved is void, and an open dial stops writing.
       approvedAction = nil; autopilotFence = false
@@ -449,6 +510,32 @@ final class LiveSession: @unchecked Sendable {
     else { return fail("refused", ["replace_field", "type_text"].contains(verb) ? "bad_value" : "bad_proposal") }
     guard proposal.view == view else { return fail("stale", "view_mismatch") }
     let text = value as? String
+    // `into`: the Host's own Return after a verified edit names the field it must land in. Host-built, outside the
+    // model's proposal grammar; only Return, and only that field while it holds focus (`LiveAct.pressKeyIn`).
+    let into = p["into"]
+    // `arm`: the Host asks for this edit to arm its one Return only when the request goes on after it. An edit with
+    // nothing after it arms nothing, so moving the mouse afterwards is not a takeover (review of e3d9064b).
+    if let raw = p["arm"] {
+      // A named replacement, a cursor typing step, or a key that is not itself a Return (primitive review of 9b2760b5).
+      // Never a click: no click is a Return's destination (primitive review of 9c8bb0f3).
+      let armable: Bool = {
+        switch proposal.verb {
+        case .replaceField: return true
+        case .typeText(let ref, _): return ref == nil
+        case .pressKey(let keys): return !Self.isReturn(keys)
+        default: return false
+        }
+      }()
+      guard let flag = raw as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), armable
+      else { return fail("refused", "bad_proposal") }
+    }
+    let arm = p["arm"] as? Bool == true
+    if let into {
+      // Return exactly as approved, modifiers included (Shift+Return is a new line, not Send: review of e3d9064b).
+      guard let ref = into as? String, LiveProposal.isRef(ref), case .pressKey(let keys) = proposal.verb,
+        Self.isReturn(keys)
+      else { return fail("refused", "bad_proposal") }
+    }
 
     // Atomic admission: all five binding fields, fence, cue, takeover, approval, ledger. Then `executing`.
     lock.lock()
@@ -458,8 +545,21 @@ final class LiveSession: @unchecked Sendable {
     let intentStale = binding.intentRevision < maxIntent
     maxIntent = max(maxIntent, binding.intentRevision)
     // One approval covers exactly one action; any effect attempt spends it, whatever the outcome.
-    let approved = approvedAction == id || (autopilotFence && fenceOpen && !takeoverLatched && cueAction == nil)
-    if Self.effectVerbs.contains(verb) { approvedAction = nil; autopilotFence = false }
+    let approved = (approvedAction == id && approvedGeneration == binding.planningGeneration
+        && binding.planningGeneration == generation)
+      || (autopilotFence && fenceOpen && !takeoverLatched && cueAction == nil)
+    if Self.effectVerbs.contains(verb) { approvedAction = nil; approvedGeneration = nil; autopilotFence = false }
+    // The Host's Return spends the edit's arming; any other act voids it. Taken before any refusal below, so a
+    // refused or failed Return can never be tried again.
+    let armed = armedReturn == binding.planningGeneration
+    let dependent = dependentReturn == binding.planningGeneration
+    if Self.effectVerbs.contains(verb) || into != nil { armedReturn = nil; dependentReturn = nil }
+    if arm { dependentReturn = binding.planningGeneration }
+    if into != nil, !armed { lock.unlock(); return fail("refused", "submit_unarmed") }
+    // A Return that follows an armed step goes only on that step's arming: verified, and nothing real in between.
+    if dependent, into == nil, case .pressKey(let keys) = proposal.verb, Self.isReturn(keys), !armed {
+      lock.unlock(); return fail("refused", "submit_unarmed")
+    }
     let state = LiveHelperState(session: session, generation: generation, intent: fenceIntent ?? (intentStale ? maxIntent : binding.intentRevision),
       latestView: latestView, fenceOpen: fenceOpen, takeover: takeoverLatched)
     if cueAction != nil { lock.unlock(); return fail("refused", "cue_pending") }
@@ -497,7 +597,9 @@ final class LiveSession: @unchecked Sendable {
     let act: LiveAct
     switch effect {
     case .click(let ref): act = .click(ref: ref)
+    case .clickAt(let at): act = .clickAt(at: at)
     case .scroll(let ref, let direction, let steps): act = .scroll(ref: ref, direction: direction, steps: steps)
+    case .scrollAt(let at, let direction, let steps): act = .scrollAt(at: at, direction: direction, steps: steps)
     case .replaceField(let ref, let typed):
       guard (try? ApexDriver(["snapshot": "live", "element": 1, "text": typed])) != nil else { return fail("refused", "bad_value") }
       act = .replace(ref: ref, text: typed)
@@ -505,14 +607,23 @@ final class LiveSession: @unchecked Sendable {
       // Second, independent check; the multi-line rule applies to this verb only.
       guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
       act = .typeText(ref: ref, text: typed)
+    case .typeTextAt(let at, let typed):
+      guard LivePolicy.typeTextOK(typed) else { return fail("refused", "bad_value") }
+      act = .typeTextAt(at: at, text: typed)
     case .pressKey(let keys):
       guard LiveKeys.isCombo(keys) else { return fail("refused", "bad_proposal") }
-      act = .pressKey(keys: keys)
+      act = (into as? String).map { .pressKeyIn(ref: $0, keys: keys) } ?? .pressKey(keys: keys)
     }
     do {
       if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
+      else if let at = act.at { try backend.revalidateAt(view: view, at: at, exempt: exempt) }
       else { try backend.revalidateWindow(view: view, exempt: exempt) }
-    } catch { return fail("stale", "revalidate_failed") }
+    } catch {
+      guard act.at != nil else { return fail("stale", "revalidate_failed") }
+      // A pixel act: the pixels changing is stale (the host re-plans); any other refusal ends the goal.
+      let code = Self.revalidateCode(error)
+      return code == "content_changed" ? fail("stale", "content_changed") : fail("refused", code)
+    }
     let pg = binding.planningGeneration
     let guardOpen: () throws -> Void = { [self] in
       lock.lock(); let open = fenceOpen && generation == pg && !takeoverLatched && !stopping; lock.unlock()
@@ -522,7 +633,14 @@ final class LiveSession: @unchecked Sendable {
       try guardOpen()
       let changed = try backend.deliver(act, view: view, id: id, guardOpen: guardOpen)
       switch changed {
-      case .some(true): return receipt(id, view, "verified", 1, "changed")
+      case .some(true):
+        // A verified replacement arms exactly one Host Return into it, unless anything interrupted meanwhile.
+        if arm, Self.armable(act) {
+          lock.lock()
+          if generation == pg, !takeoverLatched, !stopping { armedReturn = pg }
+          lock.unlock()
+        }
+        return receipt(id, view, "verified", 1, "changed")
       case .some(false): return receipt(id, view, "no_visible_change", 1, "no_visible_change")
       case .none: return receipt(id, view, "not_checked", 1, "not_checked")
       }
@@ -532,6 +650,26 @@ final class LiveSession: @unchecked Sendable {
       // Thrown after delivery may have started: never retry.
       return receipt(id, view, "uncertain", 1, "delivery_uncertain")
     }
+  }
+
+  /// The acts whose verification can arm the Host's one Return after them (`arm`).
+  static func armable(_ act: LiveAct) -> Bool {
+    switch act {
+    case .replace, .typeText(nil, _): return true
+    case .pressKey(let keys): return !isReturn(keys)
+    default: return false
+    }
+  }
+
+  /// A Return combo the Host may send `into` a field: Return, optionally held with modifiers.
+  static func isReturn(_ keys: String) -> Bool {
+    keys.split(separator: "+", omittingEmptySubsequences: false).last == "return" && LiveKeys.isCombo(keys)
+  }
+
+  /// The refusal code of a failed pixel-act revalidation, short and safe to put in a receipt.
+  static func revalidateCode(_ error: Error) -> String {
+    guard let refusal = error as? Refusal else { return "revalidate_failed" }
+    return LiveHelperBackend.shortCode(refusal)
   }
 
   // MARK: driver/dial
@@ -665,6 +803,7 @@ final class LiveSession: @unchecked Sendable {
     }
     browserCue = navigation != nil
     cueAction = id; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
+    cueGeneration = generation
     let serial = cueSerial
     lock.unlock()
     let started = capture.start { [weak self] key in self?.captured(key, serial: serial) }
@@ -729,7 +868,10 @@ final class LiveSession: @unchecked Sendable {
     if browserCue {
       if approved { navigation?.approved = true } else { navigation = nil }
     } else {
-      approvedAction = approved ? action : nil
+      // Approved only for the generation the cue was raised in, and only while that generation is current.
+      let current = approved && cueGeneration == generation
+      approvedAction = current ? action : nil
+      approvedGeneration = current ? cueGeneration : nil
     }
     lock.unlock()
     capture.stop()
@@ -758,9 +900,19 @@ final class LiveSession: @unchecked Sendable {
   /// synchronously (flag flip under a short lock); the notification is sent off-thread.
   func human(_ e: LiveHumanEvent) {
     lock.lock()
-    guard !ended, fenceOpen || executing || cueAction != nil || navigation != nil else { lock.unlock(); return }
+    // An approved action not yet spent is live: real input between ⌘↵ and the act takes over and voids it
+    // (primitive review of c83f2a78: a click, key or wheel there let the approved act deliver).
+    let active = fenceOpen || executing || cueAction != nil || navigation != nil || approvedAction != nil
+    // Between a verified edit and the Host's Return, or between ⌘↵ and the act it approved, no fence is open, but
+    // real input still ends the goal. Letting go of ⌘↵ (⌘ alone, Return's key-up) is not input.
+    let armedOnly = !(fenceOpen || executing || cueAction != nil || navigation != nil)
+      && (armedReturn != nil || approvedAction != nil)
+    guard !ended, active || armedOnly else { lock.unlock(); return }
     if e.kind != .key, e.kind != .flags, islandRects.contains(where: { $0.contains(e.location) }) { lock.unlock(); return }
-    guard let reason = Self.takeoverReason(e, releasing: releasing, cuePending: cueAction != nil) else { lock.unlock(); return }
+    let letGo = releasing || armedOnly || approvedAction != nil
+    guard let reason = Self.takeoverReason(e, releasing: letGo, cuePending: cueAction != nil || letGo)
+    else { lock.unlock(); return }
+    armedReturn = nil
     let hadCue = cueAction != nil
     navigation = nil
     fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false

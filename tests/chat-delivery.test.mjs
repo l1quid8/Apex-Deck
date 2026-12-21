@@ -712,3 +712,28 @@ test('a bot left behind by a move is named, never shown by its raw id', () => {
   // A name the catalog does know is used as it is.
   assert.equal(leftBehindWords(move, (id) => (id === 'muse-7' ? 'Muse' : undefined))[1], 'Muse stayed behind: The saved profile for this agent is unknown.');
 });
+
+test('retry, sendAnyway, and takeBack preserve selected skills', async () => {
+  const h = harness();
+  const id = h.controller.enqueue('chat', 'polish header', ['null'], ['ui-101', 'mobile-design']);
+  await h.controller.send('chat', id);
+  assert.deepEqual(h.calls.find(call => call[0] === 'post')[3].skills, ['ui-101', 'mobile-design']);
+
+  // sendAnyway on a running/uncertain message carries the original skills.
+  const resentId = await h.controller.sendAnyway('chat', id, { acknowledgeDuplicateRisk: true });
+  const resentCall = h.calls.filter(call => call[0] === 'post').at(-1);
+  assert.equal(resentCall[3].clientMessageId, resentId);
+  assert.deepEqual(resentCall[3].skills, ['ui-101', 'mobile-design']);
+
+  // Stop the remote message, observe interrupted state, and retry with skills intact.
+  await h.rpc.stop(A.id, 'r1');
+  await h.controller.observe('chat', A.id, 'r1', h.remote.get('studio/r1'));
+  const retriedId = await h.controller.retry('chat', id);
+  const retriedCall = h.calls.filter(call => call[0] === 'post').at(-1);
+  assert.equal(retriedCall[3].clientMessageId, retriedId);
+  assert.deepEqual(retriedCall[3].skills, ['ui-101', 'mobile-design']);
+
+  // takeBack on an unsent message returns both text and skills.
+  const unsentId = h.controller.enqueue('chat', 'queued draft', ['null'], ['code-review']);
+  assert.deepEqual(h.controller.takeBack('chat', unsentId), { text: 'queued draft', skills: ['code-review'] });
+});

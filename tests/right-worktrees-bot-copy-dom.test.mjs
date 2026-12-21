@@ -16,6 +16,8 @@ test('copy tab has no check setup, confirms discard and renders stalled and acti
     window.saves=[];window.removes=[];window.opened=[];
     let items=[{path:'/repo',branch:'main',main:true,changes:0},...copies.map(([bot,threadTitle,state,reason],i)=>({path:'/copies/'+bot+'/work',branch:null,locked:true,changes:i+1,copy:{bot,thread:'thread-'+i,threadTitle,state,reason}}))].map(x=>({head:'abcd1234',main:false,locked:false,prunable:false,changes:0,task:false,...x}));
     const backend={worktreeList:async()=>({root:'/repo',items,checkCommand:'npx tsc --noEmit'}),botCopiesSetCheck:async(root,cmd)=>{window.saves.push([root,cmd]);},worktreeRemove:async(root,target,force)=>{window.removes.push([root,target,force]);if(!force)throw Error('has-changes:confirm');items=items.filter(i=>i.path!==target);}};
+    const interval=window.setInterval;window.setInterval=(cb,ms,...args)=>{if(ms===10000)window.poll=cb;return interval(cb,ms,...args)};
+    window.hold=()=>{const read=backend.worktreeList;window.reads=0;backend.worktreeList=async()=>{window.reads++;await new Promise(r=>window.resume=r);return read()};window.release=()=>{backend.worktreeList=read;window.resume()}};
     createRoot(document.getElementById('root')).render(React.createElement(RightWorktreesTab,{root:'/repo',backend,visible:true,onMount(){},onOpen(p){window.opened.push(p);}}));
   </script></body></html>`;
   const server=await createServer({cacheDir:path.join(temp,'cache'),server:{port:0},logLevel:'error',plugins:[{name:'copy-tab-fixture',configureServer(s){s.middlewares.use('/__copy_tab',async(_req,res)=>{res.setHeader('Content-Type','text/html');res.end(await s.transformIndexHtml('/__copy_tab',html));});}}]});
@@ -27,6 +29,9 @@ test('copy tab has no check setup, confirms discard and renders stalled and acti
       const{app,BrowserWindow}=require('electron');const fs=require('node:fs');const assert=require('node:assert/strict');
       app.whenReady().then(async()=>{const win=new BrowserWindow({show:false,width:440,height:740,webPreferences:{contextIsolation:true,backgroundThrottling:false}});const run=fn=>win.webContents.executeJavaScript('('+fn.toString()+')()');const wait=async fn=>{for(let i=0;i<240;i++){if(await run(fn))return;await new Promise(r=>setTimeout(r,25));}throw Error('Timed out '+fn);};try{
         await win.loadURL(${JSON.stringify(url)});await wait(()=>document.querySelectorAll('.right-worktrees-row').length===4);
+        await wait(()=>!!window.poll);
+        assert.equal(await run(()=>{window.hold();window.poll();window.poll();return window.reads}),1);
+        await run(()=>window.release());
         // The check setup is gone: no field, no label, no status, and no save call.
         assert.equal(await run(()=>document.querySelector('.right-worktrees-check')),null);
         assert.equal(await run(()=>document.body.innerText.includes('Check after each fold-back')),false);

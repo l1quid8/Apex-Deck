@@ -493,6 +493,8 @@ pub struct ClientMessageRequest {
     pub text_sha256: String,
     pub targets: Vec<ParticipantId>,
     pub voice: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
 }
 
 impl ClientMessageRequest {
@@ -500,12 +502,21 @@ impl ClientMessageRequest {
         format!("{:x}", Sha256::digest(text.as_bytes()))
     }
 
-    fn new(text: &str, targets: Vec<ParticipantId>, voice: bool) -> Self {
-        Self { text_sha256: Self::fingerprint(text), targets, voice }
+    fn new(text: &str, targets: Vec<ParticipantId>, voice: bool, skills: Vec<String>) -> Self {
+        Self {
+            text_sha256: Self::fingerprint(text),
+            targets,
+            voice,
+            skills: crate::deck_skills::normalize_skills(&skills).valid,
+        }
     }
 
     pub(crate) fn matches_text(&self, text: &str) -> bool {
         self.text_sha256 == Self::fingerprint(text)
+    }
+
+    pub(crate) fn matches_skills(&self, skills: &[String]) -> bool {
+        self.skills == crate::deck_skills::normalize_skills(skills).valid
     }
 }
 
@@ -520,6 +531,8 @@ impl<'de> Deserialize<'de> for ClientMessageRequest {
             targets: Vec<ParticipantId>,
             #[serde(default)]
             voice: bool,
+            #[serde(default)]
+            skills: Vec<String>,
         }
         let saved = SavedRequest::deserialize(deserializer)?;
         // Old ledgers stored the entire body. Migrate while loading so even
@@ -529,7 +542,7 @@ impl<'de> Deserialize<'de> for ClientMessageRequest {
             (None, Some(text)) => Self::fingerprint(&text),
             (None, None) => return Err(serde::de::Error::missing_field("textSha256")),
         };
-        Ok(Self { text_sha256, targets: saved.targets, voice: saved.voice })
+        Ok(Self { text_sha256, targets: saved.targets, voice: saved.voice, skills: saved.skills })
     }
 }
 
@@ -1338,12 +1351,24 @@ impl Room {
     }
 
     pub(crate) fn push(&mut self, speaker: Speaker, text: String, on_event: EventSink<'_>) {
+        self.push_with_skills(speaker, text, vec![], on_event);
+    }
+
+    pub(crate) fn push_with_skills(&mut self, speaker: Speaker, text: String, skills: Vec<String>, on_event: EventSink<'_>) {
         let servers = if speaker == Speaker::Human { crate::server_request::parse_server_requests(&text) } else { vec![] };
+        let (skills, dropped_skills) = if speaker == Speaker::Human {
+            let normalized = crate::deck_skills::normalize_skills(&skills);
+            let mut dropped = normalized.dropped_unknown;
+            dropped.extend(normalized.truncated);
+            (normalized.valid, dropped)
+        } else {
+            (vec![], vec![])
+        };
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as u64);
         let reply_to_client_message_id = self.reply_client_message_id.clone();
         let origin_seq = Some(self.next_origin_seq);
         self.next_origin_seq = self.next_origin_seq.saturating_add(1);
-        let message = Message { origin_seq, origin: None, client_message_id: None, reply_to_client_message_id: reply_to_client_message_id.clone(), late_reply_from: None, servers, seq: self.transcript.len(), speaker, text, at };
+        let message = Message { origin_seq, origin: None, client_message_id: None, reply_to_client_message_id: reply_to_client_message_id.clone(), late_reply_from: None, servers, skills, dropped_skills, seq: self.transcript.len(), speaker, text, at };
         if let Some(record) = reply_to_client_message_id.and_then(|id| self.client_messages.get_mut(&id)) { record.reply_seqs.push(message.seq); }
         self.transcript.push(message.clone());
         on_event(RoomEvent::MessageAdded { message });
@@ -1408,11 +1433,11 @@ impl Room {
             return Ok(None);
         };
         let targets = vec![participant.clone()];
-        let request = ClientMessageRequest::new(&held.text, targets, false);
+        let request = ClientMessageRequest::new(&held.text, targets, false, held.skills.clone());
         let result = if self.client_messages.contains_key(id) {
             Err("client message ID already accepted".into())
         } else {
-            self.accept_new_client_message(id, &held.text, request, held.keep_default, commit)
+            self.accept_new_client_message(id, &held.text, held.skills, request, held.keep_default, commit)
         };
         if result.is_err() {
             self.participant_holds = previous;
@@ -1455,11 +1480,25 @@ impl Room {
         &mut self, speaker: Speaker, text: &str, targets: Vec<ParticipantId>, keep_default: bool,
         commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
     ) -> Result<Message, String> {
-        self.accept_post_with_id(speaker, text, targets, keep_default, None, commit)
+        self.accept_post_with_skills(speaker, text, vec![], targets, keep_default, commit)
+    }
+
+    pub(crate) fn accept_post_with_skills(
+        &mut self, speaker: Speaker, text: &str, skills: Vec<String>, targets: Vec<ParticipantId>, keep_default: bool,
+        commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+    ) -> Result<Message, String> {
+        self.accept_post_with_id_and_skills(speaker, text, skills, targets, keep_default, None, commit)
     }
 
     pub(crate) fn accept_post_with_id(
         &mut self, speaker: Speaker, text: &str, targets: Vec<ParticipantId>, keep_default: bool,
+        client_id: Option<String>, commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+    ) -> Result<Message, String> {
+        self.accept_post_with_id_and_skills(speaker, text, vec![], targets, keep_default, client_id, commit)
+    }
+
+    pub(crate) fn accept_post_with_id_and_skills(
+        &mut self, speaker: Speaker, text: &str, skills: Vec<String>, targets: Vec<ParticipantId>, keep_default: bool,
         client_id: Option<String>, commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
     ) -> Result<Message, String> {
         let previous_targets = self.last_targets.clone();
@@ -1467,7 +1506,7 @@ impl Room {
         let previous_origin = self.next_origin_seq;
         let reply_record = self.reply_client_message_id.as_ref()
             .and_then(|id| self.client_messages.get(id).map(|record| (id.clone(), record.clone())));
-        self.push(speaker, text.into(), &|_| {});
+        self.push_with_skills(speaker, text.into(), skills, &|_| {});
         self.transcript.last_mut().unwrap().client_message_id = client_id;
         if let Err(error) = commit(&self.snapshot()) {
             self.transcript.pop();
@@ -1495,23 +1534,32 @@ impl Room {
 
     /// Called while the concurrent room holds its transcript mutex. Saving is
     /// part of acceptance: a failed commit restores all request state.
+    #[cfg(test)]
     pub(crate) fn accept_client_message(
         &mut self, id: &str, text: &str, targets: Vec<ParticipantId>, voice: bool, keep_default: bool,
         commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
     ) -> Result<Option<Message>, String> {
+        self.accept_client_message_with_skills(id, text, vec![], targets, voice, keep_default, commit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accept_client_message_with_skills(
+        &mut self, id: &str, text: &str, skills: Vec<String>, targets: Vec<ParticipantId>, voice: bool, keep_default: bool,
+        commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
+    ) -> Result<Option<Message>, String> {
         if id.is_empty() || id.len() > 128 || text.trim().is_empty() { return Err("invalid client message".into()); }
         if self.participant_holds.reserves_message(id) { return Err("client message ID reserved for a held message".into()); }
-        let request = ClientMessageRequest::new(text, targets, voice);
+        let request = ClientMessageRequest::new(text, targets, voice, skills.clone());
         if let Some(record) = self.client_messages.get(id) {
             if record.state == ClientMessageState::Fenced { return Err("this message moved to another machine".into()); }
             if record.request.as_ref().is_some_and(|prior| prior != &request) { return Err("client message ID reused with different content".into()); }
             return Ok(None);
         }
-        self.accept_new_client_message(id, text, request, keep_default, commit).map(Some)
+        self.accept_new_client_message(id, text, skills, request, keep_default, commit).map(Some)
     }
 
     fn accept_new_client_message(
-        &mut self, id: &str, text: &str, request: ClientMessageRequest, keep_default: bool,
+        &mut self, id: &str, text: &str, skills: Vec<String>, request: ClientMessageRequest, keep_default: bool,
         commit: &(dyn Fn(&RoomSnapshot) -> Result<(), String> + Send + Sync),
     ) -> Result<Message, String> {
         if id.starts_with("apex-print:") {
@@ -1524,7 +1572,7 @@ impl Room {
         let reply_record = self.reply_client_message_id.as_ref()
             .and_then(|id| self.client_messages.get(id).map(|record| (id.clone(), record.clone())));
         self.client_messages.insert(id.into(), ClientMessageRecord { state: ClientMessageState::Running, reply_seqs: vec![], human_seq: Some(seq), request: Some(request) });
-        self.push(Speaker::Human, text.into(), &|_| {});
+        self.push_with_skills(Speaker::Human, text.into(), skills, &|_| {});
         self.transcript.last_mut().unwrap().client_message_id = Some(id.into());
         if let Err(error) = commit(&self.snapshot()) {
             self.transcript.pop();
@@ -1682,7 +1730,11 @@ impl Room {
             effort_override: None,
             access: Some(effective_access),
             notes: self.transcript.iter().rev().find(|m| visible(m) && m.speaker == Speaker::Human)
-                .map(|m| crate::server_request::prompt_section(&m.text)).unwrap_or_default(),
+                .map(|m| {
+                    let mut notes = crate::server_request::prompt_section(&m.text);
+                    notes.push_str(&crate::deck_skills::prompt_section(&m.skills));
+                    notes
+                }).unwrap_or_default(),
             room_reply: true,
             system: self.turn_system(&system_config, answers, capability, plan),
             turns,
@@ -1703,6 +1755,7 @@ impl Room {
     pub fn next_steps_request_with_answers(&self, id: &ParticipantId, answers: bool, prompt: &str) -> Option<(Arc<dyn Participant>, TurnRequest)> {
         let (participant, mut request) = self.request_for_capability(id, answers, GeneratedUiCapability::Unsupported)?;
         request.room_reply = false;
+        request.notes.clear();
         // Suggesting is not planning, even while the thread plans.
         if request.plan {
             request.plan = false;
@@ -2555,5 +2608,142 @@ mod approver_tests {
         assert_eq!(targets, vec![ParticipantId::new("null"), ParticipantId::new("cast")]);
         assert_eq!(room.snapshot().untagged_responders, targets);
         assert_eq!(room.resolve_targets("follow up"), targets);
+    }
+
+    #[test]
+    fn old_message_json_without_skills_parses_and_empty_skills_are_omitted() {
+        let legacy = serde_json::json!({
+            "seq": 0,
+            "speaker": { "kind": "human" },
+            "text": "hello"
+        });
+        let msg: Message = serde_json::from_value(legacy).unwrap();
+        assert!(msg.skills.is_empty());
+        assert!(msg.dropped_skills.is_empty());
+        let wire = serde_json::to_value(&msg).unwrap();
+        assert!(wire.get("skills").is_none());
+        assert!(wire.get("droppedSkills").is_none());
+    }
+
+    #[test]
+    fn skills_inject_for_that_turn_and_retry_only_and_drop_unknowns_cleanly() {
+        let mut room = Room::new(vec![
+            Arc::new(crate::testing::ScriptedParticipant::new("a", &["first", "second"])),
+        ], RoomOptions::default());
+        let save = |_: &RoomSnapshot| Ok(());
+        let a = ParticipantId::new("a");
+
+        let posted = room.accept_post_with_skills(
+            Speaker::Human,
+            "@a redesign the header",
+            vec!["ui-101".into(), "removed-skill".into(), "ui-101".into()],
+            vec![a.clone()],
+            false,
+            &save,
+        ).unwrap();
+        assert_eq!(posted.skills, vec!["ui-101"]);
+        assert_eq!(posted.dropped_skills, vec!["removed-skill"]);
+
+        // Overflow past MAX_MESSAGE_SKILLS is surfaced in dropped_skills rather than silently lost.
+        let ten: Vec<String> = crate::deck_skills::BUNDLED_SKILLS.iter().take(10).map(|s| s.id.to_string()).collect();
+        let capped = room.accept_post_with_skills(
+            Speaker::Human,
+            "@a overflow check",
+            ten.clone(),
+            vec![a.clone()],
+            false,
+            &save,
+        ).unwrap();
+        assert_eq!(capped.skills, ten[..crate::deck_skills::MAX_MESSAGE_SKILLS]);
+        assert_eq!(capped.dropped_skills, ten[crate::deck_skills::MAX_MESSAGE_SKILLS..]);
+
+        // Re-post the single-skill message so the turn/retry checks below inspect it.
+        room.accept_post_with_skills(
+            Speaker::Human,
+            "@a redesign the header again",
+            vec!["ui-101".into(), "removed-skill".into(), "ui-101".into()],
+            vec![a.clone()],
+            false,
+            &save,
+        ).unwrap();
+
+        // First turn and same-turn retry both derive notes from the human message's skills.
+        let (_, req1) = room.request_for(&a).unwrap();
+        assert!(req1.notes.contains("Deck Skill: UI 101 (ui-101)"));
+        assert!(!req1.notes.contains("removed-skill"));
+        let (_, req_retry) = room.request_for(&a).unwrap();
+        assert_eq!(req1.notes, req_retry.notes);
+
+        // Next-steps suggestion request must not re-inject skill notes.
+        let (_, next_req) = room.next_steps_request(&a).unwrap();
+        assert!(next_req.notes.is_empty());
+
+        // Next human message with no skills drops them completely.
+        room.accept_post_with_skills(Speaker::Human, "@a thanks", vec![], vec![a.clone()], false, &save).unwrap();
+        let (_, req2) = room.request_for(&a).unwrap();
+        assert!(!req2.notes.contains("Deck Skill:"));
+    }
+
+    #[test]
+    fn client_message_idempotency_tracks_skills_and_held_messages_preserve_them() {
+        let mut room = Room::new(vec![
+            Arc::new(crate::testing::ScriptedParticipant::new("a", &[])),
+        ], RoomOptions::default());
+        let save = |_: &RoomSnapshot| Ok(());
+        let a = ParticipantId::new("a");
+
+        // Same client_message_id + same skills retries cleanly; different skills errors.
+        let accepted = room.accept_client_message_with_skills(
+            "msg-1",
+            "check spacing",
+            vec!["ui-101".into()],
+            vec![a.clone()],
+            false,
+            false,
+            &save,
+        ).unwrap();
+        assert!(accepted.is_some());
+        let retry_same = room.accept_client_message_with_skills(
+            "msg-1",
+            "check spacing",
+            vec!["ui-101".into(), "ui-101".into()],
+            vec![a.clone()],
+            false,
+            false,
+            &save,
+        ).unwrap();
+        assert!(retry_same.is_none());
+        let retry_diff = room.accept_client_message_with_skills(
+            "msg-1",
+            "check spacing",
+            vec!["code-review".into()],
+            vec![a.clone()],
+            false,
+            false,
+            &save,
+        );
+        assert!(retry_diff.is_err());
+
+        // Held message preserves skills when accepted into the transcript.
+        room.update_participant_holds(|holds| {
+            holds.pause(a.clone(), "p-1".into());
+            Ok(())
+        }, &save).unwrap();
+        room.enqueue_held_message(&a, "p-1", crate::HeldMessage {
+            id: "held-1".into(),
+            text: "audit auth".into(),
+            interactive_answers: None,
+            keep_default: false,
+            skills: vec!["security-review".into(), "missing-skill".into()],
+        }, &save).unwrap();
+        room.update_participant_holds(|holds| {
+            assert!(holds.resume(&a, "p-1"));
+            Ok(())
+        }, &save).unwrap();
+        let drained = room.accept_held_message(&a, "p-1", "held-1", &save).unwrap().unwrap();
+        assert_eq!(drained.skills, vec!["security-review"]);
+        assert_eq!(drained.dropped_skills, vec!["missing-skill"]);
+        let (_, req) = room.request_for(&a).unwrap();
+        assert!(req.notes.contains("Deck Skill: Security Review (security-review)"));
     }
 }

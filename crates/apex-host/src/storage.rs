@@ -120,6 +120,8 @@ pub struct ChatRoomMeta {
     pub title_managed: bool,
     #[serde(default)]
     pub title_auto: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub working_phrases: Vec<String>,
     #[serde(default)]
     pub archive_managed: bool,
     #[serde(default)]
@@ -188,6 +190,8 @@ pub struct ChatListEntry {
     pub metadata_revision: u64,
     #[serde(default)]
     pub title_explicit: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub working_phrases: Vec<String>,
     #[serde(default)]
     pub archive_explicit: bool,
     pub id: String,
@@ -1390,6 +1394,7 @@ impl Store {
         let promoted_titled = !crate::thread_titles::is_placeholder_title(&intent.title);
         let work_meta = ChatRoomMeta {
             title: intent.title.clone(),
+            working_phrases: chat.working_phrases.clone(),
             title_managed: promoted_titled && (chat.title_managed || !chat.title_auto),
             title_auto: promoted_titled && !chat.title_managed && chat.title_auto,
             updated_at: now,
@@ -1663,6 +1668,7 @@ impl Store {
             out.push(ChatListEntry {
                 metadata_revision: meta.metadata_revision,
                 title_explicit,
+                working_phrases: meta.working_phrases,
                 archive_explicit: meta.archive_managed,
                 id,
                 kind: saved.snapshot.kind,
@@ -2214,11 +2220,11 @@ mod tests {
         let mut snapshot = Room::new(roster.clone(), RoomOptions::default()).snapshot();
         let first = HeldMessage {
             id: "first".into(), text: "already accepted".into(),
-            interactive_answers: None, keep_default: false,
+            interactive_answers: None, keep_default: false, skills: vec![],
         };
         let second = HeldMessage {
             id: "second".into(), text: "still waiting".into(),
-            interactive_answers: None, keep_default: false,
+            interactive_answers: None, keep_default: false, skills: vec![],
         };
         snapshot.participant_holds.pause(participant.clone(), "before-restart".into());
         for message in [first.clone(), second.clone()] {

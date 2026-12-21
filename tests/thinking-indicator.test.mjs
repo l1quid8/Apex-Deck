@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { register } from "node:module";
 
 register(new URL("./helpers/tsx-loader.mjs", import.meta.url), { parentURL: import.meta.url });
 const React = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
 const motion = await import("../src/thinkingMotion.ts");
+const { COMPANION_PHRASES } = await import("../src/liveCompanionEngine.ts");
+const { ParticleActivity } = await import("../src/ParticleActivity.tsx");
 const { ThinkingGlyph } = await import("../src/ThinkingGlyph.tsx");
 const { PhoneWorkingTurn } = await import("../src/phone/PhoneWorkingTurn.tsx");
 const phoneAppearance = await import("../src/phone/appearance.ts");
@@ -19,6 +22,8 @@ const {
   createShapeBag,
   drawShape,
   endThinking,
+  suspendThinking,
+  thinkingShapeFor,
   fitCanvas,
   geometry,
   inkAt,
@@ -119,6 +124,27 @@ test("a turn keeps the shape it was given, and random draws once per turn", () =
   clearThinking();
 });
 
+test("shared and remounted views keep one shape, while detached history stays bounded", () => {
+  clearThinking();
+  const random = { ...DEFAULT_THINKING_INDICATOR, random: true };
+  const first = beginThinking("pinned", random);
+  assert.equal(beginThinking("pinned", random), first);
+  suspendThinking("pinned");
+  const second = beginThinking("detached", random);
+  suspendThinking("detached");
+  assert.equal(beginThinking("detached", random), second);
+  suspendThinking("detached");
+  for (let i = 0; i < 300; i++) {
+    beginThinking(String(i), random);
+    suspendThinking(String(i));
+  }
+  assert.equal(thinkingShapeFor("pinned"), first);
+  assert.equal(thinkingShapeFor("detached"), undefined);
+  endThinking("299");
+  assert.equal(thinkingShapeFor("299"), undefined);
+  clearThinking();
+});
+
 test("with random off every turn takes the chosen shape", () => {
   clearThinking();
   const prefs = { ...DEFAULT_THINKING_INDICATOR, shape: "helix" };
@@ -130,6 +156,7 @@ test("with random off every turn takes the chosen shape", () => {
 // ---- Color cycle ----
 
 test("the cycle starts on mint, repeats every twelve seconds and stays valid", () => {
+  assert.equal(inkAt(-0.001), CYCLE_COLORS[0], "a slightly early first frame starts on mint");
   assert.equal(inkAt(0), CYCLE_COLORS[0]);
   assert.equal(inkAt(12), inkAt(0));
   assert.equal(inkAt(24), inkAt(0));
@@ -240,11 +267,12 @@ test("the backing buffer follows the pixel ratio, capped at 3", () => {
 
 // ---- The glyph in a working line ----
 
-test("the glyph is a hidden canvas sized from the saved preference", () => {
+test("the decorative canvas leaves its size to CSS and allocates nothing during render", () => {
   const html = renderToStaticMarkup(React.createElement(ThinkingGlyph, { runKey: "k", prefs: DEFAULT_THINKING_INDICATOR }));
   assert.match(html, /class="thinking-glyph"/);
   assert.match(html, /aria-hidden="true"/);
-  assert.match(html, /width:22px/);
+  assert.doesNotMatch(html, /style=|width=|height=/);
+  assert.equal(thinkingShapeFor("k"), undefined);
   clearThinking();
 });
 
@@ -254,26 +282,40 @@ const workingTurn = (over = {}) => renderToStaticMarkup(React.createElement(Phon
   asking: false, companion: null, onStop: noop, ...over,
 }));
 
-test("the phone line shows the glyph instead of the dots when it is set", () => {
-  const html = workingTurn({ thinkingIndicator: DEFAULT_THINKING_INDICATOR, runKey: "p:null:1" });
-  assert.match(html, /class="thinking-glyph"/);
-  assert.doesNotMatch(html, /working-dots/);
-  assert.match(html, /role="status">Null is thinking…/);
-  assert.match(html, /aria-label="Stop Null"/);
+test("desktop and phone pair one particle with a decorative phrase and a stable status", () => {
+  const prefs = DEFAULT_THINKING_INDICATOR;
+  const desktop = renderToStaticMarkup(React.createElement(ParticleActivity, { prefs, runKey: "desktop", status: "Thinking" }));
+  const phone = workingTurn({ companion: "full", thinkingIndicator: prefs, runKey: "phone" });
+  for (const html of [desktop, phone]) {
+    const phrase = html.match(/class="lc-phrase" aria-hidden="true">([^<]+)</)?.[1];
+    assert.ok(COMPANION_PHRASES.includes(phrase), phrase);
+    assert.equal(html.match(/class="thinking-glyph"/g)?.length, 1);
+    assert.equal(html.match(/role="status"/g)?.length, 1);
+    assert.doesNotMatch(html, /working-dots|lc-mover/);
+  }
+  assert.match(desktop, /role="status">Thinking</);
+  assert.match(phone, /role="status">Null is thinking…</);
+  assert.match(phone, /aria-label="Null: Null is thinking. Show progress, 2 steps"/);
+  assert.match(phone, /aria-label="Stop Null"/);
   clearThinking();
 });
 
-test("the phone keeps the three dots when there is no preference", () => {
-  const html = workingTurn();
-  assert.match(html, /class="working-dots"/);
-  assert.doesNotMatch(html, /thinking-glyph/);
+test("offline phone turns keep dots even with a saved indicator", () => {
+  for (const thinkingIndicator of [null, DEFAULT_THINKING_INDICATOR]) {
+    const html = workingTurn({ thinkingIndicator, doing: "Waiting for connection" });
+    assert.match(html, /class="working-dots"/);
+    assert.match(html, /role="status">Waiting for connection</);
+    assert.doesNotMatch(html, /thinking-glyph|lc-phrase/);
+  }
 });
 
-test("the companion still wins over the glyph on the phone", () => {
-  const html = workingTurn({ companion: "full", thinkingIndicator: DEFAULT_THINKING_INDICATOR });
-  assert.match(html, /class="lc"/);
-  assert.doesNotMatch(html, /thinking-glyph/);
-  assert.doesNotMatch(html, /working-dots/);
+test("requests, writing, planning and named steps keep their real labels", () => {
+  for (const doing of ["Waiting for you", "Writing", "Planning", "Running tests"]) {
+    const asking = doing === "Waiting for you";
+    const html = workingTurn({ doing, asking, companion: asking ? "waiting" : "gentle", thinkingIndicator: DEFAULT_THINKING_INDICATOR });
+    assert.ok(html.includes(`class="lc-phrase">${doing}</span>`));
+    assert.doesNotMatch(html, /thinking-glyph|working-dots/);
+  }
 });
 
 // ---- The phone's own copy ----
@@ -290,4 +332,74 @@ test("garbage or blocked storage falls back instead of throwing", () => {
   assert.deepEqual(phoneAppearance.loadPhoneThinkingIndicator({ getItem: () => "{oops" }), DEFAULT_THINKING_INDICATOR);
   assert.deepEqual(phoneAppearance.loadPhoneThinkingIndicator({ getItem: () => { throw new Error("blocked"); } }), DEFAULT_THINKING_INDICATOR);
   assert.equal(phoneAppearance.savePhoneThinkingIndicator({ setItem: () => { throw new Error("full"); } }, DEFAULT_THINKING_INDICATOR), false);
+});
+
+test("the phrase shimmers on a continuous loop, tinted by the saved colour", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const phrase = css.match(/\n\.lc-phrase \{[^}]+\}/)?.[0] ?? "";
+  assert.match(phrase, /animation: lc-shimmer [\d.]+s linear infinite/);
+  assert.match(phrase, /background-clip: text/);
+  assert.match(phrase, /-webkit-background-clip: text/);
+  assert.match(phrase, /color: transparent/);
+  // The band is tinted from the chosen ink, never a hardcoded colour.
+  assert.match(phrase, /--lc-shine-hi: color-mix\(in srgb, var\(--lc-ink\)/);
+  // The sweep runs at a steady cadence and loops the full gradient.
+  assert.match(css, /@keyframes lc-shimmer \{\s*from \{ background-position: 100% 0; \}\s*to \{ background-position: 0% 0; \}/);
+  // Cycling drives the words from the very ink the shape is drawn with, so the
+  // two cannot drift apart the way a separate hue rotation can.
+  assert.match(css, /\.lc\[data-cycle="true"\] \.lc-phrase \{\s*--lc-shine-base: var\(--lc-ink\);/);
+  assert.doesNotMatch(css, /lc-shine-hue/);
+  // Reduced motion freezes it to one flat colour.
+  const reduced = css.match(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]{0,400}?\.lc-phrase \{[^}]+\}/)?.[0] ?? "";
+  assert.match(reduced, /animation: none/);
+  assert.match(reduced, /color: var\(--lc-shine-base\)/);
+  // The waiting amber still wins over the default grey, and over the cycle.
+  assert.match(css, /\.lc\[data-mode="waiting"\] \.lc-phrase \{\s*--lc-shine-base: var\(--warn\);/);
+  assert.ok(css.indexOf('.lc[data-mode="waiting"] .lc-phrase') > css.indexOf('.lc[data-cycle="true"] .lc-phrase'), 'amber is declared after the cycle so it wins');
+});
+
+test("the glyph publishes each frame's ink so the words follow the shape", () => {
+  const glyph = readFileSync(new URL("../src/ThinkingGlyph.tsx", import.meta.url), "utf8");
+  // One colour sequence feeds both the canvas and the words.
+  assert.match(glyph, /const ink = cycle \? inkAt\(seconds\) : hex;/);
+  assert.match(glyph, /drawShape\(node, selected, seconds, ink, preview\);/);
+  assert.match(glyph, /setProperty\("--lc-ink", ink\)/);
+  const line = readFileSync(new URL("../src/ParticleActivity.tsx", import.meta.url), "utf8");
+  assert.match(line, /<ThinkingGlyph runKey=\{runKey\} prefs=\{prefs\} shell=\{shell\} \/>/);
+  assert.match(line, /ref=\{shell\}/);
+});
+
+test("the live line carries the saved ink and the cycle flag for the sweep", () => {
+  const prefs = { ...DEFAULT_THINKING_INDICATOR, hex: "#00FF88", cycle: true };
+  const html = renderToStaticMarkup(React.createElement(ParticleActivity, { prefs, runKey: "ink", status: "Thinking" }));
+  assert.match(html, /style="--lc-ink:#00FF88"/);
+  assert.match(html, /data-cycle="true"/);
+  const still = renderToStaticMarkup(React.createElement(ParticleActivity, { prefs: DEFAULT_THINKING_INDICATOR, runKey: "ink2", status: "Thinking" }));
+  assert.doesNotMatch(still, /data-cycle/);
+  clearThinking();
+});
+
+test("the phone keeps the sweep and its amber state", () => {
+  const phoneCss = readFileSync(new URL("../src/phone/phone.css", import.meta.url), "utf8");
+  // The phone override recolours the band rather than replacing the sweep with a flat colour.
+  assert.match(phoneCss, /\.ph-working\.asking \.lc\[data-mode="waiting"\] \.lc-phrase,\s*\n\.ph-working \.lc\[data-mode="waiting"\] \.lc-phrase \{ --lc-shine-base: var\(--amber\); \}/);
+  assert.doesNotMatch(phoneCss, /\.ph-working[^{]*\.lc-phrase \{[^}]*color: var\(--amber\)/);
+});
+
+test("desktop and phone display the same contextual batch only on normal turns", () => {
+  const prefs = DEFAULT_THINKING_INDICATOR;
+  const phrases = ["Chasing pixels…", "Untangling toolbar styles…"];
+  const activity = "Reading toolbar layout";
+  const desktop = renderToStaticMarkup(React.createElement(ParticleActivity, { prefs, runKey: "desk", status: "Working", phrases, activity }));
+  const props = { thinkingIndicator: prefs, workingPhrases: phrases, activity };
+  const phone = workingTurn({ ...props, companion: "full" });
+  for (const html of [desktop, phone]) {
+    assert.match(html, /class="lc-phrase" aria-hidden="true">Untangling toolbar styles…</);
+    assert.doesNotMatch(html, /Reading toolbar layout/);
+    assert.equal(html.match(/role="status"/g)?.length, 1);
+  }
+  for (const companion of ["waiting", "gentle", null]) {
+    assert.doesNotMatch(workingTurn({ ...props, companion }), /Chasing pixels|Untangling toolbar/);
+  }
+  clearThinking();
 });

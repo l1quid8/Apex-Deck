@@ -403,7 +403,14 @@ final class RuntimeSession: @unchecked Sendable {
 
     // MARK: Settings-opening ops (own authenticated connection, no seq)
 
-    struct Profile: Equatable, Sendable { let id: String; let name: String; let level: String }
+    struct Profile: Equatable, Sendable {
+        let id: String
+        let name: String
+        let level: String
+        /// The model passed the click-by-pixel image test when it was tested, so each step may carry
+        /// a screenshot of the window. Decided by the host, never by a switch.
+        var vision = false
+    }
 
     /// `capability` op. `decide|supervised|autopilot|voice_local|voice_cloud`. Throws saveFailed.
     static func setCapability(_ name: String, on: Bool, connections: InstalledRuntime.Connections) async throws {
@@ -423,7 +430,7 @@ final class RuntimeSession: @unchecked Sendable {
     /// Why the host refused part of the last accepted command (`refused` on a reply), if it did.
     var lastRefusal: String? { queue.sync { lastReply?.refused } }
 
-    /// The four protected flags as the host holds them (`profiles` reply).
+    /// The protected flags as the host holds them (`profiles` reply).
     struct Capabilities: Sendable, Equatable {
         var decide = false, supervised = false, voiceLocal = false, voiceCloud = false
         /// Act without a per-action ⌘↵. Requires `supervised`; the host clears it with either.
@@ -472,7 +479,8 @@ final class RuntimeSession: @unchecked Sendable {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let raw = object["capabilities"] else { return nil }
         let base: Set<String> = ["decide", "supervised", "voice_local", "voice_cloud"]
-        guard let flags = raw as? [String: Any], Set(flags.keys) == base || Set(flags.keys) == base.union(["autopilot"]),
+        guard let flags = raw as? [String: Any], base.isSubset(of: flags.keys),
+              Set(flags.keys).isSubset(of: base.union(["autopilot"])),
               let decide = flags["decide"] as? Bool, let supervised = flags["supervised"] as? Bool,
               let local = flags["voice_local"] as? Bool, let cloud = flags["voice_cloud"] as? Bool
         else { throw Failure.invalidReply }
@@ -506,12 +514,13 @@ final class RuntimeSession: @unchecked Sendable {
               object["version"] as? Int == 1, object["state"] as? String == "profiles",
               let list = object["profiles"] as? [[String: Any]], list.count <= 32 else { throw Failure.invalidReply }
         return try list.map { item in
-            guard Set(item.keys) == ["id", "name", "level"],
+            guard Set(item.keys).isSubset(of: ["id", "name", "level", "vision"]),
+                  item["vision"] == nil || item["vision"] is Bool,
                   let id = item["id"] as? String, !id.isEmpty, id.utf8.count <= 128,
                   let name = item["name"] as? String, !name.isEmpty, name.count <= 80,
                   let level = item["level"] as? String, ["preview", "supervised"].contains(level)
             else { throw Failure.invalidReply }
-            return Profile(id: id, name: name, level: level)
+            return Profile(id: id, name: name, level: level, vision: item["vision"] as? Bool ?? false)
         }
     }
 

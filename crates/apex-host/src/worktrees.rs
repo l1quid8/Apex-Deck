@@ -134,7 +134,7 @@ struct Repo {
 /// The repository holding `project`. A project folder that isn't in one, such as a
 /// folder of checkouts, gets every repository checked out directly inside it; the one
 /// with the most checkouts there comes first and takes new worktrees.
-fn repos(project_data: &Path, project: &Path, task_dir: &Path) -> Result<(String, Vec<Repo>), String> {
+fn repos(project_data: &Path, project: &Path, task_dir: &Path, skip_status: impl Fn(&Path) -> bool) -> Result<(String, Vec<Repo>), String> {
     let task_root = fs_canonical(task_dir).unwrap_or_else(|| task_dir.to_path_buf());
     let worktrees = |dir: &Path| {
         git(project_data,
@@ -180,7 +180,7 @@ fn repos(project_data: &Path, project: &Path, task_dir: &Path) -> Result<(String
     for item in repos
         .iter_mut()
         .flat_map(|repo| repo.items.iter_mut())
-        .filter(|w| !w.prunable)
+        .filter(|w| !w.prunable && !skip_status(Path::new(&w.path)))
         .take(50)
     {
         item.changes = git(project_data, Path::new(&item.path), &["status".into(), "--porcelain".into()])
@@ -239,7 +239,11 @@ fn child_repos(project_data: &Path, folder: &Path) -> Vec<PathBuf> {
         .collect()
 }
 pub fn list(project_data: &Path, project: &Path, task_dir: &Path) -> Result<WorktreeList, String> {
-    let (root, repos) = repos(project_data, project, task_dir)?;
+    list_except(project_data, project, task_dir, |_| false)
+}
+
+pub(crate) fn list_except(project_data: &Path, project: &Path, task_dir: &Path, skip_status: impl Fn(&Path) -> bool) -> Result<WorktreeList, String> {
+    let (root, repos) = repos(project_data, project, task_dir, skip_status)?;
     let items = repos.into_iter().flat_map(|repo| repo.items).collect();
     Ok(WorktreeList { root, items, check_command: None })
 }
@@ -254,7 +258,7 @@ pub fn add(project_data: &Path, project: &Path, req: AddRequest) -> Result<Workt
     {
         return Err("Enter a valid branch name.".into());
     }
-    let (_, repos) = repos(project_data, project, Path::new("/__apexagent_task_dir_unavailable__"))?;
+    let (_, repos) = repos(project_data, project, Path::new("/__apexagent_task_dir_unavailable__"), |_| true)?;
     let repo = repos.first().ok_or("Git did not report a main worktree.")?;
     let project = repo.dir.as_path();
     let main = repo
@@ -344,7 +348,7 @@ fn protect_copy(project_data: &Path, target: &Path) -> Result<(), String> {
 }
 pub fn remove(project_data: &Path, project: &Path, target: &Path, force: bool, task_dir: &Path) -> Result<(), String> {
     protect_copy(project_data, target)?;
-    let (_, repos) = repos(project_data, project, task_dir)?;
+    let (_, repos) = repos(project_data, project, task_dir, |_| false)?;
     if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("The worktree folder was replaced.".into());
     }
@@ -393,7 +397,7 @@ pub fn remove(project_data: &Path, project: &Path, target: &Path, force: bool, t
 /// A separate command prevents older hosts from interpreting Prune as deletion.
 pub fn forget(project_data: &Path, project: &Path, target: &Path, force: bool, task_dir: &Path) -> Result<(), String> {
     protect_copy(project_data, target)?;
-    let (_, repos) = repos(project_data, project, task_dir)?;
+    let (_, repos) = repos(project_data, project, task_dir, |_| false)?;
     let (project, row) = repos.iter()
         .find_map(|repo| repo.items.iter().find(|w| same_path(Path::new(&w.path), target)).map(|row| (repo.dir.as_path(), row)))
         .ok_or("That folder is not a worktree for this project.")?;

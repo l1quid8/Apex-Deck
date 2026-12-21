@@ -13,12 +13,22 @@ public struct ActionView: Equatable {
   public var focusedElement: Int?
   public var focusedRole: String
   public var focusedValue: Int?
+  /// The focused element's text, kept in the helper only: typing is proven against it exactly (`typedExactly`).
+  public var focusedText: String?
   public var selection: [Int]?
   /// Greyscale thumbnail of the target window, or nil if it could not be captured.
   public var pixels: [UInt8]?
   /// Set by `ActionCheck.run` on the final post-action view: whether a pixel-only change held in two
   /// consecutive samples outside the quiet range. nil on views `run` never judged.
   public var pixelsConfirmed: Bool?
+  /// The acted element's own attributes, one reading each in a fixed order (role, subrole, title, description, value,
+  /// enabled), when the act named one and its role could be read; an attribute that couldn't be read is nil. Set by
+  /// the caller's `observe`; only `confirmed` reads it. An unreadable element is nil, never empty readings (primitive
+  /// review of 0a262acf: a click target whose reads all failed counted as changed).
+  public var targetState: [String?]?
+  /// How far the scrolled area's own scroll bar stands, signed so that the requested direction is larger. Set by
+  /// the caller's `observe` for a scroll whose scroll bar could be read; only `confirmed` reads it.
+  public var targetScroll: Double?
 
   /// Bounds of the target window's static title on the thumbnail grid.
   public struct TitleLabel: Equatable {
@@ -102,16 +112,26 @@ public enum ActionCheck {
   /// and quiet one-shot captures as the reference, and no probe is taken. If the range says
   /// too much moves on its own (`Envelope.maxMovingShare`) the pixels are treated as unavailable
   /// ("couldn't check"). `streamAfter(t)` then yields the newest stream frame captured after clock
-  /// reading `t` (the instant just before the input), so after-samples need no one-shot capture;
-  /// no such frame within the budget means the window did not repaint. With `envelope` nil or
-  /// unusable, everything below behaves exactly as without it.
+  /// reading `t`, so after-samples need no one-shot capture; no such frame within the budget
+  /// means the window did not repaint. With `envelope` nil or unusable, everything below behaves
+  /// exactly as without it.
+  ///
+  /// `dispatch` is a clock read taken at the caller's own last check, so it can be earlier than the
+  /// first event by the whole pointer move. `dispatched` is the instant the first event really went,
+  /// recorded inside `act` at the key, mouse-down or first wheel event; it is the stamp used. A frame
+  /// at or before it was captured before anything was sent, so it can never count as the effect: a
+  /// hover repaint between the baseline and the event is not the action. Each confirming sample must
+  /// also use a *newer* frame than the last one spent, so polling one cached frame twice can no
+  /// longer satisfy the two-sample rule.
   public static func run(targetPID: Int32, background: Bool = false, validate: () throws -> Void, focus: () throws -> Void,
     front: (() -> (pid: Int32?, name: String))? = nil,
     prepare: () throws -> Void, observe: () -> ActionView, quietThumbnail: (() -> [UInt8]?)? = nil,
-    act: () throws -> Void, wait: (Double) -> Void, now: () -> Double,
+    act: () throws -> Void, dispatch: () throws -> Double? = { nil }, dispatched: (() -> Double?)? = nil,
+    wait: (Double) -> Void, now: () -> Double,
     recover: ((pid: Int32?, name: String)?) -> Void = { _ in },
     envelope: (() -> ChangeEvidence.Envelope?)? = nil,
-    streamAfter: ((Double) -> ChangeEvidence.Frame?)? = nil) throws
+    streamAfter: ((Double) -> ChangeEvidence.Frame?)? = nil,
+    settled: ((ActionView, ActionView) -> Bool)? = nil) throws
     -> (before: ActionView, after: ActionView, strayFront: ActionView?) {
     try validate()
     try focus()
@@ -153,8 +173,13 @@ public enum ActionCheck {
           before.pixels = nil
         }
       }
-      if reference != nil { actStamp = now() }
+      // The clock reading is only a floor. The caller's own stamp is taken inside `act`, at the
+      // actual key, mouse-down or first wheel event, after the pointer move: a frame captured
+      // during the hover repaint is not the act's effect, and a returned reading (taken before the
+      // move) can never stand in for it (review of 805f34df).
+      if reference != nil { actStamp = try dispatch() ?? now() }
       try act()
+      if reference != nil, let real = dispatched?() { actStamp = max(actStamp, real) }
     } catch {
       // A field click can raise the target and the typing then fail: put the front right,
       // then hand back the original error unchanged.
@@ -179,19 +204,30 @@ public enum ActionCheck {
     // pixel-only change must hold in two samples at least 150 ms apart, so the first sample alone
     // can never say "changed". Only "nothing changed yet" is worth waiting out.
     var persistence = ChangeEvidence.Persistence()
+    // The capture time of the last stream frame judged: the same frame handed back again is not a second sample.
+    var lastFrame = -Double.infinity
     // One clock read per sample at most: the same reading stamps a pixel hit and ends the budget check.
     var stamp: Double?
     func clock() -> Double { if let stamp { return stamp }; let t = now(); stamp = t; return t }
     func sample() -> Bool? {  // nil: undecided, keep waiting
-      if axChanged(before, after) { return true }
+      // `settled`: the caller's own end state (typing: exactly the expected text). Until it holds, an AX change is
+      // only progress, so a field still taking the keys is waited out, not judged half-typed.
+      if axChanged(before, after) { return settled.map { $0(before, after) ? true : nil } ?? true }
       if let reference {
         guard before.pixels != nil else { return false }  // too busy to judge: stop waiting
         if let streamAfter {
           // A window that has not repainted since the input has nothing new to show: keep waiting
           // (the budget ends it as "no visible change"). The newest frame is the window's current look.
-          guard let frame = streamAfter(actStamp), frame.time > actStamp else { return nil }
+          // Each frame counts once, stamped with its own capture time (primitive review of 9b2760b5: one cached
+          // frame looked up twice got two polling times and passed as two samples).
+          guard let frame = streamAfter(actStamp), frame.time > actStamp, frame.time > lastFrame else { return nil }
+          lastFrame = frame.time
           shown = frame.pixels
           adopt()
+          guard let b = after.pixels else { return false }
+          let hit = reference.differs(b)
+          persistence.add(hit: hit, at: hit ? frame.time : 0)
+          return persistence.confirmed ? true : nil
         }
         guard let b = after.pixels else { return false }
         let hit = reference.differs(b)
@@ -213,7 +249,9 @@ public enum ActionCheck {
       if strayFront == nil, stray(after) { strayFront = after }
       verdict = sample()
     }
-    if before.pixels != nil, after.pixels != nil { after.pixelsConfirmed = persistence.confirmed }
+    if before.pixels != nil, after.pixels != nil {
+      after.pixelsConfirmed = persistence.confirmed
+    }
     return (before, after, strayFront)
   }
   /// The app that should be in front after the action: the target for foreground delivery, the
@@ -297,6 +335,95 @@ public enum ActionCheck {
     // A view `run` judged carries its two-sample verdict; a bare pair falls back to one comparison.
     return after.pixelsConfirmed ?? pixelsDiffer(a, b)
   }
+  /// What kind of input an act was, for `confirmed`.
+  public enum EffectKind { case text, key, click, scroll }
+
+  /// Whether the act's OWN effect is seen, from the target's own accessibility state only. Typing: the field it went
+  /// into holds exactly the text `typed` at the selection leaves there (`typedExactly`). A key: the focused field's
+  /// value changed in place. A click: the acted element's own signature changed. A key or click may also open a new
+  /// window of the app (focus on another window and one more window than before). Another app in front at any sample
+  /// makes it unknown (nil).
+  ///
+  /// Pixels never verify (primitive review of the 9b2760b5 candidate: a hover's highlight, a resize, or another
+  /// focused window passed as a click's or scroll's effect). A held pixel change leaves it unknown; still pixels with
+  /// no accessibility change at all is "no visible change" (false). A scroll is verified only by its own scroll bar.
+  public static func confirmed(_ kind: EffectKind, before: ActionView, after: ActionView, strayFront: ActionView?,
+    typed: String? = nil) -> Bool? {
+    if strayFront != nil { return nil }
+    let own: Bool
+    switch kind {
+    case .text: own = typed.map { typedExactly(before, after, typed: $0) } ?? false
+    // A key with a known character must leave exactly that character (primitive review of 0a262acf: an unrelated
+    // draft replacing the field counted as the minus key's edit). Other keys: the focused value changed in place.
+    case .key: own = typed.map { typedExactly(before, after, typed: $0) } ?? (valueChangedInPlace(before, after) || newWindow(before, after))
+    case .click: own = targetChanged(before.targetState, after.targetState) || newWindow(before, after)
+    // A scroll: the scrolled area's own scroll bar moved the requested way. No scroll bar, no proof.
+    case .scroll: own = scrolled(before, after)
+    }
+    if own { return true }
+    guard before.pixels != nil, after.pixels != nil, let held = after.pixelsConfirmed else { return nil }
+    return held || axChanged(before, after) ? nil : false
+  }
+
+  /// The clicked element itself changed: some attribute read both times reads differently. Every attribute must have
+  /// read the same way both times (a value both times, or none both times): a read that failed on one side only is no
+  /// evidence, so it never verifies (primitive review of the 0a262acf candidate: a lost title or value read as a
+  /// change of the flattened signature).
+  public static func targetChanged(_ before: [String?]?, _ after: [String?]?) -> Bool {
+    guard let before, let after, !before.isEmpty, before.count == after.count,
+      zip(before, after).allSatisfy({ ($0 == nil) == ($1 == nil) }) else { return false }
+    return zip(before, after).contains { a, b in
+      guard let a, let b else { return false }
+      return !a.utf16.elementsEqual(b.utf16)
+    }
+  }
+
+  /// The scrolled area's scroll bar moved the requested way (`targetScroll` is signed so that way is larger).
+  public static func scrolled(_ before: ActionView, _ after: ActionView) -> Bool {
+    guard let a = before.targetScroll, let b = after.targetScroll, a.isFinite, b.isFinite else { return false }
+    return b > a + 0.0001
+  }
+
+  /// Focus moved to another window of the app and the app has one more window than before: the act opened it. Focus
+  /// moving between windows that were already there is not an act's effect.
+  public static func newWindow(_ before: ActionView, _ after: ActionView) -> Bool {
+    guard let a = before.windowID, let b = after.windowID, a != b else { return false }
+    return before.windowCount > 0 && after.windowCount > before.windowCount
+  }
+
+  /// The focused element is the same one before and after, in the same window, and its value changed: typing or a
+  /// key landed in that field.
+  public static func valueChangedInPlace(_ before: ActionView, _ after: ActionView) -> Bool {
+    guard before.focusedElement != nil, before.focusedElement == after.focusedElement else { return false }
+    if let a = before.windowID, let b = after.windowID, a != b { return false }
+    guard let a = before.focusedValue, let b = after.focusedValue else { return false }
+    return a != b
+  }
+
+  /// What the field holds once `typed` replaces the selection `before` read in it, in UTF-16 units; nil when the
+  /// field's text or selection couldn't be read, or the selection doesn't fit the text.
+  public static func expectedText(_ before: ActionView, typing typed: String) -> [UInt16]? {
+    guard let text = before.focusedText, let sel = before.selection, sel.count == 2 else { return nil }
+    let units = Array(text.utf16)
+    let (start, length) = (sel[0], sel[1])
+    guard start >= 0, length >= 0, start <= units.count, length <= units.count - start else { return nil }
+    return Array(units[..<start]) + Array(typed.utf16) + Array(units[(start + length)...])
+  }
+
+  /// Typing landed whole and only where it was aimed (primitive review of the 9b2760b5 candidate: a field that took
+  /// "hel" of "hello", or other text, counted as typed): the same focused field in the same window, holding exactly
+  /// the text before it with `typed` in place of the selection, compared unit by unit.
+  /// Typing that would leave the field exactly as it was (the same text typed over its own selection) proves nothing:
+  /// a dropped input looks the same (primitive review of the ab9f59fb candidate: the ignored edit armed a Return), so
+  /// it is never confirmed, as `ApexDriver.replace` refuses a field that already matches.
+  public static func typedExactly(_ before: ActionView, _ after: ActionView, typed: String) -> Bool {
+    guard before.focusedElement != nil, before.focusedElement == after.focusedElement,
+      let a = before.windowID, a == after.windowID, let was = before.focusedText,
+      let expected = expectedText(before, typing: typed), !was.utf16.elementsEqual(expected),
+      let now = after.focusedText else { return false }
+    return now.utf16.elementsEqual(expected)
+  }
+
   /// Lines to add to an action's reply. Empty when the action visibly worked in the target.
   /// `strayFront` is a sample that saw another app in front even if `after` no longer does.
   public static func note(action: String, target: String, targetPID: Int32, before: ActionView, after: ActionView,

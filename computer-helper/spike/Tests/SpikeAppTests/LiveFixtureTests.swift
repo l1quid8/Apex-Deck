@@ -89,6 +89,79 @@ final class LiveFixtureTests: XCTestCase {
     }
     XCTAssertEqual(refusal, "content_changed")
   }
+
+  /// A target drawn only as pixels (no words, no accessibility element) is reachable by its screenshot pixel: the
+  /// pixel maps onto the window, the element under it is the bound window's, a capture taken now still matches the
+  /// screenshot, and the bound window owns the point by z-order. Refused under the Island, outside the window, and
+  /// once the pixels change under an unchanged window. No pointer or key input is posted.
+  func testDrawnPixelsAreReachableByAt() throws {
+    guard let path = ProcessInfo.processInfo.environment["APEX_DRIVER_TEST_FIXTURE"] else {
+      throw XCTSkip("LiveFixture/scripts/run.sh --check only")
+    }
+    guard Server.sessionAvailable() else { throw Refusal("fixture_requires_unlocked_session") }
+    let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    let bundle = try XCTUnwrap(Bundle(url: url)?.bundleIdentifier)
+    guard bundle.hasPrefix("test.apexdriver.livefixture."), AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()
+    else { throw Refusal("fixture_preflight_failed") }
+    let child = Process()
+    child.executableURL = url.appendingPathComponent("Contents/MacOS/LiveFixture")
+    let trigger = FileManager.default.temporaryDirectory.appendingPathComponent("swap-pixels-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: trigger) }
+    child.arguments = ["--background", "--front", "--seed", "7", "--swap-pixels-when", trigger.path]
+    child.standardOutput = FileHandle.nullDevice
+    try child.run()
+    defer { if child.isRunning { child.terminate() }; child.waitUntilExit() }
+    let id = child.processIdentifier
+    let root = AXUIElementCreateApplication(id)
+    let (window, number): (AXUIElement, CGWindowID) = try eventually {
+      let windows = BackgroundSupport.allWindows(root: root)
+      guard child.isRunning, windows.count == 1, let window = windows.first, string(window, kAXTitleAttribute) == "Live Fixture",
+        let number = windowNumber(window), LiveHelperBackend.windowRows().contains(where: { $0.pid == id && $0.windowID == number })
+      else { return nil }
+      return (window, number)
+    }
+    let frame = try XCTUnwrap(rect(window))
+    let backend = LiveHelperBackend(activity: nil)
+    defer { backend.close() }
+    _ = try backend.bindTarget(hint: LiveTargetHint(pid: id, bundle: bundle, windowID: number))
+
+    var view: UInt64 = 0
+    // The screenshot: the target (an orange disc, 48 pt square at x 180, 322 from the content's bottom-left) in it.
+    let shot: (view: UInt64, at: [Int], global: CGPoint) = try eventually {
+      view += 1
+      guard let projection = try? backend.observe(view: view, detail: "ax+safe-image-v1", crop: nil, exempt: []),
+        let size = projection["image_size"] as? [Int], size.count == 2,
+        let image = projection["image"] as? [String: Any], let b64 = image["base64"] as? String,
+        let data = Data(base64Encoded: b64), let rep = NSBitmapImageRep(data: data) else { return nil }
+      let s = Double(size[0]) / Double(frame.width)
+      let titlebar = Double(frame.height) - 720
+      let ptX = 180.0 + 24, ptY = titlebar + (720 - (322.0 + 24))
+      let at = [Int(ptX * s), Int(ptY * s)]
+      guard let colour = rep.colorAt(x: at[0] * rep.pixelsWide / size[0], y: at[1] * rep.pixelsHigh / size[1])?.usingColorSpace(.deviceRGB),
+        colour.redComponent > 0.8, colour.blueComponent < 0.3 else { return nil }   // it really is the orange disc
+      return (view, at, CGPoint(x: Double(frame.minX) + ptX, y: Double(frame.minY) + ptY))
+    }
+    // No word and no accessibility element names it, yet its pixel is a valid target.
+    XCTAssertNoThrow(try backend.revalidateAt(view: shot.view, at: shot.at, exempt: []))
+    XCTAssertNoThrow(try Input.requireTopWindow(at: shot.global, windowID: number))
+    XCTAssertThrowsError(try Input.requireTopWindow(at: CGPoint(x: frame.minX - 4, y: frame.minY - 4), windowID: number)) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "window_covered")
+    }
+    XCTAssertThrowsError(try backend.revalidateAt(view: shot.view, at: shot.at, exempt: [frame])) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "island_area")
+    }
+    XCTAssertThrowsError(try backend.revalidateAt(view: shot.view, at: [100_000, 0], exempt: []))
+    XCTAssertThrowsError(try backend.revalidateAt(view: shot.view + 1, at: shot.at, exempt: [])) {
+      XCTAssertEqual(($0 as? Refusal)?.code, "stale")
+    }
+    // The disc turns blue under an unchanged window: the screenshot no longer describes the spot.
+    guard FileManager.default.createFile(atPath: trigger.path, contents: Data()) else { throw Refusal("trigger_not_written") }
+    let refusal: String = try eventually {
+      do { try backend.revalidateAt(view: shot.view, at: shot.at, exempt: []); return nil }
+      catch { return (error as? Refusal)?.code }
+    }
+    XCTAssertEqual(refusal, "content_changed")
+  }
   func testLiveWindow() throws { try withFixture(noteOnly: false) }
 
   private func withFixture(noteOnly: Bool) throws {

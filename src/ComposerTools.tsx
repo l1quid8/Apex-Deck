@@ -3,6 +3,8 @@ import type { ReactNode } from "react";
 import type { ToolServer } from "./types";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { availableMenuItems, boxKeyGoesToMenu, clickCloses, menuItems, type MenuItem, type MenuPerson, type Trigger } from "./composerMenu";
+import { deckSkillCategory, MAX_MESSAGE_SKILLS, searchDeckSkills } from "./deckSkills";
+import "./deck-skills.css";
 
 export type ComposerMenuHandle = { key: (event: React.KeyboardEvent) => boolean };
 export const ComposerMenu = forwardRef<ComposerMenuHandle, {
@@ -12,6 +14,10 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   serverMeta?: string | null;
   refreshingServers?: boolean;
   onRefreshServers?: () => void;
+  selectedSkills?: readonly string[];
+  onToggleSkill?: (id: string) => void;
+  onClearSkills?: () => void;
+  onManageSkills?: () => void;
   threadItems?: Extract<MenuItem, { kind: "thread" }>[];
   threadNotice?: ReactNode;
   /** Commands the running mods registered. */
@@ -33,8 +39,9 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   disabledCommands?: Record<string, string>;
   disabled?: boolean;
   phone?: boolean;
-}>(({ participants, servers, serverStatus, serverMeta, refreshingServers = false, onRefreshServers, threadItems, threadNotice, mods = [], trigger, choose, planOn = false, talkOnly = false, canAttach = true, canAttachFolder = true, canUseTools = true, includeAll = true, allMentionDetail, folderUnavailableReason, filesUnavailableReason, disabledCommands = {}, disabled = false, phone = false }, ref) => {
+}>(({ participants, servers, serverStatus, serverMeta, refreshingServers = false, onRefreshServers, selectedSkills = [], onToggleSkill, onClearSkills, onManageSkills, threadItems, threadNotice, mods = [], trigger, choose, planOn = false, talkOnly = false, canAttach = true, canAttachFolder = true, canUseTools = true, includeAll = true, allMentionDetail, folderUnavailableReason, filesUnavailableReason, disabledCommands = {}, disabled = false, phone = false }, ref) => {
   const [open, setOpen] = useState(false);
+  const [toolsView, setToolsView] = useState<"skills" | "servers" | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -44,15 +51,44 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   const signature = trigger ? `${trigger.kind}:${trigger.start}:${trigger.end}:${trigger.query}` : null;
   const typing = !!trigger && (trigger.kind !== "thread" || !!threadItems) && signature !== dismissed && !open;
   const visible = open || typing;
-  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
-  const entries = availableMenuItems(!open && trigger?.kind === "thread" ? threadItems ?? [] : menuItems(open ? null : trigger, participants, servers, mods, planOn, includeAll, allMentionDetail), { talkOnly, attach: canAttach || !!filesUnavailableReason, folder: canAttachFolder || !!folderUnavailableReason, tools: canUseTools })
-    .filter(item => !open || `${item.label} ${item.detail}`.toLowerCase().includes(query.toLowerCase()));
-  const close = () => { setOpen(false); setDismissed(signature); };
+  const inTools = open && toolsView !== null;
+  useEffect(() => { if (disabled) { setOpen(false); setToolsView(null); } }, [disabled]);
+
+  const baseItems = !open && trigger?.kind === "thread"
+    ? threadItems ?? []
+    : menuItems(open ? null : trigger, participants, servers, mods, planOn, includeAll, allMentionDetail);
+  const filteredBase = availableMenuItems(baseItems, {
+    talkOnly,
+    attach: canAttach || !!filesUnavailableReason,
+    folder: canAttachFolder || !!folderUnavailableReason,
+    tools: canUseTools || !!onToggleSkill,
+  });
+  const withTalkSkills = open && talkOnly && onToggleSkill && !filteredBase.some((item) => item.kind === "tools")
+    ? [{ kind: "tools" as const, label: "Skills", detail: "Attach guidance for this message" }, ...filteredBase]
+    : filteredBase;
+  const entries = withTalkSkills.map((item) => item.kind === "tools" && selectedSkills.length > 0
+    ? { ...item, detail: talkOnly ? `${selectedSkills.length} skill${selectedSkills.length === 1 ? "" : "s"} selected` : `${selectedSkills.length} skill${selectedSkills.length === 1 ? "" : "s"} selected · servers, apps or plugins` }
+    : item
+  ).filter(item => !open || `${item.label} ${item.detail}`.toLowerCase().includes(query.toLowerCase()));
+
+  const skillEntries = inTools && toolsView === "skills" ? searchDeckSkills(query) : [];
+  const serverEntries = inTools && toolsView === "servers"
+    ? servers.filter(s => `${s.label} ${s.token} ${s.agent}`.toLowerCase().includes(query.trim().toLowerCase()))
+    : [];
+
+  const close = () => { setOpen(false); setToolsView(null); setDismissed(signature); };
   const pick = (item: MenuItem) => {
     if (disabled || (item.kind === 'thread' && item.disabledReason) || (item.kind === 'command' && disabledCommands[item.key])) return;
+    if (open && item.kind === "tools" && onToggleSkill) {
+      setToolsView("skills");
+      setQuery("");
+      setSelected(0);
+      requestAnimationFrame(() => search.current?.focus());
+      return;
+    }
     close(); choose(item, open ? null : trigger);
   };
-  useEffect(() => { setSelected(0); }, [signature, query]);
+  useEffect(() => { setSelected(0); }, [signature, query, toolsView]);
   useEffect(() => {
     if (open && !phone) search.current?.focus();
     if (!visible) return;
@@ -61,7 +97,7 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
     };
     document.addEventListener("pointerdown", dismiss);
     return () => document.removeEventListener("pointerdown", dismiss);
-  }, [visible, open, phone, signature]);
+  }, [visible, open, phone, signature, toolsView]);
   useLayoutEffect(() => {
     const el = menu.current;
     if (!phone || !visible || !el) return;
@@ -124,8 +160,6 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
         el.style.maxHeight = `${Math.min(360, aboveComposer)}px`;
         return;
       }
-      // When a multiline draft + keyboard leaves too little room above the composer,
-      // anchor inside the visible surface (first above the "+" button, then to the surface bottom).
       const borderBottom = Number.parseFloat(getComputedStyle(currentAnchor).borderBottomWidth) || 0;
       const anchorPaddingBottom = anchorRect.bottom - borderBottom;
       const plusRect = root.current?.getBoundingClientRect();
@@ -161,15 +195,32 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
       el.style.maxHeight = "";
       el.style.bottom = "";
     };
-  }, [phone, visible, open, trigger?.kind === "server" && Boolean(serverMeta || onRefreshServers), entries.length > 0]);
+  }, [phone, visible, open, toolsView, trigger?.kind === "server" && Boolean(serverMeta || onRefreshServers), entries.length > 0]);
   const key = (event: React.KeyboardEvent) => {
     if (!visible || event.nativeEvent.isComposing) return false;
-    if (event.key === "Escape") { event.preventDefault(); close(); return true; }
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault(); setSelected(i => entries.length ? (i + (event.key === "ArrowDown" ? 1 : -1) + entries.length) % entries.length : 0); return true;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (inTools) { setToolsView(null); setQuery(""); setSelected(0); }
+      else close();
+      return true;
     }
-    if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && entries.length) {
-      event.preventDefault(); pick(entries[Math.min(selected, entries.length - 1)]); return true;
+    const count = inTools ? (toolsView === "skills" ? skillEntries.length : serverEntries.length) : entries.length;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault(); setSelected(i => count ? (i + (event.key === "ArrowDown" ? 1 : -1) + count) % count : 0); return true;
+    }
+    if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && count) {
+      event.preventDefault();
+      const idx = Math.min(selected, count - 1);
+      if (inTools && toolsView === "skills") {
+        onToggleSkill?.(skillEntries[idx].id);
+      } else if (inTools && toolsView === "servers") {
+        const s = serverEntries[idx];
+        close();
+        choose({ kind: "server", agent: s.agent, label: `!${s.token}`, detail: s.label }, null);
+      } else {
+        pick(entries[idx]);
+      }
+      return true;
     }
     return false;
   };
@@ -184,34 +235,89 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
     return false;
   };
   useImperativeHandle(ref, () => ({ key: boxKey }));
+  const atSkillCap = selectedSkills.length >= MAX_MESSAGE_SKILLS;
   return <div className="composer-tools" ref={root}>
     <button type="button" className={`icon composer-plus${phone ? " ph-add" : ""}`} disabled={disabled} aria-label="Files, tools, commands and mentions" aria-expanded={visible} aria-haspopup={phone ? undefined : "dialog"}
       onClick={(event) => {
         if (visible) close();
         else {
           if (phone && document.activeElement instanceof HTMLElement && document.activeElement !== event.currentTarget) document.activeElement.blur();
-          setOpen(true); setQuery(""); setSelected(0);
+          setOpen(true); setToolsView(null); setQuery(""); setSelected(0);
         }
       }}>{phone ? <Plus size={22}/> : "+"}</button>
-    {visible && <div ref={menu} className="composer-menu" role="dialog" aria-label="Commands and mentions" onKeyDown={key}>
-      {open && <input ref={search} disabled={disabled} aria-label="Find command or participant" placeholder="Find a tool, command or @name…" value={query} onChange={e => setQuery(e.target.value)} />}
-      <div role="listbox" aria-label={trigger?.kind === "thread" ? "Threads" : "Available commands and mentions"}>
-        {!open && trigger?.kind === "thread" && threadNotice}
-        {entries.map((item, index) => {
-          const disabledReason = item.kind === 'thread' ? item.disabledReason : item.kind === 'command' ? disabledCommands[item.key]
-            : item.kind === 'attach' && !canAttach ? filesUnavailableReason
-              : item.kind === 'attach-folder' && !canAttachFolder ? folderUnavailableReason : undefined;
-          return <button type="button" role="option" aria-selected={index === selected} aria-disabled={!!disabledReason || disabled} disabled={!!disabledReason || disabled} key={item.kind === "thread" ? item.paneId : item.kind === "server" ? `${item.agent}:${item.label}` : item.label}
-          onPointerDown={e => e.preventDefault()} onPointerMove={() => setSelected(index)} onClick={() => pick(item)}>
-          <span>{item.label}</span><small>{disabledReason ?? item.detail}</small>
-        </button>;
-        })}
-        {!entries.length && <div className="muted">{trigger?.kind === "server" ? serverStatus || "No tools found." : "No matches"}</div>}
-      </div>
-      {trigger?.kind === "server" && (serverMeta || onRefreshServers) && <div className="composer-menu-foot">
-        <span className="muted">{serverMeta ?? ""}</span>
-        {onRefreshServers && <button type="button" className="composer-menu-refresh" disabled={refreshingServers} onPointerDown={e => e.preventDefault()} onClick={() => onRefreshServers()}>{refreshingServers ? "Refreshing…" : "Refresh tools"}</button>}
+    {visible && <div ref={menu} className="composer-menu" role="dialog" aria-label={inTools ? "Tools and skills" : "Commands and mentions"} onKeyDown={key}>
+      {inTools && <div className="tools-subhead">
+        <button type="button" className="tools-back" onPointerDown={e => e.preventDefault()} onClick={() => { setToolsView(null); setQuery(""); setSelected(0); }}>← Back</button>
+        <div className="tools-tabs" role="tablist" aria-label="Tools sections">
+          <button type="button" role="tab" aria-selected={toolsView === "skills"} className={`tools-tab${toolsView === "skills" ? " active" : ""}`} onPointerDown={e => e.preventDefault()} onClick={() => { setToolsView("skills"); setQuery(""); setSelected(0); }}>
+            Skills{selectedSkills.length > 0 && <span className="tools-tab-count">{selectedSkills.length}</span>}
+          </button>
+          {!talkOnly && canUseTools && <button type="button" role="tab" aria-selected={toolsView === "servers"} className={`tools-tab${toolsView === "servers" ? " active" : ""}`} onPointerDown={e => e.preventDefault()} onClick={() => { setToolsView("servers"); setQuery(""); setSelected(0); }}>
+            Servers{servers.length > 0 && <span className="tools-tab-count">{servers.length}</span>}
+          </button>}
+        </div>
       </div>}
+      {open && <input ref={search} disabled={disabled} aria-label={inTools ? (toolsView === "skills" ? "Search skills" : "Search servers") : "Find command or participant"} placeholder={inTools ? (toolsView === "skills" ? "Search skills…" : "Search servers, apps or plugins…") : "Find a tool, command or @name…"} value={query} onChange={e => setQuery(e.target.value)} />}
+      {inTools && toolsView === "skills" ? <>
+        <div role="listbox" aria-label="Deck skills" aria-multiselectable="true">
+          {skillEntries.map((skill, index) => {
+            const checked = selectedSkills.includes(skill.id);
+            const blocked = !checked && atSkillCap;
+            return <button type="button" role="option" aria-selected={checked} disabled={blocked || disabled} key={skill.id}
+              className={`skills-picker-row${checked ? " checked" : ""}${index === selected ? " active" : ""}`}
+              onPointerDown={e => e.preventDefault()} onPointerMove={() => setSelected(index)} onClick={() => { if (!blocked) onToggleSkill?.(skill.id); }}>
+              <span className="skills-picker-check" aria-hidden="true">✓</span>
+              <span className="skills-picker-copy">
+                <span className="skills-picker-title"><span>{skill.title}</span><span className="skills-cat-pill">{deckSkillCategory(skill.id)}</span></span>
+                <span className="skills-picker-desc">{skill.description}</span>
+              </span>
+            </button>;
+          })}
+          {skillEntries.length === 0 && <div className="muted">No skills match.</div>}
+        </div>
+        <div className="skills-picker-foot">
+          <span className="muted">{selectedSkills.length}/{MAX_MESSAGE_SKILLS} selected</span>
+          <span className="skills-picker-foot-actions">
+            {selectedSkills.length > 0 && onClearSkills && <button type="button" className="composer-menu-refresh" onPointerDown={e => e.preventDefault()} onClick={() => onClearSkills()}>Clear</button>}
+            {onManageSkills && <button type="button" className="composer-menu-refresh" onPointerDown={e => e.preventDefault()} onClick={() => { close(); onManageSkills(); }}>Manage skills</button>}
+            <button type="button" className="composer-menu-refresh" onPointerDown={e => e.preventDefault()} onClick={close}>Done</button>
+          </span>
+        </div>
+      </> : inTools && toolsView === "servers" ? <>
+        <div role="listbox" aria-label="Tool servers">
+          {serverEntries.map((s, index) => (
+            <button type="button" role="option" aria-selected={index === selected} key={`${s.agent}:${s.token}`}
+              onPointerDown={e => e.preventDefault()} onPointerMove={() => setSelected(index)}
+              onClick={() => { close(); choose({ kind: "server", agent: s.agent, label: `!${s.token}`, detail: s.label }, null); }}>
+              <span>!{s.token}</span>
+              <small>{s.label} · {participants.find(p => p.id === s.agent)?.display_name ?? s.agent}</small>
+            </button>
+          ))}
+          {serverEntries.length === 0 && <div className="muted">{serverStatus || "No tools found."}</div>}
+        </div>
+        {(serverMeta || onRefreshServers) && <div className="composer-menu-foot">
+          <span className="muted">{serverMeta ?? ""}</span>
+          {onRefreshServers && <button type="button" className="composer-menu-refresh" disabled={refreshingServers} onPointerDown={e => e.preventDefault()} onClick={() => onRefreshServers()}>{refreshingServers ? "Refreshing…" : "Refresh tools"}</button>}
+        </div>}
+      </> : <>
+        <div role="listbox" aria-label={trigger?.kind === "thread" ? "Threads" : "Available commands and mentions"}>
+          {!open && trigger?.kind === "thread" && threadNotice}
+          {entries.map((item, index) => {
+            const disabledReason = item.kind === 'thread' ? item.disabledReason : item.kind === 'command' ? disabledCommands[item.key]
+              : item.kind === 'attach' && !canAttach ? filesUnavailableReason
+                : item.kind === 'attach-folder' && !canAttachFolder ? folderUnavailableReason : undefined;
+            return <button type="button" role="option" aria-selected={index === selected} aria-disabled={!!disabledReason || disabled} disabled={!!disabledReason || disabled} key={item.kind === "thread" ? item.paneId : item.kind === "server" ? `${item.agent}:${item.label}` : item.label}
+            onPointerDown={e => e.preventDefault()} onPointerMove={() => setSelected(index)} onClick={() => pick(item)}>
+            <span>{item.label}</span><small>{disabledReason ?? item.detail}</small>
+          </button>;
+          })}
+          {!entries.length && <div className="muted">{trigger?.kind === "server" ? serverStatus || "No tools found." : "No matches"}</div>}
+        </div>
+        {trigger?.kind === "server" && (serverMeta || onRefreshServers) && <div className="composer-menu-foot">
+          <span className="muted">{serverMeta ?? ""}</span>
+          {onRefreshServers && <button type="button" className="composer-menu-refresh" disabled={refreshingServers} onPointerDown={e => e.preventDefault()} onClick={() => onRefreshServers()}>{refreshingServers ? "Refreshing…" : "Refresh tools"}</button>}
+        </div>}
+      </>}
     </div>}
   </div>;
 });

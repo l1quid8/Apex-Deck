@@ -42,6 +42,20 @@ pub enum VoiceRequest {
         #[serde(default)]
         model: Option<String>,
     },
+    VoiceLiveSession {
+        room: String,
+        sdp: String,
+        #[serde(default)]
+        participant: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        voice: Option<String>,
+        #[serde(default)]
+        instructions: Option<String>,
+        #[serde(default)]
+        tools: Option<Vec<serde_json::Value>>,
+    },
 }
 struct Active {
     channel: u32,

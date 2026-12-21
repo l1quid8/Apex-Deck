@@ -1009,14 +1009,8 @@ pub enum Command {
     /// Fence off an unconfirmed `chat_promote` so the phone can start a
     /// different one: the reply says the move already happened, or that this
     /// request id will now be refused.
-    ChatPromoteAbandon {
-        source: String,
-        #[serde(alias = "request_id")]
-        request_id: String,
-    },
-    RoomState {
-        id: String,
-    },
+    ChatPromoteAbandon { source: String, #[serde(alias = "request_id")] request_id: String },
+    RoomState { id: String },
     RoomPost {
         id: String,
         text: String,
@@ -1024,6 +1018,8 @@ pub enum Command {
         interactive_answers: Option<bool>,
         #[serde(default, alias = "client_message_id")]
         client_message_id: Option<String>,
+        #[serde(default)]
+        skills: Vec<String>,
     },
     /// Unattended print-mode (`apex -p`) turn. Access is enforced inside the daemon.
     PrintTurn {
@@ -1053,13 +1049,8 @@ pub enum Command {
         id: String,
     },
     PrintGrantList {},
-    RoomRefreshPlans {
-        id: String,
-    },
-    RoomApplyAccess {
-        id: String,
-        participant: ParticipantId,
-    },
+    RoomRefreshPlans { id: String },
+    RoomApplyAccess { id: String, participant: ParticipantId },
     RoomPostTo {
         id: String,
         text: String,
@@ -1078,6 +1069,8 @@ pub enum Command {
         client_message_id: Option<String>,
         #[serde(default)]
         decision_key: Option<String>,
+        #[serde(default)]
+        skills: Vec<String>,
     },
     /// Work-thread participant Stop, with a hold shared by modern clients.
     RoomHoldPause {
@@ -1094,6 +1087,8 @@ pub enum Command {
         interactive_answers: Option<bool>,
         #[serde(default)]
         keep_default: bool,
+        #[serde(default)]
+        skills: Vec<String>,
     },
     RoomHoldResume {
         id: String,
@@ -3252,45 +3247,14 @@ impl Host {
                 reply(self.chat_promote_abandon(source, request_id)?)
             }
             RoomState { id } => reply(self.room_state(id)?),
-            RoomPost {
-                id,
-                text,
-                interactive_answers,
-                client_message_id,
-            } => match client_message_id {
+            RoomPost { id, text, interactive_answers, client_message_id, skills } => match client_message_id {
                 // A missing saved room must fail before routing: treating it as
                 // Work would bypass durable chat acceptance and mutate memory.
                 // Work sends retain task continuation, Revert snapshots, and
                 // requested-server validation in the existing post handlers.
                 // Chat delivery acknowledges durable acceptance while replies stream.
-                Some(request_id)
-                    if self
-                        .store()
-                        .room(&id)?
-                        .ok_or("This room has no saved data")?
-                        .snapshot
-                        .kind
-                        .is_chat() =>
-                {
-                    reply(
-                        self.room_client_post(
-                            id,
-                            text,
-                            None,
-                            request_id,
-                            false,
-                            true,
-                            None,
-                            interactive_answers,
-                            capability,
-                        )
-                        .await?,
-                    )
-                }
-                _ => reply(
-                    self.room_post_with_answer_guidance(id, text, interactive_answers, capability)
-                        .await?,
-                ),
+                Some(request_id) if self.store().room(&id)?.ok_or("This room has no saved data")?.snapshot.kind.is_chat() => reply(self.room_client_post_with_skills(id, text, skills, None, request_id, false, true, None, interactive_answers, capability, false, crate::host::ClientTurn::Normal, &|| Ok(())).await?),
+                _ => reply(self.room_post_with_skills(id, text, skills, interactive_answers, capability).await?),
             },
             PrintTurn {
                 folder,
@@ -3327,21 +3291,8 @@ impl Host {
                 blocking(move || host.print_grant_list()).await
             }
             RoomRefreshPlans { id } => reply(self.room_refresh_plans(id)?),
-            RoomApplyAccess { id, participant } => {
-                reply(self.room_apply_access(id, participant).await?)
-            }
-            RoomPostTo {
-                id,
-                text,
-                targets,
-                interactive_answers,
-                client_turn_id,
-                max_bot_hops,
-                client_message_id,
-                keep_default,
-                decision_key,
-                respect_participant_holds,
-            } => {
+            RoomApplyAccess { id, participant } => reply(self.room_apply_access(id, participant).await?),
+            RoomPostTo { id, text, targets, interactive_answers, client_turn_id, max_bot_hops, client_message_id, keep_default, decision_key, respect_participant_holds, skills } => {
                 if let Some(key) = decision_key {
                     return reply(
                         self.answer_reply_question(id, key, text, targets, capability)
@@ -3349,91 +3300,19 @@ impl Host {
                     );
                 }
                 if let Some(request_id) = client_turn_id {
-                    if max_bot_hops != Some(0) || targets.len() != 1 {
-                        return Err("voice requires one recipient and max_bot_hops=0".into());
-                    }
-                    if client_message_id
-                        .as_ref()
-                        .is_some_and(|id| id != &request_id)
-                    {
-                        return Err("voice and client message IDs must match".into());
-                    }
-                    reply(
-                        self.room_client_post_keeping_default(
-                            id,
-                            text,
-                            Some(targets),
-                            request_id,
-                            true,
-                            true,
-                            max_bot_hops,
-                            interactive_answers,
-                            capability,
-                            keep_default,
-                            crate::host::ClientTurn::Normal,
-                            &|| Ok(()),
-                        )
-                        .await?,
-                    )
+                    if max_bot_hops != Some(0) || targets.len() != 1 { return Err("voice requires one recipient and max_bot_hops=0".into()); }
+                    if client_message_id.as_ref().is_some_and(|id| id != &request_id) { return Err("voice and client message IDs must match".into()); }
+                    reply(self.room_client_post_with_skills(id, text, skills, Some(targets), request_id, true, true, max_bot_hops, interactive_answers, capability, keep_default, crate::host::ClientTurn::Normal, &|| Ok(())).await?)
                 } else {
                     match client_message_id {
-                        Some(request_id)
-                            if self
-                                .store()
-                                .room(&id)?
-                                .ok_or("This room has no saved data")?
-                                .snapshot
-                                .kind
-                                .is_chat() =>
-                        {
-                            reply(
-                                self.room_client_post_keeping_default(
-                                    id,
-                                    text,
-                                    Some(targets),
-                                    request_id,
-                                    false,
-                                    true,
-                                    max_bot_hops,
-                                    interactive_answers,
-                                    capability,
-                                    keep_default,
-                                    crate::host::ClientTurn::Normal,
-                                    &|| Ok(()),
-                                )
-                                .await?,
-                            )
-                        }
-                        _ => reply(
-                            self.room_post_to_with_answer_guidance(
-                                id,
-                                text,
-                                targets,
-                                interactive_answers,
-                                capability,
-                                keep_default,
-                                respect_participant_holds,
-                            )
-                            .await?,
-                        ),
+                        Some(request_id) if self.store().room(&id)?.ok_or("This room has no saved data")?.snapshot.kind.is_chat() => reply(self.room_client_post_with_skills(id, text, skills, Some(targets), request_id, false, true, max_bot_hops, interactive_answers, capability, keep_default, crate::host::ClientTurn::Normal, &|| Ok(())).await?),
+                        _ => reply(self.room_post_to_with_skills(id, text, skills, targets, interactive_answers, capability, keep_default, respect_participant_holds).await?),
                     }
                 }
             }
             RoomHoldPause { id, participant } => self.room_hold_pause(id, participant).await,
-            RoomHoldPost {
-                id,
-                participant,
-                message_id,
-                text,
-                interactive_answers,
-                keep_default,
-            } => {
-                let held = apex_core::HeldMessage {
-                    id: message_id,
-                    text,
-                    interactive_answers,
-                    keep_default,
-                };
+            RoomHoldPost { id, participant, message_id, text, interactive_answers, keep_default, skills } => {
+                let held = apex_core::HeldMessage { id: message_id, text, interactive_answers, keep_default, skills };
                 self.room_hold_post(id, participant, held, capability).await
             }
             RoomHoldResume {

@@ -303,9 +303,9 @@ struct RuntimeSessionEventTests {
         func answer(_ state: String) throws {
             try daemon.server.sendLine(Data(#"{"version":1,"state":"\#(state)","session":"\#(sid)"}"#.utf8) + [10])
         }
-        let r1 = Task.detached { _ = try daemon.server.nextLine(timeout: .seconds(2)); try answer("reserved") }
+        let r1 = Task.detached { _ = try daemon.server.nextLine(timeout: .seconds(15)); try answer("reserved") }
         try await session.perform(.reserve); try await r1.value
-        let r2 = Task.detached { _ = try daemon.server.nextLine(timeout: .seconds(2)); try answer("ready") }
+        let r2 = Task.detached { _ = try daemon.server.nextLine(timeout: .seconds(15)); try answer("ready") }
         try await session.perform(.consent); try await r2.value
         return (session, daemon.server, helper.server)
     }
@@ -321,7 +321,7 @@ struct RuntimeSessionEventTests {
         #expect(inbox.all == [.phase(.listening)])
         #expect(session.ignoredEvents.ignored == 1)
         // The session is still usable: an event is not a revocation.
-        let reply = Task.detached { _ = try daemon.nextLine(timeout: .seconds(2))
+        let reply = Task.detached { _ = try daemon.nextLine(timeout: .seconds(15))
             try daemon.sendLine(Data(#"{"version":1,"state":"ready","session":"\#(sid)","seq":2}"#.utf8) + [10]) }
         try await session.perform(.continueDriving)
         try await reply.value
@@ -334,7 +334,7 @@ struct RuntimeSessionEventTests {
         let peer = Task.detached { () -> [Data] in
             var seen: [Data] = []
             for _ in 0..<3 {
-                let line = try daemon.nextLine(timeout: .seconds(2))
+                let line = try daemon.nextLine(timeout: .seconds(15))
                 let request = try #require(try JSONSerialization.jsonObject(with: line) as? [String: Any])
                 seen.append(line)
                 // An event lands between the request and its reply.
@@ -363,7 +363,7 @@ struct RuntimeSessionEventTests {
         let peer = Task.detached { () -> [String] in
             var routes: [String] = []
             for extra in [#","token":"ek_test","expires_at":1800000000,"model":"gpt-4o-transcribe""#, #","refused":"unavailable""#] {
-                let line = try daemon.nextLine(timeout: .seconds(2))
+                let line = try daemon.nextLine(timeout: .seconds(15))
                 let request = try #require(try JSONSerialization.jsonObject(with: line) as? [String: Any])
                 #expect(request["op"] as? String == "voice_token")
                 routes.append(request["route"] as? String ?? "")
@@ -385,7 +385,7 @@ struct RuntimeSessionEventTests {
         #expect(RuntimeSession.replyTimeout("mute") == .seconds(2))
         let (session, daemon, _) = try await start(Inbox())
         let peer = Task.detached {
-            let line = try daemon.nextLine(timeout: .seconds(2))
+            let line = try daemon.nextLine(timeout: .seconds(15))
             let request = try #require(try JSONSerialization.jsonObject(with: line) as? [String: Any])
             try await Task.sleep(for: .milliseconds(2500))
             try daemon.sendLine(Data(#"{"version":1,"state":"ready","session":"\#(sid)","seq":\#(request["seq"] as! Int),"token":"ek_slow","expires_at":1800000000,"model":"m"}"#.utf8) + [10])

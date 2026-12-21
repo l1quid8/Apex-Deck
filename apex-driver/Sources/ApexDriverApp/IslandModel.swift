@@ -285,8 +285,9 @@ struct IslandModel: Sendable {
         switch outcome {
         case .approved: shelf = ShelfMessage(.status, "Approved once")
         case .declined: shelf = ShelfMessage(.status, "Declined")
-        case .expired: shelf = ShelfMessage(.status, "That took too long. Nothing was done.")
-        case .invalidated: shelf = ShelfMessage(.status, "That changed. Nothing was done.")
+        // Only the step that was asked about was skipped: a Return cue can follow text already typed (review of 69b7809d).
+        case .expired: shelf = ShelfMessage(.status, "That took too long, so I didn't do it.")
+        case .invalidated: shelf = ShelfMessage(.status, "That changed, so I didn't do it.")
         }
     }
 

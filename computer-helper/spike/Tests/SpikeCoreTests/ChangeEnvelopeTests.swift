@@ -310,6 +310,93 @@ final class ActionCheckEnvelopeTests: XCTestCase {
     XCTAssertEqual(ActionCheck.changed(r.before, r.after), false, "a frame not newer than the act is ignored even if the source returns it")
   }
 
+  /// Primitive review of 9b2760b5: one cached frame handed back on every poll is one sample, never two.
+  func testTheSameFrameTwiceIsOneSample() throws {
+    var t = 0.0
+    let changed = paint(4000..<4100, 220)
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in ChangeEvidence.Frame(time: 0.3, pixels: changed) })
+    XCTAssertEqual(r.after.pixelsConfirmed, false)
+    // Two distinct frames 0.2 s apart in capture time do confirm.
+    t = 0
+    let r2 = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in ChangeEvidence.Frame(time: t, pixels: changed) })
+    XCTAssertEqual(r2.after.pixelsConfirmed, true)
+  }
+
+  /// Primitive review of the 9b2760b5 candidate: pixels never prove an act. A change held across two distinct frames
+  /// (a hover's highlight, a resize repainting the window) leaves a click or scroll unknown, never verified.
+  func testAHeldPixelChangeNeverVerifiesAnAct() throws {
+    var t = 0.0
+    let changed = paint(4000..<4100, 220)
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in ChangeEvidence.Frame(time: t, pixels: changed) })
+    XCTAssertEqual(r.after.pixelsConfirmed, true)
+    for kind in [ActionCheck.EffectKind.click, .scroll, .text, .key] {
+      XCTAssertNil(ActionCheck.confirmed(kind, before: r.before, after: r.after, strayFront: nil), "\(kind)")
+    }
+    // A resized window: a thumbnail on a new grid is no proof either.
+    t = 0
+    let resized = [UInt8](repeating: 0, count: flat.count - ThumbnailGrid.width)
+    let r2 = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in ChangeEvidence.Frame(time: t, pixels: resized) })
+    for kind in [ActionCheck.EffectKind.click, .scroll] {
+      XCTAssertNotEqual(ActionCheck.confirmed(kind, before: r2.before, after: r2.after, strayFront: nil), true, "\(kind)")
+    }
+  }
+
+  /// The reproduced gap: one changed frame polled twice used to satisfy the two-sample rule. The
+  /// same frame served twice is one observation, so the check must keep waiting for a second one.
+  func testOneCachedFrameCannotConfirmTwice() throws {
+    var t = 0.0
+    let cached = self.paint(4000..<4100, 220, over: self.flip(0, phase: 0.03))
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      // Always the same frame at time 0.4, so its stamp never advances.
+      streamAfter: { _ in ChangeEvidence.Frame(time: 0.4, pixels: cached) })
+    XCTAssertEqual(ActionCheck.changed(r.before, r.after), false, "one frame is not two samples")
+    XCTAssertEqual(r.after.pixelsConfirmed, false)
+  }
+
+  /// With a distinct new frame each poll the same scene does confirm: the positive control for the
+  /// test above, so the fix is not just a stricter clock.
+  func testTwoDistinctFramesStillConfirm() throws {
+    var t = 0.0
+    var polls = 0
+    let lit = self.paint(4000..<4100, 220, over: self.flat)
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, wait: { t += $0 }, now: { t },
+      envelope: { self.flipEnvelope(phase: 0.03) },
+      streamAfter: { _ in
+        polls += 1
+        return ChangeEvidence.Frame(time: 0.4 + Double(polls) * 0.2, pixels: lit)
+      })
+    XCTAssertEqual(ActionCheck.changed(r.before, r.after), true)
+    XCTAssertEqual(r.after.pixelsConfirmed, true)
+  }
+
+  /// A frame captured before the input went out can never be its effect, even when it is newer
+  /// than the last sample: `dispatch` stamps the real send, not the baseline.
+  func testFrameCapturedBeforeDispatchIsNotTheEffect() throws {
+    var t = 0.0
+    let early = self.paint(4000..<4100, 220, over: self.flat)
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: { self.view(self.flat) }, act: {}, dispatch: { t = 0.5; return t },
+      wait: { t += $0 }, now: { t }, envelope: { self.flipEnvelope(phase: 0.03) },
+      // A hover repaint at 0.3, before the input at 0.5.
+      streamAfter: { _ in ChangeEvidence.Frame(time: 0.3, pixels: early) })
+    XCTAssertEqual(ActionCheck.changed(r.before, r.after), false)
+  }
+
   func testAccessibilityChangeStillWinsAndWaitsNoMore() throws {
     let o = try run(envelope: flipEnvelope(phase: 0.03), stream: { self.flip($0, phase: 0.03) }, value: { $0 > 0 ? 2 : 1 })
     XCTAssertEqual(o.changed, true)
