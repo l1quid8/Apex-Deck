@@ -37,6 +37,11 @@ struct LiveFieldBinding: Equatable {
     self.identity = token
   }
 
+  static func message(_ text: String) -> Bool {
+    let body = text.trimmingCharacters(in:.whitespacesAndNewlines)
+    return !body.isEmpty && !body.hasPrefix("/") && text.rangeOfCharacter(from:.newlines) == nil
+  }
+
   func matches(_ identifier: String?) -> Bool {
     guard let identifier else { return false }
     return identity.uuidString.lowercased().utf8.elementsEqual(identifier.utf8)
@@ -73,6 +78,17 @@ struct LiveFieldBinding: Equatable {
   }
 
   func holds(field: AXUIElement, tree: LiveEditScene<AXUIElement>.Tree) -> Bool {
+    var marked: CFTypeRef?
+    switch AXUIElementCopyAttributeValue(field,"AXMarkedTextRange" as CFString,&marked) {
+    case .noValue,.attributeUnsupported: break
+    default: return false
+    }
+    var expanded: CFTypeRef?
+    switch AXUIElementCopyAttributeValue(field,kAXExpandedAttribute as CFString,&expanded) {
+    case .noValue,.attributeUnsupported: break
+    case .success where (expanded as? Bool) == false: break
+    default: return false
+    }
     guard let page = tree.first(where: { $0.role == "AXWebArea" })?.handle,
       (attr(page,"AXLoaded") as? Bool) == true, (attr(page,kAXURLAttribute) as? URL)?.absoluteString == "app://deck/",
       (attr(field,kAXFocusedAttribute) as? Bool) == true else { return false }

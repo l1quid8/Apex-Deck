@@ -1654,6 +1654,9 @@ final class LiveSessionTests: XCTestCase {
     let insert = ["kind":"insert_after","expected":"Café","text":"Notes"]
     checkDocumentAct(line,other:["kind":"line_after","expected":"Cafe\u{301}","text":"Notes"])
     checkDocumentAct(line,other:["kind":"new_line","text":"Notes"])
+    let focused = insert.merging(["scope":"focused_editor"]) { $1 }
+    checkDocumentAct(focused,other:insert)
+    checkDocumentAct(insert,other:focused)
     checkDocumentAct(insert,other:line)
     checkDocumentAct(insert,other:["kind":"insert_after","expected":"Café","text":"Other"])
     checkDocumentAct(["kind":"fill_blank","text":"Notes"],other:insert)

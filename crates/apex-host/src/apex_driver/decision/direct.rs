@@ -41,7 +41,7 @@ impl Operation<'_> {
             Self::Guarded(GuardedEdit::LineAfter { expected, text }) =>
                 json!({"kind":"line_after","expected":expected,"text":text}),
             Self::Guarded(GuardedEdit::InsertAfter { expected, text }) =>
-                json!({"kind":"insert_after","expected":expected,"text":text}),
+                json!({"kind":"insert_after","expected":expected,"text":text,"scope":"focused_editor"}),
             Self::Guarded(GuardedEdit::FillBlank { text }) =>
                 json!({"kind":"fill_blank","text":text}),
             Self::Guarded(GuardedEdit::ReplaceSelection { unit, text }) =>
@@ -74,7 +74,7 @@ impl Operation<'_> {
             Self::Guarded(GuardedEdit::LineAfter { text, .. }) =>
                 format!("Add “{text}” on a new line below the matching first line?"),
             Self::Guarded(GuardedEdit::InsertAfter { text, .. }) =>
-                format!("Insert “{text}” at the verified document caret?"),
+                format!("Insert “{text}” at the verified cursor without sending?"),
             Self::Guarded(GuardedEdit::FillBlank { text }) =>
                 format!("Type “{text}” in this blank document?"),
             Self::Guarded(GuardedEdit::ReplaceSelection { unit, text }) =>
@@ -386,6 +386,9 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         if menu {
             return run.end(gen,"steer","document_unavailable","I couldn't confirm that command in a focused local document");
         }
+        if matches!(op,Operation::Guarded(GuardedEdit::InsertAfter { .. })) {
+            return run.end(gen,"steer","cursor_unavailable","I couldn't verify that exact text and cursor in the focused editor");
+        }
         return run.end(gen,"steer","document_unavailable","I couldn't identify the requested range in a focused local document");
     }
     let view = next()?;
@@ -408,6 +411,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         Operation::Focus(..) => "Bringing the document forward",
         Operation::Select(..) => "Selecting text",
         Operation::Append { .. } => "Appending text",
+        Operation::Guarded(GuardedEdit::InsertAfter { .. }) => "Inserting at the cursor",
         Operation::Undo => "Requesting Undo",
         Operation::Save => "Requesting Save",
         Operation::Tab(..) => "Switching tabs",
@@ -461,7 +465,9 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         };
     }
     if confirmed {
-        let done = if selecting { "Selected the requested occurrence" } else { "Updated the document" };
+        let done = if selecting { "Selected the requested occurrence" }
+            else if matches!(op,Operation::Guarded(GuardedEdit::InsertAfter { .. })) { "Inserted text without submitting" }
+            else { "Updated the document" };
         return run.end(gen,"status","document_verified",done);
     }
     if menu && receipt.status == ReceiptStatus::NotChecked && receipt.effects == 1 && receipt.detail == "not_checked" {

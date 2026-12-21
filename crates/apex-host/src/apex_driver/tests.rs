@@ -2336,7 +2336,7 @@ mod live {
             ("With “Notes” on the first line, add “Next” on a new line below.",
                 json!({"kind":"line_after","expected":"Notes","text":"Next"})),
             ("With “Part ” at the cursor, type “two”.",
-                json!({"kind":"insert_after","expected":"Part ","text":"two"})),
+                json!({"kind":"insert_after","expected":"Part ","text":"two","scope":"focused_editor"})),
             ("In a blank document, type “New title”.", json!({"kind":"fill_blank","text":"New title"})),
             ("Undo the last edit.", json!({"kind":"undo"})),
             ("Save this document.", json!({"kind":"save"})),

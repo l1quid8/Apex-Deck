@@ -59,6 +59,9 @@ struct LiveDocumentOperation: Equatable {
   /// Part of the operation's synthesized equality for both reads and dispatch.
   /// Never a search string, selection candidate, or fallback insertion.
   private(set) var expected: [UInt16]?
+  // Only an explicitly scoped cursor operation can also target a
+  // verified active draft. Older document requests remain file-only.
+  private(set) var focusedEditor = false
   private(set) var heading: LiveDocumentHeading?
   var requiresSingleRange: Bool { expected != nil || heading != nil || kind == .replaceSelection || kind == .append }
   let find: [UInt16]
@@ -83,7 +86,11 @@ struct LiveDocumentOperation: Equatable {
       self.text = text
       self.ordinal = 0
     case .lineAfter, .insertAfter:
-      guard fields.count == 3, let expected = literal("expected"), expected.count <= 100,
+      if fields["scope"] != nil {
+        guard kind == .insertAfter, fields["scope"] as? String == "focused_editor" else { return nil }
+        self.focusedEditor = true
+      }
+      guard fields.count == (focusedEditor ? 4 : 3), let expected = literal("expected"), expected.count <= 100,
         let text = literal("text"), text.count <= 100 else { return nil }
       self.expected = expected
       self.find = []
@@ -171,6 +178,17 @@ struct LiveDocumentOperation: Equatable {
     }
     guard valid, hasWord, let first, let last else { return false }
     return NSRange(first..<last,in:value) == selection
+  }
+
+  /// This extra scope never turns a local file operation into generic
+  /// typing. A guarded insert is the only operation allowed on a draft.
+  func draftPlan<H>(_ scene: LiveEditScene<H>) -> LiveDocumentPlan? {
+    guard focusedEditor, kind == .insertAfter, scene.binding?.state == .draft,
+      scene.document == nil, scene.field.focused, scene.field.role == "AXTextArea",
+      let value = scene.field.value, let plan = resolve(value:value,selection:scene.selection),
+      plan.range == scene.selection, plan.range.length == 0, !plan.moveToEnd, !plan.alreadySelected,
+      plan.replacement != nil, LiveFieldBinding.message(plan.result) else { return nil }
+    return plan
   }
 
   /// Deliberately bounded. Never normalize the file or split a grapheme.

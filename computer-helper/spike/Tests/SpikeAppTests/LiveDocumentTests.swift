@@ -90,6 +90,23 @@ final class LiveDocumentTests: XCTestCase {
     ] { XCTAssertNil(LiveDocumentOperation(wire)) }
   }
 
+  func testCursorScopeRequiresAnExplicitExactSingleLineOperation() throws {
+    let local = ["kind":"insert_after","expected":"Café ","text":"next"]
+    let scoped = local.merging(["scope":"focused_editor"]) { $1 }
+    let original = try XCTUnwrap(LiveDocumentOperation(local))
+    XCTAssertNotEqual(LiveDocumentOperation(scoped),original)
+    XCTAssertEqual(plan(scoped,"Café ")?.result,"Café next")
+    XCTAssertNil(plan(scoped,"Cafe\u{301} "))
+    XCTAssertNil(plan(scoped,"Café ",NSRange(location:4,length:0)))
+    XCTAssertNil(plan(scoped,"Café ",NSRange(location:0,length:5)))
+    for (key,bad) in [("scope","field"),("scope",""),("kind","line_after"),("kind","replace"),
+      ("text","next\n"),("text","a\tb"),("expected",""),("other","field")] {
+      var invalid = scoped
+      invalid[key] = bad
+      XCTAssertNil(LiveDocumentOperation(invalid),key)
+    }
+  }
+
   func testGuardedEditsMatchTheWholeValueAndCaretWithoutNormalization() throws {
     let source = "Été 🦋 "
     let line = ["kind":"line_after","expected":source,"text":"Next"]

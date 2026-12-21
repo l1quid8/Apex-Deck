@@ -815,6 +815,36 @@ final class Input {
       },pair:pair)
   }
 
+  // Scoped Unicode input for an already focused, authenticated draft.
+  // Build and authenticate both events before the final recipient check.
+  // After key-down, release the same key in the same process even on Stop.
+  func draftText(_ units: [UInt16], pid: pid_t, verify: () throws -> Void,
+    recipient: () throws -> Void, commit: () throws -> Void) throws {
+    #if APEX_DRIVER_PRACTICE
+    throw Refusal("not_allowed")
+    #else
+    try Self.sendDraftText(units,pid:pid,source:source,idle:{ Self.keyboardIdle(0) },
+      front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
+      verify:verify,recipient:recipient,commit:commit)
+    #endif
+  }
+
+  static func sendDraftText(_ units: [UInt16], pid: pid_t, source: CGEventSource?,
+    idle: () -> Bool, front: () -> Bool, verify: () throws -> Void,
+    recipient: () throws -> Void, commit: () throws -> Void,
+    pair: @escaping (pid_t,CGEvent,CGEvent,() throws -> Void) throws -> Void = SkyLight.postKeyPair) throws {
+    let value = String(decoding:units,as:UTF16.self)
+    guard pid > 0, value.utf16.elementsEqual(units), value.rangeOfCharacter(from:.controlCharacters.union(.newlines)) == nil,
+      idle(), front() else { throw Refusal("foreground_keyboard_busy") }
+    let (down,up) = try Self.textPair(units,source:source)
+    try shortcut(pid,down:down,up:up,idle:idle,front:front,beforePost:verify,finalCheck:{
+      // A different editor in this same process can take focus while
+      // the frontmost and keyboard state calls are in flight.
+      try recipient()
+      try commit()
+    },pair:pair)
+  }
+
   /// Live replace_field only (foreground). Posts one Unicode key event pair with the real keyboard;
   /// callers keep `units` ≤ 16 UTF-16 units. Additive: no existing signature or behaviour changed.
   func postForegroundText(_ units: [UInt16]) throws {
@@ -826,6 +856,12 @@ final class Input {
   }
   #endif
   private func postTextPair(_ units: [UInt16], post: (CGEvent) throws -> Void) throws {
+    let (down,up) = try Self.textPair(units,source:source)
+    try post(down)
+    try post(up)
+  }
+
+  private static func textPair(_ units: [UInt16], source: CGEventSource?) throws -> (CGEvent,CGEvent) {
     guard !units.isEmpty, units.count <= 16,
       let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
@@ -833,8 +869,7 @@ final class Input {
     down.flags = []; up.flags = []
     down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
     up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-    try post(down)
-    try post(up)
+    return (down,up)
   }
   #endif
 }

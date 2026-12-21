@@ -536,7 +536,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       let title = string(t.window,kAXTitleAttribute), t.title.utf16.elementsEqual(title.utf16),
       let responder = focusedElement(t), let initial = focusState(responder),
       initial.editable || (kind == "replace" && initial.exact.role == "AXButton") else { return nil }
-    let condition = LiveFieldState(rawValue:kind)
+    let condition: LiveFieldState? = kind == "draft_cursor" ? .draft : LiveFieldState(rawValue:kind)
     if condition != nil, signedEditor !== t.app {
       guard LiveFieldBinding.signedOwner(t.app) else { return nil }
       signedEditor = t.app
@@ -736,7 +736,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     } catch { throw Self.settled(error,sent:sent,acting:false) }
   }
 
-  func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
+  func observeNative(view: UInt64, kind requested: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
+    // Never retry a failed local document read as typing. The target
+    // selects one route before the first AX read, bound on refresh.
+    let kind = requested == "focused_cursor"
+      ? (target.map { ElectronAccess.bundled($0.app) } == true ? "draft_cursor" : "document") : requested
     let source = searchSource
     let priorSearch = nativeSearch
     searchSource = nil
@@ -1722,6 +1726,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // thrown is "not delivered" (`settled`).
     let exposed = nativePlayer?.exposed == true
     let documentReturn = nativeEdit?.kind == "newline"
+    let conditionalDraft = nativeEdit?.scene.binding != nil
     var sent = false
     func guardOpen() throws { try checkDelivery(sent) }
     // Visual evidence starts only at the requested press, wheel, key or write, after preparation.
@@ -2010,7 +2015,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         },
         focus: {
           try guardOpen()
-          try Self.focusForAction(passive:exposed || documentReturn || nativeSubmit != nil,holds:{
+          try Self.focusForAction(passive:exposed || documentReturn || conditionalDraft || nativeSubmit != nil,holds:{
+            if conditionalDraft {
+              guard let edit = self.nativeEdit, edit.view == view, edit.scene.field.focused else { return false }
+              return self.ownsEditor(edit.scene,window:t,exempt:edit.exempt)
+            }
             if let submit = nativeSubmit {
               return self.searchHolds(submit.source,form:submit.form,in:t,exempt:submit.exempt)
             }
@@ -2406,7 +2415,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       if LiveSession.armable(act) || act.isTyping || Self.effectKind(act) == .click { lastEdit = .unproven }
       // Passive preparation never raises a window or writes input before
       // the dedicated commit callback. A refusal there spent no effect.
-      throw Self.settled(error, sent:sent, acting:acting, passive:exposed || documentReturn || nativeSubmit != nil)
+      throw Self.settled(error, sent:sent, acting:acting, passive:exposed || documentReturn || conditionalDraft || nativeSubmit != nil)
     }
   }
 
@@ -3078,6 +3087,30 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       }
       guard let value = string(field, kAXValueAttribute), let caret = selectedRange(field) else { throw Refusal("field_not_readable") }
       return ApexDriver.State(value: value, selection: NSRange(location: caret.location, length: caret.length))
+    }
+    if let edit = nativeEdit, let binding = edit.scene.binding {
+      // Selection is already an effect. Do not downgrade an authentication
+      // failure, a later takeover or an uncertain post to a fresh attempt.
+      guard !webField, edit.kind == binding.state.rawValue,
+        let original = edit.scene.field.value, let bytes = approved.value, original.utf16.elementsEqual(bytes),
+        CFEqual(edit.scene.field.handle,field), LiveFieldBinding.message(text) else { throw Refusal("field_changed") }
+      let driver = try ApexDriver(["snapshot":"live","element":1,"text":text])
+      _ = try driver.replace(original:original,inspect:inspect,post:{ key,expected in
+        guard case .text(let units) = key else { throw Refusal("return_not_allowed") }
+        try input.draftText(units,pid:t.app.processIdentifier,verify:{
+          try guardOpen()
+          try self.latch.check(id,epoch:edit.scene.epoch)
+          guard self.ownsEditor(edit.scene,window:t,exempt:edit.exempt),
+            self.fieldHolds(field,approved,value:false) else { throw Refusal("field_changed") }
+        },recipient:{
+          guard same(element(root,kAXFocusedWindowAttribute),t.window),
+            same(element(root,kAXFocusedUIElementAttribute),field),
+            let state = LiveFocusedEdit.read(field,proveSelection:expected.selection.length > 0,binding:binding)
+          else { throw Refusal("field_changed") }
+          try expected.validateDispatch(state)
+        },commit:goingOut)
+      })
+      return
     }
     var firstBatch = true
     try Self.replaceBatches(text, original: string(field, kAXValueAttribute), approved: approved.value, inspect: inspect,
@@ -3844,6 +3877,9 @@ extension LiveHelperBackend {
 
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool {
     guard let t = target else { return false }
+    if let edit = nativeEdit, edit.kind == "draft_cursor" {
+      return edit.view == view && operation.draftPlan(edit.scene) != nil
+    }
     if let heading = operation.heading {
       let prior = namedWindow
       namedWindow = nil
@@ -3889,10 +3925,61 @@ extension LiveHelperBackend {
     return documentPlan(operation,view:view,in:t) != nil
   }
 
+  private func applyDraftCursor(_ operation: LiveDocumentOperation, view: UInt64, id: String,
+    checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    guard let t = target, let edit = nativeEdit, edit.view == view, edit.kind == "draft_cursor",
+      let binding = edit.scene.binding, let original = edit.scene.field.value,
+      let plan = operation.draftPlan(edit.scene), let text = plan.replacement
+    else { throw LiveNotDelivered(code:"target_changed") }
+    nativeEdit = nil
+    lastEdit = .unproven
+    let field = edit.scene.field.handle
+    let input = Input(ax:ax,latch:latch,fullAccess:false)
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    var sent = false
+    func gate() throws {
+      try Self.lastCheck(.foreground,stillOpen:{
+        try checkDelivery(sent)
+        try self.latch.check(id,epoch:edit.scene.epoch)
+      },targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+    }
+    func inspect() throws -> ApexDriver.State {
+      try gate()
+      guard same(focusedElement(t),field), let state = LiveFocusedEdit.read(field,binding:binding)
+      else { throw Refusal("field_focus_changed") }
+      return state
+    }
+    do {
+      let driver = try ApexDriver(["snapshot":"live","element":1,"text":text])
+      try ApexDriver.State(value:original,selection:plan.range).validateDispatch(inspect())
+      try driver.append(original:original,inspect:inspect,post:{ key,expected in
+        guard case .text(let units) = key else { throw Refusal("return_not_allowed") }
+        try input.draftText(units,pid:t.app.processIdentifier,verify:{
+          guard self.ownsEditor(edit.scene,window:t,exempt:edit.exempt) else { throw Refusal("field_changed") }
+        },recipient:{
+          guard same(element(AXUIElementCreateApplication(t.app.processIdentifier),kAXFocusedWindowAttribute),t.window)
+          else { throw Refusal("field_focus_changed") }
+          try expected.validateDispatch(inspect())
+        },commit:{
+          try gate()
+          sent = true
+        })
+      })
+      guard sent, ownsEditor(edit.scene,window:t,exempt:edit.exempt),
+        try inspect().matches(plan.result,plan.caret) else { return nil }
+      try gate()
+      return true
+    } catch { throw Self.settled(error,sent:sent,acting:false) }
+  }
+
   private func applyDocument(_ operation: LiveDocumentOperation, view: UInt64, id: String,
     checkDelivery: (Bool) throws -> Void) throws -> Bool? {
     if operation.kind == .focus {
       return try raiseDocument(operation,view:view,id:id,checkDelivery:checkDelivery)
+    }
+    if let edit = nativeEdit, edit.kind == "draft_cursor" {
+      return try applyDraftCursor(operation,view:view,id:id,checkDelivery:checkDelivery)
     }
     let located = namedWindow
     namedWindow = nil

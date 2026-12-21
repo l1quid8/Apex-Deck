@@ -133,6 +133,16 @@ final class LiveEditSceneTests: XCTestCase {
     let caret = try XCTUnwrap(AXValueCreate(.cfRange,&range))
     let base: [AnyObject] = ["old" as NSString,caret,kCFBooleanTrue,id as NSString,kCFBooleanTrue]
     XCTAssertEqual(LiveFocusedEdit.boundField(base,binding:binding)?.value,"old")
+    let selected: [AnyObject] = ["old" as NSString,caret,kCFBooleanTrue,"old" as NSString,
+      [caret] as NSArray,id as NSString,kCFBooleanTrue]
+    XCTAssertEqual(LiveFocusedEdit.boundField(selected,binding:binding,proveSelection:true)?.value,"old")
+    XCTAssertNil(LiveFocusedEdit.boundField(base,binding:binding,proveSelection:true))
+    for (key,change) in [(3,"upd" as NSString as AnyObject),(4,[caret,caret] as NSArray),
+      (5,UUID().uuidString.lowercased() as NSString),(6,kCFBooleanFalse as AnyObject)] {
+      var wrong = selected
+      wrong[key] = change
+      XCTAssertNil(LiveFocusedEdit.boundField(wrong,binding:binding,proveSelection:true))
+    }
     for (index,wrong) in [(2,kCFBooleanFalse as AnyObject),(3,UUID().uuidString as NSString),
       (3,NSNull()),(4,NSNumber(value:1)),(4,kCFBooleanFalse as AnyObject)] {
       var invalid = base
@@ -206,6 +216,16 @@ final class LiveEditSceneTests: XCTestCase {
     XCTAssertFalse(before.matches(missing,same:==))
     XCTAssertNil(LiveEditScene<Int>.initial(before,scene:{ $0 },read:{ after },same:==))
     XCTAssertNil(scene(binding:bind(id,.empty)))
+    let cursor = ["kind":"insert_after","expected":"a🟠","text":" plus"]
+    let scoped = cursor.merging(["scope":"focused_editor"]) { $1 }
+    let operation = try XCTUnwrap(LiveDocumentOperation(scoped))
+    XCTAssertNil(LiveDocumentOperation(cursor)?.draftPlan(before))
+    XCTAssertEqual(operation.draftPlan(before)?.result,"a🟠 plus")
+    XCTAssertNil(operation.draftPlan(missing))
+    XCTAssertNil(LiveDocumentOperation(scoped.merging(["expected":"a"]) { $1 })?.draftPlan(before))
+    XCTAssertFalse(LiveFieldBinding.message("  /open work"))
+    XCTAssertFalse(LiveFieldBinding.message("text\n"))
+    XCTAssertTrue(LiveFieldBinding.message("ordinary draft"))
     for invalid in ["secure","missing","focus","disabled","writable","selection","hidden","ambiguous","truncated"] {
       XCTAssertNil(scene(invalid,binding:first),invalid)
     }

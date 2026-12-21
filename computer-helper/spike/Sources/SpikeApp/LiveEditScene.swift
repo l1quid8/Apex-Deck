@@ -75,19 +75,20 @@ enum LiveFocusedEdit {
       deadline.map({ ProcessInfo.processInfo.systemUptime < $0 }) ?? true,
       let items = result as? [AnyObject] else { return nil }
     if let binding {
-      guard !proveSelection else { return nil }
-      return boundField(items,binding:binding).map { ($0,true) }
+      return boundField(items,binding:binding,proveSelection:proveSelection).map { ($0,true) }
     }
     if proveSelection { return boundSelection(items).map { ($0,true) } }
     return decode(items)
   }
 
-  // All five attributes come from a single AX call. No identifier
+  // All attributes come from a single AX call. No identifier
   // lookup may follow the comparison of the expected bytes and caret.
-  static func boundField(_ items: [AnyObject], binding: LiveFieldBinding) -> ApexDriver.State? {
-    guard items.count == 5, binding.matches(items[3] as? String),
-      CFGetTypeID(items[4]) == CFBooleanGetTypeID(), (items[4] as? Bool) == true else { return nil }
-    return focusedState(Array(items.prefix(3)))
+  static func boundField(_ items: [AnyObject], binding: LiveFieldBinding, proveSelection: Bool = false) -> ApexDriver.State? {
+    let offset = proveSelection ? 5 : 3
+    guard items.count == offset + 2, binding.matches(items[offset] as? String),
+      CFGetTypeID(items[offset+1]) == CFBooleanGetTypeID(), (items[offset+1] as? Bool) == true else { return nil }
+    let snapshot = Array(items.prefix(offset))
+    return proveSelection ? boundSelection(snapshot) : focusedState(snapshot)
   }
 
   /// A primary range alone is insufficient when an editor supports

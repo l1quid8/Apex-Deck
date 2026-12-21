@@ -308,7 +308,9 @@ final class LiveSession: @unchecked Sendable {
         !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0)
           || CharacterSet.newlines.contains($0) }) else { return false }
       switch verb {
-      case .replaceField(let target, "v1"): return (kind == "replace" || LiveFieldState(rawValue:kind) != nil) && ref == target
+      case .replaceField(let target, "v1"):
+        return ref == target && (kind == "replace"
+          || (LiveFieldState(rawValue:kind) != nil && LiveFieldBinding.message(text)))
       case .typeText(nil, "v1"): return kind == "insert" || kind == "selection"
       default: return false
       }
@@ -672,7 +674,8 @@ final class LiveSession: @unchecked Sendable {
         edit = NativeView(view:view,plan:plan,kind:"tab",ref:ref,refreshed:from != nil,
           capture:frame.generation,continuity:continuity,document:nil,tab:tab)
       } else if let nativeKind, let plan,
-        let (ref, read) = try backend.observeNative(view: view, kind: nativeKind, from: from, exempt: exempt) {
+        let (ref, read) = try backend.observeNative(view:view,
+          kind:document?.focusedEditor == true ? "focused_cursor" : nativeKind,from:from,exempt:exempt) {
         guard LiveProposal.isRef(ref), read["image"] is NSNull, read["withheld"] is NSNull,
           Self.uint(read["view"]) == view, from == nil || previous?.ref == ref
         else { return .fail("stale") }

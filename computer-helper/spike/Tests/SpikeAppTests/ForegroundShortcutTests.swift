@@ -5,6 +5,54 @@ import SpikeCore
 
 final class ForegroundShortcutTests: XCTestCase {
   #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  func testDraftTextPairRechecksAfterAuthenticationAndOnlyReleasesToTheSameProcess() throws {
+    let source = try XCTUnwrap(CGEventSource(stateID:.privateState))
+    let text = Array("draft 🥾".utf16)
+    for mode in ["ok","held","auth","focus","modifier","stop","between","route","afterHID"] {
+      var idle = mode != "held", front = true
+      var posted = [CGEventType]()
+      var sameEditor = true
+      var order = [String]()
+      do {
+        try Input.sendDraftText(text,pid:91,source:source,idle:{
+          if mode == "afterHID" && order.last == "verify" { sameEditor = false }
+          return idle
+        },front:{ front },verify:{
+          order.append("verify")
+          if mode == "modifier" { idle = false }
+          if mode == "focus" { front = false }
+          if mode == "route" { throw Refusal("field_changed") }
+        },recipient:{
+          order.append("recipient")
+          guard sameEditor else { throw Refusal("field_changed") }
+        },commit:{
+          if mode == "stop" { throw Refusal("fence_closed") }
+          order.append("commit")
+        },pair:{ pid,down,up,check in
+          order.append("auth")
+          if mode == "auth" { throw Refusal("unavailable") }
+          try SkyLight.deliverPair(pid,down:down,up:up,check:check,post:{ owner,event in
+            XCTAssertEqual(owner,91)
+            XCTAssertTrue(event.flags.isEmpty)
+            posted.append(event.type)
+            var units = [UniChar](repeating:0,count:16), count = 0
+            event.keyboardGetUnicodeString(maxStringLength:16,actualStringLength:&count,unicodeString:&units)
+            XCTAssertEqual(Array(units.prefix(count)),text)
+          },hold:{ if mode == "between" { throw Refusal("stopped") } })
+        })
+        XCTAssertEqual(mode,"ok")
+      } catch { XCTAssertNotEqual(mode,"ok") }
+      if ["ok","between"].contains(mode) {
+        XCTAssertEqual(order,["auth","verify","recipient","commit"])
+        XCTAssertEqual(posted,[.keyDown,.keyUp])
+      } else { XCTAssertTrue(posted.isEmpty,mode) }
+    }
+    for invalid: [UInt16] in [[],[13],[9],[0xd800],Array(repeating:65,count:17)] {
+      XCTAssertThrowsError(try Input.sendDraftText(invalid,pid:91,source:source,idle:{true},front:{true},
+        verify:{ XCTFail() },recipient:{ XCTFail() },commit:{ XCTFail() },pair:{ _,_,_,_ in XCTFail() }))
+    }
+  }
+
   func testDocumentReturnOnlyCommitsOneUnmodifiedPairAfterAuthenticationAndPassiveProof() throws {
     let source = try XCTUnwrap(CGEventSource(stateID:.privateState))
     for fault in ["preheld","front","auth","focus","late","modifier","responder","stop","ok"] {
