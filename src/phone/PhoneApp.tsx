@@ -4422,6 +4422,19 @@ export function PhoneApp() {
                   <ChevronRight size={18} />
                 </button>
               )}
+              {menuPane.kind === "chat" && (
+                <MenuRow label="New sub-thread" detail={menuPane.parentId ? "1-level max" : "Separate thread under this thread"} disabled={Boolean(menuPane.parentId)} onClick={() => {
+                  if (menuPane.parentId) return;
+                  const parent = menuPane;
+                  const ws = workspaces.find((item) => item.id === parent.workspaceId) ?? null;
+                  const hId = ws ? workspaceHost(ws) : "local";
+                  const host = phoneHost(hId);
+                  if (!host || toLink(host.connection.get().status) !== "online") { setNotice("Connect to this machine first."); return; }
+                  if (host.backend.supports?.(SUB_THREADS_CAPABILITY) !== true) { setNotice("This machine doesn't support sub-threads yet."); return; }
+                  const id = crypto.randomUUID();
+                  host.backend.call("sub_thread_create", { parentId: parent.id, id }).then(() => { setMenu(null); void refreshChats(hId); }, (error: unknown) => setNotice(`Could not create sub-thread: ${words(error)}`));
+                }} />
+              )}
               <MenuRow label={menuPane.pinned ? "Unpin" : "Pin"} onClick={() => { patchPane(menuPane, { pinned: !menuPane.pinned }); setMenu(null); }} />
               <MenuRow label="Rename…" onClick={() => setMenu({ kind: "rename", id: menuPane.id, text: menuPane.title })} />
               {!menuPane.unread && <MenuRow label="Mark as unread" onClick={() => { patchPane(menuPane, { unread: true }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />}

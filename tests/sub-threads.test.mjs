@@ -149,3 +149,15 @@ test("canNavigateThreadCitation allows only direct same-host live parent <-> chi
   assert.equal(canNavigateThreadCitation("mac", "p1", "forged", rows), false); // missing denied
   assert.equal(canNavigateThreadCitation("other", "p1", "c1", rows), false); // cross-host denied
 });
+
+test("phone Work thread menu offers New sub-thread, disabled inside a child", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("../src/phone/PhoneApp.tsx", import.meta.url), "utf8");
+  const start = source.indexOf('{menu?.kind === "thread" && menuPane && (() => {');
+  assert.ok(start > 0, "phone Work thread menu exists");
+  const menu = source.slice(start, source.indexOf('label="Delete thread…"', start));
+  assert.match(menu, /label="New sub-thread" detail=\{menuPane\.parentId \? "1-level max"/);
+  assert.match(menu, /disabled=\{Boolean\(menuPane\.parentId\)\}/);
+  assert.match(menu, /"sub_thread_create", \{ parentId: parent\.id, id \}/);
+  assert.ok(menu.indexOf('label="New sub-thread"') < menu.indexOf('"Unpin" : "Pin"'), "sits above Pin");
+});
