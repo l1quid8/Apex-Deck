@@ -177,7 +177,8 @@ enum LiveItemReader {
   }
 
   private static func list(_ t: WindowTarget, focus: AXUIElement, verify: () -> Bool) -> List? {
-    var lists = 0, visits = 0, strips = 0, menus = 0
+    var lists = 0, visits = 0, strips = 0
+    var direct = [AXUIElement]()
     var bar: AXUIElement?
     func find(_ node: AXUIElement, depth: Int) -> Bool {
       visits += 1
@@ -195,11 +196,8 @@ enum LiveItemReader {
         guard depth == 3, strips == 0, inertStatus(node,in:t) else { return false }
         strips += 1
       case "AXMenuButton":
-        guard depth == 1, menus == 0, attr(node,kAXEnabledAttribute) as? Bool == false,
-          attr(node,kAXFocusedAttribute) as? Bool == false, children(node)?.isEmpty == true,
-          let box = rect(node), !box.isEmpty, t.frame.contains(box), box.maxY <= t.frame.minY+38
-        else { return false }
-        menus += 1
+        // Validate the complete set of window controls together below.
+        guard depth == 1 else { return false }
       case "AXOutline":
         guard same(node,focus) else { return false }
         lists += 1
@@ -209,12 +207,14 @@ enum LiveItemReader {
       case "AXWindow","AXSplitGroup","AXScrollArea","AXGroup":
         guard (role != "AXWindow" || depth == 0), let items = children(node),
           items.allSatisfy({ find($0,depth:depth+1) }) else { return false }
+        if depth == 0 { direct = items }
       case "AXScrollBar","AXSplitter","AXButton","AXStaticText","AXImage","AXGrowArea": break
       default: return false
       }
       return true
     }
     guard find(t.window,depth:0), lists == 1, let bar,
+      let chrome = LiveListChrome.read(t,outline:focus,bar:bar,children:direct),
       let all = attr(focus,"AXRows") as? [AXUIElement], all.count <= 32,
       let visible = attr(focus,"AXVisibleRows") as? [AXUIElement], all == visible,
       let selection = attr(focus,"AXSelectedRows") as? [AXUIElement], selection.count <= 1,
@@ -230,7 +230,8 @@ enum LiveItemReader {
     guard selection.isEmpty == (selected == nil), let (directory,path) = listPath(bar,selected:selected,in:t),
       let list = List(window:t.window,outline:focus,frame:t.frame,parent:directory,path:path,rows:rows,
       all:all,visible:visible,selected:selection,
-      directoryLabel:selection.isEmpty ? children(bar)?.last : nil), verify(),
+      directoryLabel:selection.isEmpty ? children(bar)?.last : nil,chrome:chrome), verify(),
+      children(t.window) == direct,
       attr(focus,"AXSelectedRows") as? [AXUIElement] == selection else { return nil }
     return list
   }
@@ -334,11 +335,44 @@ enum LiveItemReader {
     return field
   }
 
+  typealias DirectoryHit = LiveDirectoryHit<AXUIElement>
+
+  /// The system may hit the path bar itself instead of a static label.
+  /// Only accept that bar when the complete native layout uniquely
+  /// identifies the same terminal component. Never click this element.
+  static func creationHit(_ list: List, request: LiveItemRequest, in t: WindowTarget,
+    field: CGRect, exempt: [CGRect]) -> DirectoryHit? {
+    guard let label = list.directoryLabel, let bar = list.chrome?.bar,
+      creationField(list,request:request,in:t,exempt:exempt) == field,
+      same(element(label,kAXParentAttribute),bar), let bounds = rect(bar), let elements = children(bar),
+      (3...26).contains(elements.count) else { return nil }
+    var frames = [CGRect]()
+    for e in elements {
+      guard child(e,of:bar,in:t), string(e,kAXRoleAttribute) == "AXStaticText",
+        let frame = rect(e), t.frame.insetBy(dx:-1,dy:-1).contains(frame) else { return nil }
+      frames.append(frame)
+    }
+    let app = AXUIElementCreateApplication(t.app.processIdentifier)
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(app,Float(field.midX),Float(field.midY),&hit) == .success,
+      let hit, same(element(hit,kAXWindowAttribute),t.window), pid(hit) == t.app.processIdentifier,
+      let pin = DirectoryHit(bar:bar,bounds:bounds,children:elements,frames:frames,leaf:label,field:field,hit:hit),
+      stillVisible(pin) else { return nil }
+    return pin
+  }
+
+  private static func stillVisible(_ anchor: DirectoryHit) -> Bool {
+    let frames = anchor.children.map(rect)
+    return anchor.stillMatches(children:children(anchor.bar),bounds:rect(anchor.bar),frames:frames)
+  }
+
   static func creationPermit(_ list: List, request: LiveItemRequest, in t: WindowTarget,
-    field: CGRect, exempt: [CGRect]) -> LiveNativePointer.Permit? {
-    guard let label = list.directoryLabel,
-      creationField(list,request:request,in:t,exempt:exempt) == field else { return nil }
-    return LiveNativePointer.strictPermit(CGPoint(x:field.midX,y:field.midY),in:t,matching:label)
+    anchor: DirectoryHit, exempt: [CGRect]) -> LiveNativePointer.Permit? {
+    let field = anchor.field
+    guard creationHit(list,request:request,in:t,field:field,exempt:exempt) == anchor,
+      let permit = LiveNativePointer.strictPermit(CGPoint(x:field.midX,y:field.midY),in:t,matching:anchor.hit),
+      stillVisible(anchor), permit.holds() else { return nil }
+    return permit
   }
 
   static func ready(_ expected: List, request: LiveItemRequest, in t: WindowTarget, exempt: [CGRect]) -> Bool {
@@ -373,8 +407,11 @@ enum LiveItemReader {
 
   static func focusedAndEmpty(_ expected: List, in t: WindowTarget) -> Bool {
     let app = AXUIElementCreateApplication(t.app.processIdentifier)
-    return same(t.window,expected.window)
-      && (attr(expected.outline,"AXSelectedRows") as? [AXUIElement])?.isEmpty == true
+    guard same(t.window,expected.window), let chrome = expected.chrome,
+      let direct = children(t.window), direct == chrome.children,
+      LiveListChrome.read(t,outline:expected.outline,bar:chrome.bar,children:direct) == chrome,
+      window(t,focus:expected.outline) else { return false }
+    return (attr(expected.outline,"AXSelectedRows") as? [AXUIElement])?.isEmpty == true
       && same(element(app,kAXFocusedWindowAttribute),expected.window)
       && same(element(app,kAXFocusedUIElementAttribute),expected.outline)
   }

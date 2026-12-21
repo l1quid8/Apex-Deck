@@ -4376,6 +4376,7 @@ extension LiveHelperBackend {
     let capture: LiveCapture.ReadStamp
     let list: LiveItemReader.List
     let directory: LiveDirectoryRevision?
+    let directoryHit: LiveItemReader.DirectoryHit?
     let field: CGRect
     let editor: LiveItemEditor?
     let refreshed: Bool
@@ -4414,13 +4415,17 @@ extension LiveHelperBackend {
     let index: Int
     let field: CGRect
     var directory: LiveDirectoryRevision?
+    var directoryHit: LiveItemReader.DirectoryHit?
     if item.action == .createFolder {
       guard let proof = LiveFolderCreation.proof(item,in:list),
         let anchor = ax.withDeadline(0.25,{
           LiveItemReader.creationField(list,request:item,in:t,exempt:exempt)
+        }), let hit = ax.withDeadline(0.25,{
+          LiveItemReader.creationHit(list,request:item,in:t,field:anchor,exempt:exempt)
         }), ax.withDeadline(0.25,{
-          LiveItemReader.creationPermit(list,request:item,in:t,field:anchor,exempt:exempt) != nil
+          LiveItemReader.creationPermit(list,request:item,in:t,anchor:hit,exempt:exempt) != nil
         }) else { return nil }
+      directoryHit = hit
       field = anchor
       directory = proof
       index = list.rows.count // container reference outside the set of existing rows
@@ -4437,14 +4442,15 @@ extension LiveHelperBackend {
     }
     if let from {
       guard let previous, !previous.refreshed, previous.request == item, previous.view == from,
-        previous.list == list, previous.field == field, previous.directory == directory, previous.editor == editor,
+        previous.list == list, previous.field == field, previous.directory == directory,
+        previous.directoryHit == directoryHit, previous.editor == editor,
         previous.epoch == state.0, previous.capture.sameStream(as:stamp)
       else { return nil }
     }
     guard LiveNativePointer.owns(CGPoint(x:field.midX,y:field.midY),in:t),
       stamp.sameStream(as:captureFrame), latch.state().0 == state.0 else { return nil }
     nativeItem = ItemView(request:item,view:view,epoch:state.0,capture:stamp,list:list,
-      directory:directory,field:field,editor:editor,refreshed:from != nil,exempt:exempt)
+      directory:directory,directoryHit:directoryHit,field:field,editor:editor,refreshed:from != nil,exempt:exempt)
     observedWindowFrame = t.frame
     return "e" + String(index+1)
     #endif
@@ -4479,16 +4485,17 @@ extension LiveHelperBackend {
       guard let latest = itemList(t), latest == approved.list else { throw Refusal("target_changed") }
       try gate()
       if request.action == .createFolder {
-        guard let creation else { throw LiveNotDelivered(code:"target_changed") }
+        guard let creation, let anchor = approved.directoryHit, anchor.field == approved.field
+        else { throw LiveNotDelivered(code:"target_changed") }
         var finalPermit: LiveNativePointer.Permit?
         let confirmed = try creation.perform(request,in:latest,authorize:{ current in
           guard let permit = ax.withDeadline(0.20,{
-            LiveItemReader.creationPermit(latest,request:request,in:t,field:approved.field,exempt:approved.exempt)
+            LiveItemReader.creationPermit(latest,request:request,in:t,anchor:anchor,exempt:approved.exempt)
           }) else { throw LiveNotDelivered(code:"target_changed") }
           try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:check,front:front,source:{
             ax.withDeadline(0.10) {
               LiveItemReader.read(t) == latest &&
-                LiveItemReader.creationField(latest,request:request,in:t,exempt:approved.exempt) == approved.field &&
+                LiveItemReader.creationPermit(latest,request:request,in:t,anchor:anchor,exempt:approved.exempt) != nil &&
                 current() && LiveItemReader.focusedAndEmpty(latest,in:t) && permit.holds()
             }
           },idle:{ Input.idlePointer() })

@@ -30,11 +30,13 @@ struct LiveItemList<H: Equatable>: Equatable {
   let frame: CGRect
   let parent: LiveItemLocation
   let directoryLabel: H?
+  let chrome: LiveListChrome<H>?
   let rows: [Row]
   let selected: Int?
 
   init?(window: H, outline: H, frame: CGRect, parent: LiveItemLocation, path: [String],
-    rows: [Row], all: [H], visible: [H], selected: [H], directoryLabel: H? = nil) {
+    rows: [Row], all: [H], visible: [H], selected: [H], directoryLabel: H? = nil,
+    chrome: LiveListChrome<H>? = nil) {
     guard !frame.isEmpty, !frame.isInfinite, rows.count <= 32, all == visible, rows.map(\.row) == all,
       selected.count <= 1, selected.allSatisfy(all.contains) else { return nil }
     for (i,item) in rows.enumerated() {
@@ -54,6 +56,11 @@ struct LiveItemList<H: Equatable>: Equatable {
     self.outline = outline
     self.frame = frame
     self.parent = parent
+    if let proof = chrome?.controls {
+      guard proof.window == window, proof.bounds == frame, proof.children == chrome?.children,
+        proof.ordinary == chrome?.ordinary else { return nil }
+    }
+    self.chrome = chrome
     self.directoryLabel = directoryLabel
     self.rows = rows
     self.selected = index
