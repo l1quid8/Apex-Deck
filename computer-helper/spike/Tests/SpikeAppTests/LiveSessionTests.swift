@@ -178,10 +178,16 @@ final class LiveSessionTests: XCTestCase {
   var live: LiveSession!
   var nextID = 2
 
-  override func setUp() {
+  override func setUp() { resetSession(nil) }
+
+  private func resetSession(_ clock: PaintClock?) {
     backend = FakeBackend(); capture = FakeCapture(); sent = []; ended = 0; escapes = 0; keysUp = true; nextID = 2; autoApprove = true
     var config = LiveSession.Config()
     config.releaseTimeout = 0.05; config.releasePoll = 0.005
+    if let clock {
+      config.uptime = { clock.time }
+      config.sleep = { clock.advance($0) }
+    }
     config.keysUp = { [unowned self] in keysUp }
     live = LiveSession(session: session, backend: backend, capture: capture, config: config,
       send: { [unowned self] in sink.lock(); sent.append($0); sink.unlock() },
@@ -1569,6 +1575,8 @@ final class LiveSessionTests: XCTestCase {
     for kind in ["insert", "replace", "replace_empty", "replace_draft", "replace_with_search", "newline"] {
       for fault in ["paint", "beforeRefresh", "duringCheck", "duringDelivery", "gone", "takeover"] {
         setUp()
+        // The callback and the locally accepted frame describe the same capture.
+        backend.captureFrame = .init(stream:UUID(),generation:3,revision:1,continuity:9)
         backend.repaint?(3, 1)
         beginEdit(kind)
         if fault == "beforeRefresh" { backend.captureContinuity = 10 }
@@ -2084,6 +2092,116 @@ final class LiveSessionTests: XCTestCase {
       XCTAssertEqual(backend.delivered.count,edits + (["ok","uncertain","replayed"].contains(fault) ? 1 : 0),fault)
       XCTAssertEqual(backend.searchChecks,["human","changed","ok","uncertain","replayed"].contains(fault) ? 1 : 0,fault)
     }
+  }
+
+  private final class PaintClock: @unchecked Sendable {
+    var time: TimeInterval = 0
+    var wake: (() -> Void)?
+    func advance(_ delay: TimeInterval) {
+      time += delay
+      wake?()
+    }
+  }
+
+  func testDocumentReturnMayAlignOnlyBeforeTheFirstRead() {
+    let clock = PaintClock()
+    resetSession(clock)
+    let stream = UUID()
+    backend.captureFrame = .init(stream:stream,generation:1,revision:1,continuity:9)
+    backend.repaint?(1,1)
+    var x = 0
+    func paint() {
+      guard clock.time >= 0.024, self.backend.captureFrame?.revision == 1 else { return }
+      self.backend.captureFrame = .init(stream:stream,generation:1,revision:2,continuity:9)
+      self.backend.repaint?(1,2)
+    }
+    clock.wake = paint
+    backend.duringNativeRead = {
+      x += 1
+      clock.advance(0.050)
+    }
+    defer { clock.wake = nil }
+    beginEdit("newline")
+    XCTAssertEqual(x,1)
+    let first = clock.time
+    XCTAssertGreaterThanOrEqual(first,0.074)
+    XCTAssertLessThan(first,0.085)
+    XCTAssertEqual(result(readEdit(2,"newline",from:1))["native_ref"] as? String,"e2")
+    XCTAssertEqual(clock.time-first,0.050,accuracy:0.0001)
+    XCTAssertEqual(x,2)
+    call("driver/fence",["open":true,"planning_generation":1])
+    _ = act(["verb":"press_key","keys":"return","view":2],view:2)
+    XCTAssertEqual(backend.delivered.count,1)
+  }
+
+  func testDocumentReturnQuietOrDelayedStartsOnceWithACurrentStamp() {
+    for state in ["quiet","delayed","absent","above","overshoot","replaced","rebound","gap","rollback","same","interrupted","panel","stop","closed"] {
+      let clock = PaintClock()
+      resetSession(clock)
+      let stream = UUID()
+      func sample(_ revision: UInt64, streamID: UUID, generation: UInt64 = 1, continuity: UInt64 = 9) {
+        self.backend.captureFrame = .init(stream:streamID,generation:generation,revision:revision,continuity:continuity)
+      }
+      sample(3,streamID:stream)
+      backend.repaint?(1,3)
+      call("driver/fence",["open":false,"planning_generation":1])
+      call("driver/target")
+      backend.exactField = "e2"
+      var reads = 0
+      backend.duringNativeRead = { reads += 1 }
+      var injected = false
+      clock.wake = { [unowned self] in
+        if injected {
+          if state == "delayed" && clock.time >= 0.040 { self.backend.repaint?(1,4) }
+          return
+        }
+        injected = true
+        switch state {
+        case "delayed","absent": sample(4,streamID:stream)
+        case "above": self.backend.repaint?(1,4)
+        case "overshoot":
+          clock.time += 0.250
+          sample(4,streamID:stream)
+          self.backend.repaint?(1,4)
+        case "replaced": sample(4,streamID:UUID())
+        case "rebound": sample(4,streamID:stream,generation:2)
+        case "gap": sample(4,streamID:stream,continuity:10)
+        case "rollback": sample(2,streamID:stream)
+        case "same": self.backend.repaint?(1,3)
+        case "interrupted": self.live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:500,y:500)))
+        case "panel": self.live.receive(self.line("driver/fence",["island_rects":[[0,0,200,150]]]))
+        case "stop": self.live.receive(self.line("driver/stop"))
+        case "closed": self.live.receive(self.line("driver/fence",["open":false,"planning_generation":2]))
+        default: break
+        }
+      }
+      let response = readEdit(1,"newline")
+      clock.wake = nil
+      let expected = ["quiet","same","delayed"].contains(state)
+      XCTAssertEqual(response?["result"] != nil,expected,state)
+      XCTAssertEqual(reads,expected ? 1 : 0,state)
+      XCTAssertTrue(injected,state)
+      XCTAssertTrue(backend.delivered.isEmpty,state)
+      if state == "delayed" {
+        XCTAssertTrue((0.040...0.046).contains(clock.time))
+      } else if state == "overshoot" {
+        XCTAssertEqual(clock.time,0.255,accuracy:0.0001)
+      } else if ["quiet","same","absent"].contains(state) {
+        XCTAssertEqual(clock.time,0.240,accuracy:0.0001,state)
+      } else {
+        XCTAssertLessThan(clock.time,0.01,state)
+      }
+    }
+  }
+
+  func testDocumentReturnRefusesANoticeFromAnotherBindingBeforeReading() {
+    backend.repaint?(3,1)
+    call("driver/fence",["open":false,"planning_generation":1])
+    call("driver/target")
+    backend.exactField = "e2"
+    backend.duringNativeRead = { XCTFail("The local stamp still belongs to generation one") }
+    XCTAssertNil(readEdit(1,"newline")?["result"])
+    XCTAssertTrue(backend.delivered.isEmpty)
   }
 
   func testDocumentReturnSeesCaptureChangesBeforeAnAsynchronousNotice() {

@@ -567,6 +567,43 @@ final class LiveSession: @unchecked Sendable {
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("target_unavailable") }
   }
 
+  /// Return has no model proposal to reuse. Before its first projection
+  /// only, let one pending paint land so the AX read can start on the
+  /// resulting frame. A quiet stream just uses its current frame. Neither
+  /// a timeout nor a delayed notification can authorize a different stamp.
+  private func startReturnRead(_ first: LiveCapture.ReadStamp, view: UInt64, plan: UInt64,
+    serial: Int, island: UInt64, intent: UInt64?, frame: inout Frame) -> LiveCapture.ReadStamp? {
+    let start = config.uptime()
+    var prior = first
+    // Only wait on the action queue. Stop, fence and human input remain
+    // independent and never need to wait for the capture producer.
+    for _ in 0..<64 {
+      lock.lock()
+      guard bound, !ended, !stopping, !fenceOpen, approvedAction == nil, cueAction == nil, !takeoverLatched,
+        plan == generation, plan == watchingPlan, interruptedPlan != plan, view == latestView,
+        serial == cueSerial, island == islandRevision, intent == fenceIntent,
+        let stamp = backend.captureFrame, prior.sameStream(as:stamp),
+        latestFrame.generation == first.generation, latestFrame.revision <= stamp.revision
+      else { lock.unlock(); return nil }
+      let pending = latestFrame.revision != stamp.revision
+      let current = latestFrame
+      lock.unlock()
+      let elapsed = config.uptime()-start
+      guard elapsed.isFinite, elapsed >= 0 else { return nil }
+      let remaining = 0.240 - elapsed
+      let repainted = stamp.revision != first.revision
+      guard !repainted || remaining >= 0 else { return nil }
+      if !pending && (repainted || remaining <= 0.0001) {
+        frame = current
+        return stamp
+      }
+      guard remaining > 0.0001 else { return nil }
+      prior = stamp
+      config.sleep(min(remaining,0.005))
+    }
+    return nil
+  }
+
   private func observe(_ p: [String: Any]) -> Reply {
     guard let view = Self.uint(p["view"]), view >= 1, let detail = p["detail"] as? String,
       detail == "ax" || detail == "ax+safe-image-v1" else { return .end }
@@ -679,7 +716,8 @@ final class LiveSession: @unchecked Sendable {
     latestView = view
     // An observation can itself take long enough to span a repaint. Only a successful
     // projection can authorize an effect, and only against the frame it started on.
-    let frame = latestFrame
+    var frame = latestFrame
+    let serial = cueSerial, island = islandRevision, intent = fenceIntent
     observedFrame = nil
     // A fresh observation is how the host resumes after `continue`.
     takeoverLatched = false
@@ -687,8 +725,13 @@ final class LiveSession: @unchecked Sendable {
     lock.unlock()
     // Accepted frames are stamped under the capture lock before the
     // asynchronous notice that advances latestFrame. Check both sources.
-    let readStart = nativeKind == "newline" ? backend.captureFrame : nil
+    var readStart = nativeKind == "newline" ? backend.captureFrame : nil
     if nativeKind == "newline", readStart == nil || readStart?.continuity != continuity { return .fail("stale") }
+    if from == nil, let plan, let start = readStart, frame.generation != 0 {
+      guard let aligned = startReturnRead(start,view:view,plan:plan,serial:serial,
+        island:island,intent:intent,frame:&frame) else { return .fail("stale") }
+      readStart = aligned
+    }
     if nativeKind == "newline", from != nil,
       previous?.documentRead?.sameStream(as:readStart) != true { return .fail("stale") }
     do {
@@ -785,7 +828,8 @@ final class LiveSession: @unchecked Sendable {
       // A local document Return must first finish BOTH reads without a
       // repaint. Only a completed approval candidate can be checked again.
       if let readStart {
-        guard let readEnd = backend.captureFrame, readStart == readEnd else {
+        guard let readEnd = backend.captureFrame, readStart == readEnd, serial == cueSerial,
+          island == islandRevision, intent == fenceIntent, !fenceOpen, approvedAction == nil else {
           lock.unlock(); return .fail("stale")
         }
         edit?.documentRead = readStart
