@@ -25,6 +25,8 @@ public enum LiveEffect: Equatable {
   case document
   /// A separately bound native tab, never a model-proposed selector.
   case tab
+  /// A move onto a proven player control. No button event.
+  case reveal(ref: String)
   case click(ref: String)
   /// A pixel of the screenshot the model was shown (image space).
   case clickAt([Int])
@@ -114,6 +116,13 @@ public enum LivePolicy {
     view: UInt64, ledger: LiveActionLedger) -> LiveDecision {
     if let error = invalidBinding(binding,state:state,view:view) { return error }
     return checked(.tab,level:level,binding:binding,state:state,ledger:ledger)
+  }
+
+  public static func checkReveal(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
+    view: UInt64, ref: String, ledger: LiveActionLedger) -> LiveDecision {
+    if let error = invalidBinding(binding,state:state,view:view) { return error }
+    guard LiveProposal.isRef(ref) else { return .refuse("bad_proposal") }
+    return checked(.reveal(ref:ref),level:level,binding:binding,state:state,ledger:ledger)
   }
 
   /// Decide without recording anything.

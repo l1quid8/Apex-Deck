@@ -230,8 +230,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var namedWindow: NamedWindow?
   private var nativeTab: TabView?
   private typealias Player = LivePlayer<AXUIElement>
-  private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect], pause: Bool)
+  private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect], pause: Bool, exposed: Bool)
   private var nativePlayer: PlayerView?
+  var playerNeedsReveal: Bool {
+    guard let p = nativePlayer else { return false }
+    return !p.pause && !p.exposed && p.scene.needsReveal
+  }
   /// The screenshot the model was shown for `view`, kept so a click on one of its pixels can be re-checked against
   /// the screen. Only set when the image was actually published; cleared by the next observe and `releaseTarget`.
   private var frozen: (view: UInt64, sample: FrozenSample)?
@@ -586,10 +590,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func observePlayer(_ t: WindowTarget, view: UInt64, from: UInt64?, exempt: [CGRect],
-    previous: PlayerView?, pause: Bool) throws -> (String,[String:Any])? {
+    previous: PlayerView?, pause: Bool, exposed: Bool) throws -> (String,[String:Any])? {
     guard let capture, let (player,read) = readPlayer(t,exempt:exempt,pause:pause) else { return nil }
+    if exposed {
+      guard !pause, let previous, previous.exposed, !previous.pause, previous.view < view,
+        previous.scene.stationary(player), previous.start == player.position,
+        Input.idlePointer(player.buttonPoint) else { throw Refusal("stale") }
+    }
     if let from {
-      guard let previous, previous.view == from, previous.pause == pause, previous.scene.matches(player,advance:false),
+      guard let previous, previous.view == from, previous.exposed == exposed, previous.pause == pause, previous.scene.matches(player,advance:false),
         previous.scene.control == player.control, pause || player.position == previous.start
         else { throw Refusal("stale") }
     }
@@ -606,7 +615,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     observedWindowFrame = t.frame
     observedFocus = nil
     searchBinding = nil
-    nativePlayer = (view,player,from == nil ? player.position : previous?.start ?? player.position,exempt,pause)
+    nativePlayer = (view,player,from == nil ? player.position : previous?.start ?? player.position,exempt,pause,exposed)
     return (button.ref,projection)
   }
 
@@ -618,7 +627,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     open: () -> Bool = { true }) throws {
     guard let approved = nativePlayer else { return }
     guard approved.view == view else { throw Refusal("stale") }
-    func read() -> Player? { readPlayer(t,exempt:exempt,pause:approved.pause)?.0 }
+    func read() -> Player? {
+      guard let fresh = readPlayer(t,exempt:exempt,pause:approved.pause)?.0,
+        !approved.exposed || (Input.idlePointer(fresh.buttonPoint) && approved.scene.stationary(fresh))
+      else { return nil }
+      return fresh
+    }
     let next: Player?
     if !afterHover { next = read() }
     else if approved.pause { next = approved.scene.waitForMotion(since:approved.start,open:open,read:read) }
@@ -627,7 +641,55 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       approved.scene.control.holds(now.control,pause:approved.pause,afterHover:afterHover),
       approved.pause || afterHover || now.position == approved.start
     else { throw Refusal("target_changed") }
-    nativePlayer = (view,now,approved.pause ? approved.start : now.position,exempt,approved.pause)
+    nativePlayer = (view,now,approved.pause ? approved.start : now.position,exempt,approved.pause,approved.exposed)
+  }
+
+  /// A pointer move is its own effect. Once attempted, failure is
+  /// uncertain. The only resulting state eligible for another observation
+  /// is the same exposed player, with an unchanged clock under the pointer.
+  private func revealPlayer(_ ref: String, view: UInt64, id: String,
+    checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    guard let t = target, let approved = nativePlayer, approved.view == view, playerNeedsReveal,
+      let resolved, resolved.ref == ref, resolved.view == view,
+      let entry = try? table.resolve(ref:ref,view:view), entry.handle == approved.scene.button,
+      entry.recognized == nil, resolved.point == approved.scene.buttonPoint
+    else { throw LiveNotDelivered(code:"target_changed") }
+    let point = resolved.point
+    self.resolved = nil
+    nativePlayer = nil
+    let input = Input(ax:ax,latch:latch,fullAccess:false)
+    var sent = false
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    func gate(posting: Bool = false) throws {
+      try Input.commitPointer(idle:{ Input.idlePointer(sent ? point : nil) },finalCheck:{
+        try Self.lastCheck(.foreground,stillOpen:{
+          try checkDelivery(sent)
+          try self.latch.check(id,epoch:approved.scene.epoch)
+        },targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+      },willSend:{ if posting { sent = true } })
+    }
+    func read() -> Player? {
+      guard (try? gate()) != nil else { return nil }
+      return readPlayer(t,exempt:approved.exempt,pause:false)?.0
+    }
+    do {
+      try gate()
+      guard let before = read(), approved.scene.stationary(before) else { throw Refusal("target_changed") }
+      try input.revealPlayer(at:point,target:t,id:id) {
+        try gate()
+        guard self.ownsPlayer(before,window:t,exempt:approved.exempt,pause:false),
+          let front = LiveForeground.owner(at:point), front.pid == t.app.processIdentifier,
+          front.number == Int(t.windowID), same(self.hitElement(point,pid:front.pid),before.button)
+        else { throw Refusal("target_changed") }
+        try gate(posting:true)
+      }
+      guard let pin = before.revealed(open:{ (try? gate()) != nil },read:read),
+        ownsPlayer(pin,window:t,exempt:approved.exempt,pause:false) else { throw Refusal("target_changed") }
+      try gate()
+      nativePlayer = (view,pin,pin.position,approved.exempt,false,true)
+      return true
+    } catch { throw Self.settled(error,sent:sent,acting:false) }
   }
 
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String:Any])? {
@@ -642,9 +704,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if kind != "document" || from == nil || documentMenu?.view != from { documentMenu = nil }
     nativePlayer = nil
     nativeEdit = nil
-    if kind == "pause" || kind == "resume" {
+    if kind == "pause" || kind == "resume" || kind == "resume_revealed" {
       guard let t = target, captureStarted else { return nil }
-      return try observePlayer(t,view:view,from:from,exempt:exempt,previous:priorPlayer,pause:kind == "pause")
+      return try observePlayer(t,view:view,from:from,exempt:exempt,previous:priorPlayer,pause:kind == "pause",
+        exposed:kind == "resume_revealed")
     }
     guard let t = target, let capture, captureStarted,
       let first = readEditor(t,kind:kind,exempt:exempt) else { return nil }
@@ -1181,7 +1244,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// What kind of effect an act's verification must find (`ActionCheck.confirmed`).
   static func effectKind(_ act: LiveAct) -> ActionCheck.EffectKind {
     switch act {
-    case .click, .clickAt, .tab: return .click
+    case .click, .clickAt, .tab, .reveal: return .click
     case .scroll, .scrollAt: return .scroll
     case .replace, .typeText, .typeTextAt, .document: return .text
     case .pressKey, .pressKeyIn: return .key
@@ -1473,6 +1536,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if case .tab(let title) = act {
       return try switchTab(title,view:view,id:id,checkDelivery:checkDelivery)
     }
+    if case .reveal(let ref) = act {
+      return try revealPlayer(ref,view:view,id:id,checkDelivery:checkDelivery)
+    }
+    guard !playerNeedsReveal else { throw LiveNotDelivered(code:"target_changed") }
     guard let t = target else { throw LiveNotDelivered(code: "stale") }
     // Keyboard acts may name no element; everything else (and a targeted type_text) needs the
     // ref `revalidate` just resolved, in this view.
@@ -1550,6 +1617,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var acting = false
     // Even a preparatory click or pointer move can affect the app. From then on nothing
     // thrown is "not delivered" (`settled`).
+    let exposed = nativePlayer?.exposed == true
     var sent = false
     func guardOpen() throws { try checkDelivery(sent) }
     // Visual evidence starts only at the requested press, wheel, key or write, after preparation.
@@ -1668,7 +1736,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // around it (primitive review of the 0a262acf candidate: another app came forward during the window read).
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
-      sent = true
+      // An exposed player has no preparatory move. Only the actual down
+      // can spend its press authorization, after the final pointer read.
+      if !exposed { sent = true }
     }
     let pid = t.app.processIdentifier
     let role: (AXUIElement) -> String? = { string($0, kAXRoleAttribute) }
@@ -1798,10 +1868,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         },
         focus: {
           try guardOpen()
-          let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
-          try self.ax.focus(t)
-          // Coming to the front repaints the title bar; that must not count as the action's effect.
-          if !wasFront { Thread.sleep(forTimeInterval: 0.15) }
+          try Self.focusForAction(exposed:exposed,holds:{
+            guard let player = self.nativePlayer, player.exposed else { return false }
+            return self.ownsPlayer(player.scene,window:t,exempt:player.exempt,pause:false)
+          },focus:{
+            let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+            try self.ax.focus(t)
+            // Coming to the front repaints the title bar; that must not count as the action's effect.
+            if !wasFront { Thread.sleep(forTimeInterval: 0.15) }
+          })
         },
         front: {
           let app = NSWorkspace.shared.frontmostApplication
@@ -1918,11 +1993,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
           #endif
           switch act {
-          case .document, .tab: throw LiveNotDelivered(code:"bad_proposal")
+          case .document, .tab, .reveal: throw LiveNotDelivered(code:"bad_proposal")
           case .click, .clickAt:
             do {
               try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
-                willPress: markDispatch, beforePost: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
+                keepPointer:exposed, finalCheck:{
+                  guard let player = self.nativePlayer, player.exposed else { throw LiveNotDelivered(code:"target_changed") }
+                  try Self.lastCheck(.foreground,stillOpen:{
+                    try guardOpen()
+                    try self.latch.check(id,epoch:player.scene.epoch)
+                  },targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+                },willPress:{ sent = true; markDispatch() },
+                beforePost: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))
             }
@@ -2120,7 +2202,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       return verdict
     } catch {
       if LiveSession.armable(act) || act.isTyping || Self.effectKind(act) == .click { lastEdit = .unproven }
-      throw Self.settled(error, sent: sent, acting: acting)
+      // The exposed path has no focus or pointer write before willPress.
+      throw Self.settled(error, sent: sent, acting: acting && !exposed)
     }
   }
 
@@ -2160,6 +2243,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   static func settled(_ error: Error, sent: Bool, acting: Bool) -> Error {
     if let e = error as? LiveNotDelivered { return sent ? Refusal("\(e.code); delivery_uncertain") : e }
     return acting || sent ? error : LiveNotDelivered(code: shortCode(error))
+  }
+
+  static func focusForAction(exposed: Bool, holds: () -> Bool, focus: () throws -> Void) throws {
+    if exposed {
+      guard holds() else { throw LiveNotDelivered(code:"target_changed") }
+    } else { try focus() }
   }
 
   /// `goingOut`'s check, the last before input can reach the app: nothing has stopped (`stillOpen`: Stop, a takeover

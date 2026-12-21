@@ -1389,6 +1389,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         let search_site = search_request.as_ref().and_then(|request| request.site.as_deref());
         let search_tail = search_request.as_ref().map(|request| request.tail.clone());
+        let resume = goal.as_ref().filter(|_| native_request == Some(native_action::Kind::Resume)).cloned();
         let Some(Goal { text: goal_text, handles, field, then }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
@@ -1470,7 +1471,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             Ok(_) => "ok".to_string(),
             Err(e) => rpc_code(e),
         };
-        let (observation, draft) = match observed.ok().and_then(|v| native_action::Draft::read(v, view, native_request)) {
+        let (observation, mut draft) = match observed.ok().and_then(|v| native_action::Draft::read(v, view, native_request)) {
             Some((o, draft)) => (Some(o), draft),
             None => (None, None),
         };
@@ -1488,6 +1489,20 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         if let Some(reason) = observation.withheld {
             return run.end(gen, "warn", withheld_code(reason), withheld_sentence(reason));
+        }
+        let mut revealed_goal = None;
+        if let Some(initial) = draft.as_ref().filter(|d| d.kind == native_action::Kind::Reveal) {
+            // Dispatching the move clears the shared goal. Only this live
+            // generation may continue with the newly exposed control.
+            let goal = resume?;
+            let (fresh,proof,frame) = direct::expose(run,gen,rev,level,frame_before,&observation,initial).await?;
+            run.alive(gen)?;
+            revealed_goal = Some(goal);
+            frame_before = frame;
+            view = fresh.view;
+            observation = fresh;
+            draft = Some(proof);
+            run.emit(phase_event("thinking"));
         }
         if let Some(names) = &then_click {
             let screen: Vec<Vec<String>> = observation.elements.iter().map(|e| label_words(&e.label)).collect();
@@ -2037,7 +2052,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if selection.is_some() || matches!(search, Some(progress::Search::Edit { .. })) {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen { return None; }
-            local_goal = core.goal.take();
+            // A verified reveal already took the shared goal. Retain its
+            // local copy only for the final opposing-control observation.
+            local_goal = core.goal.take().or(revealed_goal);
             if matches!(selection, Some(progress::Selection::Back)) {
                 let armed = core.target_bundle.as_ref().is_some_and(|bundle| {
                     super::navigation::browser_bundle(bundle)

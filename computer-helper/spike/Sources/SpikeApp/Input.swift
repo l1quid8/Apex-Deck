@@ -266,10 +266,50 @@ final class Input {
     return event
   }
 
+  // A separate, move-only player preview. Both system input layers must
+  // be neutral. This path never brings an app forward or posts a button.
+  static func idlePointer(_ point: CGPoint? = nil,
+    location: () -> CGPoint? = { CGEvent(source:nil)?.location },
+    flags: (CGEventSourceStateID) -> CGEventFlags = CGEventSource.flagsState,
+    down: (CGEventSourceStateID,CGMouseButton) -> Bool = { CGEventSource.buttonState($0,button:$1) }) -> Bool {
+    let modifiers: CGEventFlags = [.maskCommand,.maskControl,.maskAlternate,.maskShift,.maskSecondaryFn]
+    guard [CGEventSourceStateID.combinedSessionState,.hidSystemState].allSatisfy({ source in
+      flags(source).intersection(modifiers).isEmpty &&
+        [CGMouseButton.left,.right,.center].allSatisfy { !down(source,$0) }
+    }) else { return false }
+    guard let point else { return true }
+    guard let actual = location() else { return false }
+    return abs(point.x-actual.x) <= 0.5 && abs(point.y-actual.y) <= 0.5
+  }
+
+  /// Querying the HID and session state may take time. Check the live fence
+  /// again *after* those reads, then mark only the event about to go out.
+  static func commitPointer(idle: () -> Bool, finalCheck: () throws -> Void, willSend: () -> Void) throws {
+    guard idle() else { throw Refusal("target_changed") }
+    try finalCheck()
+    willSend()
+  }
+
+  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  func revealPlayer(at point: CGPoint, target: WindowTarget, id: String,
+    beforePost: () throws -> Void) throws {
+    try validPoint(point,target)
+    try ax.verify(target)
+    try guardSelfApproval(point)
+    guard let event = mouseEvent(.mouseMoved,point,.left), Self.idlePointer() else { throw Refusal("target_changed") }
+    try latch.check(id)
+    try beforePost()
+    try postGlobal(event)
+    trace?.mark(.move)
+    pause(0.02)
+  }
+  #endif
+
   /// `beforePost` (ApexDriver Live) runs after the window is prepared and immediately before the first event, and
   /// with the real pointer again right before every press; it throws to send nothing more.
   /// `willPress` records the actual down event after the move and all checks, excluding any primer.
   func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode,
+    keepPointer: Bool = false, finalCheck: () throws -> Void = { throw Refusal("target_changed") },
     willPress: () -> Void = {}, beforePost: () throws -> Void = {}) throws {
     guard let (down, up, mouse, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int64) = [
       "left": (.leftMouseDown, .leftMouseUp, .left, 0),
@@ -278,7 +318,13 @@ final class Input {
     ][button] else { throw Refusal("invalid_arguments") }
     try InputRequest.click(button: button, count: count)
     try validPoint(point, target)
-    try ActionTrace.span(trace, .inputPrepare) { try prepare(target, id: id, points: [point], mode: mode) }
+    if keepPointer {
+      guard mode == .foreground, count == 1, mouse == .left, Self.idlePointer(point) else { throw Refusal("target_changed") }
+      try ax.verify(target)
+      try guardSelfApproval(point)
+    } else {
+      try ActionTrace.span(trace, .inputPrepare) { try prepare(target, id: id, points: [point], mode: mode) }
+    }
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Click", action: .point)
     latch.beginAction(id)
     defer { latch.endAction(id) }
@@ -320,6 +366,10 @@ final class Input {
     }
     try Self.pointerClick(count: count,
       move: {
+        if keepPointer {
+          guard Self.idlePointer(point) else { throw Refusal("target_changed") }
+          return
+        }
         try postGlobal(mouseEvent(.mouseMoved, point, .left))
         trace?.mark(.move)
       },
@@ -328,9 +378,11 @@ final class Input {
         try beforePost()
       },
       press: { i in
-        let d = mouseEvent(down, point, mouse)
-        d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-        willPress()
+        guard let d = mouseEvent(down, point, mouse) else { throw Refusal("event_creation_failed") }
+        d.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+        if keepPointer {
+          try Self.commitPointer(idle:{ Self.idlePointer(point) },finalCheck:finalCheck,willSend:willPress)
+        } else { willPress() }
         try postGlobal(d)
         trace?.mark(.pointerDown, n: i)
       },

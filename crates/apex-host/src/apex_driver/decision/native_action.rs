@@ -12,6 +12,8 @@ pub(super) enum Kind {
     Newline,
     Pause,
     Resume,
+    Reveal,
+    ResumeRevealed,
 }
 
 impl Kind {
@@ -28,13 +30,13 @@ impl Kind {
     }
 
     pub(super) fn rechecks_native_state(self) -> bool {
-        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Pause | Self::Resume)
+        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Pause | Self::Resume | Self::ResumeRevealed)
     }
 
     pub(super) fn playback(self) -> Option<bool> {
         match self {
             Self::Pause => Some(true),
-            Self::Resume => Some(false),
+            Self::Resume | Self::ResumeRevealed | Self::Reveal => Some(false),
             _ => None,
         }
     }
@@ -89,13 +91,15 @@ impl Kind {
             Self::Newline => "newline",
             Self::Pause => "pause",
             Self::Resume => "resume",
+            Self::Reveal => "reveal",
+            Self::ResumeRevealed => "resume_revealed",
         }
     }
 }
 
 pub(super) struct Draft {
     pub kind: Kind,
-    field: String,
+    pub(super) field: String,
 }
 
 impl Draft {
@@ -110,7 +114,10 @@ impl Draft {
             }
             return parse_observation(raw, view).map(|o| (o, None));
         }
-        let kind = requested?;
+        let kind = match requested? {
+            Kind::Resume if raw["native_kind"] == "reveal" => Kind::Reveal,
+            k => k,
+        };
         if raw.as_object()?.len() != 3 || raw["native_kind"].as_str()? != kind.name() {
             return None;
         }
@@ -118,6 +125,7 @@ impl Draft {
         let obs = parse_observation(raw["observation"].clone(), view)?;
         if let Some(pause) = kind.playback() {
             let button = super::progress::player_button(&obs, pause)?;
+            if kind == Kind::Reveal && !button.label.starts_with("Play (") { return None; }
             if obs.image.is_some()
                 || obs.withheld.is_some()
                 || obs.elements.len() != 1
@@ -152,7 +160,7 @@ impl Draft {
 
     pub(super) fn allows(&self, verb: &Verb) -> bool {
         match (self.kind, verb) {
-            (Kind::Pause | Kind::Resume, Verb::Click { target }) => target == &self.field,
+            (Kind::Pause | Kind::Resume | Kind::ResumeRevealed, Verb::Click { target }) => target == &self.field,
             (Kind::Newline, Verb::PressKey { keys }) => keys == "return",
             (Kind::Replace, Verb::ReplaceField { target, value }) => {
                 target == &self.field && value == "v1"
@@ -173,7 +181,9 @@ impl Draft {
     pub(super) fn validate_refresh(&self, capture: u64, baseline: (u64,u64), current: (u64,u64),
         response: Result<Value,RpcError>, view: u64, original: &Observation) -> Result<(), &'static str> {
         if capture != baseline.0 || baseline.0 != current.0 { return Err("capture_changed"); }
-        if !self.kind.rechecks_native_state() && baseline != current { return Err("repaint_during_read"); }
+        if !self.kind.rechecks_native_state() && self.kind != Kind::Reveal && baseline != current {
+            return Err("repaint_during_read");
+        }
         let raw = response.map_err(|e| match e {
             RpcError::Refused(_) => "refused",
             RpcError::Closed => "closed",
@@ -187,7 +197,22 @@ impl Draft {
             return false;
         };
         fresh.view = original.view;
-        proof.field == self.field && fresh == *original
+        proof.kind == self.kind && proof.field == self.field && fresh == *original
+    }
+
+    pub(super) fn same_control(&self, before: &Observation, after: &Self, now: &Observation) -> bool {
+        if self.kind != Kind::Reveal || after.kind != Kind::ResumeRevealed || self.field != after.field
+            || before.elements.len() != 1 || now.elements.len() != 1 { return false; }
+        let Some(key) = before.elements[0].label.strip_prefix("Play (").and_then(|s|s.strip_suffix(')')) else {
+            return false;
+        };
+        let mut expected = before.clone();
+        expected.view = now.view;
+        expected.scene = now.scene;
+        if now.elements[0].label == format!("Play keyboard shortcut {key}") {
+            expected.elements[0].label = now.elements[0].label.clone();
+        }
+        expected == *now
     }
 }
 

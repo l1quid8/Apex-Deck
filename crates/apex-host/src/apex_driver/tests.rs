@@ -2767,6 +2767,133 @@ mod live {
         })
     }
 
+    fn reveal_helper(fault: &'static str) -> Arc<Reply> {
+        Arc::new(move |method,p| {
+            let mut v = default_reply(method,p)?;
+            if method == "driver/target" { v["bundle_id"] = json!("com.apple.Safari"); }
+            if method == "driver/act" && p["proposal"]["verb"] == "reveal" {
+                v["detail"] = json!(if fault == "detail" { "selection_changed" } else { "changed" });
+                if fault == "uncertain" { v["status"] = json!("uncertain"); }
+                if fault == "empty" { v["effects"] = json!(0); }
+            }
+            if method != "driver/observe" { return Some(v); }
+            let view = p["view"].as_u64().unwrap();
+            v["elements"].as_array_mut().unwrap().truncate(1);
+            let label = match view {
+                1|2 => "Play (q)",
+                3|4 if fault == "hint" => "Play keyboard shortcut z",
+                3|4 => "Play keyboard shortcut q",
+                _ => "Pause (q)",
+            };
+            v["elements"][0]["label"] = json!(label);
+            if (view == 2 && fault == "drift") || (view >= 3 && fault == "moved") ||
+                (view == 4 && fault == "late") { v["elements"][0]["frame"][0] = json!(8); }
+            if view > 4 || view == 3 && fault == "generic" { return Some(v); }
+            let kind = match (view,fault) {
+                (2,"flip") => "resume",
+                (3,"loop") => "reveal",
+                (1..=2,_) => "reveal",
+                _ => "resume_revealed",
+            };
+            Some(json!({"native_kind":kind,"native_ref":"e1","observation":v}))
+        })
+    }
+
+    #[tokio::test]
+    async fn reveal_and_play_are_separately_approved_and_interruptible() {
+        for mode in ["manual","decline_move","decline_press","pause","takeover"] {
+            let d = decider(|_,r|Ok(click(view_of(r),"e1")),false);
+            let panel = panel_helper("matched");
+            let replies = reveal_helper("ok");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" { panel(m,p) } else { replies(m,p) }
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(false,Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            assert_eq!(r.app.next().await["state"],"ready");
+            goal(&mut r.app,"Resume playback.").await;
+            let first = r.app.until(is_confirm).await.pop().unwrap();
+            assert_eq!(r.count("driver/act"),0);
+            assert_eq!(d.calls.load(Ordering::SeqCst),0);
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                "session":r.app.session,"action_id":first["action_id"],"approved":mode!="decline_move"}}));
+            if mode != "decline_move" {
+                let progress = r.app.event("progress").await;
+                assert_eq!(progress["panel_id"],first["action_id"]);
+                r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+                let second = r.app.until(is_confirm).await.pop().unwrap();
+                assert_eq!(r.count("driver/act"),1);
+                assert_eq!(r.count("driver/observe"),4);
+                assert_eq!(d.calls.load(Ordering::SeqCst),1);
+                assert_ne!(second["action_id"],first["action_id"]);
+                if matches!(mode,"pause"|"takeover") {
+                    if mode == "pause" {
+                        r.app.send("pause",json!({})).await;
+                        r.app.until(|v|v["phase"]=="paused").await;
+                        r.app.send("resume",json!({})).await;
+                        r.app.until(|v|v["phase"]=="ready").await;
+                    } else {
+                        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{
+                            "session":r.app.session,"reason":"pointer"}}));
+                        r.app.until(|v|v["phase"]=="held").await;
+                    }
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                        "session":r.app.session,"action_id":second["action_id"],"approved":true}}));
+                    r.app.send("continue",json!({})).await;
+                    r.app.until(|v|v["state"]=="ready").await;
+                    r.app.until(|v|v["phase"]=="ready").await;
+                    assert!(r.core.lock().unwrap().goal.is_none());
+                    assert_eq!(r.count("driver/act"),1);
+                    assert_eq!(r.count("driver/observe"),4);
+                    continue;
+                }
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":second["action_id"],"approved":mode=="manual"}}));
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),match mode {"manual"=>2,"decline_move"=>0,_=>1},"{mode}");
+            assert_eq!(last_text(&done).contains("button now says Pause"),mode=="manual");
+        }
+    }
+
+    #[tokio::test]
+    async fn player_reveal_never_confers_press_authority_or_proves_playback() {
+        for mode in ["ok","pause","drift","flip","budget","uncertain","detail","empty","hint","moved",
+            "generic","loop","late","wrong"] {
+            let d = decider(move |_,r| {
+                assert!(!r.allow_image && r.observation.image.is_none());
+                assert_eq!(view_of(r),3);
+                Ok(click(view_of(r),if mode=="wrong" { "e2" } else { "e1" }))
+            },false);
+            let mut r = rig(d.clone(),Level::Supervised,true,reveal_helper(mode),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            if mode=="budget" { r.core.lock().unwrap().effects = session::MAX_EFFECTS_AUTOPILOT-1; }
+            goal(&mut r.app,if mode=="pause" {"Pause the video."} else {"Resume playback."}).await;
+            let done = r.app.goal_over().await;
+            let moves = usize::from(!matches!(mode,"pause"|"drift"|"flip"|"budget"));
+            assert_eq!(r.count("driver/act"),moves+usize::from(mode=="ok"),"{mode}: {}",last_text(&done));
+            assert_eq!(d.calls.load(Ordering::SeqCst),usize::from(matches!(mode,"ok"|"late"|"wrong")),"{mode}");
+            assert_eq!(last_text(&done).contains("button now says Pause"),mode=="ok","{mode}: {}",last_text(&done));
+            assert!(r.core.lock().unwrap().goal.is_none());
+            if mode=="ok" {
+                let log = r.log.lock().unwrap();
+                let acts: Vec<_> = log.iter().filter(|(m,_)|m=="driver/act").collect();
+                assert_eq!(acts[0].1["proposal"],json!({"view":2,"verb":"reveal","operation":{"ref":"e1"}}));
+                assert_eq!(acts[1].1["proposal"],json!({"view":4,"verb":"click","ref":"e1"}));
+                assert_ne!(acts[0].1["binding"]["action_id"],acts[1].1["binding"]["action_id"]);
+                assert_eq!(r.core.lock().unwrap().effects,2);
+                let reads: Vec<_> = log.iter().filter(|(m,_)|m=="driver/observe").collect();
+                assert_eq!(reads.len(),5);
+                assert_eq!(reads[1].1["native_from"],1);
+                assert_eq!(reads[2].1["native_action"],"resume_revealed");
+                assert_eq!(reads[2].1["detail"],"ax");
+                assert_eq!(reads[3].1["native_from"],3);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn native_playback_rechecks_the_button_without_pixels_or_coordinate_authority() {
         for (mode,pause) in ["ok","label","missing","extra","moved","wrong","browser","stream","generic","uncertain"]

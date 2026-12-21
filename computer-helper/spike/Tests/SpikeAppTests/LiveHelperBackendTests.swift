@@ -1382,6 +1382,58 @@ final class LiveHelperBackendTests: XCTestCase {
     }
   }
 
+  func testExposedPlayerNeverRestoresFocusOrChargesAnInterruptedPointerEvent() throws {
+    var focusWrites = 0, reads = 0, sent = 0, stopped = false
+    func focus(_ exposed: Bool, _ holds: Bool) throws {
+      try LiveHelperBackend.focusForAction(exposed:exposed,
+        holds:{ reads += 1; return holds },focus:{ focusWrites += 1 })
+    }
+    XCTAssertThrowsError(try focus(true,false))
+    try focus(true,true)
+    XCTAssertEqual(focusWrites,0)
+    XCTAssertEqual(reads,2)
+    try focus(false,false)
+    XCTAssertEqual(focusWrites,1)
+    XCTAssertEqual(reads,2)
+    func pointer(_ idle: Bool, stopDuringSample: Bool) throws {
+      try Input.commitPointer(idle:{ stopped = stopDuringSample; return idle },
+        finalCheck:{ if stopped { throw LiveNotDelivered(code:"fence_closed") } },
+        willSend:{ sent += 1 })
+    }
+    XCTAssertThrowsError(try pointer(false,stopDuringSample:false))
+    XCTAssertThrowsError(try pointer(true,stopDuringSample:true))
+    XCTAssertEqual(sent,0)
+    try pointer(true,stopDuringSample:false)
+    XCTAssertEqual(sent,1)
+    // The reveal was delivered but neither a clean refusal on the first check
+    // nor a Stop during the final read can spend the second effect.
+    XCTAssertThrowsError(try pointer(false,stopDuringSample:false))
+    XCTAssertThrowsError(try pointer(true,stopDuringSample:true))
+    XCTAssertEqual(sent,1)
+    try pointer(true,stopDuringSample:false)
+    XCTAssertEqual(sent,2)
+  }
+
+  func testStationaryPlayerPressNeedsTheExposedPointAndBothInputLayersIdle() {
+    let point = CGPoint(x:45.5,y:50)
+    func ready(_ sample:CGPoint?, flags: (CGEventSourceStateID) -> CGEventFlags = { _ in [] },
+      down:(CGEventSourceStateID,CGMouseButton)->Bool = { _,_ in false }) -> Bool {
+      Input.idlePointer(point,location:{ sample },flags:flags,down:down)
+    }
+    XCTAssertTrue(ready(point))
+    XCTAssertTrue(ready(CGPoint(x:46,y:50)))
+    XCTAssertFalse(ready(CGPoint(x:46.1,y:50)))
+    XCTAssertFalse(ready(nil))
+    for source in [CGEventSourceStateID.hidSystemState,.combinedSessionState] {
+      for key in [CGEventFlags.maskCommand,.maskControl,.maskShift,.maskAlternate,.maskSecondaryFn] {
+        XCTAssertFalse(ready(point,flags:{ $0 == source ? key : [] }))
+      }
+      for button in [CGMouseButton.left,.right,.center] {
+        XCTAssertFalse(ready(point,down:{ $0 == source && $1 == button }))
+      }
+    }
+  }
+
   /// Review of 86083a27: a click made its last check before moving the pointer, then pressed 20 ms later. A press
   /// with the real pointer goes to whatever is under it, so another app coming forward in between took the click.
   /// The last check now runs right before every press, and nothing runs between a press and its release.

@@ -26,6 +26,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var shownPage = LivePage(host: "www.youtube.com", loaded: true)
   func page() throws -> LivePage { shownPage }
   var result: Bool? = true
+  var playerNeedsReveal = false
   var deliverError: Error?
   var revalidateError: Error?
   var bindError: Error?
@@ -1621,6 +1622,65 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertNil(readEdit(2,"resume")?["result"])
     XCTAssertFalse(observed)
     XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
+  func testRevealCannotSpendAnOrdinaryClickOrGrantTheFollowingPress() {
+    for mode in ["ok","wrong","malformed","changed","ordinary","unapproved","missing","click","arm",
+      "after","before","stale","intervening","intent","lost","uncertain","unapprovedPress","replay","human","ref"] {
+      setUp()
+      autoApprove = false
+      backend.playerNeedsReveal = mode != "ordinary"
+      backend.repaint?(3,1)
+      beginEdit("resume")
+      if mode == "changed" { backend.playerNeedsReveal = false }
+      let second = readEdit(2,"resume",from:1)
+      if mode == "changed" {
+        XCTAssertNil(second?["result"])
+        continue
+      }
+      XCTAssertEqual(result(second)["native_kind"] as? String,mode == "ordinary" ? "resume" : "reveal")
+      if mode == "missing" {
+        XCTAssertNil(readEdit(3,"resume_revealed")?["result"])
+        continue
+      }
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+      if mode != "unapproved" { approve(action1) }
+      var move: [String:Any] = ["verb":"reveal","view":2,"operation":["ref":mode=="wrong" ? "e1":"e2"]]
+      if mode == "malformed" { move["operation"]=["ref":"e2","at":[5,5]] as [String:Any] }
+      if mode == "click" { move=["verb":"click","view":2,"ref":"e2"] }
+      if mode == "before" { backend.repaint?(4,1) }
+      if mode == "uncertain" { backend.result=nil }
+      let receipt=act(move,view:2,arm:mode=="arm")
+      if ["wrong","malformed","ordinary","unapproved","click","arm","before"].contains(mode) {
+        XCTAssertTrue(backend.delivered.isEmpty,mode)
+        continue
+      }
+      XCTAssertEqual(backend.delivered,[.reveal(ref:"e2")],mode)
+      XCTAssertEqual(receipt["effects"] as? Int,1,mode)
+      backend.playerNeedsReveal=false
+      if mode == "after" { backend.repaint?(4,1) }
+      if mode == "intervening" { _ = watching(3,1) }
+      if mode == "lost" { backend.captureContinuity = nil }
+      if mode == "human" { live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:500,y:500))) }
+      if mode == "ref" { backend.exactField="e4" }
+      let first = readEdit(4,"resume_revealed")
+      if ["after","intervening","lost","uncertain","human","ref"].contains(mode) {
+        XCTAssertNil(first?["result"],mode)
+        XCTAssertNil(readEdit(5,"resume_revealed")?["result"],mode)
+        continue
+      }
+      XCTAssertNotNil(first?["result"],mode)
+      XCTAssertNotNil(readEdit(5,"resume_revealed",from:4)?["result"],mode)
+      let intent = mode == "intent" ? 2 : 1
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":intent])
+      let key=mode=="replay" ? action1:action2
+      if mode != "unapprovedPress" { approve(key) }
+      if mode == "stale" { backend.repaint?(5,1) }
+      _ = act(["verb":"click","view":5,"ref":"e2"],intent:intent,view:5,id:key)
+      XCTAssertEqual(backend.delivered.count,mode=="ok" ? 2 : 1,mode)
+      if mode=="ok" { XCTAssertEqual(backend.delivered.last,.click(ref:"e2")) }
+    }
+    autoApprove = true
   }
 
   func testNativePlaybackRequiresOneFreshBoundButtonAndTheSameCapture() {

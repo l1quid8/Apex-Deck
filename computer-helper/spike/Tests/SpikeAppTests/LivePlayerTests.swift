@@ -87,6 +87,53 @@ final class LivePlayerTests: XCTestCase {
     }
     let initial = sample()
     let expanded = button("Play keyboard shortcut q")
+    // The hidden reading cannot authorize a click or prove motion. A
+    // separate move can expose a fresh clock for a later, new approval.
+    XCTAssertTrue(initial.needsReveal)
+    XCTAssertFalse(sample(time:10.5).needsReveal)
+    XCTAssertFalse(sample(control:expanded).needsReveal)
+    XCTAssertFalse(sample(control:button("Pause (q)")).needsReveal)
+    for fault in ["ok","same","noHint","fraction","rewind","seek","expired","closed","lost","late",
+      "newAction","newSlider","focus","moved","epoch","hint","page","duration","player"] {
+      var time=0.0, count=0
+      let exposed = initial.revealed(open:{ fault != "closed" || time < 0.35 },read:{
+        count += 1
+        switch fault {
+        case "expired": time += 3
+        case "lost": return nil
+        case "same": return initial
+        case "noHint": return sample(time:21)
+        case "fraction": return sample(time:21.1,control:expanded)
+        case "rewind": return sample(time:8,control:expanded)
+        default: break
+        }
+        if count > 1 {
+          switch fault {
+          case "seek": return sample(time:22,control:expanded)
+          case "late": time += 3
+          case "newAction": return sample(time:21,control:button("Play keyboard shortcut q",actions:["AXPress","AXOpen"]))
+          case "newSlider": return sample(time:21,slider:4,control:expanded)
+          case "focus": return sample(time:21,focus:7,control:expanded)
+          case "moved": return sample(time:21,shifted:true,control:expanded)
+          case "epoch": return sample(time:21,epoch:2,control:expanded)
+          case "hint": return sample(time:21,control:button("Play keyboard shortcut r"))
+          case "page": return sample(time:21,revision:2,control:expanded)
+          case "duration": return sample(time:21,end:61,control:expanded)
+          case "player": return sample(time:21,path:[3,5],control:expanded)
+          default: break
+          }
+        }
+        return sample(time:21,control:expanded)
+      },now:{ time },wait:{ time += $0 })
+      XCTAssertEqual(exposed != nil,["ok","same"].contains(fault),fault)
+      if let exposed {
+        XCTAssertGreaterThanOrEqual(time,1.1)
+        XCTAssertGreaterThanOrEqual(count,3)
+        XCTAssertTrue(exposed.stationary(exposed))
+        XCTAssertFalse(exposed.stationary(sample(time:22,control:expanded)))
+        XCTAssertFalse(exposed.stationary(sample(time:21,control:button("Play (x)"))))
+      }
+    }
     for failure in ["none","static","noHint","large","fraction","rewind","seek","expiry","cancel",
       "revert","newAction","newSlider","focus","shift","newEpoch"] {
       var elapsed = 0.0, reads = 0

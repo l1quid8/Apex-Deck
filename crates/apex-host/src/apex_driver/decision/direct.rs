@@ -153,6 +153,75 @@ fn reference<'a>(value: &'a Value, view: u64, kind: &str, locating: bool) -> Opt
     Some((value["native_ref"].as_str().filter(|s| is_element_ref(s))?,focused))
 }
 
+/// The move and the later press have different proofs, fences, action
+/// IDs and effect charges. The move can only produce a fresh draft.
+pub(super) async fn expose(run: &Run, gen: u64, rev: u64, level: Level,
+    frame: (u64,u64), original: &super::Observation, draft: &super::native_action::Draft)
+    -> Option<(super::Observation,super::native_action::Draft,(u64,u64))> {
+    use super::native_action::{Draft, Kind};
+    let fail = |code, message| {
+        run.end(gen,"steer",code,message);
+        None
+    };
+    let caps = (run.deps.caps)();
+    if !caps.decide || !caps.supervised || level != Level::Supervised || draft.kind != Kind::Reveal {
+        return fail("needs_supervised","Revealing the playback controls needs supervised mode");
+    }
+    let next = || {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen || core.intent_revision != rev { return None; }
+        let view = core.next_view;
+        core.next_view = view.checked_add(1)?;
+        Some(view)
+    };
+    let view = next()?;
+    let slot = run.rpc.act_slot().await;
+    let (baseline,request) = {
+        let core = run.core.lock().unwrap();
+        if core.planning_generation != gen || core.intent_revision != rev { return None; }
+        run.rpc.refresh_start(slot,frame.0,view,gen,"resume",original.view)
+    };
+    let reply = match request {
+        Ok(rx) => super::DriverRpc::wait(rx).await,
+        Err(_) => Err(super::RpcError::Closed),
+    };
+    run.alive(gen)?;
+    let current = run.rpc.frame();
+    let matched = draft.validate_refresh(frame.0,baseline,current,reply,view,original).is_ok();
+    run.deps.activity.log("native_refresh",json!({"view":view,"matched":matched,"repainted":frame.1!=current.1}));
+    if !matched { return fail("player_changed","The playback controls changed before I could reveal them"); }
+    if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot,2) {
+        return fail("budget_limit","I need room for both the pointer move and the press");
+    }
+    let bound = Ready { view, operation:json!({"ref":draft.field}), kind:"reveal" };
+    let receipt = confirm_and_act(run,gen,view,Dispatch::Direct(&bound),"Revealing playback controls",
+        "Move the pointer onto Play to check the paused position?",None,None,false,current,None).await?;
+    let confirmed = receipt.status == ReceiptStatus::Verified && receipt.effects == 1 && receipt.detail == "changed";
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen || core.intent_revision != rev { return None; }
+        core.settle_sent(false,confirmed,receipt.effects == 1 ||
+            matches!(receipt.status,ReceiptStatus::Verified|ReceiptStatus::Uncertain));
+    }
+    if !confirmed {
+        return fail("player_unverified","I couldn't verify the paused position, so I stopped before pressing Play");
+    }
+
+    let fresh = next()?;
+    let baseline = run.rpc.frame();
+    if baseline.0 != frame.0 { return fail("player_changed","The window changed, so I stopped"); }
+    let raw = run.rpc.observe_for_action(fresh,false,gen,Some(Kind::ResumeRevealed.name()),false).await;
+    run.alive(gen)?;
+    let projected = raw.ok().and_then(|v| Draft::read(v,fresh,Some(Kind::ResumeRevealed)));
+    run.deps.activity.log("observe",json!({"view":fresh,"parsed":projected.is_some()}));
+    if let Some((now,Some(verified))) = projected {
+        if run.rpc.frame().0 == baseline.0 && draft.same_control(original,&verified,&now) {
+            return Some((now,verified,baseline));
+        }
+    }
+    fail("player_changed","The playback controls changed, so I stopped before pressing Play")
+}
+
 pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>) -> Option<()> {
     if let Operation::Append { name, .. } = &op {
         // Only a verified handoff or an exact already-focused destination

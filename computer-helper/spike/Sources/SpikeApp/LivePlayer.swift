@@ -58,6 +58,7 @@ struct LivePlayer<H: Equatable> {
   let playerName: [UInt16]
   let duration: Double
   let position: Double
+  var buttonPoint: CGPoint { CGPoint(x:buttonFrame.midX,y:buttonFrame.midY) }
 
   static func pauseLabel(_ raw: String) -> Bool? {
     let tokens = raw.lowercased().split(whereSeparator:{ $0.isWhitespace })
@@ -95,6 +96,38 @@ struct LivePlayer<H: Equatable> {
       && groups == next.groups && playerFrame == next.playerFrame && playerName == next.playerName
       && duration.isFinite && duration == next.duration && position > 0 && position < duration
       && (advance ? next.position > position : next.position >= position) && next.position < duration
+  }
+
+  /// A compact Play hint and a whole-second clock can be a stale
+  /// projection while the controls are hidden. That view may authorize
+  /// a pointer move only. It cannot supply a mouse-down baseline.
+  var needsReveal: Bool {
+    let label = control.exact.label
+    return position.isFinite && position > 0 && position < duration && position.rounded() == position
+      && label.starts(with:Array("Play (".utf16))
+      && Self.pauseLabel(String(decoding:label,as:UTF16.self)) == false
+      && control.holds(control,pause:false,afterHover:false)
+  }
+
+  func stationary(_ next: Self) -> Bool {
+    matches(next,advance:false) && control == next.control && position == next.position
+  }
+
+  /// Proof for the move alone. Exposing a different whole-second position
+  /// requires the same shortcut to expand. It establishes neither elapsed
+  /// time nor playback. Pin the first visible sample for all later reads.
+  func revealed(open: () -> Bool, read: () -> Self?,
+    now: () -> Double = { ProcessInfo.processInfo.systemUptime },
+    wait: (Double) -> Void = { Thread.sleep(forTimeInterval:$0) }) -> Self? {
+    let deadline = now() + 2.6
+    guard needsReveal, open(), let first = read(), matches(first,advance:false),
+      control.holds(first.control,pause:false,afterHover:true),
+      first.position.rounded() == first.position,
+      position == first.position || control != first.control, open(), now() < deadline else { return nil }
+    return first.paused(since:first.position,open:{ now() < deadline && open() },read:{
+      guard let next = read(), first.stationary(next) else { return nil }
+      return next
+    },now:now,wait:wait)
   }
 
   /// A hidden whole-second clock may finish one tick on the same hover

@@ -32,6 +32,7 @@ struct LiveTargetHint: Equatable {
 enum LiveAct: Equatable {
   case document(LiveDocumentOperation)
   case tab(LiveTabTitle)
+  case reveal(ref: String)
   case click(ref: String)
   /// A pixel of the screenshot the model was shown; resolved by `revalidateAt`, not by a ref.
   case clickAt(at: [Int])
@@ -51,7 +52,7 @@ enum LiveAct: Equatable {
   /// The element this act names, if any. Keyboard acts may name none.
   var ref: String? {
     switch self {
-    case .click(let r), .scroll(let r, _, _), .replace(let r, _): return r
+    case .click(let r), .reveal(let r), .scroll(let r, _, _), .replace(let r, _): return r
     case .typeText(let r, _): return r
     case .pressKeyIn(let r, _): return r
     case .clickAt, .scrollAt, .typeTextAt, .pressKey, .document, .tab: return nil
@@ -97,6 +98,7 @@ protocol LiveBackend: AnyObject {
   /// Optional AX-only proposal followed by a native identity check and a
   /// fresh projection. Only the first read may fall back to ordinary vision.
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])?
+  var playerNeedsReveal: Bool { get }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool
   /// A unique named document in the current app. True only when already focused.
   func locateDocument(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?, exempt: [CGRect]) -> Bool?
@@ -129,6 +131,7 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  var playerNeedsReveal: Bool { false }
   func observationTiming(for view: UInt64) -> [String: Any]? { nil }
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { nil }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { false }
@@ -272,13 +275,16 @@ final class LiveSession: @unchecked Sendable {
     let capture, continuity: UInt64
     let document: LiveDocumentOperation?
     let tab: LiveTabTitle?
+    var moveOnly = false
+    var resumeIntent: UInt64? = nil
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "selection", "pause", "resume", "document", "tab"].contains(kind)
+      refreshed && ["insert", "replace", "selection", "pause", "resume", "resume_revealed", "document", "tab"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
-      if kind == "pause" || kind == "resume" {
+      guard !moveOnly else { return false }
+      if kind == "pause" || kind == "resume" || kind == "resume_revealed" {
         guard refreshed, text == nil, case .click(let target) = verb else { return false }
         return target == ref
       }
@@ -297,6 +303,9 @@ final class LiveSession: @unchecked Sendable {
     }
   }
   private var nativeView: NativeView?
+  // Only the next fresh observation can consume a successful move. A
+  // separate approval, view and action ID are required to press anything.
+  private var revealedIntent: UInt64?
   /// One immediately following draft can use this window. The helper also
   /// pins the file, app launch, field and window locally, including across
   /// the stream change caused by an explicitly approved raise.
@@ -529,7 +538,7 @@ final class LiveSession: @unchecked Sendable {
         p.count == (from == nil ? 6 : 7) else { return .end }
     }
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","selection","newline","pause","resume","document","tab"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","selection","newline","pause","resume","resume_revealed","document","tab"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?
@@ -550,6 +559,16 @@ final class LiveSession: @unchecked Sendable {
     }
     let previous = nativeView
     let continuity = nativeKind == nil ? nil : backend.captureContinuity
+    let revealed = revealedIntent
+    revealedIntent = nil
+    if nativeKind == "resume_revealed" {
+      guard detail == "ax", let previous, let intent = from == nil ? revealed : previous.resumeIntent,
+        (from == nil ? previous.moveOnly && previous.refreshed : previous.kind == nativeKind),
+        previous.view == latestView, previous.plan == plan, plan == watchingPlan, intent == fenceIntent,
+        previous.capture == latestFrame.generation, previous.continuity == continuity,
+        !fenceOpen, approvedAction == nil, !takeoverLatched
+      else { lock.unlock(); return .fail("stale") }
+    }
     let located = documentWindow
     documentWindow = nil
     if document?.kind == .append, from == nil {
@@ -606,17 +625,22 @@ final class LiveSession: @unchecked Sendable {
           Self.uint(read["view"]) == view, from == nil || previous?.ref == ref
         else { return .fail("stale") }
         guard let continuity, continuity == backend.captureContinuity else { return .fail("stale") }
+        let moveOnly = nativeKind == "resume" && backend.playerNeedsReveal
+        let exposed = nativeKind == "resume_revealed"
+        guard from == nil || previous?.moveOnly == moveOnly,
+          !exposed || (!backend.playerNeedsReveal && previous?.ref == ref) else { return .fail("stale") }
         if let document {
           guard backend.documentReady(document,view:view,from:from) else { return .fail("stale") }
           projection = ["native_kind":nativeKind,"native_ref":ref,"view":view]
         } else {
-          projection = ["native_kind":nativeKind,"native_ref":ref,"observation":read]
+          projection = ["native_kind":moveOnly ? "reveal" : nativeKind,"native_ref":ref,"observation":read]
         }
         edit = NativeView(view:view, plan:plan, kind:nativeKind, ref:ref, refreshed:from != nil,
-          capture:frame.generation, continuity:continuity, document:document, tab:nil)
+          capture:frame.generation, continuity:continuity, document:document, tab:nil,
+          moveOnly:moveOnly,resumeIntent:exposed ? (revealed ?? previous?.resumeIntent) : nil)
       } else {
         // An ambiguous selection or player never grants pixel authority.
-        guard from == nil, !["pause","resume","selection"].contains(nativeKind ?? ""), document == nil
+        guard from == nil, !["pause","resume","resume_revealed","selection"].contains(nativeKind ?? ""), document == nil
         else { return .fail("stale") }
         projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       }
@@ -692,6 +716,7 @@ final class LiveSession: @unchecked Sendable {
     }
     if gen > generation || !open { watchingPlan = nil }
     documentWindow = nil
+    revealedIntent = nil
     generation = gen
     if !open {
       armedReturn = nil
@@ -732,7 +757,17 @@ final class LiveSession: @unchecked Sendable {
     let proposal: LiveProposal?
     let document: LiveDocumentOperation?
     let tab: LiveTabTitle?
-    if verb == "document" {
+    var reveal: String?
+    if verb == "reveal" {
+      guard p.count == 3, rawProposal.count == 3, Self.uint(rawProposal["view"]) == view,
+        let operation = rawProposal["operation"] as? [String:Any], operation.count == 1,
+        let ref = operation["ref"] as? String, LiveProposal.isRef(ref)
+      else { return fail("refused","bad_proposal") }
+      reveal = ref
+      proposal = nil
+      document = nil
+      tab = nil
+    } else if verb == "document" {
       // The Host's local request is outside the model vocabulary. Require
       // the exact operation twice observed for this action, with no keys,
       // values, coordinates, arming or other modifiers.
@@ -757,7 +792,7 @@ final class LiveSession: @unchecked Sendable {
       document = nil
       tab = nil
     }
-    let spends = document != nil || tab != nil || Self.effectVerbs.contains(verb)
+    let spends = document != nil || tab != nil || reveal != nil || Self.effectVerbs.contains(verb)
     let text = value as? String
     // `into`: the Host's own Return after a verified edit names the field it must land in. Host-built, outside the
     // model's proposal grammar; only Return, and only that field while it holds focus (`LiveAct.pressKeyIn`).
@@ -789,12 +824,17 @@ final class LiveSession: @unchecked Sendable {
     // Atomic admission: all five binding fields, fence, cue, takeover, approval, ledger. Then `executing`.
     lock.lock()
     guard !stopping, bound, navigation == nil else { lock.unlock(); return fail("refused", "not_allowed") }
-    guard nativeView?.document == document, nativeView?.tab == tab else { lock.unlock(); return fail("refused","bad_proposal") }
+    revealedIntent = nil
+    guard nativeView?.document == document, nativeView?.tab == tab,
+      (nativeView?.moveOnly == true) == (reveal != nil)
+    else { lock.unlock(); return fail("refused","bad_proposal") }
     if let edit = nativeView {
       guard !arm, into == nil, edit.plan == generation, watchingPlan == generation,
         edit.view == view, edit.refreshed,
+        edit.resumeIntent == nil || edit.resumeIntent == binding.intentRevision,
         proposal.map({ edit.permits($0.verb,text:text) }) ??
-          ((document != nil && edit.kind == "document") || (tab != nil && edit.kind == "tab"))
+          ((document != nil && edit.kind == "document") || (tab != nil && edit.kind == "tab")
+            || (edit.moveOnly && edit.kind == "resume" && reveal == edit.ref && fenceIntent == binding.intentRevision))
       else { lock.unlock(); return fail("refused", "bad_proposal") }
     }
     // With an exact revision from the fence, the binding must match it. Without one the helper cannot
@@ -821,11 +861,16 @@ final class LiveSession: @unchecked Sendable {
       latestView: latestView, fenceOpen: fenceOpen, takeover: takeoverLatched)
     if cueAction != nil { lock.unlock(); return fail("refused", "cue_pending") }
     var effect: LiveEffect?
-    let decision = proposal.map {
-      LivePolicy.check(level:.supervised,binding:binding,state:state,proposal:$0,value:text,ledger:ledger)
-    } ?? (tab == nil
-      ? LivePolicy.checkDocument(level:.supervised,binding:binding,state:state,view:view,ledger:ledger)
-      : LivePolicy.checkTab(level:.supervised,binding:binding,state:state,view:view,ledger:ledger))
+    let decision: LiveDecision
+    if let proposal {
+      decision = LivePolicy.check(level:.supervised,binding:binding,state:state,proposal:proposal,value:text,ledger:ledger)
+    } else if let reveal {
+      decision = LivePolicy.checkReveal(level:.supervised,binding:binding,state:state,view:view,ref:reveal,ledger:ledger)
+    } else if tab != nil {
+      decision = LivePolicy.checkTab(level:.supervised,binding:binding,state:state,view:view,ledger:ledger)
+    } else {
+      decision = LivePolicy.checkDocument(level:.supervised,binding:binding,state:state,view:view,ledger:ledger)
+    }
     switch decision {
     case .refuse(let code):
       lock.unlock()
@@ -881,6 +926,7 @@ final class LiveSession: @unchecked Sendable {
     case .tab:
       guard let tab else { return fail("refused","bad_proposal") }
       act = .tab(tab)
+    case .reveal(let ref): act = .reveal(ref:ref)
     case .click(let ref): act = .click(ref: ref)
     case .clickAt(let at): act = .clickAt(at: at)
     case .scroll(let ref, let direction, let steps): act = .scroll(ref: ref, direction: direction, steps: steps)
@@ -913,6 +959,7 @@ final class LiveSession: @unchecked Sendable {
         }
       }
       else if case .click(let ref) = act { try backend.revalidateClick(view: view, ref: ref, exempt: exempt) }
+      else if case .reveal(let ref) = act { try backend.revalidateClick(view:view,ref:ref,exempt:exempt) }
       else if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
       else if let at = act.at { try backend.revalidateAt(view: view, at: at, exempt: exempt) }
       else { try backend.revalidateWindow(view: view, exempt: exempt) }
@@ -937,6 +984,17 @@ final class LiveSession: @unchecked Sendable {
       }
       switch changed {
       case .some(true):
+        if case .reveal = act {
+          lock.lock()
+          guard !stopping, !takeoverLatched, fenceOpen, generation == pg, watchingPlan == pg,
+            fenceIntent == binding.intentRevision, latestView == view, editorIsland == islandRevision,
+            holds(decisionFrame,latestFrame) else {
+            lock.unlock()
+            return receipt(id,view,"uncertain",1,"not_checked")
+          }
+          revealedIntent = binding.intentRevision
+          lock.unlock()
+        }
         if let document, document.kind == .focus, let name = document.name {
           lock.lock()
           guard !stopping, !takeoverLatched, fenceOpen, generation == pg, watchingPlan == pg,
