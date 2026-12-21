@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { classifyIphoneChanges } from '../scripts/ci-changes.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -88,22 +89,12 @@ test('iPhone CI skips the Mac build when no phone-related files changed', () => 
     'the iphone job must be gated on the changes filter',
   );
 
-  // Read the shell patterns back out of the workflow so a typo in a glob fails here.
-  const block = workflow.split('case "$file" in')[1]?.split('esac')[0] ?? '';
-  const patterns = [...block.matchAll(/^\s*([^)\n]+)\)\s*phone=true\s*;;/gm)]
-    .flatMap((match) => match[1].split('|').map((glob) => glob.trim()).filter(Boolean));
-  assert.ok(patterns.length > 0, 'the changes job must classify changed files');
-
-  const globToRegExp = (glob) =>
-    new RegExp(
-      '^' +
-        glob
-          .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-          .replace(/\*/g, '.*')
-          .replace(/\?/g, '.') +
-        '$',
-    );
-  const buildsIPhone = (file) => patterns.some((glob) => globToRegExp(glob).test(file));
+  assert.match(
+    workflow,
+    /node scripts\/ci-changes\.mjs --workflow iphone/,
+    'the changes job must classify changed files via scripts/ci-changes.mjs',
+  );
+  const buildsIPhone = (file) => classifyIphoneChanges([file], { event: 'pull_request' }).phone;
 
   for (const file of [
     'iphone/App/App/Info.plist',

@@ -27,12 +27,20 @@ const ELECTRON_RE = /import.*electron|require\(['"]electron|spawn.*electron|appe
 // Windows named pipes, or spawn Windows-only sub-tests.
 const WINDOWS_NATIVE_RE = /skip:\s*process\.platform\s*!==\s*['"]win32['"]|\\\\\\\\\.\\\\pipe\\\\/;
 const WINDOWS_NATIVE_EXPLICIT = new Set(['nightly-windows-release.test.mjs']);
+// Pure Node workflow/partition contract tests that mention Electron test filenames
+// in string literals but never launch Electron themselves.
+const LINUX_UNIT_EXPLICIT = new Set([
+  'ci-app-test-partition.test.mjs',
+  'ci-path-rebalance.test.mjs',
+  'mac-ci-speedups.test.mjs',
+]);
 
-// Shard 1 builds apex-daemon (~2.5 min) and runs the Windows-native/daemon
-// suites (~1 min). Giving shard 1 a virtual offset keeps all 3 shards balanced.
-export const SHARD1_ELECTRON_WEIGHT_OFFSET = 12;
+// Windows-native and daemon tests run in their own `test-windows-native` job,
+// so all Electron shards carry equal weight.
+export const SHARD1_ELECTRON_WEIGHT_OFFSET = 0;
 
 export function classifyAppTest(filename, content) {
+  if (LINUX_UNIT_EXPLICIT.has(filename)) return 'linux-unit';
   if (WINDOWS_DAEMON_RE.test(content)) return 'windows-daemon';
   if (ELECTRON_RE.test(content)) return 'windows-electron';
   if (WINDOWS_NATIVE_RE.test(content) || WINDOWS_NATIVE_EXPLICIT.has(filename)) return 'windows-native';
@@ -56,13 +64,14 @@ export function partitionAppTests(rootDir = ROOT) {
   return buckets;
 }
 
+export function selectWindowsNative(buckets) {
+  return [...buckets['windows-daemon'], ...buckets['windows-native']].sort();
+}
+
 export function selectWindowsShard(buckets, shard, totalShards) {
   if (!Number.isInteger(shard) || !Number.isInteger(totalShards) || totalShards < 1 || shard < 1 || shard > totalShards) {
     throw new Error(`Invalid shard ${shard}/${totalShards}`);
   }
-  const nativeTests = shard === 1
-    ? [...buckets['windows-daemon'], ...buckets['windows-native']].sort()
-    : [];
 
   const allElectron = [...buckets['windows-electron']];
   const shards = Array.from({ length: totalShards }, () => []);
@@ -87,7 +96,7 @@ export function selectWindowsShard(buckets, shard, totalShards) {
   }
 
   return {
-    nativeTests,
+    nativeTests: [],
     electronTests: shards[shard - 1],
   };
 }
@@ -108,7 +117,7 @@ function runNodeTests(files, concurrency) {
 function main(argv) {
   const [command, ...rest] = argv;
   if (command !== 'list' && command !== 'run') {
-    throw new Error('Usage: node scripts/partition-app-tests.mjs <list|run> --bucket <linux-unit|windows-shard> [--shard N --total-shards M] [--concurrency C]');
+    throw new Error('Usage: node scripts/partition-app-tests.mjs <list|run> --bucket <linux-unit|windows-native|windows-shard> [--shard N --total-shards M] [--concurrency C]');
   }
   const bucket = parseFlag(rest, '--bucket');
   const buckets = partitionAppTests(ROOT);
@@ -125,24 +134,27 @@ function main(argv) {
     return;
   }
 
+  if (bucket === 'windows-native') {
+    const files = selectWindowsNative(buckets);
+    if (command === 'list') {
+      process.stdout.write(`${files.join('\n')}\n`);
+      return;
+    }
+    const concurrency = Number(parseFlag(rest, '--concurrency', '2'));
+    console.log(`Running ${files.length} Windows-native/daemon test files (concurrency=${concurrency})`);
+    process.exitCode = runNodeTests(files, concurrency);
+    return;
+  }
+
   if (bucket === 'windows-shard') {
     const shard = Number(parseFlag(rest, '--shard', '1'));
     const totalShards = Number(parseFlag(rest, '--total-shards', '3'));
-    const { nativeTests, electronTests } = selectWindowsShard(buckets, shard, totalShards);
+    const { electronTests } = selectWindowsShard(buckets, shard, totalShards);
     if (command === 'list') {
-      process.stdout.write(`${[...nativeTests, ...electronTests].join('\n')}\n`);
+      process.stdout.write(`${electronTests.join('\n')}\n`);
       return;
     }
     const electronConcurrency = Number(parseFlag(rest, '--concurrency', '1'));
-    const nativeConcurrency = Number(parseFlag(rest, '--native-concurrency', '2'));
-    if (nativeTests.length) {
-      console.log(`Shard ${shard}/${totalShards}: running ${nativeTests.length} Windows-native/daemon test files (concurrency=${nativeConcurrency})`);
-      const nativeCode = runNodeTests(nativeTests, nativeConcurrency);
-      if (nativeCode !== 0) {
-        process.exitCode = nativeCode;
-        return;
-      }
-    }
     if (electronTests.length) {
       console.log(`Shard ${shard}/${totalShards}: running ${electronTests.length} Electron test files (concurrency=${electronConcurrency})`);
       process.exitCode = runNodeTests(electronTests, electronConcurrency);

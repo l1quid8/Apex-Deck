@@ -16,89 +16,49 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Which parts of the repository a pull request touches. A push to main always
-  # runs everything.
-  #   - Rust/Swift tests read crates/, apex-driver/, computer-helper/, shared/,
-  #     voice-sidecar/, desktop/channels.json, docs/apexdriver/fixtures/, and the
-  #     specific src/ and tests/ fixtures embedded or executed by Cargo tests.
-  #   - The Linux updater suite also checks scripts/vps_update*.py,
-  #     scripts/check-vps-candidate.py, tests/test_vps_update*.py, and
-  #     tests/fixtures/vps-update/.
-  #   - The app tests read nearly everything (crates/, docs/, mockups/,
-  #     branding/, npm/, .github/ and the root Markdown files), so they are
-  #     skipped only for changes confined to artifacts/ and screenshots/.
-  # If the changed files cannot be listed, everything runs.
+  # Which parts of the repository a pull request touches, plus a fast live
+  # merge-conflict check against the target branch so conflicted PRs fail in
+  # seconds without launching heavy Windows/macOS/Linux jobs. A push to main
+  # always runs everything so Nightly release planners keep full evidence.
+  # Rules live in scripts/ci-changes.mjs (unit-tested in tests/ci-path-rebalance.test.mjs).
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      conflicted: ${{ steps.filter.outputs.conflicted }}
       rust: ${{ steps.filter.outputs.rust }}
+      daemon: ${{ steps.filter.outputs.daemon }}
+      preview: ${{ steps.filter.outputs.preview }}
+      mobile: ${{ steps.filter.outputs.mobile }}
       updater: ${{ steps.filter.outputs.updater }}
-      app: ${{ steps.filter.outputs.app }}
+      windows_ipc: ${{ steps.filter.outputs.windows_ipc }}
+      protocol: ${{ steps.filter.outputs.protocol }}
+      app_unit: ${{ steps.filter.outputs.app_unit }}
+      windows_native: ${{ steps.filter.outputs.windows_native }}
+      windows_electron: ${{ steps.filter.outputs.windows_electron }}
+      pick_mac: ${{ steps.filter.outputs.pick_mac }}
       test_matrix: ${{ steps.filter.outputs.test_matrix }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          rust=true
-          updater=true
-          app=true
-          if [ "$EVENT" = "pull_request" ] && files=$(git diff --name-only "$BASE...$HEAD") && [ -n "$files" ]; then
-            rust=false
-            updater=false
-            app=false
-            while IFS= read -r file; do
-              echo "$file"
-              case "$file" in
-                apex-driver/*|crates/*|computer-helper/*|shared/*|voice-sidecar/*|desktop/channels.json|docs/apexdriver/fixtures/*|src/commandBackend.ts|src/electronShell.ts|src/mods/host.ts|tests/linux-jail/*|tests/fixtures/assistant-handoff-replies.tsv|tests/e2e/desktop-lifecycle-client.mjs|Cargo.toml|Cargo.lock|.github/workflows/daemon.yml|.github/workflows/pick-mac-runner.yml)
-                  rust=true
-                  updater=true
-                  ;;
-              esac
-              case "$file" in
-                scripts/vps_update*.py|scripts/check-vps-candidate.py|tests/test_vps_update*.py|tests/fixtures/vps-update/*)
-                  updater=true
-                  ;;
-              esac
-              case "$file" in
-                artifacts/*|screenshots/*) ;;
-                *) app=true ;;
-              esac
-            done <<< "$files"
-          fi
-          if [ "$EVENT" = "pull_request" ]; then
-            if [ "$rust" = "true" ]; then
-              test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04","suite":"host"},{"os":"ubuntu-22.04","suite":"daemon"},{"os":"macos-latest","suite":"host"},{"os":"macos-latest","suite":"preview"},{"os":"macos-latest","suite":"daemon"},{"os":"macos-latest","suite":"mobile"}]'
-            elif [ "$updater" = "true" ]; then
-              test_matrix='[{"os":"ubuntu-22.04","suite":"updater"}]'
-            else
-              test_matrix='[]'
-            fi
-          else
-            if [ "$rust" = "true" ]; then
-              test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04","suite":"host"},{"os":"ubuntu-22.04","suite":"daemon"},{"os":"ubuntu-22.04-arm","suite":"updater"},{"os":"ubuntu-22.04-arm","suite":"host"},{"os":"ubuntu-22.04-arm","suite":"daemon"},{"os":"macos-latest","suite":"host"},{"os":"macos-latest","suite":"preview"},{"os":"macos-latest","suite":"daemon"},{"os":"macos-latest","suite":"mobile"}]'
-            elif [ "$updater" = "true" ]; then
-              test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04-arm","suite":"updater"}]'
-            else
-              test_matrix='[]'
-            fi
-          fi
-          echo "rust=$rust updater=$updater app=$app"
-          echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          echo "updater=$updater" >> "$GITHUB_OUTPUT"
-          echo "app=$app" >> "$GITHUB_OUTPUT"
-          echo "test_matrix=$test_matrix" >> "$GITHUB_OUTPUT"
+        run: node scripts/ci-changes.mjs --workflow daemon --github-output "$GITHUB_OUTPUT"
 
   # One release version everywhere it is written: Cargo workspace, both
   # lockfiles, package.json, package-lock.json and the npm CLI packages.
   # Fix a failure with `node scripts/bump-version.mjs <x.y.z>`.
   versions-agree:
+    needs: changes
+    if: needs.changes.outputs.conflicted != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -114,7 +74,7 @@ jobs:
   # fails here; fix with `node scripts/gen-protocol-types.mjs` and commit.
   protocol-types:
     needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.app == 'true'
+    if: needs.changes.outputs.protocol == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -133,7 +93,7 @@ jobs:
   # Exercise the production IPC, privacy, and lock source independently.
   test-windows-ipc:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.windows_ipc == 'true'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -147,6 +107,8 @@ jobs:
   # Wiseup2Riseup's Mac when its runner is online, GitHub's macos-latest otherwise.
   # GitHub's macOS pool sometimes never hands a job a machine; the Mac avoids that queue.
   pick-runner:
+    needs: changes
+    if: needs.changes.outputs.pick_mac == 'true'
     uses: ./.github/workflows/pick-mac-runner.yml
     with:
       hosted: macos-latest
@@ -154,7 +116,11 @@ jobs:
 
   test:
     needs: [changes, pick-runner]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.updater == 'true'
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      (needs.pick-runner.result == 'success' || (needs.changes.outputs.pick_mac != 'true' && needs.pick-runner.result == 'skipped')) &&
+      needs.changes.outputs.test_matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -320,7 +286,7 @@ jobs:
 
   test-windows-daemon:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.daemon == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -351,10 +317,10 @@ jobs:
         run: cargo test --locked --no-fail-fast -p apex-daemon --features remote
 
   # Pure headless JS/TS app unit tests and TypeScript checking run fast on
-  # Ubuntu, leaving Windows runners for Electron and Windows-native suites.
+  # Ubuntu, leaving Windows runners for Windows-native and Electron suites.
   test-app-unit:
     needs: changes
-    if: needs.changes.outputs.app == 'true'
+    if: needs.changes.outputs.app_unit == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -370,13 +336,39 @@ jobs:
       - name: Test headless app unit suites
         run: node scripts/partition-app-tests.mjs run --bucket linux-unit --concurrency 4
 
-  # Electron and Windows-native app checks run on Windows across three shards.
-  # Only shard 1 compiles apex-daemon (for the Task Scheduler and Windows SSH
-  # tests) and runs Windows-native suites; all shards run Electron tests at
-  # concurrency 1 to prevent Chromium contention.
+  # Windows-native and daemon-launching suites run independently of Electron so
+  # pure-Rust PRs skip the 3 Electron shards and pure-UI PRs skip building Rust.
+  test-windows-native:
+    needs: changes
+    if: needs.changes.outputs.windows_native == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      # Keep LF line endings so files match the Mac and Linux checkouts.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-app
+          cache-on-failure: true
+      - name: Build the daemon the Task Scheduler tests launch
+        run: cargo build --locked -p apex-daemon
+      - name: Install the app's Node dependencies
+        run: npm ci
+      - name: Test Windows-native and daemon app suites
+        if: ${{ !cancelled() }}
+        run: node scripts/partition-app-tests.mjs run --bucket windows-native --concurrency 2
+
+  # Electron app checks run across three balanced Windows shards with zero Rust
+  # compilation, serialized per shard to prevent Chromium contention.
   test-windows-app:
     needs: changes
-    if: needs.changes.outputs.app == 'true'
+    if: needs.changes.outputs.windows_electron == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -392,17 +384,6 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        if: matrix.shard == 1
-      # Only shard 1 runs the tests that launch the Windows daemon binary.
-      - uses: Swatinem/rust-cache@v2
-        if: matrix.shard == 1
-        with:
-          shared-key: windows-app
-          cache-on-failure: true
-      - name: Build the daemon the Task Scheduler tests launch
-        if: matrix.shard == 1
-        run: cargo build --locked -p apex-daemon
       - name: Install the app's Node dependencies
         run: npm ci
       # `require('electron')` downloads and unzips dist/electron.exe on the first
@@ -418,7 +399,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           APEX_MENU_DIAGNOSTICS_DIR: ${{ runner.temp }}/native-menu-diagnostics
-        run: node scripts/partition-app-tests.mjs run --bucket windows-shard --shard ${{ matrix.shard }} --total-shards 3 --concurrency 1 --native-concurrency 2
+        run: node scripts/partition-app-tests.mjs run --bucket windows-shard --shard ${{ matrix.shard }} --total-shards 3 --concurrency 1
       - name: Preserve native menu crash evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
@@ -454,9 +435,14 @@ jobs:
 
   all-checks-passed:
     if: always()
-    needs: [changes, pick-runner, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-app-unit, test-windows-app, build]
+    needs: [changes, pick-runner, versions-agree, protocol-types, test-windows-ipc, test, test-windows, test-windows-checks, test-windows-daemon, test-app-unit, test-windows-native, test-windows-app, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Fail if pull request has merge conflicts
+        if: needs.changes.outputs.conflicted == 'true'
+        run: |
+          echo "::error::Pull request has merge conflicts with ${{ github.event.pull_request.base.ref }}. Rebase onto ${{ github.event.pull_request.base.ref }} to run CI checks."
+          exit 1
       - name: Fail if any job failed or was cancelled
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1

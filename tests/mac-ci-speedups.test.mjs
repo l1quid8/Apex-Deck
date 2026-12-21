@@ -4,34 +4,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
+import { classifyDaemonChanges } from '../scripts/ci-changes.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
-
-function globToRegExp(glob) {
-  return new RegExp(
-    '^' +
-      glob
-        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-        .replace(/\*/g, '.*')
-        .replace(/\?/g, '.') +
-      '$',
-  );
-}
-
-function extractCasePatterns(script, marker) {
-  const blocks = script.split('case "$file" in').slice(1);
-  const patterns = [];
-  for (const raw of blocks) {
-    const body = raw.split('esac')[0] ?? '';
-    if (!body.includes(marker)) continue;
-    for (const match of body.matchAll(/^\s*([^)\n]+)\)/gm)) {
-      const globs = match[1].split('|').map((g) => g.trim()).filter(Boolean);
-      patterns.push(...globs);
-    }
-  }
-  return patterns;
-}
 
 test('pick-mac-runner overflows to GitHub-hosted when the self-hosted Mac is busy', () => {
   const text = read('.github/workflows/pick-mac-runner.yml');
@@ -83,14 +59,7 @@ test('nightly-macos skips cloud npm cache upload on self-hosted Macs', () => {
 test('daemon.yml changes filter skips Rust/Mac on pure UI/Android/script PRs while preserving every cross-dir Rust/Swift/updater dependency', () => {
   const parsed = yaml.load(read('.github/workflows/daemon.yml'));
   const filterRun = parsed.jobs.changes.steps.find((s) => s.id === 'filter')?.run ?? '';
-
-  const rustGlobs = extractCasePatterns(filterRun, 'rust=true');
-  const updaterGlobs = extractCasePatterns(filterRun, 'updater=true');
-  assert.ok(rustGlobs.length > 0);
-  assert.ok(updaterGlobs.length > 0);
-
-  const matchesRust = (file) => rustGlobs.some((g) => globToRegExp(g).test(file));
-  const matchesUpdater = (file) => updaterGlobs.some((g) => globToRegExp(g).test(file));
+  assert.match(filterRun, /node scripts\/ci-changes\.mjs --workflow daemon/);
 
   // Pure UI, Android, docs, and non-updater script/test PRs must not queue macOS Rust/Swift jobs.
   for (const file of [
@@ -101,8 +70,12 @@ test('daemon.yml changes filter skips Rust/Mac on pure UI/Android/script PRs whi
     'scripts/package-win.mjs',
     'docs/superpowers/plans/example.md',
   ]) {
-    assert.ok(!matchesRust(file), `${file} should not trigger Rust/macOS tests`);
-    assert.ok(!matchesUpdater(file), `${file} should not trigger Linux updater tests`);
+    const res = classifyDaemonChanges([file], { event: 'pull_request', rootDir: ROOT });
+    assert.equal(res.rust, false, `${file} should not trigger Rust host tests`);
+    assert.equal(res.preview, false, `${file} should not trigger macOS preview tests`);
+    assert.equal(res.updater, false, `${file} should not trigger Linux updater tests`);
+    assert.deepEqual(res.test_matrix, [], `${file} should not schedule Rust/macOS/updater matrix jobs`);
+    assert.equal(res.pick_mac, false, `${file} should skip pick-runner`);
   }
 
   // VPS updater script/test changes trigger updater without queuing macOS jobs.
@@ -113,55 +86,46 @@ test('daemon.yml changes filter skips Rust/Mac on pure UI/Android/script PRs whi
     'tests/test_vps_update.py',
     'tests/fixtures/vps-update/37c401e-routing.rs.txt',
   ]) {
-    assert.ok(!matchesRust(file), `${file} should not trigger macOS Rust/Swift tests`);
-    assert.ok(matchesUpdater(file), `${file} must trigger Linux updater tests`);
+    const pr = classifyDaemonChanges([file], { event: 'pull_request', rootDir: ROOT });
+    assert.equal(pr.rust, false, `${file} should not trigger macOS Rust/Swift tests`);
+    assert.equal(pr.updater, true, `${file} must trigger Linux updater tests`);
+    assert.equal(pr.pick_mac, false, `${file} should skip pick-runner`);
+    assert.deepEqual(pr.test_matrix, [{ os: 'ubuntu-22.04', suite: 'updater' }]);
   }
 
-  // Every Rust/Swift source and cross-directory embedded fixture must trigger full Rust/macOS tests.
+  // Every core Rust source and cross-directory embedded fixture must trigger full Rust/macOS tests.
   for (const file of [
     'crates/apex-host/src/host.rs',
-    'crates/iroh-mobile/src/lib.rs',
-    'apex-driver/Sources/ApexDriverApp/RuntimeSocket.swift',
-    'computer-helper/spike/Sources/SpikeApp/TurnRegistry.swift',
     'shared/generated-ui-runtime.json',
-    'voice-sidecar/voice_sidecar/server.py',
     'desktop/channels.json',
-    'docs/apexdriver/fixtures/c3-host-lines.jsonl',
+    'docs/apexdriver/fixtures/proposals.json',
+    'computer-helper/spike/Tests/SpikeCoreTests/Fixtures/proposals.json',
     'src/commandBackend.ts',
     'src/electronShell.ts',
     'src/mods/host.ts',
     'tests/linux-jail/probe.py',
     'tests/fixtures/assistant-handoff-replies.tsv',
-    'tests/e2e/desktop-lifecycle-client.mjs',
     'Cargo.toml',
     'Cargo.lock',
     '.github/workflows/daemon.yml',
-    '.github/workflows/pick-mac-runner.yml',
   ]) {
-    assert.ok(matchesRust(file), `${file} must trigger Rust/macOS tests`);
-    assert.ok(matchesUpdater(file), `${file} must also trigger Linux updater tests`);
+    const res = classifyDaemonChanges([file], { event: 'pull_request', rootDir: ROOT });
+    assert.equal(res.rust, true, `${file} must trigger Rust/macOS tests`);
+    assert.equal(res.updater, true, `${file} must also trigger Linux updater tests`);
+    assert.equal(res.pick_mac, true, `${file} must run pick-runner for macOS host`);
+    assert.equal(res.test_matrix.length, 7);
+    assert.ok(res.test_matrix.every((entry) => entry.os !== 'ubuntu-22.04-arm'), 'PRs defer Linux arm64 tests to main');
+    assert.deepEqual(
+      res.test_matrix.filter((entry) => entry.os === 'macos-latest').map((entry) => entry.suite),
+      ['host', 'preview', 'daemon', 'mobile'],
+    );
   }
 
-  // Dynamic test_matrix JSON in changes step parses cleanly: PRs omit Linux arm64
-  // to stay under GitHub's concurrency cap but keep every macOS suite (host,
-  // preview, daemon, mobile), while pushes to main also keep all 3 arm64 suites.
-  const fullMatrices = [...filterRun.matchAll(/if \[ "\$rust" = "true" \]; then\s+test_matrix='([^']+)'/g)].map((m) => JSON.parse(m[1]));
-  const updaterMatrices = [...filterRun.matchAll(/elif \[ "\$updater" = "true" \]; then\s+test_matrix='([^']+)'/g)].map((m) => JSON.parse(m[1]));
-  assert.equal(fullMatrices.length, 2);
-  assert.equal(updaterMatrices.length, 2);
-
-  const [prFullMatrix, mainFullMatrix] = fullMatrices;
-  const [prUpdaterMatrix, mainUpdaterMatrix] = updaterMatrices;
-  assert.equal(prFullMatrix.length, 7);
-  assert.ok(prFullMatrix.every((entry) => entry.os !== 'ubuntu-22.04-arm'), 'PRs defer Linux arm64 tests to main');
-  assert.deepEqual(prFullMatrix.filter((entry) => entry.os === 'macos-latest').map((entry) => entry.suite), ['host', 'preview', 'daemon', 'mobile']);
-  assert.equal(mainFullMatrix.length, 10);
-  assert.equal(mainFullMatrix.filter((entry) => entry.os === 'ubuntu-22.04-arm').length, 3);
-  assert.deepEqual(prUpdaterMatrix, [{ os: 'ubuntu-22.04', suite: 'updater' }]);
-  assert.deepEqual(mainUpdaterMatrix, [
-    { os: 'ubuntu-22.04', suite: 'updater' },
-    { os: 'ubuntu-22.04-arm', suite: 'updater' },
-  ]);
+  // Pushes to main run all 10 matrix entries including all 3 Linux arm64 suites.
+  const mainRun = classifyDaemonChanges(null, { event: 'push', rootDir: ROOT });
+  assert.equal(mainRun.test_matrix.length, 10);
+  assert.equal(mainRun.test_matrix.filter((entry) => entry.os === 'ubuntu-22.04-arm').length, 3);
+  assert.equal(mainRun.pick_mac, true);
 });
 
 test('daemon.yml persists Cargo and Swift build caches locally on self-hosted Macs and skips cloud rust-cache', () => {
