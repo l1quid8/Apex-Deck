@@ -905,6 +905,8 @@ mod tests {
             reply_to_client_message_id: None,
             late_reply_from: None,
             servers: Vec::new(),
+            skills: Vec::new(),
+            dropped_skills: Vec::new(),
         });
         host.store().save_room("legacy-work", &crate::storage::SavedRoom {
             cwd: Some(cwd),
@@ -945,6 +947,7 @@ mod tests {
             text: text.into(),
             interactive_answers: None,
             keep_default: false,
+            skills: vec![],
         };
         let unsupported = apex_core::GeneratedUiCapability::Unsupported;
 

@@ -20,6 +20,7 @@ export interface ChatOutboxMessage {
   id: string;
   text: string;
   targets: string[];
+  skills?: string[];
   machine: ChatMachine;
   room: string;
   state: 'unsent' | 'uncertain' | 'delivered';
@@ -74,7 +75,7 @@ export interface ChatDeliveryStorage {
 }
 export interface ChatDeliveryRpc {
   exportRoom(machine: string, room: string): Promise<ChatDeliverySnapshot>;
-  post(machine: string, room: string, message: { clientMessageId: string; text: string; targets: string[] }): Promise<ChatReceipt>;
+  post(machine: string, room: string, message: { clientMessageId: string; text: string; targets: string[]; skills?: string[] }): Promise<ChatReceipt>;
   claim(machine: string, room: string, clientMessageId: string): Promise<ChatReceipt>;
   importRoom(machine: string, payload: { id: string; moveId: string; title: string; participants: ChatBotRequest[]; options?: RoomOptions; entries: ChatHistoryEntry[] }): Promise<{ id?: string; room: ChatDeliverySnapshot; skipped: { participant: string; reason: string }[] }>;
   mergeHistory(machine: string, room: string, entries: ChatHistoryEntry[]): Promise<{ added: number }>;
@@ -160,6 +161,7 @@ function assertState(value: unknown): asserts value is ChatDeliveryState {
       if (!item.id || !item.machine?.id || !item.room || typeof item.text !== 'string' || !Array.isArray(item.targets) || !Array.isArray(item.replySeqs)
         || !['unsent', 'uncertain', 'delivered'].includes(item.state) || (item.accepted !== undefined && !states.includes(item.accepted))
         || (item.fenceClaimed !== undefined && typeof item.fenceClaimed !== 'boolean')
+        || (item.skills !== undefined && (!Array.isArray(item.skills) || item.skills.some(skill => typeof skill !== 'string')))
         || item.targets.some(target => typeof target !== 'string') || item.replySeqs.some(seq => !Number.isSafeInteger(seq))) throw new Error('Invalid saved outbox');
     }
   }
@@ -308,12 +310,12 @@ export class ChatDeliveryController {
       } else next.chats[input.id] = { id: input.id, title: input.title, machine: copy(input.machine), room: input.room, snapshot: normalized, outbox: [] };
     });
   }
-  enqueue(chatId: string, text: string, targets: string[] = []): string {
+  enqueue(chatId: string, text: string, targets: string[] = [], skills: string[] = []): string {
     if (!text.trim()) throw new Error('Message is empty');
     const chat = this.chat(chatId), id = this.id();
     this.update(next => {
       if (next.chats[chatId].outbox.some(message => message.id === id)) throw new Error('Message ID was reused');
-      next.chats[chatId].outbox.push({ id, text, targets: [...targets], machine: copy(chat.machine), room: chat.room, state: 'unsent', replySeqs: [], createdAt: this.now() });
+      next.chats[chatId].outbox.push({ id, text, targets: [...targets], ...(skills.length ? { skills: [...skills] } : {}), machine: copy(chat.machine), room: chat.room, state: 'unsent', replySeqs: [], createdAt: this.now() });
     });
     return id;
   }
@@ -327,17 +329,17 @@ export class ChatDeliveryController {
     this.update(next => { next.chats[chatId].outbox.find(message => message.id === id)!.state = 'uncertain'; });
     this.sending.add(sendingKey);
     try {
-      const result = receipt(await this.rpc.post(machine, room, { clientMessageId: id, text: item.text, targets: [...item.targets] }), id);
+      const result = receipt(await this.rpc.post(machine, room, { clientMessageId: id, text: item.text, targets: [...item.targets], ...(item.skills?.length ? { skills: [...item.skills] } : {}) }), id);
       this.applyReceipt(chatId, id, machine, room, result);
     } finally { this.sending.delete(sendingKey); }
   }
   /** Take a message that never left the phone back out of the outbox, for the box to hold again.
    *  Only an unsent one: anything that may have reached a machine stays, so it can't be answered unseen. */
-  takeBack(chatId: string, id: string): string {
+  takeBack(chatId: string, id: string): { text: string; skills: string[] } {
     const item = this.outbox(chatId, id);
     if (item.state !== 'unsent' || this.sending.has(JSON.stringify([item.machine.id, item.room, id]))) throw new Error('This message may already have been sent, so it stays.');
     this.update(next => { next.chats[chatId].outbox = next.chats[chatId].outbox.filter(message => message.id !== id); });
-    return item.text;
+    return { text: item.text, skills: [...(item.skills ?? [])] };
   }
   async flush(chatId: string): Promise<void> {
     for (const item of [...this.chat(chatId).outbox]) if (item.state === 'unsent') await this.send(chatId, item.id);
@@ -558,7 +560,7 @@ export class ChatDeliveryController {
   async retry(chatId: string, messageId: string): Promise<string> {
     const original = this.outbox(chatId, messageId);
     if (original.accepted !== 'interrupted' && original.accepted !== 'fenced') throw new Error('Only a stopped or fenced message can be retried');
-    const id = this.enqueue(chatId, original.text, original.targets);
+    const id = this.enqueue(chatId, original.text, original.targets, original.skills ?? []);
     this.update(next => { next.chats[chatId].outbox.find(item => item.id === id)!.retryOf = messageId; });
     await this.send(chatId, id); return id;
   }
@@ -566,7 +568,7 @@ export class ChatDeliveryController {
     if (acknowledgement.acknowledgeDuplicateRisk !== true) throw new Error('Acknowledge the risk of a duplicate answer before sending anyway');
     const original = this.outbox(chatId, messageId);
     if (original.state !== 'uncertain' && original.accepted !== 'running') throw new Error('This message does not have an uncertain answer');
-    const id = this.enqueue(chatId, original.text, original.targets);
+    const id = this.enqueue(chatId, original.text, original.targets, original.skills ?? []);
     this.update(next => { const item = next.chats[chatId].outbox.find(item => item.id === id)!; item.retryOf = messageId; item.duplicateRiskAcknowledged = true; });
     await this.send(chatId, id); return id;
   }

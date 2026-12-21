@@ -277,13 +277,13 @@ test('an offline message can wait before capabilities are known, and one held fo
 
   const h = phone();
   const held = new ChatDeliveryController({ storage: new JsonChatDeliveryStorage(h.local), rpc: h.rpc, id: () => 'held-1', canSend: () => false });
-  const id = held.enqueue(h.chatId, 'waiting for update');
+  const id = held.enqueue(h.chatId, 'waiting for update', [], ['ui-101']);
   await held.send(h.chatId, id);
   assert.equal(held.snapshot().chats[h.chatId].outbox.find((item) => item.id === id).state, 'unsent');
   assert.deepEqual(h.calls.filter((call) => call[0] === 'post'), []);
   const rows = chatOutboxRows(held.snapshot().chats[h.chatId], { hostId: A.id, room: 'r1', online: true, shown: new Set(), confirming: null, sendWhy: 'Update Deck on Apex-Terminal to chat here.' });
   assert.deepEqual(rows.map((row) => [row.line, row.canTakeBack]), [['Update Deck on Apex-Terminal to chat here.', true]]);
-  assert.equal(held.takeBack(h.chatId, id), 'waiting for update');
+  assert.deepEqual(held.takeBack(h.chatId, id), { text: 'waiting for update', skills: ['ui-101'] });
   assert.deepEqual(held.snapshot().chats[h.chatId].outbox, []);
 });
 

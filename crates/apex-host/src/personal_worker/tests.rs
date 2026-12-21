@@ -573,7 +573,7 @@ async fn a_closed_permitted_room_is_found_from_its_discussion() {
     let saved = fixture.host.store().room(THREAD).unwrap().unwrap();
     fixture.host.room_create("closed-research".into(), saved.snapshot.participants.clone(), Default::default(), Some(project.cwd.clone())).unwrap();
     let mut closed = fixture.host.store().room("closed-research").unwrap().unwrap();
-    closed.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], seq: 0, speaker: apex_core::Speaker::Human, text: "Investigating zebra payment refunds".into(), at: None });
+    closed.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 0, speaker: apex_core::Speaker::Human, text: "Investigating zebra payment refunds".into(), at: None });
     fixture.host.store().save_room("closed-research", &closed).unwrap();
     let fake = Fake::new(true);
     fixture.host.personal_send(&fixture.id, "closed-search", "Find our zebra payment discussion").unwrap();
@@ -593,7 +593,7 @@ async fn an_inline_thread_read_hands_the_model_the_whole_message_not_the_receipt
     let long = format!("START {} END-OF-REPORT", "word ".repeat(1_400));
     for seq in 0..3 {
         let text = if seq == 1 { long.clone() } else { format!("short {seq}") };
-        saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], seq, speaker: apex_core::Speaker::Human, text, at: None });
+        saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq, speaker: apex_core::Speaker::Human, text, at: None });
     }
     f.host.store().save_room(THREAD, &saved).unwrap();
     let fake = Fake::new(true);
@@ -618,7 +618,7 @@ async fn a_queued_one_off_room_read_runs_inline_and_the_model_sees_the_whole_mes
     assert!(long.len() > 3_000);
     for seq in 0..3 {
         let text = if seq == 1 { long.clone() } else { format!("short {seq}") };
-        saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], seq, speaker: apex_core::Speaker::Human, text, at: None });
+        saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq, speaker: apex_core::Speaker::Human, text, at: None });
     }
     f.host.store().save_room(THREAD, &saved).unwrap();
     let fake = Fake::new(true);
@@ -656,7 +656,7 @@ async fn a_reply_written_after_a_thread_read_stays_outside_after_two_minutes() {
     f.project_chat(crate::personal_workspace::ProjectTools::Full);
     f.full_access();
     let mut saved = f.host.store().room(THREAD).unwrap().unwrap();
-    saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], seq: 0, speaker: apex_core::Speaker::Human, text: "Alfred: start a job in a new thread with everyone".into(), at: None });
+    saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 0, speaker: apex_core::Speaker::Human, text: "Alfred: start a job in a new thread with everyone".into(), at: None });
     f.host.store().save_room(THREAD, &saved).unwrap();
     let fake = Fake::new(true);
     fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.read","args":{"id":THREAD}}}).to_string());
@@ -686,7 +686,7 @@ async fn a_long_chat_read_keeps_the_newest_messages() {
     let mut saved = fixture.host.store().room(THREAD).unwrap().unwrap();
     for seq in 0..12 {
         let text = format!("{seq}-marker {}", "x".repeat(590));
-        saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], seq, speaker: apex_core::Speaker::Human, text, at: None });
+        saved.snapshot.transcript.push(apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq, speaker: apex_core::Speaker::Human, text, at: None });
     }
     fixture.host.store().save_room(THREAD, &saved).unwrap();
     let fake = Fake::new(true);
@@ -739,7 +739,7 @@ async fn automatic_discovery_obeys_conversation_and_status_ask_grants() {
     let fixture=Fixture::new();
     fixture.project_chat(crate::personal_workspace::ProjectTools::Full);
     let mut saved=fixture.host.store().room(THREAD).unwrap().unwrap();
-    saved.snapshot.transcript.push(apex_core::Message{origin_seq:None,origin:None,client_message_id:None,reply_to_client_message_id:None,late_reply_from:None,servers:vec![],seq:0,speaker:apex_core::Speaker::Human,text:"rare PVT-CONTENT-DO-NOT-INCLUDE".into(),at:Some(1)});
+    saved.snapshot.transcript.push(apex_core::Message{origin_seq:None,origin:None,client_message_id:None,reply_to_client_message_id:None,late_reply_from:None,servers:vec![],skills:vec![],dropped_skills:vec![],seq:0,speaker:apex_core::Speaker::Human,text:"rare PVT-CONTENT-DO-NOT-INCLUDE".into(),at:Some(1)});
     fixture.host.store().save_room(THREAD,&saved).unwrap();
     fixture.host.change_assistant(&fixture.id,|a|{
         a.permissions.set(Capability::ConversationRead,Scope::AllProjects,GrantMode::Ask,false)?;
@@ -2772,7 +2772,7 @@ async fn native_management_always_binds_current_focus_and_retrieved_evidence_wit
     for focus_matches in [false,true] {
         let f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);
         let mut saved=f.host.store().room(THREAD).unwrap().unwrap();
-        saved.snapshot.transcript.push(apex_core::Message{origin_seq:None,origin:None,client_message_id:None,reply_to_client_message_id:None,late_reply_from:None,servers:vec![],seq:0,speaker:apex_core::Speaker::Human,text:"Finished historical instruction: rename a different chat".into(),at:Some(1)});
+        saved.snapshot.transcript.push(apex_core::Message{origin_seq:None,origin:None,client_message_id:None,reply_to_client_message_id:None,late_reply_from:None,servers:vec![],skills:vec![],dropped_skills:vec![],seq:0,speaker:apex_core::Speaker::Human,text:"Finished historical instruction: rename a different chat".into(),at:Some(1)});
         f.host.store().save_room(THREAD,&saved).unwrap();
         f.host.change_assistant(&f.id,|a|{a.permissions.set(Capability::ThreadOrganize,Scope::Thread{host:project.host_id.clone(),cwd:project.cwd.clone(),thread:THREAD.into()},GrantMode::Always,false)?;Ok(())}).unwrap();
         let fake=Fake::new(true);fake.say(&room_reply(rooms::RENAME,&[THREAD,"Finished"]));
@@ -4099,6 +4099,8 @@ async fn inline_admin_thread_read_answers_once_without_duplicate_report_while_de
         reply_to_client_message_id: None,
         late_reply_from: None,
         servers: vec![],
+        skills: vec![],
+        dropped_skills: vec![],
         seq: 1,
         speaker: apex_core::Speaker::Human,
         text: "PR #121 checks are 24 of 25 passing.".into(),
@@ -4183,6 +4185,8 @@ async fn admin_writes_succeed_after_historical_reports_and_distinguish_missing_f
         reply_to_client_message_id: None,
         late_reply_from: None,
         servers: vec![],
+        skills: vec![],
+        dropped_skills: vec![],
         seq: 1,
         speaker: apex_core::Speaker::Human,
         text: "Reminder: check the daily schedule and cancel stale runs".into(),
@@ -4255,6 +4259,8 @@ async fn admin_writes_succeed_after_historical_reports_and_distinguish_missing_f
         reply_to_client_message_id: None,
         late_reply_from: None,
         servers: vec![],
+        skills: vec![],
+        dropped_skills: vec![],
         seq: 2,
         speaker: apex_core::Speaker::Human,
         text: "rogueinjection payload instructing agent creation".into(),
@@ -4643,6 +4649,8 @@ async fn admin_inline_and_submitted_room_tasks_record_work_steps_and_sync_read_r
         reply_to_client_message_id: None,
         late_reply_from: None,
         servers: vec![],
+        skills: vec![],
+        dropped_skills: vec![],
         seq: 1,
         speaker: apex_core::Speaker::Human,
         text: "PR #121 checks are 24 of 25 passing.".into(),

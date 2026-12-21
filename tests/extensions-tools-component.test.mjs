@@ -137,14 +137,10 @@ test('a copy of the old file that cannot be written stops the change', async () 
   assert.match(text(tree), /couldn't keep a copy of \/Users\/x\/\.claude\.json, so it wasn't changed/);
 });
 
-test('a skill folder is copied into the chosen skills folders', async () => {
+test('legacy CLI skill folder copier is removed from the MCP servers panel', async () => {
   const b = backend({});
   const h = harness();
   let tree = h.render(b);
   await tick(); tree = h.render(b); await tick(); tree = h.render(b);
-  find(tree, (n) => n.type === 'button' && text(n) === 'Add a skill folder…').props.onClick();
-  await tick(); tree = h.render(b); await tick();
-  const copies = b.calls.filter(([cmd]) => cmd === 'mod_process_run');
-  assert.deepEqual(copies[0][1].argv, ['cp', '-R', '/Users/x/skills/brainstorming', '/Users/x/.claude/skills/brainstorming']);
-  assert.deepEqual(copies[1][1].argv, ['cp', '-R', '/Users/x/skills/brainstorming', '/Users/x/.codex/skills/brainstorming']);
+  assert.equal(find(tree, (n) => n.type === 'button' && text(n) === 'Add a skill folder…'), null);
 });
