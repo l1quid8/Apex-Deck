@@ -281,6 +281,20 @@
 .ph-tl-in .ph-tl-thread.ph-tl-thread { padding: 7px 18px 7px calc(var(--tl-edge) + 18px); }
 .ph-tl-in .ph-tl-dot { left: 24px; top: 15px; }
 .ph-tl-in .ph-tl-name { font-size: 16px; }
+/* Sub-threads: the parent's disclosure hangs in the margin before its dot, so its title stays in line with
+   its siblings. A child steps its title and second line in past a muted ↳ that sits where sibling titles
+   start; its dot keeps the shared column. One line each, no rails. */
+.ph-tl-parent { position: relative; }
+.ph-tl-fold.ph-tl-fold { position: absolute; z-index: 1; left: 0; top: 0; width: 24px; height: 37px; min-height: 0; padding: 0 0 0 6px; display: flex; align-items: center; border: 0; border-radius: 0; background: transparent; color: var(--tl-faint); }
+.ph-tl-fold svg { transition: transform 180ms ease; }
+.ph-tl-fold.open svg { transform: rotate(90deg); }
+.ph-tl-fold:active { opacity: .6; }
+.ph-tl-thread.ph-tl-thread.ph-tl-sub { padding-left: calc(var(--tl-edge) + 17px); }
+.ph-tl-sub-mark { position: absolute; left: var(--tl-edge); top: 14px; color: var(--muted); opacity: .72; }
+.ph-tl-in .ph-tl-thread.ph-tl-thread.ph-tl-sub { padding-left: calc(var(--tl-edge) + 35px); }
+.ph-tl-in .ph-tl-sub-mark { left: calc(var(--tl-edge) + 18px); top: 13px; }
+/* Pinned and Recent: the ↳ rides inline at the start of the title. */
+.ph-tl-sub-inline { display: inline-block; vertical-align: -1px; margin-right: 6px; color: var(--muted); opacity: .72; }
 .ph-tl-draft .ph-tl-name { color: var(--muted); font-style: italic; }
 .ph-tl .ph-tl-none { margin: 2px 0 8px calc(var(--tl-edge) + 18px); color: var(--tl-faint); font-size: 14px; }
 .ph-tl-machine.down .ph-tl-project { opacity: 0.5; }
@@ -290,7 +304,7 @@
 .ph-tl-empty strong { display: block; font-size: 21px; letter-spacing: -0.4px; margin: 0 0 6px; }
 .ph-tl .ph-tl-empty p { color: var(--muted); margin: 0 0 14px; }
 .ph-tl-empty + .ph-tl-machine { margin-top: 28px; }
-@media (prefers-reduced-motion: reduce) { .ph-tl-dot.work { animation: none; } .ph-tl-chev { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .ph-tl-dot.work { animation: none; } .ph-tl-chev, .ph-tl-fold svg { transition: none; } }
 
 /* Agents, Code and Settings list the Threads way: plain rows with no box or lines, reaching both sides of the
    screen, with text on the header's 20px edge. Boxed rows read as big buttons. */
@@ -312,7 +326,7 @@
 /* iOS keeps :hover on the last button touched, and the Mac themes fill a hovered button, so a tapped tab, row or
    heading stayed grey. Touch has no hover, so these keep their own background (a press still shows). */
 @media (hover: none) {
-  .ph-app :is(.ph-list > button, .ph-assistant-row > button, .ph-group > .ph-srow, .ph-tl-thread, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
+  .ph-app :is(.ph-list > button, .ph-assistant-row > button, .ph-group > .ph-srow, .ph-tl-thread, .ph-tl-fold, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
 }
 
 .ph-empty { padding: 44px 10px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 4px; }

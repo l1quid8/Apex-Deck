@@ -64,6 +64,15 @@ export function useLongPress() {
   };
 }
 
+/** The muted ↳ that marks a sub-thread. */
+function SubMark({ className }: { className: string }) {
+  return (
+    <svg className={className} aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
+    </svg>
+  );
+}
+
 /** The dot is only colour, so it carries its words for VoiceOver unless the row already says them. */
 function Dot({ state, said }: { state: ThreadState["dot"]; said: boolean }) {
   if (!state) return null;
@@ -93,19 +102,17 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
     const workspace = workspaceOf(pane);
     const hostId = workspace ? workspaceHost(workspace) : "local";
     const words = state.words && !(inside && state.tone === "paused") ? state.words : "";
+    // In Pinned and Recent a sub-thread isn't under its parent, so the ↳ sits inline before its title instead.
+    const flatChild = !inside && !sub && Boolean(pane.parentId);
+    // A sub-thread steps in past a muted ↳ that sits where its siblings' titles start; its dot keeps the shared column.
     const rowBtn = (
-      <button key={pane.id} type="button" className="ph-tl-thread"
-        data-sub-thread={sub?.isChild ? "true" : undefined}
-        style={sub?.isChild ? { paddingLeft: 28 } : undefined}
+      <button key={pane.id} type="button" className={sub?.isChild ? "ph-tl-thread ph-tl-sub" : "ph-tl-thread"}
+        data-sub-thread={sub?.isChild || flatChild ? "true" : undefined}
         {...press.bind(() => onThreadMenu(pane.id))} onClick={() => { if (!press.held.current) onOpen(pane.id); }}>
-        {sub?.isChild && (
-          <svg aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" style={{ opacity: 0.72, flexShrink: 0, marginRight: 2 }}>
-            <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
-          </svg>
-        )}
+        {sub?.isChild && <SubMark className="ph-tl-sub-mark" />}
         <Dot state={state.dot} said={Boolean(words)} />
         <span className="ph-tl-l1">
-          <span className={`ph-tl-name${pane.unread ? " unread" : ""}`}>{pane.title}</span>
+          <span className={`ph-tl-name${pane.unread ? " unread" : ""}`}>{flatChild && <SubMark className="ph-tl-sub-inline" />}{pane.title}</span>
           <span className="ph-tl-age">{pane.activeAt ? ageWords(now - pane.activeAt) : "New"}</span>
         </span>
         {inside ? words && <span className="ph-tl-l2"><span className={`ph-tl-${state.tone}`}>{words}</span></span> : (
@@ -118,17 +125,16 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
       </button>
     );
     if (!sub?.childCount || !sub.foldKey) return rowBtn;
+    // The disclosure hangs in the margin before the dot, so the parent's title stays in line with its siblings.
     return (
-      <div key={pane.id} style={{ display: "flex", alignItems: "stretch" }}>
-        <button
-          type="button"
+      <div key={pane.id} className="ph-tl-parent">
+        <button type="button" className={sub.folded ? "ph-tl-fold" : "ph-tl-fold open"}
           aria-expanded={!sub.folded}
           aria-label={`${sub.folded ? "Show" : "Hide"} sub-threads of ${pane.title}`}
-          style={{ background: "none", border: "none", padding: "0 4px 0 8px", color: "inherit", opacity: 0.72, flexShrink: 0 }}
           onClick={() => onToggle(sub.foldKey!)}>
-          <span aria-hidden="true" style={{ fontSize: 11 }}>{sub.folded ? "▸" : "▾"}</span>
+          <ChevronRight size={13} />
         </button>
-        <div style={{ flex: 1, minWidth: 0 }}>{rowBtn}</div>
+        {rowBtn}
       </div>
     );
   };

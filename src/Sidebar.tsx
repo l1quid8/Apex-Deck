@@ -226,7 +226,6 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
       <div role="button" tabIndex={0} key={`${where}:${pane.id}`} data-pane-row={pane.id}
         data-sub-thread={sub?.isChild ? "true" : undefined}
         draggable={pane.kind === "chat" && !!workspace}
-        style={sub?.isChild ? { paddingLeft: 26 } : undefined}
         onDragStart={(event) => {
           if (pane.kind !== "chat" || !workspace) return;
           event.dataTransfer.effectAllowed = "copy";
@@ -253,7 +252,6 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
             className="sub-thread-toggle"
             aria-expanded={!sub.folded}
             aria-label={`${sub.folded ? "Show" : "Hide"} sub-threads of ${pane.title}`}
-            style={{ background: "none", border: "none", padding: "0 2px 0 0", color: "inherit", opacity: 0.72, cursor: "pointer", display: "inline-flex", alignItems: "center", flexShrink: 0 }}
             onClick={(event) => { event.stopPropagation(); toggleParentFold(sub.foldKey!); }}
             onKeyDown={(event) => {
               if (event.key === "Enter" || event.key === " ") {
@@ -262,15 +260,21 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
                 toggleParentFold(sub.foldKey!);
               }
             }}>
-            <span aria-hidden="true" style={{ fontSize: 10, lineHeight: 1 }}>{sub.folded ? "▸" : "▾"}</span>
+            <span aria-hidden="true">{sub.folded ? "▸" : "▾"}</span>
           </button>
         ) : null}
         {sub?.isChild && (
-          <svg aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" style={{ opacity: 0.72, flexShrink: 0, marginRight: 2 }}>
+          <svg className="sub-thread-mark" aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
             <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
           </svg>
         )}
         <span className={`dot ${sub?.folded && sub?.hasChildAttention && status === "idle" ? "needs" : status}`} title={status} />
+        {/* Pinned and Recents: a sub-thread sits away from its parent, so its ↳ goes between the dot and the title. */}
+        {flat && !sub && pane.parentId && (
+          <svg className="sub-thread-mark inline" aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
+          </svg>
+        )}
         {pane.kind === "chat" ? <span className="pane-row-clip">{title}</span> : title}
         {program && <span className="program-title">· {program}</span>}
         {flag && <span className={`flag ${flag.kind}`} title={flag.note}>{flagLabel(flag.kind)}</span>}

@@ -44,13 +44,12 @@ export function ChatRows(props: {
     const busy = props.working(row) > 0;
     const off = !where || where.status !== "online";
     return (
-      <button key={`${row.hostId}/${row.id}`} type="button" className="ph-tl-thread"
+      <button key={`${row.hostId}/${row.id}`} type="button" className={isChild ? "ph-tl-thread ph-tl-sub" : "ph-tl-thread"}
         data-sub-thread={isChild ? "true" : undefined}
-        style={isChild ? { paddingLeft: 28 } : undefined}
         aria-label={`${row.title}. ${botNames(row)} on ${where?.name ?? "a machine this phone no longer has"}`}
         onContextMenu={(event) => { event.preventDefault(); props.onMenu(row); }} onClick={() => props.onOpen(row)}>
         {isChild && (
-          <svg aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" style={{ opacity: 0.72, flexShrink: 0, marginRight: 2 }}>
+          <svg className="ph-tl-sub-mark" aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
             <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
           </svg>
         )}
