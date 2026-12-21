@@ -671,13 +671,35 @@ pub enum Command {
         names: Vec<String>,
     },
     /// Where each named API key comes from on this machine. Never the key.
-    ApiKeyStatus { names: Vec<String> },
-    ApiKeySave { name: String, key: String },
-    ApiKeyRemove { name: String },
-    RoomDelete { id: String, #[serde(default, skip_serializing_if = "Option::is_none")] confirmation_token: Option<String> },
-    RoomDeletePreview { id: String },
-    SubThreadCreate { parent_id: String, id: String, #[serde(default)] title: Option<String> },
-    LinkedThreadQuery { source_id: String, target_id: String, question: String },
+    ApiKeyStatus {
+        names: Vec<String>,
+    },
+    ApiKeySave {
+        name: String,
+        key: String,
+    },
+    ApiKeyRemove {
+        name: String,
+    },
+    RoomDelete {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_token: Option<String>,
+    },
+    RoomDeletePreview {
+        id: String,
+    },
+    SubThreadCreate {
+        parent_id: String,
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    LinkedThreadQuery {
+        source_id: String,
+        target_id: String,
+        question: String,
+    },
     StartupFolders {},
     AgentsDetect {},
     ListToolServers {
@@ -1552,8 +1574,18 @@ impl Command {
             // same proof as acting for the person. It is not on the terminal
             // surface: a same-user socket peer on Linux (SSH, the terminal
             // app, a Full-access agent) cannot open it; a paired device can.
-            ProjectTriageFeedback { .. } | ProjectTriageQueue { .. } | ProjectTriageDiff { .. } | ProjectTriageReview { .. }
-            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } | ProjectTriageMerge { .. } | ProjectTriageReady { .. } | SearchOpen { .. } | SubThreadCreate { .. } | LinkedThreadQuery { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
+            ProjectTriageFeedback { .. }
+            | ProjectTriageQueue { .. }
+            | ProjectTriageDiff { .. }
+            | ProjectTriageReview { .. }
+            | ProjectTriageReviewers { .. }
+            | ProjectTriageDispatchReview { .. }
+            | ProjectTriageMerge { .. }
+            | ProjectTriageReady { .. }
+            | SearchOpen { .. }
+            | SubThreadCreate { .. }
+            | LinkedThreadQuery { .. }
+            | RefreshToolServers { .. } => Policy::PROTECTED,
             // Open at this gate, and useless without a grant: the search
             // module refuses both before any store is read.
             Search { .. } | SearchCancel { .. } => Policy::OPEN,
@@ -1577,16 +1609,58 @@ impl Command {
             | AnswerSave { .. }
             | ArtifactExport { .. } => Policy::OPEN,
             // Room
-            RoomSteps { .. } | RoomDelete { .. } | RoomDeletePreview { .. } | ListToolServers { .. } | ToolInventory { .. } | RoomDiff { .. } | RoomGitStatus { .. } | RoomGitAction { .. } | RoomState { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } | PersonalShipOffers { .. }
-            | RoomTargets { .. } | RoomRefreshPlans { .. } | RoomApplyAccess { .. } | RoomPostTo { .. } | PostCapabilities { .. } | VoiceCapabilities { .. }
-            | RoomHoldPause { .. } | RoomHoldPost { .. } | RoomHoldResume { .. } | RoomHoldEdit { .. } | RoomHoldRemove { .. }
-            | RoomStopRequest { .. } | RoomTurn { .. } | RoomStop { .. } | RoomClear { .. } | RoomRewind { .. } | RoomRevertPlan { .. } | RoomRevert { .. }
-            | RoomPin { .. } | RoomUnpin { .. } | RoomCompact { .. } | RoomCurate { .. } | RoomCurateUndo { .. } | RoomClose { .. } | RoomBotModels { .. }
-            | RoomBotBalance { .. } | RoomPlanReset { .. } | RoomRunnerState { .. } | RoomRunnersList {} | RoomDismissAgentCopy { .. }
-            | UsageSnapshot { .. } | UsagePlanReset { .. }
-            | FinanceSnapshot { .. } | FinanceKeysSave { .. } | FinanceKeysRemove { .. }
-            | FinanceLinkBegin { .. } | FinanceLinkComplete { .. } | FinanceLinkExchange { .. }
-            | FinanceSync { .. } | FinanceItemUnlink { .. } => Policy::OPEN,
+            RoomSteps { .. }
+            | RoomDelete { .. }
+            | RoomDeletePreview { .. }
+            | ListToolServers { .. }
+            | ToolInventory { .. }
+            | RoomDiff { .. }
+            | RoomGitStatus { .. }
+            | RoomGitAction { .. }
+            | RoomState { .. }
+            | RoomReplyDecision { .. }
+            | RoomReplyDecisionDismiss { .. }
+            | PersonalShipOffers { .. }
+            | RoomTargets { .. }
+            | RoomRefreshPlans { .. }
+            | RoomApplyAccess { .. }
+            | RoomPostTo { .. }
+            | PostCapabilities { .. }
+            | VoiceCapabilities { .. }
+            | RoomHoldPause { .. }
+            | RoomHoldPost { .. }
+            | RoomHoldResume { .. }
+            | RoomHoldEdit { .. }
+            | RoomHoldRemove { .. }
+            | RoomStopRequest { .. }
+            | RoomTurn { .. }
+            | RoomStop { .. }
+            | RoomClear { .. }
+            | RoomRewind { .. }
+            | RoomRevertPlan { .. }
+            | RoomRevert { .. }
+            | RoomPin { .. }
+            | RoomUnpin { .. }
+            | RoomCompact { .. }
+            | RoomCurate { .. }
+            | RoomCurateUndo { .. }
+            | RoomClose { .. }
+            | RoomBotModels { .. }
+            | RoomBotBalance { .. }
+            | RoomPlanReset { .. }
+            | RoomRunnerState { .. }
+            | RoomRunnersList {}
+            | RoomDismissAgentCopy { .. }
+            | UsageSnapshot { .. }
+            | UsagePlanReset { .. }
+            | FinanceSnapshot { .. }
+            | FinanceKeysSave { .. }
+            | FinanceKeysRemove { .. }
+            | FinanceLinkBegin { .. }
+            | FinanceLinkComplete { .. }
+            | FinanceLinkExchange { .. }
+            | FinanceSync { .. }
+            | FinanceItemUnlink { .. } => Policy::OPEN,
             // Monitor
             MonitorList { .. }
             | MonitorGet { .. }
@@ -2876,13 +2950,25 @@ impl Host {
             DataFolder {} => reply(self.data_folder()),
             EnvPresent { names } => reply(self.env_present(names)),
             // The Keychain can be slow to answer, so keep it off the async threads.
-            ApiKeyStatus { names } => reply(blocking(move || Ok(apex_adapters::keys::status(&names))).await?),
-            ApiKeySave { name, key } => reply(blocking(move || apex_adapters::keys::save(&name, &key)).await?),
-            ApiKeyRemove { name } => reply(blocking(move || apex_adapters::keys::remove(&name)).await?),
-            RoomDelete { id, confirmation_token } => reply(self.room_delete_owned_confirmed(id, confirmation_token).await?),
+            ApiKeyStatus { names } => {
+                reply(blocking(move || Ok(apex_adapters::keys::status(&names))).await?)
+            }
+            ApiKeySave { name, key } => {
+                reply(blocking(move || apex_adapters::keys::save(&name, &key)).await?)
+            }
+            ApiKeyRemove { name } => {
+                reply(blocking(move || apex_adapters::keys::remove(&name)).await?)
+            }
+            RoomDelete { id, confirmation_token } => {
+                reply(self.room_delete_owned_confirmed(id, confirmation_token).await?)
+            }
             RoomDeletePreview { id } => reply(self.room_delete_preview(id)?),
-            SubThreadCreate { parent_id, id, title } => reply(self.sub_thread_create(parent_id, id, title)?),
-            LinkedThreadQuery { source_id, target_id, question } => reply(self.linked_thread_query(source_id, target_id, question)?),
+            SubThreadCreate { parent_id, id, title } => {
+                reply(self.sub_thread_create(parent_id, id, title)?)
+            }
+            LinkedThreadQuery { source_id, target_id, question } => {
+                reply(self.linked_thread_query(source_id, target_id, question)?)
+            }
             StartupFolders {} => reply(self.startup_folders()),
             AgentsDetect {} => reply(self.agents_detect()),
             ListToolServers { room, agent } => reply(self.list_tool_servers(room, agent).await?),

@@ -2598,18 +2598,7 @@ impl Host {
             ),
             cargo_target_dir,
             // Deck's command line (`task`) on every platform; its phone only where the simulator runs.
-            deck: if !kind.is_chat() {
-                std::env::current_exe()
-                    .ok()
-                    .map(|bin| apex_adapters::DeckEnv {
-                        bin,
-                        socket: self.paths.data.join(apex_adapters::DAEMON_SOCKET),
-                        room: id.clone(),
-                        simulator: cfg!(target_os = "macos"),
-                    })
-            } else {
-                None
-            },
+            deck: if !kind.is_chat() { std::env::current_exe().ok().map(|bin| apex_adapters::DeckEnv { bin, socket: self.paths.data.join(apex_adapters::DAEMON_SOCKET), room: id.clone(), simulator: cfg!(target_os = "macos") }) } else { None },
             data_dir: Some(self.paths.data.clone()),
             observed_addrs: Vec::new(),
             linked_threads: Some(Arc::new(HostLinkedThreadReader {
