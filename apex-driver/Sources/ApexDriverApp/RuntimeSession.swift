@@ -32,7 +32,7 @@ final class RuntimeSession: @unchecked Sendable {
         case onset(epoch: UInt64, utterance: UInt64)
         case continueDriving
         case dial(ref: String, view: UInt64, op: DialOp, value: Double?)
-        case islandRects([[Int]])
+        case islandRects([[Int]], panelID: String? = nil)
         /// Ask the host for an ephemeral cloud-voice credential (C3 `voice_token`).
         case voiceToken(CloudProvider)
     }
@@ -75,6 +75,7 @@ final class RuntimeSession: @unchecked Sendable {
         var dial_op: String?
         var value: Double?
         var rects: [[Int]]?
+        var panel_id: String?
         var profile: String?
         var voice: String?
         var route: String?
@@ -345,12 +346,21 @@ final class RuntimeSession: @unchecked Sendable {
         case (.ready, .voiceToken(let provider)), (.paused, .voiceToken(let provider)):
             op = "voice_token"; expected = state ?? .ended
             extra = { $0.route = provider.rawValue }
-        case (.reserved, .islandRects(let rects)), (.ready, .islandRects(let rects)), (.paused, .islandRects(let rects)):
+        case (.reserved, .islandRects(let rects, let id)), (.ready, .islandRects(let rects, let id)),
+             (.paused, .islandRects(let rects, let id)):
             guard rects.count <= 4, rects.allSatisfy({ $0.count == 4 && $0[2] >= 0 && $0[3] >= 0 }) else {
                 throw Failure.invalidInput
             }
+            if let id {
+                guard id.wholeMatch(of:/[a-f0-9]{32}/) != nil, !rects.isEmpty,
+                      rects.allSatisfy({ $0[2] > 0 && $0[3] > 0 }) else { throw Failure.invalidInput }
+                // Pause can finish before this queued readback. Drop the
+                // obsolete echo without ending the session or using a seq.
+                if state == .paused { return }
+                guard state == .ready else { throw Failure.invalidInput }
+            }
             op = "island_rects"; expected = state ?? .ended
-            extra = { $0.rects = rects }
+            extra = { $0.rects = rects; $0.panel_id = id }
         case (.paused, .goal), (.paused, .dial):
             // The host would end the session for these. Refused before sending, the session stays.
             throw Failure.invalidInput
@@ -362,16 +372,18 @@ final class RuntimeSession: @unchecked Sendable {
         let frame = try JSONEncoder().encode(request) + [10]
         // Events may already be queued behind an idle period. Consume them first.
         if session != nil, let service = gate.withLock({ service }) { try drainService(service) }
-        let socket = try gate.withLock {
+        let submitted: RuntimeSocket? = try gate.withLock {
             guard !stopped, let service else { throw Failure.cancelled }
             guard !service.isClosedByPeer(), fence?.socket.hasPendingInput() != true else { throw Failure.disconnected }
             // A buffered takeover may have been read above while its UI
             // callback is still pending. Never send or sequence stale text.
             if case .text = command, currentText != textFence { throw TextSuperseded() }
+            if case .islandRects(_, .some) = command, currentText != textFence { return nil }
             try service.sendLine(frame)
             if let nextSeq { seq = nextSeq }
             return service
         }
+        guard let socket = submitted else { return }
         let data = session == nil ? try socket.reply(timeout: .seconds(10))
                                   : try streamReply(socket, timeout: Self.replyTimeout(op))
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data),

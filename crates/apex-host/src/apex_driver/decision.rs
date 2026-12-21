@@ -2763,6 +2763,21 @@ enum Dispatch<'a> {
     Direct(&'a direct::Ready),
 }
 
+/// The approval shelf may cover the approved control. A UI echo names
+/// only the current geometry. Require the helper to report it installed
+/// with the same generation still closed before opening the action fence.
+async fn displayed_panel(run: &Run, gen: u64, rev: u64, response: oneshot::Receiver<u64>) -> Option<u64> {
+    let layout = response.await.ok()?;
+    let queued = {
+        let core = run.core.lock().unwrap();
+        if core.planning_generation != gen || core.intent_revision != rev || !core.acting
+            || core.rects.is_empty() || !core.panel.current(layout) { return None; }
+        run.rpc.fence_rects(&core.rects)
+    };
+    let reply = DriverRpc::wait(queued).await.ok()?;
+    (reply["open"] == false && reply["planning_generation"] == gen).then_some(layout)
+}
+
 /// Cue → wait for the helper's key capture → fence open → act → receipt.
 /// `None` ends the goal (declined, expired, interrupted or already reported).
 async fn confirm_and_act(
@@ -2797,7 +2812,7 @@ async fn confirm_and_act(
         return None;
     }
     let (action_id, autopilot) = confirm_action(run, gen, ask, None, submit_into.is_some()).await?;
-    let (rev, session) = {
+    let (rev, session, panel) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen {
             return None;
@@ -2808,26 +2823,62 @@ async fn confirm_and_act(
             core.goal = None;
         }
         core.acting = true;
-        (core.intent_revision, core.session.clone())
+        let rev = core.intent_revision;
+        let panel = (!autopilot && local.is_some()).then(|| core.panel.begin(&action_id, gen, rev));
+        (rev, core.session.clone(), panel)
     };
+    let panel_deadline = Instant::now() + Duration::from_secs(1);
     run.emit(phase_event("acting"));
     // Only the direct operation descriptors are fixed, local progress.
     // Model-driven actions may name the target and keep their full shelf.
     // Older shells ignore the optional event and retain the acting phase.
     run.emit(if local.is_some() {
-        super::protocol::event("progress", json!({"message":super::protocol::shelf_message("status", doing)}))
+        let mut progress = super::protocol::event("progress", json!({"message":super::protocol::shelf_message("status", doing)}));
+        if panel.is_some() { progress["panel_id"] = json!(action_id); }
+        progress
     } else {
         shelf_event("status", doing)
     });
 
-    let opened = if autopilot { run.rpc.fence_autopilot(gen, rev).await } else { run.rpc.fence(true, gen, rev).await };
+    let layout = if let Some(panel) = panel {
+        let layout = timeout_at(panel_deadline, displayed_panel(run, gen, rev, panel)).await.ok().flatten();
+        run.alive(gen)?;
+        if layout.is_none() || Instant::now() >= panel_deadline {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen || core.intent_revision != rev { return None; }
+            core.panel.cancel();
+            core.acting = false;
+            drop(run.rpc.fence_start(false, gen, rev, None));
+            drop(core);
+            run.end(gen, "warn", "panel_unverified", "I couldn't verify the window after approval, so I stopped");
+            return None;
+        }
+        layout
+    } else { None };
+    let opened = if let Some(layout) = layout {
+        let queued = {
+            let core = run.core.lock().unwrap();
+            if core.planning_generation != gen || core.intent_revision != rev { return None; }
+            (core.acting && core.panel.current(layout) && Instant::now() < panel_deadline)
+                .then(|| run.rpc.fence_start(true, gen, rev, None))
+        };
+        match queued {
+            Some(q) => timeout_at(panel_deadline, DriverRpc::wait(q)).await.unwrap_or(Err(RpcError::Timeout)),
+            None => Err(RpcError::Closed),
+        }
+    } else if autopilot { run.rpc.fence_autopilot(gen, rev).await } else { run.rpc.fence(true, gen, rev).await };
     if run.alive(gen).is_none() {
         return None;
     }
     // The helper must say its fence is open for this very generation: an Ok reply that left it closed, or one for
     // another generation, sends nothing (primitive review of c83f2a78).
-    if !matches!(&opened, Ok(v) if v["open"] == true && v["planning_generation"] == gen) {
-        let _ = run.rpc.fence(false, gen, rev).await;
+    if !matches!(&opened, Ok(v) if v["open"] == true && v["planning_generation"] == gen)
+        || (layout.is_some() && Instant::now() >= panel_deadline) {
+        if layout.is_some() {
+            let core = run.core.lock().unwrap();
+            if core.planning_generation != gen || core.intent_revision != rev { return None; }
+            drop(run.rpc.fence_start(false, gen, rev, None));
+        } else { let _ = run.rpc.fence(false, gen, rev).await; }
         run.alive(gen)?;
         run.core.lock().unwrap().acting = false;
         run.end(gen, "warn", "fence_failed", "I couldn't start that");
@@ -2913,6 +2964,13 @@ async fn confirm_and_act(
         // No await or logging between the last generation/frame checks and enqueue.
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen || core.intent_revision != rev { return None; }
+        if layout.is_some_and(|id| !core.panel.current(id) || Instant::now() >= panel_deadline) {
+            core.acting = false;
+            drop(run.rpc.fence_start(false, gen, rev, None));
+            drop(core);
+            run.end(gen, "warn", "panel_changed", "The window changed after approval, so I stopped");
+            return None;
+        }
         if !core.budget_left_for(autopilot) {
             core.acting = false;
             drop(run.rpc.fence_start(false, gen, rev, None));

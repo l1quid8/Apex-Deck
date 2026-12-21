@@ -343,9 +343,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let panel = self.panel ?? IslandPanel()
         self.panel = panel
         panel.setFrame(frame, display: true)
-        // The helper must not read the Island's own pixels as a takeover.
-        controller.updateIslandRects([IslandRects.global(
-            frame: panel.frame, primaryScreenHeight: NSScreen.screens.first?.frame.height ?? frame.maxY)])
         if let hosting {
             hosting.rootView = view
         } else {
@@ -363,6 +360,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         panel.canTakeKey = controller.canBecomeKey
         if !panel.isVisible { panel.orderFrontRegardless() }
         if enteringText { panel.makeKeyAndOrderFront(nil) }
+        // Register the actual covering frame, including the camera gap.
+        // Read back a cleared cue only after installing the new hit areas.
+        let actual = panel.frame
+        controller.updateIslandRects([IslandRects.global(
+            frame: actual, primaryScreenHeight: NSScreen.screens.first?.frame.height ?? frame.maxY)],
+            presented: panel.isVisible && panel.windowNumber > 0 && actual.size == frame.size
+                && actual.maxY == frame.maxY && abs(actual.minX - frame.minX) < 1)
         openRequestedText()
     }
 

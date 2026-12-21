@@ -34,6 +34,7 @@ pub(super) enum Effect {
     Continue,
     Dial { view: u64, target: String, op: String, value: Option<f64> },
     Rects(Vec<[i64; 4]>),
+    PanelReadback { id: String, rects: Vec<[i64; 4]> },
     VoiceToken(String),
 }
 
@@ -649,6 +650,7 @@ pub(super) struct Core {
     /// Bundle ID of the app the helper last bound (only from the newest bind).
     pub target_bundle: Option<String>,
     pub rects: Vec<[i64; 4]>,
+    pub panel: super::panel::Panel,
     pub profile: Option<String>,
     pub voice: String,
     /// Why the last target bind failed (a code), so the goal can say what went wrong.
@@ -740,6 +742,7 @@ impl Core {
             launch: None,
             target_bundle: None,
             rects: Vec::new(),
+            panel: Default::default(),
             profile: None,
             voice: "off".into(),
             target_failure: None,
@@ -759,6 +762,7 @@ impl Core {
     /// pending proposal's cue. Returns the cue that was cleared, if any.
     pub(super) fn interrupt(&mut self) -> Option<String> {
         self.planning_generation += 1;
+        self.panel.cancel();
         self.acting = false;
         let cue = self.cue.take()?;
         self.cue_off = Some(cue.action_id.clone());
@@ -892,7 +896,10 @@ impl Preview {
                     value: request.value,
                 });
             }
-            (Reserved | Ready | Paused, "island_rects") => effect = Some(Effect::Rects(request.rects?)),
+            (Reserved | Ready | Paused, "island_rects") => effect = Some(match request.panel_id {
+                Some(id) => Effect::PanelReadback { id, rects: request.rects? },
+                None => Effect::Rects(request.rects?),
+            }),
             (Ready | Paused, "voice_token") => effect = Some(Effect::VoiceToken(request.route?)),
             (Reserved | Ready | Paused, "stop") => self.phase = Ended,
             _ => return None,

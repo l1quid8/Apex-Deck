@@ -333,6 +333,16 @@ final class IslandController {
         }
         #endif
         let wasTyping = model.canBecomeKey
+        // Only the cleared cue immediately followed by its acting phase
+        // may request a readback. An echo has no approval semantics.
+        switch event {
+        case .confirmCleared(let id, .approved) where model.phase == .reviewing && model.pendingActionID == id:
+            approvedPanelID = id
+        case .phase(.acting) where model.phase == .ready: break
+        case .shelf(let message) where model.phase == .acting && message.panelID == approvedPanelID:
+            break
+        default: approvedPanelID = nil
+        }
         if waitingForPanel {
             switch event {
             case .takeover, .confirm, .ended, .phase: cancelPendingText()
@@ -382,19 +392,25 @@ final class IslandController {
     }
 
     /// Tell the host where the Island is so its own pixels are not "takeover".
-    func updateIslandRects(_ rects: [[Int]]) {
-        guard rects != lastRects else { return }
+    func updateIslandRects(_ rects: [[Int]], presented: Bool = false) {
         // Only what was actually sent counts as sent: rects computed before the session is live
         // (consent) must go out once it is.
         guard runtime != nil, model.isLive else { return }
-        runtime?.invalidateQueuedText()
-        cancelPendingText()
-        lastRects = rects
-        panelRevision &+= 1
-        auxiliary(.islandRects(rects))
-        panelUpdate = auxiliaryChain
+        if rects != lastRects {
+            runtime?.invalidateQueuedText()
+            cancelPendingText()
+            lastRects = rects
+            panelRevision &+= 1
+            auxiliary(.islandRects(rects))
+            panelUpdate = auxiliaryChain
+        }
+        guard presented, !rects.isEmpty, model.phase == .acting,
+              let id = approvedPanelID, model.shelf?.panelID == id else { return }
+        approvedPanelID = nil
+        auxiliary(.islandRects(rects, panelID:id))
     }
 
+    @ObservationIgnored private var approvedPanelID: String?
     @ObservationIgnored private var lastRects: [[Int]] = []
     @ObservationIgnored private var panelRevision: UInt64 = 0
     @ObservationIgnored private var panelUpdate: Task<Void, Never>?
@@ -431,17 +447,21 @@ final class IslandController {
         let previous = auxiliaryChain
         let generation = speechGeneration
         let revision = panelRevision
+        let barrier = runtime.textFence(observedEvents: observedEvents)
         auxiliaryChain = Task { [weak self] in
             await previous?.value
             guard !Task.isCancelled, self?.attempt == id else { return }
             switch command {
+            case .islandRects(_, let id?):
+                guard let self, self.panelRevision == revision, self.model.phase == .acting,
+                      self.model.shelf?.panelID == id else { return }
             case .onset, .goal:
                 guard let self, self.attempt == id, generation == self.speechGeneration,
                       !self.model.muted, !self.model.canBecomeKey else { return }
             default: break
             }
             do {
-                try await runtime.perform(command)
+                try await runtime.perform(command, textFence:barrier)
                 if case .islandRects = command, let self, self.attempt == id, self.panelRevision == revision {
                     self.panelUpdate = nil
                 }
@@ -466,6 +486,7 @@ final class IslandController {
     /// The audio gate closes first, at the capture boundary, whatever the host is doing; the host is
     /// told afterwards (and right after any command still in flight). Unmuting waits for the host.
     func toggleMute() {
+        approvedPanelID = nil
         runtime?.invalidateQueuedText()
         cancelPendingText()
         let muting = model.isLive && !model.muted
@@ -481,6 +502,7 @@ final class IslandController {
     }
     @ObservationIgnored private var deferredMute = false
     func togglePause() {
+        approvedPanelID = nil
         runtime?.invalidateQueuedText()
         cancelPendingText()
         guard !busy else { return }
@@ -649,6 +671,7 @@ final class IslandController {
         voice.end()
         auxiliaryChain?.cancel()
         auxiliaryChain = nil
+        approvedPanelID = nil
         panelUpdate = nil
         waitingForPanel = false
         lastRects = []

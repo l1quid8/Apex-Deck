@@ -112,6 +112,9 @@ pub(super) struct Command {
     pub value: Option<f64>,
     #[serde(default, deserialize_with = "present")]
     pub rects: Option<Vec<[i64; 4]>>,
+    /// Readback of an already registered frame, never an approval.
+    #[serde(default, deserialize_with = "present")]
+    pub panel_id: Option<String>,
     #[serde(default, deserialize_with = "present")]
     pub route: Option<String>,
     /// The app (pid, bundle id, optional window id) the person was in when they pressed Option+Space.
@@ -169,6 +172,7 @@ impl Command {
             self.app_pid.is_some(),
             self.app_bundle.is_some(),
             self.app_window.is_some(),
+            self.panel_id.is_some(),
         ];
         // Order matches `has`: which fields an operation may carry.
         let allowed: &[usize] = match self.op.as_str() {
@@ -177,7 +181,7 @@ impl Command {
             "consent" => &[4, 5],
             "onset" => &[2, 3],
             "dial" => &[6, 7, 8, 9],
-            "island_rects" => &[10],
+            "island_rects" => &[10, 15],
             "voice_token" => &[11],
             "pause" | "resume" | "mute" | "unmute" | "stop" | "continue" => &[],
             _ => return false,
@@ -234,6 +238,10 @@ impl Command {
             }
             "island_rects" => self.rects.as_ref().is_some_and(|r| {
                 r.len() <= 4 && r.iter().all(|r| r[2] >= 1 && r[3] >= 1)
+                    && self.panel_id.as_ref().is_none_or(|id| {
+                        !r.is_empty() && id.len() == 32
+                            && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
             }),
             "voice_token" => matches!(self.route.as_deref(), Some("openai" | "gemini")),
             _ => true,
@@ -487,6 +495,14 @@ mod tests {
         // `probe` is the host's own read-only question to the helper; the app can never send it.
         assert!(!dial("probe", None) && !dial("probe", Some(0.5)));
         assert!(with("island_rects", json!({"rects":[[0,0,10,10]]})).shape_ok());
+        let panel = "a".repeat(32);
+        assert!(with("island_rects", json!({"rects":[[0,0,10,10]],"panel_id":panel})).shape_ok());
+        for invalid in ["".to_string(), "a".repeat(31), "f".repeat(33), "F".repeat(32), "g".repeat(32)] {
+            assert!(!with("island_rects", json!({"rects":[[0,0,10,10]],"panel_id":invalid})).shape_ok());
+        }
+        assert!(!with("island_rects", json!({"rects":[],"panel_id":panel})).shape_ok());
+        assert!(!with("text", json!({"text":"hi","panel_id":panel})).shape_ok());
+        assert!(!with("pause", json!({"panel_id":panel})).shape_ok());
         assert!(!with("island_rects", json!({"rects":[[0,0,0,10]]})).shape_ok());
         assert!(!with("island_rects", json!({"rects":vec![[0,0,1,1];5]})).shape_ok());
         assert!(with("voice_token", json!({"route":"gemini"})).shape_ok());

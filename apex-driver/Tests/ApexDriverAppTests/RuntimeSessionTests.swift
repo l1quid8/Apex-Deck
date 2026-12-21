@@ -221,6 +221,24 @@ struct RuntimeSessionTests {
         await #expect(throws: (any Error).self) { try await pending.value }
     }
 
+    @Test func queuedPanelAcknowledgementBehindPauseIsSupersededWithoutEndingSession() async throws {
+        let f = try Fixture()
+        defer { f.client.stop() }
+        try await f.step(.reserve, "reserve", "reserved")
+        try await f.step(.consent, "consent", "ready", seq:1)
+        let paused = Task { try await f.client.perform(.pause) }
+        let op = try await Task.detached { try f.daemon.request()["op"] as? String }.value
+        #expect(op == "pause")
+        let echo = Task {
+            try await f.client.perform(.islandRects([[10,0,416,28]],panelID:String(repeating:"a",count:32)))
+        }
+        try f.daemon.answer("paused")
+        try await paused.value
+        try await echo.value
+        #expect(!f.daemon.server.hasPendingInput())
+        try await f.step(.resume,"resume","ready",seq:3)
+    }
+
     @Test func helperLossInterruptsBlockedDaemonReply() async throws {
         let f = try Fixture()
         try await f.step(.reserve, "reserve", "reserved")
@@ -838,6 +856,53 @@ struct IslandControllerTests {
         defaults.removePersistentDomain(forName: suite)
         defaults.set(mode, forKey: "driverVoice")
         return defaults
+    }
+
+    @Test(arguments: ["ok","other","unsigned","takeover","warning","wrongPhase","notPresented","lateFrame"])
+    func onlyTheDisplayedFrameForThisClearedApprovalIsEchoed(_ mode: String) async throws {
+        let (ui, daemon, helper) = try await reserve(defaults: voiceDefaults("off"))
+        defer { ui.stop(); _ = helper }
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request()
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        let id = String(repeating:"b",count:32)
+        let requested = mode == "other" ? String(repeating:"a",count:32) : id
+        let rects = [[10,0,416,28]]
+        ui.updateIslandRects(rects)
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "island_rects")
+        try daemon.answer("ready")
+        if mode != "unsigned" {
+            ui.handle(.confirm(actionID:id,message:.confirm("Switch?")))
+            ui.handle(.confirmCleared(actionID:id,outcome:.approved))
+        }
+        if mode != "wrongPhase" { ui.handle(.phase(.acting)) }
+        if mode == "takeover" { ui.handle(.takeover(.keyboard)) }
+        if mode == "warning" { ui.handle(.shelf(ShelfMessage(.warn,"Check the window"))) }
+        guard case .event(let event) = RuntimeEvent.classify(Data(
+            #"{"version":1,"event":"progress","panel_id":"\#(requested)","message":{"kind":"status","spans":[{"text":"Switching tabs"}],"cue":null}}"#.utf8))
+        else { Issue.record("Missing presentation request"); return }
+        ui.handle(event)
+        ui.updateIslandRects(rects, presented:mode != "notPresented")
+        if mode == "lateFrame" {
+            ui.updateIslandRects([[10,0,416,66]])
+            try await waitUntil { daemon.server.hasPendingInput() }
+            #expect(try daemon.request()["panel_id"] == nil)
+            try daemon.answer("ready")
+        }
+        if mode == "ok" {
+            try await waitUntil { daemon.server.hasPendingInput() }
+            let ack = try daemon.request()
+            #expect(ack["op"] as? String == "island_rects")
+            #expect(ack["panel_id"] as? String == id)
+            #expect(ack["rects"] as? [[Int]] == rects)
+            try daemon.answer("ready")
+            ui.updateIslandRects(rects, presented:true)
+        }
+        try await Task.sleep(for:.milliseconds(30))
+        #expect(!daemon.server.hasPendingInput())
     }
 
     @Test(arguments: ["send","takeover","geometry","pause","stop","failure"])

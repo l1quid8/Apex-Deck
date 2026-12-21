@@ -1457,6 +1457,91 @@ mod live {
     }
 
     #[tokio::test]
+    async fn approved_native_action_waits_for_its_own_panel_and_closed_helper_fence() {
+        for mode in ["matched","slow_open","moved","old","wrong_frame","late","wrong_generation","open","interrupted"] {
+            let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/observe" && p["native_action"] == "tab" {
+                    return Some(json!({"native_kind":"tab","view":p["view"],"native_ref":"e3"}));
+                }
+                if m == "driver/fence" {
+                    if matches!(mode,"slow_open"|"moved") && p["open"] == true { return None; }
+                    if let Some(gen) = p["planning_generation"].as_u64() {
+                        generation.store(gen,Ordering::SeqCst);
+                    } else {
+                        return Some(json!({"open":mode=="open",
+                            "planning_generation":generation.load(Ordering::SeqCst)+u64::from(mode=="wrong_generation")}));
+                    }
+                }
+                let mut reply = default_reply(m,p)?;
+                if m == "driver/target" { reply["bundle_id"] = json!("com.brave.Browser"); }
+                if m == "driver/act" { reply["detail"] = json!("changed"); }
+                Some(reply)
+            });
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(false,Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            let expanded = json!([[25,0,400,66]]);
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            assert_eq!(r.app.next().await["state"],"ready");
+            goal(&mut r.app,"Switch to the tab titled “Práctica | News”.").await;
+            let cue = r.app.until(is_confirm).await.pop().unwrap();
+            r.app.send("island_rects",json!({"rects":expanded})).await;
+            r.app.until(|v|v["state"]=="ready").await;
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                "session":r.app.session,"action_id":cue["action_id"],"approved":true}}));
+            let request = r.app.event("progress").await;
+            assert_eq!(request["panel_id"],cue["action_id"]);
+            assert_eq!(r.count("driver/act"),0);
+            assert!(!r.log.lock().unwrap().iter().any(|(m,p)|m=="driver/fence" && p["open"]==true));
+            if mode == "interrupted" {
+                r.app.send("pause",json!({})).await;
+                r.app.until(|v|v["phase"]=="paused").await;
+                assert_eq!(r.count("driver/act"),0);
+                continue;
+            }
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            r.app.until(|v|v["state"]=="ready").await;
+            if mode != "late" {
+                let id = if mode == "old" { json!("f".repeat(32)) } else { request["panel_id"].clone() };
+                let now = if mode == "wrong_frame" { expanded.clone() } else { bar.clone() };
+                r.app.send("island_rects",json!({"rects":now,"panel_id":id})).await;
+            }
+            if matches!(mode,"slow_open"|"moved") {
+                let open = timeout(Duration::from_secs(2),async {
+                    loop {
+                        let request = r.raw.lock().unwrap().iter()
+                            .find(|v| v["method"] == "driver/fence" && v["params"]["open"] == true).cloned();
+                        if let Some(request) = request { break request; }
+                        sleep(Duration::from_millis(2)).await;
+                    }
+                }).await.unwrap();
+                if mode == "slow_open" {
+                    sleep(Duration::from_millis(1050)).await;
+                } else {
+                    for change in [&expanded,&bar] {
+                        let seq = r.app.send("island_rects",json!({"rects":change})).await;
+                        r.app.until(|v|v["seq"]==seq).await;
+                    }
+                }
+                r.helper_says(json!({"jsonrpc":"2.0","id":open["id"],
+                    "result":default_reply("driver/fence",&open["params"]).unwrap()}));
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(r.core.lock().unwrap().rects,vec![[25,0,400,28]]);
+            assert_eq!(last_text(&done).contains("Switched"),mode=="matched","{mode}");
+            assert_eq!(r.count("driver/act"),usize::from(mode=="matched"),"{mode}");
+            if !matches!(mode,"matched"|"slow_open"|"moved") {
+                assert!(!r.log.lock().unwrap().iter().any(|(m,p)|m=="driver/fence" && p["open"]==true));
+            }
+            r.app.send("island_rects",json!({"rects":expanded,"panel_id":request["panel_id"]})).await;
+            r.app.until(|v|v["state"]=="ready").await;
+            assert_eq!(r.core.lock().unwrap().rects,vec![[25,0,400,28]]);
+            assert_eq!(r.count("driver/act"),usize::from(mode=="matched"));
+        }
+    }
+
+    #[tokio::test]
     async fn a_named_tab_has_two_local_proofs_and_one_outcome_without_a_model() {
         for mode in ["ok","untrusted","stale","extra","missing","uncertain","declined","duplicate"] {
             let d = decider(|_,r| Ok(finish(view_of(r))),false);
@@ -1582,7 +1667,15 @@ mod live {
     async fn a_local_document_is_never_edited_on_decline_revocation_or_spent_budget() {
         for mode in ["declined","revoked","budget","ok","preview"] {
             let d = decider(click_then_finish, false);
-            let helper: Arc<Reply> = Arc::new(|m,p| {
+            let generation = std::sync::atomic::AtomicU64::new(0);
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" {
+                    if let Some(gen) = p["planning_generation"].as_u64() {
+                        generation.store(gen,Ordering::SeqCst);
+                    } else {
+                        return Some(json!({"open":false,"planning_generation":generation.load(Ordering::SeqCst)}));
+                    }
+                }
                 if m == "driver/observe" && p["native_action"] == "document" {
                     return Some(json!({"native_kind":"document","native_ref":"e2","view":p["view"]}));
                 }
@@ -1592,6 +1685,9 @@ mod live {
             });
             let level = if mode == "preview" { Level::Preview } else { Level::Supervised };
             let mut r = rig(d.clone(),level,true,helper, |_| {}).await;
+            let bar = json!([[10,0,380,30]]);
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            assert_eq!(r.app.next().await["state"],"ready");
             if mode == "budget" { r.core.lock().unwrap().effects = u32::MAX; }
             goal(&mut r.app,"Replace “oak” with “pine”.").await;
             if !matches!(mode,"budget"|"preview") {
@@ -1600,6 +1696,11 @@ mod live {
                 if mode == "revoked" { r.supervised.store(false,Ordering::SeqCst); }
                 r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
                     "session":r.app.session,"action_id":cue["action_id"],"approved":mode!="declined"}}));
+                if mode == "ok" {
+                    let progress = r.app.event("progress").await;
+                    assert_eq!(progress["panel_id"],cue["action_id"]);
+                    r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+                }
             }
             r.app.goal_over().await;
             assert_eq!(d.calls.load(Ordering::SeqCst),0);

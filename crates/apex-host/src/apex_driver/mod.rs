@@ -8,6 +8,7 @@ mod driver_rpc;
 mod launch;
 mod navigation;
 mod protocol;
+mod panel;
 mod qualify;
 mod screenshots;
 mod session;
@@ -723,10 +724,19 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     Some(Effect::Rects(rects)) => {
                         let rects = {
                             let mut core = ctx.core.lock().unwrap();
+                            if core.rects != rects { core.panel.changed(); }
                             core.rects = rects;
                             core.rects.clone()
                         };
                         drop(rpc.fence_rects(&rects));
+                    }
+                    Some(Effect::PanelReadback { id, rects }) => {
+                        // An echo never installs exemptions or approves input.
+                        let mut core = ctx.core.lock().unwrap();
+                        if core.acting && !rects.is_empty() && core.rects == rects {
+                            let (gen, rev) = (core.planning_generation, core.intent_revision);
+                            core.panel.accept(&id, gen, rev);
+                        }
                     }
                     Some(Effect::Dial { view, target, op, value }) => {
                         // End flushes a pending slider value or commits a numeric field.
