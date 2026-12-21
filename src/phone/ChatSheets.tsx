@@ -11,6 +11,7 @@ import type { Access, FolderListing, ParticipantConfig } from "../types";
 import { botNames, type ChatEntry, type ChatProfile, type LegacyChat } from "../chatCatalog";
 import { projectSubThreads, topLevelThreadCount } from "../subThreads.ts";
 import { startingBots } from "./chatRoutes";
+import { createFolderUnsupported } from "../typedPath";
 import { ArrowLeft, Check, ChevronRight, Folder, Lock, MessageSquare, Plus } from "./icons";
 
 const words = (error: unknown) => String(error).replace(/^Error: /, "");
@@ -285,13 +286,37 @@ export function MoveToWorkBody(props: {
   /** A move sent earlier whose answer never came back. It can only be finished as it was, or started over. */
   unconfirmed: { cwd: string; access: Record<string, Access> } | null;
   listFolder(path: string | null): Promise<FolderListing>;
+  createFolder?(parent: string | null, name: string): Promise<FolderListing>;
   onMove(cwd: string, access: Record<string, Access>): Promise<void>;
   onStartOver(): Promise<void>;
 }) {
   const [listing, setListing] = useState<FolderListing | null>(null);
   const [access, setAccess] = useState<Record<string, Access>>({});
   const [state, setState] = useState<{ busy: boolean; error: string }>({ busy: false, error: "" });
+  const [creating, setCreating] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [createUnsupported, setCreateUnsupported] = useState(false);
   const open = (path: string | null) => props.listFolder(path).then(setListing, (error) => setState({ busy: false, error: words(error) }));
+  const makeFolder = async () => {
+    const trimmed = newFolderName.trim();
+    if (!props.createFolder || !trimmed || state.busy) return;
+    setState({ busy: true, error: "" });
+    try {
+      const next = await props.createFolder(listing?.path ?? null, trimmed);
+      setListing(next);
+      setCreating(false);
+      setNewFolderName("");
+      setState({ busy: false, error: "" });
+    } catch (error) {
+      if (createFolderUnsupported(error)) {
+        setCreateUnsupported(true);
+        setCreating(false);
+        setState({ busy: false, error: `Update apex-daemon on ${props.machine.name} to create folders.` });
+        return;
+      }
+      setState({ busy: false, error: words(error) });
+    }
+  };
   useEffect(() => { if (!props.blocked && props.machine.status === "online") void open(null); }, [props.blocked, props.machine.status]);
   const folder = listing?.path ?? "";
   const name = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
@@ -324,6 +349,20 @@ export function MoveToWorkBody(props: {
     {props.machine.status !== "online" && <p className="ph-sheet-text ph-amber">{props.machine.name} isn't connected. Folders show once it's back.</p>}
     {listing && <p className="ph-path">{listing.path}</p>}
     {listing && <div className="ph-list">
+      {props.createFolder && !createUnsupported && !creating && (
+        <button type="button" className="ph-srow" disabled={state.busy || props.machine.status !== "online"} onClick={() => { setCreating(true); setNewFolderName(""); setState((now) => ({ ...now, error: "" })); }}>
+          <span className="ph-srow-icon"><Plus size={18} /></span><span className="ph-grow"><strong>New folder</strong></span>
+        </button>
+      )}
+      {props.createFolder && creating && (
+        <div className="ph-srow" style={{ gap: 8 }}>
+          <input type="text" className="ph-grow" autoFocus placeholder="Folder name" aria-label="New folder name"
+            value={newFolderName} onChange={(event) => { setNewFolderName(event.target.value); setState((now) => ({ ...now, error: "" })); }}
+            onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void makeFolder(); } else if (event.key === "Escape") { event.preventDefault(); setCreating(false); setNewFolderName(""); } }} />
+          <button type="button" className="primary" disabled={state.busy || !newFolderName.trim()} onClick={() => void makeFolder()}>Create</button>
+          <button type="button" onClick={() => { setCreating(false); setNewFolderName(""); }}>Cancel</button>
+        </div>
+      )}
       {listing.parent !== null && <button type="button" className="ph-srow" onClick={() => { void open(listing.parent); }}><span className="ph-srow-icon"><ArrowLeft size={18} /></span><span className="ph-grow"><strong>Up</strong></span></button>}
       {listing.folders.map((child) => (
         <button key={child} type="button" className="ph-srow" onClick={() => { void open(`${listing.path.replace(/[\\/]$/, "")}/${child}`); }}>

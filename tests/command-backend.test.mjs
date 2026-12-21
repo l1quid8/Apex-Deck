@@ -132,6 +132,8 @@ const COMMANDS = [
   ['pathsExist', [['a'], null], 'paths_exist', { targets: ['a'], cwd: null }],
   ['listFolder', ['/srv'], 'folder_list', { path: '/srv' }],
   ['listFolder', [null], 'folder_list', { path: null }],
+  ['createFolder', ['/srv', 'new-app'], 'folder_create', { parent: '/srv', name: 'new-app' }],
+  ['createFolder', [null, 'new-app'], 'folder_create', { parent: null, name: 'new-app' }],
   ['fileRead', ['/srv/app', '/srv/app/README.md'], 'file_read', { root: '/srv/app', path: '/srv/app/README.md' }],
   ['fileFind', ['/srv/app', 'readme'], 'file_find', { root: '/srv/app', query: 'readme' }],
   ['fileSearch', ['/srv/app', 'TODO', false, '/srv/app/src'], 'file_search', { root: '/srv/app', query: 'TODO', caseSensitive: false, folder: '/srv/app/src' }],

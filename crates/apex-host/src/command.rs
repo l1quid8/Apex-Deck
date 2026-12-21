@@ -1341,6 +1341,10 @@ pub enum Command {
     FolderList {
         path: Option<String>,
     },
+    FolderCreate {
+        parent: Option<String>,
+        name: String,
+    },
     FileRead {
         root: String,
         path: String,
@@ -1776,6 +1780,7 @@ impl Command {
             | WorkspaceRead { .. }
             | PathsExist { .. }
             | FolderList { .. }
+            | FolderCreate { .. }
             | FileRead { .. }
             | FileFind { .. }
             | FileSearch { .. }
@@ -3507,6 +3512,7 @@ impl Host {
             WorkspaceRead { target, cwd } => reply(self.workspace_read(target, cwd)),
             PathsExist { targets, cwd } => reply(self.paths_exist(targets, cwd)),
             FolderList { path } => reply(self.folder_list(path)?),
+            FolderCreate { parent, name } => reply(self.folder_create(parent, name)?),
             FileRead { root, path } => reply(self.file_read(root, path).await?),
             FileFind { root, query } => reply(self.file_find(root, query).await?),
             FileSearch {
@@ -4278,6 +4284,7 @@ mod tests {
         let names = names();
         assert_eq!(names.len(), 305);
         for name in [
+            "folder_create",
             "settings_telemetry_layer_set",
             "room_delete_preview",
             "sub_thread_create",
