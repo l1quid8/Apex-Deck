@@ -4639,6 +4639,122 @@ mod live {
     }
 
     #[tokio::test]
+    async fn home_search_and_video_require_three_bound_actions_and_verified_playback() {
+        for (mode,effects) in [
+            ("ok",3), ("manual",3), ("second",3), ("click_only",3), ("no_receipt",3),
+            ("source",0), ("non_browser",0), ("other_origin",0), ("wrong_site",0), ("before_edit",0),
+            ("ambiguous",0), ("plain",0), ("unmasked",0), ("extra",0), ("after",0), ("nested",0),
+            ("old_query",1), ("before_submit",1), ("wrong_button",1), ("unverified",2),
+            ("old",2), ("changed",2), ("swap",2), ("wrong_ref",2), ("wrong_rank",2),
+            ("disclosure",2), ("generic",2), ("late",2), ("approval",2), ("subdomain",2),
+            ("one_left",0), ("two_left",0), ("private_row",2), ("raw_value",2), ("raw_window",2),
+            ("unordered",2), ("too_many",2), ("duplicate",2), ("wrong_action",2)
+        ] {
+            let base = search_projection("ok");
+            let deliveries = AtomicUsize::new(0);
+            let fences = AtomicUsize::new(0);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = base(m,p)?;
+                if m == "driver/fence" && p["open"] == true { fences.fetch_add(1,Ordering::SeqCst); }
+                if m == "driver/target" && mode=="non_browser" { return default_reply(m,p); }
+                if m == "driver/page" {
+                    let opened = fences.load(Ordering::SeqCst);
+                    let submitted = deliveries.load(Ordering::SeqCst) >= 2;
+                    let changed = mode=="before_edit" && opened>=1 || mode=="before_submit" && opened>=2;
+                    let revision = if submitted && mode=="approval" && opened==3 { 13 }
+                        else if changed || submitted && mode!="old" { 12 } else { 11 };
+                    let host = match mode {
+                        "wrong_site"=>"example.org.other.org", "other_origin"=>"other.org",
+                        "swap" if submitted=>"other.org", "subdomain" if submitted=>"example.org",
+                        _=>"www.example.org"
+                    };
+                    return Some(json!({"loaded":true,"host":host,"revision":revision}));
+                }
+                if m == "driver/act" {
+                    let ix = deliveries.fetch_add(1,Ordering::SeqCst);
+                    if ix==1 && mode=="unverified" || ix==2 && mode=="no_receipt" { a["status"]=json!("not_checked"); }
+                    if ix==2 && mode!="click_only" { a["detail"]=json!("playback_advanced"); }
+                }
+                if m!="driver/observe" { return Some(a); }
+                a["window_title"]=json!("");
+                let refresh = p.get("native_from").is_some();
+                match p["native_action"].as_str() {
+                    Some("home_query") => {
+                        a["elements"][0]["ref"]=json!("e1");
+                        a["elements"][1]["ref"]=json!("e2");
+                        a["elements"][1]["value"]=if mode=="unmasked" {json!("private")} else {json!(null)};
+                        if mode=="plain" { return Some(a); }
+                        let source = if mode=="source" && refresh {"results"} else {"home"};
+                        Some(json!({"native_kind":"home_query","native_ref":"e2","confirmed_source":source,"observation":a}))
+                    }
+                    Some("search_submit") => {
+                        a["elements"][1]["value"]=json!(if mode=="old_query" && refresh {"other"} else {"lunar tides"});
+                        if mode=="wrong_button" { return Some(a); }
+                        Some(search_envelope(p,a))
+                    }
+                    Some("search_video") => {
+                        a["elements"]=json!([
+                            {"ref":"e3","role":"AXLink","label":"Result 1","enabled":true,"frame":[20,20,40,10],"actions":["press"]},
+                            {"ref":"e4","role":"AXHeading","label":"Result 1","enabled":true,"frame":[20,20,20,8],"actions":[]},
+                            {"ref":"e2","role":"AXLink","label":"Result 2","enabled":true,"frame":[20,50,40,10],"actions":["press"]},
+                            {"ref":"e5","role":"AXHeading","label":"Result 2","enabled":true,"frame":[20,50,20,8],"actions":[]}
+                        ]);
+                        if !matches!(mode,"second"|"unordered"|"too_many"|"duplicate") {
+                            a["elements"].as_array_mut().unwrap().truncate(2);
+                        }
+                        if mode=="unordered" {
+                            for i in 0..4 { a["elements"][i]["frame"][1] = json!(if i<2 {50} else {20}); }
+                        }
+                        if mode=="duplicate" { a["elements"][3]["ref"] = json!("e3"); }
+                        if mode=="wrong_action" { a["elements"][0]["actions"] = json!(["press","step"]); }
+                        if mode=="changed" && refresh { a["elements"][1]["label"]=json!("Another title"); }
+                        if mode=="late" && refresh { return Some(a); }
+                        if mode=="private_row" { a["elements"][0]["label"]=json!("Private row"); }
+                        if mode=="raw_value" { a["elements"][1]["value"]=json!("private"); }
+                        if mode=="raw_window" { a["window_title"]=json!("private"); }
+                        let kind = if mode=="generic" {"result_link"} else {"search_video"};
+                        let target = if matches!(mode,"second"|"wrong_ref"|"duplicate") {"e2"} else {"e3"};
+                        let rank = if matches!(mode,"second"|"wrong_rank"|"duplicate"|"unordered") {2} else {1};
+                        let mut out=json!({"native_kind":kind,"native_ref":target,"observation":a,"confirmed_position":rank});
+                        if mode=="disclosure" { out["address"]=json!("private"); }
+                        Some(out)
+                    }
+                    _=>Some(a)
+                }
+            });
+            let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+            let manual = matches!(mode,"manual"|"approval");
+            r.autopilot.store(!manual,Ordering::SeqCst);
+            if matches!(mode,"one_left"|"two_left") {
+                let remaining = if mode == "one_left" {1} else {2};
+                r.core.lock().unwrap().effects = session::MAX_EFFECTS_AUTOPILOT - remaining;
+            }
+            goal(&mut r.app,match mode {
+                "second"|"duplicate"|"unordered"=>"On example.org home, search for “lunar tides” and play the second video.",
+                "ambiguous"=>"On example.org/home home, search for “lunar tides” and play the first video.",
+                "extra"=>"On example.org home, search for “lunar tides” and play the first video and send it.",
+                "nested"=>"Open Brave and on example.org home, search for “lunar tides” and play the first video.",
+                "after"=>"Search for “lunar tides” and play the first video on example.org home.",
+                _=>"On example.org home, search for “lunar tides” and play the first video.",
+            }).await;
+            if manual { for _ in 0..3 { approve(&mut r).await; } }
+            let done = if matches!(mode,"one_left"|"two_left") {
+                r.app.until(|v| v["event"]=="ended" || v["phase"]=="ready").await
+            } else { r.app.goal_over().await };
+            assert_eq!(r.count("driver/act"),effects,"{mode}: {}",last_text(&done));
+            assert_eq!(last_text(&done)=="The requested video is playing",matches!(mode,"ok"|"manual"|"second"),"{mode}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            assert_eq!(r.count("driver/launch")+r.count("driver/navigate"),0,"{mode}");
+            for (i,(_,p)) in r.log.lock().unwrap().iter().filter(|(m,_)|m=="driver/observe").enumerate() {
+                assert_eq!(p["detail"],"ax","{mode}");
+                assert_eq!(p["native_action"],["home_query","search_submit","search_video"][i/2],"{mode}");
+                if i>=4 { assert_eq!(p["result_position"],if matches!(mode,"second"|"duplicate"|"unordered") {2} else {1}); }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn qualified_search_checks_named_site_and_revision_before_each_effect() {
         for (command, mode, effects) in [
             ("Search for “jazz trio” on example.org.", "ok", 2),

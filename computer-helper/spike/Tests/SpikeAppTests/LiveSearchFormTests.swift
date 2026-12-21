@@ -91,11 +91,17 @@ final class LiveSearchFormTests: XCTestCase {
       })
     }
     let old = try XCTUnwrap(form([input,button]))
+    let geometry = try LiveGeometry.virtual(windowFrame:frame,generation:1)
+    let pair = [input,button]
+    XCTAssertNil(old.privateProjection(pair,view:1,scene:1,app:"Browser",geometry:geometry,after:nil))
+    XCTAssertNil(old.privateProjection(pair,view:1,scene:1,app:"Browser",geometry:geometry,after:"",blankHome:true))
+    XCTAssertNotNil(old.privateProjection(pair,view:1,scene:1,app:"Browser",geometry:geometry,after:nil,blankHome:true))
     var next = input
     next.value = "caf\u{e9}"
     next.focused = true
     next.frame?.size.width -= 19
     let ready = try XCTUnwrap(form([next,button]))
+    XCTAssertNil(ready.privateProjection([next,button],view:1,scene:1,app:"Browser",geometry:geometry,after:nil,blankHome:true))
     XCTAssertTrue(ready.follows(old,query:"caf\u{e9}"))
     XCTAssertNil(LiveSearchForm([next,button],bounds:frame,owner:{ _,_ in nil }))
     XCTAssertFalse(try XCTUnwrap(form([next,button],landmark:11)).follows(old,query:"caf\u{e9}"))

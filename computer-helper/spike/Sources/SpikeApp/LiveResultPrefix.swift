@@ -24,11 +24,13 @@ struct LiveResultPrefix<H: Equatable>: Equatable {
   }
 
   let members: [Member]
+  let headings: [H]
 
   init?(list: LiveResultList<H>, links: [H], position: UInt64, read: (H) -> Member?) {
     guard (1...5).contains(position), list.branches.count == links.count, links.count >= position,
       list.children.prefix(Int(position)).elementsEqual(list.branches.prefix(Int(position))) else { return nil }
     var all = [Member]()
+    var anchors = [H]()
     for index in 0..<Int(position) {
       let target = links[index]
       var heading: Member?
@@ -61,10 +63,12 @@ struct LiveResultPrefix<H: Equatable>: Equatable {
         return true
       }
       guard visit(list.branches[index],depth:0,underHeading:false,inside:false),
-        let headingVideo = heading?.video, let linkVideo = link?.video, headingVideo || linkVideo || embedded
+        let heading, let headingVideo = heading.video, let linkVideo = link?.video, headingVideo || linkVideo || embedded
       else { return nil }
+      anchors.append(heading.handle)
     }
     members = all
+    headings = anchors
   }
 
   func holds(read: (H) -> Member?) -> Bool {

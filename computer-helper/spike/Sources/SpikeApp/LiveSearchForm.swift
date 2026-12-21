@@ -95,12 +95,12 @@ struct LiveSearchForm<H: Equatable>: Equatable {
   /// The original query and the page title stay here. Only after editing
   /// may the Host see the exact value it just asked us to write.
   func privateProjection(_ nodes: [LiveNode<H>], view: UInt64, scene: UInt64, app: String,
-    geometry: LiveGeometry, after: String?) -> (LiveObservation,[String:LiveEntry<H>])? {
+    geometry: LiveGeometry, after: String?, blankHome: Bool = false) -> (LiveObservation,[String:LiveEntry<H>])? {
     let pair = nodes.filter { $0.handle == field.handle || $0.handle == button.handle }
     guard pair.count == 2, let input = pair.first(where:{ $0.handle == field.handle }),
       let submit = pair.first(where:{ $0.handle == button.handle }),
       Control(input,in:geometry.windowFrame) == field, Control(submit,in:geometry.windowFrame) == button,
-      let value = input.value, !value.isEmpty, value.utf16.count <= 120,
+      let value = input.value, value.isEmpty == blankHome, !blankHome || after == nil, value.utf16.count <= 120,
       LiveText.clean(value).utf16.elementsEqual(value.utf16),
       after == nil || after?.utf16.elementsEqual(value.utf16) == true else { return nil }
     let visible = pair.map { native in

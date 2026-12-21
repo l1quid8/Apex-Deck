@@ -61,8 +61,8 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { exactField }
   func observeItem(_ item: LiveItemRequest, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { exactField }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { exactField != nil }
-  func observeResult(view: UInt64, position: UInt64, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? {
-    try observeNative(view:view,kind:"result_link",from:from,exempt:exempt)
+  func observeResult(view: UInt64, position: UInt64, submittedFrom: UInt64?, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? {
+    try observeNative(view:view,kind:submittedFrom == nil ? "result_link" : "search_video",from:from,exempt:exempt)
   }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
     guard let exactField else { return nil }
@@ -1916,6 +1916,72 @@ final class LiveSessionTests: XCTestCase {
         _ = act(actWire,view:2)
       }
       XCTAssertEqual(backend.delivered.count,["ok","autopilot","replay"].contains(mode) ? 1 : 0,mode)
+    }
+  }
+
+  func testHomeSearchVideoNeedsItsOwnVerifiedSubmissionAndContinuousAuthority() {
+    for fault in ["ok","unrelated","missing","editOnly","ordinary","uncertain","ordinaryView","lost","intent","capture",
+      "human","number","action","generic","replay","revalidated","late","resultOnly"] {
+      setUp()
+      backend.repaint?(1,1)
+      call("driver/fence",["open":false,"planning_generation":1,"intent_revision":1])
+      call("driver/target")
+      backend.exactField = "e1"
+      func movie(_ view: Int, rank: Int = 2, from: Int? = nil) -> [String:Any]? {
+        var p: [String:Any] = ["view":view,"detail":"ax","planning_generation":1,
+          "native_action":"search_video","result_position":rank]
+        if let from { p["native_from"] = from }
+        return call("driver/observe",p)?["result"] as? [String:Any]
+      }
+      if fault == "missing" { XCTAssertNil(movie(1)); continue }
+      let query = fault == "ordinary" ? "result_query" : "home_query"
+      guard let first = readEdit(1,query)?["result"] as? [String:Any] else {
+        XCTFail("Missing home source proof"); return
+      }
+      XCTAssertEqual(first["confirmed_source"] as? String,query == "home_query" ? "home" : "results")
+      XCTAssertNotNil(readEdit(2,query,from:1)?["result"])
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+      _ = act(["verb":"replace_field","value":"v1","ref":"e1","view":2],value:"lunar tides",view:2)
+      XCTAssertEqual(backend.delivered.count,1)
+      if fault == "editOnly" { XCTAssertNil(movie(3)); continue }
+      backend.exactField = "e2"
+      XCTAssertNotNil(readEdit(3,"search_submit")?["result"])
+      XCTAssertNotNil(readEdit(4,"search_submit",from:3)?["result"])
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+      if fault == "uncertain" { backend.result = nil }
+      _ = act(["verb":"click","ref":"e2","view":4],view:4,id:action2)
+      XCTAssertEqual(backend.delivered.count,2)
+      backend.result = true
+      backend.exactField = "e3"
+      if fault == "ordinaryView" { _ = call("driver/observe",["view":5,"detail":"ax","planning_generation":1]) }
+      if fault == "unrelated" { _ = readEdit(5,"search_submit") }
+      if fault == "lost" { backend.captureContinuity = 23 }
+      if fault == "intent" { call("driver/fence",["open":false,"planning_generation":1,"intent_revision":2]) }
+      if fault == "human" { live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:500,y:500))) }
+      let firstResult = movie(6)
+      if ["ordinary","uncertain","lost","intent","unrelated","ordinaryView","human"].contains(fault) {
+        XCTAssertNil(firstResult,fault); continue
+      }
+      XCTAssertEqual(firstResult?["native_kind"] as? String,"search_video",fault)
+      XCTAssertEqual(firstResult?["confirmed_position"] as? UInt64,2)
+      if fault == "capture" { backend.captureContinuity = nil }
+      if fault == "generic" {
+        XCTAssertNil(call("driver/observe",["view":7,"detail":"ax","planning_generation":1,
+          "native_action":"result_link","result_position":2,"native_from":6])?["result"])
+        continue
+      }
+      let checked = movie(7,rank:fault == "number" ? 1 : 2,from:6)
+      if ["number","capture"].contains(fault) { XCTAssertNil(checked); continue }
+      XCTAssertNotNil(checked)
+      backend.rejectResult = fault == "revalidated"
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+      if fault == "late" { backend.captureContinuity = 99 }
+      if fault == "resultOnly" { backend.result = nil }
+      let receipt = act(["verb":"click","ref":fault == "action" ? "e2" : "e3","view":7],view:7,id:action3)
+      let played = ["ok","replay"].contains(fault)
+      XCTAssertEqual(receipt["detail"] as? String == "playback_advanced",played,fault)
+      if fault == "replay" { XCTAssertNil(movie(8)) }
+      XCTAssertEqual(backend.delivered.count,played || fault == "resultOnly" ? 3 : 2,fault)
     }
   }
 

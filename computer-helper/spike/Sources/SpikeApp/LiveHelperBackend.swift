@@ -249,6 +249,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var searchSource: SearchSource?
   private var nativeSearch: SearchView?
   private var nativeResult: ResultView?
+  private var submittedResults: SubmittedResults?
   private var nativeQuery: QueryView?
   /// UCU's switch for Electron apps and Chromium browsers (Deck, Slack, VS Code, Brave...): their page
   /// is invisible to accessibility until it is on. Shared with UCU so the two never fight over an app.
@@ -379,6 +380,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     nativeSearch = nil
     nativeResult = nil
     nativeQuery = nil
+    submittedResults = nil
     namedWindow = nil
     nativeEdit = nil
     nativeTab = nil
@@ -779,6 +781,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     nativeSearch = nil
     nativeResult = nil
     nativeQuery = nil
+    submittedResults = nil
     nativeTab = nil
     nativeAddress = nil
     stagedAddress = nil
@@ -793,8 +796,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if kind != "document" || from == nil || documentMenu?.view != from { documentMenu = nil }
     nativePlayer = nil
     nativeEdit = nil
-    if kind == "result_query" {
-      return try observeQuery(view:view,from:from,previous:priorQuery,exempt:exempt)
+    if kind == "result_query" || kind == "home_query" {
+      return try observeQuery(view:view,home:kind == "home_query",from:from,previous:priorQuery,exempt:exempt)
     }
     if kind == "search_submit" {
       return try observeSearch(view:view,from:from,source:source,previous:priorSearch,exempt:exempt)
@@ -849,6 +852,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     nativeSearch = nil
     nativeResult = nil
     nativeQuery = nil
+    submittedResults = nil
     nativeTab = nil
     nativeAddress = nil
     stagedAddress = nil
@@ -1678,6 +1682,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     nativeSearch = nil
     nativeResult = nil
     nativeQuery = nil
+    submittedResults = nil
     searchSource = nil
     let edit = lastEdit
     lastEdit = nil
@@ -1711,9 +1716,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard pin.checked, pin.refreshed, pin.view == view,
         case .replace(let ref,let text) = act, ref == pin.ref, !text.isEmpty, text.utf16.count <= 120,
         LiveText.clean(text).utf16.elementsEqual(text.utf16),
-        let field = webField, field.field == pin.results.form.field.handle, field.responder == pin.focus,
-        let old = pin.results.form.field.exact.value, !text.utf16.elementsEqual(old),
-        pin.matches(try queryTree(t,view:view,refreshed:true,exempt:pin.exempt).pin)
+        let field = webField, field.field == pin.source.form.field.handle, field.responder == pin.focus,
+        let old = pin.source.form.field.exact.value, !text.utf16.elementsEqual(old),
+        pin.matches(try queryTree(t,view:view,home:pin.source.tab != nil,refreshed:true,exempt:pin.exempt).pin)
       else { throw LiveNotDelivered(code:"search_changed") }
     }
     if case .replace = act, ax.browser(t.app), webField == nil {
@@ -1736,7 +1741,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard let webField else { return }
       if let pin = resultQuery {
         try self.latch.check(id,epoch:pin.epoch)
-        guard pin.stamp.sameStream(as:self.captureFrame), pin.results.form.stillOwned(in:pin.document.area)
+        guard pin.stamp.sameStream(as:self.captureFrame), pin.source.form.stillOwned(in:pin.document.area)
         else { throw LiveNotDelivered(code:"search_changed") }
         if !priorQueryConsumed {
           guard beforeFocus || replacementPin != nil,
@@ -1927,7 +1932,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                 Self.exactHolds(submit.form.button.exact,Self.liveRead(submit.form.button.handle).exact),
                 let snapshot = LiveFocusedEdit.read(field), snapshot.matches(submit.source.query,edited.selection),
                 same(self.focusedElement(t),field) else { return false }
-              return edited.before.inventory.current()
+              return edited.current(in:t)
             }
           }
           guard let pin = resultClick else { return true }
@@ -1935,6 +1940,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             guard let web, let proof, pin.prefix.holds(read:{
               LiveResultPrefix.read($0,owner:t.app.processIdentifier)
             }), let current = self.pageInfo(t,strictSurface:true).1, current.matches(pin.document),
+              pin.submission?.holds(t,doc:current,rows:pin.results,epoch:pointerEpoch,stamp:self.captureFrame) != false,
               web.holds(pin.handle,proof:proof), same(self.focusedElement(t),pin.focus),
               pin.stamp.sameStream(as:self.captureFrame), self.linkHit(pin.handle,at:point,in:t) == .exact
             else { return false }
@@ -2046,7 +2052,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard let entry else { throw LiveNotDelivered(code: "stale") }
       if let pin = resultClick {
         guard delivery == .foreground, entry.handle == pin.handle,
-          let fresh = try? self.resultTree(t,view:view,position:pin.position,refreshed:true,exempt:pin.exempt),
+          let fresh = try? self.resultTree(t,view:view,position:pin.position,refreshed:true,
+            exempt:pin.exempt,submission:pin.submission),
           pin.matches(fresh.pin) else { throw LiveNotDelivered(code:"target_changed") }
         try stillOpen()
       }
@@ -2558,10 +2565,23 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
               && windowNumber(t.window) == t.windowID && self.windowState(t.windowID).onScreen
               && same(element(AXUIElementCreateApplication(pid),kAXFocusedWindowAttribute),t.window)
           }
-          let outcome = LiveWebProof.confirm(open:stillOwned,read:{ self.webSample(t,proof:proof) })
+          var settledSample: LiveWebProof.Sample?
+          let outcome = LiveWebProof.confirm(open:stillOwned,read:{
+            settledSample = self.webSample(t,proof:proof)
+            return settledSample
+          })
           try checkDelivery(true)
           try self.latch.check(id,epoch:pointerEpoch)
           guard webStamp.sameStream(as:captureFrame) else { return nil }
+          if let submit = nativeSubmit, let source = submit.source.original?.source.tab {
+            guard outcome == .results, let sample = settledSample, sample.outcome == .results,
+              sample.window == t.windowID, sample.stamp.sameStream(as:webStamp),
+              let chrome = selectedTab(t,document:sample.document), source.loadedSameTab(chrome),
+              let current = pageInfo(t,strictSurface:true).1, sample.document.matches(current),
+              let receipt = LiveHomeSubmission(view:view,proof:proof,value:submit.source.query,
+                results:current.page,now:ProcessInfo.processInfo.systemUptime), stillOwned() else { return nil }
+            submittedResults = SubmittedResults(proof:receipt,sample:sample,tab:chrome,epoch:pointerEpoch,target:t)
+          }
           if outcome == .title { matchedTitle = (id,view) }
           if let pin = resultClick {
             guard outcome == .address, let title = proof.title,
@@ -2583,6 +2603,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             })
             try checkDelivery(true)
             try self.latch.check(id,epoch:pin.epoch)
+            if let submission = pin.submission {
+              guard confirmed, let chrome = selectedTab(t,document:destination), submission.tab.loadedSameTab(chrome),
+                let current = pageInfo(t,strictSurface:true).1, destination.matches(current) else { return nil }
+            }
             return confirmed && stillOwned() ? true : nil
           }
           return proof.verdict(verdict,outcome:outcome)
@@ -3388,7 +3412,47 @@ extension LiveHelperBackend {
 
   /// Neither the address, query nor the underlying AX handles are
   /// evidence that a remote planner can supply or replace.
+  /// Only a confirmed home-form submission can mint this one-use result
+  /// source. It never travels over the wire and cannot authorize a new edit.
+  private final class SubmittedResults {
+    let proof: LiveHomeSubmission
+    let document: LiveWebView.Document
+    let tab: LiveTabChrome
+    let stamp: LiveCapture.ReadStamp
+    let epoch: UInt64
+    let window: AXUIElement
+    let windowID: CGWindowID
+    let frame: CGRect
+
+    init(proof: LiveHomeSubmission, sample: LiveWebProof.Sample, tab: LiveTabChrome,
+      epoch: UInt64, target: WindowTarget) {
+      self.proof = proof
+      document = sample.document
+      stamp = sample.stamp
+      self.tab = tab
+      self.epoch = epoch
+      window = target.window
+      windowID = target.windowID
+      frame = target.frame
+    }
+
+    func holds(_ t: WindowTarget, doc: LiveWebView.Document, rows: Results, epoch: UInt64,
+      stamp: LiveCapture.ReadStamp?) -> Bool {
+      guard self.epoch == epoch, self.stamp.sameStream(as:stamp), document.matches(doc),
+        windowID == t.windowID, same(window,t.window), frame == t.frame,
+        tab.selectedReady(owner:t.app.processIdentifier,window:t.window),
+        proof.matches(view:proof.view,page:doc.page,value:rows.form.field.exact.value,
+          now:ProcessInfo.processInfo.systemUptime) else { return false }
+      let field = rows.form.field.handle
+      let live = LiveHelperBackend.liveRead(field)
+      return live.readable && !live.secure && live.exact == rows.form.field.exact
+        && LiveWebView.topDocument(field,is:doc.area) && pid(field) == t.app.processIdentifier
+        && LiveWebView.address(doc.area)?.absoluteString.utf8.elementsEqual(proof.results.address.utf8) == true
+    }
+  }
+
   private struct ResultView {
+    let submission: SubmittedResults?
     let view: UInt64
     let ref: String
     let position: UInt64
@@ -3408,7 +3472,8 @@ extension LiveHelperBackend {
     var checked = false
 
     func matches(_ next: ResultView) -> Bool {
-      ref == next.ref && position == next.position && handle == next.handle && results == next.results && prefix == next.prefix
+      submission === next.submission && ref == next.ref && position == next.position && handle == next.handle
+        && results == next.results && prefix == next.prefix
         && document.matches(next.document) && stamp.sameStream(as:next.stamp) && epoch == next.epoch
         && focus == next.focus && window == next.window && windowID == next.windowID
         && frame == next.frame && elements == next.elements
@@ -3438,6 +3503,7 @@ extension LiveHelperBackend {
       pid(read.focus) == owner, belongs(read.focus,to:t.window), !protectedElement(read.focus), !editable(read.focus),
       same(focusedElement(t),read.focus), let current = pageInfo(t,strictSurface:true).1,
       current.matches(read.document), read.results.holds(in:current,owner:owner),
+      read.submission?.holds(t,doc:current,rows:read.results,epoch:state.0,stamp:captureFrame) != false,
       let control = read.results.media(at:read.position)?.control, control.handle == read.handle,
       !read.exempt.contains(where:{ $0.intersects(control.frame) }) else { return false }
     let point = CGPoint(x:control.frame.midX,y:control.frame.midY)
@@ -3452,10 +3518,10 @@ extension LiveHelperBackend {
     } catch { return false }
   }
 
-  private typealias ResultRead = (pin:ResultView,web:LiveWebView,obs:LiveObservation,table:ViewTable<AXUIElement>)
+  private typealias ResultRead = (pin:ResultView,web:LiveWebView,reply:[String:Any],table:ViewTable<AXUIElement>)
 
   private func resultTree(_ t: WindowTarget, view: UInt64, position: UInt64, refreshed: Bool,
-    exempt: [CGRect]) throws -> ResultRead {
+    exempt: [CGRect], submission: SubmittedResults?) throws -> ResultRead {
     let state = latch.state()
     guard !state.1, state.2, let capture, let stamp = captureFrame, ax.browser(t.app),
       t.app.isActive, let focus = focusedElement(t), !protectedElement(focus), !editable(focus),
@@ -3495,17 +3561,31 @@ extension LiveHelperBackend {
       privateEntries[ref]?.handle == row.control.handle else { throw Refusal("stale") }
     var table = ViewTable<AXUIElement>()
     try table.install(view:view,geometry:geometry,entries:privateEntries)
-    let pin = ResultView(view:view,ref:ref,position:position,handle:row.control.handle,results:results,prefix:prefix,
+    let pin = ResultView(submission:submission,view:view,ref:ref,position:position,handle:row.control.handle,
+      results:results,prefix:prefix,
       document:document,stamp:stamp,epoch:state.0,focus:focus,window:t.window,windowID:t.windowID,
       frame:t.frame,elements:obs.elements,refreshed:refreshed,exempt:exempt)
+    let reply: [String:Any]
+    if submission != nil {
+      guard let scoped = LiveResultProjection.privateRows(obs,entries:privateEntries,
+        links:results.rows.map(\.control.handle),titles:results.rows.map(\.title),headings:prefix.headings,
+        position:position) else { throw Refusal("content_changed") }
+      reply = scoped
+    } else {
+      guard let full = try JSONSerialization.jsonObject(with:JSONEncoder().encode(obs)) as? [String:Any]
+      else { throw Refusal("stale") }
+      reply = full
+    }
     guard resultHolds(pin,in:t) else { throw Refusal("content_changed") }
-    return (pin,web,obs,table)
+    return (pin,web,reply,table)
   }
 
-  func observeResult(view: UInt64, position: UInt64, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? {
+  func observeResult(view: UInt64, position: UInt64, submittedFrom: UInt64?, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? {
     let previous = nativeResult
+    let pending = submittedResults
     nativeResult = nil
     nativeQuery = nil
+    submittedResults = nil
     nativeEdit = nil
     nativeSearch = nil
     nativePlayer = nil
@@ -3529,13 +3609,14 @@ extension LiveHelperBackend {
     #else
     guard let t = target, captureStarted, (1...5).contains(position),
       BrowserNavigation.verifiedBrowser(t.app) != nil else { return nil }
-    let next = try resultTree(t,view:view,position:position,refreshed:from != nil,exempt:exempt)
+    let submission = from == nil ? pending : previous?.submission
+    guard submission?.proof.view == submittedFrom else { return nil }
+    let next = try resultTree(t,view:view,position:position,refreshed:from != nil,exempt:exempt,submission:submission)
     if let from {
       guard let previous, previous.view == from, !previous.refreshed, previous.matches(next.pin)
       else { throw Refusal("content_changed") }
     }
-    guard let obj = try JSONSerialization.jsonObject(with:JSONEncoder().encode(next.obs)) as? [String:Any]
-    else { return nil }
+    let obj = next.reply
     nativeResult = next.pin
     webView = next.web
     table = next.table
@@ -3548,7 +3629,8 @@ extension LiveHelperBackend {
     guard let t = target, var pin = nativeResult, pin.refreshed, !pin.checked,
       pin.view == view, pin.ref == ref, pin.position == position,
       let web = webView, web.view == view, web.document.matches(pin.document),
-      pin.matches(try resultTree(t,view:view,position:position,refreshed:true,exempt:exempt).pin)
+      pin.matches(try resultTree(t,view:view,position:position,refreshed:true,
+        exempt:exempt,submission:pin.submission).pin)
     else { throw Refusal("content_changed") }
     pin.exempt = exempt
     try revalidateClick(view:view,ref:ref,exempt:exempt)
@@ -3565,7 +3647,7 @@ extension LiveHelperBackend {
   private struct QueryView {
     let view: UInt64
     let ref: String
-    let results: Results
+    let source: LiveQuerySource
     let document: LiveWebView.Document
     let stamp: LiveCapture.ReadStamp
     let epoch: UInt64
@@ -3579,14 +3661,14 @@ extension LiveHelperBackend {
     var checked = false
 
     func matches(_ next: QueryView) -> Bool {
-      ref == next.ref && results == next.results && document.matches(next.document)
+      ref == next.ref && source.matches(next.source) && document.matches(next.document)
         && stamp.sameStream(as:next.stamp) && epoch == next.epoch && focus == next.focus
         && selection == next.selection && window == next.window && windowID == next.windowID && frame == next.frame
     }
   }
 
   private func queryHolds(_ pin: QueryView, in t: WindowTarget, focusedFrame: CGRect? = nil) -> Bool {
-    let form = pin.results.form
+    let form = pin.source.form
     let responder = focusedFrame == nil ? pin.focus : form.field.handle
     let state = latch.state()
     let owner = t.app.processIdentifier
@@ -3599,15 +3681,14 @@ extension LiveHelperBackend {
       pid(responder) == owner, belongs(responder,to:t.window), !protectedElement(responder),
       !pin.exempt.contains(where:{ $0.intersects(focusedFrame ?? form.field.frame) || $0.intersects(form.button.frame) }),
       let current = pageInfo(t,strictSurface:true).1, current.matches(pin.document),
-      pin.results.holds(in:current,owner:owner,focusedFrame:focusedFrame),
-      pin.results.inventory.current(), same(focusedElement(t),responder),
+      pin.source.holds(current,in:t,focusedFrame:focusedFrame), same(focusedElement(t),responder),
       pin.stamp.sameStream(as:captureFrame) else { return false }
     return true
   }
 
   private typealias QueryRead = (pin:QueryView,web:LiveWebView,obs:LiveObservation,table:ViewTable<AXUIElement>)
 
-  private func queryTree(_ t: WindowTarget, view: UInt64, refreshed: Bool, exempt: [CGRect]) throws -> QueryRead {
+  private func queryTree(_ t: WindowTarget, view: UInt64, home: Bool, refreshed: Bool, exempt: [CGRect]) throws -> QueryRead {
     let state = latch.state()
     guard !state.1, state.2, let capture, let stamp = captureFrame, ax.browser(t.app),
       t.app.isActive, let focus = focusedElement(t), !protectedElement(focus),
@@ -3617,24 +3698,33 @@ extension LiveHelperBackend {
       read.nodes.count < LiveObservationBuilder.maxElements else { throw Refusal("stale") }
     let web = LiveWebView(view:view,document:document,nodes:read.nodes,responder:focus)
     let geometry = try LiveGeometry.virtual(windowFrame:t.frame,generation:view)
-    guard let results = resultList(web,nodes:read.nodes,in:t), let binding = web.fields[results.form.field.handle],
-      binding.responder == focus, binding.field == results.form.field.handle,
+    let source: LiveQuerySource
+    if home {
+      guard LiveHomeSubmission.root(document.page), let form = web.form, form.field.exact.value == [],
+        let chrome = selectedTab(t,document:document) else { throw Refusal("content_changed") }
+      source = .home(form,chrome)
+    } else {
+      guard let results = resultList(web,nodes:read.nodes,in:t) else { throw Refusal("content_changed") }
+      source = .results(results)
+    }
+    guard let binding = web.fields[source.form.field.handle],
+      binding.responder == focus, binding.field == source.form.field.handle,
       focus == binding.field || binding.allowsWait(in:document),
       binding.holds(document,beforeFocus:true),
-      let (obs,entries) = results.form.privateProjection(read.nodes,view:view,scene:capture.revisions.scene,
-        app:appName,geometry:geometry,after:nil),
+      let (obs,entries) = source.form.privateProjection(read.nodes,view:view,scene:capture.revisions.scene,
+        app:appName,geometry:geometry,after:nil,blankHome:home),
       let ref = entries.first(where:{ $0.value.handle == binding.field })?.key
     else { throw Refusal("content_changed") }
     var table = ViewTable<AXUIElement>()
     try table.install(view:view,geometry:geometry,entries:entries)
-    let pin = QueryView(view:view,ref:ref,results:results,document:document,stamp:stamp,epoch:state.0,
+    let pin = QueryView(view:view,ref:ref,source:source,document:document,stamp:stamp,epoch:state.0,
       focus:focus,selection:binding.selection,window:t.window,windowID:t.windowID,frame:t.frame,
       refreshed:refreshed,exempt:exempt)
     guard queryHolds(pin,in:t) else { throw Refusal("content_changed") }
     return (pin,web,obs,table)
   }
 
-  private func observeQuery(view: UInt64, from: UInt64?, previous: QueryView?, exempt: [CGRect]) throws -> (String,[String:Any])? {
+  private func observeQuery(view: UInt64, home: Bool, from: UInt64?, previous: QueryView?, exempt: [CGRect]) throws -> (String,[String:Any])? {
     resolved = nil
     frozen = nil
     observedFocus = nil
@@ -3642,7 +3732,7 @@ extension LiveHelperBackend {
     lastEdit = nil
     table = ViewTable<AXUIElement>()
     guard let t = target, captureStarted, BrowserNavigation.verifiedBrowser(t.app) != nil else { return nil }
-    let next = try queryTree(t,view:view,refreshed:from != nil,exempt:exempt)
+    let next = try queryTree(t,view:view,home:home,refreshed:from != nil,exempt:exempt)
     if let from {
       guard let previous, previous.view == from, !previous.refreshed, previous.matches(next.pin)
       else { throw Refusal("content_changed") }
@@ -3660,7 +3750,7 @@ extension LiveHelperBackend {
     try check()
     guard let t = target, var pin = nativeQuery, pin.refreshed, !pin.checked,
       pin.view == view, pin.ref == ref, let web = webView, web.view == view,
-      web.document.matches(pin.document), pin.matches(try queryTree(t,view:view,refreshed:true,exempt:exempt).pin)
+      web.document.matches(pin.document), pin.matches(try queryTree(t,view:view,home:pin.source.tab != nil,refreshed:true,exempt:exempt).pin)
     else { throw Refusal("content_changed") }
     pin.exempt = exempt
     try check()
@@ -3669,7 +3759,17 @@ extension LiveHelperBackend {
     nativeQuery = pin
   }
 
-  private typealias SearchTransition = LiveEditedResults<AXUIElement>
+  private typealias SearchTransition = LiveQueryEdit
+
+  private func selectedTab(_ t: WindowTarget, document: LiveWebView.Document) -> LiveTabChrome? {
+    let owner = t.app.processIdentifier
+    guard let browser = BrowserNavigation.verifiedBrowser(t.app) else { return nil }
+    return ax.withDeadline(0.35) {
+      guard let chrome = LiveTabChrome.read(goal:nil,owner:owner,window:t.window,area:document.area,
+        metrics:browser == "Brave"), chrome.selectedReady(owner:owner,window:t.window) else { return nil }
+      return chrome
+    }
+  }
 
   /// Re-read the form at the end of the verified replacement. The
   /// width change allowed when focusing must never become permission
@@ -3678,17 +3778,17 @@ extension LiveHelperBackend {
     frame: CGRect, document: LiveWebView.Document) -> SearchTransition? {
     guard pin.document.matches(document), pin.stamp.sameStream(as:captureFrame),
       same(t.window,pin.window), t.frame == pin.frame, t.windowID == pin.windowID else { return nil }
-    let field = pin.results.form.field.handle
+    let field = pin.source.form.field.handle
     let read = projector.read(window:t.window,windowID:t.windowID,frame:t.frame,checkImage:true,requireWebArea:true)
     guard read.imageSafe, read.ax.frame == pin.frame, read.ax.childSurfaces == 0 else { return nil }
     let web = LiveWebView(view:pin.view,document:document,nodes:read.nodes,responder:field)
     guard let form = web.form, let state = LiveFocusedEdit.read(field), state.value.utf16.elementsEqual(query.utf16),
-      let proof = SearchTransition(before:pin.results,form:form,frame:frame,query:query,selection:state.selection),
-      proof.matches(resultList(web,nodes:read.nodes,in:t,original:pin.results.form),form:form,
-        query:query,selection:state.selection),
+      let proof = SearchTransition(source:pin.source,form:form,frame:frame,query:query,selection:state.selection),
+      proof.matches(form:form,query:query,selection:state.selection,rows:{
+        self.resultList(web,nodes:read.nodes,in:t,original:$0)
+      }),
       let current = pageInfo(t,strictSurface:true).1, pin.document.matches(current),
-      pin.results.holds(in:current,owner:t.app.processIdentifier,edited:proof),
-      pin.results.inventory.current(), pin.stamp.sameStream(as:captureFrame), same(focusedElement(t),field),
+      proof.holds(current,in:t), pin.stamp.sameStream(as:captureFrame), same(focusedElement(t),field),
       let final = LiveFocusedEdit.read(field), final.matches(query,proof.selection) else { return nil }
     return proof
   }
@@ -3749,8 +3849,7 @@ extension LiveHelperBackend {
       same(focusedElement(t),field) else { return false }
     guard let original = source.original else { return true }
     return original.form == form && current.selection == original.selection
-      && original.before.holds(in:doc,owner:owner,edited:original)
-      && original.before.inventory.current() && source.stamp.sameStream(as:captureFrame)
+      && original.holds(doc,in:t) && source.stamp.sameStream(as:captureFrame)
       && same(focusedElement(t),field)
   }
 
@@ -3768,8 +3867,9 @@ extension LiveHelperBackend {
       let web = LiveWebView(view:source.geometry.generation,document:before,nodes:read.nodes,responder:form.field.handle)
       guard web.form == form, let snapshot = LiveFocusedEdit.read(form.field.handle),
         snapshot.value.utf16.elementsEqual(source.query.utf16),
-        original.matches(resultList(web,nodes:read.nodes,in:t,original:original.before.form),
-          form:form,query:source.query,selection:snapshot.selection) else { return nil }
+        original.matches(form:form,query:source.query,selection:snapshot.selection,rows:{
+          self.resultList(web,nodes:read.nodes,in:t,original:$0)
+        }) else { return nil }
     }
     guard searchHolds(source,form:form,in:t,exempt:exempt) else { return nil }
     return (form,read)
@@ -4066,6 +4166,7 @@ extension LiveHelperBackend {
     let staged = stagedAddress
     nativeResult = nil
     nativeQuery = nil
+    submittedResults = nil
     nativeItem = nil
     nativeTab = nil
     nativeAddress = nil
@@ -4302,6 +4403,7 @@ extension LiveHelperBackend {
     nativeSearch = nil
     nativeResult = nil
     nativeQuery = nil
+    submittedResults = nil
     #if APEX_DRIVER_PRACTICE
     return nil
     #else
@@ -4453,6 +4555,7 @@ extension LiveHelperBackend {
   private func clearForDocumentWindow() {
     nativeResult = nil
     nativeQuery = nil
+    submittedResults = nil
     nativeEdit = nil
     nativeItem = nil
     nativeTab = nil

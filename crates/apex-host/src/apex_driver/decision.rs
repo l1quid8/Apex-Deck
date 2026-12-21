@@ -383,7 +383,8 @@ impl SearchOrigin {
     fn read(page: &Value, site: &str, bundle: Option<String>) -> Option<Self> {
         let bundle = bundle.filter(|b| super::navigation::browser_bundle(b))?;
         if page["loaded"] != true || !page_shows(page,site) { return None; }
-        Some(Self { site:site.into(), bundle, revision:page_revision(page)? })
+        // Pin the actual hostname once the requested domain matches.
+        Some(Self { site:page["host"].as_str()?.into(), bundle, revision:page_revision(page)? })
     }
 }
 
@@ -392,6 +393,7 @@ pub(super) struct SearchPage {
     app: String,
     bundle: String,
     submit_view: u64,
+    video: Option<usize>,
     baseline: std::sync::OnceLock<u32>,
     results: std::sync::OnceLock<u32>,
 }
@@ -1382,14 +1384,17 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             Ok(request) => request.flatten(),
             Err(()) => return run.end(gen,"steer","search_site_unclear","I couldn't verify the search location"),
         };
-        let scoped_search = search_request.as_ref().is_some_and(|request| request.source.is_some());
-        let result_position = goal.as_ref().and_then(progress::scoped_position);
+        let home_video = search_request.as_ref().and_then(|request| request.home_video);
+        let scoped_search = home_video.is_some() || search_request.as_ref().is_some_and(|request| request.source.is_some());
+        let submitted_video = run.search_page.get().and_then(|page| page.video);
+        let result_position = submitted_video.or_else(|| goal.as_ref().and_then(progress::scoped_position));
         if scoped_search && (!run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle)
             || (acted || local_goal.is_some() || edited_search.is_some())
                 && !(acted && local_goal.is_some() && edited_search.is_some())) {
             return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the search results in this browser");
         }
-        if result_position.is_some() && (acted || local_goal.is_some()
+        if result_position.is_some() && (acted != submitted_video.is_some() || local_goal.is_some() != submitted_video.is_some()
+            || submitted_video.is_some() && (edited_search.is_some() || run.search_origin.get().is_none())
             || !run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle)) {
             return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the original results in a browser");
         }
@@ -1420,8 +1425,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // submit. Neither a proposed click nor an existing field value can.
         let submit_read = edited_search.is_some() && local_goal.is_some() && acted
             && run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
-        let native_request = if let Some(rank) = result_position { Some(native_action::Kind::ResultLink(rank)) }
+        let native_request = if let Some(rank) = submitted_video { Some(native_action::Kind::SearchVideo(rank)) }
+        else if let Some(rank) = result_position { Some(native_action::Kind::ResultLink(rank)) }
         else if submit_read { Some(native_action::Kind::SearchSubmit) }
+        else if home_video.is_some() { Some(native_action::Kind::HomeQuery) }
         else if scoped_search { Some(native_action::Kind::ResultQuery) } else {
             goal.as_ref().filter(|_| !acted && local_goal.is_none())
             .and_then(|goal| match player.map(|p| p.transition) {
@@ -1548,7 +1555,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
         if scoped_search && draft.is_none() {
-            return run.end(gen,"steer","search_unavailable","I couldn't verify the search form on this results page");
+            return run.end(gen,"steer","search_unavailable","I couldn't verify the search form on the requested page");
         }
         if result_position.is_some() && draft.is_none() {
             return run.end(gen,"steer","results_unclear","I couldn't confirm the order of the results");
@@ -1631,24 +1638,26 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen,"steer","search_site_changed","I couldn't verify the requested site in this window");
             }
         }
-        let selection = if let Some(rank) = result_position {
-            let Some(checked) = draft.as_ref().filter(|d|
-                browser && d.kind == native_action::Kind::ResultLink(rank)) else {
-                return run.end(gen,"steer","results_unclear","I couldn't confirm the requested result");
-            };
-            Some(progress::Selection::Ordinal { target:checked.field.clone() })
-        } else if let Some(results) = &mut previous_results {
+        if submitted_video.is_some() || previous_results.is_some() {
             let request = run.search_page.get()?;
             let page = run.rpc.page().await;
             run.alive(gen)?;
             let revision = page.ok().filter(|p| p["loaded"] == true
-                && run.search_origin.get().is_none_or(|origin| page_shows(p,&origin.site))).as_ref().and_then(page_revision);
+                && run.search_origin.get().is_none_or(|origin| p["host"] == origin.site)).as_ref().and_then(page_revision);
             if observation.app != request.app || run.core.lock().unwrap().target_bundle.as_ref() != Some(&request.bundle)
                 || !revision.zip(request.baseline.get()).is_some_and(|(r, before)| r > *before
                     && *request.results.get_or_init(|| r) == r)
             {
                 return run.end(gen, "steer", "search_page_changed", "I couldn't verify the new results page");
             }
+        }
+        let selection = if let Some(rank) = result_position {
+            let Some(checked) = draft.as_ref().filter(|d|
+                browser && d.kind.position() == Some(rank) && Some(d.kind) == native_request) else {
+                return run.end(gen,"steer","results_unclear","I couldn't confirm the requested result");
+            };
+            Some(progress::Selection::Ordinal { target:checked.field.clone() })
+        } else if let Some(results) = &mut previous_results {
             match results.observe(&observation) {
                 Ok(None) => {
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1750,7 +1759,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             let Some(progress::Search::Edit { field,.. }) = &search else {
                 return run.end(gen,"steer","search_missing","I couldn't verify the existing query");
             };
-            if !browser || !draft.as_ref().is_some_and(|d| d.kind == native_action::Kind::ResultQuery && &d.field == field) {
+            if !browser || !draft.as_ref().is_some_and(|d| Some(d.kind) == native_request && &d.field == field) {
                 return run.end(gen,"steer","search_changed","The search field changed, so I stopped");
             }
             Proposal { view, verb:Verb::ReplaceField { target:field.clone(), value:"v1".into() }, note:None }
@@ -2197,12 +2206,19 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if let Some(progress::Search::Submit { tail, .. }) = &search {
             if !tail.is_empty() {
                 let bundle = run.core.lock().unwrap().target_bundle.clone();
-                let Some((bundle, results)) = bundle.filter(|_| browser).zip(progress::Results::new(&observation, tail)) else {
+                let Some(bundle) = bundle.filter(|_| browser) else {
                     return run.end(gen, "steer", "results_unavailable", "I couldn't verify the browser search");
                 };
+                // A home-page transaction continues only with a one-shot
+                // native proof of that submission's exact results.
+                if home_video.is_none() {
+                    let Some(results) = progress::Results::new(&observation, tail) else {
+                        return run.end(gen, "steer", "results_unavailable", "I couldn't verify the requested position");
+                    };
+                    previous_results = Some(results);
+                }
                 run.search_page.set(SearchPage { app: observation.app.clone(), bundle, submit_view: view,
-                    baseline: Default::default(), results: Default::default() }).ok()?;
-                previous_results = Some(results);
+                    video:home_video, baseline:Default::default(), results:Default::default() }).ok()?;
             }
         }
         if selection.is_some() || matches!(search, Some(progress::Search::Edit { .. })) {
@@ -2222,7 +2238,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 }
             }
         }
-        if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
+        let video_submit = run.search_page.get().filter(|p| p.video.is_some()).map(|p| p.submit_view);
+        let required = refreshed.as_ref().map_or(1,|proof| proof.remaining(video_submit));
+        if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot,required) {
             run.alive(gen)?;
             run.deps.activity.log("goal_end", json!({"kind":"status","code":"budget_limit"}));
             run.emit(shelf_event("status", "That's my limit for this session"));
@@ -3134,7 +3152,7 @@ async fn confirm_and_act(
             && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
             && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
             && page.ok().filter(|p| p["loaded"] == true
-                && run.search_origin.get().is_none_or(|origin| page_shows(p,&origin.site)
+                && run.search_origin.get().is_none_or(|origin| p["host"] == origin.site
                     && (view != request.submit_view || page_revision(p) == Some(origin.revision))))
                 .as_ref().and_then(page_revision).is_some_and(|r| {
                 if view == request.submit_view { request.baseline.set(r).is_ok() }
@@ -3197,7 +3215,9 @@ async fn confirm_and_act(
             run.end(gen, "warn", "panel_changed", "The window changed after approval, so I stopped");
             return None;
         }
-        if !core.budget_left_for(autopilot) {
+        let video_submit = run.search_page.get().filter(|p| p.video.is_some()).map(|p| p.submit_view);
+        let required = refreshed.as_ref().map_or(1,|proof| proof.remaining(video_submit));
+        if !core.room_for_effects(autopilot,required) {
             core.acting = false;
             drop(run.rpc.fence_start(false, gen, rev, None));
             drop(core);
@@ -3293,7 +3313,7 @@ fn handoff_goal(tail: &str, bundle: Option<&str>, domain: Option<&str>) -> Optio
     }
     // A current-surface condition cannot move to the destination.
     if let Some(search) = progress::search_request(&goal).ok()? {
-        if search.source.is_some() || (!search.tail.is_empty() && !browser) { return None; }
+        if search.home_video.is_some() || search.source.is_some() || (!search.tail.is_empty() && !browser) { return None; }
         if let Some(site) = search.site.as_deref() {
             if !browser || !same_site(site,domain?) { return None; }
         }

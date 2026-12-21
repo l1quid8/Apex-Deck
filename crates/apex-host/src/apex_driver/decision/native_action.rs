@@ -13,8 +13,10 @@ pub(super) enum Kind {
     Selection,
     Newline,
     ResultQuery,
+    HomeQuery,
     SearchSubmit,
     ResultLink(usize),
+    SearchVideo(usize),
     Pause,
     Resume,
     Reveal,
@@ -36,11 +38,11 @@ impl Kind {
 
     pub(super) fn rechecks_native_state(self) -> bool {
         matches!(self, Self::Insert | Self::Replace | Self::Conditional(_) | Self::Selection | Self::Newline | Self::SearchSubmit
-            | Self::ResultQuery | Self::ResultLink(_) | Self::Pause | Self::Resume | Self::ResumeRevealed)
+            | Self::ResultQuery | Self::HomeQuery | Self::ResultLink(_) | Self::SearchVideo(_) | Self::Pause | Self::Resume | Self::ResumeRevealed)
     }
 
     pub(super) fn position(self) -> Option<usize> {
-        if let Self::ResultLink(rank) = self { Some(rank) } else { None }
+        if let Self::ResultLink(rank) | Self::SearchVideo(rank) = self { Some(rank) } else { None }
     }
 
     pub(super) fn playback(self) -> Option<bool> {
@@ -98,6 +100,8 @@ impl Kind {
             Self::Selection => "selection",
             Self::Newline => "newline",
             Self::ResultQuery => "result_query",
+            Self::HomeQuery => "home_query",
+            Self::SearchVideo(_) => "search_video",
             Self::SearchSubmit => "search_submit",
             Self::ResultLink(_) => "result_link",
             Self::Pause => "pause",
@@ -120,7 +124,7 @@ impl Draft {
         requested: Option<Kind>,
     ) -> Option<(Observation, Option<Self>)> {
         if raw.get("native_kind").is_none() {
-            if matches!(requested, Some(Kind::Conditional(_) | Kind::Selection | Kind::ResultQuery | Kind::SearchSubmit | Kind::ResultLink(_)))
+            if matches!(requested, Some(Kind::Conditional(_) | Kind::Selection | Kind::ResultQuery | Kind::HomeQuery | Kind::SearchSubmit | Kind::ResultLink(_) | Kind::SearchVideo(_)))
                 || requested.and_then(Kind::playback).is_some() {
                 return None;
             }
@@ -130,20 +134,22 @@ impl Draft {
             Kind::Resume if raw["native_kind"] == "reveal" => Kind::Reveal,
             k => k,
         };
-        if raw.as_object()?.len() != 3 + usize::from(kind.position().is_some() || kind == Kind::ResultQuery)
+        if raw.as_object()?.len() != 3 + usize::from(kind.position().is_some() || matches!(kind,Kind::ResultQuery | Kind::HomeQuery))
             || raw["native_kind"].as_str()? != kind.name() {
             return None;
         }
         let field = raw["native_ref"].as_str()?.to_owned();
         let obs = parse_observation(raw["observation"].clone(), view)?;
-        if kind == Kind::ResultQuery {
-            if raw["confirmed_source"] != "results" || obs.image.is_some() || obs.withheld.is_some()
+        if matches!(kind,Kind::ResultQuery | Kind::HomeQuery) {
+            let required = if kind == Kind::HomeQuery { "home" } else { "results" };
+            if raw["confirmed_source"] != required || obs.image.is_some() || obs.withheld.is_some()
                 || !super::progress::Search::bound_query(&obs,&field) { return None; }
             return Some((obs,Some(Self {kind,field})));
         }
-        if let Kind::ResultLink(rank) = kind {
+        if let Some(rank) = kind.position() {
             if !(1..=5).contains(&rank) || raw["confirmed_position"].as_u64()? != rank as u64
                 || obs.image.is_some() || obs.withheld.is_some()
+                || matches!(kind,Kind::SearchVideo(_)) && !super::progress::private_position(&obs,rank)
                 || super::progress::scoped_row(&obs,rank)? != field { return None; }
             return Some((obs,Some(Self {kind,field})));
         }
@@ -190,9 +196,9 @@ impl Draft {
 
     pub(super) fn allows(&self, verb: &Verb) -> bool {
         match (self.kind, verb) {
-            (Kind::Pause | Kind::Resume | Kind::ResumeRevealed | Kind::SearchSubmit | Kind::ResultLink(_), Verb::Click { target }) => target == &self.field,
+            (Kind::Pause | Kind::Resume | Kind::ResumeRevealed | Kind::SearchSubmit | Kind::ResultLink(_) | Kind::SearchVideo(_), Verb::Click { target }) => target == &self.field,
             (Kind::Newline, Verb::PressKey { keys }) => keys == "return",
-            (Kind::Replace | Kind::Conditional(_) | Kind::ResultQuery, Verb::ReplaceField { target, value }) => {
+            (Kind::Replace | Kind::Conditional(_) | Kind::ResultQuery | Kind::HomeQuery, Verb::ReplaceField { target, value }) => {
                 target == &self.field && value == "v1"
             }
             (
@@ -229,7 +235,7 @@ impl Draft {
             return false;
         };
         fresh.view = original.view;
-        if matches!(self.kind,Kind::ResultQuery | Kind::SearchSubmit | Kind::ResultLink(_)) { fresh.scene = original.scene; }
+        if matches!(self.kind,Kind::ResultQuery | Kind::HomeQuery | Kind::SearchSubmit | Kind::ResultLink(_) | Kind::SearchVideo(_)) { fresh.scene = original.scene; }
         proof.kind == self.kind && proof.field == self.field && fresh == *original
     }
 
@@ -259,11 +265,21 @@ pub(super) struct Refreshed {
 
 impl Refreshed {
     pub(super) fn bind(draft: Draft, view: u64, literal: Option<&String>) -> Option<Self> {
-        let no_value = draft.kind.playback().is_some() || matches!(draft.kind,Kind::Newline | Kind::SearchSubmit | Kind::ResultLink(_));
+        let no_value = draft.kind.playback().is_some() || matches!(draft.kind,Kind::Newline | Kind::SearchSubmit | Kind::ResultLink(_) | Kind::SearchVideo(_));
         if !draft.kind.rechecks_native_state() || no_value != literal.is_none() {
             return None;
         }
         Some(Self { view, draft, literal: literal.cloned() })
+    }
+
+    /// Count the exact remaining native steps before changing a field.
+    /// A separate per-effect check remains necessary under the delivery lock.
+    pub(super) fn remaining(&self, video_submit: Option<u64>) -> u32 {
+        match self.draft.kind {
+            Kind::HomeQuery => 3,
+            Kind::SearchSubmit if video_submit == Some(self.view) => 2,
+            _ => 1,
+        }
     }
 
     pub(super) fn matches(&self, view: u64, verb: &Verb, value: Option<&str>) -> bool {

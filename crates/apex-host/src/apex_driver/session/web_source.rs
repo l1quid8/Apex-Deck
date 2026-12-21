@@ -17,6 +17,12 @@ impl WebSource {
         // outside a literal plus a state predicate must not be discarded
         // as a browser handoff's optional follow-up.
         let place = |word: &&str| matches!(*word, "from" | "on" | "in" | "with" | "inside" | "within");
+        // Don't navigate or launch first when the person requires an
+        // existing home page. Literal search data was masked above.
+        if words.contains(&"search") && words.iter().enumerate().any(|(i,word)|
+            *word == "home" && words[..i].iter().any(place)) {
+            return true;
+        }
         let state = words.iter().any(|w| matches!(*w,"blank" | "empty"));
         let location = words.iter().any(place)
             || words.first().is_some_and(|w| matches!(*w,"blank" | "empty" | "tab"))

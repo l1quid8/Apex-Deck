@@ -56,6 +56,8 @@ fn unique(obs: &Observation, matches: fn(&Element) -> bool) -> Option<&Element> 
 /// on the bound page, never permission to visit a different site.
 pub(super) struct SearchRequest {
     pub source: Option<super::super::session::WebSource>,
+    /// A search from a named root page is a single ordered transaction.
+    pub home_video: Option<usize>,
     pub site: Option<String>,
     pub tail: String,
 }
@@ -72,7 +74,7 @@ pub(super) fn search_request(goal: &Goal) -> Result<Option<SearchRequest>, ()> {
     let request = lower.strip_suffix('.').unwrap_or(&lower);
     if let Some((source,body)) = super::super::session::WebSource::split(request) {
         if !matches!(body, "change the search to v1" | "search for v1") { return Ok(None); }
-        return Ok(Some(SearchRequest { source:Some(source), site:None, tail:String::new() }));
+        return Ok(Some(SearchRequest { source:Some(source), home_video:None, site:None, tail:String::new() }));
     }
     let (site, body) = match request.strip_prefix("on ").and_then(|s| s.split_once(", ")) {
         Some((site, rest)) if rest.starts_with("search for v1") => (Some(site), rest),
@@ -97,12 +99,20 @@ pub(super) fn search_request(goal: &Goal) -> Result<Option<SearchRequest>, ()> {
             return if site.is_some() { Err(()) } else { Ok(None) };
         }
     }
+    let mut home_video = None;
     let site = site.map(|name| {
+        let name = if let Some(domain) = name.strip_suffix(" home") {
+            if !request.starts_with("on ") { return Err(()); }
+            let words = tail.split_whitespace().collect::<Vec<_>>();
+            let ["play","the",rank,"video"] = words.as_slice() else { return Err(()) };
+            home_video = Some(ordinal(rank).ok_or(())? + 1);
+            domain
+        } else { name };
         if name.contains(['/', '?', '#', ':', '@']) || name.ends_with('.') { return Err(()); }
         let url = super::super::navigation::address(name).ok_or(())?;
         url.domain().map(str::to_owned).ok_or(())
     }).transpose()?;
-    Ok(Some(SearchRequest { source:None, site, tail:tail.into() }))
+    Ok(Some(SearchRequest { source:None, home_video, site, tail:tail.into() }))
 }
 
 #[derive(PartialEq)]
@@ -248,6 +258,26 @@ pub(super) fn scoped_row(obs: &Observation, position: usize) -> Option<String> {
     let rows = ordered_rows(obs,index)?;
     let row = rows.get(index)?;
     (row.role == "AXLink").then(|| row.element_ref.clone())
+}
+
+/// The submitted search never needs to reveal page text. Only the first
+/// requested rows cross the helper boundary, in native order. Independent
+/// geometry and ref checks below still have to select the same link.
+pub(super) fn private_position(obs: &Observation, position: usize) -> bool {
+    if !(1..=5).contains(&position) || !obs.window_title.is_empty() || obs.elements.len() != 2 * position {
+        return false;
+    }
+    let mut refs = std::collections::HashSet::new();
+    obs.elements.chunks_exact(2).enumerate().all(|(i,pair)| {
+        let [link,heading] = pair else { return false };
+        let label = format!("Result {}",i+1);
+        link.role == "AXLink" && heading.role == "AXHeading" && link.label == label && heading.label == label
+            && link.actions == ["press"] && heading.actions.is_empty()
+            && pair.iter().all(|e| e.enabled && e.value.is_none()
+                && is_element_ref(&e.element_ref) && refs.insert(&e.element_ref))
+            && title_row(obs,link)
+    }) && ordered_rows(obs,position-1).is_some_and(|rows|
+        rows.iter().zip(obs.elements.chunks_exact(2)).all(|(row,pair)| row.element_ref == pair[0].element_ref))
 }
 
 fn ordinal(word: &str) -> Option<usize> {

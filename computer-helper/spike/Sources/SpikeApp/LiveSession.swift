@@ -99,7 +99,7 @@ protocol LiveBackend: AnyObject {
   func observationTiming(for view: UInt64) -> [String: Any]?
   /// Optional AX-only proposal followed by a native identity check and a
   /// fresh projection. Only the first read may fall back to ordinary vision.
-  func observeResult(view: UInt64, position: UInt64, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])?
+  func observeResult(view: UInt64, position: UInt64, submittedFrom: UInt64?, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])?
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])?
   var playerNeedsReveal: Bool { get }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool
@@ -152,7 +152,7 @@ extension LiveBackend {
   var captureContinuity: UInt64? { nil }
   var captureFrame: LiveCapture.ReadStamp? { nil }
   func takeMatchingTitle(id:String,view:UInt64) -> Bool { false }
-  func observeResult(view: UInt64, position: UInt64, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? { nil }
+  func observeResult(view: UInt64, position: UInt64, submittedFrom: UInt64?, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? { nil }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? { nil }
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
     try revalidate(view: view, ref: ref, exempt: exempt)
@@ -300,12 +300,12 @@ final class LiveSession: @unchecked Sendable {
     var resultPosition: UInt64? = nil
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "replace_empty", "replace_draft", "replace_with_search", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit", "result_link", "result_query"].contains(kind)
+      refreshed && ["insert", "replace", "replace_empty", "replace_draft", "replace_with_search", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit", "result_link", "result_query", "home_query", "search_video"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
       guard !moveOnly else { return false }
-      if kind == "pause" || kind == "resume" || kind == "resume_revealed" || kind == "search_submit" || kind == "result_link" {
+      if kind == "pause" || kind == "resume" || kind == "resume_revealed" || kind == "search_submit" || kind == "result_link" || kind == "search_video" {
         guard refreshed, text == nil, case .click(let target) = verb else { return false }
         return target == ref
       }
@@ -318,7 +318,7 @@ final class LiveSession: @unchecked Sendable {
           || CharacterSet.newlines.contains($0) }) else { return false }
       switch verb {
       case .replaceField(let target, "v1"):
-        if kind == "result_query" {
+        if kind == "result_query" || kind == "home_query" {
           return ref == target && text.utf16.count <= 120 && LiveText.clean(text).utf16.elementsEqual(text.utf16)
         }
         return ref == target && (kind == "replace"
@@ -337,6 +337,10 @@ final class LiveSession: @unchecked Sendable {
   private struct SearchEdit {
     let view, plan, intent: UInt64
     let frame: LiveCapture.ReadStamp
+    enum Next { case submit, homeSubmit, video }
+    var next: Next = .submit
+    var expires: TimeInterval? = nil
+    var valid: Bool { next != .video || expires.map { ProcessInfo.processInfo.systemUptime < $0 } == true }
   }
   private var pendingSearch: SearchEdit?
   private struct AddressStage {
@@ -573,15 +577,16 @@ final class LiveSession: @unchecked Sendable {
     let tab = LiveTabTitle(p["tab"])
     let item = LiveItemRequest(p["item"])
     let resultPosition = Self.uint(p["result_position"])
-    if nativeKind == "result_link" || p["result_position"] != nil {
-      guard nativeKind == "result_link", let rank = resultPosition, (1...5).contains(rank),
+    let video = nativeKind == "search_video"
+    if nativeKind == "result_link" || video || p["result_position"] != nil {
+      guard nativeKind == "result_link" || video, let rank = resultPosition, (1...5).contains(rank),
         detail == "ax", p.count == (from == nil ? 6 : 7) else { return .end }
     }
     if nativeKind == "item" || p["item"] != nil {
       guard item != nil, nativeKind == "item", detail == "ax", p.count == (from == nil ? 6 : 7)
       else { return .end }
     }
-    if nativeKind == "search_submit" || nativeKind == "result_query" {
+    if nativeKind == "search_submit" || nativeKind == "result_query" || nativeKind == "home_query" {
       guard detail == "ax", p.count == (from == nil ? 5 : 6) else { return .end }
     }
     if nativeKind == "tab" || p["tab"] != nil {
@@ -596,7 +601,7 @@ final class LiveSession: @unchecked Sendable {
       guard detail == "ax", p.count == (from == nil ? 5 : 6) else { return .end }
     }
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","replace_empty","replace_draft","replace_with_search","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit","result_link","result_query"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","replace_empty","replace_draft","replace_with_search","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit","result_link","result_query","home_query","search_video"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?
@@ -634,8 +639,9 @@ final class LiveSession: @unchecked Sendable {
     }
     let search = from == nil ? pendingSearch : previous?.searchEdit
     pendingSearch = nil
-    if nativeKind == "search_submit" {
-      guard let search, plan == search.plan, plan == watchingPlan, search.intent == fenceIntent,
+    if nativeKind == "search_submit" || video {
+      guard let search, (search.next == .video) == video, search.valid,
+        plan == search.plan, plan == watchingPlan, search.intent == fenceIntent,
         (from != nil || latestView == search.view), search.frame.sameStream(as:backend.captureFrame),
         search.frame.continuity == continuity, !fenceOpen, approvedAction == nil, !takeoverLatched
       else { lock.unlock(); return .fail("stale") }
@@ -716,13 +722,15 @@ final class LiveSession: @unchecked Sendable {
           addressStage:tab.address?.phase == .load ? address : nil,addressStream:stream)
       } else if let position = resultPosition {
         guard let plan, let continuity,
-          let (ref,read) = try backend.observeResult(view:view,position:position,from:from,exempt:exempt),
+          let kind = nativeKind, let (ref,read) = try backend.observeResult(view:view,position:position,
+            submittedFrom:video ? search?.view : nil,from:from,exempt:exempt),
           LiveProposal.isRef(ref), read["image"] is NSNull, read["withheld"] is NSNull,
           Self.uint(read["view"]) == view, from == nil || previous?.ref == ref,
           continuity == backend.captureContinuity else { return .fail("stale") }
-        projection = ["native_kind":"result_link","native_ref":ref,"observation":read,"confirmed_position":position]
-        edit = NativeView(view:view,plan:plan,kind:"result_link",ref:ref,refreshed:from != nil,
-          capture:frame.generation,continuity:continuity,document:nil,tab:nil,resultPosition:position)
+        projection = ["native_kind":kind,"native_ref":ref,"observation":read,"confirmed_position":position]
+        edit = NativeView(view:view,plan:plan,kind:kind,ref:ref,refreshed:from != nil,
+          capture:frame.generation,continuity:continuity,document:nil,tab:nil,searchEdit:video ? search : nil,
+          resultPosition:position)
       } else if let nativeKind, let plan,
         let (ref, read) = try backend.observeNative(view:view,
           kind:document?.focusedEditor == true ? "focused_cursor" : nativeKind,from:from,exempt:exempt) {
@@ -747,7 +755,7 @@ final class LiveSession: @unchecked Sendable {
       } else {
         // An ambiguous selection or player never grants pixel authority.
         guard from == nil, LiveFieldState(rawValue:nativeKind ?? "") == nil,
-          !["pause","resume","resume_revealed","selection","search_submit","result_query"].contains(nativeKind ?? ""), document == nil
+          !["pause","resume","resume_revealed","selection","search_submit","result_query","home_query"].contains(nativeKind ?? ""), document == nil
         else { return .fail("stale") }
         projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       }
@@ -758,6 +766,7 @@ final class LiveSession: @unchecked Sendable {
         result["confirmed_count"] = count
       }
       if edit?.kind == "result_query" { result["confirmed_source"] = LiveWebSource.results.rawValue }
+      if edit?.kind == "home_query" { result["confirmed_source"] = "home" }
       if let source = edit?.item?.source { result["confirmed_source"] = source.rawValue }
       if let phase = edit?.tab?.address?.phase { result["confirmed_phase"] = phase.rawValue }
       if let source = edit?.tab?.source {
@@ -989,7 +998,8 @@ final class LiveSession: @unchecked Sendable {
     if let edit = nativeView {
       guard !arm, into == nil, edit.plan == generation, watchingPlan == generation,
         edit.view == view, edit.refreshed,
-        edit.kind != "search_submit" || edit.searchEdit?.intent == binding.intentRevision,
+        (edit.kind != "search_submit" && edit.kind != "search_video") ||
+          (edit.searchEdit?.valid == true && edit.searchEdit?.intent == binding.intentRevision),
         edit.tab?.address?.phase != .load ||
           (staged?.valid == true && staged?.edit.intent == binding.intentRevision),
         edit.resumeIntent == nil || edit.resumeIntent == binding.intentRevision,
@@ -1065,7 +1075,9 @@ final class LiveSession: @unchecked Sendable {
       if native.tab?.address != nil, native.addressStream?.sameStream(as:backend.captureFrame) != true { return false }
       if native.tab?.address?.phase == .load, staged?.valid != true { return false }
       if native.kind == "newline", native.documentRead?.sameStream(as:backend.captureFrame) != true { return false }
-      if native.kind == "search_submit", native.searchEdit?.frame.sameStream(as:backend.captureFrame) != true { return false }
+      if native.kind == "search_submit" || native.kind == "search_video" {
+        guard let search = native.searchEdit, search.valid, search.frame.sameStream(as:backend.captureFrame) else { return false }
+      }
       return backend.captureContinuity == native.continuity
     }
     func holds(_ expected: Frame, _ live: Frame) -> Bool {
@@ -1123,7 +1135,7 @@ final class LiveSession: @unchecked Sendable {
       return (fenceOpen && generation == pg && !takeoverLatched && !stopping && !covered, latestFrame)
     }
     do {
-      if case .replace(let ref, _) = act, native?.kind == "result_query" {
+      if case .replace(let ref, _) = act, native?.kind == "result_query" || native?.kind == "home_query" {
         try backend.revalidateQuery(view:view,ref:ref,exempt:exempt) {
           let current = gate()
           guard current.open, holds(decisionFrame,current.frame) else { throw Refusal("stale") }
@@ -1135,7 +1147,7 @@ final class LiveSession: @unchecked Sendable {
           guard current.open, holds(decisionFrame,current.frame) else { throw Refusal("stale") }
         }
       }
-      else if case .click(let ref) = act, native?.kind == "result_link" {
+      else if case .click(let ref) = act, native?.kind == "result_link" || native?.kind == "search_video" {
         guard let position = native?.resultPosition else { return fail("refused","bad_proposal") }
         try backend.revalidateResult(view:view,ref:ref,position:position,exempt:exempt)
       }
@@ -1223,12 +1235,19 @@ final class LiveSession: @unchecked Sendable {
           }
           return receipt(id,view,"verified",1,"address_loaded")
         }
-        if case .replace = act, !arm, native == nil || native?.kind == "result_query" {
+        var next: SearchEdit.Next?
+        if case .replace = act, !arm, native == nil || native?.kind == "result_query" || native?.kind == "home_query" {
+          next = native?.kind == "home_query" ? .homeSubmit : .submit
+        } else if case .click = act, native?.kind == "search_submit", native?.searchEdit?.next == .homeSubmit {
+          next = .video
+        }
+        if let next {
           lock.lock()
           if !stopping, !takeoverLatched, fenceOpen, generation == pg, watchingPlan == pg,
             latestView == view, fenceIntent == binding.intentRevision, latestFrame.generation == decisionFrame.generation,
             let frame = backend.captureFrame {
-            pendingSearch = SearchEdit(view:view,plan:pg,intent:binding.intentRevision,frame:frame)
+            pendingSearch = SearchEdit(view:view,plan:pg,intent:binding.intentRevision,frame:frame,next:next,
+              expires:next == .video ? ProcessInfo.processInfo.systemUptime + 30 : nil)
           }
           lock.unlock()
         }
@@ -1238,7 +1257,7 @@ final class LiveSession: @unchecked Sendable {
           if generation == pg, !takeoverLatched, !stopping { armedReturn = pg }
           lock.unlock()
         }
-        return receipt(id, view, "verified", 1, native?.kind == "result_link" ? "playback_advanced" : "changed")
+        return receipt(id, view, "verified", 1, native?.resultPosition != nil ? "playback_advanced" : "changed")
       case .some(false): return receipt(id, view, "no_visible_change", 1, "no_visible_change")
       case .none:
         if case .click = act, backend.takeMatchingTitle(id:id,view:view), gate().open {
