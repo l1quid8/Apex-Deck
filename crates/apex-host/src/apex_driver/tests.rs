@@ -1570,6 +1570,8 @@ mod live {
     async fn local_list_item_needs_two_matching_reads_and_one_verified_effect() {
         for (request, action, name) in [
             ("Select Field Trip.pdf.", "select", "Field Trip.pdf"),
+            ("Open the folder named Running Pause.", "open_folder", "Running Pause"),
+            ("Select the file named Pause Video.txt.", "select", "Pause Video.txt"),
             ("Open the folder named Maps.", "open_folder", "Maps"),
             ("Open the folder named “Notes.txt”.", "open_folder", "Notes.txt"),
             ("Open Summit.txt in TextEdit.", "open_document", "Summit.txt"),
@@ -3059,6 +3061,94 @@ mod live {
     }
 
     #[tokio::test]
+    async fn stateful_playback_requires_the_native_player_and_matching_motion() {
+        for (request, kind) in [
+            ("With the player playing, pause it.", "pause"),
+            ("From paused playback, resume playback.", "resume"),
+            ("While the player is paused, resume it.", "resume"),
+            ("With playback running, pause playback", "pause"),
+        ] {
+            for mode in ["missing", "ok", "other_app", "changed", "wrong_action", "unverified"] {
+                let reply: Arc<Reply> = Arc::new(move |m,p| {
+                    let mut a = default_reply(m,p)?;
+                    if m == "driver/target" && mode != "other_app" { a["bundle_id"] = json!("com.apple.Safari"); }
+                    if m == "driver/observe" {
+                        let changed = p["view"] == 3 || (p["view"] == 2 && mode == "changed");
+                        a["elements"].as_array_mut()?.truncate(1);
+                        a["elements"][0]["label"] = json!(if (kind == "pause") != changed { "Pause (b)" } else { "Play (b)" });
+                        if p["view"] != 3 && mode != "missing" && p["native_action"] == kind {
+                            return Some(json!({"observation":a,"native_kind":kind,"native_ref":"e1"}));
+                        }
+                    }
+                    if m == "driver/act" && mode == "unverified" { a["status"] = json!("not_checked"); }
+                    Some(a)
+                });
+                let d = decider(move |n,r| Ok(if n > 1 { finish(view_of(r)) }
+                    else if mode == "wrong_action" { press_key(view_of(r),"space") } else { click(view_of(r),"e1") }),false);
+                let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+                r.autopilot.store(true,Ordering::SeqCst);
+                goal(&mut r.app,request).await;
+                let done = r.app.goal_over().await;
+                assert_eq!(d.calls.load(Ordering::SeqCst),usize::from(!matches!(mode,"missing"|"other_app")),"{request} {mode}");
+                assert_eq!(r.count("driver/act"),usize::from(matches!(mode,"ok"|"unverified")),"{request} {mode}");
+                assert_eq!(last_text(&done).contains("button now says"),mode=="ok","{request} {mode}");
+                if mode == "ok" {
+                    let log = r.log.lock().unwrap();
+                    let reads: Vec<_> = log.iter().filter(|(m,_)|m=="driver/observe").collect();
+                    assert_eq!(reads.len(),3);
+                    assert_eq!(reads[0].1["native_action"],kind);
+                    assert_eq!(reads[1].1["native_from"],1);
+                    assert_eq!(reads[1].1["detail"],"ax");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stateful_playback_rejects_unprovable_media_and_reordered_conditions() {
+        for request in [
+            "If the video is playing, resume it", "Resume it while the video is playing",
+            "With the video paused, click “Play”", "With the video paused, click “Pause”",
+            "Tap “Play” if playback is paused", "Press “Play” while the player is running",
+            "Please, with a video playing, resume it", "Pause playback if it is paused",
+            "With the player paused, resume the video", "With audio playing, pause the audio",
+            "With a video playing, pause it.", "From a paused video, resume playback.",
+            "With the player playing, pause the player and open a new tab",
+            "When paused, resume playback", "While the other player is paused, resume it",
+        ] {
+            let d = decider(|_,r|Ok(finish(view_of(r))),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,playback_reply("ok",true),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{request}");
+            assert_eq!(r.count("driver/act"),0,"{request}");
+            assert_eq!(r.count("driver/observe"),0,"{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stateful_playback_refuses_conflicting_or_extra_steps_before_the_model() {
+        for request in [
+            "With playback paused, pause it", "With a video playing, resume playback",
+            "With a paused video, resume the audio", "With the audio playing, pause the other one",
+            "With a video playing, do not pause it", "With playback paused, resume it and submit",
+            "From a paused video, resume “elsewhere”", "With “a video” playing, pause it",
+            "With a video playing in another tab, pause it", "With playback running, pause it, then play",
+            "With a video playing pause it", "With the video playing, pause it twice",
+        ] {
+            let d = decider(|_,r|Ok(finish(view_of(r))),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,playback_reply("ok",true),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{request}");
+            assert_eq!(r.count("driver/act"),0,"{request}");
+            assert_eq!(r.count("driver/observe"),0,"{request}");
+        }
+    }
+
+    #[tokio::test]
     async fn native_playback_rechecks_the_button_without_pixels_or_coordinate_authority() {
         for (mode,pause) in ["ok","label","missing","extra","moved","wrong","browser","stream","generic","uncertain"]
             .into_iter().flat_map(|mode| [true,false].map(|pause| (mode,pause))) {
@@ -3094,7 +3184,11 @@ mod live {
             r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
                 "params":{"session":r.app.session,"generation":1,"revision":1}}));
             sleep(Duration::from_millis(50)).await;
-            goal(&mut r.app,if pause { "Pause the video." } else { "Resume playback." }).await;
+            // Bare requests historically accept trailing punctuation and
+            // keep their own separate non-browser behavior.
+            let goal_text = if mode == "wrong" { if pause { "Pause playback.." } else { "Resume playback.." } }
+                else if pause { "Pause the video." } else { "Resume playback." };
+            goal(&mut r.app,goal_text).await;
             if !matches!(mode,"browser"|"generic") {
                 timeout(Duration::from_secs(2),async {
                     while d.calls.load(Ordering::SeqCst)==0 { sleep(Duration::from_millis(10)).await; }

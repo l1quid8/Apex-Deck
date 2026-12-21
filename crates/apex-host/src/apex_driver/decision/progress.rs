@@ -380,19 +380,13 @@ fn draft_parts(request: &str) -> Option<(&str, &str)> {
     None
 }
 
-pub(super) fn playback_request(text: &str) -> Option<bool> {
-    match text.trim().trim_end_matches('.').to_ascii_lowercase().as_str() {
-        "pause playback" | "pause the video" | "pause this video" | "pause the audio" => Some(true),
-        "resume playback" | "resume the video" | "resume this video" | "resume the audio" => Some(false),
-        _ => None,
-    }
-}
-
 impl Selection {
-    pub(super) fn resolve(text: &str, handles: &std::collections::HashMap<String, String>, obs: &Observation, browser: bool) -> Result<Option<Self>, &'static str> {
+    pub(super) fn resolve(text: &str, handles: &std::collections::HashMap<String, String>, obs: &Observation, browser: bool,
+        playback: Option<super::playback::Transition>) -> Result<Option<Self>, &'static str> {
         let request = text.trim().trim_end_matches('.').to_ascii_lowercase();
         if handles.is_empty() {
-            if let Some(pause) = playback_request(&request) {
+            if let Some(transition) = playback {
+                let pause = transition.pause();
                 let button = player_button(obs, pause).ok_or("I couldn't identify a single playback control")?;
                 return Ok(Some(Self::Playback { target: button.element_ref.clone(), pause }));
             }

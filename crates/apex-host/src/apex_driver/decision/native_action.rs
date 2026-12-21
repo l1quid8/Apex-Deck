@@ -44,11 +44,6 @@ impl Kind {
     }
 
     pub(super) fn for_goal(goal: &Goal) -> Option<Self> {
-        if goal.handles.is_empty() && goal.field.is_none() && goal.then.is_none() {
-            if let Some(pause) = super::progress::playback_request(&goal.text) {
-                return Some(if pause { Self::Pause } else { Self::Resume });
-            }
-        }
         // A synonym for Send can also parse to Return. Only a standalone
         // instruction that explicitly names the key is a document edit.
         if goal.handles.is_empty()

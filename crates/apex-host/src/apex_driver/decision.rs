@@ -4,6 +4,7 @@
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
 mod direct;
 mod native_action;
+mod playback;
 mod progress;
 
 use super::activity::{code, Activity};
@@ -1376,6 +1377,13 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 _ => return run.end(gen,"steer","document_unclear","Give me one exact action"),
             }
         }
+        let player = match goal.as_ref().map(playback::Playback::parse).transpose() {
+            Ok(value) => value.flatten(),
+            Err(playback::Refusal::Medium) => return run.end(gen, "steer", "player_medium_unknown",
+                "I couldn't verify that type of media, so I left playback alone"),
+            Err(playback::Refusal::Unclear) => return run.end(gen, "steer", "playback_unclear",
+                "Ask for one playback change that matches the current player"),
+        };
         let scrolling = goal.as_ref().is_some_and(progress::latest_message);
         let replaces_selection = goal.as_ref().is_some_and(Goal::selection_only);
         let cursor_only = replaces_selection || goal.as_ref().is_some_and(Goal::cursor_only);
@@ -1385,10 +1393,18 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             && run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
         let native_request = if submit_read { Some(native_action::Kind::SearchSubmit) } else {
             goal.as_ref().filter(|_| !acted && local_goal.is_none())
-            .and_then(native_action::Kind::for_goal)
+            .and_then(|goal| match player.map(|p| p.transition) {
+                Some(playback::Transition::PausePlaying) => Some(native_action::Kind::Pause),
+                Some(playback::Transition::ResumePaused) => Some(native_action::Kind::Resume),
+                None => native_action::Kind::for_goal(goal),
+            })
             .filter(|kind| kind.playback().is_none()
                 || run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle))
         };
+        let needs_player = player.is_some_and(|p| p.needs_state) && confirmation.is_none();
+        if needs_player && !matches!(native_request, Some(native_action::Kind::Pause | native_action::Kind::Resume)) {
+            return run.end(gen, "steer", "player_missing", "I couldn't check the state of the player in this window");
+        }
         let search_request = match goal.as_ref().map(progress::search_request).transpose() {
             Ok(request) => request.flatten(),
             Err(()) => return run.end(gen,"steer","search_site_unclear","I couldn't verify the search location"),
@@ -1466,7 +1482,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if replaces_selection && native_request != Some(native_action::Kind::Selection) {
             return run.end(gen, "steer", "selection_missing", "I couldn't confirm one selection to replace");
         }
-        let mut allow_image = vision && !replaces_selection && !submit_read;
+        let mut allow_image = vision && !replaces_selection && !submit_read && !needs_player;
         let observe_started = std::time::Instant::now();
         let mut observed = run.rpc.observe_for_action(view, allow_image, gen,
             native_request.map(native_action::Kind::name), !submit_read).await;
@@ -1489,6 +1505,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
         if replaces_selection && draft.is_none() {
             return run.end(gen, "steer", "selection_missing", "Select text in a local document first");
+        }
+        if needs_player && draft.is_none() {
+            return run.end(gen, "steer", "player_missing", "I couldn't confirm the player was in the requested state");
         }
         if edited_search.is_some() && (!submit_read ||
             !matches!(draft.as_ref().map(|d| d.kind), Some(native_action::Kind::SearchSubmit))) {
@@ -1581,7 +1600,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 Err(()) => return run.end(gen, "steer", "results_unclear", "I couldn't confirm the order of the results"),
             }
         } else if field.is_some() || then.is_some() { None } else {
-            match progress::Selection::resolve(&goal_text, &handles, &observation, browser) {
+            match progress::Selection::resolve(&goal_text, &handles, &observation, browser, player.map(|p| p.transition)) {
                 Ok(step) => step,
                 Err(why) => return run.end(gen, "steer", "selection_missing", why),
             }
