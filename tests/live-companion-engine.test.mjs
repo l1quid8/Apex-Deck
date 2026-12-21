@@ -457,3 +457,24 @@ test('component separates bottom-origin mover from center-origin rotor, uses lin
   assert.match(css, /\.lc-mover\s*\{[^}]*width:\s*var\(--lc-art\);\s*height:\s*var\(--lc-art\)/);
   assert.match(css, /\.lc-phrase\s*\{[^}]*font-size:\s*1em/);
 });
+
+test('live steps bias the thread batch, with no repeats or raw activity reflected', () => {
+  const d = director();
+  const phrases = ['Hunting pixels…', 'Tracing toolbar edges…', 'Negotiating margins…'];
+  assert.equal(d.nextPhrase(phrases, 'Toolbar styles'), phrases[1]);
+  const seen = [phrases[1]];
+  for (let i = 1; i < 100; i++) {
+    const line = d.nextPhrase(phrases, 'Toolbar styles');
+    assert.ok(!seen.slice(-PHRASE_MEMORY).includes(line));
+    assert.ok(phrases.includes(line) || COMPANION_PHRASES.includes(line));
+    seen.push(line);
+  }
+  assert.deepEqual(new Set(seen.slice(0, 3)), new Set(phrases));
+  const full = Array.from({length: 10}, (_, i) => 'Phrase ' + i);
+  for (let i = 0; i < 100; i++) assert.ok(full.includes(d.nextPhrase(full)));
+  for (const batch of [undefined, full]) {
+    const live = d.nextPhrase(batch, 'Running npm test /untrusted-path');
+    assert.match(live, /edge cases|tests|cracks/);
+    assert.doesNotMatch(live, /untrusted/);
+  }
+});

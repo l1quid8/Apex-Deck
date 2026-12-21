@@ -66,7 +66,7 @@ import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from ".
 import { nameForModel, uniqueName } from "./quickAdd";
 import { agentLabel, copiesUnderOriginals, copyOriginalId } from "./copyNames";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
-import { Fragment, type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { ComposerMenu, type ComposerMenuHandle } from "./ComposerTools";
 import { appendToolToken, findTrigger, insertAt } from "./composerMenu";
@@ -120,7 +120,7 @@ import { ChangedFilesStrip } from "./ChangedFilesStrip";
 import { GitChangesMenu, type GitMenuRequest } from "./GitChangesMenu";
 import { MAX_STEPS_SHOWN, SavedSteps, WorkSteps, InterruptedSteps } from "./WorkSteps.tsx";
 import { LiveActivityCompanion } from "./LiveActivityCompanion.tsx";
-import { ThinkingGlyph } from "./ThinkingGlyph.tsx";
+import { ParticleActivity } from "./ParticleActivity.tsx";
 import { DEFAULT_THINKING_INDICATOR, type ThinkingIndicator } from "./thinkingMotion";
 import { companionModeFor, companionStatusFor } from "./liveCompanionState.ts";
 import { applyStepEvent, createStepsIndexLoader, currentActivityLabel, dropStepsFrom, emptyTurnSteps, hasLiveActivityWindow, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
@@ -278,6 +278,7 @@ interface Props {
   landingTexture?: LandingTextureSettings;
   /** The shape and color of the busy indicator (Settings › Appearance). */
   thinkingIndicator?: ThinkingIndicator;
+  workingPhrases?: readonly string[];
   /** "Always" in the steer prompt turns the setting off everywhere. */
   onConfirmSteer?: (confirm: boolean) => void;
   details?: DetailsHost;
@@ -641,10 +642,17 @@ function AgentTile({ name, seed, color, picked, onToggle }: { name: string; seed
     </button>
   );
 }
+// Keep the relative weekday current across midnight without formatting every
+// message again for each stream update, disclosure or elapsed-time tick.
+const MessageStamp = memo(function MessageStamp({ at, today }: { at: number; today: number }) {
+  const date = new Date(at);
+  return <time className="message-time" dateTime={date.toISOString()} title={date.toLocaleString()}>{messageTime(at, today)}</time>;
+});
+
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
-export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
+export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -1171,8 +1179,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   // a replay; say so in the console instead of losing it without a trace.
   const messageNumbers = useRef(messageDedup(logMessageCollision(`chat ${pane.id}`))).current;
 
-  const notify = (message: string, tone: Notice["tone"] = "info", action?: NoticeAction, source?: Notice["source"]) =>
-    setEntries((list) => [...list, { kind: "notice", notice: { key: noticeKey.current++, text: message, tone, ...(source ? { source } : {}), ...(action ? { action } : {}) } }]);
+  const notify = useCallback((message: string, tone: Notice["tone"] = "info", action?: NoticeAction, source?: Notice["source"]) =>
+    setEntries((list) => [...list, { kind: "notice", notice: { key: noticeKey.current++, text: message, tone, ...(source ? { source } : {}), ...(action ? { action } : {}) } }]), []);
 
   useEffect(() => {
     if (profileMode) return;
@@ -1597,12 +1605,12 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   }, [running, quickSettings]);
 
   /** Open a file, folder or web address a message links to. A local server opens in the Browser tab. */
-  const openTarget = (target: string, reveal = false) => {
+  const openTarget = useCallback((target: string, reveal = false) => {
     if (talkOnly && !/^https?:\/\//i.test(target)) return;
     const address = /^https?:\/\//i.test(target) ? normalizeAddress(target) : null;
     if (address && isLocalHost(new URL(address).hostname) && preview.current) return preview.current(address, false);
     backend.openTarget(target, cwd || null, reveal).catch((error) => notify(`Could not open ${target}: ${String(error)}`, "error"));
-  };
+  }, [backend, cwd, talkOnly, notify]);
 
   // Paths named in code spans, asked about once per folder; a file written
   // later is picked up when the thread is opened again.
@@ -2207,6 +2215,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     </div>;
   };
   /** Directional disclosure for message actions; the row wraps in a narrow pane. */
+  const today = new Date().setHours(0, 0, 0, 0);
   const messageActions = (message: Message) => {
     const quote = () => { if (!showComposer()) return; const next = quoteFor(message, (id) => agentName(id)); setReplies((list) => list.some((q) => q.id === next.id && q.name === next.name && q.text === next.text) ? list : [...list, next]); input.current?.focus(); };
     const copy = () => void copyMessage(message);
@@ -2231,7 +2240,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       </svg>
     </button>;
     const stamp = message.at === undefined ? null
-      : <time className="message-time" dateTime={new Date(message.at).toISOString()} title={new Date(message.at).toLocaleString()}>{messageTime(message.at)}</time>;
+      : <MessageStamp at={message.at} today={today} />;
     const held = expanded || goingBack?.message.seq === message.seq;
     const primary = [
       <button key="quote" type="button" className="msg-action quote" title="Quote" onClick={quote}
@@ -4425,19 +4434,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 ))}
                 {answered[id] && <div className="qform-answered">You answered: {answered[id]}</div>}
                 <div className={`working-line ${asks[id]?.length ? "asking" : quiet ? "quiet" : ""}${showingLiveActivity ? " working-line-compact" : ""}${companion ? " working-line-companion" : ""}`} role={companion === "full" ? undefined : "status"}>
-                  {companion ? (
+                  {companion === "full" && thinkingIndicator ? (
+                    <ParticleActivity runKey={`${pane.id}:${id}:${turn?.startedAt}`} prefs={thinkingIndicator} status={companionStatus} phrases={workingPhrases} activity={liveActivity} />
+                  ) : companion ? (
                     <LiveActivityCompanion mode={companion} status={companionStatus} />
                   ) : !showingLiveActivity ? (
                     <>
-                      {thinkingIndicator ? (
-                        <ThinkingGlyph runKey={`${pane.id}:${id}:${turn?.startedAt ?? 0}`} prefs={thinkingIndicator} />
-                      ) : (
-                        <span className="working-dots" aria-hidden="true">
-                          <i />
-                          <i />
-                          <i />
-                        </span>
-                      )}
+                      <span className="working-dots" aria-hidden="true"><i /><i /><i /></span>
                       <span className="working-status">{companionStatus}</span>
                     </>
                   ) : null}

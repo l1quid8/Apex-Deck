@@ -5,9 +5,11 @@ import { elapsed } from '../composerStatus';
 import type { PersonalLane, PersonalAssistantRecord } from '../personalAssistant';
 import { PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWorkingTurn';
 import { phoneCompanionMode } from './phoneCompanion';
-export function AssistantWorkingTurn({ lane, event, steps, queued, busy, onStop }: {
+import type { ThinkingIndicator } from '../thinkingMotion';
+export function AssistantWorkingTurn({ lane, event, steps, queued, busy, thinkingIndicator, onStop }: {
   lane: PersonalLane; event: NonNullable<PersonalAssistantRecord['events']>[number];
   steps: readonly string[];
+  thinkingIndicator: ThinkingIndicator;
   queued: number; busy: boolean; onStop?: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -24,6 +26,7 @@ export function AssistantWorkingTurn({ lane, event, steps, queued, busy, onStop 
   const doing = lane.offline ? 'Waiting for connection' : active ? `${lane.name} is working…` : `${lane.name} is waiting…`;
   return <PhoneWorkingTurn name={lane.name} doing={doing} open={open} progressId={progressId}
     stepCount={active ? steps.length : 0} onToggle={() => setOpen(!open)} asking={!active} onStop={onStop} stopDisabled={busy || lane.offline}
+    thinkingIndicator={thinkingIndicator} activity={steps.at(-1)} runKey={`assistant:${ref.hostId}:${ref.assistantId}:${event.id}`}
     companion={phoneCompanionMode({ asking: !active, planning: false, phase: active ? 'tool' : 'thinking', offline: lane.offline })}
     time={!lane.offline && event.receivedAt !== undefined ? elapsed(Math.max(0, now - event.receivedAt)) : undefined}
     header={<div className="ph-by" style={{ '--agent-color': look.color } as CSSProperties}><Avatar seed={look.seed} color={look.color} size="sm" working={active} /><span>{lane.name}</span></div>}>

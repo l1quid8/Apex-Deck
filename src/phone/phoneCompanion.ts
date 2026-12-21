@@ -7,15 +7,17 @@ export interface PhoneCompanionInput {
   /** Plan mode is on for this thread. */
   planning: boolean;
   phase: "thinking" | "tool" | "writing";
-  /** The assistant lane is offline, so there is no live turn to animate. */
+  /** The connection is offline, so there is no live turn to animate. */
   offline?: boolean;
+  /** A named step is only visible on this line. */
+  toolOutsideWindow?: boolean;
 }
 
 /**
  * Which live activity companion mode the phone working line shows.
  *
- * Waiting for an answer holds still, writing and planning keep the quiet
- * relaxed moves, and thinking or running tools gets the full bouncy companion.
+ * Full mode allows rotating phrases. Keep the real label when waiting,
+ * writing, planning or showing a step that is not visible elsewhere.
  * Offline turns return null so the working line keeps its three-dot fallback.
  */
 export function phoneCompanionMode(input: PhoneCompanionInput): CompanionMode | null {
@@ -27,6 +29,6 @@ export function phoneCompanionMode(input: PhoneCompanionInput): CompanionMode | 
     curating: false,
     planning: input.planning,
     writing: input.phase === "writing",
-    toolOutsideWindow: false,
+    toolOutsideWindow: Boolean(input.toolOutsideWindow),
   });
 }

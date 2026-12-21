@@ -1,5 +1,5 @@
 import { parseServerRequests } from "./serverRequests";
-import { useEffect, useState, type ReactNode } from "react";
+import { memo, useEffect, useState, type ReactNode } from "react";
 import { copyText } from "./copyText";
 
 interface Props {
@@ -31,7 +31,7 @@ interface Menu {
  * address opens it in the browser. Right-clicking offers to open the file
  * in its own app or copy its path. Everything else is shown exactly as written.
  */
-export function RichText({ text, onOpen }: Props) {
+export const RichText = memo(function RichText({ text, onOpen }: Props) {
   const [menu, setMenu] = useState<Menu | null>(null);
 
   // Any click, scroll or Escape elsewhere puts the menu away.
@@ -119,4 +119,4 @@ export function RichText({ text, onOpen }: Props) {
       )}
     </>
   );
-}
+});

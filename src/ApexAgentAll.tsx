@@ -1,4 +1,6 @@
 import { AlfredAvatarMenu, AlfredBrowserDialog, type AlfredAvatarActions } from './phone/AlfredAvatarMenu';
+import { ParticleActivity } from './ParticleActivity';
+import { DEFAULT_THINKING_INDICATOR, type ThinkingIndicator } from './thinkingMotion';
 import { AssistantWorkingTurn } from './phone/AssistantWorkingTurn';
 import { MAX_STEPS } from './phoneWorking';
 import { ArrowLeft, ArrowUp, Bell, Clock, Coins, CompactMenu, PhoneHandset, Plan } from './phone/icons';
@@ -114,7 +116,7 @@ function AlfredSingleStep({ load, offline }: { load: () => Promise<ReplySteps | 
 }
 
 /** One conversation across every watched project. Replies go to the project they name, or the last one discussed. */
-export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onAdminTarget, delegatedTasks=[], phoneTasks }: {
+export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp, onClose, onHide, onCustomize, clearedAt = 0, onClear, fullScreen = false, onFullScreen, offlineWorkspaceIds = [], onOpenEvidence, onOverview, overviewEntries = [], tasks, taskNodes, filterWorkspaceId = null, onClearFilter, taskContext = null, onClearTaskContext, personal = null, personalLaneId = 'personal', onNavigatePanel, embedded = false, phone = false, phoneTab = false, phoneCovered = false, phoneVoiceBusy = false, assistantAvatar, alfredAvatarActions, subscribeToAssistantSteps, phoneAssistantBackend, draftKey, onReact, saveAttachment, pickAttachmentFolder, pickFolderUnavailableReason, serversByLane = {}, serverStatusByLane = {}, onCommand, landingTexture, thinkingIndicator = DEFAULT_THINKING_INDICATOR, focusTask = null, onFocusHandled, voiceBackend, voiceSettings, onVoiceSettings, voiceHeader, phoneCall, onOpenBrowser, onVoiceFocus, onOpenProjectTask, onOpenQuestion, onAdminTarget, delegatedTasks=[], phoneTasks }: {
   /** The phone's one Tasks list across every assistant: ☰ → Tasks opens it and shows its count. */
   phoneTasks?: { count: number; onOpen: () => void };
   /** The personal assistant on its durable host, shown as one more lane in this conversation. */
@@ -165,6 +167,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   onCommand?: (command: Command, laneId: string) => void | Promise<void>;
   /** The glyph rain a new teammate's empty chat shows, as new threads do. */
   landingTexture?: LandingTextureSettings;
+  thinkingIndicator?: ThinkingIndicator;
   /** A task Work asked to open; handled once per nonce. */
   focusTask?: { key: string; nonce: number; origin?:'chat'|'work' } | null;
   onFocusHandled?: () => void;
@@ -1231,11 +1234,16 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
         <article className="apex-agent-message-row assistant" key="typing-indicator">
           <div className="assistant-chat-message assistant apex-agent-personal">
             <small className="apex-agent-message-meta">{assistantAvatar}{personal!.name}</small>
-            <div className="dot-typing" role="status" aria-label="Thinking"><i></i><i></i><i></i></div>
+            {pendingReply.state === 'processing' && !personal?.offline ? (
+              <ParticleActivity runKey={`assistant:${personalLaneId}:${pendingReply.id}`} prefs={thinkingIndicator} status="Thinking"
+                activity={activeDesktopWork?.eventId === pendingReply.id ? activeDesktopWork.label : null} />
+            ) : (
+              <div className="dot-typing" role="status" aria-label={personal?.offline ? 'Waiting for connection' : 'Queued'}><i></i><i></i><i></i></div>
+            )}
           </div>
         </article>
       )}
-      {phone && pendingReply && personal && <AssistantWorkingTurn key={pendingReply.id} lane={personal} event={pendingReply} steps={pendingSteps ?? []} queued={pendingReplies.length - 1} busy={busy} onStop={personal.cancelReply ? () => void run(() => personal.cancelReply!(pendingReply.id)) : undefined} />}
+      {phone && pendingReply && personal && <AssistantWorkingTurn thinkingIndicator={thinkingIndicator} key={pendingReply.id} lane={personal} event={pendingReply} steps={pendingSteps ?? []} queued={pendingReplies.length - 1} busy={busy} onStop={personal.cancelReply ? () => void run(() => personal.cancelReply!(pendingReply.id)) : undefined} />}
       {!filterWorkspaceId && personal?.problem && <article className="assistant-chat-message assistant"><small>{personal.name} · {personal.hostName}</small><p>{personal.problem}</p></article>}
       {!filterWorkspaceId && personal?.setUp && !monitors.length && <div className="apex-agent-intro"><strong>Your assistant can live on {personal.hostName}.</strong><p>It keeps one conversation that stays there when {LOCAL_HOST_REFERENCE} is closed. Choose “Set up assistant on {personal.hostName}” from ⋯.</p></div>}
       {!monitors.length && !assistant && !personal?.setUp && <div className="apex-agent-intro"><strong>Hi, I’m {conversationName}.</strong><p>I keep up with all your projects in one conversation. Pick a project to watch from ⋯ and tell me what to keep on track.</p></div>}

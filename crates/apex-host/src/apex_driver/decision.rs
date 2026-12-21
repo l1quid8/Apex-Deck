@@ -22,6 +22,8 @@ use super::screenshots;
 const MAX_STEPS: usize = 12;
 /// Autopilot acts without a per-action OK, so a real task needs more room.
 const MAX_STEPS_AUTOPILOT: usize = 60;
+/// Answers discarded because the window repainted under them, before one is used anyway.
+const MAX_STALE_FRAMES: usize = 3;
 
 // The shared types, the adapter and the capability store are the real ones.
 pub(super) use apex_adapters::live_decision::{
@@ -1203,6 +1205,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         core.fold_sent();
     }
+    // Answers thrown away because the window moved while the model was thinking. Bounded, so a
+    // constantly repainting window still gets to act.
+    let mut stale_frames = 0;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
@@ -1310,14 +1315,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
 
-        let view = {
+        let (view, frame_before) = {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen {
                 return None;
             }
             let view = core.next_view;
             core.next_view += 1;
-            view
+            (view, (core.frame_generation, core.frame_revision))
         };
         // Only a model that passed the click-by-pixel test at qualification is sent a screenshot.
         let mut allow_image = vision;
@@ -1484,20 +1489,77 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 _ if scrolling => format!("{goal_text}. If the newest message is visible, finish. Otherwise scroll down 5 steps using the ref of the active conversation's scrollable list. Never use coordinates. If you cannot identify that list, ask. Omit notes."),
                 _ => progress::draft_goal(goal_text, direct_target.map(String::as_str).filter(|_| then.is_none()), cursor_only),
             };
-            let decided = run.deps.decider.decide(
-                &config,
-                DecisionRequest {
-                    goal: planner_goal,
-                    intent_revision: rev,
-                    last_receipt: last_receipt.clone(),
-                    observation: observation.clone(),
-                    allow_image,
-                },
-                cancel.clone(),
-            ).await;
+            // The model is raced against the window: a material repaint while it thinks drops the
+            // request there and then, rather than waiting out an answer that describes a picture
+            // no longer on screen. That answer is never used, so nothing stale can act. Bounded;
+            // once the budget is spent and the window moves again, ask instead of acting on a
+            // picture already known to be out of date.
+            let decided = {
+                let watching = run.deps.decider.decide(
+                    &config,
+                    DecisionRequest {
+                        goal: planner_goal,
+                        intent_revision: rev,
+                        last_receipt: last_receipt.clone(),
+                        observation: observation.clone(),
+                        allow_image,
+                    },
+                    cancel.clone(),
+                );
+                let repainted = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let now = {
+                            let core = run.core.lock().unwrap();
+                            (core.frame_generation, core.frame_revision)
+                        };
+                        if now != frame_before {
+                            return now;
+                        }
+                    }
+                };
+                let answer = tokio::select! {
+                    answer = watching => Some(answer),
+                    now = repainted => {
+                        run.deps.activity.log("frame_stale", json!({"step":step,
+                            "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true}));
+                        None
+                    }
+                };
+                // The watcher only looks every 30 ms, so an answer landing in that gap would
+                // otherwise be used although the window already moved. Read the counter again the
+                // instant the answer is in hand: whatever changed before this read is still a
+                // stale picture (review of 2f4756d9).
+                match answer {
+                    Some(answer) => {
+                        let now = {
+                            let core = run.core.lock().unwrap();
+                            (core.frame_generation, core.frame_revision)
+                        };
+                        if now != frame_before {
+                            run.deps.activity.log("frame_stale", json!({"step":step,
+                                "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true,
+                                "on_arrival":true}));
+                            None
+                        } else {
+                            Some(answer)
+                        }
+                    }
+                    None => None,
+                }
+            };
             run.alive(gen)?;
-        run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
-            "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
+            let Some(decided) = decided else {
+                if stale_frames < MAX_STALE_FRAMES {
+                    stale_frames += 1;
+                    continue;
+                }
+                return run.end(gen, "steer", "frame_stale",
+                    "The window kept changing while I was thinking, so I didn't act. Try again");
+            };
+            stale_frames = 0;
+            run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
+                "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
             "outcome":outcome_code(&decided),"status":match &decided { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
             match decided {
                 Ok(decision) => {

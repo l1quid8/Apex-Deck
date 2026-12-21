@@ -35,6 +35,8 @@ test("phoneCompanionMode picks full, gentle, waiting and the offline fallback", 
   assert.equal(phoneCompanionMode({ asking: false, planning: true, phase: "thinking" }), "gentle");
   assert.equal(phoneCompanionMode({ asking: false, planning: true, phase: "writing" }), "gentle");
 
+  assert.equal(phoneCompanionMode({ asking: false, planning: false, phase: "tool", toolOutsideWindow: true }), "gentle");
+
   // Waiting for an answer wins over writing and planning.
   assert.equal(phoneCompanionMode({ asking: true, planning: false, phase: "thinking" }), "waiting");
   assert.equal(phoneCompanionMode({ asking: true, planning: false, phase: "writing" }), "waiting");

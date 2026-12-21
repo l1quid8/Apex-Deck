@@ -1560,7 +1560,14 @@ html[data-platform="windows"] .titlebar {
 }
 .lc-art .lc-p { fill: var(--lc-ink); }
 .lc-art .lc-s { fill: var(--lc-dim); }
+/* The words: a soft band of the chosen ink sweeps across them on a continuous
+   loop, so the line reads as alive while the shape turns. The band is tinted
+   from --lc-ink, which ParticleActivity sets to the saved colour; the rest of
+   the text stays on its own grey, so the sweep reads as light moving over the
+   words rather than a colour swap. */
 .lc-phrase {
+  --lc-shine-base: var(--lc-words);
+  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 88%, white);
   flex: 1 1 0;
   width: 0;
   min-width: 0;
@@ -1570,10 +1577,32 @@ html[data-platform="windows"] .titlebar {
   white-space: nowrap;
   font-size: 1em;
   font-weight: 500;
-  color: var(--lc-words);
+  color: transparent;
+  background-image: linear-gradient(100deg,
+    var(--lc-shine-base) 0 32%,
+    var(--lc-shine-hi) 50%,
+    var(--lc-shine-base) 68% 100%);
+  background-size: 300% 100%;
+  background-repeat: no-repeat;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: lc-shimmer 3.4s linear infinite;
+}
+/* While the ink cycles, the glyph republishes --lc-ink every frame from the very
+   sequence it draws the shape with, so the words and the shape move through the
+   same colours together. Amber still wins while the line waits on a person. */
+.lc[data-cycle="true"] .lc-phrase {
+  --lc-shine-base: var(--lc-ink);
+  --lc-shine-hi: color-mix(in srgb, var(--lc-ink) 55%, white);
 }
 .lc[data-mode="waiting"] .lc-phrase {
-  color: var(--warn);
+  --lc-shine-base: var(--warn);
+  --lc-shine-hi: color-mix(in srgb, var(--warn) 72%, white);
+}
+@keyframes lc-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: 0% 0; }
 }
 .lc-sr {
   position: absolute;
@@ -1596,6 +1625,12 @@ html[data-platform="windows"] .titlebar {
 }
 @media (prefers-reduced-motion: reduce) {
   .lc-mover, .lc-rotor { will-change: auto; }
+  /* Freeze the sweep to one flat colour, matching the still shape. */
+  .lc-phrase {
+    animation: none;
+    background-image: none;
+    color: var(--lc-shine-base);
+  }
 }
 .working-status {
   min-width: 0;

@@ -106,6 +106,9 @@ protocol LiveBackend: AnyObject {
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double)
   /// Onset, takeover, stop: end any open dial with no further write.
   func abortDial()
+  /// Wired to the session's `driver/frame` notice. A backend without capture ignores it. The handler gets the
+  /// capture's generation and its revision: a new binding counts from one again.
+  func onFrameChange(_ handler: @escaping @Sendable (UInt64, UInt64) -> Void)
   /// Session over: release capture, observers and the input latch. Idempotent.
   func close()
 }
@@ -118,6 +121,7 @@ extension LiveBackend {
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { .failure(Refusal("app_not_found")) }
   func page() throws -> LivePage { throw Refusal("not_allowed") }
   func abortDial() {}
+  func onFrameChange(_ handler: @escaping @Sendable (UInt64, UInt64) -> Void) {}
   func close() {}
 }
 
@@ -265,6 +269,12 @@ final class LiveSession: @unchecked Sendable {
     self.session = session; self.backend = backend; self.capture = capture; self.config = config
     self.actionQueue = actionQueue; self.notifyQueue = notifyQueue
     self.send = send; self.onEscape = onEscape; self.onEnd = onEnd
+    // One notice per material repaint, off the capture queue. The Host keeps only the newest
+    // revision, so a burst cannot outrun it. The generation goes with it: a rebind restarts the
+    // revision, and a late notice from the previous window must not move the new one.
+    backend.onFrameChange { [weak self] generation, revision in
+      self?.notify("driver/frame", ["generation": NSNumber(value: generation), "revision": NSNumber(value: revision)])
+    }
   }
 
   // MARK: Test/inspection helpers
