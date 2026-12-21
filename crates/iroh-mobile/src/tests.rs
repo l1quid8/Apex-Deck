@@ -68,6 +68,16 @@ impl Events {
         }
     }
 
+    /// Wait until `handle` reports `route`. A connection can open before a path
+    /// is selected, so the first report may be "connecting".
+    async fn wait_route(&self, handle: u64, route: &str, within: Duration) {
+        let until = Instant::now() + within;
+        while !self.of(handle).iter().any(|e| e["type"] == "route" && e["route"] == route) {
+            assert!(Instant::now() < until, "no {route} route for {handle}; got {:?}", self.of(handle));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// The handle's events end with exactly one `closed`.
     fn assert_closed_once(&self, handle: u64) -> Value {
         let mine = self.of(handle);
@@ -152,8 +162,7 @@ async fn two_connections_on_two_handles() {
         let line = events.wait(h, "line", Duration::from_secs(10)).await;
         let v: Value = serde_json::from_str(line["line"].as_str().unwrap()).unwrap();
         assert_eq!(v["ok"]["host_id"], server.daemon.host_id);
-        let route = events.wait(h, "route", Duration::from_secs(1)).await;
-        assert_eq!(route["route"], "direct");
+        events.wait_route(h, "direct", Duration::from_secs(10)).await;
     }
     b.shutdown().await;
 }
@@ -487,7 +496,7 @@ async fn direct_only_connects_without_a_relay() {
     server.pair_phone(&id);
     let h = b.connect(&server.id(), &[RELAY.into(), server.addr()]).unwrap();
     events.wait(h, "opened", Duration::from_secs(10)).await;
-    assert_eq!(events.wait(h, "route", Duration::from_secs(1)).await["route"], "direct");
+    events.wait_route(h, "direct", Duration::from_secs(10)).await;
     b.shutdown().await;
 }
 
