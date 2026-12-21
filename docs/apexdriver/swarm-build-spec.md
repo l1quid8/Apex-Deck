@@ -135,6 +135,7 @@ PR 1 ops stay valid and keep their exact behaviour (`reserve, consent, pause, re
 | event | fields | meaning |
 |---|---|---|
 | `phase` | `phase`: `listening`\|`thinking`\|`acting`\|`held`\|`ready`\|`paused` | drives the Island state |
+| `progress` | `message` (plain status), optional `panel_id` (32 lowercase hexadecimal digits) | A fixed local action description shown during the acting phase. For a manually approved direct action the Host includes its action ID to request a geometry readback. |
 | `shelf` | `message`: ShelfMessage JSON (below) | replace the shelf sentence |
 | `confirm` | `action_id`, `message` (kind `confirm`) | cue pending (helper is capturing ⌘↵/Esc) |
 | `confirm_cleared` | `action_id`, `outcome`: `approved`\|`declined`\|`expired`\|`invalidated` | cue gone |
@@ -149,7 +150,7 @@ New app → host ops (all need `version:1, session, seq`):
 | `onset` | `epoch`, `utterance` | **first** send `driver/fence {open:false}`, then planning_generation += 1, cancel inference, invalidate cue (`confirm_cleared invalidated`), phase `listening`. Reply within 50 ms. |
 | `continue` | — | after `held`: fresh observation and resume. |
 | `dial` | `ref`, `view`, `dial_op` (`begin`\|`set`\|`end`\|`revert`; named `dial_op` on the app↔host wire because `op` is already the command name), `value?` | forwarded to `driver/dial` as `op`. The app can never send `probe` (an app `dial` line with `dial_op:"probe"` is malformed and ends the session like any other): it is the host's own question. The reply keeps the session's state (`ready`) and adds `value,min,max`, or `"refused":"not_allowed"`. App coalesces `set` to ≤ 12 Hz. |
-| `island_rects` | `rects`: up to 4 `[x,y,w,h]` in global screen points (top-left origin, converted by the app from AppKit coordinates) | stored in session; sent to the helper as `island_rects` on the next `driver/fence` (host sends a closed-fence update immediately so it applies at once). |
+| `island_rects` | Up to four `[x,y,w,h]` rectangles in `rects`, in top-left global screen points with positive dimensions. Optional `panel_id` requires at least one rectangle. | An untagged command registers current geometry. The Host immediately updates the helper's exclusions without changing whether the fence is open. A tagged command can only acknowledge geometry already registered for the current action. |
 | *(settings opening)* `profiles` | opening `{"version":1,"op":"profiles"}` | reply `{"version":1,"state":"profiles","profiles":[{"id","name","level"}]}` from §3.7 records (only `preview`/`supervised` levels), then EOF. |
 | `voice_token` | `route`: `openai`\|`gemini` | host mints an ephemeral client credential (lane r4). Reply keeps the session's state (`ready`/`paused`) and adds `token, expires_at, model`, or `"refused":"unavailable"`. Only if capability `voice_cloud` is on. The app asks after consent, when a cloud route starts. |
 
@@ -158,6 +159,10 @@ The line that *opens* a connection (`reserve`, `enable`, `disable`, `emergency`,
 Reply `state` values are only the PR 1 set (`reserved, ready, paused, ended, busy, unavailable, disabled`, plus `enabled/save_failed/profiles` on the settings opening); anything extra rides as additional fields, never a new state (the app's reply decoder is strict about `state`). The app ignores a missing `seq` but treats an echo of a different `seq` as a protocol error.
 
 Command replies must arrive in order; events may interleave between replies. The app demultiplexes by presence of `seq`.
+
+**Panel timing.** The app lays out routine work in the available top inset where it fits. It preserves the full approval, warning and control surfaces. After displaying an approved direct action, the app reports the actual frame and echoes the matching `panel_id` with that frame. A readback grants no permission. The Host requires the same planning generation, intent revision and panel geometry, a closed helper fence with those exclusions installed, and a successful fence opening before dispatch. This sequence has one shared one-second deadline. Stop, pause and takeover invalidate pending work. A mismatched or late echo cannot change the registered frame or revive the operation.
+
+An older app can ignore the optional `progress` event. Without a matching echo the Host stops a manually approved direct action before dispatch. Autopilot does not require this manual-panel readback. Ordinary shelf messages and model proposals cannot request the compact progress treatment.
 
 **ShelfMessage JSON** (lane a5 adds Codable to the existing Swift type, lane r3 produces it):
 ```json

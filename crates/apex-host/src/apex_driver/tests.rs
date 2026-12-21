@@ -1456,28 +1456,32 @@ mod live {
         assert!(!methods.iter().any(|m| m == "driver/act"));
     }
 
+    fn panel_helper(mode: &'static str) -> Arc<Reply> {
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        Arc::new(move |m,p| {
+            if m == "driver/observe" && p["native_action"] == "tab" {
+                return Some(json!({"native_kind":"tab","view":p["view"],"native_ref":"e3"}));
+            }
+            if m == "driver/fence" {
+                if matches!(mode,"slow_open"|"moved") && p["open"] == true { return None; }
+                if let Some(gen) = p["planning_generation"].as_u64() {
+                    generation.store(gen,Ordering::SeqCst);
+                } else {
+                    return Some(json!({"open":mode=="open",
+                        "planning_generation":generation.load(Ordering::SeqCst)+u64::from(mode=="wrong_generation")}));
+                }
+            }
+            let mut reply = default_reply(m,p)?;
+            if m == "driver/target" { reply["bundle_id"] = json!("com.brave.Browser"); }
+            if m == "driver/act" { reply["detail"] = json!("changed"); }
+            Some(reply)
+        })
+    }
+
     #[tokio::test]
     async fn approved_native_action_waits_for_its_own_panel_and_closed_helper_fence() {
         for mode in ["matched","slow_open","moved","old","wrong_frame","late","wrong_generation","open","interrupted"] {
-            let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let helper: Arc<Reply> = Arc::new(move |m,p| {
-                if m == "driver/observe" && p["native_action"] == "tab" {
-                    return Some(json!({"native_kind":"tab","view":p["view"],"native_ref":"e3"}));
-                }
-                if m == "driver/fence" {
-                    if matches!(mode,"slow_open"|"moved") && p["open"] == true { return None; }
-                    if let Some(gen) = p["planning_generation"].as_u64() {
-                        generation.store(gen,Ordering::SeqCst);
-                    } else {
-                        return Some(json!({"open":mode=="open",
-                            "planning_generation":generation.load(Ordering::SeqCst)+u64::from(mode=="wrong_generation")}));
-                    }
-                }
-                let mut reply = default_reply(m,p)?;
-                if m == "driver/target" { reply["bundle_id"] = json!("com.brave.Browser"); }
-                if m == "driver/act" { reply["detail"] = json!("changed"); }
-                Some(reply)
-            });
+            let helper = panel_helper(mode);
             let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,helper,with_vision(true)).await;
             r.autopilot.store(false,Ordering::SeqCst);
             let bar = json!([[25,0,400,28]]);
@@ -5301,7 +5305,7 @@ mod live {
                 serde_json::Value::String(s) if s == session => *s = "a".repeat(64),
                 serde_json::Value::Object(map) => {
                     for (k, x) in map.iter_mut() {
-                        if k == "action_id" { *x = json!("b".repeat(32)); } else { normalise(x, session); }
+                        if k == "action_id" || k == "panel_id" { *x = json!("b".repeat(32)); } else { normalise(x, session); }
                     }
                 }
                 serde_json::Value::Array(a) => a.iter_mut().for_each(|x| normalise(x, session)),
@@ -5365,6 +5369,31 @@ mod live {
         goal(&mut r.app, "make it a little warmer").await;
         r.app.goal_over().await;
         collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
+        // 5. Both forms of direct progress come from real supervised flows.
+        for auto in [false,true] {
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,panel_helper("matched"),with_vision(true)).await;
+            r.autopilot.store(auto, Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            assert_eq!(r.app.next().await["state"],"ready");
+            goal(&mut r.app,"Switch to the tab titled “Practice notes”.").await;
+            if !auto {
+                let cue = r.app.until(is_confirm).await.pop().unwrap();
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":cue["action_id"],"approved":true}}));
+                let progress = r.app.event("progress").await;
+                assert_eq!(progress["panel_id"],cue["action_id"]);
+                r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+            }
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),1);
+            let mut lines = std::mem::take(&mut r.app.lines);
+            lines.retain(|v| v["event"] == "progress");
+            assert_eq!(lines.len(),1);
+            assert_eq!(lines[0].get("panel_id").is_none(),auto);
+            normalise(&mut lines[0],&r.app.session);
+            all.push(lines[0].to_string());
+        }
         all.sort();
         all.dedup();
         let produced = all.join("\n") + "\n";

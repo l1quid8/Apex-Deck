@@ -348,12 +348,11 @@ final class RuntimeSession: @unchecked Sendable {
             extra = { $0.route = provider.rawValue }
         case (.reserved, .islandRects(let rects, let id)), (.ready, .islandRects(let rects, let id)),
              (.paused, .islandRects(let rects, let id)):
-            guard rects.count <= 4, rects.allSatisfy({ $0.count == 4 && $0[2] >= 0 && $0[3] >= 0 }) else {
+            guard rects.count <= 4, rects.allSatisfy({ $0.count == 4 && $0[2] > 0 && $0[3] > 0 }) else {
                 throw Failure.invalidInput
             }
             if let id {
-                guard id.wholeMatch(of:/[a-f0-9]{32}/) != nil, !rects.isEmpty,
-                      rects.allSatisfy({ $0[2] > 0 && $0[3] > 0 }) else { throw Failure.invalidInput }
+                guard id.wholeMatch(of:/[a-f0-9]{32}/) != nil, !rects.isEmpty else { throw Failure.invalidInput }
                 // Pause can finish before this queued readback. Drop the
                 // obsolete echo without ending the session or using a seq.
                 if state == .paused { return }

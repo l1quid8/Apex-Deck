@@ -221,6 +221,26 @@ struct RuntimeSessionTests {
         await #expect(throws: (any Error).self) { try await pending.value }
     }
 
+    @Test func invalidPanelGeometryNeverConsumesASequenceNumber() async throws {
+        let f = try Fixture()
+        defer { f.client.stop() }
+        try await f.step(.reserve, "reserve", "reserved")
+        try await f.step(.consent, "consent", "ready", seq: 1)
+        let panel = String(repeating: "a", count: 32)
+        let invalid: [RuntimeSession.Command] = [
+            .islandRects([[5, 8, 0, 28]]), .islandRects([[5, 8, 200, 0]]),
+            .islandRects([[0, 0, 1, 2], [1, 2, -1, 3]]),
+            .islandRects([], panelID: panel), .islandRects([[0, 0, 4, 0]], panelID: panel)
+        ]
+        for command in invalid {
+            await #expect(throws: Failure.invalidInput) { try await f.client.perform(command) }
+            #expect(!f.daemon.server.hasPendingInput())
+            #expect(!f.helper.server.hasPendingInput())
+        }
+        try await f.step(.islandRects([]), "island_rects", "ready", seq: 2)
+        try await f.step(.islandRects([[-10, -8, 1, 1]], panelID: panel), "island_rects", "ready", seq: 3)
+    }
+
     @Test func queuedPanelAcknowledgementBehindPauseIsSupersededWithoutEndingSession() async throws {
         let f = try Fixture()
         defer { f.client.stop() }
