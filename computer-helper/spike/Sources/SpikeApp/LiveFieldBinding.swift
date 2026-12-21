@@ -8,11 +8,12 @@ import Security
 enum LiveFieldState: String {
   case empty = "replace_empty"
   case draft = "replace_draft"
+  case searchVisible = "replace_with_search"
 
   func permits(value: String, selection: NSRange) -> Bool {
     guard selection.length == 0, LiveFocusedEdit.validSelection(selection,in:value) else { return false }
     switch self {
-    case .empty: return value.isEmpty
+    case .empty, .searchVisible: return value.isEmpty
     case .draft:
       return value.unicodeScalars.contains { scalar in
         !scalar.properties.isWhitespace && !scalar.properties.isDefaultIgnorableCodePoint &&

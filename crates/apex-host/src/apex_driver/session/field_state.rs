@@ -3,7 +3,7 @@
 use super::Goal;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::apex_driver) enum FieldState { Empty, Draft }
+pub(in crate::apex_driver) enum FieldState { Empty, Draft, SearchVisible }
 
 impl FieldState {
     pub(in crate::apex_driver) fn requested(request: &str) -> bool {
@@ -16,8 +16,17 @@ impl FieldState {
         // Detect the clause structurally before the ordinary dictation
         // parser can discard an unfamiliar predicate as a comment.
         let words = words.strip_prefix(&["please"]).unwrap_or(&words);
+        let subject = |word: &&str| Goal::box_role(word) || matches!(*word,"composer" | "draft" | "message");
         for (i,word) in words.iter().enumerate() {
-            if Goal::condition_marker(word) { return true; }
+            if Goal::condition_marker(word)
+                || (matches!(*word,"after" | "before" | "once" | "until") && words[i+1..].iter().any(subject))
+            { return true; }
+            // A field followed by a predicate is a claim about the
+            // current UI. Never turn that claim into unquoted dictation,
+            // even if its introductory phrase is unfamiliar.
+            if (Goal::box_role(word) || matches!(*word,"composer" | "draft"))
+                && matches!(words.get(i+1),Some(&("is" | "are" | "was" | "were" | "has" | "have")))
+            { return true; }
             if *word != "with" { continue; }
             // A whole-field replacement's final operand is data.
             if words.first() == Some(&"replace") && words.get(i+1) == Some(&"v1") { continue; }
@@ -38,6 +47,7 @@ impl FieldState {
             ["empty",subject @ ..] | [subject @ ..,"empty"] => (Self::Empty,subject),
             ["nonempty",subject @ ..] | [subject @ ..,"nonempty"] => (Self::Draft,subject),
             ["draft","present"] => (Self::Draft,&words[..1]),
+            ["search",role,"open"] if Goal::box_role(role) => (Self::SearchVisible,words),
             _ => return None,
         };
         let body = body.trim();
@@ -68,6 +78,11 @@ impl FieldState {
         let name = target.split_whitespace().collect::<Vec<_>>();
         let key = Self::key(&name)?;
         match subject {
+            // The search control is a separate, read-only precondition.
+            // It can never be the recipient of this edit.
+            _ if state == Self::SearchVisible => {
+                if verb != "type" || key.contains(&"search") { return None; }
+            }
             ["composer" | "draft"] if matches!(key,["message"] | ["draft"] | ["composer"]) => (),
             _ if subject.last().is_some_and(|w| Goal::box_role(w)) && Self::key(subject)? == key => (),
             _ => return None,
@@ -102,7 +117,7 @@ impl FieldState {
 
     pub(in crate::apex_driver) fn accepts(self, value: &str) -> bool {
         match self {
-            Self::Empty => value.is_empty(),
+            Self::Empty | Self::SearchVisible => value.is_empty(),
             Self::Draft => !value.trim().is_empty(),
         }
     }

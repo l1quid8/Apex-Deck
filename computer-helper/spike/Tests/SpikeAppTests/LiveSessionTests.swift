@@ -1478,7 +1478,7 @@ final class LiveSessionTests: XCTestCase {
   }
 
   func testConditionalEditNeverFallsBackToImageOrPermitsArm() {
-    for kind in ["replace_empty","replace_draft"] {
+    for kind in ["replace_empty","replace_draft","replace_with_search"] {
       for fault in ["absent","downgrade","armed","wrongRef","insert","valid"] {
         setUp()
         if fault == "absent" {
@@ -1506,7 +1506,7 @@ final class LiveSessionTests: XCTestCase {
   }
 
   func testNativeEditNeedsOneUnbrokenStreamThroughLastGate() {
-    for kind in ["insert", "replace", "replace_empty", "replace_draft", "newline"] {
+    for kind in ["insert", "replace", "replace_empty", "replace_draft", "replace_with_search", "newline"] {
       for fault in ["paint", "beforeRefresh", "duringCheck", "duringDelivery", "gone", "takeover"] {
         setUp()
         backend.repaint?(3, 1)
@@ -1531,7 +1531,7 @@ final class LiveSessionTests: XCTestCase {
           self.backend.repaint?(3, 4)
         }
         var p: [String:Any] = ["verb":"type_text","value":"v1","view":2]
-        if ["replace","replace_empty","replace_draft"].contains(kind) { p["verb"] = "replace_field"; p["ref"] = "e2" }
+        if ["replace","replace_empty","replace_draft","replace_with_search"].contains(kind) { p["verb"] = "replace_field"; p["ref"] = "e2" }
         if kind == "newline" { p = ["verb":"press_key","keys":"return","view":2] }
         _ = act(p, value:kind == "newline" ? nil : "A", view:2)
         XCTAssertEqual(backend.delivered.count, fault == "paint" ? 1 : 0, kind + " " + fault)

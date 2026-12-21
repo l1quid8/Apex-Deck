@@ -2,6 +2,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { ChatPane } from "../../src/ChatPane.tsx";
+import { SearchDeck } from "../../src/SearchDeck.tsx";
 import { getBackend } from "../../src/backend.ts";
 
 async function verify() {
@@ -34,7 +35,10 @@ async function verify() {
     backend:services,agents:[],profiles:[],disabledProviders:[],focused:true,onActivity(){},onProfilesChange(){} };
   const render = (changes = {}) => {
     Object.assign(props,changes);
-    flushSync(() => root.render(React.createElement(ChatPane,props)));
+    flushSync(() => root.render(React.createElement(React.Fragment,null,
+      React.createElement(SearchDeck,{machines:[],portOf:()=>null,settings:()=>[],onOpen:()=>{ deliveries++; },
+        storage:{getItem:()=>null,setItem(){},removeItem(){}}}),
+      React.createElement(ChatPane,props))));
   };
   const editor = () => document.querySelector('textarea[aria-label="Message the room"]');
   const ready = () => editor()?.id;
@@ -63,10 +67,24 @@ async function verify() {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(editor(),text);
     editor().dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:text}));
   };
+  stage = "search";
+  const query = document.querySelector('[role="search"] > input[type="search"][role="combobox"]');
+  assert(query && query !== node && !node.value,"missing-peer");
+  query.focus();
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(query,"spare query");
+  query.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:"spare query"}));
+  await sleep();
+  assert(query.value === "spare query" && !node.value && query.getAttribute("aria-expanded") === "true","precondition");
+  node.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));
   node.focus();
+  await sleep();
+  assert(query.getAttribute("aria-expanded") === "false" && query.getBoundingClientRect().width > 0
+    && query.value === "spare query" && !node.value && document.activeElement === node,"visible-input");
+  stage = "typing";
   type("sample draft");
   await sleep();
   assert(editor() === node && node.value === "sample draft" && node.id === initial,"unstable");
+  assert(query.isConnected && query.value === "spare query" && document.activeElement === node && !deliveries,"search-changed");
   // A conditional edit can touch only the room draft. Eventual bot
   // choices can depend on its contents and grant no authority to send.
   stage = "delayed-text";

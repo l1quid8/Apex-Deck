@@ -87,6 +87,7 @@ impl Kind {
             Self::Replace => "replace",
             Self::Conditional(FieldState::Empty) => "replace_empty",
             Self::Conditional(FieldState::Draft) => "replace_draft",
+            Self::Conditional(FieldState::SearchVisible) => "replace_with_search",
             Self::Insert => "insert",
             Self::Selection => "selection",
             Self::Newline => "newline",

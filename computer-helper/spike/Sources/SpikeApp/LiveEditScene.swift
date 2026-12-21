@@ -211,11 +211,22 @@ struct LiveEditAttributes: Equatable {
     return Self(values:next,actions:actions)
   }
 
-  static func read(_ element: AXUIElement, remaining: inout Int, identify: Bool = false) -> Self? {
-    let keys = identify ? Self.keys + ["AXDOMIdentifier"] : Self.keys
+  func hasExactValue(_ value: String) -> Bool {
+    guard values.count == Self.keys.count, let index = Self.keys.firstIndex(of:kAXValueAttribute) else { return false }
+    return values[index] == .text(Array(value.utf16))
+  }
+
+  static func read(_ element: AXUIElement, remaining: inout Int, identify: Bool = false,
+    requiringUnfocused: Bool = false) -> Self? {
+    var keys = identify ? Self.keys + ["AXDOMIdentifier"] : Self.keys
+    if requiringUnfocused { keys.append(kAXFocusedAttribute) }
     var result: CFArray?
     guard AXUIElementCopyMultipleAttributeValues(element,keys as CFArray,[],&result) == .success,
-      let items = result as? [AnyObject], items.count == keys.count else { return nil }
+      var items = result as? [AnyObject], items.count == keys.count else { return nil }
+    if requiringUnfocused {
+      let focused = items.removeLast()
+      guard CFGetTypeID(focused) == CFBooleanGetTypeID(), (focused as? Bool) == false else { return nil }
+    }
     var values: [Value] = []
     for item in items {
       if let text = item as? String {
@@ -281,6 +292,31 @@ struct LiveEditScene<H> {
   let field: LiveNode<H>
   let document: [UInt8]?
   let binding: LiveFieldBinding?
+  let searchPeer: LiveSearchPeer<H>?
+
+  // The helper keeps the complete tree and checks both fields. The
+  // conditional edit exposes only its destination to the Host.
+  var exposedNodes: [LiveNode<H>] { binding == nil ? nodes : [field] }
+
+  /// Our insertion may change the draft and decorations around it.
+  /// It may never introduce a new input, subdocument or dialog. Refuse
+  /// even hidden extra editors that were omitted from the projection.
+  func holdsSearchInventory(_ fresh: Tree?, complete: Bool, same: (H,H) -> Bool) -> Bool {
+    guard complete, let fresh, let peer = searchPeer, let binding, binding.state == .searchVisible,
+      fresh.count <= LiveObservationBuilder.maxElements,
+      !fresh.contains(where:{ Policy.protectedRole($0.role,$0.subrole)
+        || ["AXSheet","AXPopover","AXMenu","AXDialog","AXDrawer"].contains($0.role) }),
+      fresh.filter({ binding.matches($0.attributes.identifier) }).count == 1,
+      let page = tree.first(where:{ $0.role == "AXWebArea" }) else { return false }
+    let pages = fresh.filter { $0.role == "AXWebArea" }
+    let inputs = fresh.filter { ActionCheck.textRoles.contains($0.role) }
+    guard pages.count == 1, let current = pages.first, same(current.handle,page.handle),
+      inputs.count == 2 else { return false }
+    return inputs.contains(where:{ same($0.handle,field.handle) && field.role == $0.role && field.subrole == $0.subrole
+        && binding.matches($0.attributes.identifier) })
+      && inputs.contains(where:{ same($0.handle,peer.node.handle) && peer.node.role == $0.role
+        && peer.node.subrole == $0.subrole && peer.attributes == $0.attributes })
+  }
 
   /// Some native editors do not implement AXEnabled. An unreadable result,
   /// a disabled field, or only one writable property is insufficient.
@@ -290,18 +326,21 @@ struct LiveEditScene<H> {
 
   init?(window: H, id: CGWindowID, frame: CGRect, title: String, epoch: UInt64, tree: Tree,
     nodes: [LiveNode<H>], selection: NSRange, complete: Bool, writableWithoutEnabled: Bool = false,
-    document: [UInt8]? = nil, namedReplacement: Bool = false, binding: LiveFieldBinding? = nil) {
+    document: [UInt8]? = nil, namedReplacement: Bool = false, binding: LiveFieldBinding? = nil,
+    same: (H,H) -> Bool = { _,_ in false }) {
     let failures = tree.filter { $0.attributes.values.contains(.absent(AXError.failure.rawValue)) }
     if !failures.isEmpty || document != nil {
       guard document != nil, writableWithoutEnabled, failures.count == 1, failures.first?.role == "AXTextArea",
         !tree.contains(where:{ $0.role == "AXWebArea" }) else { return nil }
     }
     let fields = nodes.filter { ActionCheck.textRoles.contains($0.role) }
+    let withSearch = binding?.state == .searchVisible
+    let expected = withSearch ? 2 : 1
     guard complete, !tree.isEmpty, !frame.isEmpty, !nodes.isEmpty,
-      tree.filter({ ActionCheck.textRoles.contains($0.role) }).count == 1,
+      tree.filter({ ActionCheck.textRoles.contains($0.role) }).count == expected,
       nodes.count <= LiveObservationBuilder.maxElements,
       nodes.allSatisfy({ $0.recognized == nil && !Policy.protectedRole($0.role, $0.subrole) }),
-      fields.count == 1, let field = fields.first,
+      fields.count == expected, let field = fields.first(where:{ !withSearch || $0.focused }),
       ["AXTextField", "AXTextArea"].contains(field.role),
       nodes.filter({ $0.focused }).count == 1, field.enabled,
       field.enabledRead == true || (field.enabledRead == nil && writableWithoutEnabled),
@@ -313,6 +352,10 @@ struct LiveEditScene<H> {
         !field.label.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
         binding.state.permits(value:value,selection:selection) else { return nil }
     }
+    if withSearch {
+      guard let peer = LiveSearchPeer(field:field,nodes:nodes,tree:tree,frame:frame,same:same) else { return nil }
+      searchPeer = peer
+    } else { searchPeer = nil }
     self.binding = binding
     if !field.focused {
       // Only an explicit replacement may request focus. The original
@@ -342,7 +385,8 @@ struct LiveEditScene<H> {
   static func initial<T>(_ first: T, scene: (T) -> Self, read: () -> T?, same: (H,H) -> Bool) -> T? {
     guard let second = read() else { return nil }
     if scene(first).matches(scene(second),same:same) { return second }
-    guard scene(first).sameProjection(scene(second),afterFocusing:false,selection:scene(first).selection,same:same),
+    guard scene(first).searchPeer == nil,
+      scene(first).sameProjection(scene(second),afterFocusing:false,selection:scene(first).selection,same:same),
       let third = read(), scene(second).matches(scene(third),same:same) else { return nil }
     return third
   }

@@ -491,7 +491,27 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
   }
 
-  /// One visible field and a pinned responder. Only a named replacement
+  private func searchInventoryHolds(_ scene: EditScene, window t: WindowTarget) -> Bool {
+    guard scene.searchPeer != nil else { return scene.binding?.state != .searchVisible }
+    let next = projector.read(window:t.window,windowID:t.windowID,frame:t.frame,checkImage:true,
+      requireWebArea:true,forEdit:true,identify:true)
+    return next.ax.frame == scene.frame && scene.holdsSearchInventory(next.editTree,complete:next.imageSafe,same:Self.identical)
+  }
+
+  private func searchPeerHolds(_ scene: EditScene, window t: WindowTarget, exempt: [CGRect]) -> Bool {
+    guard let peer = scene.searchPeer else { return scene.binding?.state != .searchVisible }
+    let owner = t.app.processIdentifier
+    guard scene.binding?.state == .searchVisible, let box = peer.node.frame,
+      let page = scene.tree.first(where:{ $0.role == "AXWebArea" })?.handle,
+      belongs(peer.node.handle,to:t.window) else { return false }
+    let point = CGPoint(x:box.midX,y:box.midY)
+    guard !exempt.contains(where:{ $0.intersects(box) }),
+      let top = LiveForeground.owner(at:point), top.pid == owner, top.number == Int(scene.id),
+      hit(point,is:peer.node.handle,pid:owner) else { return false }
+    return peer.holds(page:page,owner:owner)
+  }
+
+  /// One edit destination and a pinned responder. Only a named replacement
   /// can start on a button, and it must prove the focus transfer separately.
   private func ownsEditor(_ scene: EditScene, window t: WindowTarget, exempt: [CGRect]) -> Bool {
     let field = scene.field.handle
@@ -519,7 +539,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       else { return false }
     }
     if let binding = scene.binding {
-      guard t.app === signedEditor, binding.holds(field:field,tree:scene.tree) else { return false }
+      guard t.app === signedEditor, searchPeerHolds(scene,window:t,exempt:exempt),
+        binding.holds(field:field,tree:scene.tree) else { return false }
     }
     let live = Self.liveRead(field), state = latch.state()
     return live.readable && !live.secure && live.rawRole == scene.field.role
@@ -546,7 +567,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let read = projector.read(window:t.window, windowID:t.windowID, frame:frame, checkImage:true,
       requireWebArea:ElectronAccess.bundled(t.app), forEdit:true, identify:condition != nil)
     guard let tree = read.editTree, read.ax.frame == frame,
-      let focus = read.nodes.first(where: { ActionCheck.textRoles.contains($0.role) })?.handle else { return nil }
+      let focus = read.nodes.first(where: {
+        ActionCheck.textRoles.contains($0.role) && (condition == nil || $0.focused)
+      })?.handle else { return nil }
     let binding = condition.flatMap {
       LiveFieldBinding.read($0,window:t,field:focus,tree:tree,trusted:signedEditor === t.app)
     }
@@ -557,7 +580,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       let scene = EditScene(window:t.window, id:t.windowID, frame:frame, title:title, epoch:state.0,
         tree:tree, nodes:read.nodes, selection:NSRange(location:range[0],length:range[1]), complete:read.imageSafe,
         writableWithoutEnabled:condition == nil && kind != "replace" && before.exact.enabled == nil && Self.writableWithoutEnabled(focus),
-        document:LiveEditDocument.read(focus,window:t.window,operation:kind), namedReplacement:kind == "replace",binding:binding),
+        document:LiveEditDocument.read(focus,window:t.window,operation:kind), namedReplacement:kind == "replace",binding:binding,same:Self.identical),
       same(scene.nodes.first(where: { $0.focused })?.handle,responder),
       CFEqual(scene.field.handle, focus), ownsEditor(scene,window:t,exempt:exempt),
       focusUnchanged(focus,before), focusUnchanged(responder,initial), same(focusedElement(t),responder),
@@ -778,9 +801,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       (scene,read,focus) = initial
     }
     var fresh = ViewTable<AXUIElement>()
-    let observation = try projector.project(view:view, scene:capture.revisions.scene, app:appName, title:t.title,
-      read:read, frozen:nil, wantImage:false, withheld:nil, table:&fresh)
-    guard observation.elements.count == read.nodes.count,
+    let projectionRead = LiveProjector.Read(nodes:scene.exposedNodes,ax:read.ax,imageSafe:read.imageSafe)
+    let observation = try projector.project(view:view, scene:capture.revisions.scene, app:appName,
+      title:scene.binding == nil ? t.title : "", read:projectionRead, frozen:nil, wantImage:false, withheld:nil, table:&fresh)
+    guard observation.elements.count == projectionRead.nodes.count,
       let field = observation.elements.first(where:{ ActionCheck.textRoles.contains($0.role) }),
       field.value != nil, field.enabled,
       CFEqual(try fresh.resolve(ref:field.ref,view:view).handle,scene.field.handle),
@@ -3100,16 +3124,24 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         try input.draftText(units,pid:t.app.processIdentifier,verify:{
           try guardOpen()
           try self.latch.check(id,epoch:edit.scene.epoch)
-          guard self.ownsEditor(edit.scene,window:t,exempt:edit.exempt),
+          guard self.searchInventoryHolds(edit.scene,window:t),
+            self.ownsEditor(edit.scene,window:t,exempt:edit.exempt),
             self.fieldHolds(field,approved,value:false) else { throw Refusal("field_changed") }
         },recipient:{
-          guard same(element(root,kAXFocusedWindowAttribute),t.window),
+          guard self.searchPeerHolds(edit.scene,window:t,exempt:edit.exempt),
+            same(element(root,kAXFocusedWindowAttribute),t.window),
             same(element(root,kAXFocusedUIElementAttribute),field),
             let state = LiveFocusedEdit.read(field,proveSelection:expected.selection.length > 0,binding:binding)
           else { throw Refusal("field_changed") }
           try expected.validateDispatch(state)
         },commit:goingOut)
       })
+      if edit.scene.searchPeer != nil {
+        try guardOpen()
+        try latch.check(id,epoch:edit.scene.epoch)
+        guard searchInventoryHolds(edit.scene,window:t), ownsEditor(edit.scene,window:t,exempt:edit.exempt),
+          try inspect().value.utf16.elementsEqual(text.utf16) else { throw Refusal("field_changed") }
+      }
       return
     }
     var firstBatch = true

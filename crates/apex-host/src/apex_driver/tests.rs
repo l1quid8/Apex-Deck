@@ -2469,6 +2469,8 @@ mod live {
     #[tokio::test]
     async fn field_condition_checks_before_one_replacement_and_never_arms_return() {
         for (request, label, before, after, kind) in [
+            ("With a search field open, type “Lunch at noon” in the message box.", "Message the room", "", "Lunch at noon", "replace_with_search"),
+            ("With the search box open, type “Spare 🎈” into the Notes field.", "Notes", "", "Spare 🎈", "replace_with_search"),
             ("With an empty composer, type hello world in the message box.", "Message the room", "", "hello world", "replace_empty"),
             ("With a draft present, replace the message with “Meet at 4”.", "Message the room", "prior", "Meet at 4", "replace_draft"),
             ("With the Notes field empty, type “ Friday, then send ” into Notes.", "Notes", "", " Friday, then send ", "replace_empty"),
@@ -2484,6 +2486,7 @@ mod live {
                     let text = prompt["message"]["spans"][0]["text"].as_str().unwrap();
                     assert!(text.contains(label) && !text.contains(after));
                     assert!(text.contains(if before.is_empty() { "empty" } else { "draft" }));
+                    if kind == "replace_with_search" { assert!(text.contains("search")); }
                 }
                 let seen = r.app.goal_over().await;
                 assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{request}");
@@ -2516,6 +2519,22 @@ mod live {
             "Type “tea” with no text in the message box.",
             "Type “tea” if there is no draft.",
             "If the message box contains a draft, open Notes and type “tea”.",
+            "Type “tea” now that the search box is open.",
+            "Type “tea” as long as the search box is open.",
+            "Type “tea” after the search box opens.",
+            "Type “tea” once the search box opens.",
+            "Type tea after the search box opens.",
+            "Type tea once the search box opens.",
+            "Type tea now that the search box is open.",
+            "Type tea as long as the search box is open.",
+            "Type lunch now that the composer is empty.",
+            "Type lunch provided the draft has cleared.",
+            "Type coffee assuming the notes field was blank.",
+            "With a search field open, type “tea” into Search.",
+            "With a search box open, replace the message with “tea”.",
+            "With a search field open, type “tea” into the message box and send.",
+            "With a search field open, type “tea”.",
+            "With search results focused, type “tea” into the message box.",
             "With a full composer, type “tea” into Message.",
             "With a draft present, type “tea” in the message box. Then send.",
             "With a draft present, type “tea” in the message box in the other room.",
@@ -2536,7 +2555,11 @@ mod live {
     #[tokio::test]
     async fn field_condition_requires_exact_proof_and_no_unbound_recipient() {
         let request = "With a draft present, replace the message with “next”.";
+        let pair = "With a search field open, type “tea” into the message box.";
         for (command,label,before,fault) in [
+            (pair,"Message the room","prior",""), (pair,"Search","",""), (pair,"Message the room","","downgrade"),
+            (pair,"Message the room","","fallback"), (pair,"Message the room","","changed"),
+            (pair,"Message the room","","plain"), (pair,"Message the room","","duplicate"),
             (request,"Message the room","",""), (request,"Message the room","  ",""),
             (request,"Message the room","prior","plain"), (request,"Message the room","prior","fallback"),
             (request,"Message the room","prior","downgrade"), (request,"Message the room","prior","changed"),

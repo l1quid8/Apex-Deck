@@ -291,7 +291,7 @@ final class LiveSession: @unchecked Sendable {
     var searchEdit: SearchEdit? = nil
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "replace_empty", "replace_draft", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit"].contains(kind)
+      refreshed && ["insert", "replace", "replace_empty", "replace_draft", "replace_with_search", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
@@ -571,7 +571,7 @@ final class LiveSession: @unchecked Sendable {
       guard detail == "ax", p.count == (from == nil ? 5 : 6) else { return .end }
     }
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","replace_empty","replace_draft","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","replace_empty","replace_draft","replace_with_search","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?

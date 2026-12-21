@@ -2032,6 +2032,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let ask = match (field_state,label(&observation,target)) {
                     (Some(super::session::FieldState::Empty),Some(l)) => format!("Type into the empty “{l}” field?"),
                     (Some(super::session::FieldState::Draft),Some(l)) => format!("Replace the draft in “{l}”?"),
+                    (Some(super::session::FieldState::SearchVisible),Some(l)) =>
+                        format!("Type into the empty “{l}” field and leave search unchanged?"),
                     (Some(_),None) => return run.end(gen,"steer","field_unbound","I couldn't verify the field name"),
                     (None,Some(l)) => format!("Type into “{l}”?"),
                     (None,None) => "Type into this field?".into(),

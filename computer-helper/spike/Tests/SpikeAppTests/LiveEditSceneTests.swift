@@ -231,6 +231,94 @@ final class LiveEditSceneTests: XCTestCase {
     }
   }
 
+  func testSearchPreconditionPinsOneReadOnlyPeerAndProjectsOnlyTheEmptyDraft() throws {
+    let id = "df7e826d-21e8-400a-8fee-cbba8c32239a"
+    let binding = try XCTUnwrap(LiveFieldBinding(state:.searchVisible,identifier:id,
+      occurrences:1,trusted:true,origin:URL(string:"app://deck/")))
+    let queryBox = CGRect(x:22,y:117,width:150,height:32)
+    let zero = NSRange(location:0,length:0)
+    func build(_ change: String = "", binding: LiveFieldBinding? = binding) -> LiveEditScene<Int>? {
+      var draft = LiveNode(role:"AXTextArea",label:"Message the room",value:"",frame:box,handle:2,focused:true)
+      var search = LiveNode(role:"AXComboBox",label:"Search",value:"café",frame:queryBox,handle:3)
+      var landmark = "AXLandmarkSearch"
+      var range = 1
+      switch change {
+      case "native": search.role = "AXSearchField"; landmark = ""
+      case "subrole": search.role = "AXTextField"; search.subrole = "AXSearchField"; landmark = ""
+      case "generic": landmark = ""
+      case "hidden": search.frame = nil
+      case "disabled": search.enabledRead = false
+      case "clipped": search.frame = queryBox.offsetBy(dx:-50,dy:0)
+      case "overlap": search.frame = box
+      case "secure": search.subrole = "AXSecureTextField"
+      case "missing": search.value = nil
+      case "focus": search.focused = true; draft.focused = false
+      case "both": search.focused = true
+      case "same": search.handle = draft.handle
+      case "draft": draft.value = "old"
+      case "swapped": draft.subrole = "AXSearchField"
+      case "query": search.value = "cafe\u{301}"
+      case "handle": search.handle = 8
+      case "caret": range = 0
+      default: break
+      }
+      let meta = LiveEditAttributes(values:[],actions:[])
+      let raw = change == "split" ? "other" : (search.value ?? "")
+      let peer = LiveEditAttributes(values:[.text([]),.text([]),.text(Array(raw.utf16)),.number("1"),
+        .point(queryBox.origin),.size(queryBox.size),.range(range,0),.text([])],actions:[])
+      var tree: LiveEditScene<Int>.Tree = [(1,"AXWindow","",0,meta),(4,"AXWebArea","",1,meta),
+        (5,"AXGroup",landmark,change == "outside" ? 1 : 2,meta),(search.handle,search.role,search.subrole,3,peer),
+        (2,draft.role,draft.subrole,2,LiveEditAttributes(values:[],actions:[],identifier:id))]
+      if change == "hiddenExtra" { tree.append((12,"AXTextField","",2,meta)) }
+      let nodes = change == "missingPeer" ? [draft] : (change == "extra" ? [search,draft,search] : [search,draft])
+      return LiveEditScene(window:1,id:9,frame:frame,title:"Task",epoch:7,tree:tree,nodes:nodes,
+        selection:zero,complete:change != "truncated",binding:binding,same:==)
+    }
+
+    let original = try XCTUnwrap(build())
+    let peer = try XCTUnwrap(original.searchPeer)
+    func holds(_ now: LiveEditScene<Int>.Tree?, complete: Bool = true) -> Bool {
+      original.holdsSearchInventory(now,complete:complete,same:==)
+    }
+    XCTAssertTrue(holds(original.tree))
+    var typed = original.tree
+    typed[4].attributes = LiveEditAttributes(values:[.text(Array("one batch".utf16))],actions:[],identifier:id)
+    XCTAssertTrue(holds(typed))
+    XCTAssertFalse(holds(typed,complete:false))
+    XCTAssertFalse(holds(nil))
+    for role in ["AXTextField","AXComboBox","AXSecureTextField","AXSearchField","AXWebArea","AXDialog","AXTextArea"] {
+      XCTAssertFalse(holds(typed + [(99,role,"",2,LiveEditAttributes(values:[],actions:[]))]),role)
+    }
+    XCTAssertFalse(holds(typed + [(99,"AXGroup","",2,typed[4].attributes)]))
+    XCTAssertFalse(holds(build("query")?.tree))
+    XCTAssertFalse(holds(build("caret")?.tree))
+    typed[4].attributes.identifier = nil
+    XCTAssertFalse(holds(typed))
+    XCTAssertEqual(original.field.handle,2)
+    XCTAssertEqual(original.exposedNodes.map(\.handle),[2])
+    XCTAssertEqual(original.exposedNodes.first?.value,"")
+    XCTAssertNotNil(build("native"))
+    XCTAssertNotNil(build("subrole"))
+    XCTAssertNil(build(binding:nil))
+    XCTAssertNil(build(binding:LiveFieldBinding(state:.empty,identifier:id,occurrences:1,trusted:true,origin:URL(string:"app://deck/"))))
+    for invalid in ["generic","hidden","disabled","clipped","overlap","secure","missing","focus","both","same",
+      "draft","swapped","missingPeer","hiddenExtra","extra","split","outside","truncated"] {
+      XCTAssertNil(build(invalid),invalid)
+    }
+    for change in ["query","handle","caret"] {
+      let next = try XCTUnwrap(build(change))
+      XCTAssertFalse(original.matches(next,same:==),change)
+      XCTAssertNil(LiveEditScene.initial(original,scene:{$0},read:{next},same:==),change)
+    }
+    for change in ["ok","focused","unknown","changed","parent","landmark","geometry","role"] {
+      let live = change == "changed" ? build("query")?.searchPeer?.attributes : peer.attributes
+      XCTAssertEqual(peer.matches(live,focused:change == "unknown" ? nil : change == "focused",
+        role:change == "role" ? "AXTextField" : "AXComboBox",subrole:"",
+        frame:change == "geometry" ? nil : queryBox,parent:change == "parent" ? 7 : 5,
+        landmark:change != "landmark",same:==),change == "ok",change)
+    }
+  }
+
   private func scene(_ change: String = "", binding:LiveFieldBinding? = nil) -> LiveEditScene<Int>? {
     var field = LiveNode(role:"AXTextArea", label:"Draft", value:"a🟠", frame:box, handle:2, focused:true)
     var label = LiveNode(role:"AXHeading", label:"Project", frame:box.offsetBy(dx:0, dy:-90), handle:3)
