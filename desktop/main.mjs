@@ -43,7 +43,7 @@ import { createConnectionSetup } from './connectionSetup.mjs';
 import { createBankSignIn } from './bankSignIn.mjs';
 import { createHostPairing, pairedHost } from './hostPairing.mjs';
 import { desktopKey, remotePipe, pairedLink } from './pairedLink.mjs';
-import { allowMainNavigationExternal, allowPermissionCheck, allowWindowOpenExternal, decideFrameNavigation, isTrustedUiPermissionRequest, originOf, youtubeEmbedReferer } from './embedSecurity.mjs';
+import { allowMainNavigationExternal, allowPermissionCheck, allowWindowOpenExternal, decideFrameNavigation, isTrustedDisplayMediaRequest, isTrustedUiPermissionRequest, originOf, youtubeEmbedReferer } from './embedSecurity.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
@@ -513,6 +513,25 @@ app.whenReady().then(() => {
     details,
     uiOrigins: UI_ORIGINS,
   }));
+  session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
+    const isDeckMainFrame = Boolean(
+      request?.frame &&
+      [...windows.values(), ...popoutWindows.values()].some((e) => e.win.webContents.mainFrame === request.frame),
+    );
+    const trusted = isTrustedDisplayMediaRequest({
+      isDeckWindow: isDeckMainFrame,
+      contentsUrl: request?.frame?.url ?? '',
+      request,
+      uiOrigins: UI_ORIGINS,
+    });
+    if (!trusted) {
+      callback({});
+      return;
+    }
+    // macOS 15+ uses the native system picker when useSystemPicker is enabled.
+    // Never silently auto-select a display source if the native picker is unavailable.
+    callback({});
+  }, { useSystemPicker: true });
   session.defaultSession.webRequest.onBeforeSendHeaders(
     { urls: ['https://www.youtube-nocookie.com/embed/*', 'https://www.youtube.com/embed/*'] },
     (details, callback) => {

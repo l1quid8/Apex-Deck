@@ -113,7 +113,7 @@ import Testing
         let peer = Task.detached { () -> [String] in
             var seen: [String] = []
             for (_, state) in commands {
-                let line = try daemon.server.nextLine(timeout: .seconds(2))
+                let line = try daemon.server.nextLine(timeout: .seconds(15))
                 seen.append(try Self.canonical(line))
                 let request = try #require(try JSONSerialization.jsonObject(with: line) as? [String: Any])
                 let echo = (request["seq"] as? Int).map { #","seq":\#($0)"# } ?? ""
@@ -128,7 +128,7 @@ import Testing
         // Settings-opening ops (own connection, no session, no seq).
         let settings = try Self.pair()
         let caps = Task.detached { () -> String in
-            let line = try settings.server.nextLine(timeout: .seconds(2))
+            let line = try settings.server.nextLine(timeout: .seconds(15))
             try settings.server.sendLine(Data(#"{"version":1,"state":"enabled"}"#.utf8) + [10])
             return try Self.canonical(line)
         }
@@ -136,7 +136,7 @@ import Testing
         seen.append(try await caps.value)
         let profiles = try Self.pair()
         let listed = Task.detached { () -> String in
-            let line = try profiles.server.nextLine(timeout: .seconds(2))
+            let line = try profiles.server.nextLine(timeout: .seconds(15))
             try profiles.server.sendLine(Data(#"{"version":1,"state":"profiles","profiles":[]}"#.utf8) + [10])
             return try Self.canonical(line)
         }

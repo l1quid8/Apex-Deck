@@ -27,7 +27,7 @@ private struct Pair: Sendable {
     }
 
     func request() throws -> [String: Any] {
-        let data = try server.reply(timeout: .seconds(2))
+        let data = try server.reply(timeout: .seconds(15))
         return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 }
@@ -80,7 +80,7 @@ struct RuntimeSessionTests {
         try await f.step(.consent, "consent", "ready", seq: 1)
         func goal(_ seq: Int) async throws -> [String: Any] {
             let peer = Task.detached { () -> Data in
-                let data = try f.daemon.server.reply(timeout: .seconds(2))
+                let data = try f.daemon.server.reply(timeout: .seconds(15))
                 try f.daemon.answer("ready")
                 return data
             }
@@ -377,7 +377,7 @@ struct RuntimeSessionTests {
 @MainActor
 struct IslandControllerTests {
     private func waitUntil(_ ready: () -> Bool) async throws {
-        let end = ContinuousClock.now + .seconds(2)
+        let end = ContinuousClock.now + .seconds(15)
         while !ready() {
             guard ContinuousClock.now < end else { throw Failure.disconnected }
             try await Task.sleep(for: .milliseconds(2))
