@@ -20,15 +20,21 @@ test("active composer identity follows the mounted draft across equivalent rooms
       define:{ "process.env.NODE_ENV":JSON.stringify("production"), __APP_VERSION__:JSON.stringify("test"), __APP_BUILD__:JSON.stringify("test") },
       build:{ outDir:dir,emptyOutDir:false,minify:false,lib:{
         entry:path.resolve("tests/fixtures/composer-routing.mjs"),name:"ComposerCheck",
-        formats:["iife"],fileName:() => "fixture.js",
+        formats:["iife"],fileName:() => "fixture.js",cssFileName:"fixture",
       } },
     });
+    // Vite emits the component styles separately. Without them the
+    // landing canvas grows its observed parent on every backing resize.
+    const styles = fs.readFileSync(path.join(dir,"fixture.css"),"utf8");
+    assert.match(styles,/\.landing-texture-wrap\b/);
+    assert.doesNotMatch(styles,/<\/style/i);
     fs.writeFileSync(path.join(dir,"error.js"),`
       const fail = reason => document.body.dataset.outcome ??= String(reason).slice(0,100);
       window.addEventListener("error",e=>fail(e.message));
       window.addEventListener("unhandledrejection",e=>fail(e.reason));`);
     fs.writeFileSync(html,`<!doctype html><meta charset="utf-8">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:">
+      <style>${styles}</style>
       <body><main></main><aside></aside><script src="./error.js"></script><script src="./fixture.js"></script></body>`);
     if (process.env.COMPOSER_HEADLESS_SHELL) {
       const output = execFileSync(process.env.COMPOSER_HEADLESS_SHELL,
