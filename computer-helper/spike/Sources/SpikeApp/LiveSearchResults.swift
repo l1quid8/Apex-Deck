@@ -90,10 +90,12 @@ struct LiveSearchResults<H: Equatable>: Equatable {
   let form: LiveSearchForm<H>
   let rows: [Row]
   let inventory: LiveResultList<H>
+  let queryPeer: LiveQueryPeer<H>?
 
   init?(area: H, origin: LiveWebProof.Page, bounds: CGRect, title: String?,
     form: LiveSearchForm<H>?, nodes: [LiveNode<H>], proof: (H) -> LiveWebProof?, owned: (H) -> Bool,
-    headingOf: (H,H) -> Bool, inventory: ([H]) -> LiveResultList<H>?) {
+    headingOf: (H,H) -> Bool, inventory: ([H]) -> LiveResultList<H>?,
+    queryPeer: ((Row) -> LiveQueryPeer<H>?)? = nil) {
     guard !bounds.isEmpty, nodes.count < LiveObservationBuilder.maxElements,
       let form, let units = form.field.exact.value, !units.isEmpty, units.count <= 120,
       owned(form.field.handle), owned(form.button.handle),
@@ -132,7 +134,13 @@ struct LiveSearchResults<H: Equatable>: Equatable {
         || $0.title == row.title }) else { return nil }
       visible.append(row)
     }
-    guard visible.count >= 2 else { return nil }
+    let peer: LiveQueryPeer<H>?
+    if visible.count == 1, let corroborated = queryPeer?(visible[0]) {
+      peer = corroborated
+    } else {
+      guard visible.count >= 2 else { return nil }
+      peer = nil
+    }
     visible.sort { $0.control.frame.minY < $1.control.frame.minY }
     var bottom = top, left = bounds.minX, right = bounds.maxX
     for row in visible {
@@ -142,7 +150,9 @@ struct LiveSearchResults<H: Equatable>: Equatable {
       guard left < right, box.minY >= bottom else { return nil }
       bottom = box.maxY
     }
-    guard let pinned = inventory(visible.map(\.control.handle)) else { return nil }
+    guard let pinned = inventory(visible.map(\.control.handle) + (peer.map { [$0.link] } ?? [])) else { return nil }
+    if let peer, peer.container != pinned.container || peer.branches != pinned.branches { return nil }
+    self.queryPeer = peer
     self.inventory = pinned
     self.area = area
     self.bounds = bounds
@@ -157,7 +167,7 @@ struct LiveSearchResults<H: Equatable>: Equatable {
   /// positive duration outside the title. Do not silently skip a row
   /// with ambiguous metadata and promote another one in its place.
   func media(at position: UInt64) -> (control:Control,duration:Double)? {
-    guard (1...5).contains(position), rows.count >= position else { return nil }
+    guard queryPeer == nil, rows.count >= 2, (1...5).contains(position), rows.count >= position else { return nil }
     var duration = 0
     for row in rows.prefix(Int(position)) {
       let label = row.control.exact.label
@@ -224,6 +234,11 @@ struct LiveEditedResults<H: Equatable> {
 }
 
 extension LiveSearchResults where H == AXUIElement {
+  func queryCurrent(owner: pid_t) -> Bool {
+    if let queryPeer { return queryPeer.current(owner:owner,inventory:inventory) }
+    return inventory.current()
+  }
+
   static func headingOf(_ heading: AXUIElement, link: AXUIElement) -> Bool {
     guard pid(heading) == pid(link), string(heading,kAXRoleAttribute) == "AXHeading",
       let parent = element(heading,kAXParentAttribute) else { return false }

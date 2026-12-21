@@ -3508,14 +3508,18 @@ extension LiveHelperBackend {
   }
 
   private func resultList(_ web: LiveWebView, nodes: [LiveNode<AXUIElement>], in t: WindowTarget,
-    original: SearchForm? = nil) -> Results? {
+    original: SearchForm? = nil, forQuery: Bool = false) -> Results? {
     let document = web.document
+    let peer: ((Results.Row) -> LiveQueryPeer<AXUIElement>?)? = forQuery ? { row in
+      LiveQueryPeer.capture(row:row,area:document.area,page:document.page,bounds:document.bounds,
+        owner:t.app.processIdentifier)
+    } : nil
     return Results(area:document.area,origin:document.page,bounds:document.bounds,
       title:string(document.area,kAXTitleAttribute),form:original ?? web.form,nodes:nodes,
       proof:{ web.links[$0] },owned:{ node in
         pid(node) == t.app.processIdentifier && self.belongs(node,to:t.window) && !self.protectedElement(node)
           && LiveWebView.topDocument(node,is:document.area)
-      },headingOf:Results.headingOf,inventory:{ LiveResultList.read($0,area:document.area) })
+      },headingOf:Results.headingOf,inventory:{ LiveResultList.read($0,area:document.area) },queryPeer:peer)
   }
 
   private func resultHolds(_ read: ResultView, in t: WindowTarget) -> Bool {
@@ -3731,7 +3735,7 @@ extension LiveHelperBackend {
         let chrome = selectedTab(t,document:document) else { throw Refusal("content_changed") }
       source = .home(form,chrome)
     } else {
-      guard let results = resultList(web,nodes:read.nodes,in:t) else { throw Refusal("content_changed") }
+      guard let results = resultList(web,nodes:read.nodes,in:t,forQuery:true) else { throw Refusal("content_changed") }
       source = .results(results)
     }
     guard let binding = web.fields[source.form.field.handle],
@@ -3812,7 +3816,7 @@ extension LiveHelperBackend {
     guard let form = web.form, let state = LiveFocusedEdit.read(field), state.value.utf16.elementsEqual(query.utf16),
       let proof = SearchTransition(source:pin.source,form:form,frame:frame,query:query,selection:state.selection),
       proof.matches(form:form,query:query,selection:state.selection,rows:{
-        self.resultList(web,nodes:read.nodes,in:t,original:$0)
+        self.resultList(web,nodes:read.nodes,in:t,original:$0,forQuery:true)
       }),
       let current = pageInfo(t,strictSurface:true).1, pin.document.matches(current),
       proof.holds(current,in:t), pin.stamp.sameStream(as:captureFrame), same(focusedElement(t),field),
@@ -3895,7 +3899,7 @@ extension LiveHelperBackend {
       guard web.form == form, let snapshot = LiveFocusedEdit.read(form.field.handle),
         snapshot.value.utf16.elementsEqual(source.query.utf16),
         original.matches(form:form,query:source.query,selection:snapshot.selection,rows:{
-          self.resultList(web,nodes:read.nodes,in:t,original:$0)
+          self.resultList(web,nodes:read.nodes,in:t,original:$0,forQuery:true)
         }) else { return nil }
     }
     guard searchHolds(source,form:form,in:t,exempt:exempt) else { return nil }

@@ -42,7 +42,8 @@ struct LiveTabLink<H: Equatable>: Equatable {
     }
     guard let (node,link) = match, let frame = node.frame, let target = link.target else { return nil }
     if let results {
-      guard results.revision == origin.revision, origin.address.utf8.elementsEqual(results.address),
+      guard results.queryPeer == nil, results.rows.count >= 2,
+        results.revision == origin.revision, origin.address.utf8.elementsEqual(results.address),
         bounds == results.bounds, results.rows.contains(where:{
           $0.control.handle == node.handle && $0.control.frame == frame && $0.title == goal.units &&
             target.address.utf8.elementsEqual($0.address)

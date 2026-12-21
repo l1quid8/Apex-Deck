@@ -64,7 +64,7 @@ enum LiveQuerySource {
     let owner = t.app.processIdentifier
     switch self {
     case .results(let rows):
-      return rows.holds(in:doc,owner:owner,focusedFrame:focusedFrame) && rows.inventory.current()
+      return rows.holds(in:doc,owner:owner,focusedFrame:focusedFrame) && rows.queryCurrent(owner:owner)
     case .home(let form,let chrome):
       return form.field.exact.value == [] && Self.homeHolds(form,chrome:chrome,document:doc,in:t,focusedFrame:focusedFrame)
     }
@@ -123,7 +123,7 @@ struct LiveQueryEdit {
   func holds(_ doc: LiveWebView.Document, in t: WindowTarget) -> Bool {
     if let original {
       return original.before.holds(in:doc,owner:t.app.processIdentifier,edited:original)
-        && original.before.inventory.current()
+        && original.before.queryCurrent(owner:t.app.processIdentifier)
     }
     guard let chrome = source.tab else { return false }
     return LiveQuerySource.homeHolds(form,chrome:chrome,document:doc,in:t)
@@ -131,7 +131,7 @@ struct LiveQueryEdit {
 
   func current(in t: WindowTarget) -> Bool {
     switch source {
-    case .results(let before): return original != nil && before.inventory.current()
+    case .results(let before): return original != nil && before.queryCurrent(owner:t.app.processIdentifier)
     case .home(_,let chrome): return chrome.selectedReady(owner:t.app.processIdentifier,window:t.window)
     }
   }
