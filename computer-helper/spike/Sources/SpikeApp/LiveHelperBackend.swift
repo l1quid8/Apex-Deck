@@ -3395,8 +3395,9 @@ extension LiveHelperBackend {
         guard Input.idlePointer(), same(focusedElement(t),approved.focus),
           self.tabFocus(approved.focus,owner:owner,document:approved.document,chrome:chrome,afterPress:false),
           self.linkHolds(link,document:approved.document,in:t) else { throw Refusal("target_changed") }
-        try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:open,front:front)
-        sent = true
+        try Input.commitPointer(idle:{ Input.idlePointer() },finalCheck:{
+          try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:open,front:front)
+        },willSend:{ sent = true })
       }
       guard sent else { throw Refusal("target_changed") }
       let verified = try LiveOpenedTab.confirm(check:gate,read:{ () -> LiveOpenedTab.Sample<TabView> in

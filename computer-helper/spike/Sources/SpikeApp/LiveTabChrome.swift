@@ -20,8 +20,15 @@ struct LiveTabChrome {
       && strip.sameSource(other.strip)
   }
 
+  static func grew(_ prior: CGRect, to current: CGRect) -> Bool {
+    // The native group can grow horizontally inside the same verified
+    // window. Both snapshots independently bound every tab to the strip.
+    prior.origin == current.origin && prior.height == current.height && current.width >= prior.width
+      && !prior.isEmpty && !current.isInfinite && current.width.isFinite
+  }
+
   func addedOne(_ other: Self) -> Bool {
-    same(group,other.group) && frame == other.frame && metrics == other.metrics
+    same(group,other.group) && Self.grew(frame,to:other.frame) && metrics == other.metrics
       && windows.matches(other.windows,afterPress:true) && strip.openedOne(other.strip)
   }
 

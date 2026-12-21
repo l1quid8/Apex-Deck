@@ -132,6 +132,41 @@ final class LiveTabTests: XCTestCase {
     XCTAssertFalse(before.openedOne(named))
   }
 
+  func testAnInventoryCanPinRawMixedTitlesWithoutAuthorizingTitleMatching() throws {
+    func inventory(_ labels: [String], _ selected: Int, _ page: String) -> Tabs? {
+      let buttons = labels.enumerated().map { i,text in
+        Tabs.Button(handle:i+1,label:text,selected:i == selected,frame:CGRect(x:i*120,y:32,width:120,height:30))
+      }
+      return Tabs(goal:nil,buttons:buttons,pageTitle:page,metrics:true)
+    }
+    let labels = ["Start"+suffix,"Reference"+suffix,"Harbor"]
+    let before = try XCTUnwrap(inventory(labels,2,"Harbor"))
+    XCTAssertNil(strip(labels))
+    XCTAssertTrue(before.sameSource(try XCTUnwrap(inventory(labels,2,"Harbor"))))
+    XCTAssertTrue(before.openedOne(try XCTUnwrap(inventory(labels+["Note"],3,"Note"))))
+    let changed = ["Start - Memory usage - 3 MB","Reference"+suffix,"Harbor"]
+    XCTAssertFalse(before.sameSource(try XCTUnwrap(inventory(changed,2,"Harbor"))))
+    XCTAssertFalse(before.openedOne(try XCTUnwrap(inventory(changed+["Note"],3,"Note"))))
+    XCTAssertNil(inventory(labels,2,"Start"))
+    XCTAssertNil(inventory(["Start"+suffix,"Start"],1,"Start"))
+    XCTAssertNil(inventory(["Start - Memory usage - unknown","Note"],1,"Note"))
+    // The formerly selected item acquires its first native measurement
+    // when it moves into the background. Other titles stay pinned.
+    let moved = ["Start"+suffix,"Reference"+suffix,"Harbor"+suffix,"Note"]
+    XCTAssertTrue(before.openedOne(try XCTUnwrap(inventory(moved,3,"Note"))))
+    for wrong in ["Else"+suffix,"Harbor extra"+suffix,"harbor"+suffix] {
+      var items = moved
+      items[2] = wrong
+      XCTAssertFalse(before.openedOne(try XCTUnwrap(inventory(items,3,"Note"))))
+    }
+    let old = CGRect(x:86,y:29,width:986,height:40)
+    XCTAssertTrue(LiveTabChrome.grew(old,to:old))
+    XCTAssertTrue(LiveTabChrome.grew(old,to:CGRect(x:86,y:29,width:1160,height:40)))
+    XCTAssertFalse(LiveTabChrome.grew(old,to:old.offsetBy(dx:3,dy:0)))
+    XCTAssertFalse(LiveTabChrome.grew(old,to:old.insetBy(dx:1,dy:0)))
+    XCTAssertFalse(LiveTabChrome.grew(old,to:CGRect(x:86,y:29,width:1160,height:44)))
+  }
+
   func testTabOperationHasNoDestinationAddressKeysOrFallback() {
     for bad in ["","   "," title","title ","title\n","title\u{2028}x","Review…","Review...","a\u{202e}b",String(repeating:"x",count:101)] {
       XCTAssertNil(LiveTabTitle(["title":bad]),bad)

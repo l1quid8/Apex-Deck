@@ -69,8 +69,15 @@ fn ordinal(s: &str) -> Option<u32> {
 /// Losing the link by opening a blank tab first cannot satisfy it. A bare
 /// request for an empty tab retains its normal path.
 fn link_disposition(words: &[&str]) -> Result<bool, ()> {
-    let Some(rest) = words.strip_prefix(&["open"]) else { return Ok(false) };
-    if !rest.contains(&"new") || !rest.contains(&"tab") { return Ok(false); }
+    // Detect the requested disposition independently of whether the
+    // entire instruction is admissible. A compound or qualified form
+    // cannot fall through to a planner-generated blank-tab shortcut.
+    let has = |word: &str| words.iter().any(|part| {
+        part.trim_matches(|c: char| c.is_ascii_punctuation()) == word
+    });
+    if !has("open") || !has("new") || !has("tab") { return Ok(false); }
+    let words = words.strip_prefix(&["please"]).unwrap_or(words);
+    let rest = words.strip_prefix(&["open"]).ok_or(())?;
     if matches!(rest, ["a","new","tab"] | ["new","tab"]) { return Ok(false); }
     let rest = rest.strip_prefix(&["the","link"]).or_else(||rest.strip_prefix(&["link"])).unwrap_or(rest);
     let tail = rest.strip_prefix(&["v1","in","a","new"]).ok_or(())?;
@@ -84,16 +91,17 @@ fn link_disposition(words: &[&str]) -> Result<bool, ()> {
 /// No inference about content, app, focus or ranges here. A compound,
 /// conditional or malformed document request never falls back to free planning.
 pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
-    if goal.field.is_some() || goal.then.is_some() { return Ok(None); }
     let lower = goal.text.trim().to_ascii_lowercase();
     let words: Vec<_> = lower.strip_suffix('.').unwrap_or(&lower).split_whitespace().collect();
+    let link = link_disposition(&words)?;
+    if goal.field.is_some() || goal.then.is_some() { return if link { Err(()) } else { Ok(None) }; }
     let literal = |key: &str| -> Result<&str, ()> {
         goal.handles.get(key).map(String::as_str).filter(|s| {
             !s.trim().is_empty() && s.encode_utf16().count() <= 100
                 && !s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '“' | '”' | '"'))
         }).ok_or(())
     };
-    if link_disposition(&words)? {
+    if link {
         let title = literal("v1")?;
         if title != title.trim() || goal.handles.len() != 1 || title.contains('…') || title.ends_with("...") {
             return Err(());
@@ -376,6 +384,7 @@ mod tests {
     #[test]
     fn only_one_named_link_and_explicit_active_destination() {
         for text in ["Open “Route 5” in a new tab and switch to it.",
+                     "Please open “Route 5” in a new active tab.",
                      "Open the link \"Route 5\" in a new active tab",
                      "Open link “Route 5” in a new foreground tab"] {
             let goal = Goal::parse(text).unwrap();
@@ -385,6 +394,8 @@ mod tests {
             assert!(matches!(parse(&Goal::parse(text).unwrap()),Ok(None)),"{text}");
         }
         for text in ["Open “left” and “right” in a new active tab","Open that in a new active tab",
+                     "Can you open “left” in a new active tab and then delete it",
+                     "First open “left” in a new active tab", "Could you please open “left” in a new tab",
                      "Open “left” in a new tab and close it", "Open “left” in a new tab and switch to it if available",
                      "Open “left” in a new background tab", "Open “…” in a new active tab",
                      "Open v1 in a new tab and switch to it", "Open “  left” in a new active tab"] {

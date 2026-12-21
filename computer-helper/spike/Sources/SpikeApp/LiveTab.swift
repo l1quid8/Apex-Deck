@@ -77,7 +77,9 @@ struct LiveTabStrip<Handle: Equatable> {
     let decorated = buttons.contains { $0.label.contains(Self.separator) }
     guard !decorated || metrics else { return nil }
     let titles: [[UInt16]] = buttons.compactMap { button in
-      if decorated { return Self.undecorated(button.label).map { Array($0.utf16) } }
+      if decorated && (goal != nil || button.label.contains(Self.separator)) {
+        return Self.undecorated(button.label).map { Array($0.utf16) }
+      }
       return Array(button.label.utf16)
     }
     guard titles.count == buttons.count, titles[selected].elementsEqual(pageTitle.utf16),
@@ -88,7 +90,9 @@ struct LiveTabStrip<Handle: Equatable> {
     } else { target = selected }
     inventory = goal == nil
     self.buttons = buttons
-    self.titles = titles
+    // A new tab can initially omit its memory reading. An inventory never
+    // selects by name. Pin every raw label, including any existing metric.
+    self.titles = goal == nil ? buttons.map { Array($0.label.utf16) } : titles
     self.decorated = decorated
     self.selected = selected
   }
@@ -109,12 +113,19 @@ struct LiveTabStrip<Handle: Equatable> {
   /// handle from the comparison, retaining every previous handle and title
   /// in order. The destination document must also independently match.
   func openedOne(_ next: Self) -> Bool {
-    guard inventory, next.inventory, decorated == next.decorated,
+    guard inventory, next.inventory,
       buttons.count + 1 == next.buttons.count,
       !buttons.contains(where:{ $0.handle == next.buttons[next.selected].handle }) else { return false }
     return buttons.indices.allSatisfy { original in
       let index = original < next.selected ? original : original + 1
-      return buttons[original].handle == next.buttons[index].handle && titles[original] == next.titles[index]
+      guard buttons[original].handle == next.buttons[index].handle else { return false }
+      if titles[original] == next.titles[index] { return true }
+      // Only the previously selected tab may gain its first measurement.
+      // Its original raw title was corroborated by the active document.
+      guard original == selected, next.decorated,
+        !buttons[original].label.contains(Self.separator),
+        let clean = Self.undecorated(next.buttons[index].label) else { return false }
+      return clean.utf16.elementsEqual(titles[original])
     }
   }
 }

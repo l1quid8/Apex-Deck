@@ -82,6 +82,24 @@ final class LiveTabLinkTests: XCTestCase {
     }
   }
 
+  func testAnIneligibleLinkWithTheSameChildTitleStillMakesTheNameAmbiguous() throws {
+    let goal = try XCTUnwrap(LiveTabTitle(["title":label,"disposition":"new_active"]))
+    let page = try XCTUnwrap(LiveWebProof.Page(URL(string:source),revision:1))
+    let internalLink = Node(role:"AXLink",label:label+" 3 minutes",frame:CGRect(x:25,y:115,width:300,height:40),
+      actions:["AXPress"],handle:1)
+    let text = Node(role:"AXStaticText",label:label,frame:CGRect(x:25,y:120,width:200,height:20),handle:2)
+    let external = Node(role:"AXLink",label:label+" 4 minutes",enabled:false,
+      frame:CGRect(x:25,y:185,width:300,height:40),actions:["AXPress"],handle:3)
+    let secondText = Node(role:"AXStaticText",label:"",value:label,frame:CGRect(x:25,y:190,width:200,height:20),handle:4)
+    let proof = try XCTUnwrap(LiveWebProof(origin:page,link:URL(string:target),title:label))
+    func read(_ nodes:[Node])->Link? {
+      Link(goal,origin:page,bounds:frame,nodes:nodes,proof:{ $0==1 ? proof : nil },safe:{ _ in true })
+    }
+    XCTAssertNotNil(read([internalLink,text]))
+    XCTAssertNil(read([internalLink,text,external,secondText]))
+    XCTAssertNil(read([external,secondText,internalLink,text]))
+  }
+
   func testSingleMousePairCarriesDispositionWithoutModifierKeysOrGlobalInput() throws {
     let spot = CGPoint(x:40,y:50)
     let pair = try Input.activeTabEvents(at:spot)
@@ -92,6 +110,25 @@ final class LiveTabLinkTests: XCTestCase {
       XCTAssertEqual(event.location,spot)
     }
     XCTAssertThrowsError(try Input.activeTabEvents(at:CGPoint(x:CGFloat.nan,y:0)))
+  }
+
+  func testStripAnimationWaitsReadOnlyWithStopChecksBeforeTheFirstSample() throws {
+    enum Stop: Error { case stop }
+    for interrupt in [false,true] {
+      var clock=0.0, reads=0
+      do {
+        let ok = try LiveOpenedTab.confirm(check:{
+          if interrupt && clock >= 0.09 { throw Stop.stop }
+        }, read:{ () -> LiveOpenedTab.Sample<Int> in
+          reads += 1
+          return .loaded(clock < 0.24 ? 1124 : 1160)
+        },same:{ $0 == $1 },now:{ clock },wait:{ clock += 0.09 })
+        XCTAssertFalse(interrupt)
+        XCTAssertTrue(ok)
+        XCTAssertGreaterThanOrEqual(clock,0.33)
+      } catch { XCTAssertTrue(interrupt) }
+      XCTAssertEqual(reads,interrupt ? 0 : 2)
+    }
   }
 }
 #endif

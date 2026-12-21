@@ -16,13 +16,22 @@ struct LiveTabLink<H: Equatable>: Equatable {
   init?(_ goal: LiveTabTitle, origin: LiveWebProof.Page, bounds: CGRect, nodes: [LiveNode<H>],
     proof: (H) -> LiveWebProof?, safe: (H) -> Bool) {
     guard goal.opensLink, nodes.count < LiveObservationBuilder.maxElements else { return nil }
+    // Count matching visible names before URL or enabled-state filtering.
+    // Overlapping text can veto a choice but never authorize a press.
+    let labels = nodes.compactMap { node -> CGRect? in
+      guard node.role == "AXStaticText", node.recognized == nil,
+        (node.label.isEmpty ? node.value ?? "" : node.label).utf16.elementsEqual(goal.units),
+        let frame = node.frame, !frame.isEmpty else { return nil }
+      return frame
+    }
     var match: (LiveNode<H>,LiveWebProof)?
     for node in nodes where node.role == "AXLink" {
       let candidate = proof(node.handle)
       let named = node.label.utf16.elementsEqual(goal.units)
       let child = candidate?.title?.utf16.elementsEqual(goal.units) == true
-      guard named || child else { continue }
-      guard match == nil, let candidate, candidate.stillAtOrigin(origin), candidate.target != nil,
+      let possible = node.frame.map { box in labels.contains(where:{ box.insetBy(dx:-1,dy:-1).contains($0) }) } ?? false
+      guard named || child || possible else { continue }
+      guard named || child, match == nil, let candidate, candidate.stillAtOrigin(origin), candidate.target != nil,
         candidate.query == nil, node.enabled, node.enabledRead == true, node.recognized == nil,
         !Policy.protectedRole(node.role,node.subrole), node.actions.contains(kAXPressAction),
         let frame = node.frame, !frame.isEmpty, !frame.isInfinite, bounds.contains(frame),
@@ -49,6 +58,14 @@ enum LiveOpenedTab {
     now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
     wait: () -> Void = { Thread.sleep(forTimeInterval:0.09) }) rethrows -> Bool {
     let deadline = now() + 3.4
+    // A browser can expose the new web area while the native tab strip
+    // is still expanding. Let it settle once before comparing geometry.
+    // The pause consumes the original budget and cannot repeat a click.
+    for _ in 0..<3 {
+      try check()
+      guard now() < deadline else { return false }
+      wait()
+    }
     var first: T?
     for _ in 0..<32 {
       try check()
