@@ -180,7 +180,8 @@ sudo systemctl start apex-deck-update@l1quid8.service
 
 The service user needs Git, Python 3.10+, and Cargo on `~/.cargo/bin` or the
 system PATH. Builds use a separate `~/.cache/apex-deck-update/` checkout and
-target directory. The published source tag and carry patches are recorded in
+target directory. After a successful install the updater deletes that target
+directory; the next release builds from scratch. The published source tag and carry patches are recorded in
 the candidate receipt; patched binaries truthfully report `-dirty`.
 
 Configuration may include `"unit":"apex-daemon-managed@l1quid8.service"` when

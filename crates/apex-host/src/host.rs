@@ -769,6 +769,8 @@ impl Host {
             host.start_pr_watcher();
             host.start_merged_folder_sweep();
         }
+        #[cfg(unix)]
+        crate::project_process::homes::sweep_at_start(&host.paths.data);
         host.start_command_wake();
         host.resume_finance_pending_links();
         Ok(host)
