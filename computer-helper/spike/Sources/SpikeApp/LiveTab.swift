@@ -173,6 +173,41 @@ enum LiveTabReadback {
     return now() < deadline
   }
 
+  /// A lack of writable text attributes alone cannot exclude a protected
+  /// or editable control. Missing metadata is distinct from a failed read.
+  static func passive(_ read: (String) -> (AXError,CFTypeRef?)) -> Bool {
+    ["AXEditable","AXProtected","AXProtectedContent"].allSatisfy { key in
+      let (error,value) = read(key)
+      switch error {
+      case .attributeUnsupported, .noValue: return value == nil
+      case .success:
+        guard let value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value as? Bool == false
+      default: return false
+      }
+    }
+  }
+
+  /// A switch can restore focus to a link. This readback has no action
+  /// path and is never available for opening links or navigating a tab.
+  static func restoredLink<H: Equatable>(goal: LiveTabTitle?, afterPress: Bool, selectedTarget: Bool,
+    subrole: String?, enabled: Bool?, focused: Bool?, bounds: CGRect?, document: CGRect,
+    focus: H, area: H, isolated: () -> Bool, readOnly: () -> Bool,
+    parent: (H) -> H?, layout: (H) -> (String,String)?) -> Bool {
+    guard afterPress, let goal, !goal.opensLink, goal.address == nil, !goal.units.isEmpty,
+      selectedTarget, focus != area, subrole == "", enabled == true, focused == true,
+      let bounds, bounds.width > 0, bounds.height > 0, !bounds.isInfinite,
+      !document.isEmpty, !document.isInfinite, document.contains(bounds),
+      isolated(), readOnly() else { return false }
+    var first = true
+    return LiveWebField.path(from:focus,to:area,parent:parent,group:{ node in
+      defer { first = false }
+      guard let (role,kind) = layout(node), !Policy.protectedRole(role,kind) else { return false }
+      if role == "AXHeading" { return first && kind.isEmpty }
+      return role == "AXGroup" && (kind.isEmpty || kind == "AXLandmarkMain")
+    }) != nil
+  }
+
   /// Browsers restore the selected page's keyboard focus on activation.
   /// This can corroborate the destination, never authorize a tab press.
   static func restoredField(afterPress: Bool, selectedTarget: Bool, role: String, subrole: String?,

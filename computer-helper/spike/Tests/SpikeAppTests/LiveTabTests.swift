@@ -30,6 +30,71 @@ final class LiveTabTests: XCTestCase {
     XCTAssertFalse(allowed(rect:document.offsetBy(dx:0,dy:-1)))
   }
 
+  func testRestoredLinkCannotAuthorizeInputOrVerifyAnOpenedLink() throws {
+    let title = try XCTUnwrap(LiveTabTitle(["title":"Notes"]))
+    let open = try XCTUnwrap(LiveTabTitle(["title":"Notes","disposition":"new_active"]))
+    let blank = try XCTUnwrap(LiveTabTitle(["source":"blank","browser":"Brave",
+      "address":"https://example.org/","phase":"stage"]))
+    let page = CGRect(x:0,y:80,width:800,height:600)
+    typealias Kind = (String,String)
+    func allowed(_ goal: LiveTabTitle? = title, after: Bool = true, selected: Bool = true,
+      subrole: String? = "", focused: Bool? = true, enabled: Bool? = true,
+      frame: CGRect? = CGRect(x:20,y:80,width:30,height:20), isolated: Bool = true,
+      readOnly: Bool = true, middle: Kind? = ("AXGroup","AXLandmarkMain"),
+      head: Kind = ("AXHeading",""), up: Int? = 9) -> Bool {
+      LiveTabReadback.restoredLink(goal:goal,afterPress:after,selectedTarget:selected,
+        subrole:subrole,enabled:enabled,focused:focused,bounds:frame,document:page,
+        focus:1,area:9,isolated:{ isolated },readOnly:{ readOnly },parent:{
+          if $0 == 1 { return 2 }
+          if $0 == 2 { return 3 }
+          return up
+        },layout:{ $0 == 2 ? head : middle })
+    }
+    XCTAssertTrue(allowed())
+    XCTAssertTrue(allowed(head:("AXGroup","")))
+    XCTAssertFalse(allowed(nil))
+    XCTAssertFalse(allowed(open))
+    XCTAssertFalse(allowed(blank))
+    XCTAssertFalse(allowed(after:false))
+    XCTAssertFalse(allowed(selected:false))
+    XCTAssertFalse(allowed(focused:nil))
+    XCTAssertFalse(allowed(focused:false))
+    XCTAssertFalse(allowed(enabled:nil))
+    XCTAssertFalse(allowed(enabled:false))
+    XCTAssertFalse(allowed(subrole:nil))
+    XCTAssertFalse(allowed(subrole:"AXSecureTextField"))
+    XCTAssertFalse(allowed(frame:nil))
+    XCTAssertFalse(allowed(frame:.zero))
+    XCTAssertFalse(allowed(frame:page.offsetBy(dx:0,dy:-1)))
+    XCTAssertFalse(allowed(isolated:false))
+    XCTAssertFalse(allowed(readOnly:false))
+    XCTAssertFalse(allowed(middle:nil))
+    for role in ["AXWebArea","AXLink","AXSheet","AXDialog","AXMenu","AXHeading","AXWindow","AXTextField"] {
+      XCTAssertFalse(allowed(middle:(role,"")),role)
+    }
+    XCTAssertFalse(allowed(middle:("AXGroup","AXApplicationDialog")))
+    XCTAssertFalse(allowed(head:("AXHeading","AXSecureTextField")))
+    XCTAssertFalse(allowed(up:1))
+    XCTAssertFalse(allowed(up:2))
+    XCTAssertFalse(allowed(up:nil))
+  }
+
+  func testRestoredLinkAndItsAncestorsMustBePassive() {
+    for flag in ["AXEditable","AXProtected","AXProtectedContent"] {
+      func accepts(_ error: AXError, _ value: CFTypeRef? = nil) -> Bool {
+        LiveTabReadback.passive { $0 == flag ? (error,value) : (.attributeUnsupported,nil) }
+      }
+      XCTAssertTrue(accepts(.attributeUnsupported))
+      XCTAssertTrue(accepts(.noValue))
+      XCTAssertTrue(accepts(.success,kCFBooleanFalse))
+      XCTAssertFalse(accepts(.success,kCFBooleanTrue))
+      XCTAssertFalse(accepts(.success,NSNumber(value:0)))
+      XCTAssertFalse(accepts(.success))
+      XCTAssertFalse(accepts(.cannotComplete))
+      XCTAssertFalse(accepts(.failure,kCFBooleanFalse))
+    }
+  }
+
   func testTabFocusProofCannotOutliveTheAXDeadline() throws {
     var clock = 10.0
     var reads = 0

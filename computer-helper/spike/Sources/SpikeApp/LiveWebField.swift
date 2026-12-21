@@ -149,7 +149,7 @@ struct LiveWebField {
     }
   }
 
-  private static func noneditable(_ element: AXUIElement) -> Bool {
+  static func noneditable(_ element: AXUIElement) -> Bool {
     let deadline = Thread.current.threadDictionary["axDeadline"] as? Double
     return [kAXSelectedTextAttribute,kAXSelectedTextRangeAttribute,kAXValueAttribute].allSatisfy { key in
       if let deadline {

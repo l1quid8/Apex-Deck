@@ -3988,22 +3988,30 @@ extension LiveHelperBackend {
   }
 
   private func tabFocus(_ focus: AXUIElement, owner: pid_t, document: LiveWebView.Document,
-    chrome: LiveTabChrome, afterPress: Bool) -> Bool {
+    chrome: LiveTabChrome, afterPress: Bool, switchTitle: LiveTabTitle? = nil) -> Bool {
     guard let role = string(focus,kAXRoleAttribute) else { return false }
-    guard ActionCheck.textRoles.contains(role) else {
+    guard role == "AXLink" || ActionCheck.textRoles.contains(role) else {
       return !protectedElement(focus) && !editable(focus) &&
         (CFEqual(focus,document.area) || CFEqual(focus,chrome.strip.buttons[chrome.strip.selected].handle)
           || (role == kAXButtonRole && LiveWebView.topDocument(focus,is:document.area)))
     }
     // This branch never reads the field value, label or selected text.
     guard afterPress, chrome.strip.selected == chrome.strip.target else { return false }
-    func subrole(_ element: AXUIElement) -> String? {
-      guard let deadline = Thread.current.threadDictionary["axDeadline"] as? Double else { return nil }
+    func metadata(_ element: AXUIElement, _ name: String) -> (AXError,CFTypeRef?) {
+      guard let deadline = Thread.current.threadDictionary["axDeadline"] as? Double else { return (.failure,nil) }
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
       guard remaining >= 0.001, AXUIElementSetMessagingTimeout(element,Float(min(remaining,0.1))) == .success
-      else { return nil }
+      else { return (.failure,nil) }
       var value: CFTypeRef?
-      switch AXUIElementCopyAttributeValue(element,kAXSubroleAttribute as CFString,&value) {
+      let error = AXUIElementCopyAttributeValue(element,name as CFString,&value)
+      return (error,value)
+    }
+    func passive(_ node: AXUIElement) -> Bool {
+      LiveTabReadback.passive { metadata(node,$0) } && LiveWebField.noneditable(node)
+    }
+    func subrole(_ element: AXUIElement) -> String? {
+      let (error,value) = metadata(element,kAXSubroleAttribute)
+      switch error {
       case .success: return value as? String
       case .attributeUnsupported, .noValue: return ""
       default: return nil
@@ -4012,6 +4020,23 @@ extension LiveHelperBackend {
     func flag(_ key: String) -> Bool? {
       guard let value = attr(focus,key), CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
       return value as? Bool
+    }
+    if role == "AXLink" {
+      guard let switchTitle, let window = element(chrome.group,kAXWindowAttribute), pid(window) == owner,
+        pid(focus) == owner, same(element(focus,kAXWindowAttribute),window),
+        pid(document.area) == owner, same(element(document.area,kAXWindowAttribute),window) else { return false }
+      return LiveTabReadback.restoredLink(goal:switchTitle,afterPress:afterPress,
+        selectedTarget:chrome.strip.selected == chrome.strip.target,subrole:subrole(focus),
+        enabled:flag(kAXEnabledAttribute),focused:flag(kAXFocusedAttribute),bounds:rect(focus),
+        document:document.bounds,focus:focus,area:document.area,isolated:{
+          let root = AXUIElementCreateApplication(owner)
+          return attr(root,kAXWindowsAttribute) as? [AXUIElement] == [window]
+        },readOnly:{ passive(focus) },parent:{ element($0,kAXParentAttribute) },layout:{ node in
+          guard pid(node) == owner, same(element(node,kAXWindowAttribute),window),
+            let name = string(node,kAXRoleAttribute), let kind = subrole(node),
+            passive(node) else { return nil }
+          return (name,kind)
+        })
     }
     return LiveTabReadback.restoredField(afterPress:afterPress,selectedTarget:chrome.strip.selected == chrome.strip.target,
       role:role,subrole:subrole(focus),enabled:flag(kAXEnabledAttribute),focused:flag(kAXFocusedAttribute),
@@ -4036,7 +4061,7 @@ extension LiveHelperBackend {
       windowNumber(t.window) == t.windowID, string(t.window,kAXSubroleAttribute) == "AXStandardWindow",
       let windowTitle = string(t.window,kAXTitleAttribute), afterPress || windowTitle.utf16.elementsEqual(t.title.utf16),
       let focus = focusedElement(t), pid(focus) == owner, belongs(focus,to:t.window),
-      let document = pageInfo(t,strictSurface:opening).1,
+      let document = pageInfo(t,strictSurface:opening || afterPress).1,
       let chrome = ax.withDeadline(0.35,{
         LiveTabChrome.read(goal:opening ? nil : title,owner:owner,window:t.window,area:document.area,
           metrics:browser == "Brave")
@@ -4048,11 +4073,12 @@ extension LiveHelperBackend {
             idleField = LiveTabSource.read(focus,owner:owner,document:document)
             return idleField != nil
           }
-          return self.tabFocus(focus,owner:owner,document:document,chrome:chrome,afterPress:afterPress)
+          return self.tabFocus(focus,owner:owner,document:document,chrome:chrome,afterPress:afterPress,
+            switchTitle:afterPress && !opening ? title : nil)
         }
       }),
       !exempt.contains(where:{ $0.intersects(chrome.button.frame) }),
-      let fresh = pageInfo(t,strictSurface:opening).1, document.matches(fresh), same(focusedElement(t),focus)
+      let fresh = pageInfo(t,strictSurface:opening || afterPress).1, document.matches(fresh), same(focusedElement(t),focus)
     else { return nil }
     let frame = chrome.button.frame
     guard LiveNativePointer.owns(CGPoint(x:frame.midX,y:frame.midY),in:t) else { return nil }
