@@ -65,7 +65,13 @@ export function queuedViews(
 }
 
 /** Put a message that didn't go back in the box, ahead of anything typed since. */
-export function giveBack<F>(now: { text: string; files: F[] }, back: { text: string; files: F[] }): { text: string; files: F[] } {
+export function giveBack<F>(
+  now: { text: string; files: F[]; skills?: string[] },
+  back: { text: string; files: F[]; skills?: string[] },
+): { text: string; files: F[]; skills?: string[] } {
   const text = now.text.trim() ? `${back.text}\n${now.text}` : back.text;
-  return { text, files: [...back.files, ...now.files.filter((file) => !back.files.includes(file))] };
+  const files = [...back.files, ...now.files.filter((file) => !back.files.includes(file))];
+  if (now.skills === undefined && back.skills === undefined) return { text, files };
+  const merged = [...(back.skills ?? []), ...(now.skills ?? [])];
+  return { text, files, skills: [...new Set(merged)] };
 }

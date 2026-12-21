@@ -427,6 +427,7 @@ mod tests {
             text: text.into(),
             interactive_answers: None,
             keep_default: false,
+            skills: vec![],
         }
     }
 

@@ -25,6 +25,7 @@ import { ModelGatewaySettings } from "./ModelGatewaySettings";
 import { gatewayOwner } from "./modelGateway";
 import { ModsSettings } from "./ModsSettings";
 import { ExtensionsToolsSettings } from "./ExtensionsToolsSettings";
+import { DeckSkillsSettings } from "./DeckSkillsSettings";
 import { PhonesSettings } from "./PhonesSettings";
 import { PrintGrantSettings } from "./PrintGrantSettings";
 import { ComputerUseSettings } from "./ComputerUseSettings";
@@ -593,8 +594,9 @@ function GatewaySection({ backend, highlightId }: { backend: Backend; highlightI
 
 function ExtensionsSection({ backend, highlightId }: { backend: Backend; highlightId: string | null }) {
   return <>
-    <div className={highlightId?.startsWith('extension') ? 'search-highlight' : ''} id="extension-list"><ModsSettings backend={backend} /></div>
-    <div className={highlightId==='extension-mcp' || highlightId==='extension-skills' ? 'search-highlight' : ''} id="extension-mcp"><ExtensionsToolsSettings backend={backend} /></div>
+    <div className={highlightId==='extension-list' || highlightId==='extension-manage' ? 'search-highlight' : ''} id="extension-list"><ModsSettings backend={backend} /></div>
+    <div className={highlightId==='extension-skills' ? 'search-highlight' : ''} id="extension-skills"><DeckSkillsSettings /></div>
+    <div className={highlightId==='extension-mcp' ? 'search-highlight' : ''} id="extension-mcp"><ExtensionsToolsSettings backend={backend} /></div>
   </>;
 }
 

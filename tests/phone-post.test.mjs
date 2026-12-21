@@ -20,6 +20,30 @@ test("voice posts preserve correlation and prevent bot hops", async () => {
     ],
   ]);
 });
+test("voice posts forward selected skills alongside correlation", async () => {
+  const calls = [];
+  await postFromPhone(
+    { roomPostTo: async (...a) => calls.push(a) },
+    "room",
+    "hi",
+    ["null"],
+    { requestId: "v2" },
+    false,
+    ["ui-101"],
+  );
+  assert.deepEqual(calls, [
+    [
+      "room",
+      "hi",
+      ["null"],
+      false,
+      { client_turn_id: "v2", max_bot_hops: 0 },
+      undefined,
+      undefined,
+      ["ui-101"],
+    ],
+  ]);
+});
 test("typed posts go to the chosen bots", async () => {
   const calls = [];
   await postFromPhone(

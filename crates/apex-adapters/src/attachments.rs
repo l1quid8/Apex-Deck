@@ -312,7 +312,7 @@ mod tests {
             for folder in [&own, &sibling, &library] {
                 let request = TurnRequest { computer: None, system: String::new(), turns: vec![], unseen: vec![apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
                     seq: 1, speaker: speaker.clone(), text: format!("Attached image: {}", folder.join("picture.png").display()),
-                    servers: vec![], at: None,
+                    servers: vec![], skills: vec![], dropped_skills: vec![], at: None,
                 }], effort_override: None, access: None, plan: false, cwd: None, ..Default::default() };
                 assert_eq!(for_request(&request, &roots).is_ok(), folder == &own, "{speaker:?}: {}", folder.display());
             }
@@ -321,7 +321,7 @@ mod tests {
     }
     fn unseen(seq: usize, text: String) -> apex_core::Message {
         apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
-            seq, speaker: apex_core::Speaker::Human, text, servers: vec![], at: None }
+            seq, speaker: apex_core::Speaker::Human, text, servers: vec![], skills: vec![], dropped_skills: vec![], at: None }
     }
     fn queue(messages: Vec<apex_core::Message>) -> TurnRequest {
         TurnRequest { computer: None, system: String::new(), turns: vec![], unseen: messages, effort_override: None, access: None, plan: false, cwd: None, ..Default::default() }
@@ -604,6 +604,8 @@ mod tests {
                 speaker: apex_core::Speaker::Bot(apex_core::ParticipantId::new("venice")),
                 text,
                 servers: vec![],
+                skills: vec![],
+                dropped_skills: vec![],
                 at: None,
             }],
             effort_override: None,
