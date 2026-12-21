@@ -42,6 +42,19 @@
 .right-panel-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
 .right-panel-menu-sub { padding: 4px 8px 2px; font-size: 11px; color: var(--muted); }
 .right-panel-body { flex: 1; min-height: 0; overflow: auto; }
+/* The Goal/Loop tab's body: a plain slot the thread portals its controls into. */
+.right-runner-slot { display: flex; flex-direction: column; min-height: 0; min-width: 0; height: 100%; overflow: auto; }
+.right-runner-slot[hidden] { display: none; }
+/* The rail's Scheduled rows: a quiet line per loop, one dot for its state. */
+.scheduled-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 5px 8px 5px 10px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; font-size: 11px; text-align: left; }
+.scheduled-row:hover, .scheduled-row:focus-visible { background: var(--hover, rgba(127,127,127,.14)); }
+.scheduled-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.scheduled-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted, #888); }
+.scheduled-dot.running { background: var(--accent); }
+.scheduled-dot.needs-you { background: var(--warn, #e0a030); }
+.scheduled-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scheduled-cadence, .scheduled-status { flex: none; color: var(--muted); font-size: 10px; }
+.scheduled-status { opacity: .85; }
 .right-panel-empty { padding: 16px; }
 .right-dashboard { padding: 20px 16px; display: flex; flex-direction: column; gap: 14px; }
 .right-dashboard-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
