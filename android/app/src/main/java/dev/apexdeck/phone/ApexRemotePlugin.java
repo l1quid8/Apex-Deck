@@ -52,6 +52,7 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
     private final Object keyLock = new Object();
     private final Object nativeLock = new Object();
     private boolean registered;
+    private boolean destroyed;
 
     // ---- Lifecycle ---------------------------------------------------------
 
@@ -64,7 +65,15 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
 
     @Override
     protected void handleOnDestroy() {
-        shutdownNative();
+        synchronized (nativeLock) {
+            // Set first, so a shutdown() still running on its own thread can't
+            // start the bridge back up after the plugin is gone.
+            destroyed = true;
+            if (registered) {
+                registered = false;
+                ApexRemoteNative.nativeShutdown();
+            }
+        }
         super.handleOnDestroy();
     }
 
@@ -76,9 +85,12 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
         }
     }
 
-    private void ensureRegistered() {
+    /** Starts the bridge again after a shutdown; false once the plugin is gone. */
+    private boolean ensureRegistered() {
         synchronized (nativeLock) {
+            if (destroyed) return false;
             if (!registered) registered = ApexRemoteNative.nativeInit(this);
+            return registered;
         }
     }
 
@@ -121,7 +133,10 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
         }
         new Thread(() -> {
             try {
-                ensureRegistered();
+                if (!ensureRegistered()) {
+                    call.reject("The remote bridge isn't running.");
+                    return;
+                }
                 String id = requireOkString(ApexRemoteNative.nativeSetMode(loadKey(), mode));
                 JSObject out = new JSObject();
                 out.put("endpointId", id);

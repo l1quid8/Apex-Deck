@@ -86,6 +86,7 @@ public class ApexSshPlugin extends Plugin {
                     client.connect(host, port);
                 } catch (Exception e) {
                     if (check.changed) throw new SshError("key", check.seen);
+                    if (check.unreadable) throw new SshError("key", "The server's key couldn't be read, so it wasn't trusted.");
                     if (check.seen.isEmpty()) throw new SshError("reach", "No answer on port " + port + ".");
                     throw new SshError("signin", "The server didn't accept this sign-in.", check.seen);
                 }
@@ -428,6 +429,7 @@ public class ApexSshPlugin extends Plugin {
         private final String known;
         String seen = "";
         boolean changed;
+        boolean unreadable;
 
         Seen(String known) {
             this.known = known;
@@ -437,9 +439,12 @@ public class ApexSshPlugin extends Plugin {
         public boolean verify(String hostname, int port, PublicKey key) {
             String fingerprint = fingerprint(key);
             seen = fingerprint;
+            // A key we can't turn into a fingerprint can't be compared or
+            // saved, so it is refused rather than trusted unseen.
+            unreadable = fingerprint.isEmpty();
             changed = known != null && !known.isEmpty() && !known.equals(fingerprint);
             // False stops the connection here; connect() reports it as "key".
-            return !changed;
+            return !changed && !unreadable;
         }
 
         @Override
