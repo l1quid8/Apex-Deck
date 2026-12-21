@@ -89,8 +89,7 @@ impl Goal {
         let words: Vec<_> = text.split_whitespace().collect();
         self.field.is_none() && self.then.is_none() && self.handles.len() == 1
             && self.handles.contains_key("v1")
-            && matches!(words.as_slice(), ["replace", "the", "selection", "with", "v1"]
-                | ["replace", "the", "selected", "text", "with", "v1"])
+            && GuardedEdit::selection_action(&words)
     }
 
     pub(super) fn cursor_only(&self) -> bool {
@@ -357,9 +356,7 @@ impl Goal {
         // named box. Never treat a selection or a quoted find/replace as a box name.
         if let [value] = values.as_slice() {
             if let Some(name) = lower.strip_prefix("replace the ").and_then(|s| s.strip_suffix(" with v1")) {
-                let named_box = name.split_whitespace().count() > 1
-                    && matches!(name.split_whitespace().last(), Some("box" | "field" | "input" | "textbox"));
-                if named_box || matches!(name, "message" | "subject") {
+                if Self::named_box(name) || matches!(name, "message" | "subject") {
                     if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
                         return None;
                     }
@@ -377,6 +374,11 @@ impl Goal {
             return None;
         }
         Some(goal)
+    }
+
+    fn named_box(name: &str) -> bool {
+        name.split_whitespace().count() > 1
+            && matches!(name.split_whitespace().last(), Some("box" | "field" | "input" | "textbox"))
     }
 
     fn restricted_input(command: &str) -> bool {

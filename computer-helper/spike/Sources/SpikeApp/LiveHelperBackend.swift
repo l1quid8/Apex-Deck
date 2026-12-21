@@ -561,11 +561,21 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   private func canReturn(_ scene: EditScene, in t: WindowTarget) -> Bool {
-    guard scene.document != nil, scene.selection.length == 0, scene.field.role == "AXTextArea",
+    canEditDocument(scene,in:t,operation:nil)
+  }
+
+  private func canEditDocument(_ scene: EditScene, in t: WindowTarget, operation: LiveDocumentOperation?) -> Bool {
+    let replacingSelection = operation?.kind == .replaceSelection
+    guard scene.document != nil, (scene.selection.length > 0) == replacingSelection,
+      scene.field.role == "AXTextArea", scene.field.focused,
       !scene.tree.contains(where:{ ["AXSheet","AXPopover","AXMenu","AXWebArea","AXList","AXTable","AXOutline"].contains($0.role) }),
       !ax.browser(t.app), !ElectronAccess.bundled(t.app),
-      LiveEditDocument.acceptsReturn(window:t.window,field:scene.field.handle),
-      let state = LiveFocusedEdit.read(scene.field.handle), let approved = scene.field.value else { return false }
+      let approved = scene.field.value else { return false }
+    let field = scene.field.handle
+    if replacingSelection {
+      guard selectedTextSettable(field), LiveEditDocument.quiet(window:t.window,field:field) else { return false }
+    } else if !LiveEditDocument.acceptsReturn(window:t.window,field:field) { return false }
+    guard let state = LiveFocusedEdit.read(field,proveSelection:operation?.requiresSingleRange == true) else { return false }
     return state.matches(approved,scene.selection)
   }
 
@@ -3747,7 +3757,8 @@ extension LiveHelperBackend {
   private func documentPlan(_ operation: LiveDocumentOperation, view: UInt64, in t: WindowTarget)
     -> (EditScene,LiveDocumentPlan)? {
     guard let edit = nativeEdit, edit.kind == "document", edit.view == view,
-      let value = edit.scene.field.value, canReturn(edit.scene,in:t),
+      let value = edit.scene.field.value,
+      canEditDocument(edit.scene,in:t,operation:operation),
       let plan = operation.resolve(value:value,selection:edit.scene.selection) else { return nil }
     return (edit.scene,plan)
   }
@@ -3790,8 +3801,10 @@ extension LiveHelperBackend {
     }
     let located = namedWindow
     namedWindow = nil
+    let replacingSelection = operation.kind == .replaceSelection
     guard let t = target, let edit = nativeEdit, edit.kind == "document", edit.view == view,
-      let value = edit.scene.field.value, canReturn(edit.scene,in:t)
+      let value = edit.scene.field.value,
+      canEditDocument(edit.scene,in:t,operation:operation)
     else { throw LiveNotDelivered(code:"target_changed") }
     let scene = edit.scene
     let approved = documentMenu
@@ -3822,10 +3835,16 @@ extension LiveHelperBackend {
         else { throw Refusal("target_changed") }
       }
       guard self.ownsEditor(scene,window:t,exempt:edit.exempt),
-        LiveEditDocument.quiet(window:t.window,field:field),
-        let selected = string(field,kAXSelectedTextAttribute),
-        range.length == 0 ? selected.isEmpty : LiveEditDocument.selected(text,range:range,read:selected),
-        let live = LiveFocusedEdit.read(field), live.matches(text,range) else { throw Refusal("field_changed") }
+        LiveEditDocument.quiet(window:t.window,field:field) else { throw Refusal("field_changed") }
+      if replacingSelection {
+        guard selectedTextSettable(field) else { throw Refusal("field_changed") }
+      } else {
+        guard let selected = string(field,kAXSelectedTextAttribute),
+          range.length == 0 ? selected.isEmpty : LiveEditDocument.selected(text,range:range,read:selected)
+        else { throw Refusal("field_changed") }
+      }
+      guard let live = LiveFocusedEdit.read(field,proveSelection:operation.requiresSingleRange),
+        live.matches(text,range) else { throw Refusal("field_changed") }
       try gate()
     }
     func set(_ key: String, _ object: CFTypeRef) throws {
@@ -3856,13 +3875,19 @@ extension LiveHelperBackend {
       guard let plan = operation.resolve(value:value,selection:scene.selection)
         else { throw Refusal("target_changed") }
       return try plan.apply(check:{ range in
-        if range.length > 0 || plan.moveToEnd {
+        if replacingSelection {
+          // No staging selection is authorized. The original range and
+          // complete scene must still be present after approval.
+          guard range == scene.selection, let (now,_,_) = self.readEditor(t,kind:"document",exempt:edit.exempt),
+            scene.matches(now,same:Self.identical) else { throw Refusal("field_changed") }
+        } else if range.length > 0 || plan.moveToEnd {
           // Only our selection may differ, even when it is the final effect.
           guard let (now,_,_) = self.readEditor(t,kind:"document",exempt:edit.exempt),
             scene.matches(now,afterSelecting:range,same:Self.identical) else { throw Refusal("field_changed") }
         }
         try check(value,range)
       }, select:{ range in
+        guard !replacingSelection else { throw Refusal("field_changed") }
         var r = CFRange(location:range.location,length:range.length)
         guard let data = AXValueCreate(.cfRange,&r) else { throw Refusal("selection_failed") }
         try check(value,scene.selection)
@@ -3871,6 +3896,7 @@ extension LiveHelperBackend {
         try set(kAXSelectedTextAttribute,replacement as CFString)
       }, verify:{ expected, range in
         try check(expected,range)
+        if operation.requiresSingleRange { try check(expected,range) }
         return true
       })
     } catch { throw Self.settled(error,sent:attempt.sent,acting:false) }

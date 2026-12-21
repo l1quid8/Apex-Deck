@@ -5,14 +5,42 @@ pub(in crate::apex_driver) enum GuardedEdit {
     FillBlank { text: String },
     LineAfter { expected: String, text: String },
     InsertAfter { expected: String, text: String },
+    ReplaceSelection { unit: SelectionUnit, text: String },
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::apex_driver) enum SelectionUnit {
+    Text,
+    Word,
+    Sentence,
+}
+
+impl SelectionUnit {
+    pub(in crate::apex_driver) fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Word => "word",
+            Self::Sentence => "sentence",
+        }
+    }
 }
 
 impl GuardedEdit {
+    pub(super) fn selection_action(words: &[&str]) -> bool {
+        matches!(words, ["replace", "the", "selection", "with", "v1"]
+            | ["replace", "the", "selected", "text", "with", "v1"])
+    }
+
     pub(super) fn parse(request: &str) -> Result<Option<Self>, ()> {
         let (clean, values) = super::super::protocol::extract_literals(request);
         let lower = clean.to_ascii_lowercase();
         let lower = lower.trim();
         let words: Vec<_> = lower.strip_suffix('.').unwrap_or(lower).split_whitespace().collect();
+        // The existing bare selection request goes to the native selection
+        // route. Never promote a partial or qualified request to that form.
+        if Self::selection_action(&lower.trim_end_matches('.').split_whitespace().collect::<Vec<_>>()) {
+            return Ok(None);
+        }
         let words = words.strip_prefix(&["please"]).unwrap_or(&words);
         let literal = |i: usize| {
             if request.chars().any(char::is_control) || request.contains(['\u{2028}', '\u{2029}']) {
@@ -22,6 +50,17 @@ impl GuardedEdit {
                 && !s.chars().any(|c| c.is_control() || matches!(c, '"' | '“' | '”' | '\u{2028}' | '\u{2029}')))
                 .cloned().ok_or(())
         };
+        // The selection is a condition, never a model-chosen location.
+        let selected = match words {
+            ["with", "text", "selected,", rest @ ..] => Some((SelectionUnit::Text, rest)),
+            ["with", "a", "word", "selected,", rest @ ..] => Some((SelectionUnit::Word, rest)),
+            ["with", "a", "sentence", "selected,", rest @ ..] => Some((SelectionUnit::Sentence, rest)),
+            _ => None,
+        };
+        if let Some((unit, action)) = selected {
+            if values.len() != 1 || !Self::selection_action(action) { return Err(()); }
+            return Ok(Some(Self::ReplaceSelection { unit, text: literal(0)? }));
+        }
         match words {
             ["in", "a" | "the", "blank" | "empty", "document,", "type" | "insert", "v1"]
                 if values.len() == 1 => Ok(Some(Self::FillBlank { text: literal(0)? })),
@@ -51,16 +90,45 @@ impl GuardedEdit {
             && (tokens.contains(&"v1") || matches!(tokens.first(), Some(&"in" | &"with"))) {
             return true;
         }
+        // Protect a declared selection regardless of clause order. Do not
+        // confuse the label of a named input with an editor's current range.
+        if tokens.contains(&"v1") && tokens.iter().any(|w| matches!(*w,"selected" | "selection")) {
+            let body = clean.strip_suffix('.').unwrap_or(clean);
+            let label = body.strip_prefix("type v1 into ")
+                .or_else(|| body.strip_prefix("replace the ").and_then(|s| s.strip_suffix(" with v1")));
+            let named = label.is_some_and(|s| super::Goal::named_box(s)
+                && s.split_whitespace().all(|w| w.chars().all(char::is_alphabetic)
+                    && !matches!(w, "and" | "then" | "with")));
+            return !named;
+        }
         // A bare "at the cursor" is a location. In "replace the first
         // line with ..." the operand follows "with", not a condition.
         tokens.iter().enumerate().any(|(i,w)| *w == "with" && tokens[i+1..]
-            .iter().any(|w| matches!(*w, "line" | "cursor" | "caret")))
+            .iter().any(|w| matches!(*w, "line" | "cursor" | "caret" | "selected" | "selection")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::Goal;
+
+    #[test]
+    fn selection_guard_preserves_bare_punctuation_and_named_destinations() {
+        let text = "Replace the selection with “X”..";
+        assert!(Goal::parse(text).is_some_and(|g| g.selection_only()));
+        for input in ["Type “Done” into the Selection field", "Replace the Selection field with “Done”."] {
+            let g = Goal::parse(input).unwrap_or_else(|| panic!("{input}"));
+            assert!(g.field.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("selection field")));
+            assert_eq!(g.handles["v1"],"Done");
+        }
+        for request in [
+            "Type “Done” into the Selection field if enabled.",
+            "Type “Done” into the selected text.",
+            "With a sentence selected, replace the selection with “X”..",
+        ] {
+            assert!(Goal::parse(request).is_none(),"{request}");
+        }
+    }
 
     #[test]
     fn guarded_document_keeps_both_values_local_and_preserves_unconditional_edits() {

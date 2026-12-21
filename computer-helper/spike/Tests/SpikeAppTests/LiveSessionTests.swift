@@ -1553,6 +1553,13 @@ final class LiveSessionTests: XCTestCase {
     }
   }
 
+  func testGuardedSelectionBindsItsUnitAndValueToBothReads() {
+    let op = ["kind":"replace_selection","unit":"sentence","text":"Done."]
+    checkDocumentAct(op,other:["kind":"replace_selection","unit":"text","text":"Done."])
+    checkDocumentAct(op,other:["kind":"replace_selection","unit":"sentence","text":"Finished."])
+    checkDocumentAct(op,other:["kind":"fill_blank","text":"Done."])
+  }
+
   func testGuardedEditsBindConditionAndWriteAcrossBothReadsAndDispatch() {
     let line = ["kind":"line_after","expected":"Café","text":"Notes"]
     let insert = ["kind":"insert_after","expected":"Café","text":"Notes"]

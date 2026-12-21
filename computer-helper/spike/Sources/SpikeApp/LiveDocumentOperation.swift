@@ -1,5 +1,6 @@
 #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
 import AppKit
+import NaturalLanguage
 import SpikeCore
 
 /// One literal last path component, kept in the spelling the person supplied.
@@ -24,6 +25,7 @@ struct LiveDocumentOperation: Equatable {
   enum Kind: String {
     case newLine = "new_line", focus, append, replace, select, undo, save
     case lineAfter = "line_after", insertAfter = "insert_after", fillBlank = "fill_blank"
+    case replaceSelection = "replace_selection"
   }
   var menu: LiveDocumentMenu.Command? {
     switch kind {
@@ -33,10 +35,13 @@ struct LiveDocumentOperation: Equatable {
     }
   }
   let kind: Kind
+  private enum SelectedUnit: String { case text, word, sentence }
+  private var selectedUnit: SelectedUnit?
   private(set) var name: LiveDocumentName?
   /// Part of the operation's synthesized equality for both reads and dispatch.
   /// Never a search string, selection candidate, or fallback insertion.
   private(set) var expected: [UInt16]?
+  var requiresSingleRange: Bool { expected != nil || kind == .replaceSelection }
   let find: [UInt16]
   let text: [UInt16]
   let ordinal: Int
@@ -51,6 +56,13 @@ struct LiveDocumentOperation: Equatable {
     }
     self.kind = kind
     switch kind {
+    case .replaceSelection:
+      guard fields.count == 3, let raw = fields["unit"] as? String, let unit = SelectedUnit(rawValue:raw),
+        let text = literal("text"), text.count <= 100 else { return nil }
+      self.selectedUnit = unit
+      self.find = []
+      self.text = text
+      self.ordinal = 0
     case .lineAfter, .insertAfter:
       guard fields.count == 3, let expected = literal("expected"), expected.count <= 100,
         let text = literal("text"), text.count <= 100 else { return nil }
@@ -102,14 +114,48 @@ struct LiveDocumentOperation: Equatable {
     }
   }
 
+  /// Compare the existing range only. Never expand it or select a nearby
+  /// unit. Sentence segmentation includes separator whitespace, so require
+  /// the exact span of all its non-whitespace tokens, including punctuation.
+  private func matchesSelection(_ selection: NSRange, in value: String) -> Bool {
+    guard let selectedUnit, selection.length > 0, let range = Range(selection,in:value) else { return false }
+    if selectedUnit == .text { return true }
+    let tagger = NLTagger(tagSchemes:[.tokenType])
+    tagger.string = value
+    if selectedUnit == .word {
+      let (type,word) = tagger.tag(at:range.lowerBound,unit:.word,scheme:.tokenType)
+      return type == .word && NSRange(word,in:value) == selection
+    }
+    let sentence = tagger.tokenRange(at:range.lowerBound,unit:.sentence)
+    guard sentence.lowerBound <= range.lowerBound, range.upperBound <= sentence.upperBound else { return false }
+    var first: String.Index?, last: String.Index?, hasWord = false, valid = true
+    tagger.enumerateTags(in:sentence,unit:.word,scheme:.tokenType,options:.omitWhitespace) { tag,token in
+      guard let tag, !token.isEmpty, sentence.lowerBound <= token.lowerBound,
+        token.upperBound <= sentence.upperBound, last.map({ $0 <= token.lowerBound }) ?? true
+      else { valid = false; return false }
+      first = first ?? token.lowerBound
+      last = token.upperBound
+      hasWord = hasWord || tag == .word
+      return true
+    }
+    guard valid, hasWord, let first, let last else { return false }
+    return NSRange(first..<last,in:value) == selection
+  }
+
   /// Deliberately bounded. Never normalize the file or split a grapheme.
   /// An overlapping match gives two plausible ways of counting occurrences.
   func resolve(value: String, selection: NSRange) -> LiveDocumentPlan? {
-    guard menu == nil, kind != .focus, selection.length == 0, value.utf16.count <= 8192,
+    guard menu == nil, kind != .focus, (kind == .replaceSelection) == (selection.length > 0),
+      value.utf16.count <= 8192,
       LiveFocusedEdit.validSelection(selection,in:value) else { return nil }
     let units = Array(value.utf16)
     let range: NSRange, insert: [UInt16]
-    if let expected {
+    if kind == .replaceSelection {
+      guard matchesSelection(selection,in:value),
+        !units[selection.location..<NSMaxRange(selection)].elementsEqual(text) else { return nil }
+      range = selection
+      insert = text
+    } else if let expected {
       // Exact whole buffer and collapsed end caret. Never derive a writable
       // range from a substring or choose a first match in a longer file.
       guard units == expected, selection.location == units.count else { return nil }
@@ -151,7 +197,7 @@ struct LiveDocumentOperation: Equatable {
     guard result.utf16.elementsEqual(changed), LiveFocusedEdit.validSelection(caret,in:result),
       LiveFocusedEdit.validSelection(NSRange(location:range.location,length:0),in:result) else { return nil }
     return LiveDocumentPlan(range:range,replacement:String(decoding:insert,as:UTF16.self),result:result,
-      caret:caret,moveToEnd:kind == .append && range != selection)
+      caret:caret,moveToEnd:kind == .append && range != selection,alreadySelected:kind == .replaceSelection)
   }
 }
 
@@ -174,12 +220,13 @@ struct LiveDocumentPlan {
   let result: String
   let caret: NSRange
   var moveToEnd = false
+  var alreadySelected = false
 
   /// A single attempt. Selection itself is an effect. In particular, a
   /// cancellation after selecting must leave the range alone and stop.
   func apply(check: (NSRange) throws -> Void, select: (NSRange) throws -> Void,
     write: (String) throws -> Void, verify: (String,NSRange) throws -> Bool) throws -> Bool {
-    if range.length > 0 || moveToEnd { try select(range) }
+    if (range.length > 0 && !alreadySelected) || moveToEnd { try select(range) }
     // Selection-only requests must prove that nothing else changed too.
     try check(range)
     if let replacement { try write(replacement) }

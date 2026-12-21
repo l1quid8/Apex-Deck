@@ -85,6 +85,29 @@ final class LiveEditSceneTests: XCTestCase {
     XCTAssertNil(LiveFocusedEdit.decode(["é" as NSString,caret,NSNull()]))
   }
 
+  func testBoundSelectionReadChecksFocusTextAndEveryRangeInOneSnapshot() throws {
+    func range(_ start: Int, _ len: Int) throws -> AXValue {
+      var r = CFRange(location:start,length:len)
+      return try XCTUnwrap(AXValueCreate(.cfRange,&r))
+    }
+    let correct = try range(2,4), different = try range(0,1)
+    let items: [AnyObject] = ["A Café" as NSString,correct,true as NSNumber,"Café" as NSString,[correct] as NSArray]
+    let state = try XCTUnwrap(LiveFocusedEdit.boundSelection(items))
+    XCTAssertTrue(state.matches("A Café",NSRange(location:2,length:4)))
+    for (index,change) in [(0,"A Cake" as AnyObject),(1,different),(2,false as NSNumber),
+      (3,"Cafe\u{301}" as NSString),(3,NSNull()),(4,[correct,different] as NSArray),
+      (4,[different] as NSArray),(4,[] as NSArray),(4,[NSNull()] as NSArray)] {
+      var changed = items
+      changed[index] = change
+      XCTAssertNil(LiveFocusedEdit.boundSelection(changed))
+    }
+    XCTAssertNil(LiveFocusedEdit.boundSelection(Array(items.prefix(4))))
+    let end = try range(6,0)
+    XCTAssertNotNil(LiveFocusedEdit.boundSelection(["A Café" as NSString,end,true as NSNumber,"" as NSString,[end] as NSArray]))
+    XCTAssertNil(LiveFocusedEdit.boundSelection(["A Café" as NSString,end,true as NSNumber,"" as NSString,[end,correct] as NSArray]))
+    XCTAssertNil(LiveFocusedEdit.boundSelection(["A Café" as NSString,end,true as NSNumber,"é" as NSString,[end] as NSArray]))
+  }
+
   func testLastBatchReadRequiresTheSameFocusedValueAndRangeAfterSlowChecks() throws {
     func read(_ text: String = "mail", _ location: Int = 2, _ focus: Bool = true) -> ApexDriver.State? {
       var range = CFRange(location:location,length:0)

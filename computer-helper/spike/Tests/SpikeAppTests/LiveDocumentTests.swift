@@ -31,6 +31,65 @@ final class LiveDocumentTests: XCTestCase {
     LiveDocumentOperation(operation)?.resolve(value:value,selection:selection ?? NSRange(location:value.utf16.count,length:0))
   }
 
+  func testGuardedSelectionVerifiesWholeSentenceAndWritesWithoutReselecting() throws {
+    let source = "Plan. We are waiting. End."
+    let range = NSRange(location:6,length:15)
+    let op = ["kind":"replace_selection","unit":"sentence","text":"We are ready."]
+    let p = try XCTUnwrap(plan(op,source,range))
+    XCTAssertEqual(p.range,range)
+    XCTAssertEqual(p.result,"Plan. We are ready. End.")
+    XCTAssertEqual(p.caret,NSRange(location:19,length:0))
+    var sent = [String]()
+    XCTAssertTrue(try p.apply(check:{ XCTAssertEqual($0,range) },
+      select:{ _ in XCTFail("Never select an existing range again") },write:{ sent.append($0) },
+      verify:{ value,caret in value == p.result && caret == p.caret }))
+    XCTAssertEqual(sent,["We are ready."])
+    XCTAssertThrowsError(try p.apply(check:{ _ in throw Refusal("field_changed") },
+      select:{ _ in XCTFail() },write:{ _ in XCTFail() },verify:{ _,_ in true }))
+    for bad in [NSRange(location:6,length:0),NSRange(location:6,length:14),NSRange(location:5,length:16),
+                NSRange(location:6,length:16),NSRange(location:9,length:12),NSRange(location:0,length:21)] {
+      XCTAssertNil(plan(op,source,bad))
+    }
+    let spanish = "¡Sí! ¿Cómo estás?"
+    let question = (spanish as NSString).range(of:"¿Cómo estás?")
+    XCTAssertEqual(plan(op,spanish,question)?.result,"¡Sí! We are ready.")
+    XCTAssertNil(plan(op,spanish,NSRange(location:question.location+1,length:question.length-1)))
+  }
+
+  func testGuardedSelectionDistinguishesWordTextAndInvalidWire() {
+    let s = "A café 🦋"
+    let word = ["kind":"replace_selection","unit":"word","text":"tea"]
+    let text = ["kind":"replace_selection","unit":"text","text":"tea"]
+    for guarded in [word,text,["kind":"fill_blank","text":"tea"],
+      ["kind":"insert_after","text":"tea","expected":"X"],
+      ["kind":"line_after","text":"tea","expected":"X"]] {
+      XCTAssertEqual(LiveDocumentOperation(guarded)?.requiresSingleRange,true)
+    }
+    XCTAssertEqual(LiveDocumentOperation(["kind":"new_line","text":"tea"])?.requiresSingleRange,false)
+    let good = NSRange(location:2,length:4)
+    XCTAssertEqual(plan(word,s,good)?.result,"A tea 🦋")
+    XCTAssertNil(plan(word,s,NSRange(location:2,length:3)))
+    XCTAssertNil(plan(word,s,NSRange(location:0,length:6)))
+    XCTAssertEqual(plan(text,s,NSRange(location:0,length:6))?.result,"tea 🦋")
+    XCTAssertEqual(plan(text,s,NSRange(location:7,length:2))?.result,"A café tea")
+    XCTAssertNil(plan(text,s,NSRange(location:7,length:1)))
+    XCTAssertNil(plan(text,s,NSRange(location:8,length:1)))
+    XCTAssertNil(plan(text,"e\u{301}x",NSRange(location:0,length:1)))
+    XCTAssertNil(plan(text,"tea",NSRange(location:0,length:3)))
+    XCTAssertNil(plan(text,s))
+    XCTAssertNil(plan(["kind":"new_line","text":"next"],s,good))
+    XCTAssertNil(plan(["kind":"replace","find":"café","text":"tea"],s,good))
+    for wire in [
+      ["kind":"replace_selection","unit":"paragraph","text":"New"],
+      ["kind":"replace_selection","text":"New"],
+      ["kind":"replace_selection","unit":"word","text":"New","find":"X"],
+      ["kind":"replace_selection","unit":"text","text":"A\nB"],
+      ["kind":"replace_selection","unit":"text","text":String(repeating:"x",count:101)],
+      ["kind":"replace_selection","unit":"sentence","text":"New","location":"0"],
+      ["kind":"fill_blank","unit":"text","text":"New"]
+    ] { XCTAssertNil(LiveDocumentOperation(wire)) }
+  }
+
   func testGuardedEditsMatchTheWholeValueAndCaretWithoutNormalization() throws {
     let source = "Été 🦋 "
     let line = ["kind":"line_after","expected":source,"text":"Next"]

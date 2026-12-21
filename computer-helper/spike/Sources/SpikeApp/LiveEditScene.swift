@@ -51,14 +51,15 @@ enum LiveFocusedEdit {
     return true
   }
 
-  static func read(_ field: AXUIElement) -> ApexDriver.State? {
-    guard let snapshot = snapshot(field), snapshot.focused else { return nil }
+  static func read(_ field: AXUIElement, proveSelection: Bool = false) -> ApexDriver.State? {
+    guard let snapshot = snapshot(field,proveSelection:proveSelection), snapshot.focused else { return nil }
     return snapshot.state
   }
 
-  static func snapshot(_ field: AXUIElement) -> (state:ApexDriver.State,focused:Bool)? {
+  static func snapshot(_ field: AXUIElement, proveSelection: Bool = false) -> (state:ApexDriver.State,focused:Bool)? {
     var result: CFArray?
-    let names = [kAXValueAttribute,kAXSelectedTextRangeAttribute,kAXFocusedAttribute]
+    var names = [kAXValueAttribute,kAXSelectedTextRangeAttribute,kAXFocusedAttribute]
+    if proveSelection { names += [kAXSelectedTextAttribute,kAXSelectedTextRangesAttribute] }
     // This batched call bypasses attr(). Do not start another full AX
     // timeout when only a fraction of the focus transfer budget remains.
     let deadline = Thread.current.threadDictionary["axDeadline"] as? Double
@@ -71,7 +72,23 @@ enum LiveFocusedEdit {
     guard AXUIElementCopyMultipleAttributeValues(field,names as CFArray,[],&result) == .success,
       deadline.map({ ProcessInfo.processInfo.systemUptime < $0 }) ?? true,
       let items = result as? [AnyObject] else { return nil }
+    if proveSelection { return boundSelection(items).map { ($0,true) } }
     return decode(items)
+  }
+
+  /// A primary range alone is insufficient when an editor supports
+  /// multiple cursors. Require a matching singleton and the same bytes.
+  static func boundSelection(_ items: [AnyObject]) -> ApexDriver.State? {
+    guard items.count == 5, let state = focusedState(Array(items.prefix(3))),
+      let selected = items[3] as? String, let ranges = items[4] as? [AnyObject], ranges.count == 1,
+      let only = ranges.first, CFGetTypeID(only) == AXValueGetTypeID() else { return nil }
+    let value = only as! AXValue
+    var span = CFRange()
+    guard AXValueGetType(value) == .cfRange, AXValueGetValue(value,.cfRange,&span),
+      span.location == state.selection.location, span.length == state.selection.length,
+      span.length == 0 ? selected.isEmpty :
+        LiveEditDocument.selected(state.value,range:state.selection,read:selected) else { return nil }
+    return state
   }
 
   static func focusedState(_ items: [AnyObject]) -> ApexDriver.State? {

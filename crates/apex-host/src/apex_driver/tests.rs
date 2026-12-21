@@ -1887,8 +1887,41 @@ mod live {
     }
 
     #[tokio::test]
+    async fn guarded_selection_must_not_invite_a_model_to_pick_or_expand_a_range() {
+        let mut escaped = Vec::new();
+        for request in [
+            "With a sentence selected, replace the selection with “We are ready.”",
+            "With a word selected, replace the selection with “Review”.",
+            "With text selected, replace the selection with “Done”.",
+            "With two sentences selected, replace the selection with “Ready”.",
+            "With a sentence selected, replace the selection with “Ready” then send it.",
+            "With a sentence selected, paste “Ready”.",
+            "From a selected sentence, replace the selection with “Ready”.",
+            "A sentence is currently selected. Paste “Ready”.",
+            "A word is selected, please type “Ready”.",
+            "With the selection made, type Ready.",
+            "Replace the selection with “Ready” if a sentence is selected.",
+        ] {
+            let d = decider(|_,r| Ok(finish(view_of(r))),false);
+            let mut r = rig(d.clone(), Level::Supervised, true, Arc::new(default_reply), with_vision(true)).await;
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let acted = r.count("driver/act");
+            if calls != 0 || acted != 0 { escaped.push((request,calls,acted)); }
+        }
+        assert!(escaped.is_empty(), "Unexpected (request, planner calls, dispatches): {escaped:?}");
+    }
+
+    #[tokio::test]
     async fn document_commands_require_two_equivalent_reads_and_one_native_act() {
         for (request, operation) in [
+            ("With a sentence selected, replace the selection with “All set.”",
+                json!({"kind":"replace_selection","unit":"sentence","text":"All set."})),
+            ("With a word selected, replace the selected text with “ready”.",
+                json!({"kind":"replace_selection","unit":"word","text":"ready"})),
+            ("With text selected, replace the selection with “Go”.",
+                json!({"kind":"replace_selection","unit":"text","text":"Go"})),
             ("With “Notes” on the first line, add “Next” on a new line below.",
                 json!({"kind":"line_after","expected":"Notes","text":"Next"})),
             ("With “Part ” at the cursor, type “two”.",
