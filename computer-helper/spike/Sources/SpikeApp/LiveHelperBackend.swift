@@ -1744,7 +1744,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // takeover and the latch are checked again after it (review of 7c911d70). Refusing here, before `sent`, posts nothing.
     // `hold` is the act's fast target proof (a hit test), run once more last, after the window list read: a control can
     // take the point during any slower read (primitive review of 0a262acf).
+    var pointerPermit: LiveNativePointer.Permit?
+    func finalRecipient() throws {
+      guard let permit = pointerPermit else { return }
+      guard permit.holds() else { throw LiveNotDelivered(code:"window_covered") }
+      try Self.lastCheck(.foreground,stillOpen:{ try guardOpen(); try self.latch.check(id) },
+        targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+    }
     func goingPress(_ mode: DeliveryMode, at spot: CGPoint, aim: () throws -> Void, hold: () throws -> Void) throws {
+      pointerPermit = nil
       // The act's own target proof first (slow AX and pixel reads), then the usual last checks after it.
       try aim()
       try Self.lastCheck(mode, stillOpen: stillOpen,
@@ -1753,7 +1761,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         if mode == .foreground {
           if case .click = act, pixel == nil, let entry, entry.recognized == nil,
             nativeSubmit != nil || nativePlayer != nil || proof?.target != nil {
-            guard LiveNativePointer.owns(spot,in:t) else { throw LiveNotDelivered(code:"window_covered") }
+            guard let permit = LiveNativePointer.permit(spot,in:t) else { throw LiveNotDelivered(code:"window_covered") }
+            pointerPermit = permit
           } else {
             guard let top = LiveForeground.owner(at:pixel ?? spot),
               top.number == Int(t.windowID), top.pid == t.app.processIdentifier
@@ -1769,6 +1778,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // around it (primitive review of the 0a262acf candidate: another app came forward during the window read).
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+      try finalRecipient()
       // An exposed player has no preparatory move. Only the actual down
       // can spend its press authorization, after the final pointer read.
       if !exposed { sent = true }
@@ -2052,6 +2062,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                       try guardOpen()
                       try self.latch.check(id,epoch:submit.source.epoch)
                     },targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+                    try finalRecipient()
                     return
                   }
                   guard let player = self.nativePlayer, player.exposed else { throw LiveNotDelivered(code:"target_changed") }
@@ -2059,6 +2070,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                     try guardOpen()
                     try self.latch.check(id,epoch:player.scene.epoch)
                   },targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+                  try finalRecipient()
                 },willPress:{ sent = true; markDispatch() },
                 beforePost: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
@@ -3259,13 +3271,13 @@ extension LiveHelperBackend {
       try gate()
       guard BrowserNavigation.verifiedBrowser(t.app) == approved.browser,
         let now = read(false), approved.matches(now,afterPress:false),
+        LiveNativePointer.owns(CGPoint(x:now.chrome.button.frame.midX,y:now.chrome.button.frame.midY),in:t),
         ax.withDeadline(0.25,{
           LiveTabReadback.bounded(deadline:Thread.current.threadDictionary["axDeadline"] as? Double) {
             now.chrome.ready(owner:t.app.processIdentifier,window:t.window)
           }
         }),
-        same(focusedElement(t),now.focus),
-        LiveNativePointer.owns(CGPoint(x:now.chrome.button.frame.midX,y:now.chrome.button.frame.midY),in:t)
+        same(focusedElement(t),now.focus)
       else { throw Refusal("target_changed") }
       try attempt.set(gate:gate) {
         AXUIElementPerformAction(now.chrome.button.handle,kAXPressAction as CFString)

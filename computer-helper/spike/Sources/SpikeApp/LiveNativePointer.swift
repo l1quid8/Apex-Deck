@@ -95,7 +95,7 @@ enum LiveNativePointer {
   // entire process. Bound the read without changing that shared setting.
   // A stuck read occupies the only slot and all further calls fail closed.
   private static let axAvailable = DispatchSemaphore(value:1)
-  private static func hitWindow(_ point: CGPoint, owner: pid_t, until deadline: DispatchTime) -> Int? {
+  private static func hitWindow(_ point: CGPoint, owner: pid_t, frame: CGRect, until deadline: DispatchTime) -> Int? {
     guard DispatchTime.now() < deadline, axAvailable.wait(timeout:.now()) == .success else { return nil }
     let reply = Reply()
     DispatchQueue.global(qos:.userInitiated).async {
@@ -105,20 +105,48 @@ enum LiveNativePointer {
         AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),Float(point.x),Float(point.y),&found) == .success,
         DispatchTime.now() < deadline, let hit = found, pid(hit) == owner,
         let window = element(hit,kAXWindowAttribute), pid(window) == owner,
-        let number = windowNumber(window) else { return }
+        let number = windowNumber(window), DispatchTime.now() < deadline, rect(window) == frame,
+        DispatchTime.now() < deadline,
+        same(element(AXUIElementCreateApplication(owner),kAXFocusedWindowAttribute),window) else { return }
       reply.number = Int(number)
     }
     guard reply.ready.wait(timeout:deadline) == .success, DispatchTime.now() < deadline else { return nil }
     return reply.number
   }
 
+  struct Permit {
+    let number: Int
+    let onTime: () -> Bool
+    let recipient: () -> Int?
+
+    func holds() -> Bool {
+      onTime() && recipient() == number && onTime()
+    }
+  }
+
+  static func expiry(start: DispatchTime, uptime: Double, outer: Double?) -> DispatchTime {
+    guard let outer else { return start + .milliseconds(120) }
+    guard outer.isFinite, outer > uptime else { return start }
+    return min(start + .milliseconds(120),start + min(outer-uptime,0.120))
+  }
+
   static func owns(_ point: CGPoint, in t: WindowTarget) -> Bool {
+    permit(point,in:t) != nil
+  }
+
+  static func permit(_ point: CGPoint, in t: WindowTarget) -> Permit? {
+    let deadline = expiry(start:.now(),uptime:ProcessInfo.processInfo.systemUptime,
+      outer:Thread.current.threadDictionary["axDeadline"] as? Double)
     let rows = Input.windowRows()
     let owner = t.app.processIdentifier
-    guard let top = LiveForeground.owner(at:point,rows:rows) else { return false }
-    if top.pid == owner && top.number == Int(t.windowID) { return true }
-    guard top.layer == 23, let launch = t.launch else { return false }
-    let deadline = DispatchTime.now() + .milliseconds(120)
+    guard let top = LiveForeground.owner(at:point,rows:rows), DispatchTime.now() < deadline else { return nil }
+    if top.pid == owner && top.number == Int(t.windowID) {
+      return Permit(number:top.number,onTime:{ DispatchTime.now() < deadline },recipient:{
+        guard let current = LiveForeground.owner(at:point), current.pid == owner else { return nil }
+        return current.number
+      })
+    }
+    guard top.layer == 23, let launch = t.launch else { return nil }
     let main = CGMainDisplayID()
     let display = CGDisplayBounds(main)
     let target = Row(number:Int(t.windowID),pid:owner,layer:0,alpha:1,frame:t.frame)
@@ -128,15 +156,14 @@ enum LiveNativePointer {
       return DispatchTime.now() < deadline && !t.app.isTerminated && t.app.isActive
         && t.app.launchDate == launch && main == CGMainDisplayID() && display == CGDisplayBounds(main)
         && CGGetDisplaysWithPoint(point,2,&ids,&count) == .success && count == 1 && ids[0] == main
+        && DispatchTime.now() < deadline
     }
-    return prove(point:point,display:display,target:target,rows:rows,authenticated:systemSurface,
+    guard prove(point:point,display:display,target:target,rows:rows,authenticated:systemSurface,
       first:{ LiveForeground.owner(at:point,rows:$0) },recipient:{ recipient(at:$0,until:deadline) },
-      ax:{
-        guard active(), hitWindow(point,owner:owner,until:deadline) == Int(t.windowID),
-          windowNumber(t.window) == t.windowID, rect(t.window) == t.frame,
-          same(element(AXUIElementCreateApplication(owner),kAXFocusedWindowAttribute),t.window) else { return false }
-        return true
-      },resample:Input.windowRows,onTime:active)
+      ax:{ active() && hitWindow(point,owner:owner,frame:t.frame,until:deadline) == Int(t.windowID) },
+      resample:Input.windowRows,onTime:active) else { return nil }
+    let local = CGPoint(x:point.x,y:display.height-point.y)
+    return Permit(number:target.number,onTime:active,recipient:{ recipient(at:local,until:deadline) })
   }
 }
 #endif

@@ -65,5 +65,36 @@ final class LiveNativePointerTests: XCTestCase {
       XCTAssertFalse(accepts(rows,again:[wrong,dock,target]))
     }
   }
+
+  func testARecipientFlipDuringFinalControlReadBlocksBeforePosting() throws {
+    var window = 59, open = true
+    let proof = LiveNativePointer.Permit(number:59,onTime:{ open },recipient:{ window })
+    XCTAssertTrue(proof.holds())
+    var sent = false
+    func post(after check: () -> Void) {
+      check()
+      guard proof.holds() else { return }
+      sent = true
+    }
+    post { window = 60 }
+    XCTAssertFalse(sent)
+    post { window = 59; open = false }
+    XCTAssertFalse(sent)
+    open = true
+    let late = LiveNativePointer.Permit(number:59,onTime:{ open },recipient:{ open = false; return 59 })
+    XCTAssertFalse(late.holds())
+    open = true
+    post {}
+    XCTAssertTrue(sent)
+  }
+
+  func testEarlierOuterReadDeadlineWinsAndCannotBeRenewedByAnInnerCheck() {
+    let now = DispatchTime(uptimeNanoseconds:1_000_000_000)
+    let early = LiveNativePointer.expiry(start:now,uptime:10,outer:10.012)
+    XCTAssertLessThanOrEqual(early,now + .milliseconds(13))
+    XCTAssertEqual(LiveNativePointer.expiry(start:now,uptime:10,outer:9),now)
+    XCTAssertEqual(LiveNativePointer.expiry(start:now,uptime:10,outer:nil),now + .milliseconds(120))
+    XCTAssertEqual(LiveNativePointer.expiry(start:now,uptime:10,outer:12),now + .milliseconds(120))
+  }
 }
 #endif
