@@ -85,7 +85,9 @@ impl GuardedEdit {
             if find == text || find.trim() != find || text.trim() != text { return Err(()); }
             return Ok(Some(Self::ReplaceLine { heading:label,named,find,text }));
         }
-        if Self::declares_heading(body) { return Err(()); }
+        if Self::declares_heading(request, lower) {
+            return Err(());
+        }
         match words {
             ["in", "a" | "the", "blank" | "empty", "document,", "type" | "insert", "v1"]
                 if values.len() == 1 => Ok(Some(Self::FillBlank { text: literal(0)? })),
@@ -101,20 +103,25 @@ impl GuardedEdit {
 
     /// Check the masked request as a whole, including a condition after
     /// an action. Only the two exact forms above can authorize a write.
-    fn declares_heading(masked: &str) -> bool {
+    fn declares_heading(request: &str, masked: &str) -> bool {
+        if super::Goal::masked_field(masked) {
+            return false;
+        }
         let words: Vec<_> = masked.split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty()).collect();
         let location = |prefix: &[&str]| prefix.iter().any(|w|
             matches!(*w, "in" | "under" | "inside" | "within"));
-        if words.windows(2).any(|w| w == ["document","headed"]) {
+        // A stated heading or a preceding location remains a constraint
+        // even if a free-form dictation parser could absorb those words.
+        if words.windows(2).any(|w| w == ["document","headed"])
+            || words.iter().enumerate().any(|(i,w)| {
+                matches!(*w, "heading" | "headed" | "replace" | "change") && location(&words[..i])
+            }) {
             return true;
         }
-        words.iter().enumerate().any(|(i,w)| match *w {
-            "heading" | "headed" => location(&words[..i]),
-            "replace" | "change" => location(&words[..i])
-                || words.contains(&"v2") && location(&words[i+1..]),
-            _ => false,
-        })
+        words.iter().enumerate().any(|(i,w)| {
+            matches!(*w, "replace" | "change") && location(&words[i+1..])
+        }) && !super::Goal::whole_spoken_value(request, &words)
     }
 
     /// Recognize unsupported or compound conditions independently of the
@@ -169,6 +176,60 @@ impl GuardedEdit {
 #[cfg(test)]
 mod tests {
     use super::super::Goal;
+
+    #[test]
+    fn spoken_payloads_and_please_preserve_the_existing_edit_boundary() {
+        let mut missing = Vec::new();
+        for (request,value,field) in [
+            ("Type change in status","change in status",None),
+            ("Type replace in progress","replace in progress",None),
+            ("Type a change in the schedule","a change in the schedule",None),
+            ("Search for how to change text in a file","how to change text in a file",None),
+            ("Look up how to replace text in a document","how to replace text in a document",None),
+            ("Please type “Done” into the Two Windows field.","Done",Some("Two Windows field")),
+            ("Please type “Done” in the Heading field without submitting.","Done",Some("Heading field")),
+        ] {
+            if !Goal::parse(request).is_some_and(|g| g.field.as_deref()==field && g.then.is_none()
+                && g.guarded.is_none() && g.handles.len()==1
+                && g.handles.get("v1").is_some_and(|s| s==value)
+                && (!request.contains("without") || g.text.ends_with(" without submitting"))) {
+                missing.push(request);
+            }
+        }
+        assert!(missing.is_empty(),"{missing:?}");
+        for request in ["Type Done, then change Monday to Friday in the schedule.",
+                        "Please type “Done” in the Heading field, then click OK.",
+                        "Please type “Done” into Notes with two windows open."] {
+            assert!(Goal::parse(request).is_none(),"{request}");
+        }
+    }
+
+    #[test]
+    fn heading_terms_in_field_labels_do_not_become_document_instructions() {
+        let mut refused = Vec::new();
+        for label in ["Heading field", "Change field", "Replace box", "Headed input"] {
+            for request in [
+                format!("Type “Done” in the {label}."),
+                format!("Type Done in the {label}."),
+                format!("Type “Done” into the {label}."),
+                format!("Type “Done” inside the {label} without pressing Enter."),
+                format!("Replace the {label} with “Done”."),
+            ] {
+                if !Goal::parse(&request).is_some_and(|g| g.field.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(label))
+                    && g.guarded.is_none() && g.then.is_none()
+                    && g.handles.get("v1").is_some_and(|s| s=="Done")
+                    && (!request.contains("without") || g.text.ends_with(" without pressing Return"))) {
+                    refused.push(request);
+                }
+            }
+        }
+        assert!(refused.is_empty(),"{refused:?}");
+        for request in ["Type “Change in the heading”.", "Search for “Replace this text in the document”.",
+                        "Change the search to “a day in June”.", "Search for music in winter.",
+                        "Replace “A change in heading” with “Heading in June”."] {
+            assert!(Goal::parse(request).is_some_and(|g| g.guarded.is_none()),"{request}");
+        }
+    }
 
     #[test]
     fn declared_state_stays_out_of_payloads_and_names() {

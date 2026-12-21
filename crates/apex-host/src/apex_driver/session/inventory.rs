@@ -28,18 +28,7 @@ impl Count {
         let label_body = super::Goal::no_submission(body).map_or(body, |(prefix,_)| prefix);
         let words = label_body.split_whitespace().collect::<Vec<_>>();
         let words = words.strip_prefix(&["please"]).unwrap_or(&words);
-        // In a complete field command, the label belongs to the field.
-        // Every later read and the write still have to match that label.
-        let label = match words {
-            ["type", _, "into" | "in" | "on" | "inside", label @ ..] => Some(label),
-            ["replace", "the", label @ .., "with", "v1"] => Some(label),
-            _ => None,
-        };
-        if label.is_some_and(|label| {
-            super::Goal::named_box(&label.join(" "))
-                && label.iter().all(|w| w.chars().all(char::is_alphabetic)
-                    && !matches!(*w,"if" | "when" | "while" | "with" | "unless" | "then" | "and"))
-        }) {
+        if super::Goal::masked_field(masked) {
             return false;
         }
         // A bare direct object is not a description of existing state.

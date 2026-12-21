@@ -114,6 +114,21 @@ impl Goal {
     }
 
     pub(super) fn parse(text: &str) -> Option<Self> {
+        // A polite lead-in must not turn a named edit into a generic
+        // plan. Remove it only for an intact, independently bound field.
+        let request = text.trim();
+        if request.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("please ")) {
+            let rest = request[7..].trim_start();
+            let (masked, _) = super::protocol::extract_literals(rest);
+            if Self::masked_field(&masked.to_ascii_lowercase()) {
+                if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
+                    return None;
+                }
+                let field = Self::parse(rest)?;
+                return (field.field.is_some() && field.then.is_none() && field.guarded.is_none()
+                    && field.handles.len() == 1).then_some(field);
+            }
+        }
         // Detect a count before edit_clause or dictation can discard a
         // trailing condition. Only the intact named operation is eligible.
         if InventoryCount::requested(text) {
@@ -159,6 +174,52 @@ impl Goal {
             }
         }
         Self::parse_command(text)
+    }
+
+    /// A single dictated value may itself describe a change. Ask the
+    /// ordinary command parser where the payload ends. Excluding quotes
+    /// also prevents this classification from entering its unwrap path.
+    fn whole_spoken_value(request: &str, words: &[&str]) -> bool {
+        if request.contains(['"', '“', '”']) || words.iter().any(|w| {
+            Self::condition_marker(w) || matches!(*w, "then" | "but" | "and")
+        }) {
+            return false;
+        }
+        Self::parse_command(request).is_some_and(|g| {
+            g.guarded.is_none() && g.field.is_none() && g.then.is_none()
+                && g.handles.len() == 1 && g.handles.contains_key("v1")
+                && g.text.ends_with(" v1") && !g.text.contains(", then ")
+        })
+    }
+
+    fn condition_marker(word: &str) -> bool {
+        matches!(word, "if" | "unless" | "when" | "given" | "while")
+    }
+
+    /// Classify a complete edit of one named field. This can exclude a
+    /// label from condition detection, never authorize a write. In
+    /// particular a second destination or clause is not part of a label.
+    fn masked_field(masked: &str) -> bool {
+        let body = masked.trim().trim_end_matches(['.', '!', '?']);
+        let prefix = Self::no_submission(body).map_or(body, |(s, _)| s);
+        let words = prefix.split_whitespace().collect::<Vec<_>>();
+        let name = match words.as_slice() {
+            ["type", value, place @ ("in" | "on" | "inside" | "into"), label @ ..]
+                if value.chars().all(char::is_alphanumeric) => {
+                    match label {
+                        ["the" | "my" | "that" | "this", name @ ..] => name,
+                        name if *place == "into" => name,
+                        _ => return false,
+                    }
+                }
+            ["replace", "the", label @ .., "with", "v1"] => label,
+            _ => return false,
+        };
+        let Some((_, label)) = name.split_last() else { return false };
+        Self::named_box(&name.join(" ")) && label.iter().all(|w| {
+            w.chars().all(char::is_alphabetic) && !Self::destination(w) && !Self::condition_marker(w)
+                && !matches!(*w, "with" | "then" | "and" | "under" | "within") && !Self::box_role(w)
+        })
     }
 
     /// Share only the boundary of the existing prohibition. Classification
@@ -408,7 +469,11 @@ impl Goal {
 
     fn named_box(name: &str) -> bool {
         name.split_whitespace().count() > 1
-            && matches!(name.split_whitespace().last(), Some("box" | "field" | "input" | "textbox"))
+            && name.split_whitespace().last().is_some_and(Self::box_role)
+    }
+
+    fn box_role(word: &str) -> bool {
+        matches!(word, "box" | "field" | "input" | "textbox")
     }
 
     fn restricted_input(command: &str) -> bool {
