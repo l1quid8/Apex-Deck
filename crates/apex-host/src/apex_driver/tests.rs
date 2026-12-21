@@ -1652,6 +1652,34 @@ mod live {
     }
 
     #[tokio::test]
+    async fn handoff_requires_an_independent_action_even_when_the_app_can_be_opened() {
+        for request in [
+            "Open Safari, the Blue folder must be visible",
+            "Go to example.org in Safari, a green icon must be visible",
+            "Open Safari, a green badge required",
+            "Open Safari and click the blue adapter if the green icon appears",
+            "Go to example.org in Safari and click the blue adapter, with a warning visible",
+            "Open Safari and type hello, a green icon must be visible",
+            "Open Safari and search for jazz when a green icon appears",
+            "Open Safari, type “Hello” only if permitted",
+            "Open Safari, the button reads “click”",
+            "Open Safari and “click the green icon”",
+            "Open Safari, type this into",
+            "Open Safari, click “Go” and wait for me",
+        ] {
+            let reply = launch_reply(json!({"app":"Safari","bundle_id":"com.apple.Safari"}), "com.apple.Safari");
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            for op in ["driver/navigate","driver/resolve_app","driver/cue","driver/observe","driver/act"] {
+                assert_eq!(r.count(op),0,"{request} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{request}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_unverified_folder_condition_cannot_become_a_launch_search_or_selection() {
         for request in [
             "Inside a folder, open the folder named Maps.",
@@ -3699,6 +3727,20 @@ mod live {
             let done = r.app.goal_over().await;
             assert_eq!(r.count("driver/act"), match mode { "ok" | "frozen" | "stuck" | "alternate" => 1, _ => 0 }, "{mode}");
             assert_eq!(last_text(&done) == "All done", mode == "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_application_with_a_draft_destination_name_is_not_a_handoff() {
+        for request in ["Open Blue and draft “Hello”", "Open Blue then write “Hello”"] {
+            let reply = launch_reply(json!({"app":"Blue","bundle_id":"org.example.Blue"}), "org.example.Blue");
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/resolve_app"),1);
+            assert_eq!(r.count("driver/navigate")+r.count("driver/cue")+r.count("driver/act"),0);
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0);
         }
     }
 

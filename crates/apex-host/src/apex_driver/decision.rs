@@ -2629,27 +2629,16 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
     })
 }
 
-async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: Result<super::navigation::Navigation, ()>) -> Option<()> {
-    let Ok(nav) = request else {
+async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: Result<super::session::PagePlan, ()>) -> Option<()> {
+    let Ok(super::session::PagePlan { nav, rest:rest_goal }) = request else {
         return run.end(gen, "steer", "bad_navigation", "Use one website name or HTTPS address and one browser");
     };
     let Some(domain) = nav.url.domain() else {
         return run.end(gen, "warn", "bad_navigation", "I couldn't verify the website address");
     };
-    // "go to youtube and search for jazz": the rest becomes the goal once the page is open.
-    // Check it before anything is opened, so a request we can't carry out never starts.
-    let rest_goal = match nav.rest.as_deref() {
-        None => None,
-        Some(text) => {
-            if !(run.deps.caps)().decide {
-                return run.end(gen, "warn", "decisions_off", "Model decisions are switched off");
-            }
-            match Goal::parse(text) {
-                Some(goal) => Some(goal),
-                None => return run.end(gen, "steer", "no_goal", &format!("I can open {domain}, but I couldn't tell what to do there")),
-            }
-        }
-    };
+    if rest_goal.is_some() && !(run.deps.caps)().decide {
+        return run.end(gen, "warn", "decisions_off", "Model decisions are switched off");
+    }
     let ask = format!("Open {domain} in {}?", nav.browser);
     let fields = json!({"browser":nav.browser, "url":nav.url.as_str()});
     match handoff(run, gen, fields, &ask, "navigate").await? {
@@ -2803,6 +2792,9 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
         // Any other refusal stops: a request meant for another app never runs in this one.
         Err(_) => return run.end(gen, "warn", "launch_unverified", "I couldn't look up that app"),
     };
+    if plan.destination_only {
+        return run.end(gen, "steer", "destination_unclear", "That name also matches an app. Choose the draft destination first");
+    }
     let already = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&bundle))
         && *run.target.borrow() == Some(true);
     if !already {
@@ -2814,7 +2806,7 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
             Handoff::Refused => return run.end(gen, "warn", "launch_refused", &format!("I couldn't open {name}")),
             Handoff::Unverified => return run.end(gen, "warn", "launch_unverified", &format!("I couldn't verify that {name} opened")),
         }
-        if !plan.has_rest {
+        if plan.rest.is_none() {
             return run.end(gen, "status", "launch_sent", &format!("Opened {name}"));
         }
         // Bind the window now in front and check it really is the app just opened.
@@ -2827,12 +2819,10 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
         if !bound || !same {
             return run.end(gen, "warn", "launch_target_mismatch", &format!("Opened {name}, but I couldn't work in its window"));
         }
-    } else if !plan.has_rest {
+    } else if plan.rest.is_none() {
         return run.end(gen, "status", "launch_already", &format!("You're already in {name}"));
     }
-    let Some(rest) = plan.rest else {
-        return run.end(gen, "steer", "no_goal", &format!("{name} is open. Try Type “your text” into Field Name"));
-    };
+    let rest = plan.rest?;
     {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None; }
@@ -3275,6 +3265,37 @@ async fn confirm_and_act(
     }
 }
 
+/// A handoff changes the user's foreground app or page. Validate an
+/// independent follow-up before that first effect and carry the exact
+/// parsed goal forward. The destination still has to prove each action.
+fn handoff_goal(tail: &str, browser: bool) -> Option<Goal> {
+    if Goal::qualified_handoff(tail) { return None; }
+    let goal = Goal::parse(tail)?;
+    if goal.guarded.is_some() || goal.field_state.is_some() || goal.then.is_some() {
+        return None;
+    }
+    // A current-surface condition cannot move to the destination.
+    if let Some(search) = progress::search_request(&goal).ok()? {
+        return search.source.is_none().then_some(goal);
+    }
+    if let Some(op) = direct::parse(&goal).ok()? {
+        return matches!(op, direct::Operation::Focus(_,None)
+            | direct::Operation::Tab(_,None) | direct::Operation::OpenLink(_,None)
+            | direct::Operation::Item(_,_,None) | direct::Operation::OpenDocument { .. })
+            .then_some(goal);
+    }
+    if goal.field.is_none() && !matches!(read_request(&goal.text,&goal.handles),Request::Free) {
+        return None;
+    }
+    if native_action::Kind::for_goal(&goal).is_some() { return Some(goal); }
+    if goal.field.is_some() { return None; }
+    match admission::Intent::read(&goal.text,&goal.handles,browser) {
+        admission::Intent::Ordered(_) => Some(goal),
+        admission::Intent::Actions(steps) if steps.len() == 1 => Some(goal),
+        _ => None,
+    }
+}
+
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
     // An unsupported condition must not first launch an app or change pages.
     let conditional = super::session::FieldState::requested(text)
@@ -3288,18 +3309,25 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     let launch = if !conditional && navigation.is_none() {
         super::launch::parse(text).filter(|l| !direct::names_document(&l.app))
     } else { None };
-    let blocked = navigation.as_ref().and_then(|value| value.as_ref().ok())
-        .and_then(|nav| nav.rest.as_deref())
-        .or_else(|| launch.as_ref().and_then(|app| app.rest.as_deref()))
-        .is_some_and(Goal::qualified_handoff);
+    // No ordinary planner fallback after a failed follow-up check.
     let goal = if navigation.is_none() && launch.is_none() { Goal::parse(text) } else { None };
-    let navigation = navigation.filter(|_| !blocked);
-    let launch = launch.filter(|_| !blocked);
-    let launch = launch.map(|l| super::session::LaunchPlan {
-        app: l.app,
-        has_rest: l.rest.is_some(),
-        rest: l.rest.as_deref().and_then(Goal::parse),
-        full: Goal::parse(text),
+    let navigation = navigation.and_then(|result| {
+        let Ok(mut nav) = result else { return Some(Err(())) };
+        let rest = match nav.rest.take() {
+            Some(tail) => Some(handoff_goal(&tail,true)?),
+            None => None,
+        };
+        Some(Ok(super::session::PagePlan { nav, rest }))
+    });
+    let launch = launch.and_then(|l| {
+        let full = Goal::parse(text);
+        let destination_only = l.rest.as_deref().zip(full.as_ref())
+            .is_some_and(|(tail,goal)| progress::destination_only(goal,&l.app,tail));
+        let rest = match l.rest {
+            Some(tail) if !destination_only => Some(handoff_goal(&tail,super::navigation::browser_name(&l.app))?),
+            _ => None,
+        };
+        Some(super::session::LaunchPlan { app:l.app, destination_only, rest, full })
     });
     let mut core = core.lock().unwrap();
     core.goal = goal;
@@ -3321,6 +3349,25 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_keeps_the_full_parsed_action_and_quoted_data() {
+        for tail in ["type hello", "click the blue adapter", "search for jazz",
+            "press Escape", "type “Hello” in the Note box", "open a new tab",
+            "search for lofi beats and play the first video"] {
+            assert!(handoff_goal(tail,true).is_some(),"{tail}");
+        }
+        for verb in ["click","type","search for"] {
+            let literal = "if needed, the green icon must be visible";
+            let tail = format!("{verb} “{literal}”");
+            let goal = handoff_goal(&tail,true).expect(&tail);
+            assert_eq!(goal.handles["v1"],literal);
+        }
+        for tail in ["open a new tab","the Play button is visible","wait for approval",
+            "if a green icon appears","click Save if available", "type “hi” and press Enter"] {
+            assert!(handoff_goal(tail,false).is_none(),"{tail}");
+        }
+    }
 
     #[test]
     fn replacement_verdict_logs_only_known_zero_effect_refusals() {

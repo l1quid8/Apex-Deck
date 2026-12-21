@@ -33,6 +33,10 @@ pub(super) fn bundle_id(browser: &str) -> Option<&'static str> {
     })
 }
 
+pub(super) fn browser_name(name: &str) -> bool {
+    BROWSERS.iter().any(|(alias,_)| name.eq_ignore_ascii_case(alias))
+}
+
 pub(super) fn browser_bundle(id: &str) -> bool {
     BROWSERS.iter().any(|(_, browser)| bundle_id(browser).is_some_and(|b| b.eq_ignore_ascii_case(id)))
 }

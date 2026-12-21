@@ -412,6 +412,19 @@ fn draft_parts(request: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Only a complete named draft qualifies for disambiguation. The
+/// destination and value must survive as separate operands in the full goal.
+pub(super) fn destination_only(full: &Goal, app: &str, tail: &str) -> bool {
+    let text = full.text.trim().trim_end_matches('.').to_ascii_lowercase();
+    let Some((name,"v1")) = draft_parts(&text) else { return false };
+    let (masked, values) = super::super::protocol::extract_literals(tail);
+    let action = masked.trim().trim_end_matches('.').to_ascii_lowercase();
+    let [value] = values.as_slice() else { return false };
+    name == app && matches!(action.as_str(),"draft v1" | "write v1")
+        && !value.trim().is_empty() && full.handles.len() == 1 && full.handles.get("v1") == Some(value)
+        && full.then.is_none() && full.field.is_none() && full.guarded.is_none()
+}
+
 impl Selection {
     pub(super) fn resolve(text: &str, handles: &std::collections::HashMap<String, String>, obs: &Observation, browser: bool,
         playback: Option<super::playback::Transition>) -> Result<Option<Self>, &'static str> {

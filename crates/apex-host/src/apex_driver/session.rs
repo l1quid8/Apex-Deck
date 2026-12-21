@@ -75,13 +75,20 @@ pub(super) struct Cue {
     pub answer: Option<oneshot::Sender<bool>>,
 }
 
+/// The page handoff and its validated follow-up travel together.
+pub(super) struct PagePlan {
+    pub nav: super::navigation::Navigation,
+    pub rest: Option<Goal>,
+}
+
 /// An app to bring forward, then (optionally) the rest of the goal. `full` is the whole request
 /// as an ordinary goal, used when no installed app has that name.
 #[derive(Clone)]
 pub(super) struct LaunchPlan {
     pub app: String,
-    /// Words followed the open clause (`rest` is None when they didn't make a goal).
-    pub has_rest: bool,
+    /// A named conversation can use a negative lookup to disambiguate
+    /// its name. A positive lookup never grants permission to launch.
+    pub destination_only: bool,
     pub rest: Option<Goal>,
     pub full: Option<Goal>,
 }
@@ -244,12 +251,17 @@ impl Goal {
     pub(super) fn qualified_handoff(tail: &str) -> bool {
         let (masked, _) = super::protocol::extract_literals(tail);
         let lower = masked.to_ascii_lowercase();
-        let mut tokens = lower.split(|c: char| !c.is_alphanumeric()).filter(|v| !v.is_empty())
-            .skip_while(|s| matches!(*s,"and" | "then" | "please" | "only" | "but"));
-        let Some(first) = tokens.next() else { return true };
-        Self::condition_marker(first)
-            || matches!(first, "with" | "without" | "under" | "from" | "inside" | "within" | "in" | "on"
-                | "after" | "before" | "once" | "until" | "provided" | "assuming" | "as")
+        // A click name or dictated operand can swallow a subordinate
+        // clause. Check the raw words before creating any value handle.
+        let body = lower.trim().trim_end_matches(['.', '!', '?']);
+        body.is_empty() || body.contains([',', ';', ':', '“', '”', '"'])
+            || body.chars().any(char::is_control)
+            || Self::delayed_step(body) || FieldState::ambiguous_payload(body)
+            || body.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                Self::condition_marker(word) || matches!(word,
+                    "with" | "without" | "under" | "provided" | "assuming" | "before" | "after"
+                    | "once" | "until" | "must" | "only" | "but")
+            })
     }
 
     fn condition_marker(word: &str) -> bool {
@@ -842,7 +854,7 @@ pub(super) struct Core {
     pub acting: bool,
     pub goal: Option<Goal>,
     /// Taken before any await. A browser request cannot be replayed with Continue.
-    pub navigation: Option<Result<super::navigation::Navigation, ()>>,
+    pub navigation: Option<Result<PagePlan, ()>>,
     /// "open <app> [and …]". Taken before any await, like `navigation`.
     pub launch: Option<LaunchPlan>,
     /// Bundle ID of the app the helper last bound (only from the newest bind).
