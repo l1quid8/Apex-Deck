@@ -2235,7 +2235,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           web.view == view, form.field.handle == entry.handle, webField.field == entry.handle,
           let geometry = table.geometry, geometry.crop == nil, let stamp = captureFrame,
           let current = pageInfo(t).1, current.matches(web.document),
-          LiveWebView.topDocument(form.button.handle,is:current.area) {
+          form.stillOwned(in:current.area) {
           searchSource = SearchSource(document:current,form:form,geometry:geometry,stamp:stamp,
             window:t.window,windowID:t.windowID,query:text,epoch:latch.state().0)
         }
@@ -3060,7 +3060,7 @@ extension LiveHelperBackend {
       !protectedElement(field), !protectedElement(button),
       rect(field) == form.field.frame, rect(button) == box, !exempt.contains(where:{ $0.intersects(box) }),
       let doc = pageInfo(t).1, doc.matches(source.document),
-      LiveWebView.topDocument(field,is:doc.area), LiveWebView.topDocument(button,is:doc.area),
+      form.stillOwned(in:doc.area),
       let row = LiveForeground.owner(at:spot), row.pid == owner, row.number == Int(t.windowID),
       hit(spot,is:button,pid:owner), Self.exactHolds(form.button.exact,Self.liveRead(button).exact),
       let current = LiveFocusedEdit.read(field),
@@ -3078,7 +3078,7 @@ extension LiveHelperBackend {
       let before = pageInfo(t).1, before.matches(source.document) else { return nil }
     let read = projector.read(window:t.window,windowID:t.windowID,frame:frame,checkImage:true,requireWebArea:true)
     guard read.imageSafe, read.ax.frame == frame, read.nodes.count <= LiveObservationBuilder.maxElements,
-      let form = SearchForm(read.nodes,bounds:before.bounds), form.follows(source.form,query:source.query),
+      let form = SearchForm(read.nodes,in:before), form.follows(source.form,query:source.query),
       searchHolds(source,form:form,in:t,exempt:exempt) else { return nil }
     return (form,read)
   }

@@ -1490,6 +1490,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if replaces_selection && draft.is_none() {
             return run.end(gen, "steer", "selection_missing", "Select text in a local document first");
         }
+        if edited_search.is_some() && (!submit_read ||
+            !matches!(draft.as_ref().map(|d| d.kind), Some(native_action::Kind::SearchSubmit))) {
+            return run.end(gen, "steer", "search_changed", "I couldn't verify the edited search form");
+        }
         let Some(mut observation) = observation else {
             return run.end(gen, "warn", "observe_failed", "I lost sight of the window");
         };

@@ -112,7 +112,8 @@ impl Draft {
         requested: Option<Kind>,
     ) -> Option<(Observation, Option<Self>)> {
         if raw.get("native_kind").is_none() {
-            if requested == Some(Kind::Selection) || requested.and_then(Kind::playback).is_some() {
+            if matches!(requested, Some(Kind::Selection | Kind::SearchSubmit))
+                || requested.and_then(Kind::playback).is_some() {
                 return None;
             }
             return parse_observation(raw, view).map(|o| (o, None));

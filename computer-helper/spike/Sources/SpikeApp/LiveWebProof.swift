@@ -167,7 +167,7 @@ struct LiveWebView {
   init(view: UInt64, document: Document, nodes: [LiveNode<AXUIElement>], responder: AXUIElement?) {
     self.view = view
     self.document = document
-    self.form = LiveSearchForm(nodes,bounds:document.bounds)
+    self.form = LiveSearchForm(nodes,in:document)
     var fields = [AXUIElement:LiveWebField]()
     for input in LiveWebField.candidates(nodes,in:document.bounds) {
       fields[input.handle] = LiveWebField(document:document,target:input,responder:responder,nodes:nodes)

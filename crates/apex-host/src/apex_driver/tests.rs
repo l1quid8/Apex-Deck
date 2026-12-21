@@ -2434,6 +2434,17 @@ mod live {
     }
 
     fn search_reply(mode: &'static str) -> Arc<Reply> {
+        let base = search_projection(mode);
+        Arc::new(move |m, p| Some(search_envelope(p, base(m, p)?)))
+    }
+
+    fn search_envelope(p: &serde_json::Value, observation: serde_json::Value) -> serde_json::Value {
+        if p["native_action"] == "search_submit" {
+            json!({"native_kind":"search_submit","native_ref":"e8","observation":observation})
+        } else { observation }
+    }
+
+    fn search_projection(mode: &'static str) -> Arc<Reply> {
         let browser = selection_reply("ok");
         Arc::new(move |m: &str, p: &serde_json::Value| {
             if matches!(m, "driver/page" | "driver/target") { return browser(m, p); }
@@ -2465,7 +2476,7 @@ mod live {
                             link["frame"] = json!([10, 25, 60, 10]);
                             link["role"] = if mode == "send" { json!("AXButton") } else { json!("AXLink") };
                             link["label"] = if mode == "send" { json!("Send") }
-                                else if mode == "old" || p["view"] == 2 { json!("Old") } else { json!("New song") };
+                                else if mode == "old" || p["native_action"] == "search_submit" { json!("Old") } else { json!("New song") };
                             let mut title = link.clone();
                             title["ref"] = json!("e10");
                             title["role"] = json!("AXHeading");
@@ -2483,7 +2494,7 @@ mod live {
                     }
                 }
             }
-            if m == "driver/act" && p["binding"]["view"] == 2 && matches!(mode, "not_checked" | "uncertain" | "no_visible_change") {
+            if m == "driver/act" && p["binding"]["view"] == 3 && matches!(mode, "not_checked" | "uncertain" | "no_visible_change") {
                 result["status"] = json!(mode);
             }
             Some(result)
@@ -3303,7 +3314,7 @@ mod live {
             ("Search for “jazz trio” on example.org/path", "ok", 0),
             ("Search for “jazz trio” on example.org and send it", "ok", 0),
         ] {
-            let base = search_reply("ok");
+            let base = search_projection("ok");
             let pages = AtomicUsize::new(0);
             let reply: Arc<Reply> = Arc::new(move |m,p| {
                 if m == "driver/page" {
@@ -3324,7 +3335,7 @@ mod live {
                     answer["elements"][1]["role"] = json!("AXComboBox");
                     answer["elements"][1]["label"] = json!("search");
                 }
-                Some(answer)
+                Some(search_envelope(p, answer))
             });
             let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
             let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
@@ -3368,9 +3379,32 @@ mod live {
     }
 
     #[tokio::test]
+    async fn search_never_accepts_an_ordinary_projection_in_place_of_native_proof() {
+        for initial in [true, false] {
+            let base = search_projection("ok");
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let a = base(m,p)?;
+                if m == "driver/observe" && p["native_action"] == "search_submit"
+                    && initial != p.get("native_from").is_none() {
+                    return Some(json!({"native_kind":"search_submit","native_ref":"e8","observation":a}));
+                }
+                Some(a)
+            });
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,"Search for “jazz trio”").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),1,"initial={initial}");
+            assert_eq!(r.count("driver/observe"),if initial {2} else {3});
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+        }
+    }
+
+    #[tokio::test]
     async fn native_search_authorizes_one_fresh_submit_only_for_the_verified_edit() {
         for fault in ["paint","rebind","ref","query","changed","declined","unverified"] {
-            let base = search_reply("ok");
+            let base = search_projection("ok");
             let helper: Arc<Reply> = Arc::new(move |m,p| {
                 let mut a = base(m,p)?;
                 if m == "driver/act" && fault=="unverified" {
@@ -3438,7 +3472,7 @@ mod live {
             assert!(prompts[0].contains("search field e2") && !prompts[0].contains("jazz trio"));
             let log = r.log.lock().unwrap();
             let submit = &log.iter().filter(|(m,_)|m=="driver/act").nth(1).unwrap().1;
-            assert_eq!(submit["proposal"], json!({"verb":"click","ref":"e8","view":2}));
+            assert_eq!(submit["proposal"], json!({"verb":"click","ref":"e8","view":3}));
         }
     }
 
@@ -3527,15 +3561,15 @@ mod live {
             ("no_titles", "first video", "e4", false), ("overlap", "first video", "e4", false),
             ("sponsored", "first video", "e4", false), ("switched", "first video", "e4", false),
         ] {
-            let init = search_reply("ok");
+            let init = search_projection("ok");
             let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
                 let mut a = init(m, p)?;
                 if m != "driver/observe" { return Some(a); }
-                if mode == "old" && p["view"] == 2 {
+                if mode == "old" && p["native_action"] == "search_submit" {
                     a["elements"].as_array_mut().unwrap().push(json!({"ref":"e6","role":"AXLink",
                         "label":"  RED  2:00 ","enabled":true,"frame":[10,30,70,10],"actions":["press"]}));
                 }
-                if p["view"].as_u64()? >= 3 {
+                if p["view"].as_u64()? >= 4 {
                     a["elements"] = json!([
                         {"ref":"e9","role":"AXLink","label":"Ad: Concert 1:00","enabled":true,"frame":[10,5,70,10],"actions":["press"]},
                         {"ref":"e10","role":"AXLink","label":"Visit site","enabled":true,"frame":[10,16,70,10],"actions":["press"]},
@@ -3559,7 +3593,7 @@ mod live {
                         _ => {}
                     }
                 }
-                Some(a)
+                Some(search_envelope(p, a))
             });
             let d = decider(move |n, r| Ok(if n == 0 { replace_field(view_of(r), "e2", "v1") }
                 else { click(view_of(r), target) }), false);
@@ -3592,8 +3626,8 @@ mod live {
                 }
                 if mode == "native" && m == "driver/target" { a["bundle_id"] = json!("com.apple.Music"); }
                 if mode == "no_form" && m == "driver/observe" { return default_reply(m, p); }
-                if m == "driver/observe" && p["view"].as_u64()? >= 3 {
-                    if mode == "moved" && p["view"] == 4 {
+                if m == "driver/observe" && p["view"].as_u64()? >= 4 {
+                    if mode == "moved" && p["view"] == 5 {
                         for i in [2, 3] { a["elements"][i]["frame"][1] = json!(40); }
                     }
                     a["elements"].as_array_mut().unwrap().push(json!({"ref":"e5","role":"AXList",

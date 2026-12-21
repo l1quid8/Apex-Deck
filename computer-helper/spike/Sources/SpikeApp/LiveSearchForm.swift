@@ -2,6 +2,56 @@
 import AppKit
 import SpikeCore
 
+/// Pin the nearest native form/search landmark and both paths beneath it.
+/// A page-wide pair of unique labels is insufficient. The button must be
+/// a direct sibling of the field (or its layout branch), with no third
+/// branch at their junction. Never cross another landmark on either path.
+struct LiveSearchOwner<H: Equatable>: Equatable {
+  private let fieldPath, buttonPath, branches: [H]
+  private let landmark: String
+
+  init?(field: H, button: H, area: H, parent: (H) -> H?, group: (H) -> String?,
+    children: (H) -> [H]?) {
+    func path(_ start: H) -> ([H],String)? {
+      var current = start, path: [H] = []
+      for _ in 0..<16 {
+        guard let next = parent(current), next != area, next != field, next != button,
+          !path.contains(next), let role = group(next) else { return nil }
+        path.append(next)
+        if role == "AXLandmarkSearch" || role == "AXLandmarkForm" { return (path,role) }
+        guard role.isEmpty else { return nil }
+        current = next
+      }
+      return nil
+    }
+    guard field != button, let (left,name) = path(field), let (right,other) = path(button),
+      name == other, let junction = right.first, let offset = left.firstIndex(of:junction),
+      left.dropFirst(offset).elementsEqual(right), let pair = children(junction), pair.count == 2,
+      pair.contains(button), pair.contains(offset == 0 ? field : left[offset-1]) else { return nil }
+    fieldPath = left
+    buttonPath = right
+    branches = pair
+    landmark = name
+  }
+}
+
+extension LiveSearchOwner where H == AXUIElement {
+  static func read(_ field: H, _ button: H, in area: H) -> Self? {
+    let process = pid(area)
+    guard process > 0, pid(field) == process, pid(button) == process,
+      LiveWebView.topDocument(field,is:area), LiveWebView.topDocument(button,is:area) else { return nil }
+    return Self(field:field,button:button,area:area,parent:{ element($0,kAXParentAttribute) },
+      group:{ node in
+        guard pid(node) == process, string(node,kAXRoleAttribute) == "AXGroup" else { return nil }
+        switch readString(node,kAXSubroleAttribute) {
+        case .failed: return nil
+        case .empty: return ""
+        case .value(let role): return role
+        }
+      },children:{ attr($0,kAXChildrenAttribute) as? [AXUIElement] })
+  }
+}
+
 /// Private native identities. An edit can reveal a clear button and shorten
 /// its field. Once observed after the edit, even that width is frozen.
 struct LiveSearchForm<H: Equatable>: Equatable {
@@ -25,27 +75,40 @@ struct LiveSearchForm<H: Equatable>: Equatable {
     }
   }
   let field, button: Control
+  let owner: LiveSearchOwner<H>
 
-  init?(_ nodes: [LiveNode<H>], bounds: CGRect) {
+  init?(_ nodes: [LiveNode<H>], bounds: CGRect, owner: (H,H) -> LiveSearchOwner<H>?) {
     let fields = nodes.filter { $0.role == "AXSearchField" ||
       (["AXTextField","AXTextArea","AXComboBox"].contains($0.role) && $0.label.lowercased() == "search") }
     let buttons = nodes.filter { $0.role == "AXButton" && $0.label.lowercased() == "search" }
     guard fields.count == 1, buttons.count == 1, let field = Control(fields[0],in:bounds),
       let button = Control(buttons[0],in:bounds), button.actions.contains(kAXPressAction),
       field.handle != button.handle, field.exact.value != nil,
-      !field.frame.intersects(button.frame) else { return nil }
+      !field.frame.intersects(button.frame),
+      let binding = owner(field.handle,button.handle) else { return nil }
+    self.owner = binding
     self.field = field
     self.button = button
   }
 
   func follows(_ before: Self, query: String) -> Bool {
     !query.isEmpty && query.count <= 120 && LiveText.clean(query).utf16.elementsEqual(query.utf16)
-      && field.focused && !button.focused && field.handle == before.field.handle
+      && owner == before.owner && field.focused && !button.focused && field.handle == before.field.handle
       && field.exact.sameKind(before.field.exact) && field.actions == before.field.actions
       && field.exact.value == Array(query.utf16) && field.frame.origin == before.field.frame.origin
       && field.frame.height == before.field.frame.height && field.frame.width <= before.field.frame.width
       && button.handle == before.button.handle && button.exact == before.button.exact
       && button.actions == before.button.actions && button.frame == before.button.frame
+  }
+}
+
+extension LiveSearchForm where H == AXUIElement {
+  init?(_ nodes: [LiveNode<H>], in document: LiveWebView.Document) {
+    self.init(nodes,bounds:document.bounds,owner:{ LiveSearchOwner.read($0,$1,in:document.area) })
+  }
+
+  func stillOwned(in area: H) -> Bool {
+    LiveSearchOwner.read(field.handle,button.handle,in:area) == owner
   }
 }
 #endif

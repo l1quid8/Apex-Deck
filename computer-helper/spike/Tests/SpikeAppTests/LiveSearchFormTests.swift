@@ -5,6 +5,46 @@ import XCTest
 @testable import SpikeApp
 
 final class LiveSearchFormTests: XCTestCase {
+  func testSharedNativeSearchOwnerRejectsSiblingFormsAndReparenting() throws {
+    typealias Owner = LiveSearchOwner<Int>
+    var parents = [1:3,3:4,4:5,2:5,5:6,6:7,7:9]
+    var roles = [3:"",4:"",5:"",6:"AXLandmarkSearch",7:"AXLandmarkBanner"]
+    var branches = [4,2]
+    func read() -> Owner? {
+      Owner(field:1,button:2,area:9,parent:{parents[$0]},group:{roles[$0]},
+        children:{ $0 == 5 ? branches : nil })
+    }
+    let original = try XCTUnwrap(read())
+    XCTAssertEqual(original,read())
+    branches = [4,2,8]
+    XCTAssertNil(read())
+    branches = [4,2]
+    roles[6] = ""
+    XCTAssertNil(read())
+    roles[6] = "AXLandmarkSearch"
+    roles[4] = "AXLandmarkForm"
+    XCTAssertNil(read())
+    roles[4] = ""
+    parents[2] = 8
+    parents[8] = 6
+    roles[8] = "AXLandmarkSearch"
+    XCTAssertNil(read())
+    roles[8] = ""
+    XCTAssertNil(read())
+    parents[2] = 5
+    parents[1] = 8
+    parents[8] = 4
+    XCTAssertNotEqual(original,try XCTUnwrap(read()))
+    parents[8] = 1
+    XCTAssertNil(read())
+    parents[8] = 4
+    roles[8] = nil
+    XCTAssertNil(read())
+    parents[1] = 3
+    roles[5] = "AXLandmarkForm"
+    XCTAssertNotEqual(original,try XCTUnwrap(read()))
+  }
+
   func testExactOriginalControlsAndFocusedQuerySurviveOnlyTheExpectedFieldResize() throws {
     typealias Node = LiveNode<Int>
     let frame = CGRect(x:0,y:0,width:640,height:480)
@@ -12,7 +52,12 @@ final class LiveSearchFormTests: XCTestCase {
       actions:["AXPress"],handle:1)
     let button = Node(role:"AXButton",label:"Search",frame:CGRect(x:146,y:10,width:51,height:22),
       actions:["AXPress"],handle:2)
-    func form(_ nodes:[Node]) -> LiveSearchForm<Int>? { .init(nodes,bounds:frame) }
+    func form(_ nodes:[Node], landmark: Int = 10) -> LiveSearchForm<Int>? {
+      .init(nodes,bounds:frame,owner:{ f,b in
+        LiveSearchOwner(field:f,button:b,area:99,parent:{ _ in landmark },
+          group:{ _ in "AXLandmarkSearch" },children:{ _ in [f,b] })
+      })
+    }
     let old = try XCTUnwrap(form([input,button]))
     var next = input
     next.value = "caf\u{e9}"
@@ -20,6 +65,8 @@ final class LiveSearchFormTests: XCTestCase {
     next.frame?.size.width -= 19
     let ready = try XCTUnwrap(form([next,button]))
     XCTAssertTrue(ready.follows(old,query:"caf\u{e9}"))
+    XCTAssertNil(LiveSearchForm([next,button],bounds:frame,owner:{ _,_ in nil }))
+    XCTAssertFalse(try XCTUnwrap(form([next,button],landmark:11)).follows(old,query:"caf\u{e9}"))
     XCTAssertFalse(ready.follows(old,query:"cafe\u{301}"))
     XCTAssertFalse(ready.follows(old,query:"caf\u{e9} "))
     XCTAssertNil(form([input,next,button]))
