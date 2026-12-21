@@ -159,6 +159,8 @@ export interface Backend extends ArtifactUpdateStore {
   pathsExist(targets: string[], cwd: string | null): Promise<boolean[]>;
   /** What is in a folder on the host, for picking one there. Null is the home folder. */
   listFolder(path: string | null): Promise<FolderListing>;
+  /** Create a new folder inside `parent` (null is the home folder) and return its listing. */
+  createFolder(parent: string | null, name: string): Promise<FolderListing>;
   designRead(path: string, cwd: string): Promise<string | null>;
   designSave(path: string, cwd: string, expected: string | null, source: string): Promise<string>;
   fileRead(root: string, path: string): Promise<FilePreview>;
@@ -913,6 +915,7 @@ function demoBackend(): Backend {
     designSave: async () => { throw new Error("Design saving requires a connected host"); },
     pathsExist: async (targets) => targets.map(() => false),
     listFolder: async () => { throw new Error("folders cannot be listed in the browser demo"); },
+    createFolder: async () => { throw new Error("folders cannot be created in the browser demo"); },
     fileRead: async () => { throw new Error("Files can't be read in the browser demo"); },
     fileFind: async () => { throw new Error("Find isn't available in the browser demo"); },
     fileSearch: async () => { throw new Error("Search isn't available in the browser demo"); },

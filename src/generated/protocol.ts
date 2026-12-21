@@ -3295,6 +3295,12 @@ export type Command = {
   cmd: "folder_list";
 } | {
   args: {
+    name: string;
+    parent?: string | null;
+  };
+  cmd: "folder_create";
+} | {
+  args: {
     path: string;
     root: string;
   };
@@ -4325,6 +4331,10 @@ export interface Commands {
   folder_accept: {
     path: string;
     who?: string | null;
+  };
+  folder_create: {
+    name: string;
+    parent?: string | null;
   };
   folder_list: {
     path?: string | null;

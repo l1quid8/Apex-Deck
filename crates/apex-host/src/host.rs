@@ -6802,6 +6802,19 @@ impl Host {
         folders::list(path.as_deref(), home)
     }
 
+    /// Create a new folder inside `parent` (or the home folder when omitted)
+    /// and return its empty listing so a picker can enter it immediately.
+    pub fn folder_create(
+        &self,
+        parent: Option<String>,
+        name: String,
+    ) -> Result<folders::Folder, String> {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        folders::create(parent.as_deref(), &name, home)
+    }
+
     pub async fn file_read(
         &self,
         root: String,
