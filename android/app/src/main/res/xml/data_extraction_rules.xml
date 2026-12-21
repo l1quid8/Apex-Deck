@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ replacement for backup_rules.xml: the sealed sign-ins and the
+     sealed remote identity are left out of both cloud backups and
+     phone-to-phone transfers, since the Keystore key stays behind. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="dev.apexdeck.ssh.xml" />
+        <exclude domain="sharedpref" path="dev.apexdeck.remote.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="dev.apexdeck.ssh.xml" />
+        <exclude domain="sharedpref" path="dev.apexdeck.remote.xml" />
+    </device-transfer>
+</data-extraction-rules>

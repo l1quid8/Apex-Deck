@@ -3,15 +3,15 @@ import { threadHistoryTexts } from "./composerHistory";
 import { stepDraft } from "./phone/stepDraft";
 import { addTokenUsage } from "./tokenUsage";
 import { gatewayPlan, planProvider, planModel } from "./gatewayTelemetry";
-import { RunnerWork } from "./runner/RunnerWork.tsx";
+import { RunnerProgressLine } from "./runner/RunnerProgressLine.tsx";
+import { RunnerControlsView } from "./runner/RunnerControlsView.tsx";
+import { RunnerStartBar } from "./runner/RunnerStartBar.tsx";
 import { useRunner } from './runner/useRunner.ts';
-import { runnerCommand, runnerAction } from './runner/client.ts';
-import { defaultLimits, type RunnerKind, type RunnerConfig } from './runner/types.ts';
-import { RunnerSetup } from './runner/RunnerSetup.tsx';
+import { runnerCommand, runnerAction, mutateRunnerDetailed } from './runner/client.ts';
+import { defaultLimitsForKind, formatInterval, type RunnerKind, type RunnerConfig } from './runner/types.ts';
 import { ThreadComposerBox, ComposerModeControls } from './ThreadComposer';
 import { pathBase } from "./paths";
 import { LOCAL_HOST_NAME } from "./hostFacts.ts";
-import { RunnerDrawer } from './runner/RunnerDrawer.tsx';
 import './runner/runner.css';
 import { changeFolder, type MountBoundary } from "./worktreeMount";
 import { VoiceCallBar, VoiceCallCapsule, VoiceCallControls, useVoiceHint, useVoiceSlot, type VoiceWho } from './voice/VoiceCallControls';
@@ -218,6 +218,10 @@ interface Props {
   voiceSettings?: VoiceSettings;
   onVoiceSettings?: (settings:VoiceSettings)=>void;
   onVoiceFocus?: (roomId:string)=>void;
+  /** Right-panel portal slot for conversational Goal/Loop controls (Wave 2). */
+  runnerSlot?: HTMLElement | null;
+  /** Opens the right-panel Goal/Loop tab when controls are requested. */
+  onOpenRunnerControls?: () => void;
   pane: Pane;
   /** The workspace folder. Command-line participants run here. */
   cwd: string;
@@ -661,7 +665,7 @@ const MessageStamp = memo(function MessageStamp({ at, today }: { at: number; tod
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
-export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
+export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -683,12 +687,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [runner, setRunner, runnerHostOffset] = useRunner(backend, pane.id);
   const runnerRef=useRef(runner);runnerRef.current=runner;
   const [runnerMode,setRunnerMode]=useState<RunnerKind|null>(null);
-  const [runnerInterval,setRunnerInterval]=useState('10m');
-  const [runnerLimits,setRunnerLimits]=useState(defaultLimits);
-  const [runnerConfig,setRunnerConfig]=useState<RunnerConfig>({});
-  const [runnerEndRequest,setRunnerEndRequest]=useState(0);
-  const [runnerShowRequest,setRunnerShowRequest]=useState(0);
-  const runnerClear=useRef(false);
+  const [runnerInterval,setRunnerInterval]=useState(600);
+  const [runnerConfig]=useState<RunnerConfig>({});
+  const runnerClear=useRef<string|null>(null);
+  useEffect(()=>{runnerClear.current=null;},[pane.id,runner?.id]);
   const runnerUnfinished=!!runner&&!['completed','ended'].includes(runner.phase);
   const armRunner=(kind:RunnerKind)=>{
     if(runnerUnfinished){notify(`A ${runner!.kind} is unfinished here. End it first.`);return;}
@@ -2349,10 +2351,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         void (async()=>{
           try {
             const workers=stickyFor(text,turnQueue.items)??await backend.roomTargets(pane.id,command.arg);
-            const result=await runnerCommand(backend,pane.id,command.name,command.arg,workers,runnerLimits,runnerConfig);
+            const result=await runnerCommand(backend,pane.id,command.name,command.arg,workers,defaultLimitsForKind(command.name),runnerConfig);
             setRunner(result.snapshot??null);
-            if(result.confirmEnd){runnerClear.current=true;setRunnerEndRequest(v=>v+1);}
-            if(result.show)setRunnerShowRequest(v=>v+1);
+            if(result.confirmEnd&&result.snapshot){runnerClear.current=result.snapshot.id;onOpenRunnerControls?.();}
+            if(result.show)onOpenRunnerControls?.();
             if(result.message)notify(result.message);
             setText('');setRunnerMode(null);
           }catch(error){notify(String(error),'error');}
@@ -3141,7 +3143,6 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       if (!body) return;
       const parsed = parseComposer(body);
       if ('command' in parsed) return runCommand(parsed.command);
-      if (runnerMode) return runCommand({name:runnerMode,arg:runnerMode==='loop'?`${runnerInterval} ${body}`:`start ${body}`});
       try {
         const sentSkills = [...selectedSkills];
         onChatSend(withTldr(replyText(postable(parsed.text), replies.length ? replies : null, participants), tldr), sentSkills.length ? sentSkills : undefined);
@@ -3162,9 +3163,6 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     if ((!body && !sendable.length) || !ready || saving) return;
     const parsed = body ? parseComposer(body) : { text: "" };
     if ("command" in parsed) return runCommand(parsed.command);
-    if (runnerMode) {
-      return runCommand({name:runnerMode,arg:runnerMode==='loop'?`${runnerInterval} ${body}`:`start ${body}`});
-    }
     if (participants.length === 0) return;
     // Sending takes you to the bottom, where your message and the replies land,
     // and clears "New since you looked".
@@ -4432,14 +4430,6 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           );
           };
           const item=renderEntry(entry);
-          if(runner&&entry.kind==='message'&&runner.replySeqs?.includes(entry.message.seq)){
-            const index=entries.indexOf(entry);
-            const previous=entries[index-1];
-            if(previous?.kind==='message'&&runner.replySeqs.includes(previous.message.seq))return [];
-            const group=[];
-            for(let n=index;n<entries.length;n++){const row=entries[n];if(row.kind!=='message'||!runner.replySeqs.includes(row.message.seq))break;group.push(row);}
-            return [<RunnerWork key={`runner-${entry.message.seq}`} snapshot={runner} count={group.length}>{group.map(row=>renderEntry(row))}</RunnerWork>];
-          }
           // "New since you looked" goes above the first reply you have not seen.
           const after = entry.kind === "message" && entry.message.seq === forkAfter ? [forkLine] : [];
           return entry.kind === "message" && entry.message.seq === dividerAt
@@ -4533,6 +4523,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             </div>
           );
         })}
+        {runner && !runner.dismissed && <RunnerProgressLine key={`runner-line-${runner.id}`} snapshot={runner} hostNowOffsetMs={runnerHostOffset} nameOf={agentName} onOpenControls={() => onOpenRunnerControls?.()} />}
         {accessNotes.map((note) => <div key={note.key} className="access-note muted" role="status">{note.text}</div>)}
         {transcriptMounted.current && planChipRun && <PlanChip key={planChipRun.request} run={planChipRun} onOpen={() => onOpenPlan?.(pane.id, planChipRun.request)} />}
         {hostHoldsEnabled && Object.entries(hostHolds).map(([id, hold]) => <Fragment key={id}>
@@ -4695,6 +4686,44 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             A thread with no messages yet adds a row under it to pick the project and machine; after that, + has Files and Tools. */}
         {!profileMode && !talkOnly && <PaneVoicePortal countsSlot={headSlot}><VoiceCallCapsule settings={voiceConfig} candidates={voiceCandidates} who={voiceWho} /></PaneVoicePortal>}
         {!talkOnly && <VoiceCallBar settings={voiceConfig} candidates={voiceCandidates} who={voiceWho} />}
+        {!profileMode && !talkOnly && details?.target === pane.id && runner && !runner.dismissed && runnerSlot && createPortal(
+          <RunnerControlsView
+            snapshot={runner}
+            nameOf={agentName}
+            hostNowOffsetMs={runnerHostOffset}
+            onAction={(action) => {
+              const dismiss = action === 'end' && runnerClear.current === runner.id;
+              runnerClear.current = null;
+              void runnerAction(backend, pane.id, runner, action, undefined, dismiss)
+                .then(next => setRunner(next))
+                .catch(error => notify(String(error), 'error'));
+            }}
+            onUpdateInterval={runner.kind === 'loop' ? (seconds) => {
+              void mutateRunnerDetailed(backend, pane.id, runner, 'update_interval', undefined, seconds)
+                .then(({ applied, conflict }) => {
+                  if (conflict) { setRunner(conflict); notify('Schedule changed elsewhere — refreshed.', 'info'); }
+                  else if (applied) { setRunner(applied); }
+                })
+                .catch(error => notify(String(error), 'error'));
+            } : undefined}
+            onReviewChanges={() => { setTurnPaths(runner.changedPaths ?? []); setFocusPath(null); details?.show('changes'); loadDiff(); }}
+          />,
+          runnerSlot,
+        )}
+        {runnerMode && !runnerUnfinished && (
+          <RunnerStartBar
+            kind={runnerMode}
+            objective={text}
+            intervalSeconds={runnerInterval}
+            onInterval={setRunnerInterval}
+            onStart={() => {
+              const body = text.trim();
+              if (!body) return;
+              runCommand({ name: runnerMode, arg: runnerMode === 'loop' ? `${formatInterval(runnerInterval)} ${body}` : `start ${body}` });
+            }}
+            onCancel={() => setRunnerMode(null)}
+          />
+        )}
         {selectedSkills.length > 0 && <div className="skill-chips" role="list" aria-label="Selected skills for this message">
           {selectedSkills.map((skillId) => {
             const skill = getDeckSkill(skillId);
@@ -4707,10 +4736,6 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         </div>}
         <ThreadComposerBox stacked={stacked} withTray={!!work && !work.started} adding={quickAdd === "dock" && !dock} ref={field}>
           {quickAdd === "dock" && quickAddMenu}
-          <RunnerDrawer snapshot={runner} nameOf={agentName} hostNowOffsetMs={runnerHostOffset} composerRef={input} platform="desktop" endRequest={runnerEndRequest} showRequest={runnerShowRequest} onEndCancel={()=>{runnerClear.current=false;}}
-            onAction={(action,limits)=>{if(!runner)return;void runnerAction(backend,pane.id,runner,action,limits,runnerClear.current).then(next=>{runnerClear.current=false;setRunner(next);}).catch(error=>notify(String(error),'error'));}}
-            onReviewChanges={()=>{setTurnPaths(runner?.changedPaths??[]);setFocusPath(null);details?.show("changes");loadDiff();}}/>
-          {runnerMode&&!runnerUnfinished&&<RunnerSetup config={runnerConfig} onConfig={setRunnerConfig} participants={participants.map(p=>({id:p.id,name:p.display_name}))} kind={runnerMode} interval={runnerInterval} onInterval={setRunnerInterval} limits={runnerLimits} onLimits={setRunnerLimits} onCancel={()=>setRunnerMode(null)}/>}
           <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={mentionPeople} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={[toolsLastChecked, toolsError].filter(Boolean).join(" · ")} refreshingServers={serverRefreshing} onRefreshServers={canRefreshTools ? refreshTools : undefined} selectedSkills={selectedSkills} onToggleSkill={profileMode ? undefined : toggleSkill} onClearSkills={clearSkills} onManageSkills={onManageSkills} trigger={threadTrigger} choose={(item, trigger) => {
             if (item.kind === "thread") {
               if (!trigger || threadBlock || item.disabledReason || !onTagThread) return;

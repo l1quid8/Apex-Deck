@@ -1,0 +1,174 @@
+package dev.apexdeck.phone;
+
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.util.Size;
+import android.view.Gravity;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.FrameLayout;
+
+import androidx.camera.core.CameraSelector;
+import androidx.camera.core.ImageAnalysis;
+import androidx.camera.core.ImageProxy;
+import androidx.camera.core.Preview;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.view.PreviewView;
+import androidx.core.content.ContextCompat;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+import com.google.mlkit.vision.barcode.BarcodeScanner;
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions;
+import com.google.mlkit.vision.barcode.BarcodeScanning;
+import com.google.mlkit.vision.barcode.common.Barcode;
+import com.google.mlkit.vision.common.InputImage;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Scans one QR code with the camera and resolves {text}, or rejects
+ * "cancelled" or "denied". CameraX for the preview, ML Kit for the decode.
+ *
+ * Mirrors iphone/ApexRemote/Sources/ApexRemote/ApexScannerPlugin.swift.
+ */
+@CapacitorPlugin(
+        name = "ApexScanner",
+        permissions = {@Permission(alias = "camera", strings = {Manifest.permission.CAMERA})})
+public class ApexScannerPlugin extends Plugin {
+
+    private static final String CAMERA = "camera";
+
+    private PluginCall pending;
+    private FrameLayout overlay;
+    private ProcessCameraProvider provider;
+    private ExecutorService analysis;
+    private final AtomicBoolean answered = new AtomicBoolean(false);
+
+    @PluginMethod
+    public void scan(PluginCall call) {
+        if (answered.getAndSet(false)) {
+            // A scan is already on screen; the first answer wins.
+        }
+        if (getPermissionState(CAMERA) != com.getcapacitor.PermissionState.GRANTED) {
+            pending = call;
+            requestPermissionForAlias(CAMERA, call, "cameraPermission");
+            return;
+        }
+        present(call);
+    }
+
+    @PermissionCallback
+    private void cameraPermission(PluginCall call) {
+        if (getPermissionState(CAMERA) == com.getcapacitor.PermissionState.GRANTED) {
+            present(call);
+        } else {
+            call.reject("denied");
+        }
+    }
+
+    private void present(PluginCall call) {
+        answered.set(false);
+        getActivity().runOnUiThread(() -> {
+            FrameLayout root = new FrameLayout(getActivity());
+            root.setBackgroundColor(Color.BLACK);
+            PreviewView preview = new PreviewView(getActivity());
+            root.addView(preview, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            Button cancel = new Button(getActivity());
+            cancel.setText("Cancel");
+            cancel.setOnClickListener(v -> finish("cancelled", null, call));
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(dp(100), dp(44), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            params.bottomMargin = dp(32);
+            root.addView(cancel, params);
+
+            getActivity().addContentView(root, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            overlay = root;
+            start(preview, call);
+        });
+    }
+
+    private void start(PreviewView preview, PluginCall call) {
+        analysis = Executors.newSingleThreadExecutor();
+        BarcodeScanner scanner = BarcodeScanning.getClient(
+                new BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build());
+        ProcessCameraProvider.getInstance(getContext()).addListener(() -> {
+            try {
+                provider = ProcessCameraProvider.getInstance(getContext()).get();
+                Preview view = new Preview.Builder().build();
+                view.setSurfaceProvider(preview.getSurfaceProvider());
+                ImageAnalysis frames = new ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setTargetResolution(new Size(1280, 720))
+                        .build();
+                frames.setAnalyzer(analysis, proxy -> decode(scanner, proxy, call));
+                provider.unbindAll();
+                provider.bindToLifecycle(getActivity(), CameraSelector.DEFAULT_BACK_CAMERA, view, frames);
+            } catch (Exception e) {
+                finish("error", "no_camera", call);
+            }
+        }, ContextCompat.getMainExecutor(getContext()));
+    }
+
+    private void decode(BarcodeScanner scanner, ImageProxy proxy, PluginCall call) {
+        if (answered.get()) {
+            proxy.close();
+            return;
+        }
+        InputImage image = InputImage.fromMediaImage(proxy.getImage(), proxy.getImageInfo().getRotationDegrees());
+        scanner.process(image)
+                .addOnSuccessListener(barcodes -> {
+                    for (Barcode barcode : barcodes) {
+                        String text = barcode.getRawValue();
+                        if (text != null) {
+                            finish("ok", text, call);
+                            return;
+                        }
+                    }
+                })
+                .addOnCompleteListener(done -> proxy.close());
+    }
+
+    /** Answers at most once, then takes the overlay away. */
+    private void finish(String outcome, String text, PluginCall call) {
+        if (!answered.compareAndSet(false, true)) return;
+        getActivity().runOnUiThread(() -> {
+            if (provider != null) provider.unbindAll();
+            if (analysis != null) analysis.shutdown();
+            if (overlay != null && overlay.getParent() instanceof ViewGroup) {
+                ((ViewGroup) overlay.getParent()).removeView(overlay);
+            }
+            overlay = null;
+        });
+        switch (outcome) {
+            case "ok": {
+                JSObject out = new JSObject();
+                out.put("text", text);
+                call.resolve(out);
+                break;
+            }
+            case "denied":
+                call.reject("denied");
+                break;
+            case "error":
+                call.reject(text == null ? "camera_unavailable" : text);
+                break;
+            default:
+                call.reject("cancelled");
+        }
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getContext().getResources().getDisplayMetrics().density);
+    }
+}

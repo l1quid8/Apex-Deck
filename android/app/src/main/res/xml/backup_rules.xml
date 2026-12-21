@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Both the saved SSH sign-ins and the sealed remote identity are encrypted
+  with a Keystore key that never leaves the phone, so a restored copy can't be
+  opened. Keeping them out of the backup means the app asks for them again
+  (and re-pairs) instead of failing to read them.
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="dev.apexdeck.ssh.xml" />
+    <exclude domain="sharedpref" path="dev.apexdeck.remote.xml" />
+</full-backup-content>

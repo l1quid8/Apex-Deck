@@ -139,9 +139,10 @@ function ApexDriverLauncher({ onError }: { onError?: (message: string) => void }
   }
   return <button type="button" className="icon apex-driver-launcher" aria-label="Open ApexDriver"
     title="Open ApexDriver" onClick={reveal} disabled={opening}>
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M5 4.5 17 10l-5.2 1.6L9.6 17Z M12 11.8l4.6 4.6 M19 3v3.4M17.3 4.7h3.4" />
+    <svg width="18" height="18" viewBox="0 0 64 64" aria-hidden="true">
+      <path fill="none" stroke="currentColor" strokeWidth="4.7"
+        d="M20 16L32 4 44 16M48 20L60 32 48 44M44 48L32 60 20 48M16 44L4 32 16 20" />
+      <path d="M19 31L43 21 31 45 28 34Z" fill="currentColor" />
     </svg>
   </button>;
 }

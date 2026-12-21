@@ -128,6 +128,7 @@ pub struct TurnBatch {
     answers: bool,
     generated_ui: GeneratedUiCapability,
     reply_decisions: bool,
+    telemetry_layer: crate::telemetry_layer::TelemetryLayerMode,
     runner_context: Option<(String, bool)>,
     /// A sole human request may get one private follow-up if the reply
     /// explicitly leaves work unfinished. Kept separate from runner context.
@@ -172,6 +173,11 @@ impl TurnBatch {
     }
     pub fn with_reply_decisions(mut self, enabled: bool) -> Self {
         self.reply_decisions = enabled;
+        self
+    }
+    /// The Emoji Telemetry & Simplification layer for this chain. Off adds nothing.
+    pub fn with_telemetry_layer(mut self, mode: crate::telemetry_layer::TelemetryLayerMode) -> Self {
+        self.telemetry_layer = mode;
         self
     }
     /// Private host-supplied continuation context, bound to this batch only.
@@ -893,6 +899,7 @@ impl ConcurrentRoom {
             answers,
             generated_ui: GeneratedUiCapability::Unsupported,
             reply_decisions: false,
+            telemetry_layer: crate::telemetry_layer::TelemetryLayerMode::Off,
             runner_context: None,
             direct_request: None,
             access_override: None,
@@ -1508,7 +1515,17 @@ impl ConcurrentRoom {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
             return (Vec::new(), Vec::new());
         }
-        if ticket.origin.as_ref().is_some_and(|(_, _, is_voice)| *is_voice) { request.system.push_str("\nThis is a voice call. Begin with a concise speakable sentence. End with a short plain-language result. Keep code in the thread.\n"); }
+        let is_voice = ticket.origin.as_ref().is_some_and(|(_, _, is_voice)| *is_voice);
+        // A native Deck layer: after the persona, once per turn, and never
+        // spoken aloud. Off leaves the instructions exactly as before.
+        if !is_voice {
+            if let Some(layer) = crate::telemetry_layer::get_telemetry_layer_prompt(batch.telemetry_layer) {
+                request.system.push_str("\n\n");
+                request.system.push_str(layer);
+                request.system.push('\n');
+            }
+        }
+        if is_voice { request.system.push_str("\nThis is a voice call. Begin with a concise speakable sentence. End with a short plain-language result. Keep code in the thread.\n"); }
         if batch.reply_decisions && ticket.origin.is_none() && runner_context.is_none() {
             request.system.push('\n');
             request.system.push_str(if effective_access == Access::Full {

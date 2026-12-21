@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Apex Deck</string>
+    <string name="title_activity_main">Apex Deck</string>
+    <string name="package_name">dev.apexdeck.phone</string>
+    <string name="custom_url_scheme">dev.apexdeck.phone</string>
+</resources>

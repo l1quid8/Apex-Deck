@@ -1,0 +1,6 @@
+/build/*
+!/build/.npmkeep
+
+# Built Rust bridge (scripts/build-iroh-mobile-android.sh writes these).
+# Rebuilt by npm run android:sync, so the ~40 MB of .so files stay out of git.
+src/main/jniLibs/

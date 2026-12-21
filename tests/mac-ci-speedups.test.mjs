@@ -142,14 +142,23 @@ test('daemon.yml changes filter skips Rust/Mac on pure UI/Android/script PRs whi
     assert.ok(matchesUpdater(file), `${file} must also trigger Linux updater tests`);
   }
 
-  // Dynamic test_matrix JSON in changes step parses cleanly and keeps all 9 full suites.
-  const fullMatrixMatch = filterRun.match(/if \[ "\$rust" = "true" \]; then\s+test_matrix='([^']+)'/);
-  const updaterMatrixMatch = filterRun.match(/elif \[ "\$updater" = "true" \]; then\s+test_matrix='([^']+)'/);
-  assert.ok(fullMatrixMatch && updaterMatrixMatch);
-  const fullMatrix = JSON.parse(fullMatrixMatch[1]);
-  const updaterMatrix = JSON.parse(updaterMatrixMatch[1]);
-  assert.equal(fullMatrix.length, 9);
-  assert.deepEqual(updaterMatrix, [
+  // Dynamic test_matrix JSON in changes step parses cleanly: PRs omit Linux arm64
+  // to stay under GitHub's concurrency cap but keep every macOS suite (host,
+  // preview, daemon, mobile), while pushes to main also keep all 3 arm64 suites.
+  const fullMatrices = [...filterRun.matchAll(/if \[ "\$rust" = "true" \]; then\s+test_matrix='([^']+)'/g)].map((m) => JSON.parse(m[1]));
+  const updaterMatrices = [...filterRun.matchAll(/elif \[ "\$updater" = "true" \]; then\s+test_matrix='([^']+)'/g)].map((m) => JSON.parse(m[1]));
+  assert.equal(fullMatrices.length, 2);
+  assert.equal(updaterMatrices.length, 2);
+
+  const [prFullMatrix, mainFullMatrix] = fullMatrices;
+  const [prUpdaterMatrix, mainUpdaterMatrix] = updaterMatrices;
+  assert.equal(prFullMatrix.length, 7);
+  assert.ok(prFullMatrix.every((entry) => entry.os !== 'ubuntu-22.04-arm'), 'PRs defer Linux arm64 tests to main');
+  assert.deepEqual(prFullMatrix.filter((entry) => entry.os === 'macos-latest').map((entry) => entry.suite), ['host', 'preview', 'daemon', 'mobile']);
+  assert.equal(mainFullMatrix.length, 10);
+  assert.equal(mainFullMatrix.filter((entry) => entry.os === 'ubuntu-22.04-arm').length, 3);
+  assert.deepEqual(prUpdaterMatrix, [{ os: 'ubuntu-22.04', suite: 'updater' }]);
+  assert.deepEqual(mainUpdaterMatrix, [
     { os: 'ubuntu-22.04', suite: 'updater' },
     { os: 'ubuntu-22.04-arm', suite: 'updater' },
   ]);
@@ -171,6 +180,9 @@ test('daemon.yml persists Cargo and Swift build caches locally on self-hosted Ma
 
   const swiftSteps = steps.filter((s) => typeof s.run === 'string' && s.run.includes('swift test'));
   assert.equal(swiftSteps.length, 2);
+  for (const step of swiftSteps) {
+    assert.equal(step.if, "runner.os == 'macOS' && matrix.suite == 'preview'");
+  }
   const combinedSwift = swiftSteps.map((s) => s.run).join('\n');
   assert.match(combinedSwift, /--scratch-path "\$SWIFT_SCRATCH_BASE\/computer-helper-spike"/);
   assert.match(combinedSwift, /--scratch-path "\$SWIFT_SCRATCH_BASE\/apex-driver"/);

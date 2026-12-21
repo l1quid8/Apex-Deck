@@ -824,6 +824,8 @@ mod tests {
             reply_to_client_message_id: None,
             late_reply_from: None,
             servers: vec![],
+            skills: vec![],
+            dropped_skills: vec![],
             seq: 0,
             speaker: Speaker::Bot(ParticipantId::new(sender)),
             text: text.into(),

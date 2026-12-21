@@ -12,3 +12,21 @@ test('daemon CI always summarizes every other job', () => {
   assert.equal(summary.if, 'always()');
   assert.deepEqual([...summary.needs].sort(), Object.keys(otherJobs).sort());
 });
+
+test('Windows Rust jobs partition the same packages with complementary libtest filters', () => {
+  const { jobs } = load(readFileSync(new URL('../.github/workflows/daemon.yml', import.meta.url), 'utf8'));
+  const command = 'cargo test --locked --no-fail-fast -p apex-core -p apex-adapters -p apex-host -- ';
+  const filters = ['assistant_service::tests::', 'thread_git::tests::'];
+  for (const [name, args] of [
+    ['test-windows', filters.map((filter) => '--skip ' + filter)],
+    ['test-windows-checks', filters],
+  ]) {
+    const job = jobs[name];
+    assert.equal(job.if, "needs.changes.outputs.rust == 'true'");
+    const steps = job.steps.filter((step) => step.run?.startsWith(command));
+    assert.equal(steps.length, 1);
+    assert.equal(steps[0].run, command + args.join(' '));
+    assert.equal(steps[0].env.RUST_MIN_STACK, '8388608');
+    assert.equal(steps[0].if, '${{ !cancelled() }}');
+  }
+});
