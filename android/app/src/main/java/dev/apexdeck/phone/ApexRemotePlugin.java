@@ -21,6 +21,9 @@ import org.json.JSONObject;
 import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -50,36 +53,47 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
     // which loads libapex_remote.so.
 
     private final Object keyLock = new Object();
-    private final Object nativeLock = new Object();
-    private boolean registered;
+
+    // Rust's bridge is process-wide, but a plugin instance belongs to one
+    // activity. Registration and teardown therefore both run on one shared
+    // thread, so a recreated activity can't start the bridge before the
+    // previous activity's shutdown has finished.
+    private static final ExecutorService NATIVE = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "apex-remote-native");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final Object nativeLock = new Object();
+    private static boolean registered;
     private volatile boolean destroyed;
 
     // ---- Lifecycle ---------------------------------------------------------
 
     @Override
     public void load() {
-        synchronized (nativeLock) {
-            registered = ApexRemoteNative.nativeInit(this);
-        }
+        // Queued, not run inline: an older instance's teardown may still be
+        // waiting on the shared thread, and it has to go first. Any call that
+        // arrives meanwhile waits for this through ensureRegistered().
+        NATIVE.execute(() -> {
+            synchronized (nativeLock) {
+                if (destroyed) return;
+                registered = ApexRemoteNative.nativeInit(this);
+            }
+        });
     }
 
     @Override
     protected void handleOnDestroy() {
         // Set on this thread, before anything else, so a shutdown() still running
-        // on its own thread can't start the bridge back up after the plugin is
-        // gone. The shutdown itself runs off the main thread: Rust waits for
-        // every task and endpoint to close, which can take a while.
+        // elsewhere can't start the bridge back up after the plugin is gone. The
+        // teardown itself is queued off the main thread: Rust waits for every
+        // task and endpoint to close, which can take a while.
         destroyed = true;
-        new Thread(() -> {
-            synchronized (nativeLock) {
-                if (!registered) return;
-                registered = false;
-                ApexRemoteNative.nativeShutdown();
-            }
-        }, "apex-remote-destroy").start();
+        NATIVE.execute(this::shutdownNative);
         super.handleOnDestroy();
     }
 
+    /** Runs on the shared thread, so it can't overlap another instance's start-up. */
     private void shutdownNative() {
         synchronized (nativeLock) {
             if (!registered) return;
@@ -88,12 +102,23 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
         }
     }
 
-    /** Starts the bridge again after a shutdown; false once the plugin is gone. */
+    /**
+     * Starts the bridge again after a shutdown, on the shared thread so it runs
+     * after any queued teardown; false once the plugin is gone or init fails.
+     */
     private boolean ensureRegistered() {
-        synchronized (nativeLock) {
-            if (destroyed) return false;
-            if (!registered) registered = ApexRemoteNative.nativeInit(this);
-            return registered;
+        FutureTask<Boolean> task = new FutureTask<>(() -> {
+            synchronized (nativeLock) {
+                if (destroyed) return false;
+                if (!registered) registered = ApexRemoteNative.nativeInit(this);
+                return registered;
+            }
+        });
+        NATIVE.execute(task);
+        try {
+            return task.get();
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -240,7 +265,7 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
     @PluginMethod
     public void shutdown(PluginCall call) {
         new Thread(() -> {
-            shutdownNative();
+            NATIVE.execute(this::shutdownNative);
             ensureRegistered();
             call.resolve();
         }, "apex-remote-shutdown").start();
