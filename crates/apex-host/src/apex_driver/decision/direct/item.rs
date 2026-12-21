@@ -1,5 +1,6 @@
 //! Parse one explicitly named local list item. Never resolve a path, look
 //! up a directory, or infer a destination from the contents of the screen.
+pub(super) use super::super::super::navigation::plain_document_leaf as text_leaf;
 use super::{Goal, Operation};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,55 @@ fn mentions_item(goal: &Goal, words: &[&str]) -> bool {
         || goal.handles.values().any(|name| name.contains('.'))
 }
 
+/// Recognize a local plain document separately from granting an operation.
+/// Never treat a trailing instruction as part of an application name.
+fn explicit_document<'a>(goal: &'a Goal, words: &[&str]) -> Result<Option<Operation<'a>>, ()> {
+    let tokens: Vec<_> = words
+        .iter()
+        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric() && c != '.'))
+        .collect();
+    if !tokens.contains(&"open")
+        || !(tokens.iter().any(|w| text_leaf(w)) || goal.handles.values().any(|s| text_leaf(s)))
+    {
+        return Ok(None);
+    }
+    let body = goal.text.trim();
+    let raw: Vec<_> = body
+        .strip_suffix('.')
+        .unwrap_or(body)
+        .split_whitespace()
+        .collect();
+    let rest = words.strip_prefix(&["from", "finder,"]).unwrap_or(words);
+    let rest = rest.strip_prefix(&["please"]).unwrap_or(rest);
+    let rest = rest.strip_prefix(&["open"]).ok_or(())?;
+    let rest = rest
+        .strip_prefix(&["the", "file"])
+        .or_else(|| rest.strip_prefix(&["file"]))
+        .unwrap_or(rest);
+    let [value, "in" | "with", _] = rest else {
+        return Err(());
+    };
+    if goal.then.is_some() || goal.field.is_some() || words.len() != raw.len() {
+        return Err(());
+    }
+    let application = raw[raw.len() - 1];
+    if application.len() > 64
+        || !application.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !application.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(());
+    }
+    let name = match (*value, goal.handles.len()) {
+        ("v1", 1) => goal.handles.get("v1").ok_or(())?.as_str(),
+        (_, 0) => raw[raw.len() - 3],
+        _ => return Err(()),
+    };
+    if !valid(name) || !text_leaf(name) {
+        return Err(());
+    }
+    Ok(Some(Operation::OpenDocument { name, application }))
+}
+
 /// Unquoted leaves are deliberately narrow. A second filename or a clause
 /// must not become part of the destination. Quoting preserves exact spacing.
 pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str]) -> Result<Option<Operation<'a>>, ()> {
@@ -82,8 +132,12 @@ pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str]) -> Result<Option<Operati
         ["select", "v1"] if goal.handles.get("v1").is_some_and(|v| v.contains('.')) => {
             (Action::Select, &parts[1..], false)
         }
-        _ if mentions_item(goal, words) => return Err(()),
-        _ => return Ok(None),
+        _ => {
+            if let Some(operation) = explicit_document(goal, words)? {
+                return Ok(Some(operation));
+            }
+            return if mentions_item(goal, words) { Err(()) } else { Ok(None) };
+        }
     };
     if goal.field.is_some() || goal.then.is_some() {
         return Err(());
@@ -142,6 +196,58 @@ pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str]) -> Result<Option<Operati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_document_never_drops_a_destination_or_a_condition() {
+        for text in [
+            "Open Lake.txt in Writer and send it.",
+            "Can you open Lake.txt in Writer?",
+            "Open Lake.txt in one of my editors",
+            "Open Lake.txt in Writer if possible",
+            "Open “../Lake.txt” with Writer",
+            "Open “Lake.txt” twice with Writer",
+            "From another app, open Lake.txt with Writer",
+            "Open Lake.txt in Writer or Viewer",
+            "Open Lake.txt in /tmp/Writer",
+            "Open .hidden.txt in Writer",
+            "Open file:///Users/Shared/Lake.txt in Writer",
+            "Open ./Lake.txt in Writer",
+            "Open Lake.txt and Hill.txt with Writer",
+        ] {
+            assert!(
+                Goal::parse(text).is_none_or(|g| super::super::parse(&g).is_err()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_local_document_binds_the_requested_application_without_a_path() {
+        for (text, name) in [
+            ("Open Pine.txt with Writer.", "Pine.txt"),
+            (
+                "Open the file “Pine Trail.txt” in Writer.",
+                "Pine Trail.txt",
+            ),
+            (
+                "Please open “Maps and Lakes.txt” with Writer",
+                "Maps and Lakes.txt",
+            ),
+            ("From Finder, open Paper.txt in Writer.", "Paper.txt"),
+        ] {
+            let g = Goal::parse(text).unwrap();
+            let operation = super::super::parse(&g)
+                .ok()
+                .flatten()
+                .expect("one bound local action");
+            assert_eq!(
+                operation.wire(),
+                serde_json::json!({
+                    "action":"open_document", "name":name, "application":"Writer"
+                })
+            );
+        }
+    }
 
     #[test]
     fn a_wrapped_or_conditional_local_item_never_falls_back_to_free_planning() {

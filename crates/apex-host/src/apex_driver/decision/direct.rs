@@ -8,6 +8,10 @@ use serde_json::{json, Value};
 mod item;
 use item::Action as ItemAction;
 
+pub(super) fn names_document(name: &str) -> bool {
+    name.split_whitespace().any(item::text_leaf)
+}
+
 pub(super) enum Operation<'a> {
     NewLine(&'a str),
     Focus(&'a str),
@@ -19,6 +23,7 @@ pub(super) enum Operation<'a> {
     Tab(&'a str),
     OpenLink(&'a str),
     Item(ItemAction, &'a str),
+    OpenDocument { name: &'a str, application: &'a str },
 }
 
 impl Operation<'_> {
@@ -34,6 +39,8 @@ impl Operation<'_> {
             Self::Tab(title) => json!({"title":title}),
             Self::OpenLink(title) => json!({"title":title,"disposition":"new_active"}),
             Self::Item(action,name) => json!({"action":action.wire(),"name":name}),
+            Self::OpenDocument { name, application } =>
+                json!({"action":"open_document","name":name,"application":application}),
         }
     }
 
@@ -49,7 +56,9 @@ impl Operation<'_> {
             Self::Tab(title) => format!("Switch to the existing tab “{title}”?"),
             Self::OpenLink(title) => format!("Open “{title}” in a new tab and switch to it?"),
             Self::Item(ItemAction::Select,name) => format!("Select “{name}” in the current folder?"),
-            Self::Item(ItemAction::OpenFolder,name) => format!("Open the folder “{name}” in this window?"),
+            Self::Item(ItemAction::OpenFolder,name) => format!("Open the folder “{name}” in Finder?"),
+            Self::OpenDocument { name, application } =>
+                format!("Open the local file “{name}” in “{application}”?"),
         }
     }
 }
@@ -280,7 +289,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     }
     let opening = matches!(op, Operation::OpenLink(_));
     let tab = opening || matches!(op, Operation::Tab(_));
-    let item = matches!(op, Operation::Item(..));
+    let item = matches!(op, Operation::Item(..) | Operation::OpenDocument { .. });
     let kind = if item { "item" } else if tab { "tab" } else { "document" };
     if item && run.core.lock().unwrap().target_bundle.as_deref() != Some("com.apple.finder") {
         return run.end(gen,"steer","item_unavailable","I need a local file list in front");
@@ -349,6 +358,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         Operation::OpenLink(..) => "Opening the link in a new tab",
         Operation::Item(ItemAction::Select,_) => "Selecting the item",
         Operation::Item(ItemAction::OpenFolder,_) => "Opening the folder",
+        Operation::OpenDocument { .. } => "Opening the document in the requested app",
         _ => "Editing the document",
     };
     let receipt = confirm_and_act(run,gen,view,Dispatch::Direct(&bound),doing,&op.question(),None,None,false,current,None).await?;
@@ -367,11 +377,13 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
             run.end(gen,"warn","document_unverified","I couldn't verify the window switch, so I stopped before editing")
         };
     }
-    if let Operation::Item(action,_) = op {
+    if item {
         return if confirmed {
-            let result = match action {
-                ItemAction::Select => "Selected the requested item",
-                ItemAction::OpenFolder => "Opened the requested folder",
+            let result = match op {
+                Operation::Item(ItemAction::Select,_) => "Selected the requested item",
+                Operation::Item(ItemAction::OpenFolder,_) => "Opened the requested folder",
+                Operation::OpenDocument { .. } => "Opened the requested document in the named app",
+                _ => unreachable!(),
             };
             run.end(gen,"status","item_verified",result)
         } else {

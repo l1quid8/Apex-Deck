@@ -1546,10 +1546,34 @@ mod live {
     }
 
     #[tokio::test]
+    async fn local_document_is_never_submitted_as_a_hostname() {
+        for request in ["Open Summit.txt in Safari.", "Open Paper.TEXT in Google Chrome.",
+            "Open Example.txt in Brave and refresh.", "Open Brave and go to Notes.txt"] {
+            let d = decider(click_then_finish, false);
+            let reply: Arc<Reply> = Arc::new(|m,p| match m {
+                "driver/navigate" => Some(json!({"action_id":p["action_id"],"accepted":true,"frontmost":true})),
+                _ => default_reply(m,p),
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            let _ = r.app.goal_over().await;
+            assert_eq!(r.count("driver/navigate") + r.count("driver/act") + r.count("driver/cue")
+                + d.calls.load(Ordering::SeqCst),0,"{request}");
+        }
+        for address in ["https://example.txt", "example.org/notes.txt", "https://example.org/guide.text"] {
+            assert!(super::super::navigation::address(address).is_some(),"{address}");
+        }
+    }
+
+    #[tokio::test]
     async fn local_list_item_needs_two_matching_reads_and_one_verified_effect() {
         for (request, action, name) in [
             ("Select Field Trip.pdf.", "select", "Field Trip.pdf"),
             ("Open the folder named Maps.", "open_folder", "Maps"),
+            ("Open the folder named “Notes.txt”.", "open_folder", "Notes.txt"),
+            ("Open Summit.txt in TextEdit.", "open_document", "Summit.txt"),
+            ("From Finder, open “My Trail.txt” with TextEdit.", "open_document", "My Trail.txt"),
         ] {
             for mode in ["ok", "missing", "wrong_ref", "extra", "unsupported", "uncertain", "refused", "bare"] {
                 let d = decider(|_,r| Ok(finish(view_of(r))), false);
@@ -1576,12 +1600,22 @@ mod live {
                     let cue = r.app.until(|v| is_confirm(v) || v["phase"]=="ready").await.pop().unwrap();
                     assert!(is_confirm(&cue));
                     assert!(cue["message"]["spans"][0]["text"].as_str().unwrap().contains(name));
+                    if action=="open_document" {
+                        assert!(cue["message"]["spans"][0]["text"].as_str().unwrap().contains("TextEdit"));
+                    }
+                    if action=="open_folder" {
+                        assert!(!cue["message"]["spans"][0]["text"].as_str().unwrap().contains("in this window"));
+                    }
                     r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
                         "session":r.app.session,"action_id":cue["action_id"],"approved":false}}));
                 }
                 let done = r.app.goal_over().await;
                 assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
-                let success = if action=="select" {"Selected the requested item"} else {"Opened the requested folder"};
+                let success = match action {
+                    "select" => "Selected the requested item",
+                    "open_document" => "Opened the requested document",
+                    _ => "Opened the requested folder",
+                };
                 assert_eq!(last_text(&done).contains(success),mode=="ok","{mode}: {}",last_text(&done));
                 r.app.send("continue",json!({})).await;
                 r.app.until(|v|v["phase"]=="ready").await;
@@ -1590,7 +1624,8 @@ mod live {
                     "unsupported"=>0, "missing"|"extra"=>1, _=>2
                 },"{mode}");
                 assert_eq!(r.count("driver/navigate"),0);
-                let operation = json!({"action":action,"name":name});
+                let mut operation = json!({"action":action,"name":name});
+                if action=="open_document" { operation["application"]=json!("TextEdit"); }
                 for (method,p) in r.log.lock().unwrap().iter() {
                     if method=="driver/observe" {
                         assert_eq!(p["detail"],"ax");

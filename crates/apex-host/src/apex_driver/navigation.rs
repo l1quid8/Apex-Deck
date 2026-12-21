@@ -244,6 +244,14 @@ fn site_after_verb(text: &str) -> Option<&str> {
         .find_map(|prefix| text.strip_prefix(prefix))
 }
 
+/// A bare local document is not authority to send its name to a browser.
+/// An explicit HTTPS origin or a website with a path is unambiguous.
+pub(super) fn plain_document_leaf(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && (ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("text"))
+    })
+}
+
 pub(super) fn address(text: &str) -> Option<Url> {
     // Strip sentence punctuation on spoken site names, never from a URL path.
     let token = if text.contains(['/', '?', '#']) {
@@ -251,6 +259,10 @@ pub(super) fn address(text: &str) -> Option<Url> {
     } else {
         text.strip_suffix('.').unwrap_or(text)
     };
+    let authority = token.split(['/', '?', '#']).next()?;
+    if plain_document_leaf(authority.trim_end_matches('.')) {
+        return None;
+    }
     let address = match token.to_ascii_lowercase().as_str() {
         "youtube" | "you tube" => "youtube.com",
         "google" => "google.com",

@@ -1564,6 +1564,10 @@ final class LiveSessionTests: XCTestCase {
     let open = ["action":"open_folder","name":"Folder"]
     checkDocumentAct(pick,other:open,kind:"item")
     checkDocumentAct(open,other:pick,kind:"item")
+    let document = ["action":"open_document","name":"Cabin.txt","application":"Writer"]
+    checkDocumentAct(document,other:["action":"open_document","name":"Cabin.txt","application":"Other"],kind:"item")
+    checkDocumentAct(document,other:["action":"open_document","name":"Other.txt","application":"Writer"],kind:"item")
+    checkDocumentAct(document,other:pick,kind:"item")
     checkDocumentAct(["action":"select","name":"Café.pdf"],
       other:["action":"select","name":"Cafe\u{301}.pdf"],kind:"item")
   }

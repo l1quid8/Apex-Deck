@@ -2390,12 +2390,14 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   static func finalRecipient(_ permit: LiveNativePointer.Permit, id: String, latch: Latch, epoch: UInt64,
-    open: () throws -> Void, front: () -> Bool, idle: () -> Bool = { true }) throws {
+    open: () throws -> Void, front: () -> Bool, source: () -> Bool = { true },
+    idle: () -> Bool = { true }) throws {
     try latch.check(id,epoch:epoch)
     guard permit.holds() else { throw LiveNotDelivered(code:"window_covered") }
-    // The routing query may block. Sample the physical input state only
-    // after it returns, then bracket the final front check with the fence.
-    guard idle() else { throw LiveNotDelivered(code:"target_changed") }
+    // The routing query may block. The focused window and selected
+    // rows can change even while the foreground PID stays the same.
+    try latch.check(id,epoch:epoch)
+    guard source(), idle() else { throw LiveNotDelivered(code:"target_changed") }
     try lastCheck(.foreground,stillOpen:{ try open(); try latch.check(id,epoch:epoch) },targetInFront:front)
     guard permit.onTime() else { throw LiveNotDelivered(code:"window_covered") }
     try open()
@@ -3491,6 +3493,7 @@ extension LiveHelperBackend {
     let view, epoch: UInt64
     let capture: LiveCapture.ReadStamp
     let list: LiveItemReader.List
+    let editor: LiveItemEditor?
     let refreshed: Bool
     var exempt: [CGRect]
     var checked = false
@@ -3522,16 +3525,21 @@ extension LiveHelperBackend {
       let list = itemList(t), let index = list.target(item),
       ax.withDeadline(0.25,{ LiveItemReader.ready(list,request:item,in:t,exempt:exempt) })
     else { return nil }
+    let editor: LiveItemEditor?
+    if item.action == .openDocument {
+      guard let match = LiveItemEditor.resolve(item,selection:list.rows[index].location) else { return nil }
+      editor = match
+    } else { editor = nil }
     if let from {
       guard let previous, !previous.refreshed, previous.request == item, previous.view == from,
-        previous.list == list, previous.epoch == state.0, previous.capture.sameStream(as:stamp)
+        previous.list == list, previous.editor == editor, previous.epoch == state.0, previous.capture.sameStream(as:stamp)
       else { return nil }
     }
     let field = list.rows[index].field
     guard LiveNativePointer.owns(CGPoint(x:field.midX,y:field.midY),in:t),
       stamp.sameStream(as:captureFrame), latch.state().0 == state.0 else { return nil }
     nativeItem = ItemView(request:item,view:view,epoch:state.0,capture:stamp,list:list,
-      refreshed:from != nil,exempt:exempt)
+      editor:editor,refreshed:from != nil,exempt:exempt)
     observedWindowFrame = t.frame
     return "e" + String(index+1)
     #endif
@@ -3547,6 +3555,7 @@ extension LiveHelperBackend {
     let row = approved.list.rows[index]
     let point = CGPoint(x:row.field.midX,y:row.field.midY)
     let attempt = LiveItemAttempt()
+    let transfer = LiveItemTransfer<LiveItemEditor.Destination>()
     latch.beginAction(id)
     defer { latch.endAction(id) }
     func front() -> Bool {
@@ -3555,7 +3564,7 @@ extension LiveHelperBackend {
     }
     func check() throws {
       guard approved.capture.sameStream(as:captureFrame) else { throw LiveNotDelivered(code:"frame_changed") }
-      try checkDelivery(attempt.sent)
+      try checkDelivery(attempt.sent || transfer.sent)
       try latch.check(id,epoch:approved.epoch)
     }
     func gate() throws {
@@ -3565,14 +3574,23 @@ extension LiveHelperBackend {
       try gate()
       guard let latest = itemList(t), latest == approved.list else { throw Refusal("target_changed") }
       try gate()
-      guard let permit = LiveNativePointer.permit(point,in:t),
-        ax.withDeadline(0.10,{ LiveItemReader.ready(latest,request:request,in:t,exempt:approved.exempt) })
-      else { throw Refusal("target_changed") }
+      if request.action == .openDocument {
+        guard let editor = approved.editor, editor.file.location == row.location else {
+          throw Refusal("target_changed")
+        }
+        return try LiveItemOpening.perform(transfer,editor:editor,request:request,source:t,list:latest,
+          exempt:approved.exempt,ax:ax,latch:latch,id:id,epoch:approved.epoch,check:check)
+      }
+      guard let permit = LiveNativePointer.permit(point,in:t) else { throw Refusal("target_changed") }
       let selected = [row.row] as CFArray
       func last() throws {
         if attempt.sent { try gate(); return }
         try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:check,
-          front:front,idle:{ Input.idlePointer() })
+          front:front,source:{
+            ax.withDeadline(0.10) {
+              LiveItemReader.ready(latest,request:request,in:t,exempt:approved.exempt)
+            }
+          },idle:{ Input.idlePointer() })
       }
       let reply = try attempt.invoke(check:last) {
         switch request.action {
@@ -3580,6 +3598,8 @@ extension LiveHelperBackend {
           return AXUIElementSetAttributeValue(latest.outline,"AXSelectedRows" as CFString,selected)
         case .openFolder:
           return AXUIElementPerformAction(row.label,"AXOpen" as CFString)
+        case .openDocument:
+          return .actionUnsupported
         }
       }
       guard try latest.confirmEffect(request,sourceID:t.windowID,reply:reply,check:gate,read:{
@@ -3592,7 +3612,7 @@ extension LiveHelperBackend {
       }) else { throw Refusal("target_changed") }
       try gate()
       return true
-    } catch { throw Self.settled(error,sent:attempt.sent,acting:false) }
+    } catch { throw Self.settled(error,sent:attempt.sent || transfer.sent,acting:false) }
   }
 }
 

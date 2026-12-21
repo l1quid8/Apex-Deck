@@ -59,7 +59,8 @@ struct LiveItemList<H: Equatable>: Equatable {
 
   func target(_ request: LiveItemRequest) -> Int? {
     guard selected == nil, let i = rows.firstIndex(where:{ $0.name == request.name }),
-      request.action != .openFolder || rows[i].location.directory else { return nil }
+      request.action != .openFolder || rows[i].location.directory,
+      request.action != .openDocument || !rows[i].location.directory else { return nil }
     return i
   }
 
@@ -70,6 +71,7 @@ struct LiveItemList<H: Equatable>: Equatable {
       return later.parent == parent && later.outline == outline && later.rows == rows && later.selected == i
     case .openFolder:
       return later.parent == rows[i].location && later.selected == nil
+    case .openDocument: return false
     }
   }
 
@@ -93,7 +95,7 @@ struct LiveItemList<H: Equatable>: Equatable {
     // An advertised AXOpen can return attributeUnsupported even after
     // selecting the directory and opening a second window. Accept only
     // that independent two-window proof, never that status by itself.
-    guard sourceID != 0, let index = target(request),
+    guard request.action != .openDocument, sourceID != 0, let index = target(request),
       reply == .success || (request.action == .openFolder && reply == .attributeUnsupported)
     else { return false }
     let end = now() + 1.6

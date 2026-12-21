@@ -3107,7 +3107,11 @@ async fn confirm_and_act(
 
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
     let navigation = super::navigation::parse(text);
-    let launch = if navigation.is_none() { super::launch::parse(text) } else { None };
+    // A literal file and its destination cannot be looked up as one
+    // application. Keep the entire request for local item admission.
+    let launch = if navigation.is_none() {
+        super::launch::parse(text).filter(|l| !direct::names_document(&l.app))
+    } else { None };
     let goal = if navigation.is_none() && launch.is_none() { Goal::parse(text) } else { None };
     let launch = launch.map(|l| super::session::LaunchPlan {
         app: l.app,

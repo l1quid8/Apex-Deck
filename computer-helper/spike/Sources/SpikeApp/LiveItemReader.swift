@@ -9,10 +9,14 @@ enum LiveItemReader {
   typealias List = LiveItemList<AXUIElement>
 
   static func trusted(_ app: NSRunningApplication) -> Bool {
+    app.isActive && signed(app)
+  }
+
+  private static func signed(_ app: NSRunningApplication) -> Bool {
     let bundle = "com.apple.finder"
     var requirement: SecRequirement?
     var process: SecCode?
-    guard app.bundleIdentifier == bundle, !app.isTerminated, app.isActive,
+    guard app.bundleIdentifier == bundle, !app.isTerminated,
       app.executableURL?.path == "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
       NSRunningApplication.runningApplications(withBundleIdentifier:bundle).map(\.processIdentifier) == [app.processIdentifier],
       SecRequirementCreateWithString("anchor apple and identifier \"com.apple.finder\"" as CFString,[],&requirement) == errSecSuccess,
@@ -34,9 +38,9 @@ enum LiveItemReader {
     return all.count - windows.count <= 1 ? windows : nil
   }
 
-  private static func bound(_ t: WindowTarget, outline: AXUIElement) -> Bool {
+  private static func attached(_ t: WindowTarget, outline: AXUIElement) -> Bool {
     let owner = t.app.processIdentifier
-    guard t.app.isActive, !t.app.isTerminated, t.app.launchDate == t.launch,
+    guard !t.app.isTerminated, t.app.launchDate == t.launch,
       pid(t.window) == owner, windowNumber(t.window) == t.windowID, rect(t.window) == t.frame,
       string(t.window,kAXRoleAttribute) == kAXWindowRole, string(t.window,kAXSubroleAttribute) == "AXStandardWindow",
       attr(t.window,kAXMinimizedAttribute) as? Bool == false, attr(t.window,kAXModalAttribute) as? Bool == false,
@@ -44,6 +48,21 @@ enum LiveItemReader {
       string(outline,kAXRoleAttribute) == "AXOutline", attr(outline,kAXEnabledAttribute) as? Bool == true,
       safe(outline,root:owner) else { return false }
     return true
+  }
+
+  private static func bound(_ t: WindowTarget, outline: AXUIElement) -> Bool {
+    t.app.isActive && attached(t,outline:outline)
+  }
+
+  /// Terminal readback only. No input or frame for another action can
+  /// come from this read of the original list after focus transferred.
+  static func unchangedAfterOpen(_ t: WindowTarget, original: List) -> Bool {
+    func intact() -> Bool {
+      !t.app.isActive && inventory(t.app.processIdentifier) == [t.window]
+        && attached(t,outline:original.outline)
+    }
+    return signed(t.app) && original.window == t.window && original.selected == nil && intact()
+      && list(t,focus:original.outline,verify:intact) == original
   }
 
   static func window(_ t: WindowTarget, focus: AXUIElement) -> Bool {
@@ -301,7 +320,9 @@ enum LiveItemReader {
     let app = AXUIElementCreateApplication(t.app.processIdentifier)
     var hit: AXUIElement?
     guard AXUIElementCopyElementAtPosition(app,Float(row.field.midX),Float(row.field.midY),&hit) == .success,
-      same(hit,row.label), same(element(app,kAXFocusedUIElementAttribute),expected.outline) else { return false }
+      same(hit,row.label), (attr(expected.outline,"AXSelectedRows") as? [AXUIElement])?.isEmpty == true,
+      same(element(app,kAXFocusedWindowAttribute),expected.window),
+      same(element(app,kAXFocusedUIElementAttribute),expected.outline) else { return false }
     return true
   }
 }
