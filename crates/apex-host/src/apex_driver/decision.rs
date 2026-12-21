@@ -46,6 +46,34 @@ pub(super) fn parse_observation(v: Value, view: u64) -> Option<Observation> {
     serde_json::from_value::<Observation>(v).ok().filter(|o| o.view == view)
 }
 
+/// Optional local diagnostics. Strip this field before the strict projection
+/// decoder. Rebuild from typed values so unknown fields, timestamps, sample
+/// identifiers and arbitrary strings cannot be forwarded or logged.
+fn take_visual_timing(raw: &mut Value, view: u64, requested_image: bool) -> Option<Value> {
+    // Native drafts have a distinct closed envelope with no timing field.
+    if raw.get("native_kind").is_some() { return None; }
+    let timing = raw.as_object_mut()?.remove("visual_timing")?;
+    if raw["view"].as_u64()? != view || !raw["withheld"].is_null()
+        || timing.as_object()?.len() != 4 || timing["view"].as_u64()? != view {
+        return None;
+    }
+    let age = |name: &str| timing[name].as_u64().filter(|n| *n <= 600_000);
+    match timing["source"].as_str()? {
+        "one_shot" if requested_image && !raw["image"].is_null() => {
+            let request = age("request_age_ms")?;
+            let completion = age("completion_age_ms")?;
+            (completion <= request).then(|| json!({"source":"one_shot",
+                "request_age_ms":request,"completion_age_ms":completion}))
+        }
+        "stream_ocr" if raw["image"].is_null() => {
+            let displayed = age("display_age_ms")?;
+            let reused = timing["reused"].as_bool()?;
+            Some(json!({"source":"stream_ocr","display_age_ms":displayed,"reused":reused}))
+        }
+        _ => None,
+    }
+}
+
 fn find_element<'a>(o: &'a Observation, target: &str) -> Option<&'a apex_core::computer_live::Element> {
     o.elements.iter().find(|e| e.element_ref == target)
 }
@@ -1432,9 +1460,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "steer", "selection_missing", "I couldn't confirm one selection to replace");
         }
         let mut allow_image = vision && !replaces_selection;
-        let observed = run.rpc.observe_for_action(view, allow_image, gen,
-            native_request.map(native_action::Kind::name), None).await;
+        let observe_started = std::time::Instant::now();
+        let mut observed = run.rpc.observe_for_action(view, allow_image, gen,
+            native_request.map(native_action::Kind::name), None, true).await;
+        let observed_at = std::time::Instant::now();
         run.alive(gen)?;
+        let timing = observed.as_mut().ok().and_then(|raw| take_visual_timing(raw, view, allow_image));
         let observed_code = match &observed {
             Ok(_) => "ok".to_string(),
             Err(e) => rpc_code(e),
@@ -1445,6 +1476,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         if draft.is_some() { allow_image = false; }
         run.deps.activity.log("observe", json!({"view":view,"rpc":observed_code,"parsed":observation.is_some(),
+            "observe_ms":observed_at.duration_since(observe_started).as_millis() as u64,
+            "visual_timing":timing.filter(|_| observation.is_some() && draft.is_none()),
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
         if replaces_selection && draft.is_none() {
@@ -1636,6 +1669,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 None
             } else {
                 run.deps.activity.log("model_start", json!({"step":step,"view":view,"screenshot":allow_image,
+                    "since_observe_ms":observed_at.elapsed().as_millis() as u64,
                     "frame_generation":frame_before.0,"frame_revision":frame_before.1}));
                 let watching = run.deps.decider.decide(
                     &config,
@@ -1661,6 +1695,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     answer = watching => Some(answer),
                     now = repainted => {
                         run.deps.activity.log("frame_stale", json!({"step":step,
+                            "view":view,"abandoned_after_ms":asked.elapsed().as_millis() as u64,
                             "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true}));
                         None
                     }
@@ -1675,6 +1710,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         if invalidated(now) {
                             run.deps.activity.log("frame_stale", json!({"step":step,
                                 "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true,
+                                "view":view,"answer_after_ms":asked.elapsed().as_millis() as u64,
                                 "on_arrival":true}));
                             None
                         } else {
@@ -1695,6 +1731,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             };
             stale_frames = 0;
             run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
+                "view":view,"since_observe_ms":observed_at.elapsed().as_millis() as u64,
                 "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
             "outcome":outcome_code(&decided),"status":match &decided { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
             match decided {
@@ -1762,7 +1799,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 next
             };
             let baseline = run.rpc.frame();
-            let response = run.rpc.observe_for_action(fresh, false, gen, Some(draft.kind.name()), Some(view)).await;
+            let response = run.rpc.observe_for_action(fresh, false, gen, Some(draft.kind.name()), Some(view), false).await;
             run.alive(gen)?;
             let current = run.rpc.frame();
             let matched = baseline.0 == frame_before.0 && baseline.0 == current.0

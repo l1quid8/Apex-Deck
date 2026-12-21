@@ -204,6 +204,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// Which capture this binding is, handed to the new `LiveCapture`. Only ever counts up, so a late notice from the
   /// window before it is told apart from the current one.
   private var frameGeneration: UInt64 = 0
+  private var timing = LiveObservationTiming()
+  func observationTiming(for view: UInt64) -> [String: Any]? { timing.fields(for: view) }
   private var appName = ""
   private var observedWindowFrame = CGRect.zero
   private var lastTitle = ""
@@ -689,6 +691,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var withheld: LiveWithheld?
     var read: LiveProjector.Read
     var frozen: FrozenSample?
+    var visual: LiveObservationTiming.Input?
     if !live || !state.onScreen {
       withheld = .targetGone
       read = LiveProjector.Read(nodes: [], ax: LiveAXRead(windowID: t.windowID, frame: observedWindowFrame, elements: [], childSurfaces: 0))
@@ -712,10 +715,17 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       } else if wantImage {
         // Never publish the cached stream buffer. It may predate the first AX
         // check or contain child windows. Capture only the bound window now.
+        @available(macOS 14.0, *)
+        func freshWindow() -> CGImage? {
+          let requested = ProcessInfo.processInfo.systemUptime
+          guard let image = capture.captureRegion(CGRect(origin: .zero, size: frame.size),
+            windowSize: frame.size, timeout: 1, maxEdge: LiveProjector.longEdge) else { return nil }
+          visual = .window(request: requested, completion: ProcessInfo.processInfo.systemUptime)
+          return image
+        }
         if #available(macOS 14.0, *), read.imageSafe, captureStarted,
           !BackgroundSupport.isMinimized(t.window),
-          let image = capture.captureRegion(CGRect(origin: .zero, size: frame.size),
-            windowSize: frame.size, timeout: 1, maxEdge: LiveProjector.longEdge) {
+          let image = freshWindow() {
           let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
             checkImage: true, requireWebArea: needsPage)
           withheld = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: state.bounds ?? frame,
@@ -744,7 +754,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           if verdict == nil {
             read = withText(read, width: CVPixelBufferGetWidth(shot.pixels), height: CVPixelBufferGetHeight(shot.pixels),
               windowFrame: shot.sample.windowFrame, window: t, exempt: exempt) {
-                LiveTextRecognizer.recognize(shot.pixels, budget: 0.7)
+                let result = LiveTextRecognizer.recognize(shot.pixels, budget: 0.7)
+                if case .success = result { visual = shot.timing.map(LiveObservationTiming.Input.ocr) }
+                return result
               }
           }
         }
@@ -761,6 +773,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if let frozen, observation.image != nil { self.frozen = (view, frozen) }
     guard let data = try? JSONEncoder().encode(observation),
       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw Refusal("capture_unavailable") }
+    // Recognition may succeed but contribute nothing after hit testing,
+    // merging and element limits. Only count refs in the final projection.
+    var projectedOCR = false
+    if case .ocr = visual {
+      projectedOCR = observation.elements.contains { element in
+        (try? table.resolve(ref:element.ref, view:view))?.recognized != nil
+      }
+    }
+    timing.record(visual, view:view, hasImage:observation.image != nil, withheld:observation.withheld != nil,
+      projectedOCR:projectedOCR, now:ProcessInfo.processInfo.systemUptime)
     return object
   }
 

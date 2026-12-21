@@ -93,6 +93,7 @@ protocol LiveBackend: AnyObject {
   /// §3.2 projection as a JSON object.
   /// `exempt`: the Island's rects (global top-left points); nothing under them is published.
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any]
+  func observationTiming(for view: UInt64) -> [String: Any]?
   /// Optional AX-only proposal followed by a native identity check and a
   /// fresh projection. Only the first read may fall back to ordinary vision.
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])?
@@ -126,6 +127,7 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  func observationTiming(for view: UInt64) -> [String: Any]? { nil }
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { nil }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { false }
   func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws {
@@ -585,6 +587,14 @@ final class LiveSession: @unchecked Sendable {
       }
       guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine
       else { return .fail("too_large") }
+      var result = projection
+      if edit == nil, projection["withheld"] is NSNull, Self.uint(projection["view"]) == view,
+        let requested = p["visual_timing"] as? NSNumber, CFGetTypeID(requested) == CFBooleanGetTypeID(), requested.boolValue,
+        data.count < Self.maxResponseLine - 512, let timing = backend.observationTiming(for: view),
+        Self.uint(timing["view"]) == view, JSONSerialization.isValidJSONObject(timing),
+        let encoded = try? JSONSerialization.data(withJSONObject: timing), encoded.count <= 256 {
+        result["visual_timing"] = timing
+      }
       lock.lock()
       guard !stopping, !takeoverLatched, plan == nil || (plan == generation && plan == watchingPlan) else {
         lock.unlock(); return .fail("stale")
@@ -593,7 +603,7 @@ final class LiveSession: @unchecked Sendable {
       // A draft can only inform a proposal. No fence can turn it into input.
       observedFrame = edit?.refreshed == false ? nil : frame
       lock.unlock()
-      return .ok(projection)
+      return .ok(result)
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("capture_unavailable") }
   }
 

@@ -46,6 +46,8 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   }
   /// When set, `observe` returns the real §3.2 projection (built and encoded like `LiveHelperBackend` does).
   var projection: ((UInt64) -> [String: Any])?
+  var timing: [String: Any]?
+  func observationTiming(for view: UInt64) -> [String: Any]? { timing }
   var exactField: String?
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { exactField }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { exactField != nil }
@@ -188,6 +190,33 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertEqual(receipt["detail"] as? String, "frame_changed")
     XCTAssertEqual(receipt["effects"] as? Int, 0)
     XCTAssertFalse(live.isFenceOpen)
+  }
+
+  func testVisualTimingOnlyOnRequestedUnwithheldOrdinaryObservations() {
+    ready()
+    backend.timing = ["source":"stream_ocr", "view":3, "display_age_ms":37, "reused":false]
+    let ordinary = result(call("driver/observe", ["view":2, "detail":"ax"]))
+    XCTAssertNil(ordinary["visual_timing"])
+    func read(_ view: Int, _ options: [String: Any] = [:]) -> [String: Any] {
+      var p: [String: Any] = ["view":view, "detail":"ax", "visual_timing":true, "planning_generation":1]
+      p.merge(options) { _, new in new }
+      return result(call("driver/observe", p))
+    }
+    let measured = read(3)["visual_timing"] as? [String: Any]
+    XCTAssertEqual(measured?["display_age_ms"] as? Int, 37)
+    XCTAssertNil(read(4)["visual_timing"])
+    backend.projection = { ["view":$0, "withheld":"occluded"] }
+    backend.timing?["view"] = 5
+    XCTAssertNil(read(5)["visual_timing"])
+    backend.timing?["view"] = 6
+    backend.exactField = "e1"
+    let native = read(6, ["native_action":"insert"])
+    XCTAssertEqual(native["native_kind"] as? String, "insert")
+    XCTAssertNil(native["visual_timing"])
+    backend.exactField = nil
+    backend.projection = nil
+    backend.timing?["view"] = 7
+    XCTAssertNil(read(7, ["visual_timing":1])["visual_timing"])
   }
 
   func testFrameGuardPrecedesNoticeDeliveryAndRecoversOnlyOnFreshObservation() {

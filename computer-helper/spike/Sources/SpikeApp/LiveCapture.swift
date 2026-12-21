@@ -334,16 +334,21 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   func freeze() -> FrozenSample? { freezeWithPixels()?.sample }
 
   /// `freeze`, plus the full-resolution buffer of the same frame (for text recognition; held briefly).
-  func freezeWithPixels() -> (sample: FrozenSample, pixels: CVPixelBuffer)? {
+  func freezeWithPixels() -> (sample: FrozenSample, pixels: CVPixelBuffer, timing: LiveObservationTiming.Frame?)? {
     lock.lock()
     let snap = revs.snapshot(at: ProcessInfo.processInfo.systemUptime)
     let buffer = latest, window = frame, factor = scale
+    // Stamp the exact frozen buffer under the same lock. A newer frame can
+    // arrive during the downscale or OCR and must not refresh its age.
+    let timing = snap.lastCompleteFrameAt.map {
+      LiveObservationTiming.Frame(generation:generation, continuity:continuityRevision, sample:snap.sample, displayed:$0)
+    }
     lock.unlock()
     guard snap.state == .live || snap.state == .idle, let buffer else { return nil }
     let ci = CIImage(cvPixelBuffer: buffer)
     guard let full = ciContext.createCGImage(ci, from: ci.extent),
       let copy = LiveRevisions.downscaledCopy(full) else { return nil }
-    return (FrozenSample(image: copy, windowFrame: window, scale: factor, sample: snap.sample, scene: snap.scene), buffer)
+    return (FrozenSample(image: copy, windowFrame: window, scale: factor, sample: snap.sample, scene: snap.scene), buffer, timing)
   }
 
   /// Pixel size of a capture of `size` points. Rounded, not truncated: `LiveGeometry` rounds the same product, so a

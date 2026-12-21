@@ -672,6 +672,60 @@ mod live {
         seen.iter().rev().find(|v| v["event"] == "shelf").unwrap()["message"]["spans"][0]["text"].as_str().unwrap().to_string()
     }
 
+    #[tokio::test]
+    async fn visual_timing_is_opt_in_and_never_joins_a_model_prompt_or_app_event() {
+        for mode in ["shot", "ocr", "missing", "extra", "wrong_view", "reversed", "too_old", "bad_type", "no_image"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("redacted.jsonl");
+            let vision = !matches!(mode, "ocr" | "no_image");
+            let reply: Arc<Reply> = Arc::new(move |m, p| {
+                let mut result = default_reply(m, p)?;
+                if m != "driver/observe" { return Some(result); }
+                if vision { result["image"] = json!({"format":"jpeg","base64":"AQID"}); }
+                if mode == "missing" { return Some(result); }
+                let mut meta = json!({"source":"one_shot","view":p["view"],"request_age_ms":127,"completion_age_ms":82});
+                match mode {
+                    "ocr" => meta = json!({"source":"stream_ocr","view":p["view"],"display_age_ms":430,"reused":true}),
+                    "extra" => meta["title"] = json!("MUST_STAY_OUT"),
+                    "wrong_view" => meta["view"] = json!(0),
+                    "reversed" => meta["completion_age_ms"] = json!(128),
+                    "too_old" => meta["request_age_ms"] = json!(600001),
+                    "bad_type" => meta["request_age_ms"] = json!(true),
+                    _ => {}
+                }
+                result["visual_timing"] = meta;
+                Some(result)
+            });
+            let fake = decider(move |_, r| {
+                assert_eq!(r.observation.image.is_some(), vision);
+                let body = serde_json::to_string(&r.observation).unwrap();
+                assert!(!body.contains("timing") && !body.contains("age_ms") && !body.contains("MUST_STAY_OUT"));
+                Ok(finish(view_of(r)))
+            }, false);
+            let mut r = rig(fake, Level::Supervised, true, reply, |p| {
+                with_vision(vision)(p);
+                p.deps.activity = crate::apex_driver::activity::Activity::at(path.clone());
+            }).await;
+            goal(&mut r.app, "find the blue adapter").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(last_shelf(&seen), "All done", "{mode}");
+            assert!(r.log.lock().unwrap().iter().any(|(m,p)| m=="driver/observe" && p["visual_timing"]==true));
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1);
+            let activity = std::fs::read_to_string(&path).unwrap();
+            assert!(!activity.contains("MUST_STAY_OUT") && !activity.contains("AQID"));
+            let app = serde_json::to_string(&r.app.lines).unwrap();
+            assert!(!app.contains("age_ms") && !app.contains("timing"));
+            let logged = activity.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|e| e["event"]=="observe").unwrap();
+            assert!(logged["observe_ms"].is_u64());
+            match mode {
+                "shot" => assert_eq!(logged["visual_timing"], json!({"source":"one_shot","request_age_ms":127,"completion_age_ms":82})),
+                "ocr" => assert_eq!(logged["visual_timing"], json!({"source":"stream_ocr","display_age_ms":430,"reused":true})),
+                _ => assert!(logged["visual_timing"].is_null(), "{mode}"),
+            }
+        }
+    }
+
     /// The image is the profile's own record, nothing else: a profile without `vision` is never
     /// asked for a picture, and a helper that sends one anyway has it dropped before the model.
     #[tokio::test]
