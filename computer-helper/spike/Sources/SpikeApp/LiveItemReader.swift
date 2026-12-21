@@ -320,10 +320,16 @@ enum LiveItemReader {
     let app = AXUIElementCreateApplication(t.app.processIdentifier)
     var hit: AXUIElement?
     guard AXUIElementCopyElementAtPosition(app,Float(row.field.midX),Float(row.field.midY),&hit) == .success,
-      same(hit,row.label), (attr(expected.outline,"AXSelectedRows") as? [AXUIElement])?.isEmpty == true,
-      same(element(app,kAXFocusedWindowAttribute),expected.window),
-      same(element(app,kAXFocusedUIElementAttribute),expected.outline) else { return false }
-    return true
+      same(hit,row.label) else { return false }
+    return focusedAndEmpty(expected,in:t)
+  }
+
+  static func focusedAndEmpty(_ expected: List, in t: WindowTarget) -> Bool {
+    let app = AXUIElementCreateApplication(t.app.processIdentifier)
+    return same(t.window,expected.window)
+      && (attr(expected.outline,"AXSelectedRows") as? [AXUIElement])?.isEmpty == true
+      && same(element(app,kAXFocusedWindowAttribute),expected.window)
+      && same(element(app,kAXFocusedUIElementAttribute),expected.outline)
   }
 }
 #endif

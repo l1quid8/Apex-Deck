@@ -7,6 +7,51 @@ import XCTest
 final class LiveItemDocumentTests: XCTestCase {
   let valid = ["action":"open_document","name":"Road Notes.txt","application":"Writer"]
 
+  func testInPlaceChangesDuringRoutingAndSourceReadsPreventDocumentDelivery() throws {
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath:"/private/tmp",isDirectory:true)
+      .appendingPathComponent(UUID().uuidString,isDirectory:true)
+    try fm.createDirectory(at:root,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+    defer { try? fm.removeItem(at:root) }
+    for phase in ["edit","mode","editor","source","late","newWindow","lostFocus","valid"] {
+      let path = root.appendingPathComponent(phase+".txt",isDirectory:false)
+      try Data([65]).write(to:path,options:.withoutOverwriting)
+      try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:path.path)
+      let location = try XCTUnwrap(LiveItemLocation.read(path))
+      let file = try XCTUnwrap(LiveItemFile(location))
+      let reference = try XCTUnwrap(file.reference())
+      let latch = Latch()
+      latch.start()
+      latch.setTap(true)
+      let epoch = latch.state().0
+      latch.beginAction("handoff")
+      defer { latch.endAction("handoff") }
+      var empty = true, sent = false
+      let permit = LiveNativePointer.Permit(number:7,onTime:{ true },recipient:{
+        if phase == "edit" {
+          do { try Data([65,66]).write(to:path) }
+          catch { XCTFail("The test file could not be edited") }
+        }
+        if phase == "mode" { XCTAssertEqual(chmod(path.path,0o400),0) }
+        if phase == "editor" { empty = false }
+        XCTAssertEqual(LiveItemLocation.read(path),location)
+        return 7
+      })
+      do {
+        try LiveHelperBackend.finalRecipient(permit,id:"handoff",latch:latch,epoch:epoch,
+          open:{},front:{true},source:{
+            LiveItemOpening.stillReady(file,reference:reference,editor:{empty},source:{
+              if phase == "late" { XCTAssertEqual(chmod(path.path,0o400),0) }
+              if phase == "newWindow" { empty = false }
+              return phase != "source" && LiveItemLocation.read(path) == location
+            },focus:{phase != "lostFocus"})
+          })
+        sent = true
+      } catch { XCTAssertNotEqual(phase,"valid") }
+      XCTAssertEqual(sent,phase == "valid",phase)
+    }
+  }
+
   func testSourceMustHoldAfterBlockingWindowLookupAndBeforeTheFinalUserFence() throws {
     for phase in ["recipient","source","expiry","idle","ok"] {
       let latch = Latch()

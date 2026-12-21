@@ -41,6 +41,14 @@ final class LiveItemTransition: @unchecked Sendable {
 enum LiveItemOpening {
   typealias Transfer = LiveItemTransfer<LiveItemEditor.Destination>
 
+  static func stillReady(_ file: LiveItemFile, reference: URL,
+    editor: () -> Bool, source: () -> Bool, focus: () -> Bool) -> Bool {
+    // A live row still names the same inode after an in-place edit.
+    // Recheck the grant after both the routing and source queries.
+    editor() && source() && file.resolves(reference) && LiveItemFile(file.location) == file
+      && editor() && focus()
+  }
+
   /// The only document URL is a system-issued reference created from
   /// the helper's verified row. No default handler or second invocation.
   static func perform(_ transfer: Transfer, editor: LiveItemEditor, request: LiveItemRequest,
@@ -97,7 +105,9 @@ enum LiveItemOpening {
       try LiveHelperBackend.finalRecipient(permit,id:id,latch:latch,epoch:epoch,open:check,
         front:sourceInFront,source:{
           ax.withDeadline(0.10) {
-            LiveItemReader.ready(list,request:request,in:t,exempt:exempt)
+            stillReady(editor.file,reference:reference,editor:{ editor.live && editor.empty },
+              source:{ LiveItemReader.ready(list,request:request,in:t,exempt:exempt) },
+              focus:{ LiveItemReader.focusedAndEmpty(list,in:t) })
           }
         },idle:{ Input.idlePointer() })
     }
