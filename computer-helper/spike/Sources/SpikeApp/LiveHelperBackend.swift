@@ -1745,11 +1745,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // `hold` is the act's fast target proof (a hit test), run once more last, after the window list read: a control can
     // take the point during any slower read (primitive review of 0a262acf).
     var pointerPermit: LiveNativePointer.Permit?
+    let pointerEpoch = nativeSubmit?.source.epoch ?? nativePlayer?.scene.epoch ?? latch.state().0
     func finalRecipient() throws {
       guard let permit = pointerPermit else { return }
-      guard permit.holds() else { throw LiveNotDelivered(code:"window_covered") }
-      try Self.lastCheck(.foreground,stillOpen:{ try guardOpen(); try self.latch.check(id) },
-        targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+      try Self.finalRecipient(permit,id:id,latch:latch,epoch:pointerEpoch,open:guardOpen,
+        front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
     }
     func goingPress(_ mode: DeliveryMode, at spot: CGPoint, aim: () throws -> Void, hold: () throws -> Void) throws {
       pointerPermit = nil
@@ -2351,6 +2351,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try stillOpen()
     if mode == .foreground, !targetInFront() { throw LiveNotDelivered(code: "target_changed") }
     try stillOpen()
+  }
+
+  static func finalRecipient(_ permit: LiveNativePointer.Permit, id: String, latch: Latch, epoch: UInt64,
+    open: () throws -> Void, front: () -> Bool) throws {
+    try latch.check(id,epoch:epoch)
+    guard permit.holds() else { throw LiveNotDelivered(code:"window_covered") }
+    try lastCheck(.foreground,stillOpen:{ try open(); try latch.check(id,epoch:epoch) },targetInFront:front)
+    guard permit.onTime() else { throw LiveNotDelivered(code:"window_covered") }
+    try open()
+    try latch.check(id,epoch:epoch)
   }
 
   // MARK: type_text / press_key

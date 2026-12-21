@@ -96,5 +96,33 @@ final class LiveNativePointerTests: XCTestCase {
     XCTAssertEqual(LiveNativePointer.expiry(start:now,uptime:10,outer:nil),now + .milliseconds(120))
     XCTAssertEqual(LiveNativePointer.expiry(start:now,uptime:10,outer:12),now + .milliseconds(120))
   }
+
+  func testLeaseOrTapChangeDuringRecipientCheckInvalidatesTheApprovedPress() throws {
+    for phase in ["valid","recipient","front","tap","cancel"] {
+      let latch = Latch()
+      latch.start()
+      latch.setTap(true)
+      let epoch = latch.state().0
+      latch.beginAction("post")
+      defer { latch.endAction("post") }
+      let proof = LiveNativePointer.Permit(number:59,onTime:{ true },recipient:{
+        if phase == "recipient" { latch.invalidate() }
+        if phase == "tap" { latch.setTap(false); latch.setTap(true) }
+        if phase == "cancel" { latch.cancel("post") }
+        return 59
+      })
+      var sent = false
+      do {
+        try LiveHelperBackend.finalRecipient(proof,id:"post",latch:latch,epoch:epoch,open:{},front:{
+          if phase == "front" { latch.invalidate() }
+          return true
+        })
+        sent = true
+      } catch {
+        XCTAssertEqual((error as? Refusal)?.code,phase == "cancel" ? "cancelled_or_stopped" : "observation_invalidated")
+      }
+      XCTAssertEqual(sent,phase == "valid",phase)
+    }
+  }
 }
 #endif
