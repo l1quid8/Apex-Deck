@@ -403,6 +403,7 @@ pub enum Command {
     WorkspaceRead { target: String, cwd: Option<String> },
     PathsExist { targets: Vec<String>, cwd: Option<String> },
     FolderList { path: Option<String> },
+    FolderCreate { parent: Option<String>, name: String },
     FileRead { root: String, path: String },
     FileFind { root: String, query: String },
     FileSearch { root: String, query: String, case_sensitive: bool, folder: Option<String> },
@@ -555,7 +556,7 @@ impl Command {
             DataFolder { .. } | EnvPresent { .. } | ApiKeyStatus { .. } | ApiKeySave { .. } | ApiKeyRemove { .. } | ApiModels { .. } | ApiBalance { .. }
             | ApiQuote { .. } => Policy::OPEN,
             // File
-            StartupFolders { .. } | FolderAccept { .. } | FolderWithdraw { .. } | WorkspaceRead { .. } | PathsExist { .. } | FolderList { .. } | FileRead { .. }
+            StartupFolders { .. } | FolderAccept { .. } | FolderWithdraw { .. } | WorkspaceRead { .. } | PathsExist { .. } | FolderList { .. } | FolderCreate { .. } | FileRead { .. }
             | FileFind { .. } | FileSearch { .. } | FileCreate { .. } | FileWrite { .. } | DesignRead { .. } | DesignSave { .. } | FileRename { .. } | FileDuplicate { .. } | FileTrash { .. }
             | WorktreeList { .. } | BotCopiesSetCheck { .. } | WorktreeAdd { .. } | WorktreeRemove { .. } | WorktreeForget { .. } | WorktreePrune { .. } => Policy::OPEN,
             // Pty
@@ -1325,6 +1326,7 @@ impl Host {
             WorkspaceRead { target, cwd } => reply(self.workspace_read(target, cwd)),
             PathsExist { targets, cwd } => reply(self.paths_exist(targets, cwd)),
             FolderList { path } => reply(self.folder_list(path)?),
+            FolderCreate { parent, name } => reply(self.folder_create(parent, name)?),
             FileRead { root, path } => reply(self.file_read(root, path).await?),
             FileFind { root, query } => reply(self.file_find(root, query).await?),
             FileSearch { root, query, case_sensitive, folder } => reply(self.file_search(root, query, case_sensitive, folder).await?),

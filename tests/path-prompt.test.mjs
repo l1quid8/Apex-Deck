@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { folderRows, listingUnsupported, pathPromptStore } from '../src/typedPath.ts';
+import { createFolderUnsupported, folderRows, listingUnsupported, pathPromptStore } from '../src/typedPath.ts';
 
 const listing = { path: '/srv', parent: '/', folders: ['.git', 'app', 'logs'], files: ['.env', 'notes.md'], truncated: false };
 
@@ -27,6 +27,12 @@ test('a daemon from before folder listing is told apart from a folder that canno
   assert.equal(listingUnsupported(new Error('unknown variant `folder_list`, expected one of `session_load`, `session_save`')), true);
   assert.equal(listingUnsupported(new Error('Nothing is at /nope.')), false);
   assert.equal(listingUnsupported('unknown variant `folder_list`'), true);
+});
+
+test('a daemon from before folder creation is told apart from other errors', () => {
+  assert.equal(createFolderUnsupported(new Error('unknown variant `folder_create`, expected one of `folder_list`')), true);
+  assert.equal(createFolderUnsupported(new Error('A file or folder with that name already exists.')), false);
+  assert.equal(createFolderUnsupported('unknown variant `folder_create`'), true);
 });
 
 test('one question at a time, answered or cancelled', async () => {

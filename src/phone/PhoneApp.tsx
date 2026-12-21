@@ -181,6 +181,7 @@ import { historyHasAttachments, placeThread, MoveRefused } from "../threadMove";
 import { mergePlan, percent } from "../battery";
 import { planKey, planOf } from "../plans";
 import type { Access, AgentTool, ApiModel, AppSession, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace } from "../types";
+import { createFolderUnsupported } from "../typedPath";
 import { addFolders } from "../workspaces";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, Globe, Laptop, Lock, MessageSquare,
@@ -760,6 +761,10 @@ export function PhoneApp() {
   const [tools, setTools] = useState<ToolServer[] | null>(null);
   const [toolQuery, setToolQuery] = useState("");
   const [browse, setBrowse] = useState<Browse | null>(null);
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [createFolderBusy, setCreateFolderBusy] = useState(false);
+  const [createFolderUnsupportedHost, setCreateFolderUnsupportedHost] = useState<string | null>(null);
   const [room, setRoom] = useState<Room | null>(null);
   /** Per thread: who was working when its machine dropped, with what they had written. Kept until each reply lands,
    *  through a reload or leaving the thread. */
@@ -4577,6 +4582,7 @@ export function PhoneApp() {
               blocked=""
               unconfirmed={promoteTicket(sheetChat) ?? null}
               listFolder={(path) => { const host = phoneHost(sheetChat.hostId); return host ? host.backend.listFolder(path) : Promise.reject(new Error("That machine isn't paired with this phone.")); }}
+              createFolder={(parent, name) => { const host = phoneHost(sheetChat.hostId); return host ? host.backend.createFolder(parent, name) : Promise.reject(new Error("That machine isn't paired with this phone.")); }}
               onMove={(cwd, access) => promoteChat(sheetChat, cwd, access)} onStartOver={() => startPromoteOver(sheetChat)} />
           </Sheet>
         )}
@@ -4587,12 +4593,67 @@ export function PhoneApp() {
           </Sheet>
         )}
         {browse && (
-          <Sheet title="Choose a folder" onClose={() => setBrowse(null)}>
+          <Sheet title="Choose a folder" onClose={() => { setBrowse(null); setCreatingFolder(false); setNewFolderName(""); setCreateFolderBusy(false); }}>
             <p className="ph-sheet-text">{browse.projectName ? `For ${browse.projectName} on ${linkOf(browse.hostId)?.name ?? browse.hostId}.` : `New project on ${linkOf(browse.hostId)?.name ?? browse.hostId}.`}{browse.macCopy ? ` This is a separate copy from ${mac?.name ?? "your Mac"}'s. Nothing is copied over.` : ""}</p>
             {browse.error && <p className="ph-sheet-text ph-red">{browse.error}</p>}
             {!browse.listing && !browse.error && <p className="ph-sheet-text">Opening {linkOf(browse.hostId)?.name ?? "the machine"}…</p>}
             {browse.listing && <>
               <p className="ph-path">{browse.listing.path}</p>
+              {createFolderUnsupportedHost !== browse.hostId && !creatingFolder && (
+                <button type="button" className="ph-srow" disabled={createFolderBusy} onClick={() => { setCreatingFolder(true); setNewFolderName(""); setBrowse((current) => current ? { ...current, error: "" } : current); }}>
+                  <span className="ph-srow-icon"><Plus size={18} /></span><span className="ph-grow"><strong>New folder</strong></span>
+                </button>
+              )}
+              {creatingFolder && (
+                <div className="ph-srow" style={{ gap: 8 }}>
+                  <input type="text" className="ph-grow" autoFocus placeholder="Folder name" aria-label="New folder name"
+                    value={newFolderName} onChange={(event) => { setNewFolderName(event.target.value); setBrowse((current) => current ? { ...current, error: "" } : current); }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        const trimmed = newFolderName.trim();
+                        const host = phoneHost(browse.hostId);
+                        if (!trimmed || !host || createFolderBusy) return;
+                        setCreateFolderBusy(true);
+                        void host.backend.createFolder(browse.listing?.path ?? null, trimmed)
+                          .then((listing) => { setBrowse((current) => current ? { ...current, listing, path: listing.path, error: "" } : current); setCreatingFolder(false); setNewFolderName(""); })
+                          .catch((error) => {
+                            if (createFolderUnsupported(error)) {
+                              setCreateFolderUnsupportedHost(browse.hostId);
+                              setCreatingFolder(false);
+                              setBrowse((current) => current ? { ...current, error: `Update apex-daemon on ${linkOf(browse.hostId)?.name ?? browse.hostId} to create folders.` } : current);
+                            } else {
+                              setBrowse((current) => current ? { ...current, error: words(error) } : current);
+                            }
+                          })
+                          .finally(() => setCreateFolderBusy(false));
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        setCreatingFolder(false);
+                        setNewFolderName("");
+                      }
+                    }} />
+                  <button type="button" className="primary" disabled={createFolderBusy || !newFolderName.trim()} onClick={() => {
+                    const trimmed = newFolderName.trim();
+                    const host = phoneHost(browse.hostId);
+                    if (!trimmed || !host || createFolderBusy) return;
+                    setCreateFolderBusy(true);
+                    void host.backend.createFolder(browse.listing?.path ?? null, trimmed)
+                      .then((listing) => { setBrowse((current) => current ? { ...current, listing, path: listing.path, error: "" } : current); setCreatingFolder(false); setNewFolderName(""); })
+                      .catch((error) => {
+                        if (createFolderUnsupported(error)) {
+                          setCreateFolderUnsupportedHost(browse.hostId);
+                          setCreatingFolder(false);
+                          setBrowse((current) => current ? { ...current, error: `Update apex-daemon on ${linkOf(browse.hostId)?.name ?? browse.hostId} to create folders.` } : current);
+                        } else {
+                          setBrowse((current) => current ? { ...current, error: words(error) } : current);
+                        }
+                      })
+                      .finally(() => setCreateFolderBusy(false));
+                  }}>Create</button>
+                  <button type="button" onClick={() => { setCreatingFolder(false); setNewFolderName(""); }}>Cancel</button>
+                </div>
+              )}
               {browse.listing.parent !== null && <button type="button" className="ph-srow" onClick={() => { void phoneHost(browse.hostId)?.backend.listFolder(browse.listing?.parent ?? null).then((listing) => setBrowse((current) => current ? { ...current, listing, path: listing.path, error: "" } : current)).catch((error) => setNotice(words(error))); }}><span className="ph-srow-icon"><ArrowLeft size={18} /></span><span className="ph-grow"><strong>Up</strong></span></button>}
               {browse.listing.folders.map((name) => (
                 <button key={name} type="button" className="ph-srow" onClick={() => {

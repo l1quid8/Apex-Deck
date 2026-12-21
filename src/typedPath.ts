@@ -32,6 +32,11 @@ export function listingUnsupported(error: unknown): boolean {
   return /unknown variant `folder_list`/.test(error instanceof Error ? error.message : String(error));
 }
 
+/** Whether creating a folder failed because the host's apex-daemon predates `folder_create`. */
+export function createFolderUnsupported(error: unknown): boolean {
+  return /unknown variant `folder_create`/.test(error instanceof Error ? error.message : String(error));
+}
+
 function childPath(dir: string, name: string): string {
   return dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 }
