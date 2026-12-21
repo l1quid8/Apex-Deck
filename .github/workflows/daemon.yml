@@ -74,7 +74,7 @@ jobs:
           fi
           if [ "$EVENT" = "pull_request" ]; then
             if [ "$rust" = "true" ]; then
-              test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04","suite":"host"},{"os":"ubuntu-22.04","suite":"daemon"},{"os":"macos-latest","suite":"host"},{"os":"macos-latest","suite":"daemon"},{"os":"macos-latest","suite":"mobile"}]'
+              test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04","suite":"host"},{"os":"ubuntu-22.04","suite":"daemon"},{"os":"macos-latest","suite":"host"},{"os":"macos-latest","suite":"preview"},{"os":"macos-latest","suite":"daemon"},{"os":"macos-latest","suite":"mobile"}]'
             elif [ "$updater" = "true" ]; then
               test_matrix='[{"os":"ubuntu-22.04","suite":"updater"}]'
             else
@@ -82,7 +82,7 @@ jobs:
             fi
           else
             if [ "$rust" = "true" ]; then
-              test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04","suite":"host"},{"os":"ubuntu-22.04","suite":"daemon"},{"os":"ubuntu-22.04-arm","suite":"updater"},{"os":"ubuntu-22.04-arm","suite":"host"},{"os":"ubuntu-22.04-arm","suite":"daemon"},{"os":"macos-latest","suite":"host"},{"os":"macos-latest","suite":"daemon"},{"os":"macos-latest","suite":"mobile"}]'
+              test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04","suite":"host"},{"os":"ubuntu-22.04","suite":"daemon"},{"os":"ubuntu-22.04-arm","suite":"updater"},{"os":"ubuntu-22.04-arm","suite":"host"},{"os":"ubuntu-22.04-arm","suite":"daemon"},{"os":"macos-latest","suite":"host"},{"os":"macos-latest","suite":"preview"},{"os":"macos-latest","suite":"daemon"},{"os":"macos-latest","suite":"mobile"}]'
             elif [ "$updater" = "true" ]; then
               test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04-arm","suite":"updater"}]'
             else
@@ -161,7 +161,9 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
     # The check name keeps saying macos-latest wherever the job runs, so required checks still match.
     name: test (${{ matrix.os }}, ${{ matrix.suite }})
-    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.pick-runner.outputs.runner) || matrix.os }}
+    # One M5 runner accepts one job at a time. Reserve it for the slowest PR
+    # suite and run the others in parallel on hosted Macs. Pushes keep local caches.
+    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || matrix.suite == 'host') && fromJSON(needs.pick-runner.outputs.runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v5
       # On the Mac, keep CI's Rust toolchains, cargo registry, and incremental
@@ -223,7 +225,7 @@ jobs:
       - if: matrix.suite == 'host'
         run: cargo test --locked -p apex-core -p apex-adapters -p apex-host
       - name: Test macOS Computer Use helper TurnRegistry
-        if: runner.os == 'macOS' && matrix.suite == 'host'
+        if: runner.os == 'macOS' && matrix.suite == 'preview'
         run: |
           if [ -n "${SWIFT_SCRATCH_BASE:-}" ]; then
             swift test --package-path computer-helper/spike --scratch-path "$SWIFT_SCRATCH_BASE/computer-helper-spike" --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
@@ -231,7 +233,7 @@ jobs:
             swift test --package-path computer-helper/spike --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
           fi
       - name: Test ApexDriver preview with local fixtures
-        if: runner.os == 'macOS' && matrix.suite == 'host'
+        if: runner.os == 'macOS' && matrix.suite == 'preview'
         run: |
           # Run apex-driver tests serially: socket peers use blocking poll() in Task.detached,
           # which starves Swift's cooperative thread pool on 3-4 core runners under parallel load.
@@ -276,7 +278,9 @@ jobs:
         # Leave room for its caller and the Tokio test runtime on Windows.
         env:
           RUST_MIN_STACK: "8388608"
-        run: cargo test --locked --no-fail-fast -p apex-core -p apex-adapters -p apex-host
+        # The complementary filters run in test-windows-checks below.
+        run: >-
+          cargo test --locked --no-fail-fast -p apex-core -p apex-adapters -p apex-host -- --skip assistant_service::tests:: --skip thread_git::tests::
       - name: Test provenance platform boundary
         if: ${{ !cancelled() }}
         run: cargo test --locked -p apex-provenance --lib
@@ -304,6 +308,15 @@ jobs:
             cargo test --locked -p apex-host --lib checkpoints::tests::concurrent_store_rebuild_is_serialized_and_rebuilds_once -- --exact --nocapture
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      # Reuse the host build from the checkpoint loop for Git-heavy tests.
+      # Keep the package set identical so feature resolution and coverage match.
+      - name: Test Windows assistant service and thread Git
+        if: ${{ !cancelled() }}
+        env:
+          RUST_MIN_STACK: "8388608"
+        run: >-
+          cargo test --locked --no-fail-fast -p apex-core -p apex-adapters -p apex-host -- assistant_service::tests:: thread_git::tests::
 
   test-windows-daemon:
     needs: changes
