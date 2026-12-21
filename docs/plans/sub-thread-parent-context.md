@@ -46,11 +46,11 @@ pub sub_thread_seed: Option<SubThreadSeed>,
 
 pub struct SubThreadSeed {
     pub parent_id: String,
-    pub parent_title: String,          // title at creation, sanitized like manifest titles
-    pub branch_origin_seq: usize,
+    pub parent_title: String,          // title at creation, sanitized like manifest titles; never updated
+    pub branch_origin_seq: Option<usize>,
     pub created_at: u64,
     pub prompt: Option<SeedMessage>,   // the message the reply answered, if found
-    pub reply: SeedMessage,            // the chosen agent reply
+    pub reply: Option<SeedMessage>,    // the chosen agent reply; None for menu-created children
 }
 
 pub struct SeedMessage {
@@ -63,6 +63,7 @@ pub struct SeedMessage {
 }
 ```
 
+- Written for **every** new child, anchored or menu-created, so the per-turn pointer (§3.2) never has to read live meta. Children created before this ships have no seed and get no pointer block. API agents in them still have the manifest.
 - Lives in the child's room file and is written in the same atomic save as the child (`save_room_with_initial_meta`). There's no second write and no partial state.
 - No new `Speaker` variant. The seed isn't a transcript message, so `seq`, revert, retry, pins and citations are untouched.
 - **Picking the prompt:** if the reply has `reply_to_client_message_id`, use the human message with that `client_message_id`. Otherwise use the nearest earlier human message. If there's none, `prompt = None`.
@@ -86,17 +87,24 @@ SubThreadCreate {
 
 Validation belongs in `sub_threads.rs`, with admission staying in `Host`. It runs under the parent room's lock:
 1. Existing rules first: same scope, parent is top-level, parent not trashed.
-2. `from_seq` in range and the message is `Speaker::Bot`. Otherwise reject with "Start a sub-thread from an agent's reply."
-3. If `from_origin_seq` is set and doesn't match the message there, reject with "That message moved. Try again." This avoids anchoring to the wrong reply after a revert or retry.
-4. Build `SubThreadSeed` (§2.2) and set `branch_origin_seq`. Save atomically with the child.
+2. `from_seq` and `from_origin_seq` come **as a pair or not at all**. Either one alone is rejected as a malformed request, so a client can't skip the check in step 4.
+3. `from_seq` is in range and the message there is a saved `Speaker::Bot` message. Otherwise reject with "Start a sub-thread from an agent's reply."
+4. The message's `origin_seq.unwrap_or(seq)` must equal `from_origin_seq`. Otherwise reject with "That message moved. Try again." This catches a revert or retry between click and create. The client sends `message.originSeq ?? message.seq`.
+5. Build `SubThreadSeed` (§2.2) and set `branch_origin_seq`. Save atomically with the child.
 
-- **Idempotency:** add `from_seq` and `from_origin_seq` to the input of `sub_thread_create_digest`. A retry with the same ID and the same anchor returns the existing child. A different anchor under the same ID is rejected.
-- **Provenance:** `SubThreadCreate` is `Policy::PROTECTED`. Register the new fields in `desktop/provenance.mjs` and `crates/apex-provenance/src/phone.rs`. Skipping this makes the phone's signed command fail verification.
+Edge cases:
+- **Anchor inside a compacted range:** allowed. Compaction keeps the stored messages, and the seed copies the message text, never the summary. A `from_seq` past the end of the transcript, for example after a clear, fails step 3.
+- **Parent turn still running:** creation isn't blocked. Only saved messages can be anchored. A reply that's still streaming isn't in the transcript yet, so it has no action button. The seed is read under the parent room lock, so it's consistent with the transcript at that moment.
+
+- **Idempotency:** extend `sub_threads::create_request_digest(parent_id, id, title)` to also take the anchor pair. Its output is stored in `ChatRoomMeta.sub_thread_create_digest`. A retry with the same ID and the same anchor returns the existing child. The same ID with a different anchor, or with an anchor where there was none, is rejected on digest mismatch.
+- **Provenance:** no file change. `desktop/provenance.mjs` and `crates/apex-provenance/src/phone.rs` list command *names* (`sub_thread_create` is already there), and the new fields go along in the signed arguments.
 - **Capability:** advertise `sub_threads_anchor_v1` next to `sub_threads_v1`. Clients hide the message action when the host lacks it. Otherwise an older daemon would drop `from_seq` through serde defaults and quietly create a child with no anchor.
 
 ### 3.2 Pointer + seed in every child turn: one path for all backends
 
-Render it in `crates/apex-core/src/view.rs` through the **same path as the compaction summary** (`render_view_hiding`), as a leading user-role block *before* the summary:
+Build the block once from `SubThreadSeed` (`Room::sub_thread_preface()`) and add it as the first user-role turn, *before* the summary, at the **turn-render** call site only (`room.rs` around `:1724`). Give `render_view_hiding` a `preface: Option<&str>` parameter, or add a thin wrapper.
+
+**Do not** add it at the compaction call site (`room.rs` around `:1079`). The summarizer must not see the block, or it would be summarized into the summary and then prepended again, growing with every compact. Because it's added at render time and never summarized, it survives `/compact` for free.
 
 ```text
 [Sub-thread of "Auth refactor" (room 7f3c…) · started from reply seq:42]
@@ -107,11 +115,12 @@ Opussy: Yes, switch to origin_seq. seq shifts on revert.
 For more parent context: "$APEX_DECK_BIN" thread parent --help
 ```
 
-- This one path covers API agents, Claude Code, Codex and custom CLI agents, because they all receive the view the summary goes into. No per-adapter hint plumbing is needed.
-- Menu-created children (no seed) get only the first line, without "started from".
+- This one path covers API agents, Claude Code, Codex and custom CLI agents, because they all build their prompt from these rendered turns (`apex-adapters/src/cli.rs` around `:1175`). No per-adapter hint plumbing is needed.
+- **The block must be byte-stable for the life of the child.** Resumed CLI sessions only continue when the new view begins with the previous one exactly (`live_session.rs::continuation`). Any change at the front throws the live session away. So the block uses only frozen seed data (title at creation, ID, anchor, quoted text). Nothing in it is read live, and a parent rename doesn't restart child sessions. The current parent title is available from `thread parent` and the API manifest.
+- Menu-created children (seed with no reply) get only the first line, without "started from".
 - Show the last line only when the agent has the Deck CLI at Full access (`has_deck_cli()` and `Access::Full`, the same gate as the `task start` line in `concurrent.rs`). For API-tool agents, point to `query_linked_thread` instead.
-- The parent title comes from live meta on each turn, so a rename shows up. Run it through `sanitize_manifest_title`. The quoted text is the frozen seed.
-- The seed must survive the child's own `/compact`: it's prepended before the summary, never folded into it.
+- The title is sanitized once at creation with `sanitize_manifest_title`. The quoted text sits inside untrusted delimiters.
+- The "For more parent context" line depends on the agent's access. Raising an agent to Full changes the block once, which costs one fresh session. That's acceptable and matches what an access change already does.
 - The API-tool manifest (`format_manifest_instructions`) stays as it is. Don't duplicate the pointer there.
 
 ## 4. CLI: `"$APEX_DECK_BIN" thread parent`
@@ -152,7 +161,7 @@ The CLI reaches Deck through `APEX_DECK_PHONE_SOCKET`, which only **Full** agent
 ### 5.3 In-thread link (needs mockup approval)
 - **Child, top of conversation:** a quiet `↰ <parent title> ›` row that jumps to the parent and scrolls to the anchor. If seeded, show the quoted prompt and reply under it, collapsed to two lines each, expandable. It's rendered from `subThreadSeed` and isn't a message: no actions, no pin, no copy-as-message.
 - **Parent, under the anchored reply:** `↳ <child title> ›`, built from children's `branchOriginSeq`. Several children on one reply stack. If the anchor was reverted away, the row doesn't render; the child is still reachable from the list.
-- These rows live inside the transcript, not the title area, so they don't conflict with "title only". It's still new chrome, so send the mockup to the user before building.
+- These rows, including the quoted prompt and reply, live **inside the conversation**, not in the title area. The title area is unchanged and stays title only, per explicit-sub-threads §1. It's still new chrome, so send the mockup to the user before building.
 
 ## 6. Non-goals
 No full-context or "include summary" toggle. No automatic refresh of the snapshot. No multi-level nesting. No CLI reads of children or siblings. No new `Speaker` variant. No change to `#` addressing or to `query_linked_thread`.
@@ -166,7 +175,8 @@ No full-context or "include summary" toggle. No automatic refresh of the snapsho
 | `view.rs` | pointer-only block for menu children; seed block before summary; CLI line only for Full + Deck CLI; title sanitized; survives the child's own compact |
 | `thread_cli.rs` | parse `parent`, `--recent` bounds, `--message seq:N` and IDs, `--json`, bad flags; request shape; exit codes 0/1/2/3 |
 | `sub_threads::read_parent` | no parent; trashed parent; cross-scope parent refused; bot not in room refused; byte caps and `partial` |
-| provenance | phone and desktop digests include `from_seq` and `from_origin_seq`; a tampered anchor fails |
+| idempotency | `create_request_digest` covers the anchor pair; same ID with a changed or added anchor is rejected on digest mismatch; `from_seq` without `from_origin_seq` (and the reverse) is rejected |
+| live sessions | a parent rename leaves the child's rendered view prefix unchanged (`continuation` still matches); the compaction view contains no preface; after `/compact` the preface appears exactly once |
 | frontend | action shown only on bot messages with the capability; disabled in a child; phone flow rollback on failure; parent link row from `branchOriginSeq` |
 
 ## 8. Risk and workflow
