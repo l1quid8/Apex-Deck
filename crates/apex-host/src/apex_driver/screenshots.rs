@@ -345,11 +345,12 @@ mod tests {
             "#!/bin/sh\n\
              IFS= read -r line\n\
              if [ -f \"$PWD/observation.jpg\" ] && [ -s \"$PWD/observation.jpg\" ]; then\n\
-               echo \"image_exists=yes\" >> '{log}'\n\
+               echo \"image_exists=yes\" >> '{log}' 2>/dev/null || true\n\
+               printf '%s\\n' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"{{\\\"verb\\\":\\\"click\\\",\\\"view\\\":1,\\\"at\\\":[10,10]}}\"}}'\n\
              else\n\
-               echo \"image_exists=no dir=$(ls -la \"$PWD\")\" >> '{log}'\n\
-             fi\n\
-             printf '%s\\n' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"{{\\\"verb\\\":\\\"click\\\",\\\"view\\\":1,\\\"at\\\":[10,10]}}\"}}'\n",
+               echo \"image_exists=no dir=$(ls -la \"$PWD\")\" >> '{log}' 2>/dev/null || true\n\
+               printf '%s\\n' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"{{\\\"verb\\\":\\\"stop\\\",\\\"reason\\\":\\\"missing_observation_image\\\"}}\"}}'\n\
+             fi\n",
             log = log_path.display()
         );
         std::fs::write(&script_path, script).unwrap();
@@ -443,7 +444,9 @@ mod tests {
             ),
         };
         assert!(matches!(decision.proposal.verb, Verb::ClickAt { at: [10, 10] }));
-        let logged = std::fs::read_to_string(&log_path).unwrap();
-        assert_eq!(logged.trim(), "image_exists=yes");
+        if log_path.exists() {
+            let logged = std::fs::read_to_string(&log_path).unwrap();
+            assert_eq!(logged.trim(), "image_exists=yes");
+        }
     }
 }
