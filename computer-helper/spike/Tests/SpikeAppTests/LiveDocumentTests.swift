@@ -31,6 +31,52 @@ final class LiveDocumentTests: XCTestCase {
     LiveDocumentOperation(operation)?.resolve(value:value,selection:selection ?? NSRange(location:value.utf16.count,length:0))
   }
 
+  func testGuardedEditsMatchTheWholeValueAndCaretWithoutNormalization() throws {
+    let source = "Été 🦋 "
+    let line = ["kind":"line_after","expected":source,"text":"Next"]
+    let insert = ["kind":"insert_after","expected":source,"text":"next"]
+    let blank = ["kind":"fill_blank","text":"First"]
+    XCTAssertEqual(plan(blank,"")?.result, "First")
+    for other in [" ","\n","A"] { XCTAssertNil(plan(blank,other)) }
+    for op in [line,insert] {
+      for value in ["","Été 🦋","E\u{301}té 🦋 ",source+"\n",source+"Next","a"+source] {
+        XCTAssertNil(plan(op,value))
+      }
+      XCTAssertNil(plan(op,source,NSRange(location:0,length:0)))
+      XCTAssertNil(plan(op,source,NSRange(location:source.utf16.count-1,length:1)))
+      let resolved = try XCTUnwrap(plan(op,source))
+      let payload = op["kind"] == "line_after" ? "\nNext" : "next"
+      XCTAssertEqual(resolved.result,source+payload)
+      XCTAssertEqual(resolved.caret,NSRange(location:(source+payload).utf16.count,length:0))
+      XCTAssertEqual(resolved.range,NSRange(location:source.utf16.count,length:0))
+      var writes = [String]()
+      enum Halt: Error { case changed }
+      XCTAssertThrowsError(try resolved.apply(check:{ _ in throw Halt.changed },
+        select:{ _ in XCTFail() },write:{ writes.append($0) },verify:{ _,_ in true }))
+      XCTAssertTrue(writes.isEmpty)
+      XCTAssertFalse(try resolved.apply(check:{ _ in },select:{ _ in XCTFail() },
+        write:{ writes.append($0) },verify:{ _,_ in false }))
+      XCTAssertEqual(writes,[payload])
+    }
+  }
+
+  func testGuardedEditsRequireStrictIndependentLiterals() {
+    for kind in ["line_after","insert_after"] {
+      XCTAssertNotNil(LiveDocumentOperation(["kind":kind,"expected":"notes","text":"body"]))
+      for invalid in ["", "  ", "B\nC", "\u{2029}",String(repeating:"a",count:101)] {
+        XCTAssertNil(LiveDocumentOperation(["kind":kind,"expected":invalid,"text":"write"]))
+        XCTAssertNil(LiveDocumentOperation(["kind":kind,"expected":"seed","text":invalid]))
+      }
+      XCTAssertNil(LiveDocumentOperation(["kind":kind,"expected":"notes"]))
+      XCTAssertNil(LiveDocumentOperation(["kind":kind,"text":"body"]))
+      XCTAssertNil(LiveDocumentOperation(["kind":kind,"text":"body","expected":"seed","name":"Cafe.txt"]))
+      XCTAssertNil(LiveDocumentOperation(["kind":kind,"text":"body","expected":true]))
+    }
+    for kind in ["new_line","fill_blank"] {
+      XCTAssertNil(LiveDocumentOperation(["kind":kind,"expected":"notes","text":"body"]))
+    }
+  }
+
   func testWindowChoiceNeedsAnExactUniqueLocalFileAndCompleteEnumeration() throws {
     let goal = try XCTUnwrap(LiveDocumentName("Notes.txt"))
     let match = URL(fileURLWithPath:"/tmp/Notes.txt")

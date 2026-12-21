@@ -1412,7 +1412,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let search_site = search_request.as_ref().and_then(|request| request.site.as_deref());
         let search_tail = search_request.as_ref().map(|request| request.tail.clone());
         let resume = goal.as_ref().filter(|_| native_request == Some(native_action::Kind::Resume)).cloned();
-        let Some(Goal { text: goal_text, handles, field, then }) = goal else {
+        let Some(Goal { text: goal_text, handles, field, then, guarded: None }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
         // The request read whole (review of 36583478): once it mentions a Return, Enter, sending or submitting, the
@@ -2253,7 +2253,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     progress::Search::Submit { tail, .. } => {
                         edited_search = None;
                         local_goal = Some(Goal { text: format!("Search was submitted. {tail}. Use only the new result ref."),
-                            handles: Default::default(), field: None, then: None });
+                            handles: Default::default(), field: None, then: None, guarded: None });
                     }
                 }
             }

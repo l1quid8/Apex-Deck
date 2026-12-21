@@ -1853,8 +1853,47 @@ mod live {
     }
 
     #[tokio::test]
+    async fn guarded_document_conditions_never_grant_a_writable_handle_or_a_planner_turn() {
+        let mut failed = Vec::new();
+        for request in [
+            "With “Agenda” on the first line, add “Budget” on a new line below.",
+            "In a blank document, type “Workshop agenda”.",
+            "With “Project ” at the cursor, type “update”.",
+            "With “Save this document” at the cursor, type “late” and click Next.",
+            "With “Plan” on the second line, append “Done” on a new line.",
+            "In a blank document, type “Test” then send it.",
+            "With “A” at the cursor, type v2.",
+            "Type “X” if the document is blank.",
+            "Write “X” if the document is blank.",
+            "With “A” at the cursor, paste “B”.",
+            "Type “X” with “Header” on the first line.",
+            "If the first line reads “Header”, put “work” below.",
+            "Please write “Y” when the document is empty.",
+            "Type “X” into an empty document, then press Return.",
+            "Type “X” if the file is empty.",
+            "Type “X” unless the editor is blank.",
+            "Replace the message with “Y” when the counter turns green.",
+            "When there is no draft, write “Y”.",
+        ] {
+            let d = decider(|_, r| Ok(finish(view_of(r))), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, Arc::new(default_reply), with_vision(true)).await;
+            goal(&mut r.app, request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let acts = r.count("driver/act");
+            if calls != 0 || acts != 0 { failed.push((request, calls, acts)); }
+        }
+        assert!(failed.is_empty(), "Unexpected (request, planner calls, dispatches): {failed:?}");
+    }
+
+    #[tokio::test]
     async fn document_commands_require_two_equivalent_reads_and_one_native_act() {
         for (request, operation) in [
+            ("With “Notes” on the first line, add “Next” on a new line below.",
+                json!({"kind":"line_after","expected":"Notes","text":"Next"})),
+            ("With “Part ” at the cursor, type “two”.",
+                json!({"kind":"insert_after","expected":"Part ","text":"two"})),
+            ("In a blank document, type “New title”.", json!({"kind":"fill_blank","text":"New title"})),
             ("Undo the last edit.", json!({"kind":"undo"})),
             ("Save this document.", json!({"kind":"save"})),
             ("Add “Next topic” on a new line below.", json!({"kind":"new_line","text":"Next topic"})),

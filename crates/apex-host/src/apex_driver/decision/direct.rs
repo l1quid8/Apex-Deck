@@ -3,6 +3,7 @@
 //! A model cannot propose this operation or choose any of its arguments.
 
 use super::{confirm_and_act, Dispatch, Goal, Level, ReceiptStatus, Run};
+use super::super::session::GuardedEdit;
 use apex_core::computer_live::is_element_ref;
 use serde_json::{json, Value};
 mod item;
@@ -13,6 +14,7 @@ pub(super) fn names_document(name: &str) -> bool {
 }
 
 pub(super) enum Operation<'a> {
+    Guarded(&'a GuardedEdit),
     NewLine(&'a str),
     Focus(&'a str),
     Append { name: &'a str, text: &'a str },
@@ -29,6 +31,12 @@ pub(super) enum Operation<'a> {
 impl Operation<'_> {
     fn wire(&self) -> Value {
         match self {
+            Self::Guarded(GuardedEdit::LineAfter { expected, text }) =>
+                json!({"kind":"line_after","expected":expected,"text":text}),
+            Self::Guarded(GuardedEdit::InsertAfter { expected, text }) =>
+                json!({"kind":"insert_after","expected":expected,"text":text}),
+            Self::Guarded(GuardedEdit::FillBlank { text }) =>
+                json!({"kind":"fill_blank","text":text}),
             Self::NewLine(text) => json!({"kind":"new_line","text":text}),
             Self::Focus(name) => json!({"kind":"focus","name":name}),
             Self::Append { name, text } => json!({"kind":"append","name":name,"text":text}),
@@ -46,6 +54,12 @@ impl Operation<'_> {
 
     fn question(&self) -> String {
         match self {
+            Self::Guarded(GuardedEdit::LineAfter { text, .. }) =>
+                format!("Add “{text}” on a new line below the matching first line?"),
+            Self::Guarded(GuardedEdit::InsertAfter { text, .. }) =>
+                format!("Insert “{text}” at the verified document caret?"),
+            Self::Guarded(GuardedEdit::FillBlank { text }) =>
+                format!("Type “{text}” in this blank document?"),
             Self::NewLine(text) => format!("Add “{text}” on a new line at the end of this document?"),
             Self::Focus(name) => format!("Bring the open document “{name}” to the front?"),
             Self::Append { name, text } => format!("Append “{text}” to the end of “{name}”?"),
@@ -105,6 +119,10 @@ fn link_disposition(words: &[&str]) -> Result<bool, ()> {
 /// No inference about content, app, focus or ranges here. A compound,
 /// conditional or malformed document request never falls back to free planning.
 pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
+    if let Some(edit) = &goal.guarded {
+        if goal.field.is_some() || goal.then.is_some() || !goal.handles.is_empty() { return Err(()); }
+        return Ok(Some(Operation::Guarded(edit)));
+    }
     let lower = goal.text.trim().to_ascii_lowercase();
     let words: Vec<_> = lower.strip_suffix('.').unwrap_or(&lower).split_whitespace().collect();
     let link = link_disposition(&words)?;

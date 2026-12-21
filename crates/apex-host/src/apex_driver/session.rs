@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod guarded;
+pub(super) use guarded::GuardedEdit;
+
 pub(super) const MAX_EFFECTS: u32 = 20;
 pub(super) const MAX_EFFECTS_AUTOPILOT: u32 = 300;
 pub(super) const MAX_SESSION: Duration = Duration::from_secs(600);
@@ -66,6 +69,9 @@ pub(super) struct LaunchPlan {
 
 #[derive(Clone)]
 pub(super) struct Goal {
+    /// Native-only edits bind the condition and the write together. Neither
+    /// literal is ever available as a planner's writable handle.
+    pub guarded: Option<GuardedEdit>,
     /// Goal text with literals already replaced by value handles.
     pub text: String,
     pub handles: HashMap<String, String>,
@@ -98,6 +104,14 @@ impl Goal {
     }
 
     pub(super) fn parse(text: &str) -> Option<Self> {
+        // A trailing condition can look like commentary after a quoted
+        // edit. Resolve the complete instruction before splitting clauses.
+        if let Some(edit) = GuardedEdit::parse(text).ok()? {
+            return Some(Self {
+                guarded: Some(edit), text: "Edit the focused document".into(),
+                handles: HashMap::new(), field: None, then: None,
+            });
+        }
         // Parse explicit no-send instructions outside both forms of a draft edit.
         // If the remaining words do not describe a single edit, decline to plan.
         let body = text.trim();
@@ -258,6 +272,9 @@ impl Goal {
         if handle_like != values.len() {
             return None;
         }
+        // Unwrapping a quoted example must not promote it to a native edit
+        // or pass its precondition to the planner.
+        if wrapped.is_some() && GuardedEdit::parse(command).ok()?.is_some() { return None; }
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
             if verb.eq_ignore_ascii_case("type") {
                 if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
@@ -286,7 +303,7 @@ impl Goal {
                         }
                     }
                     let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
-                    return Some(Self { text: clean, handles, field: None, then: None });
+                    return Some(Self { guarded: None, text: clean, handles, field: None, then: None });
                 }
                 // "type hello and press enter": the text ends where a follow-up step begins,
                 // and that step stays in the goal's own words for the model.
@@ -319,7 +336,7 @@ impl Goal {
                     return None;
                 }
                 let text = if after.is_empty() { "Type v1".to_string() } else { format!("Type v1, then {after}") };
-                return Some(Self { text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None });
+                return Some(Self { guarded: None, text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None });
             }
         }
         if wrapped.is_none() && !command.contains(['"', '“', '”']) {
@@ -351,7 +368,7 @@ impl Goal {
             }
         }
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
-        let goal = Self { text: clean, handles, field: None, then: None };
+        let goal = Self { guarded: None, text: clean, handles, field: None, then: None };
         let words: Vec<_> = lower.split_whitespace().collect();
         if matches!(words.as_slice(), ["replace","the","selection",..] | ["replace","the","selected","text",..])
             && (!goal.selection_only() || text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}'])
@@ -505,7 +522,7 @@ impl Goal {
         if !after.is_empty() {
             goal_text = format!("{goal_text}, then {after}");
         }
-        Some(Some(Self { text: goal_text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None }))
+        Some(Some(Self { guarded: None, text: goal_text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None }))
     }
 
     fn typing(rest: &str) -> Option<Self> {
@@ -544,6 +561,7 @@ impl Goal {
         }
         let field = super::protocol::plain_label(&names.join(" "))?;
         Some(Self {
+            guarded: None,
             text: format!("Type v1 into {article}{field}{suffix}"),
             handles: HashMap::from([("v1".into(), value.into())]),
             field: Some(field),
@@ -618,6 +636,7 @@ impl Goal {
         let field = super::protocol::plain_label(&words.join(" "))?;
         let article = if the { "the " } else { "" };
         Some(Self {
+            guarded: None,
             text: format!("Type v1 into {article}{field}{suffix}"),
             handles: HashMap::from([("v1".into(), value.into())]),
             field: Some(field),

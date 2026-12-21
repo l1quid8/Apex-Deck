@@ -21,7 +21,10 @@ struct LiveDocumentName: Equatable {
 /// field reference is supplied by a model. Compare literals as UTF-16,
 /// since Swift String equality also accepts different encodings of a glyph.
 struct LiveDocumentOperation: Equatable {
-  enum Kind: String { case newLine = "new_line", focus, append, replace, select, undo, save }
+  enum Kind: String {
+    case newLine = "new_line", focus, append, replace, select, undo, save
+    case lineAfter = "line_after", insertAfter = "insert_after", fillBlank = "fill_blank"
+  }
   var menu: LiveDocumentMenu.Command? {
     switch kind {
     case .undo: return .undo
@@ -31,6 +34,9 @@ struct LiveDocumentOperation: Equatable {
   }
   let kind: Kind
   private(set) var name: LiveDocumentName?
+  /// Part of the operation's synthesized equality for both reads and dispatch.
+  /// Never a search string, selection candidate, or fallback insertion.
+  private(set) var expected: [UInt16]?
   let find: [UInt16]
   let text: [UInt16]
   let ordinal: Int
@@ -45,6 +51,19 @@ struct LiveDocumentOperation: Equatable {
     }
     self.kind = kind
     switch kind {
+    case .lineAfter, .insertAfter:
+      guard fields.count == 3, let expected = literal("expected"), expected.count <= 100,
+        let text = literal("text"), text.count <= 100 else { return nil }
+      self.expected = expected
+      self.find = []
+      self.text = text
+      self.ordinal = 0
+    case .fillBlank:
+      guard fields.count == 2, let text = literal("text"), text.count <= 100 else { return nil }
+      self.expected = []
+      self.find = []
+      self.text = text
+      self.ordinal = 0
     case .focus:
       guard fields.count == 2, let name = LiveDocumentName(fields["name"]) else { return nil }
       self.name = name
@@ -90,7 +109,13 @@ struct LiveDocumentOperation: Equatable {
       LiveFocusedEdit.validSelection(selection,in:value) else { return nil }
     let units = Array(value.utf16)
     let range: NSRange, insert: [UInt16]
-    if kind == .append {
+    if let expected {
+      // Exact whole buffer and collapsed end caret. Never derive a writable
+      // range from a substring or choose a first match in a longer file.
+      guard units == expected, selection.location == units.count else { return nil }
+      range = selection
+      insert = kind == .lineAfter ? [0x0A] + text : text
+    } else if kind == .append {
       range = NSRange(location:units.count,length:0)
       insert = text
     } else if kind == .newLine {

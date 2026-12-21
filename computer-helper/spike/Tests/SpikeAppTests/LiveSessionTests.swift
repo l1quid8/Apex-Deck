@@ -1553,6 +1553,16 @@ final class LiveSessionTests: XCTestCase {
     }
   }
 
+  func testGuardedEditsBindConditionAndWriteAcrossBothReadsAndDispatch() {
+    let line = ["kind":"line_after","expected":"Café","text":"Notes"]
+    let insert = ["kind":"insert_after","expected":"Café","text":"Notes"]
+    checkDocumentAct(line,other:["kind":"line_after","expected":"Cafe\u{301}","text":"Notes"])
+    checkDocumentAct(line,other:["kind":"new_line","text":"Notes"])
+    checkDocumentAct(insert,other:line)
+    checkDocumentAct(insert,other:["kind":"insert_after","expected":"Café","text":"Other"])
+    checkDocumentAct(["kind":"fill_blank","text":"Notes"],other:insert)
+  }
+
   func testDocumentActRequiresTheSameOperationFromDraftThroughApproval() {
     checkDocumentAct(["kind":"replace","find":"Lunch","text":"Café"],other:["kind":"replace","find":"Lunch","text":"Cafe\u{301}"])
     checkDocumentAct(["kind":"save"],other:["kind":"undo"])
