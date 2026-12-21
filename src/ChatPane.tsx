@@ -4350,18 +4350,11 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           );
           };
           const item=renderEntry(entry);
-          const runnerLine=runner&&entry.kind==='message'&&runner.replySeqs?.includes(entry.message.seq)&&(()=>{
-            const index=entries.indexOf(entry);
-            const previous=entries[index-1];
-            return !(previous?.kind==='message'&&runner.replySeqs.includes(previous.message.seq));
-          })()
-            ? [<RunnerProgressLine key={`runner-line-${entry.message.seq}`} snapshot={runner} hostNowOffsetMs={runnerHostOffset} nameOf={agentName} onOpenControls={()=>onOpenRunnerControls?.()} />]
-            : [];
           // "New since you looked" goes above the first reply you have not seen.
           const after = entry.kind === "message" && entry.message.seq === forkAfter ? [forkLine] : [];
           return entry.kind === "message" && entry.message.seq === dividerAt
-            ? [...runnerLine, <div key={`u${entry.message.seq}`} className="unseen-divider" role="separator" aria-label="New since you looked"><span>New since you looked</span></div>, item, ...after]
-            : [...runnerLine, item, ...after];
+            ? [<div key={`u${entry.message.seq}`} className="unseen-divider" role="separator" aria-label="New since you looked"><span>New since you looked</span></div>, item, ...after]
+            : [item, ...after];
         })}
         {decisionSeq === null && decisionCard}
         {Object.entries(turnProgress).filter(([, turn]) => turn.outcome).map(([id, turn]) => <InterruptedSteps key={`ended-${id}`} name={agentName(id)} turn={turn} renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />)}
@@ -4450,6 +4443,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             </div>
           );
         })}
+        {runner && !runner.dismissed && <RunnerProgressLine key={`runner-line-${runner.id}`} snapshot={runner} hostNowOffsetMs={runnerHostOffset} nameOf={agentName} onOpenControls={() => onOpenRunnerControls?.()} />}
         {accessNotes.map((note) => <div key={note.key} className="access-note muted" role="status">{note.text}</div>)}
         {transcriptMounted.current && planChipRun && <PlanChip key={planChipRun.request} run={planChipRun} onOpen={() => onOpenPlan?.(pane.id, planChipRun.request)} />}
         {hostHoldsEnabled && Object.entries(hostHolds).map(([id, hold]) => <Fragment key={id}>
@@ -4612,7 +4606,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             A thread with no messages yet adds a row under it to pick the project and machine; after that, + has Files and Tools. */}
         {!profileMode && !talkOnly && <PaneVoicePortal countsSlot={headSlot}><VoiceCallCapsule settings={voiceConfig} candidates={voiceCandidates} who={voiceWho} /></PaneVoicePortal>}
         {!talkOnly && <VoiceCallBar settings={voiceConfig} candidates={voiceCandidates} who={voiceWho} />}
-        {!profileMode && !talkOnly && runner && runnerSlot && createPortal(
+        {!profileMode && !talkOnly && details?.target === pane.id && runner && !runner.dismissed && runnerSlot && createPortal(
           <RunnerControlsView
             snapshot={runner}
             nameOf={agentName}

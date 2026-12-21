@@ -44,3 +44,14 @@ test('goal and loop starts use kind-specific defaultLimitsForKind', () => {
   assert.match(chatPane, /defaultLimitsForKind\(command\.name\)/);
   assert.doesNotMatch(chatPane, /useState\(defaultLimits\)/);
 });
+
+test('single RunnerProgressLine renders once for non-dismissed runners, independent of replySeqs', () => {
+  const occurrences = chatPane.match(/<RunnerProgressLine\b/g) ?? [];
+  assert.equal(occurrences.length, 1, 'RunnerProgressLine should be mounted in one place');
+  assert.match(chatPane, /runner && !runner\.dismissed && <RunnerProgressLine\b/);
+  assert.doesNotMatch(chatPane, /runner\.replySeqs\?\.includes\(entry\.message\.seq\)/);
+});
+
+test('runnerSlot portal guards dismissed snapshots and pane ownership', () => {
+  assert.match(chatPane, /details\?\.target === pane\.id && runner && !runner\.dismissed && runnerSlot && createPortal\(/);
+});
