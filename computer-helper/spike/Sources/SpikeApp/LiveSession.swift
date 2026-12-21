@@ -291,7 +291,7 @@ final class LiveSession: @unchecked Sendable {
     var searchEdit: SearchEdit? = nil
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit"].contains(kind)
+      refreshed && ["insert", "replace", "replace_empty", "replace_draft", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
@@ -308,7 +308,7 @@ final class LiveSession: @unchecked Sendable {
         !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0)
           || CharacterSet.newlines.contains($0) }) else { return false }
       switch verb {
-      case .replaceField(let target, "v1"): return kind == "replace" && ref == target
+      case .replaceField(let target, "v1"): return (kind == "replace" || LiveFieldState(rawValue:kind) != nil) && ref == target
       case .typeText(nil, "v1"): return kind == "insert" || kind == "selection"
       default: return false
       }
@@ -565,8 +565,11 @@ final class LiveSession: @unchecked Sendable {
       guard document != nil, nativeKind == "document", detail == "ax",
         p.count == (from == nil ? 6 : 7) else { return .end }
     }
+    if let nativeKind, LiveFieldState(rawValue:nativeKind) != nil {
+      guard detail == "ax", p.count == (from == nil ? 5 : 6) else { return .end }
+    }
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","replace_empty","replace_draft","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?
@@ -690,7 +693,8 @@ final class LiveSession: @unchecked Sendable {
           searchEdit:nativeKind == "search_submit" ? search : nil)
       } else {
         // An ambiguous selection or player never grants pixel authority.
-        guard from == nil, !["pause","resume","resume_revealed","selection","search_submit"].contains(nativeKind ?? ""), document == nil
+        guard from == nil, LiveFieldState(rawValue:nativeKind ?? "") == nil,
+          !["pause","resume","resume_revealed","selection","search_submit"].contains(nativeKind ?? ""), document == nil
         else { return .fail("stale") }
         projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       }

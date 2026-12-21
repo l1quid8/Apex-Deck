@@ -52,7 +52,7 @@ final class LiveProjector {
 
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
   func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5, checkImage: Bool = false,
-    requireWebArea: Bool = false, forEdit: Bool = false) -> Read {
+    requireWebArea: Bool = false, forEdit: Bool = false, identify: Bool = false) -> Read {
     var nodes: [LiveNode<AXUIElement>] = []
     var editTree: LiveEditScene<AXUIElement>.Tree = []
     var remainingUnits = 200_000
@@ -91,7 +91,7 @@ final class LiveProjector {
       if checkImage { scan.visit(role, subrole ?? "") }
       if forEdit {
         guard scan.safe, !role.isEmpty, visited <= LiveObservationBuilder.maxElements,
-          let attributes = LiveEditAttributes.read(e,remaining:&remainingUnits)
+          let attributes = LiveEditAttributes.read(e,remaining:&remainingUnits,identify:identify)
         else { scan.incomplete(); return }
         editTree.append((e, role, subrole ?? "", depth, attributes))
       }

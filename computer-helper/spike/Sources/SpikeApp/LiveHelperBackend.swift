@@ -195,6 +195,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   #endif
   private var table = ViewTable<AXUIElement>()
   private var target: WindowTarget?
+  private var signedEditor: NSRunningApplication?
   private let streams = LiveCaptureSlot()
   private var capture: LiveCapture? { streams.current }
   private var captureStarted = false
@@ -385,6 +386,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     streams.retire(); captureStarted = false
     if let listener { activity?.remove(listener); self.listener = nil }
     latch.stop()
+    signedEditor = nil
     target = nil; resolved = nil; frozen = nil; observedFocus = nil; lastElementCount = -1
     lastEdit = nil
     table = ViewTable<AXUIElement>()
@@ -516,6 +518,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         !protectedElement(responder), !editable(responder), attr(field,kAXFocusedAttribute) as? Bool == false
       else { return false }
     }
+    if let binding = scene.binding {
+      guard t.app === signedEditor, binding.holds(field:field,tree:scene.tree) else { return false }
+    }
     let live = Self.liveRead(field), state = latch.state()
     return live.readable && !live.secure && live.rawRole == scene.field.role
       && live.subrole == scene.field.subrole && live.exact.enabled == scene.field.enabledRead
@@ -531,20 +536,28 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       let title = string(t.window,kAXTitleAttribute), t.title.utf16.elementsEqual(title.utf16),
       let responder = focusedElement(t), let initial = focusState(responder),
       initial.editable || (kind == "replace" && initial.exact.role == "AXButton") else { return nil }
+    let condition = LiveFieldState(rawValue:kind)
+    if condition != nil, signedEditor !== t.app {
+      guard LiveFieldBinding.signedOwner(t.app) else { return nil }
+      signedEditor = t.app
+    }
     // checkImage here requests the full protected-role and child traversal.
     // Neither a capture nor OCR contributes to this projection.
     let read = projector.read(window:t.window, windowID:t.windowID, frame:frame, checkImage:true,
-      requireWebArea:ElectronAccess.bundled(t.app), forEdit:true)
+      requireWebArea:ElectronAccess.bundled(t.app), forEdit:true, identify:condition != nil)
     guard let tree = read.editTree, read.ax.frame == frame,
-      let focus = read.nodes.first(where: { ActionCheck.textRoles.contains($0.role) })?.handle,
-      same(focusedElement(t),responder), focusUnchanged(responder,initial),
+      let focus = read.nodes.first(where: { ActionCheck.textRoles.contains($0.role) })?.handle else { return nil }
+    let binding = condition.flatMap {
+      LiveFieldBinding.read($0,window:t,field:focus,tree:tree,trusted:signedEditor === t.app)
+    }
+    guard condition == binding?.state, same(focusedElement(t),responder), focusUnchanged(responder,initial),
       let before = focusState(focus), before.editable,
       CFEqual(responder,focus) ? before == initial : !initial.editable,
       let range = before.selection, range.count == 2,
       let scene = EditScene(window:t.window, id:t.windowID, frame:frame, title:title, epoch:state.0,
         tree:tree, nodes:read.nodes, selection:NSRange(location:range[0],length:range[1]), complete:read.imageSafe,
-        writableWithoutEnabled:kind != "replace" && before.exact.enabled == nil && Self.writableWithoutEnabled(focus),
-        document:LiveEditDocument.read(focus,window:t.window,operation:kind), namedReplacement:kind == "replace"),
+        writableWithoutEnabled:condition == nil && kind != "replace" && before.exact.enabled == nil && Self.writableWithoutEnabled(focus),
+        document:LiveEditDocument.read(focus,window:t.window,operation:kind), namedReplacement:kind == "replace",binding:binding),
       same(scene.nodes.first(where: { $0.focused })?.handle,responder),
       CFEqual(scene.field.handle, focus), ownsEditor(scene,window:t,exempt:exempt),
       focusUnchanged(focus,before), focusUnchanged(responder,initial), same(focusedElement(t),responder),
@@ -2303,6 +2316,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         try stillOpen()
         return true
       }
+      if let edit = nativeEdit, let binding = edit.scene.binding {
+        // A conditional draft cannot become the destination of a later
+        // Return. Verify the full result on the same live recipient.
+        lastEdit = .unproven
+        guard verdict == true, sent, strayFront == nil, case .replace(_,let text) = act,
+          before.windowID == t.windowID, after.windowID == t.windowID,
+          before.frontPID == pid, after.frontPID == pid,
+          let field = focusedElement(t), CFEqual(field,edit.scene.field.handle),
+          ownsEditor(edit.scene,window:t,exempt:edit.exempt),
+          let result = LiveFocusedEdit.read(field,binding:binding),
+          result.matches(text,NSRange(location:text.utf16.count,length:0)) else { return nil }
+        try stillOpen()
+        return true
+      }
       if let edit = nativeEdit, edit.kind == "selection" {
         lastEdit = .unproven
         guard verdict == true, case .typeText(nil,let text) = act, let old = edit.scene.field.value,
@@ -2924,7 +2951,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let root = AXUIElementCreateApplication(t.app.processIdentifier)
     if let edit = nativeEdit {
       // Never recover a responder lost since the native observation.
-      guard edit.kind == "replace", CFEqual(field, edit.scene.field.handle),
+      guard edit.kind == "replace" || edit.scene.binding?.state.rawValue == edit.kind,
+        CFEqual(field, edit.scene.field.handle),
         ownsEditor(edit.scene,window:t,exempt:edit.exempt)
       else { throw Refusal("field_focus_changed") }
       if !edit.scene.field.focused {
@@ -2971,11 +2999,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       if let edit = self.nativeEdit {
         guard same(element(root,kAXFocusedWindowAttribute),t.window), same(element(root,kAXFocusedUIElementAttribute),field),
           let state = LiveFocusedEdit.read(field), state.value.utf16.elementsEqual(value),
-          state.selection == edit.scene.selection
+          state.selection == edit.scene.selection,
+          edit.scene.binding == nil || self.ownsEditor(edit.scene,window:t,exempt:edit.exempt)
         else { throw Refusal("field_focus_changed") }
         try check()
       }
       try preparing(false)
+      if let edit = self.nativeEdit, let binding = edit.scene.binding {
+        guard binding.holds(field:field,tree:edit.scene.tree), let latest = LiveFocusedEdit.read(field,binding:binding),
+          latest.selection == edit.scene.selection, latest.value.utf16.elementsEqual(value)
+        else { throw Refusal("field_changed") }
+        try check()
+      }
       var range = CFRange(location: 0, length: length)
       guard let selection = AXValueCreate(.cfRange, &range),
         AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, selection) == .success
@@ -3037,7 +3072,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard same(element(root, kAXFocusedWindowAttribute), t.window), same(element(root, kAXFocusedUIElementAttribute), field)
       else { throw Refusal("field_focus_changed") }
       if self.nativeEdit != nil || webField {
-        guard let state = LiveFocusedEdit.read(field) else { throw Refusal("field_focus_changed") }
+        guard let state = LiveFocusedEdit.read(field,binding:self.nativeEdit?.scene.binding)
+        else { throw Refusal("field_focus_changed") }
         return state
       }
       guard let value = string(field, kAXValueAttribute), let caret = selectedRange(field) else { throw Refusal("field_not_readable") }

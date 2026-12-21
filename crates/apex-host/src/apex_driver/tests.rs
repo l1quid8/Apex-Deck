@@ -2444,6 +2444,118 @@ mod live {
         }
     }
 
+    // State-qualified field edits have no cursor, screenshot, or planner fallback.
+    fn field_proof(label: &'static str, initial: &'static str, fault: &'static str) -> Arc<Reply> {
+        Arc::new(move |m, p| {
+            if m != "driver/observe" { return default_reply(m,p); }
+            let view = p["view"].as_u64().unwrap();
+            let mut o = observation(view);
+            let field = &mut o["elements"][1];
+            field["label"] = json!(label);
+            field["role"] = json!("AXTextArea");
+            field["value"] = json!(initial);
+            if fault == "plain" || (fault == "fallback" && view > 1) { return Some(o); }
+            if fault == "changed" && view > 1 { field["value"] = json!("changed draft"); }
+            if fault == "duplicate" {
+                let mut other = field.clone();
+                other["ref"] = json!("e3");
+                o["elements"].as_array_mut().unwrap().push(other);
+            }
+            let kind = if fault == "downgrade" { json!("replace") } else { p["native_action"].clone() };
+            Some(json!({"observation":o,"native_kind":kind,"native_ref":"e2"}))
+        })
+    }
+
+    #[tokio::test]
+    async fn field_condition_checks_before_one_replacement_and_never_arms_return() {
+        for (request, label, before, after, kind) in [
+            ("With an empty composer, type hello world in the message box.", "Message the room", "", "hello world", "replace_empty"),
+            ("With a draft present, replace the message with “Meet at 4”.", "Message the room", "prior", "Meet at 4", "replace_draft"),
+            ("With the Notes field empty, type “ Friday, then send ” into Notes.", "Notes", "", " Friday, then send ", "replace_empty"),
+            ("With a nonempty Bio field, replace the Bio field with “tea ☕”.", "Bio", "old text", "tea ☕", "replace_draft"),
+        ] {
+            for auto in [true,false] {
+                let d = decider(click_then_finish,false);
+                let mut r = rig(d,Level::Supervised,true,field_proof(label,before,""),with_vision(true)).await;
+                r.autopilot.store(auto,Ordering::SeqCst);
+                goal(&mut r.app,request).await;
+                if !auto {
+                    let prompt = approve(&mut r).await;
+                    let text = prompt["message"]["spans"][0]["text"].as_str().unwrap();
+                    assert!(text.contains(label) && !text.contains(after));
+                    assert!(text.contains(if before.is_empty() { "empty" } else { "draft" }));
+                }
+                let seen = r.app.goal_over().await;
+                assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{request}");
+                assert_eq!(r.count("driver/act"),1,"{request}");
+                assert_eq!(r.count("driver/observe"),2);
+                let log = r.log.lock().unwrap();
+                for (_,p) in log.iter().filter(|(m,_)| m == "driver/observe") {
+                    assert_eq!(p["native_action"],kind);
+                    assert_eq!(p["detail"],"ax");
+                }
+                let act = &log.iter().find(|(m,_)| m == "driver/act").unwrap().1;
+                assert_eq!(act["value"],after);
+                assert_ne!(act["arm"],true);
+                assert_eq!(act["proposal"],json!({"verb":"replace_field","view":2,"ref":"e2","value":"v1"}));
+                assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],"Typed without submitting");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn field_condition_cannot_be_discarded_as_a_comment() {
+        for command in [
+            "Type “tea” with the composer having no text.",
+            "Type “tea” once the composer clears.",
+            "Type “tea” after the draft is removed.",
+            "Type “tea” only for a completely empty composer.",
+            "Type “tea” into Message, assuming the draft is gone.",
+            "Type “tea” after it clears.",
+            "Type “tea” when ready and don't press Return.",
+            "Type “tea” with no text in the message box.",
+            "Type “tea” if there is no draft.",
+            "If the message box contains a draft, open Notes and type “tea”.",
+            "With a full composer, type “tea” into Message.",
+            "With a draft present, type “tea” in the message box. Then send.",
+            "With a draft present, type “tea” in the message box in the other room.",
+            "With an empty composer, type tea and send in the message box.",
+        ] {
+            let malicious = decider(|_,r|Ok(type_text(view_of(r),None,"v1")),false);
+            let mut r = rig(malicious,Level::Supervised,true,field_proof("Message","draft",""),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,command).await;
+            r.app.goal_over().await;
+            for op in ["driver/act","driver/cue","driver/observe","driver/resolve_app","driver/navigate"] {
+                assert_eq!(r.count(op),0,"{command} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn field_condition_requires_exact_proof_and_no_unbound_recipient() {
+        let request = "With a draft present, replace the message with “next”.";
+        for (command,label,before,fault) in [
+            (request,"Message the room","",""), (request,"Message the room","  ",""),
+            (request,"Message the room","prior","plain"), (request,"Message the room","prior","fallback"),
+            (request,"Message the room","prior","downgrade"), (request,"Message the room","prior","changed"),
+            (request,"Message the room","prior","duplicate"), (request,"Search messages","prior",""),
+            (request,"Message another account","prior",""),
+            ("With an empty composer, type tea in the message box.","Message the room","prior",""),
+            ("With an empty composer, type tea in the message box.","Message the room"," ",""),
+        ] {
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,
+                field_proof(label,before,fault),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,command).await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act")+r.count("driver/confirm")+r.decider.calls.load(Ordering::SeqCst),0,
+                "{command} {label} {fault}");
+            assert!(r.log.lock().unwrap().iter().filter(|(m,_)| m == "driver/observe").all(|(_,p)|p["detail"]=="ax"));
+        }
+    }
+
     fn exact_edit_helper(fault: &'static str) -> Arc<Reply> {
         Arc::new(move |m, p| {
             if m != "driver/observe" || p.get("native_action").is_none() {

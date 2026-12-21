@@ -126,7 +126,92 @@ final class LiveEditSceneTests: XCTestCase {
   }
   private let frame = CGRect(x:10, y:90, width:600, height:430)
   private let box = CGRect(x:30, y:260, width:200, height:90)
-  private func scene(_ change: String = "") -> LiveEditScene<Int>? {
+  func testOnlyOneCombinedReadMayAuthorizeTheFinalBatch() throws {
+    let id = UUID().uuidString.lowercased()
+    let binding = try XCTUnwrap(LiveFieldBinding(state:.draft,identifier:id,occurrences:1,trusted:true,origin:URL(string:"app://deck/")))
+    var range = CFRange(location:0,length:3)
+    let caret = try XCTUnwrap(AXValueCreate(.cfRange,&range))
+    let base: [AnyObject] = ["old" as NSString,caret,kCFBooleanTrue,id as NSString,kCFBooleanTrue]
+    XCTAssertEqual(LiveFocusedEdit.boundField(base,binding:binding)?.value,"old")
+    for (index,wrong) in [(2,kCFBooleanFalse as AnyObject),(3,UUID().uuidString as NSString),
+      (3,NSNull()),(4,NSNumber(value:1)),(4,kCFBooleanFalse as AnyObject)] {
+      var invalid = base
+      invalid[index] = wrong
+      XCTAssertNil(LiveFocusedEdit.boundField(invalid,binding:binding))
+    }
+    for change in ["value","selection","id","focus","enabled"] {
+      var read = base, posted = 0
+      XCTAssertThrowsError(try LiveHelperBackend.replaceBatches("new",original:"old",approved:Array("old".utf16),
+        inspect:{
+          guard let state = LiveFocusedEdit.boundField(read,binding:binding) else { throw Refusal("field_changed") }
+          return state
+        },preflight:{
+          // A same-ID draft or caret change during slower ancestor checks.
+          switch change {
+          case "value": read[0] = "new" as NSString
+          case "selection":
+            var cursor = CFRange(location:3,length:0)
+            read[1] = try XCTUnwrap(AXValueCreate(.cfRange,&cursor))
+          case "id": read[3] = UUID().uuidString.lowercased() as NSString
+          case "focus": read[2] = kCFBooleanFalse
+          default: read[4] = kCFBooleanFalse
+          }
+        },post:{ _ in posted += 1 }))
+      XCTAssertEqual(posted,0,change)
+    }
+  }
+
+  func testConditionOnlyAcceptsTheUnmodifiedRawStateAtACaret() {
+    let empty = LiveFieldState.empty, draft = LiveFieldState.draft
+    let caret = NSRange(location:0,length:0)
+    XCTAssertTrue(empty.permits(value:"",selection:caret))
+    XCTAssertFalse(empty.permits(value:"",selection:NSRange(location:1,length:0)))
+    for value in [" ","\n","\t","\u{00a0}","\u{200b}","\u{200e}\u{2069}","\u{feff}","\u{0301}","\u{fe0f}"] {
+      XCTAssertFalse(empty.permits(value:value,selection:caret))
+      XCTAssertFalse(draft.permits(value:value,selection:caret))
+    }
+    XCTAssertFalse(draft.permits(value:"",selection:caret))
+    for value in ["hello","🌻","مرحبا","\nhello","手紙"," 👋🏻 "] {
+      XCTAssertFalse(empty.permits(value:value,selection:caret))
+      XCTAssertTrue(draft.permits(value:value,selection:caret))
+      XCTAssertFalse(draft.permits(value:value,selection:NSRange(location:0,length:value.utf16.count)))
+    }
+  }
+
+  func testSameAXHandleAndSameTitleCannotRebindToAnotherDraft() throws {
+    let id = UUID().uuidString.lowercased()
+    let local = URL(string:"app://deck/")
+    func bind(_ id: String?, _ state: LiveFieldState = .draft, count: Int = 1, trusted: Bool = true,
+      url: URL? = URL(string:"app://deck/")) -> LiveFieldBinding? {
+      LiveFieldBinding(state:state,identifier:id,occurrences:count,trusted:trusted,origin:url)
+    }
+    for raw in [nil,"",id + " ",id.uppercased(),"00000000-0000-0000-0000-000000000000","private title"] {
+      XCTAssertNil(bind(raw))
+    }
+    for url in [nil,URL(string:"https://deck/"),URL(string:"app://deck/?popout=1"),URL(string:"app://elsewhere/"),
+      URL(string:"app://deck.example.org/"),URL(string:"app://deck/remote")] { XCTAssertNil(bind(id,url:url)) }
+    XCTAssertNil(bind(id,trusted:false,url:local))
+    XCTAssertNil(bind(id,count:2))
+    XCTAssertNil(bind(id,count:0))
+    let first = try XCTUnwrap(bind(id))
+    let next = try XCTUnwrap(bind(UUID().uuidString.lowercased()))
+    XCTAssertTrue(first.matches(id))
+    XCTAssertFalse(first.matches(nil))
+    XCTAssertFalse(next.matches(id))
+    let before = try XCTUnwrap(scene(binding:first))
+    let after = try XCTUnwrap(scene(binding:next))
+    let missing = try XCTUnwrap(scene())
+    XCTAssertTrue(before.matches(before,same:==))
+    XCTAssertFalse(before.matches(after,same:==))
+    XCTAssertFalse(before.matches(missing,same:==))
+    XCTAssertNil(LiveEditScene<Int>.initial(before,scene:{ $0 },read:{ after },same:==))
+    XCTAssertNil(scene(binding:bind(id,.empty)))
+    for invalid in ["secure","missing","focus","disabled","writable","selection","hidden","ambiguous","truncated"] {
+      XCTAssertNil(scene(invalid,binding:first),invalid)
+    }
+  }
+
+  private func scene(_ change: String = "", binding:LiveFieldBinding? = nil) -> LiveEditScene<Int>? {
     var field = LiveNode(role:"AXTextArea", label:"Draft", value:"a🟠", frame:box, handle:2, focused:true)
     var label = LiveNode(role:"AXHeading", label:"Project", frame:box.offsetBy(dx:0, dy:-90), handle:3)
     var selection = NSRange(location:3, length:0)
@@ -153,7 +238,7 @@ final class LiveEditSceneTests: XCTestCase {
     return LiveEditScene(window:1, id:change == "window" ? 5 : 9, frame:frame, title:"Task",
       epoch:change == "activity" ? 8 : 7, tree:tree,
       nodes:change == "ambiguous" ? [label,field,field] : [label,field], selection:selection,
-      complete:change != "truncated", writableWithoutEnabled:change == "writable" || change == "disabled")
+      complete:change != "truncated", writableWithoutEnabled:change == "writable" || change == "disabled", binding:binding)
   }
 
   private func namedField(focused: Bool, change: String = "", replacement: Bool = true) -> LiveEditScene<Int>? {
@@ -202,7 +287,7 @@ final class LiveEditSceneTests: XCTestCase {
     let first = try XCTUnwrap(scene())
     func initial(_ changes: [String]) -> LiveEditScene<Int>? {
       var it = changes.makeIterator()
-      return LiveEditScene.initial(first,scene:{ $0 }, read:{ it.next().flatMap(self.scene) },same: ==)
+      return LiveEditScene.initial(first,scene:{ $0 }, read:{ it.next().flatMap { self.scene($0) } },same: ==)
     }
     XCTAssertNotNil(initial([""]))
     XCTAssertNil(initial(["group"]))

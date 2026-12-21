@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+mod field_state;
 mod guarded;
+pub(super) use field_state::FieldState;
 mod inventory;
 mod menu;
 pub(super) use guarded::GuardedEdit;
@@ -85,6 +87,7 @@ pub(super) struct Goal {
     /// Native-only edits bind the condition and the write together. Neither
     /// literal is ever available as a planner's writable handle.
     pub guarded: Option<GuardedEdit>,
+    pub field_state: Option<FieldState>,
     /// Goal text with literals already replaced by value handles.
     pub text: String,
     pub handles: HashMap<String, String>,
@@ -117,6 +120,7 @@ impl Goal {
 
     pub(super) fn parse(text: &str) -> Option<Self> {
         if DocumentMenu::unsupported(text) { return None; }
+        if FieldState::requested(text) { return FieldState::parse(text); }
         // A polite lead-in must not turn a named edit into a generic
         // plan. Remove it only for an intact, independently bound field.
         let request = text.trim();
@@ -146,7 +150,7 @@ impl Goal {
         // edit. Resolve the complete instruction before splitting clauses.
         if let Some(edit) = GuardedEdit::parse(text).ok()? {
             return Some(Self {
-                guarded: Some(edit), text: "Edit the focused document".into(),
+                field_state: None, guarded: Some(edit), text: "Edit the focused document".into(),
                 handles: HashMap::new(), field: None, then: None,
             });
         }
@@ -238,6 +242,7 @@ impl Goal {
                        "dont press enter", "dont press return", "don’t submit", "don’t send",
                        "do not press enter", "do not press return", "don't submit", "do not submit", "don't send", "do not send"] {
             let Some(before) = lower.strip_suffix(suffix) else { continue };
+            if before.is_empty() { return Some(("", suffix.ends_with("enter") || suffix.ends_with("return"))); }
             if !before.ends_with([' ', ',']) { continue; }
             let before = before.trim_end_matches([',', ' ']);
             let before = before.strip_suffix(" please").unwrap_or(before);
@@ -247,8 +252,9 @@ impl Goal {
         None
     }
 
-    /// A quoted edit already has an unambiguous end. Additional commentary
-    /// cannot give the planner another turn. Only an explicit next action can.
+    /// A quoted edit already has an unambiguous end. Accept a complete
+    /// draft-only clause or keep an explicit action for ordered admission.
+    /// Never discard an unknown condition as trailing commentary.
     /// For dictation, keep ordinary conjunctions ("bread and butter") in v1.
     fn edit_clause(body: &str, lower: &str) -> Option<Option<Self>> {
         let (masked, literals) = super::protocol::extract_literals(lower);
@@ -279,6 +285,23 @@ impl Goal {
         // it could turn a named edit into typing in whichever app has focus.
         if Self::destination(tail) { return Some(None); }
         let prohibited = Self::restricted_input(tail);
+        if !voice {
+            let clause = tail.trim_end_matches(['.', '!', '?']);
+            let restriction = clause.strip_suffix(" it").unwrap_or(clause);
+            let no_send = Self::no_submission(restriction).is_some_and(|(prefix,_)| prefix.is_empty());
+            if !(no_send || clause == "as a draft" || Self::deferred(clause)) {
+                // Preserve an intact prohibition only for the existing
+                // no-action explanation. Never keep a runnable prefix.
+                if prohibited {
+                    return Some(Self::parse_command(body).filter(|g| {
+                        g.field.is_none() && g.then.is_none() && g.guarded.is_none()
+                            && matches!(super::decision::read_request(&g.text,&g.handles),
+                                super::decision::Request::Draft)
+                    }));
+                }
+                return Some(None);
+            }
+        }
         // Only one literal, entirely before the joiner. Byte offsets measured
         // from the end therefore survive replacement of that literal with v1.
         let cut = lower.len().checked_sub(masked.len() - at)?;
@@ -370,7 +393,7 @@ impl Goal {
         }
         // Unwrapping a quoted example must not promote it to a native edit
         // or pass its precondition to the planner.
-        if wrapped.is_some() && (InventoryCount::requested(command) || DocumentMenu::unsupported(command)
+        if wrapped.is_some() && (InventoryCount::requested(command) || DocumentMenu::unsupported(command) || FieldState::requested(command)
             || GuardedEdit::parse(command).ok()?.is_some()) { return None; }
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
             if verb.eq_ignore_ascii_case("type") {
@@ -400,7 +423,7 @@ impl Goal {
                         }
                     }
                     let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
-                    return Some(Self { guarded: None, text: clean, handles, field: None, then: None });
+                    return Some(Self { field_state: None, guarded: None, text: clean, handles, field: None, then: None });
                 }
                 // "type hello and press enter": the text ends where a follow-up step begins,
                 // and that step stays in the goal's own words for the model.
@@ -433,7 +456,7 @@ impl Goal {
                     return None;
                 }
                 let text = if after.is_empty() { "Type v1".to_string() } else { format!("Type v1, then {after}") };
-                return Some(Self { guarded: None, text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None });
+                return Some(Self { field_state: None, guarded: None, text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None });
             }
         }
         if wrapped.is_none() && !command.contains(['"', '“', '”']) {
@@ -463,7 +486,7 @@ impl Goal {
             }
         }
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
-        let goal = Self { guarded: None, text: clean, handles, field: None, then: None };
+        let goal = Self { field_state: None, guarded: None, text: clean, handles, field: None, then: None };
         let words: Vec<_> = lower.split_whitespace().collect();
         if matches!(words.as_slice(), ["replace","the","selection",..] | ["replace","the","selected","text",..])
             && (!goal.selection_only() || text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}'])
@@ -626,7 +649,7 @@ impl Goal {
         if !after.is_empty() {
             goal_text = format!("{goal_text}, then {after}");
         }
-        Some(Some(Self { guarded: None, text: goal_text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None }))
+        Some(Some(Self { field_state: None, guarded: None, text: goal_text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None }))
     }
 
     fn typing(rest: &str) -> Option<Self> {
@@ -665,7 +688,7 @@ impl Goal {
         }
         let field = super::protocol::plain_label(&names.join(" "))?;
         Some(Self {
-            guarded: None,
+            field_state: None, guarded: None,
             text: format!("Type v1 into {article}{field}{suffix}"),
             handles: HashMap::from([("v1".into(), value.into())]),
             field: Some(field),
@@ -740,7 +763,7 @@ impl Goal {
         let field = super::protocol::plain_label(&words.join(" "))?;
         let article = if the { "the " } else { "" };
         Some(Self {
-            guarded: None,
+            field_state: None, guarded: None,
             text: format!("Type v1 into {article}{field}{suffix}"),
             handles: HashMap::from([("v1".into(), value.into())]),
             field: Some(field),

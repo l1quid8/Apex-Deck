@@ -2,11 +2,13 @@
 //! cannot authorize input. Require a new helper view with identical native
 //! identity, selection and projection before presenting anything for approval.
 use super::{is_text_box, parse_observation, Goal, Observation, RpcError, Value, Verb};
+use super::super::session::FieldState;
 use apex_core::computer_live::is_element_ref;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Replace,
+    Conditional(FieldState),
     Insert,
     Selection,
     Newline,
@@ -31,7 +33,7 @@ impl Kind {
     }
 
     pub(super) fn rechecks_native_state(self) -> bool {
-        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Newline | Self::SearchSubmit
+        matches!(self, Self::Insert | Self::Replace | Self::Conditional(_) | Self::Selection | Self::Newline | Self::SearchSubmit
             | Self::Pause | Self::Resume | Self::ResumeRevealed)
     }
 
@@ -70,7 +72,7 @@ impl Kind {
             return None;
         }
         if goal.field.is_some() {
-            return Some(Self::Replace);
+            return Some(goal.field_state.map(Self::Conditional).unwrap_or(Self::Replace));
         }
         if goal.selection_only() {
             return Some(Self::Selection);
@@ -83,6 +85,8 @@ impl Kind {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Replace => "replace",
+            Self::Conditional(FieldState::Empty) => "replace_empty",
+            Self::Conditional(FieldState::Draft) => "replace_draft",
             Self::Insert => "insert",
             Self::Selection => "selection",
             Self::Newline => "newline",
@@ -107,7 +111,7 @@ impl Draft {
         requested: Option<Kind>,
     ) -> Option<(Observation, Option<Self>)> {
         if raw.get("native_kind").is_none() {
-            if matches!(requested, Some(Kind::Selection | Kind::SearchSubmit))
+            if matches!(requested, Some(Kind::Conditional(_) | Kind::Selection | Kind::SearchSubmit))
                 || requested.and_then(Kind::playback).is_some() {
                 return None;
             }
@@ -148,6 +152,7 @@ impl Draft {
             || (matches!(kind, Kind::Newline | Kind::Selection) && e.role != "AXTextArea")
             || !e.enabled
             || e.value.is_none()
+            || matches!(kind, Kind::Conditional(state) if !e.value.as_deref().is_some_and(|s|state.accepts(s)))
             || e.element_ref != field
             || !is_element_ref(&field)
             || obs
@@ -166,7 +171,7 @@ impl Draft {
         match (self.kind, verb) {
             (Kind::Pause | Kind::Resume | Kind::ResumeRevealed | Kind::SearchSubmit, Verb::Click { target }) => target == &self.field,
             (Kind::Newline, Verb::PressKey { keys }) => keys == "return",
-            (Kind::Replace, Verb::ReplaceField { target, value }) => {
+            (Kind::Replace | Kind::Conditional(_), Verb::ReplaceField { target, value }) => {
                 target == &self.field && value == "v1"
             }
             (

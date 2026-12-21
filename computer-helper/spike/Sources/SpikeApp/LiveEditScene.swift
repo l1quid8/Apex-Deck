@@ -51,15 +51,17 @@ enum LiveFocusedEdit {
     return true
   }
 
-  static func read(_ field: AXUIElement, proveSelection: Bool = false) -> ApexDriver.State? {
-    guard let snapshot = snapshot(field,proveSelection:proveSelection), snapshot.focused else { return nil }
+  static func read(_ field: AXUIElement, proveSelection: Bool = false, binding: LiveFieldBinding? = nil) -> ApexDriver.State? {
+    guard let snapshot = snapshot(field,proveSelection:proveSelection,binding:binding), snapshot.focused else { return nil }
     return snapshot.state
   }
 
-  static func snapshot(_ field: AXUIElement, proveSelection: Bool = false) -> (state:ApexDriver.State,focused:Bool)? {
+  static func snapshot(_ field: AXUIElement, proveSelection: Bool = false, binding: LiveFieldBinding? = nil)
+    -> (state:ApexDriver.State,focused:Bool)? {
     var result: CFArray?
     var names = [kAXValueAttribute,kAXSelectedTextRangeAttribute,kAXFocusedAttribute]
     if proveSelection { names += [kAXSelectedTextAttribute,kAXSelectedTextRangesAttribute] }
+    if binding != nil { names += ["AXDOMIdentifier",kAXEnabledAttribute] }
     // This batched call bypasses attr(). Do not start another full AX
     // timeout when only a fraction of the focus transfer budget remains.
     let deadline = Thread.current.threadDictionary["axDeadline"] as? Double
@@ -72,8 +74,20 @@ enum LiveFocusedEdit {
     guard AXUIElementCopyMultipleAttributeValues(field,names as CFArray,[],&result) == .success,
       deadline.map({ ProcessInfo.processInfo.systemUptime < $0 }) ?? true,
       let items = result as? [AnyObject] else { return nil }
+    if let binding {
+      guard !proveSelection else { return nil }
+      return boundField(items,binding:binding).map { ($0,true) }
+    }
     if proveSelection { return boundSelection(items).map { ($0,true) } }
     return decode(items)
+  }
+
+  // All five attributes come from a single AX call. No identifier
+  // lookup may follow the comparison of the expected bytes and caret.
+  static func boundField(_ items: [AnyObject], binding: LiveFieldBinding) -> ApexDriver.State? {
+    guard items.count == 5, binding.matches(items[3] as? String),
+      CFGetTypeID(items[4]) == CFBooleanGetTypeID(), (items[4] as? Bool) == true else { return nil }
+    return focusedState(Array(items.prefix(3)))
   }
 
   /// A primary range alone is insufficient when an editor supports
@@ -181,6 +195,8 @@ struct LiveEditAttributes: Equatable {
   }
   let values: [Value]
   let actions: [String]
+  // Never included in the projected nodes or observation.
+  var identifier: String? = nil
 
   private static let keys = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXEnabledAttribute,
     kAXPositionAttribute, kAXSizeAttribute, kAXSelectedTextRangeAttribute, kAXPlaceholderValueAttribute]
@@ -194,7 +210,8 @@ struct LiveEditAttributes: Equatable {
     return Self(values:next,actions:actions)
   }
 
-  static func read(_ element: AXUIElement, remaining: inout Int) -> Self? {
+  static func read(_ element: AXUIElement, remaining: inout Int, identify: Bool = false) -> Self? {
+    let keys = identify ? Self.keys + ["AXDOMIdentifier"] : Self.keys
     var result: CFArray?
     guard AXUIElementCopyMultipleAttributeValues(element,keys as CFArray,[],&result) == .success,
       let items = result as? [AnyObject], items.count == keys.count else { return nil }
@@ -233,7 +250,18 @@ struct LiveEditAttributes: Equatable {
     }
     var names: CFArray?
     guard AXUIElementCopyActionNames(element,&names) == .success, let actions = names as? [String] else { return nil }
-    return Self(values:values,actions:actions)
+    var identifier: String?
+    if identify {
+      switch values.removeLast() {
+      case .absent: break
+      case .text(let units):
+        let decoded = String(decoding:units,as:UTF16.self)
+        guard decoded.utf16.elementsEqual(units) else { return nil }
+        identifier = decoded
+      default: return nil
+      }
+    }
+    return Self(values:values,actions:actions,identifier:identifier)
   }
 }
 
@@ -251,6 +279,7 @@ struct LiveEditScene<H> {
   let selection: NSRange
   let field: LiveNode<H>
   let document: [UInt8]?
+  let binding: LiveFieldBinding?
 
   /// Some native editors do not implement AXEnabled. An unreadable result,
   /// a disabled field, or only one writable property is insufficient.
@@ -260,7 +289,7 @@ struct LiveEditScene<H> {
 
   init?(window: H, id: CGWindowID, frame: CGRect, title: String, epoch: UInt64, tree: Tree,
     nodes: [LiveNode<H>], selection: NSRange, complete: Bool, writableWithoutEnabled: Bool = false,
-    document: [UInt8]? = nil, namedReplacement: Bool = false) {
+    document: [UInt8]? = nil, namedReplacement: Bool = false, binding: LiveFieldBinding? = nil) {
     let failures = tree.filter { $0.attributes.values.contains(.absent(AXError.failure.rawValue)) }
     if !failures.isEmpty || document != nil {
       guard document != nil, writableWithoutEnabled, failures.count == 1, failures.first?.role == "AXTextArea",
@@ -278,6 +307,12 @@ struct LiveEditScene<H> {
       let bounds = field.frame, !bounds.isEmpty, frame.contains(bounds),
       let value = field.value, LiveFocusedEdit.validSelection(selection,in:value)
     else { return nil }
+    if let binding {
+      guard field.focused, field.enabledRead == true, !namedReplacement, document == nil,
+        !field.label.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+        binding.state.permits(value:value,selection:selection) else { return nil }
+    }
+    self.binding = binding
     if !field.focused {
       // Only an explicit replacement may request focus. The original
       // responder must also have a stable identity in this exact window.
@@ -333,7 +368,7 @@ struct LiveEditScene<H> {
     if afterFocusing {
       guard !field.focused, other.field.focused, same(field.handle,other.field.handle) else { return false }
     }
-    guard id == other.id, same(window,other.window), frame == other.frame, title == other.title, document == other.document,
+    guard id == other.id, same(window,other.window), frame == other.frame, title == other.title, document == other.document, binding == other.binding,
       epoch == other.epoch, selection == other.selection,
       nodes.count == other.nodes.count else { return false }
     func exact(_ n: LiveNode<H>) -> LiveExact {

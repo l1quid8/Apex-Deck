@@ -1413,7 +1413,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let search_site = search_request.as_ref().and_then(|request| request.site.as_deref());
         let search_tail = search_request.as_ref().map(|request| request.tail.clone());
         let resume = goal.as_ref().filter(|_| native_request == Some(native_action::Kind::Resume)).cloned();
-        let Some(Goal { text: goal_text, handles, field, then, guarded: None }) = goal else {
+        let Some(Goal { text: goal_text, handles, field, then, field_state, guarded: None }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
         // The request read whole (review of 36583478): once it mentions a Return, Enter, sending or submitting, the
@@ -1492,10 +1492,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if replaces_selection && native_request != Some(native_action::Kind::Selection) {
             return run.end(gen, "steer", "selection_missing", "I couldn't confirm one selection to replace");
         }
-        let mut allow_image = vision && !replaces_selection && !submit_read && !needs_player;
+        if let Some(condition) = field_state {
+            if native_request != Some(native_action::Kind::Conditional(condition))
+                || field.is_none() || then.is_some() || submit_read || search_request.is_some() {
+                return run.end(gen, "steer", "field_unbound", "I couldn't check the field before editing");
+            }
+        }
+        let mut allow_image = vision && !replaces_selection && !submit_read && !needs_player && field_state.is_none();
         let observe_started = std::time::Instant::now();
         let mut observed = run.rpc.observe_for_action(view, allow_image, gen,
-            native_request.map(native_action::Kind::name), !submit_read).await;
+            native_request.map(native_action::Kind::name), !submit_read && field_state.is_none()).await;
         let observed_at = std::time::Instant::now();
         run.alive(gen)?;
         let timing = observed.as_mut().ok().and_then(|raw| take_visual_timing(raw, view, allow_image));
@@ -1513,6 +1519,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             "visual_timing":timing.filter(|_| observation.is_some() && draft.is_none()),
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
+        if field_state.is_some() && draft.is_none() {
+            return run.end(gen, "steer", "field_state_unknown", "I couldn't verify the focused field and its contents");
+        }
         if replaces_selection && draft.is_none() {
             return run.end(gen, "steer", "selection_missing", "Select text in a local document first");
         }
@@ -1620,6 +1629,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let no_return = goal_text.ends_with(" without pressing Return");
         let (direct_target, goal_text) = if let Some(name) = &field {
             let found = named_fields(&observation.elements, name);
+            if field_state.is_some() && !matches!(found.as_slice(), [one]
+                if super::session::FieldState::names(name,&one.label)
+                    && draft.as_ref().is_some_and(|d|d.field == one.element_ref)) {
+                return run.end(gen, "steer","field_unbound","I couldn't confirm which field to edit");
+            }
             let element = match found.as_slice() {
                 [] => return run.end(gen, "steer", "field_not_found", &missing_field_sentence(&observation.elements, name)),
                 [one] => *one,
@@ -1692,7 +1706,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "steer", "query_unverifiable",
                 "Use up to 120 characters with no spaces at either end so I can check the search");
         }
-        let mut proposal = if let Some(progress::Search::Submit { button, .. }) = &search {
+        let mut proposal = if field_state.is_some() {
+            // Neither the previous draft nor the typed literal goes to the planner.
+            Proposal { view, verb: Verb::ReplaceField { target:direct_target?.clone(), value:"v1".into() }, note:None }
+        } else if let Some(progress::Search::Submit { button, .. }) = &search {
             // The explicit query has been verified. The only permitted action is
             // a click on this fresh ref, subject to the same approval as any click.
             run.deps.activity.log("search_submit", json!({"step":step}));
@@ -2012,7 +2029,13 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let Some(literal) = literal else {
                     return run.end(gen, "steer", "bad_literal", "Put one line of text in double quotes and try again");
                 };
-                let ask = label(&observation, target).map_or("Type into this field?".into(), |l| format!("Type into “{l}”?"));
+                let ask = match (field_state,label(&observation,target)) {
+                    (Some(super::session::FieldState::Empty),Some(l)) => format!("Type into the empty “{l}” field?"),
+                    (Some(super::session::FieldState::Draft),Some(l)) => format!("Replace the draft in “{l}”?"),
+                    (Some(_),None) => return run.end(gen,"steer","field_unbound","I couldn't verify the field name"),
+                    (None,Some(l)) => format!("Type into “{l}”?"),
+                    (None,None) => "Type into this field?".into(),
+                };
                 ("Typing into the field".into(), ask, Some(literal.clone()))
             }
             Verb::TypeText { value, .. } => {
@@ -2316,7 +2339,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     progress::Search::Submit { tail, .. } => {
                         edited_search = None;
                         local_goal = Some(Goal { text: format!("Search was submitted. {tail}. Use only the new result ref."),
-                            handles: Default::default(), field: None, then: None, guarded: None });
+                            handles: Default::default(), field: None, then: None, field_state: None, guarded: None });
                     }
                 }
             }
@@ -3199,7 +3222,8 @@ async fn confirm_and_act(
 
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
     // An unsupported condition must not first launch an app or change pages.
-    let conditional = super::session::InventoryCount::requested(text)
+    let conditional = super::session::FieldState::requested(text)
+        || super::session::InventoryCount::requested(text)
         || super::session::DocumentMenu::unsupported(text);
     let navigation = if conditional { None } else { super::navigation::parse(text) };
     // A literal file and its destination cannot be looked up as one
