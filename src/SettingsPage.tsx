@@ -2,6 +2,7 @@
 import { artifactAutoOpen, setArtifactAutoOpen } from "./artifacts";
 import { AppearanceStudio } from "./AppearanceStudio";
 import { ReplySuggestionsSetting } from "./ReplySuggestionsSetting";
+import { TelemetryLayerSetting } from "./TelemetryLayerSetting";
 import { CodeModeControl } from "./CodeModeControl";
 import { AgentCopiesControl, COPIES_HINT } from "./AgentCopiesControl";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
@@ -534,6 +535,9 @@ function General({ settings, onChange, backend: _backend, updates: _updates, onR
       </Row>
       <div className="settings-row" id="reply-suggestions" tabIndex={-1}>
         <ReplySuggestionsSetting backend={_backend} />
+      </div>
+      <div className="settings-row" id="telemetry-layer" tabIndex={-1}>
+        <TelemetryLayerSetting backend={_backend} />
       </div>
       <Row id="run-buttons" label="Run buttons on code blocks" note="Shell blocks in an agent's reply get a Run button. Clicking it runs the block in the thread's folder on the thread's host.">
         <input type="checkbox" aria-label="Run buttons on code blocks" checked={settings.codeRunButtons} onChange={e=>onChange({ ...settings, codeRunButtons: e.target.checked })} />

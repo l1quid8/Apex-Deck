@@ -174,6 +174,7 @@ import type { ProjectMonitor } from "../apexAgentModel";
 import { folderCopyText } from "../threadCopy";
 import { ReplyDecisionCard, useReplyOffer } from "../ReplyDecisionCard";
 import { ReplySuggestionsSetting } from "../ReplySuggestionsSetting";
+import { TelemetryLayerSetting } from "../TelemetryLayerSetting";
 import { decisionPlace, visibleReply } from "../replyDecision";
 import { PhoneThreadGit } from "./PhoneThreadGit";
 import { WorktreesPane, copyNeedsYou, useWorktrees } from "./WorktreesPane";
@@ -3929,6 +3930,13 @@ export function PhoneApp() {
                 return link.status === "online" && host?.supports("reply_suggestions_v1") &&
                   <div className="ph-srow ph-preference ph-suggestion-setting" key={link.id}>
                     <ReplySuggestionsSetting backend={host.backend} hostName={link.name} />
+                  </div>;
+              })}
+              {links.map(link => {
+                const host = phoneHost(link.id);
+                return link.status === "online" && host?.supports("telemetry_layer_v1") &&
+                  <div className="ph-srow ph-preference ph-suggestion-setting ph-telemetry-setting" key={`telemetry-${link.id}`}>
+                    <TelemetryLayerSetting backend={host.backend} hostName={link.name} />
                   </div>;
               })}
               <LockRow />
