@@ -1652,8 +1652,37 @@ mod live {
     }
 
     #[tokio::test]
+    async fn a_browser_or_finder_follow_up_never_opens_a_namesake_instead() {
+        for request in ["Open Safari and search for jazz", "Open Google Chrome and click “Badge required”",
+            "Open Finder and select notes.txt"] {
+            let reply = launch_reply(json!({"app":"Safari","bundle_id":"com.brave.Browser"}), "com.brave.Browser");
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/resolve_app"),1,"{request}");
+            for op in ["driver/navigate","driver/cue","driver/observe","driver/act"] {
+                assert_eq!(r.count(op),0,"{request} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0);
+        }
+    }
+
+    #[tokio::test]
     async fn handoff_requires_an_independent_action_even_when_the_app_can_be_opened() {
         for request in [
+            "Go to example.org in Safari and search for jazz on youtube.com",
+            "Go to example.org in Safari and search for “jazz” on news.example.org",
+            "Open Safari and search for jazz on youtube.com",
+            "Open Safari and click the blue adapter a green badge required",
+            "Open Safari and click Save required",
+            "Open Safari and click Badge required",
+            "Open Safari and click “Save required”",
+            "Open Safari and select report.txt",
+            "Open Safari and open the file “Plan.txt” in TextEdit",
+            "Go to example.org in Safari and select report.txt",
+            "Open TextEdit and switch to the tab titled “Notes”",
+            "Open TextEdit and open a new tab",
             "Open Safari, the Blue folder must be visible",
             "Go to example.org in Safari, a green icon must be visible",
             "Open Safari, a green badge required",

@@ -2709,9 +2709,13 @@ const PAGE_WAIT: Duration = if cfg!(test) { Duration::from_millis(800) } else { 
 /// somewhere else (twitter.com to x.com) stops the goal. A browser that doesn't report loading is taken at
 /// its address.
 fn page_shows(page: &Value, domain: &str) -> bool {
-    let Some(host) = page["host"].as_str().map(str::to_ascii_lowercase) else { return false };
+    page["host"].as_str().is_some_and(|host| same_site(host,domain))
+        && page["loaded"].as_bool() != Some(false)
+}
+
+fn same_site(host: &str, domain: &str) -> bool {
     let site = |name: &str| name.strip_prefix("www.").filter(|rest| rest.contains('.')).unwrap_or(name).to_string();
-    site(&host) == site(&domain.to_ascii_lowercase()) && page["loaded"].as_bool() != Some(false)
+    site(&host.to_ascii_lowercase()) == site(&domain.to_ascii_lowercase())
 }
 
 fn page_revision(page: &Value) -> Option<u32> {
@@ -2784,7 +2788,7 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
         Err(RpcError::Refused(c)) if c == "app_ambiguous" => {
             return run.end(gen, "warn", "launch_ambiguous", "More than one app has that name. Say its full name");
         }
-        Err(RpcError::Refused(c)) if c == "app_not_found" => {
+        Err(RpcError::Refused(c)) if c == "app_not_found" && plan.expected_bundle.is_none() => {
             // Not an installed app: the whole request is an ordinary goal in the current app.
             run.core.lock().unwrap().goal = plan.full;
             return drive(run, gen, cancel).await;
@@ -2792,6 +2796,9 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
         // Any other refusal stops: a request meant for another app never runs in this one.
         Err(_) => return run.end(gen, "warn", "launch_unverified", "I couldn't look up that app"),
     };
+    if plan.expected_bundle.is_some_and(|expected| !bundle.eq_ignore_ascii_case(expected)) {
+        return run.end(gen, "steer", "launch_target_mismatch", "I couldn't verify the requested application");
+    }
     if plan.destination_only {
         return run.end(gen, "steer", "destination_unclear", "That name also matches an app. Choose the draft destination first");
     }
@@ -3268,21 +3275,30 @@ async fn confirm_and_act(
 /// A handoff changes the user's foreground app or page. Validate an
 /// independent follow-up before that first effect and carry the exact
 /// parsed goal forward. The destination still has to prove each action.
-fn handoff_goal(tail: &str, browser: bool) -> Option<Goal> {
+fn handoff_goal(tail: &str, bundle: Option<&str>, domain: Option<&str>) -> Option<Goal> {
     if Goal::qualified_handoff(tail) { return None; }
+    let browser = bundle.is_some_and(super::navigation::browser_bundle);
     let goal = Goal::parse(tail)?;
     if goal.guarded.is_some() || goal.field_state.is_some() || goal.then.is_some() {
         return None;
     }
     // A current-surface condition cannot move to the destination.
     if let Some(search) = progress::search_request(&goal).ok()? {
-        return search.source.is_none().then_some(goal);
+        if search.source.is_some() || (!search.tail.is_empty() && !browser) { return None; }
+        if let Some(site) = search.site.as_deref() {
+            if !browser || !same_site(site,domain?) { return None; }
+        }
+        return Some(goal);
     }
     if let Some(op) = direct::parse(&goal).ok()? {
-        return matches!(op, direct::Operation::Focus(_,None)
-            | direct::Operation::Tab(_,None) | direct::Operation::OpenLink(_,None)
-            | direct::Operation::Item(_,_,None) | direct::Operation::OpenDocument { .. })
-            .then_some(goal);
+        let supported = match op {
+            direct::Operation::Tab(_,None) | direct::Operation::OpenLink(_,None) => browser,
+            direct::Operation::Item(_,_,None) | direct::Operation::OpenDocument { .. } =>
+                bundle == Some("com.apple.finder"),
+            direct::Operation::Focus(_,None) => bundle.is_none(),
+            _ => false,
+        };
+        return supported.then_some(goal);
     }
     if goal.field.is_none() && !matches!(read_request(&goal.text,&goal.handles),Request::Free) {
         return None;
@@ -3291,7 +3307,19 @@ fn handoff_goal(tail: &str, browser: bool) -> Option<Goal> {
     if goal.field.is_some() { return None; }
     match admission::Intent::read(&goal.text,&goal.handles,browser) {
         admission::Intent::Ordered(_) => Some(goal),
-        admission::Intent::Actions(steps) if steps.len() == 1 => Some(goal),
+        admission::Intent::Actions(steps) if steps.len() == 1 => {
+            // A launch needs a closed label boundary before a visible
+            // destination exists. Longer phrases can be quoted verbatim.
+            if matches!(steps[0],admission::Action::Activate { .. }) && goal.handles.is_empty() {
+                let lower = goal.text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+                let words: Vec<_> = lower.split_whitespace().collect();
+                let (_, name) = words.strip_prefix(&["please"]).unwrap_or(&words).split_first()?;
+                let name = name.strip_prefix(&["on"]).unwrap_or(name);
+                let name = name.strip_suffix(&["button"]).unwrap_or(name);
+                if !matches!(name, [_] | ["the",_] | ["the",_,_]) { return None; }
+            }
+            Some(goal)
+        },
         _ => None,
     }
 }
@@ -3314,7 +3342,7 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     let navigation = navigation.and_then(|result| {
         let Ok(mut nav) = result else { return Some(Err(())) };
         let rest = match nav.rest.take() {
-            Some(tail) => Some(handoff_goal(&tail,true)?),
+            Some(tail) => Some(handoff_goal(&tail,super::navigation::bundle_id(nav.browser),nav.url.domain())?),
             None => None,
         };
         Some(Ok(super::session::PagePlan { nav, rest }))
@@ -3323,11 +3351,13 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
         let full = Goal::parse(text);
         let destination_only = l.rest.as_deref().zip(full.as_ref())
             .is_some_and(|(tail,goal)| progress::destination_only(goal,&l.app,tail));
+        let expected_bundle = super::navigation::named_browser_bundle(&l.app)
+            .or_else(|| (l.app == "finder").then_some("com.apple.finder"));
         let rest = match l.rest {
-            Some(tail) if !destination_only => Some(handoff_goal(&tail,super::navigation::browser_name(&l.app))?),
+            Some(tail) if !destination_only => Some(handoff_goal(&tail,expected_bundle,None)?),
             _ => None,
         };
-        Some(super::session::LaunchPlan { app:l.app, destination_only, rest, full })
+        Some(super::session::LaunchPlan { app:l.app, destination_only, expected_bundle, rest, full })
     });
     let mut core = core.lock().unwrap();
     core.goal = goal;
@@ -3351,21 +3381,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn follow_up_requires_a_compatible_application_and_named_site() {
+        let browser = Some("com.apple.Safari");
+        let tail = "search for “violin” on example.org";
+        assert!(handoff_goal(tail,browser,Some("www.example.org")).is_some());
+        assert!(handoff_goal(tail,browser,None).is_none());
+        assert!(handoff_goal(tail,browser,Some("news.example.org")).is_none());
+        assert!(handoff_goal("select notes.txt",Some("com.apple.finder"),None).is_some());
+        assert!(handoff_goal("select notes.txt",browser,None).is_none());
+        assert!(handoff_goal("click “the blue adapter a green badge required”",browser,None).is_some());
+    }
+
+    #[test]
     fn handoff_keeps_the_full_parsed_action_and_quoted_data() {
         for tail in ["type hello", "click the blue adapter", "search for jazz",
             "press Escape", "type “Hello” in the Note box", "open a new tab",
             "search for lofi beats and play the first video"] {
-            assert!(handoff_goal(tail,true).is_some(),"{tail}");
+            assert!(handoff_goal(tail,Some("com.apple.Safari"),None).is_some(),"{tail}");
         }
         for verb in ["click","type","search for"] {
             let literal = "if needed, the green icon must be visible";
             let tail = format!("{verb} “{literal}”");
-            let goal = handoff_goal(&tail,true).expect(&tail);
+            let goal = handoff_goal(&tail,Some("com.apple.Safari"),None).expect(&tail);
             assert_eq!(goal.handles["v1"],literal);
         }
         for tail in ["open a new tab","the Play button is visible","wait for approval",
             "if a green icon appears","click Save if available", "type “hi” and press Enter"] {
-            assert!(handoff_goal(tail,false).is_none(),"{tail}");
+            assert!(handoff_goal(tail,None,None).is_none(),"{tail}");
         }
     }
 

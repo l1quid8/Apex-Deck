@@ -89,6 +89,8 @@ pub(super) struct LaunchPlan {
     /// A named conversation can use a negative lookup to disambiguate
     /// its name. A positive lookup never grants permission to launch.
     pub destination_only: bool,
+    /// A known browser or file-list destination cannot be substituted by a namesake.
+    pub expected_bundle: Option<&'static str>,
     pub rest: Option<Goal>,
     pub full: Option<Goal>,
 }
