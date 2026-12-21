@@ -1498,7 +1498,8 @@ final class LiveSessionTests: XCTestCase {
 
   func testNamedAppendNeedsItsOwnWindowProofAndApproval() {
     for mode in ["already","behind","unbound","declined","stale","uncertain","noStream","takeover","recovered",
-      "wrongName","generation","noSecondApproval","closed","rebound","replay"] {
+      "wrongName","generation","noSecondApproval","closed","rebound","replay",
+      "counted","droppedCount","changedCount","addedCount"] {
       setUp()
       call("driver/fence",["open":false,"planning_generation":1,"intent_revision":1])
       call("driver/target")
@@ -1506,9 +1507,12 @@ final class LiveSessionTests: XCTestCase {
       backend.documentFront = mode == "already"
       backend.focusStream = mode != "noStream"
       if mode == "recovered" { backend.promotedContinuity = 1 }
-      let focus = ["kind":"focus","name":"Plans.txt"]
-      let append = ["kind":"append","name":mode == "wrongName" ? "Different.txt":"Plans.txt","text":"OK"]
-      func read(_ op:[String:String],_ view:Int,_ from:Int? = nil) -> [String:Any] {
+      var focus: [String:Any] = ["kind":"focus","name":"Plans.txt"]
+      var append: [String:Any] = ["kind":"append","name":mode == "wrongName" ? "Different.txt":"Plans.txt","text":"OK"]
+      if ["counted","droppedCount","changedCount"].contains(mode) { focus["window_count"] = 2 }
+      if ["counted","addedCount"].contains(mode) { append["window_count"] = 2 }
+      if mode == "changedCount" { append["window_count"] = 3 }
+      func read(_ op:[String:Any],_ view:Int,_ from:Int? = nil) -> [String:Any] {
         var p: [String:Any] = ["native_action":"document","document":op,"view":view,"detail":"ax",
           "planning_generation":mode == "generation" && view >= 3 ? 2:1]
         if let from { p["native_from"] = from }
@@ -1519,7 +1523,10 @@ final class LiveSessionTests: XCTestCase {
         continue
       }
       let first = read(focus,1)
-      XCTAssertEqual(Set(first.keys),["native_kind","native_ref","view","focused"],mode)
+      var expected: Set<String> = ["native_kind","native_ref","view","focused"]
+      if focus["window_count"] != nil { expected.insert("confirmed_count") }
+      XCTAssertEqual(Set(first.keys),expected,mode)
+      XCTAssertEqual(first["confirmed_count"] as? Int,focus["window_count"] as? Int)
       XCTAssertEqual(first["focused"] as? Bool,mode=="already")
       if mode != "already" {
         XCTAssertEqual(read(focus,2,1)["focused"] as? Bool,false)
@@ -1539,12 +1546,15 @@ final class LiveSessionTests: XCTestCase {
       if mode == "stale" { backend.captureContinuity = 12 }
       if mode == "takeover" { live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:300,y:300))) }
       let draft = read(append,3)
-      guard ["already","behind","noSecondApproval","replay"].contains(mode) else {
+      guard ["already","behind","noSecondApproval","replay","counted"].contains(mode) else {
         XCTAssertTrue(draft.isEmpty,mode)
         continue
       }
       XCTAssertEqual(draft["native_ref"] as? String,"e2",mode)
-      XCTAssertEqual(read(append,4,3)["native_ref"] as? String,"e2",mode)
+      XCTAssertEqual(draft["confirmed_count"] as? Int,append["window_count"] as? Int)
+      let refreshed = read(append,4,3)
+      XCTAssertEqual(refreshed["native_ref"] as? String,"e2",mode)
+      XCTAssertEqual(refreshed["confirmed_count"] as? Int,append["window_count"] as? Int)
       call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
       if mode != "noSecondApproval" { approve(action2) }
       _ = act(["view":4,"verb":"document","operation":append],view:4,id:action2)
@@ -1601,7 +1611,14 @@ final class LiveSessionTests: XCTestCase {
     checkDocumentAct(link,other:["title":"Other","disposition":"new_active"],kind:"tab")
   }
 
-  private func checkDocumentAct(_ op: [String:String], other: [String:String], kind: String = "document") {
+  func testInventoryCountBindsTabDraftAndApproval() {
+    let tab: [String:Any] = ["title":"City","tab_count":3]
+    checkDocumentAct(tab,other:["title":"City","tab_count":4],kind:"tab")
+    checkDocumentAct(tab,other:["title":"City"],kind:"tab")
+    checkDocumentAct(["title":"City"],other:tab,kind:"tab")
+  }
+
+  private func checkDocumentAct(_ op: [String:Any], other: [String:Any], kind: String = "document") {
     for mode in ["ok","noField","changed","injected","other","noApproval","arm","stale","takeover","replay",
       "autopilot","revoked","wrongIntent","click","cross"] {
       setUp()
@@ -1613,13 +1630,17 @@ final class LiveSessionTests: XCTestCase {
       let draft = result(call("driver/observe",read))
       if mode == "noField" { XCTAssertTrue(draft.isEmpty); continue }
       guard draft["native_ref"] as? String == "e2" else { XCTFail("No draft"); return }
-      XCTAssertEqual(Set(draft.keys),Set(["view","native_ref","native_kind"]))
+      var keys: Set<String> = ["view","native_ref","native_kind"]
+      if op["tab_count"] != nil { keys.insert("confirmed_count") }
+      XCTAssertEqual(Set(draft.keys),keys)
+      XCTAssertEqual(draft["confirmed_count"] as? Int,op["tab_count"] as? Int)
       read["native_from"] = 1
       read["view"] = 2
       if mode == "changed" { read[kind] = other }
       let fresh = result(call("driver/observe",read))
       if mode == "changed" { XCTAssertTrue(fresh.isEmpty); continue }
       XCTAssertEqual(fresh["view"] as? UInt64,2)
+      XCTAssertEqual(fresh["confirmed_count"] as? Int,op["tab_count"] as? Int)
       let automatic = mode == "autopilot" || mode == "revoked"
       call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1,"autopilot":automatic])
       if mode == "revoked" {

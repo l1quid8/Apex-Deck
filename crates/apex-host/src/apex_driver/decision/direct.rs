@@ -3,7 +3,7 @@
 //! A model cannot propose this operation or choose any of its arguments.
 
 use super::{confirm_and_act, Dispatch, Goal, Level, ReceiptStatus, Run};
-use super::super::session::GuardedEdit;
+use super::super::session::{GuardedEdit, InventoryCount as Count};
 use apex_core::computer_live::is_element_ref;
 use serde_json::{json, Value};
 mod item;
@@ -16,21 +16,28 @@ pub(super) fn names_document(name: &str) -> bool {
 pub(super) enum Operation<'a> {
     Guarded(&'a GuardedEdit),
     NewLine(&'a str),
-    Focus(&'a str),
-    Append { name: &'a str, text: &'a str },
+    Focus(&'a str, Option<u8>),
+    Append { name: &'a str, text: &'a str, windows: Option<u8> },
     Replace(&'a str, &'a str),
     Select(&'a str, u32),
     Undo,
     Save,
-    Tab(&'a str),
+    Tab(&'a str, Option<u8>),
     OpenLink(&'a str),
     Item(ItemAction, &'a str),
     OpenDocument { name: &'a str, application: &'a str },
 }
 
 impl Operation<'_> {
-    fn wire(&self) -> Value {
+    fn count(&self) -> Option<u8> {
         match self {
+            Self::Focus(_,n) | Self::Append { windows:n, .. } | Self::Tab(_,n) => *n,
+            _ => None,
+        }
+    }
+
+    fn wire(&self) -> Value {
+        let mut op = match self {
             Self::Guarded(GuardedEdit::LineAfter { expected, text }) =>
                 json!({"kind":"line_after","expected":expected,"text":text}),
             Self::Guarded(GuardedEdit::InsertAfter { expected, text }) =>
@@ -40,18 +47,23 @@ impl Operation<'_> {
             Self::Guarded(GuardedEdit::ReplaceSelection { unit, text }) =>
                 json!({"kind":"replace_selection","unit":unit.name(),"text":text}),
             Self::NewLine(text) => json!({"kind":"new_line","text":text}),
-            Self::Focus(name) => json!({"kind":"focus","name":name}),
-            Self::Append { name, text } => json!({"kind":"append","name":name,"text":text}),
+            Self::Focus(name,_) => json!({"kind":"focus","name":name}),
+            Self::Append { name, text, .. } => json!({"kind":"append","name":name,"text":text}),
             Self::Replace(find, text) => json!({"kind":"replace","find":find,"text":text}),
             Self::Select(find, n) => json!({"kind":"select","find":find,"ordinal":n}),
             Self::Undo => json!({"kind":"undo"}),
             Self::Save => json!({"kind":"save"}),
-            Self::Tab(title) => json!({"title":title}),
+            Self::Tab(title,_) => json!({"title":title}),
             Self::OpenLink(title) => json!({"title":title,"disposition":"new_active"}),
             Self::Item(action,name) => json!({"action":action.wire(),"name":name}),
             Self::OpenDocument { name, application } =>
                 json!({"action":"open_document","name":name,"application":application}),
+        };
+        if let Some(n) = self.count() {
+            let key = if matches!(self, Self::Tab(..)) { "tab_count" } else { "window_count" };
+            op[key] = json!(n);
         }
+        op
     }
 
     fn question(&self) -> String {
@@ -65,13 +77,18 @@ impl Operation<'_> {
             Self::Guarded(GuardedEdit::ReplaceSelection { unit, text }) =>
                 format!("Replace the selected {} with “{text}”?", unit.name()),
             Self::NewLine(text) => format!("Add “{text}” on a new line at the end of this document?"),
-            Self::Focus(name) => format!("Bring the open document “{name}” to the front?"),
-            Self::Append { name, text } => format!("Append “{text}” to the end of “{name}”?"),
+            Self::Focus(name,None) => format!("Bring the open document “{name}” to the front?"),
+            Self::Focus(name,Some(n)) =>
+                format!("Bring “{name}” forward if this app has exactly {n} document windows?"),
+            Self::Append { name, text, windows:None } => format!("Append “{text}” to the end of “{name}”?"),
+            Self::Append { name, text, windows:Some(n) } =>
+                format!("Append “{text}” to “{name}” if this app still has {n} document windows?"),
             Self::Replace(find, text) => format!("Replace “{find}” with “{text}” in this document?"),
             Self::Select(find, n) => format!("Select occurrence {n} of “{find}” in this document?"),
             Self::Undo => "Ask the focused document to undo its last typing edit?".into(),
             Self::Save => "Save the focused document at its current location?".into(),
-            Self::Tab(title) => format!("Switch to the existing tab “{title}”?"),
+            Self::Tab(title,None) => format!("Switch to the existing tab “{title}”?"),
+            Self::Tab(title,Some(n)) => format!("Switch to “{title}” if this window has exactly {n} tabs?"),
             Self::OpenLink(title) => format!("Open “{title}” in a new tab and switch to it?"),
             Self::Item(ItemAction::Select,name) => format!("Select “{name}” in the current folder?"),
             Self::Item(ItemAction::OpenFolder,name) => format!("Open the folder “{name}” in Finder?"),
@@ -128,9 +145,11 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         return Ok(Some(Operation::Guarded(edit)));
     }
     let lower = goal.text.trim().to_ascii_lowercase();
-    let words: Vec<_> = lower.strip_suffix('.').unwrap_or(&lower).split_whitespace().collect();
+    let (count, action) = Count::split(lower.strip_suffix('.').unwrap_or(&lower))?;
+    let words: Vec<_> = action.split_whitespace().collect();
+    if count.is_some() && (goal.field.is_some() || goal.then.is_some()) { return Err(()); }
     let link = link_disposition(&words)?;
-    if !link {
+    if count.is_none() && !link {
         if let Some(item) = item::parse(goal,&words)? { return Ok(Some(item)); }
     }
     if goal.field.is_some() || goal.then.is_some() { return if link { Err(()) } else { Ok(None) }; }
@@ -141,6 +160,7 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         }).ok_or(())
     };
     if link {
+        if count.is_some() { return Err(()); }
         let title = literal("v1")?;
         if title != title.trim() || goal.handles.len() != 1 || title.contains('…') || title.ends_with("...") {
             return Err(());
@@ -169,12 +189,12 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
                 || !name.chars().all(|c| c.is_alphanumeric() || " ._-()".contains(c)) {
                 return Err(());
             }
-            Operation::Append { name, text: literal("v1")? }
+            Operation::Append { name, text: literal("v1")?, windows:None }
         }
         ["append", ..] if words.contains(&"to") => return Err(()),
         ["add" | "append" | "insert", ..] if words.contains(&"end") => return Err(()),
         ["switch" | "go", "to", "the", "tab", "titled" | "named", "v1"]
-            if goal.handles.len() == 1 => Operation::Tab(literal("v1")?),
+            if goal.handles.len() == 1 => Operation::Tab(literal("v1")?,None),
         ["switch" | "go", "to", "the", "tab", "titled" | "named", ..] => return Err(()),
         ["undo"] | ["undo", "the", "last", "edit" | "change"]
             if goal.handles.is_empty() => Operation::Undo,
@@ -199,7 +219,15 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         ["replace", "v1", ..] => return Err(()),
         ["find" | "select", ..] if words.contains(&"occurrence") || words.contains(&"occurrences") => return Err(()),
         ["add" | "append" | "insert", ..] if words.windows(2).any(|w| w == ["new","line"]) => return Err(()),
+        _ if count.is_some() => return Err(()),
         _ => return Ok(None),
+    };
+    let op = match (count,op) {
+        (None,op) => op,
+        (Some(Count::Windows(n)), Operation::Append {name,text,..}) =>
+            Operation::Append {name,text,windows:Some(n)},
+        (Some(Count::Tabs(n)), Operation::Tab(title,_)) => Operation::Tab(title,Some(n)),
+        _ => return Err(()),
     };
     Ok(Some(op))
 }
@@ -218,8 +246,10 @@ impl Ready {
     }
 }
 
-fn reference<'a>(value: &'a Value, view: u64, kind: &str, locating: bool) -> Option<(&'a str,bool)> {
-    if value.as_object()?.len() != 3 + usize::from(locating) || value["view"].as_u64()? != view || value["native_kind"] != kind {
+fn reference<'a>(value: &'a Value, view: u64, kind: &str, locating: bool, count: Option<u8>) -> Option<(&'a str,bool)> {
+    if value.as_object()?.len() != 3 + usize::from(locating) + usize::from(count.is_some())
+        || value["view"].as_u64()? != view || value["native_kind"] != kind
+        || count.is_some_and(|n| value["confirmed_count"].as_u64() != Some(n.into())) {
         return None;
     }
     let focused = locating && value["focused"].as_bool()?;
@@ -296,10 +326,10 @@ pub(super) async fn expose(run: &Run, gen: u64, rev: u64, level: Level,
 }
 
 pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>) -> Option<()> {
-    if let Operation::Append { name, .. } = &op {
+    if let Operation::Append { name, windows, .. } = &op {
         // Only a verified handoff or an exact already-focused destination
         // may proceed. The append always starts a new observation pair.
-        perform(run,gen,rev,level,Operation::Focus(name)).await?;
+        perform(run,gen,rev,level,Operation::Focus(name,*windows)).await?;
     }
     perform(run,gen,rev,level,op).await
 }
@@ -310,7 +340,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         return run.end(gen,"warn","needs_supervised","This action needs supervised mode");
     }
     let opening = matches!(op, Operation::OpenLink(_));
-    let tab = opening || matches!(op, Operation::Tab(_));
+    let tab = opening || matches!(op, Operation::Tab(..));
     let item = matches!(op, Operation::Item(..) | Operation::OpenDocument { .. });
     let kind = if item { "item" } else if tab { "tab" } else { "document" };
     if item && run.core.lock().unwrap().target_bundle.as_deref() != Some("com.apple.finder") {
@@ -328,12 +358,12 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     };
     let operation = op.wire();
     let menu = matches!(op, Operation::Undo | Operation::Save);
-    let locating = matches!(op, Operation::Focus(_));
+    let locating = matches!(op, Operation::Focus(..));
     let initial = next()?;
     let frame = run.rpc.frame();
     let draft = run.rpc.observe_direct(initial,gen,kind,&operation,None).await.ok();
     run.alive(gen)?;
-    let field = draft.as_ref().and_then(|v| reference(v,initial,kind,locating));
+    let field = draft.as_ref().and_then(|v| reference(v,initial,kind,locating,op.count()));
     run.deps.activity.log("observe",json!({"view":initial,"parsed":field.is_some()}));
     if field.is_some_and(|(_,focused)| focused) { return Some(()); }
     if field.is_none() {
@@ -358,7 +388,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     let fresh = run.rpc.observe_direct(view,gen,kind,&operation,Some(initial)).await.ok();
     run.alive(gen)?;
     let current = run.rpc.frame();
-    let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view,kind,locating)) == field;
+    let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view,kind,locating,op.count())) == field;
     run.deps.activity.log("native_refresh",json!({"view":view,"matched":matched,"repainted":frame.1!=current.1}));
     if !matched {
         if item { return run.end(gen,"steer","item_changed","The file list changed, so I stopped"); }
@@ -371,7 +401,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     let bound = Ready { view, operation, kind };
     let selecting = matches!(op,Operation::Select(..));
     let doing = match op {
-        Operation::Focus(_) => "Bringing the document forward",
+        Operation::Focus(..) => "Bringing the document forward",
         Operation::Select(..) => "Selecting text",
         Operation::Append { .. } => "Appending text",
         Operation::Undo => "Requesting Undo",
@@ -463,6 +493,40 @@ mod tests {
                      "Open “left” in a new tab and close it", "Open “left” in a new tab and switch to it if available",
                      "Open “left” in a new background tab", "Open “…” in a new active tab",
                      "Open v1 in a new tab and switch to it", "Open “  left” in a new active tab"] {
+            assert!(Goal::parse(text).is_none_or(|g|parse(&g).is_err()),"{text}");
+        }
+    }
+
+    #[test]
+    fn inventory_count_binds_only_to_the_complete_named_operation() {
+        for (text,op) in [
+            ("With 2 windows, append “x” to “Board Notes.md”.",json!({"kind":"append","name":"Board Notes.md","text":"x","window_count":2})),
+            ("With four tabs open, go to the tab named “City”.",json!({"title":"City","tab_count":4})),
+            ("With 64 tabs, switch to the tab titled “Three windows”.",json!({"title":"Three windows","tab_count":64})),
+            ("Append “With three tabs, go back” to Journal.txt.",json!({"kind":"append","name":"Journal.txt","text":"With three tabs, go back"})),
+            ("Go to the tab named “Two windows”.",json!({"title":"Two windows"})),
+        ] {
+            let g = Goal::parse(text).unwrap();
+            assert_eq!(parse(&g).unwrap().unwrap().wire(),op,"{text}");
+        }
+        for text in [
+            "With two windows, switch to the tab titled “News”.",
+            "With 2 tabs, append “blue” to “Color.txt”.",
+            "With 02 tabs, switch to the tab titled “A”.",
+            "With three or more tabs, switch to the tab titled “A”.",
+            "With 65 tabs, switch to the tab titled “A”.",
+            "With 13 windows, append “x” to File.txt.",
+            "With 1.5 windows, append “x” to File.txt.",
+            "With 2 windows, if ready, append “x” to File.txt.",
+            "With two windows open, append “x” to File.txt, then go back.",
+            "With 2 tabs, switch to the tab titled “A” if possible.",
+            "Switch to the tab titled “A” if three tabs are open.",
+            "With two tabs open: switch to the tab titled “A”.",
+            "With two windows open — append “x” to File.txt.",
+            "With 2 windows and 3 tabs, switch to the tab titled “A”.",
+            "With 3 tabs, click “A”.",
+            "With 2 windows, save this document.",
+        ] {
             assert!(Goal::parse(text).is_none_or(|g|parse(&g).is_err()),"{text}");
         }
     }

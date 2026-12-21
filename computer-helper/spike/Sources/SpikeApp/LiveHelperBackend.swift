@@ -3713,7 +3713,8 @@ extension LiveHelperBackend {
     }
     do {
       try gate()
-      guard let current = documentProof(name,front:t), approved.matches(current,raised:false)
+      guard let current = documentProof(name,front:t), approved.matches(current,raised:false),
+        approved.stillPresent()
       else { throw Refusal("target_changed") }
       try attempt.set(gate:gate) {
         AXUIElementPerformAction(destination.window,kAXRaiseAction as CFString)
@@ -3845,7 +3846,11 @@ extension LiveHelperBackend {
       }
       guard let live = LiveFocusedEdit.read(field,proveSelection:operation.requiresSingleRange),
         live.matches(text,range) else { throw Refusal("field_changed") }
-      try gate()
+      if let destination, destination.name.windowCount != nil {
+        try LiveDocumentWindow.confirmEditor(value:text,range:range,gate:gate,members:destination.stillPresent) {
+          self.ax.withDeadline(0.08,{ LiveFocusedEdit.read(field,proveSelection:true) })
+        }
+      } else { try gate() }
     }
     func set(_ key: String, _ object: CFTypeRef) throws {
       try attempt.set(gate:gate) { AXUIElementSetAttributeValue(field,key as CFString,object) }

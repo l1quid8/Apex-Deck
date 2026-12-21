@@ -8,6 +8,17 @@ import SpikeCore
 enum LiveDocumentWindow {
   enum Position { case source, destination, other }
 
+  /// Reject a late responder change while confirming a named edit. The
+  /// caller still owns the final delivery gate and the single write.
+  static func confirmEditor(value: String, range: NSRange, gate: () throws -> Void,
+    members: () -> Bool, focused: () -> ApexDriver.State?) throws {
+    try gate()
+    guard members() else { throw Refusal("target_changed") }
+    try gate()
+    guard focused()?.matches(value,range) == true else { throw Refusal("field_changed") }
+    try gate()
+  }
+
   /// Avoid extending a transfer by a full per-attribute timeout on each
   /// read. No missing or late responder can stand in for the requested one.
   static func focused(_ root: AXUIElement, _ key: String, until deadline: Double) -> AXUIElement? {
@@ -64,7 +75,8 @@ enum LiveDocumentWindow {
   }
 
   static func unique(_ name: LiveDocumentName, files: [URL?], count: Int) -> Int? {
-    guard (1...12).contains(count), count == files.count else { return nil }
+    guard (1...12).contains(count), count == files.count,
+      name.windowCount == nil || name.windowCount == count else { return nil }
     let requested = String(decoding:name.units,as:UTF16.self)
     var result: Int?
     for (index,item) in files.enumerated() {
@@ -163,6 +175,13 @@ enum LiveDocumentWindow {
     let epoch: UInt64
     let responder: AXUIElement
     let source: CGWindowID
+
+    func stillPresent() -> Bool {
+      guard let expected = name.windowCount else { return true }
+      let root = AXUIElementCreateApplication(destination.app.processIdentifier)
+      return LiveInventoryCount.recheck(expected,owner:root,attribute:kAXWindowsAttribute,
+        original:inventory.entries.map(\.window),ordered:false)
+    }
 
     func matches(_ other: Proof, raised: Bool) -> Bool {
       name == other.name && inventory.matches(other.inventory) &&

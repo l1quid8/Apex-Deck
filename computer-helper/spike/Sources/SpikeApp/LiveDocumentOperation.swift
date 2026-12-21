@@ -7,7 +7,12 @@ import SpikeCore
 /// No path, resolver, or implicit extension crosses the wire.
 struct LiveDocumentName: Equatable {
   let units: [UInt16]
-  init?(_ raw: Any?) {
+  let windowCount: Int?
+  init?(_ raw: Any?, windowCount: Any? = nil) {
+    if let windowCount {
+      guard let n = LiveInventoryCount.read(windowCount,maximum:12) else { return nil }
+      self.windowCount = n
+    } else { self.windowCount = nil }
     guard let name = raw as? String, (1...100).contains(name.utf16.count),
       !name.hasPrefix("."), !name.hasSuffix("."), !name.contains(".."),
       !name.hasPrefix(" "), !name.hasSuffix(" "),
@@ -41,7 +46,7 @@ struct LiveDocumentOperation: Equatable {
   /// Part of the operation's synthesized equality for both reads and dispatch.
   /// Never a search string, selection candidate, or fallback insertion.
   private(set) var expected: [UInt16]?
-  var requiresSingleRange: Bool { expected != nil || kind == .replaceSelection }
+  var requiresSingleRange: Bool { expected != nil || kind == .replaceSelection || kind == .append }
   let find: [UInt16]
   let text: [UInt16]
   let ordinal: Int
@@ -77,13 +82,15 @@ struct LiveDocumentOperation: Equatable {
       self.text = text
       self.ordinal = 0
     case .focus:
-      guard fields.count == 2, let name = LiveDocumentName(fields["name"]) else { return nil }
+      guard let name = LiveDocumentName(fields["name"],windowCount:fields["window_count"]),
+        fields.count == (name.windowCount == nil ? 2:3) else { return nil }
       self.name = name
       self.find = []
       self.text = []
       self.ordinal = 0
     case .append:
-      guard fields.count == 3, let name = LiveDocumentName(fields["name"]),
+      guard let name = LiveDocumentName(fields["name"],windowCount:fields["window_count"]),
+        fields.count == (name.windowCount == nil ? 3:4),
         let text = literal("text") else { return nil }
       self.name = name
       self.find = []

@@ -694,9 +694,14 @@ final class LiveSession: @unchecked Sendable {
         else { return .fail("stale") }
         projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       }
-      guard let data = try? JSONSerialization.data(withJSONObject: projection), data.count <= Self.maxResponseLine
-      else { return .fail("too_large") }
       var result = projection
+      // Report only a required count verified by the native inventory.
+      // Never disclose inventories from ordinary unqualified observations.
+      if let count = edit?.document?.name?.windowCount ?? edit?.tab?.tabCount {
+        result["confirmed_count"] = count
+      }
+      guard let data = try? JSONSerialization.data(withJSONObject: result), data.count <= Self.maxResponseLine
+      else { return .fail("too_large") }
       if edit == nil, projection["withheld"] is NSNull, Self.uint(projection["view"]) == view,
         let requested = p["visual_timing"] as? NSNumber, CFGetTypeID(requested) == CFBooleanGetTypeID(), requested.boolValue,
         data.count < Self.maxResponseLine - 512, let timing = backend.observationTiming(for: view),

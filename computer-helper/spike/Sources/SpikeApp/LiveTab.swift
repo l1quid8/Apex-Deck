@@ -2,16 +2,21 @@
 import AppKit
 import SpikeCore
 
-/// Only the user's full title crosses the local boundary. Keep exact UTF-16
+/// Only the user's full title and optional size cross the boundary. Keep exact UTF-16
 /// identity, including distinctions Swift's normalized String equality loses.
 struct LiveTabTitle: Equatable {
   let units: [UInt16]
   let opensLink: Bool
+  private(set) var tabCount: Int?
   init?(_ value: Any?) {
     guard let object = value as? [String:Any], let text = object["title"] as? String,
       text.utf16.count <= 100, Self.valid(text) else { return nil }
     if object.count == 1 { opensLink = false }
-    else {
+    else if let raw = object["tab_count"] {
+      guard object.count == 2, let count = LiveInventoryCount.read(raw,maximum:64) else { return nil }
+      opensLink = false
+      tabCount = count
+    } else {
       guard object.count == 2, object["disposition"] as? String == "new_active" else { return nil }
       opensLink = true
     }
@@ -63,6 +68,7 @@ struct LiveTabStrip<Handle: Equatable> {
   /// authorize switching to a tab by title, or vice versa.
   init?(goal: LiveTabTitle?, buttons: [Button], pageTitle: String, metrics: Bool) {
     guard goal?.opensLink != true, ((goal == nil ? 1 : 2)...64).contains(buttons.count), LiveTabTitle.valid(pageTitle),
+      goal?.tabCount == nil || goal?.tabCount == buttons.count,
       buttons.indices.allSatisfy({ i in
         let box = buttons[i].frame
         let center = CGPoint(x:box.midX,y:box.midY)

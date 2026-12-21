@@ -1701,6 +1701,101 @@ mod live {
     }
 
     #[tokio::test]
+    async fn inventory_count_never_disappears_during_goal_normalization() {
+        let mut unexpected = Vec::new();
+        for request in [
+            "Type “X” with 2 windows open.",
+            "When exactly three browser tabs are open, switch to the tab titled “City”.",
+            "With two browser windows, type “ok”.",
+            "Type “ready” if two document windows are open.",
+            "If 3 other tabs are open, click “Next”.",
+            "Type “Go” while there are 2 tabs.",
+            "With one window, switch to the tab titled “City”.",
+            "“With two windows, append \"X\" to File.txt.”",
+            "\"With three tabs, switch to the tab titled “Plan”.\"",
+            "“Type Ready with two windows open.”",
+            "When 2 tabs are open, please click on the selected tab.",
+            "Open Brave and then switch to “City” when 2 tabs are open.",
+            "With 4 tabs open, select a tab titled “City” and then close it.",
+            "Click on “More” when there are two or three tabs.",
+            "In a group of 3 tabs, select “City”.",
+            "When there are 2 tabs in this window, launch Calendar.",
+            "Open Calendar then click “Today” if three tabs are open.",
+            "If exactly two windows are open, add “abc” at the end of Notes.txt.",
+        ] {
+            let d = decider(click_then_finish,false);
+            let mut r = rig(d.clone(),Level::Supervised,true,Arc::new(default_reply),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let observed = r.count("driver/observe");
+            let acted = r.count("driver/act");
+            if calls + observed + acted != 0 { unexpected.push((request,calls,observed,acted)); }
+        }
+        assert!(unexpected.is_empty(), "Dropped inventory conditions: {unexpected:?}");
+    }
+
+    #[tokio::test]
+    async fn inventory_count_must_survive_every_read_and_both_actions() {
+        for (kind,said,count) in [
+            ("document","With two windows open, add “Next” at the end of Notes.txt.",2),
+            ("tab","With three tabs, switch to the tab titled “Café”.",3),
+        ] {
+            for mode in ["match","old","missing","wrong","lost","after_raise","late"] {
+                let d = decider(|_,r| Ok(finish(view_of(r))),false);
+                let helper: Arc<Reply> = Arc::new(move |m,p| {
+                    if m=="driver/observe" && p["native_action"]==kind {
+                        let view = p["view"].as_u64().unwrap();
+                        let mut reply = json!({"view":view,"native_kind":kind,"native_ref":"e2"});
+                        if p[kind]["kind"]=="focus" { reply["focused"] = json!(false); }
+                        if mode=="missing" { return Some(json!({})); }
+                        if mode!="old" && !(mode=="lost" && view==2) {
+                            let wrong = mode=="wrong" || mode=="after_raise" && view==3 || mode=="late" && view==4;
+                            reply["confirmed_count"] = json!(if wrong { count+1 } else { count });
+                        }
+                        return Some(reply);
+                    }
+                    let mut reply = default_reply(m,p)?;
+                    if m=="driver/target" && kind=="tab" { reply["bundle_id"] = json!("com.brave.Browser"); }
+                    if m=="driver/act" { reply["detail"] = json!("changed"); }
+                    Some(reply)
+                });
+                let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+                r.autopilot.store(true,Ordering::SeqCst);
+                goal(&mut r.app,said).await;
+                r.app.goal_over().await;
+                assert_eq!(d.calls.load(Ordering::SeqCst),0,"{kind} {mode}");
+                let (reads,acts) = match mode {
+                    "old"|"missing"|"wrong" => (1,0),
+                    "lost" => (2,0),
+                    _ if kind=="tab" => (2,1),
+                    "after_raise" => (3,1),
+                    "late" => (4,1),
+                    _ => (4,2),
+                };
+                assert_eq!(r.count("driver/observe"),reads,"{kind} {mode}");
+                assert_eq!(r.count("driver/act"),acts,"{kind} {mode}");
+                for (method,p) in r.log.lock().unwrap().iter() {
+                    let op = match method.as_str() {
+                        "driver/observe" => &p[kind],
+                        "driver/act" => &p["proposal"]["operation"],
+                        _ => continue,
+                    };
+                    if kind=="tab" {
+                        assert_eq!(*op,json!({"title":"Café","tab_count":count}));
+                    } else {
+                        assert_eq!(op["window_count"],count);
+                        assert_eq!(op["name"],"Notes.txt");
+                        if op["kind"]=="append" { assert_eq!(op["text"],"Next"); }
+                        else { assert_eq!(op["kind"],"focus"); }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_named_tab_has_two_local_proofs_and_one_outcome_without_a_model() {
         for mode in ["ok","untrusted","stale","extra","missing","uncertain","declined","duplicate"] {
             let d = decider(|_,r| Ok(finish(view_of(r))),false);

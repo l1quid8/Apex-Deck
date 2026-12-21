@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 mod guarded;
+mod inventory;
 pub(super) use guarded::GuardedEdit;
+pub(super) use inventory::Count as InventoryCount;
 
 /// Only for recognizing potential preconditions in already masked text.
 /// Punctuation can separate a subject and its predicate, but can never
@@ -112,6 +114,16 @@ impl Goal {
     }
 
     pub(super) fn parse(text: &str) -> Option<Self> {
+        // Detect a count before edit_clause or dictation can discard a
+        // trailing condition. Only the intact named operation is eligible.
+        if InventoryCount::requested(text) {
+            let (clean, _) = super::protocol::extract_literals(text);
+            let lower = clean.trim().to_ascii_lowercase();
+            let (Some(_), _) = InventoryCount::split(&lower).ok()? else { return None };
+            let goal = Self::parse_command(text)?;
+            return (goal.text.trim() == clean.trim() && goal.field.is_none()
+                && goal.then.is_none() && goal.guarded.is_none()).then_some(goal);
+        }
         // A trailing condition can look like commentary after a quoted
         // edit. Resolve the complete instruction before splitting clauses.
         if let Some(edit) = GuardedEdit::parse(text).ok()? {
@@ -282,7 +294,8 @@ impl Goal {
         }
         // Unwrapping a quoted example must not promote it to a native edit
         // or pass its precondition to the planner.
-        if wrapped.is_some() && GuardedEdit::parse(command).ok()?.is_some() { return None; }
+        if wrapped.is_some() && (InventoryCount::requested(command)
+            || GuardedEdit::parse(command).ok()?.is_some()) { return None; }
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
             if verb.eq_ignore_ascii_case("type") {
                 if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {

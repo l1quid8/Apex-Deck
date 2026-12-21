@@ -3125,10 +3125,13 @@ async fn confirm_and_act(
 }
 
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
-    let navigation = super::navigation::parse(text);
+    // A launch or navigation must not consume the first part of an
+    // inventory-qualified request before its precondition is checked.
+    let conditional = super::session::InventoryCount::requested(text);
+    let navigation = if conditional { None } else { super::navigation::parse(text) };
     // A literal file and its destination cannot be looked up as one
     // application. Keep the entire request for local item admission.
-    let launch = if navigation.is_none() {
+    let launch = if !conditional && navigation.is_none() {
         super::launch::parse(text).filter(|l| !direct::names_document(&l.app))
     } else { None };
     let goal = if navigation.is_none() && launch.is_none() { Goal::parse(text) } else { None };

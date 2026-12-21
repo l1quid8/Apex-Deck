@@ -12,6 +12,7 @@ struct LiveTabChrome {
   private let surface: AXUIElement
   private let metrics: Bool
   private let windows: LiveTabWindows<AXUIElement>
+  private let tabCount: Int?
   var button: Strip.Button { strip.buttons[strip.target] }
 
   func sameInventory(_ other: Self) -> Bool {
@@ -112,7 +113,14 @@ struct LiveTabChrome {
       string(area,kAXTitleAttribute)?.utf16.elementsEqual(title.utf16) == true,
       let surface = visible(group,strip.buttons[strip.target],owner:owner,window:window,frame:frame,metrics:metrics)
     else { return nil }
-    return Self(group:group,frame:frame,strip:strip,surface:surface,metrics:metrics,windows:windows)
+    if let expected = goal?.tabCount {
+      // Refuse a partial array even when its length happens to agree with
+      // the request. Confirm the group still owns the same ordered children.
+      guard LiveInventoryCount.recheck(expected,owner:group,attribute:kAXChildrenAttribute,
+        original:tabs,ordered:true) else { return nil }
+    }
+    return Self(group:group,frame:frame,strip:strip,surface:surface,metrics:metrics,windows:windows,
+      tabCount:goal?.tabCount)
   }
 
   /// A signed browser can expose an inert, coextensive peer as the
@@ -155,6 +163,10 @@ struct LiveTabChrome {
       let fresh = Self.button(button.handle,group:group,owner:owner,window:window,bounds:frame),
       !fresh.selected, fresh.frame == button.frame, fresh.label.utf16.elementsEqual(button.label.utf16)
     else { return false }
+    if let tabCount {
+      return LiveInventoryCount.recheck(tabCount,owner:group,attribute:kAXChildrenAttribute,
+        original:strip.buttons.map(\.handle),ordered:true)
+    }
     return true
   }
 }
