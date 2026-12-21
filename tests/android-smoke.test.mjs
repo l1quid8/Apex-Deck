@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { smoke } from "./android-smoke.mjs";
+import { smoke } from "../scripts/android-smoke.mjs";
 
 function fixture(overrides = {}) {
   const calls = [];

@@ -19,4 +19,4 @@ that opens another activity may cause a failure. A pass only checks startup.
 Test sign-in, pairing, rendering and input separately.
 
 Run the fixture tests without the SDK or emulator with
-    node --test scripts/test-android-preflight.mjs scripts/test-android-smoke.mjs
+    node --test tests/android-preflight.test.mjs tests/android-smoke.test.mjs

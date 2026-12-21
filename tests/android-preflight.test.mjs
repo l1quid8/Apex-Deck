@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
-import { checkAndroid } from "./android-preflight.mjs";
+import { checkAndroid } from "../scripts/android-preflight.mjs";
 
 const base = {
   env: { ANDROID_HOME: "sdk", JAVA_HOME: "jdk" },
