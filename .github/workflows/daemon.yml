@@ -219,11 +219,13 @@ jobs:
       - name: Test ApexDriver preview with local fixtures
         if: runner.os == 'macOS' && matrix.suite == 'host'
         run: |
+          # Run apex-driver tests serially: socket peers use blocking poll() in Task.detached,
+          # which starves Swift's cooperative thread pool on 3-4 core runners under parallel load.
           if [ -n "${SWIFT_SCRATCH_BASE:-}" ]; then
-            swift test --package-path apex-driver --scratch-path "$SWIFT_SCRATCH_BASE/apex-driver" -Xswiftc -DAPEXDRIVER_PREVIEW
+            swift test --package-path apex-driver --scratch-path "$SWIFT_SCRATCH_BASE/apex-driver" --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW
             swift test --package-path computer-helper/spike --scratch-path "$SWIFT_SCRATCH_BASE/computer-helper-spike-preview" -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
           else
-            swift test --package-path apex-driver -Xswiftc -DAPEXDRIVER_PREVIEW
+            swift test --package-path apex-driver --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW
             swift test --package-path computer-helper/spike -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
           fi
           cargo test --locked -p apex-host --lib --features apexdriver-preview apex_driver::
