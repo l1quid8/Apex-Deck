@@ -9,7 +9,7 @@ import { runElectronScenario } from './helpers/electron-test.mjs';
 
 // The phone once drew a sub-thread's ↳ on a line of its own above the title, indented the child less than its
 // siblings, and let the parent's disclosure push the parent title right. These are measured in a real phone-width
-// window with the real stylesheets, for Work threads in a project and for chats.
+// window with the real stylesheets, for Work threads in a project, for chats, and for the flat Recent list.
 test('phone sub-thread rows: one line, stepped in past siblings, parent title stays in line', {timeout:120000}, async () => {
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'phone-sub-thread-rows-'));
   const html=`<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="root"></div><script type="module">
@@ -75,6 +75,25 @@ test('phone sub-thread rows: one line, stepped in past siblings, parent title st
         }
         assert.ok(g.fold.r<=g.work.parentName.l,'the disclosure stays in the margin '+JSON.stringify(g));
         assert.ok(g.foldIcon.t>=g.work.parentName.t&&g.foldIcon.b<=g.work.parentName.b,'the disclosure lines up with the parent title '+JSON.stringify(g));
+
+        // Recent is flat and sorted by activity, so a sub-thread isn't under its parent: its ↳ rides inline before its title.
+        const recent=await run(()=>{
+          const box=el=>{const b=el.getBoundingClientRect();return {l:b.left,t:b.top,r:b.right,b:b.bottom,h:b.height};};
+          const row=title=>[...document.querySelectorAll('.ph-tl > .ph-tl-thread')].find(r=>r.querySelector('.ph-tl-name').textContent===title);
+          const c=row('Can you read the parent'),p=row('Code Review');
+          const mark=c.querySelector('.ph-tl-sub-inline');
+          const text=document.createRange();text.selectNodeContents(c.querySelector('.ph-tl-name').lastChild);
+          return {hasMark:!!mark,parentMarks:p.querySelectorAll('svg').length,hanging:c.querySelectorAll('.ph-tl-sub-mark').length,
+            mark:mark&&box(mark),text:box(text),childName:box(c.querySelector('.ph-tl-name')),parentName:box(p.querySelector('.ph-tl-name')),
+            childRow:box(c),parentRow:box(p)};
+        });
+        assert.ok(recent.hasMark,'Recent: a sub-thread shows the ↳ '+JSON.stringify(recent));
+        assert.equal(recent.parentMarks,0,'Recent: a top-level thread has no ↳');
+        assert.equal(recent.hanging,0,'Recent: no hanging ↳ from the project layout');
+        assert.ok(recent.mark.r<=recent.text.l&&recent.mark.l>=recent.childName.l-0.5,'Recent: ↳ sits left of the title text '+JSON.stringify(recent));
+        assert.ok(recent.mark.t>=recent.childName.t&&recent.mark.b<=recent.childName.b,'Recent: ↳ sits on the title line '+JSON.stringify(recent));
+        assert.ok(Math.abs(recent.childName.l-recent.parentName.l)<0.5,'Recent: the row itself is not stepped in '+JSON.stringify(recent));
+        assert.ok(Math.abs(recent.childRow.h-recent.parentRow.h)<0.5,'Recent: the row stays one line '+JSON.stringify(recent));
 
         await run(()=>document.querySelector('.ph-tl-in .ph-tl-fold').click());
         await wait(()=>!document.querySelector('.ph-tl-in [data-sub-thread]'));

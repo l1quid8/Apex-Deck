@@ -269,6 +269,12 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
           </svg>
         )}
         <span className={`dot ${sub?.folded && sub?.hasChildAttention && status === "idle" ? "needs" : status}`} title={status} />
+        {/* Pinned and Recents: a sub-thread sits away from its parent, so its ↳ goes between the dot and the title. */}
+        {flat && !sub && pane.parentId && (
+          <svg className="sub-thread-mark inline" aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
+          </svg>
+        )}
         {pane.kind === "chat" ? <span className="pane-row-clip">{title}</span> : title}
         {program && <span className="program-title">· {program}</span>}
         {flag && <span className={`flag ${flag.kind}`} title={flag.note}>{flagLabel(flag.kind)}</span>}

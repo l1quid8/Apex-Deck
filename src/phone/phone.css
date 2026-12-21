@@ -293,6 +293,8 @@
 .ph-tl-sub-mark { position: absolute; left: var(--tl-edge); top: 14px; color: var(--muted); opacity: .72; }
 .ph-tl-in .ph-tl-thread.ph-tl-thread.ph-tl-sub { padding-left: calc(var(--tl-edge) + 35px); }
 .ph-tl-in .ph-tl-sub-mark { left: calc(var(--tl-edge) + 18px); top: 13px; }
+/* Pinned and Recent: the ↳ rides inline at the start of the title. */
+.ph-tl-sub-inline { display: inline-block; vertical-align: -1px; margin-right: 6px; color: var(--muted); opacity: .72; }
 .ph-tl-draft .ph-tl-name { color: var(--muted); font-style: italic; }
 .ph-tl .ph-tl-none { margin: 2px 0 8px calc(var(--tl-edge) + 18px); color: var(--tl-faint); font-size: 14px; }
 .ph-tl-machine.down .ph-tl-project { opacity: 0.5; }
