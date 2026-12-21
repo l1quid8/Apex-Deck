@@ -158,6 +158,15 @@ test("phone Work thread menu offers New sub-thread, disabled inside a child", as
   const menu = source.slice(start, source.indexOf('label="Delete thread…"', start));
   assert.match(menu, /label="New sub-thread" detail=\{menuPane\.parentId \? "1-level max"/);
   assert.match(menu, /disabled=\{Boolean\(menuPane\.parentId\)\}/);
-  assert.match(menu, /"sub_thread_create", \{ parentId: parent\.id, id \}/);
+  assert.ok(menu.includes("onClick={() => { void subThreadFrom(menuPane); }}"));
   assert.ok(menu.indexOf('label="New sub-thread"') < menu.indexOf('"Unpin" : "Pin"'), "sits above Pin");
+  const fn = source.slice(source.indexOf("async function subThreadFrom("), source.indexOf("async function forkFrom("));
+  for (const [needle, why] of [
+    ['"sub_thread_create", { parentId: parent.id, id }', "creates on the host"],
+    ["await saveSession(", "Mac-session hosts save the child pane like a new thread"],
+    ["parentId: parent.id, activeAt", "the saved pane keeps its parent"],
+    ["roomDelete(id)", "rolls back the room when the save fails"],
+    ["[`sub:${subThreadKey(hId, parent.id)}`]: false", "unfolds the parent"],
+    ["openThread(id)", "opens the new child"],
+  ]) assert.ok(fn.includes(needle), why);
 });

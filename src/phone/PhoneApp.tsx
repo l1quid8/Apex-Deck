@@ -133,7 +133,7 @@ import { MediaPinContext } from "../media/MediaView";
 import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
-import { canNavigateThreadCitation, isThreadCitationUrl, parseThreadCitationLink, SUB_THREADS_CAPABILITY, type SubThreadDeletePreview } from "../subThreads";
+import { canNavigateThreadCitation, isThreadCitationUrl, parseThreadCitationLink, SUB_THREADS_CAPABILITY, subThreadKey, type SubThreadDeletePreview } from "../subThreads";
 import { AgentSheet } from "./AgentSheet";
 import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
@@ -3017,6 +3017,36 @@ export function PhoneApp() {
     }
   }
 
+  /** A one-level sub-thread under a Work thread, on the same machine and project. Saved like a new
+      thread: the host catalog on a server, the Mac's saved thread list otherwise. */
+  async function subThreadFrom(parent: Pane) {
+    if (parent.parentId) return;
+    const hId = sessionHost(parent);
+    const host = hId ? phoneHost(hId) : null;
+    if (!host || toLink(host.connection.get().status) !== "online") { setNotice("Connect to this machine first."); return; }
+    if (host.backend.supports?.(SUB_THREADS_CAPABILITY) !== true) { setNotice("This machine doesn't support sub-threads yet."); return; }
+    const serverCatalog = host.machine.kind === "server" && host.supports("chat_rooms");
+    if (!serverCatalog && (!mac || mac.status !== "online")) { setNotice(mac ? downLine(mac) : "Pair this phone with your Mac before saving a thread."); return; }
+    const id = crypto.randomUUID();
+    try {
+      await host.backend.call("sub_thread_create", { parentId: parent.id, id });
+      if (!serverCatalog) {
+        const child: Pane = { id, workspaceId: parent.workspaceId, kind: "chat", title: "New sub-thread", parentId: parent.id, activeAt: Date.now(), ...(parent.mount ? { mount: parent.mount } : {}) };
+        try {
+          await saveSession((current) => current.panes.some((item) => item.id === id) ? current : { ...current, panes: [...current.panes, child] });
+        } catch (error) {
+          await host.backend.roomDelete(id).catch(() => {});
+          throw error;
+        }
+      }
+      await refreshChats(hId).catch(() => null);
+      setFolded((all) => ({ ...all, [`sub:${subThreadKey(hId, parent.id)}`]: false }));
+      openThread(id);
+    } catch (error) {
+      setNotice(`Could not create sub-thread: ${words(error)}`);
+    }
+  }
+
   /** Fork from one message on the same machine and project: the new thread keeps the history up to and including it. */
   async function forkFrom(source: Pane, seq: number, title?: string) {
     const fromWorkspace = workspaces.find((workspace) => workspace.id === source.workspaceId);
@@ -4423,17 +4453,7 @@ export function PhoneApp() {
                 </button>
               )}
               {menuPane.kind === "chat" && (
-                <MenuRow label="New sub-thread" detail={menuPane.parentId ? "1-level max" : "Separate thread under this thread"} disabled={Boolean(menuPane.parentId)} onClick={() => {
-                  if (menuPane.parentId) return;
-                  const parent = menuPane;
-                  const ws = workspaces.find((item) => item.id === parent.workspaceId) ?? null;
-                  const hId = ws ? workspaceHost(ws) : "local";
-                  const host = phoneHost(hId);
-                  if (!host || toLink(host.connection.get().status) !== "online") { setNotice("Connect to this machine first."); return; }
-                  if (host.backend.supports?.(SUB_THREADS_CAPABILITY) !== true) { setNotice("This machine doesn't support sub-threads yet."); return; }
-                  const id = crypto.randomUUID();
-                  host.backend.call("sub_thread_create", { parentId: parent.id, id }).then(() => { setMenu(null); void refreshChats(hId); }, (error: unknown) => setNotice(`Could not create sub-thread: ${words(error)}`));
-                }} />
+                <MenuRow label="New sub-thread" detail={menuPane.parentId ? "1-level max" : "Separate thread under this thread"} disabled={Boolean(menuPane.parentId)} onClick={() => { void subThreadFrom(menuPane); }} />
               )}
               <MenuRow label={menuPane.pinned ? "Unpin" : "Pin"} onClick={() => { patchPane(menuPane, { pinned: !menuPane.pinned }); setMenu(null); }} />
               <MenuRow label="Rename…" onClick={() => setMenu({ kind: "rename", id: menuPane.id, text: menuPane.title })} />
