@@ -108,6 +108,7 @@ protocol LiveBackend: AnyObject {
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws
+  func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws
   /// For acts that name no element (`press_key`, an untargeted `type_text`): the bound window is
   /// still the one observed, in place and clear of the Island. Fails closed by default.
@@ -150,6 +151,7 @@ extension LiveBackend {
     try revalidate(view: view, ref: ref, exempt: exempt)
   }
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
+  func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateDocumentReturn(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateAt(view: UInt64, at: [Int], exempt: [CGRect]) throws { throw Refusal("stale") }
   func bindTarget(hint: LiveTargetHint?) throws -> LiveTargetInfo { try bindTarget() }
@@ -282,14 +284,15 @@ final class LiveSession: @unchecked Sendable {
     var moveOnly = false
     var resumeIntent: UInt64? = nil
     var documentRead: LiveCapture.ReadStamp? = nil
+    var searchEdit: SearchEdit? = nil
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab"].contains(kind)
+      refreshed && ["insert", "replace", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "search_submit"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
       guard !moveOnly else { return false }
-      if kind == "pause" || kind == "resume" || kind == "resume_revealed" {
+      if kind == "pause" || kind == "resume" || kind == "resume_revealed" || kind == "search_submit" {
         guard refreshed, text == nil, case .click(let target) = verb else { return false }
         return target == ref
       }
@@ -311,6 +314,13 @@ final class LiveSession: @unchecked Sendable {
   // Only the next fresh observation can consume a successful move. A
   // separate approval, view and action ID are required to press anything.
   private var revealedIntent: UInt64?
+  // A completed, non-submitting edit is the only predecessor of a native
+  // search confirmation. Its exact field, button and page stay in the backend.
+  private struct SearchEdit {
+    let view, plan, intent: UInt64
+    let frame: LiveCapture.ReadStamp
+  }
+  private var pendingSearch: SearchEdit?
   /// One immediately following draft can use this window. The helper also
   /// pins the file, app launch, field and window locally, including across
   /// the stream change caused by an explicitly approved raise.
@@ -505,6 +515,7 @@ final class LiveSession: @unchecked Sendable {
     let previouslyBound = bound
     retireCueLocked()
     bound = false; observedFrame = nil; fenceOpen = false; approvedAction = nil
+    pendingSearch = nil
     documentWindow = nil
     nativeView = nil
     watchingPlan = nil
@@ -534,6 +545,9 @@ final class LiveSession: @unchecked Sendable {
     let nativeKind = p["native_action"] as? String, from = Self.uint(p["native_from"])
     let document = LiveDocumentOperation(p["document"])
     let tab = LiveTabTitle(p["tab"])
+    if nativeKind == "search_submit" {
+      guard detail == "ax", p.count == (from == nil ? 5 : 6) else { return .end }
+    }
     if nativeKind == "tab" || p["tab"] != nil {
       guard tab != nil, nativeKind == "tab", detail == "ax", p.count == (from == nil ? 6 : 7)
       else { return .end }
@@ -543,7 +557,7 @@ final class LiveSession: @unchecked Sendable {
         p.count == (from == nil ? 6 : 7) else { return .end }
     }
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","selection","newline","pause","resume","resume_revealed","document","tab"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","selection","newline","pause","resume","resume_revealed","document","tab","search_submit"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?
@@ -564,6 +578,14 @@ final class LiveSession: @unchecked Sendable {
     }
     let previous = nativeView
     let continuity = nativeKind == nil ? nil : backend.captureContinuity
+    let search = from == nil ? pendingSearch : previous?.searchEdit
+    pendingSearch = nil
+    if nativeKind == "search_submit" {
+      guard let search, plan == search.plan, plan == watchingPlan, search.intent == fenceIntent,
+        (from != nil || latestView == search.view), search.frame.sameStream(as:backend.captureFrame),
+        search.frame.continuity == continuity, !fenceOpen, approvedAction == nil, !takeoverLatched
+      else { lock.unlock(); return .fail("stale") }
+    }
     let revealed = revealedIntent
     revealedIntent = nil
     if nativeKind == "resume_revealed" {
@@ -648,10 +670,11 @@ final class LiveSession: @unchecked Sendable {
         }
         edit = NativeView(view:view, plan:plan, kind:nativeKind, ref:ref, refreshed:from != nil,
           capture:frame.generation, continuity:continuity, document:document, tab:nil,
-          moveOnly:moveOnly,resumeIntent:exposed ? (revealed ?? previous?.resumeIntent) : nil)
+          moveOnly:moveOnly,resumeIntent:exposed ? (revealed ?? previous?.resumeIntent) : nil,
+          searchEdit:nativeKind == "search_submit" ? search : nil)
       } else {
         // An ambiguous selection or player never grants pixel authority.
-        guard from == nil, !["pause","resume","resume_revealed","selection"].contains(nativeKind ?? ""), document == nil
+        guard from == nil, !["pause","resume","resume_revealed","selection","search_submit"].contains(nativeKind ?? ""), document == nil
         else { return .fail("stale") }
         projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       }
@@ -675,6 +698,7 @@ final class LiveSession: @unchecked Sendable {
         edit?.documentRead = readStart
       }
       guard !stopping, !takeoverLatched, plan == nil || (plan == generation && plan == watchingPlan),
+        nativeKind != "search_submit" || search?.frame.sameStream(as:backend.captureFrame) == true,
         nativeKind != "newline" || frame == latestFrame else {
         lock.unlock(); return .fail("stale")
       }
@@ -720,6 +744,7 @@ final class LiveSession: @unchecked Sendable {
     if rectsOnly { return .ok(["open": fenceOpen, "planning_generation": NSNumber(value: generation)]) }
     // Any non-rect fence invalidates a prepared browser action.
     navigation = nil
+    pendingSearch = nil
     if let intent { fenceIntent = intent }
     // A late listener must not capture keys for a discarded browser handoff,
     // a closed plan, or any cue queued before this fence.
@@ -845,12 +870,14 @@ final class LiveSession: @unchecked Sendable {
     lock.lock()
     guard !stopping, bound, navigation == nil else { lock.unlock(); return fail("refused", "not_allowed") }
     revealedIntent = nil
+    pendingSearch = nil
     guard nativeView?.document == document, nativeView?.tab == tab,
       (nativeView?.moveOnly == true) == (reveal != nil)
     else { lock.unlock(); return fail("refused","bad_proposal") }
     if let edit = nativeView {
       guard !arm, into == nil, edit.plan == generation, watchingPlan == generation,
         edit.view == view, edit.refreshed,
+        edit.kind != "search_submit" || edit.searchEdit?.intent == binding.intentRevision,
         edit.resumeIntent == nil || edit.resumeIntent == binding.intentRevision,
         proposal.map({ edit.permits($0.verb,text:text) }) ??
           ((document != nil && edit.kind == "document") || (tab != nil && edit.kind == "tab")
@@ -919,6 +946,7 @@ final class LiveSession: @unchecked Sendable {
     func continuous() -> Bool {
       guard let native else { return true }
       if native.kind == "newline", native.documentRead?.sameStream(as:backend.captureFrame) != true { return false }
+      if native.kind == "search_submit", native.searchEdit?.frame.sameStream(as:backend.captureFrame) != true { return false }
       return backend.captureContinuity == native.continuity
     }
     func holds(_ expected: Frame, _ live: Frame) -> Bool {
@@ -978,6 +1006,9 @@ final class LiveSession: @unchecked Sendable {
           let current = gate()
           guard current.open, holds(decisionFrame,current.frame) else { throw Refusal("stale") }
         }
+      }
+      else if case .click(let ref) = act, native?.kind == "search_submit" {
+        try backend.revalidateSearch(view:view,ref:ref,exempt:exempt)
       }
       else if case .click(let ref) = act { try backend.revalidateClick(view: view, ref: ref, exempt: exempt) }
       else if case .reveal(let ref) = act { try backend.revalidateClick(view:view,ref:ref,exempt:exempt) }
@@ -1040,6 +1071,15 @@ final class LiveSession: @unchecked Sendable {
           // The Host ignores duplicate and out-of-order frame numbers.
           emit(["jsonrpc":"2.0","method":"driver/frame","params":["session":session,
             "generation":NSNumber(value:promoted.generation),"revision":NSNumber(value:promoted.revision)]])
+        }
+        if case .replace = act, !arm, native == nil {
+          lock.lock()
+          if !stopping, !takeoverLatched, fenceOpen, generation == pg, watchingPlan == pg,
+            latestView == view, fenceIntent == binding.intentRevision, latestFrame.generation == decisionFrame.generation,
+            let frame = backend.captureFrame {
+            pendingSearch = SearchEdit(view:view,plan:pg,intent:binding.intentRevision,frame:frame)
+          }
+          lock.unlock()
         }
         // A verified replacement arms exactly one Host Return into it, unless anything interrupted meanwhile.
         if arm, Self.armable(act) {

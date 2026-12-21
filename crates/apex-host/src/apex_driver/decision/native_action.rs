@@ -10,6 +10,7 @@ pub(super) enum Kind {
     Insert,
     Selection,
     Newline,
+    SearchSubmit,
     Pause,
     Resume,
     Reveal,
@@ -30,7 +31,7 @@ impl Kind {
     }
 
     pub(super) fn rechecks_native_state(self) -> bool {
-        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Newline
+        matches!(self, Self::Insert | Self::Replace | Self::Selection | Self::Newline | Self::SearchSubmit
             | Self::Pause | Self::Resume | Self::ResumeRevealed)
     }
 
@@ -90,6 +91,7 @@ impl Kind {
             Self::Insert => "insert",
             Self::Selection => "selection",
             Self::Newline => "newline",
+            Self::SearchSubmit => "search_submit",
             Self::Pause => "pause",
             Self::Resume => "resume",
             Self::Reveal => "reveal",
@@ -124,6 +126,11 @@ impl Draft {
         }
         let field = raw["native_ref"].as_str()?.to_owned();
         let obs = parse_observation(raw["observation"].clone(), view)?;
+        if kind == Kind::SearchSubmit {
+            if obs.image.is_some() || obs.withheld.is_some()
+                || !super::progress::Search::bound_submit(&obs,&field) { return None; }
+            return Some((obs,Some(Self {kind,field})));
+        }
         if let Some(pause) = kind.playback() {
             let button = super::progress::player_button(&obs, pause)?;
             if kind == Kind::Reveal && !button.label.starts_with("Play (") { return None; }
@@ -161,7 +168,7 @@ impl Draft {
 
     pub(super) fn allows(&self, verb: &Verb) -> bool {
         match (self.kind, verb) {
-            (Kind::Pause | Kind::Resume | Kind::ResumeRevealed, Verb::Click { target }) => target == &self.field,
+            (Kind::Pause | Kind::Resume | Kind::ResumeRevealed | Kind::SearchSubmit, Verb::Click { target }) => target == &self.field,
             (Kind::Newline, Verb::PressKey { keys }) => keys == "return",
             (Kind::Replace, Verb::ReplaceField { target, value }) => {
                 target == &self.field && value == "v1"
@@ -200,6 +207,7 @@ impl Draft {
             return false;
         };
         fresh.view = original.view;
+        if self.kind == Kind::SearchSubmit { fresh.scene = original.scene; }
         proof.kind == self.kind && proof.field == self.field && fresh == *original
     }
 
@@ -229,7 +237,7 @@ pub(super) struct Refreshed {
 
 impl Refreshed {
     pub(super) fn bind(draft: Draft, view: u64, literal: Option<&String>) -> Option<Self> {
-        let no_value = draft.kind.playback().is_some() || draft.kind == Kind::Newline;
+        let no_value = draft.kind.playback().is_some() || matches!(draft.kind,Kind::Newline | Kind::SearchSubmit);
         if !draft.kind.rechecks_native_state() || no_value != literal.is_none() {
             return None;
         }

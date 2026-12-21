@@ -88,6 +88,11 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     if let revalidateError { throw revalidateError }
   }
   var beforeClickCheck: (() throws -> Void)?
+  var searchChecks = 0
+  func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws {
+    searchChecks += 1
+    try revalidateClick(view:view,ref:ref,exempt:exempt)
+  }
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
     try beforeClickCheck?()
     try revalidate(view: view, ref: ref, exempt: exempt)
@@ -1603,6 +1608,61 @@ final class LiveSessionTests: XCTestCase {
         _ = act(actWire,view:2)
       }
       XCTAssertEqual(backend.delivered.count,["ok","autopilot","replay"].contains(mode) ? 1 : 0,mode)
+    }
+  }
+
+  func testSearchSubmitRequiresAnUnbrokenEditAndNewApproval() {
+    for fault in ["missing","unverified","armed","intervening","lost","replaced","newIntent","swapped",
+      "draft","replayed","wrongRef","wrongVerb","human","closed","declined","uncertain","changed","ok"] {
+      setUp()
+      backend.repaint?(1,1)
+      call("driver/fence",["open":false,"planning_generation":1,"intent_revision":1])
+      call("driver/target")
+      _ = call("driver/observe",["view":1,"detail":"ax","planning_generation":1])
+      if fault != "missing" {
+        call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+        if fault == "unverified" { backend.result = nil }
+        _ = act(["verb":"replace_field","value":"v1","ref":"e1","view":1],value:"test phrase",arm:fault=="armed")
+        XCTAssertEqual(backend.delivered.count,1)
+        backend.result = true
+      }
+      let edits = backend.delivered.count
+      if fault == "lost" { backend.captureContinuity = nil }
+      if fault == "replaced" { backend.captureFrame = .init(stream:UUID(),generation:1,revision:1,continuity:9) }
+      if fault == "intervening" { _ = call("driver/observe",["view":2,"detail":"ax","planning_generation":1]) }
+      backend.exactField = "e2"
+      let draft = readEdit(3,"search_submit")
+      if ["missing","unverified","armed","lost","replaced","intervening"].contains(fault) {
+        XCTAssertNil(draft?["result"],fault)
+        continue
+      }
+      guard draft?["result"] != nil else { XCTFail("Missing native submit draft \(fault)"); continue }
+      if fault == "swapped" { backend.exactField = "e3" }
+      let view = fault == "draft" ? 3 : 4
+      if view == 4 {
+        let fresh = readEdit(4,"search_submit",from:3)
+        if fault == "swapped" { XCTAssertNil(fresh?["result"]); continue }
+        XCTAssertNotNil(fresh?["result"])
+      }
+      let intent = fault == "newIntent" ? 2 : 1
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":intent])
+      backend.repaint?(1,2)
+      if fault == "human" { backend.beforeEffect = { [unowned self] in
+        self.live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:540,y:460)))
+      }}
+      if fault == "closed" { call("driver/fence",["open":false,"planning_generation":1]) }
+      if fault == "uncertain" { backend.result = nil }
+      if fault == "changed" { backend.revalidateError = Refusal("changed") }
+      autoApprove = fault != "declined"
+      let button: [String:Any] = ["verb":"click","ref":fault=="wrongRef" ? "e4":"e2","view":view]
+      let proposal: [String:Any] = fault=="wrongVerb" ? ["verb":"press_key","keys":"return","view":view] : button
+      _ = act(proposal,intent:intent,view:view,id:action2)
+      if ["replayed","uncertain"].contains(fault) {
+        call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+        _ = act(proposal,view:view,id:String(repeating:"6",count:32))
+      }
+      XCTAssertEqual(backend.delivered.count,edits + (["ok","uncertain","replayed"].contains(fault) ? 1 : 0),fault)
+      XCTAssertEqual(backend.searchChecks,["human","changed","ok","uncertain","replayed"].contains(fault) ? 1 : 0,fault)
     }
   }
 

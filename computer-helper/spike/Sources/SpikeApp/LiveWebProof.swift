@@ -135,6 +135,7 @@ struct LiveWebView {
   let document: Document
   let links: [AXUIElement:LiveWebProof]
   let fields: [AXUIElement:LiveWebField]
+  let form: LiveSearchForm<AXUIElement>?
 
   static func address(_ element: AXUIElement) -> URL? {
     guard let url = attr(element,kAXURLAttribute), CFGetTypeID(url) == CFURLGetTypeID() else { return nil }
@@ -166,6 +167,7 @@ struct LiveWebView {
   init(view: UInt64, document: Document, nodes: [LiveNode<AXUIElement>], responder: AXUIElement?) {
     self.view = view
     self.document = document
+    self.form = LiveSearchForm(nodes,bounds:document.bounds)
     var fields = [AXUIElement:LiveWebField]()
     for input in LiveWebField.candidates(nodes,in:document.bounds) {
       fields[input.handle] = LiveWebField(document:document,target:input,responder:responder,nodes:nodes)

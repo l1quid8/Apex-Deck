@@ -3368,6 +3368,63 @@ mod live {
     }
 
     #[tokio::test]
+    async fn native_search_authorizes_one_fresh_submit_only_for_the_verified_edit() {
+        for fault in ["paint","rebind","ref","query","changed","declined","unverified"] {
+            let base = search_reply("ok");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = base(m,p)?;
+                if m == "driver/act" && fault=="unverified" {
+                    a["status"]=json!("notchecked");
+                }
+                if m == "driver/observe" && p["native_action"]=="search_submit" {
+                    assert_eq!(p["detail"],"ax");
+                    assert!(p.get("visual_timing").is_none());
+                    let refresh=p["native_from"]==2;
+                    if refresh && fault=="query" { a["elements"][1]["value"]=json!("other"); }
+                    if refresh && fault=="changed" { a["elements"][0]["frame"][0]=json!(333); }
+                    a=json!({"native_kind":"search_submit","native_ref":if refresh && fault=="ref" {"e7"} else {"e8"},
+                        "observation":a});
+                }
+                Some(a)
+            });
+            let d = decider(|_,r| Ok(replace_field(view_of(r),"e2","v1")), false);
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,|_|{}).await;
+            let sid=r.app.session.clone();
+            let frame=|generation,revision|json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":sid,"generation":generation,"revision":revision}});
+            let confirm=|v:&serde_json::Value,approve|json!({"jsonrpc":"2.0","method":"driver/confirmed",
+                "params":{"session":sid,"action_id":v["action_id"],"approved":approve}});
+            r.helper_says(frame(1,1));
+            sleep(Duration::from_millis(35)).await;
+            goal(&mut r.app,"Search for “jazz trio”").await;
+            let edit=r.app.until(is_confirm).await.pop().unwrap();
+            r.helper_says(confirm(&edit,true));
+            if matches!(fault,"paint"|"rebind"|"declined") {
+                let submit=r.app.until(is_confirm).await.pop().unwrap();
+                assert_ne!(edit["action_id"],submit["action_id"]);
+                r.helper_says(frame(if fault=="rebind" {2} else {1},2));
+                sleep(Duration::from_millis(40)).await;
+                r.helper_says(confirm(&submit,fault!="declined"));
+            }
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),1+usize::from(fault=="paint"),"{fault}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+            let log=r.log.lock().unwrap();
+            let reads:Vec<_>=log.iter().filter(|(m,_)|m=="driver/observe").map(|(_,p)|p).collect();
+            assert_eq!(reads.len(),if fault=="unverified" {1} else {3},"{fault}");
+            assert!(reads[0].get("native_action").is_none());
+            if fault=="paint" {
+                assert_eq!(reads[1]["native_action"],"search_submit");
+                assert_eq!(reads[2]["native_from"],2);
+                let act=&log.iter().filter(|(m,_)|m=="driver/act").nth(1).unwrap().1;
+                assert_eq!(act["proposal"],json!({"verb":"click","ref":"e8","view":3}));
+                assert_ne!(act["arm"],true);
+                assert!(act["value"].is_null());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn search_follows_a_verified_value_across_ref_changes_without_repeating_the_submit() {
         for mode in ["ok", "becomes_enabled"] {
             let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);

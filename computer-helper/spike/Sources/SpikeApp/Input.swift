@@ -309,7 +309,7 @@ final class Input {
   /// with the real pointer again right before every press; it throws to send nothing more.
   /// `willPress` records the actual down event after the move and all checks, excluding any primer.
   func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode,
-    keepPointer: Bool = false, finalCheck: () throws -> Void = { throw Refusal("target_changed") },
+    keepPointer: Bool = false, keepFocus: Bool = false, finalCheck: () throws -> Void = { throw Refusal("target_changed") },
     willPress: () -> Void = {}, beforePost: () throws -> Void = {}) throws {
     guard let (down, up, mouse, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int64) = [
       "left": (.leftMouseDown, .leftMouseUp, .left, 0),
@@ -318,8 +318,9 @@ final class Input {
     ][button] else { throw Refusal("invalid_arguments") }
     try InputRequest.click(button: button, count: count)
     try validPoint(point, target)
-    if keepPointer {
-      guard mode == .foreground, count == 1, mouse == .left, Self.idlePointer(point) else { throw Refusal("target_changed") }
+    if keepPointer || keepFocus {
+      guard mode == .foreground, count == 1, mouse == .left, Self.idlePointer(keepPointer ? point : nil)
+      else { throw Refusal("target_changed") }
       try ax.verify(target)
       try guardSelfApproval(point)
     } else {
@@ -380,7 +381,7 @@ final class Input {
       press: { i in
         guard let d = mouseEvent(down, point, mouse) else { throw Refusal("event_creation_failed") }
         d.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-        if keepPointer {
+        if keepPointer || keepFocus {
           try Self.commitPointer(idle:{ Self.idlePointer(point) },finalCheck:finalCheck,willSend:willPress)
         } else { willPress() }
         try postGlobal(d)

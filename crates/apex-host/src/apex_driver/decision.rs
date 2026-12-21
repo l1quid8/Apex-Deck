@@ -1379,10 +1379,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let scrolling = goal.as_ref().is_some_and(progress::latest_message);
         let replaces_selection = goal.as_ref().is_some_and(Goal::selection_only);
         let cursor_only = replaces_selection || goal.as_ref().is_some_and(Goal::cursor_only);
-        let native_request = goal.as_ref().filter(|_| !acted && local_goal.is_none())
+        // Only this generation's verified replacement can request a native
+        // submit. Neither a proposed click nor an existing field value can.
+        let submit_read = edited_search.is_some() && local_goal.is_some() && acted
+            && run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
+        let native_request = if submit_read { Some(native_action::Kind::SearchSubmit) } else {
+            goal.as_ref().filter(|_| !acted && local_goal.is_none())
             .and_then(native_action::Kind::for_goal)
             .filter(|kind| kind.playback().is_none()
-                || run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle));
+                || run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle))
+        };
         let search_request = match goal.as_ref().map(progress::search_request).transpose() {
             Ok(request) => request.flatten(),
             Err(()) => return run.end(gen,"steer","search_site_unclear","I couldn't verify the search location"),
@@ -1460,10 +1466,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if replaces_selection && native_request != Some(native_action::Kind::Selection) {
             return run.end(gen, "steer", "selection_missing", "I couldn't confirm one selection to replace");
         }
-        let mut allow_image = vision && !replaces_selection;
+        let mut allow_image = vision && !replaces_selection && !submit_read;
         let observe_started = std::time::Instant::now();
         let mut observed = run.rpc.observe_for_action(view, allow_image, gen,
-            native_request.map(native_action::Kind::name), true).await;
+            native_request.map(native_action::Kind::name), !submit_read).await;
         let observed_at = std::time::Instant::now();
         run.alive(gen)?;
         let timing = observed.as_mut().ok().and_then(|raw| take_visual_timing(raw, view, allow_image));
@@ -1796,6 +1802,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         let mut refreshed = None;
         if let Some(draft) = draft {
+            if draft.kind == native_action::Kind::SearchSubmit && (!submit_read || !browser
+                || !matches!(&search,Some(progress::Search::Submit { button,.. }) if *button == draft.field)) {
+                return run.end(gen,"steer","search_changed","I couldn't verify the search button");
+            }
             let playback = draft.kind.playback();
             if let Some(expected) = playback {
                 if !browser || !matches!(&selection,Some(progress::Selection::Playback{pause,..}) if *pause == expected) {
@@ -1846,7 +1856,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             // No approval or effect has been issued for the draft. Everything
             // downstream uses the newly minted view and exact action.
-            refreshed = native_action::Refreshed::bind(draft, fresh, handles.get("v1"));
+            let literal = if draft.kind == native_action::Kind::SearchSubmit { None } else { handles.get("v1") };
+            refreshed = native_action::Refreshed::bind(draft, fresh, literal);
             proposal.view = fresh;
             observation.view = fresh;
             view = fresh;

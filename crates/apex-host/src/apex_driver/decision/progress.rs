@@ -137,6 +137,12 @@ pub(super) enum Search {
 }
 
 impl Search {
+    pub(super) fn bound_submit(obs: &Observation, target: &str) -> bool {
+        unique(obs, search_button).is_some_and(|b| b.enabled && b.element_ref == target)
+            && unique(obs, search_box).is_some_and(|field| field.enabled && field.element_ref != target
+                && field.value.as_ref().is_some_and(|v| !v.is_empty() && v.trim()==v && v.chars().count()<=120))
+    }
+
     pub(super) fn start(tail: String, obs: &Observation) -> Result<Option<Self>, ()> {
         // A simple search can still need the general planner (open a browser
         // first). An ordinal follow-up must never escape the result guard.
