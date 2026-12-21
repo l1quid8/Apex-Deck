@@ -52,7 +52,7 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
     private final Object keyLock = new Object();
     private final Object nativeLock = new Object();
     private boolean registered;
-    private boolean destroyed;
+    private volatile boolean destroyed;
 
     // ---- Lifecycle ---------------------------------------------------------
 
@@ -65,15 +65,18 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
 
     @Override
     protected void handleOnDestroy() {
-        synchronized (nativeLock) {
-            // Set first, so a shutdown() still running on its own thread can't
-            // start the bridge back up after the plugin is gone.
-            destroyed = true;
-            if (registered) {
+        // Set on this thread, before anything else, so a shutdown() still running
+        // on its own thread can't start the bridge back up after the plugin is
+        // gone. The shutdown itself runs off the main thread: Rust waits for
+        // every task and endpoint to close, which can take a while.
+        destroyed = true;
+        new Thread(() -> {
+            synchronized (nativeLock) {
+                if (!registered) return;
                 registered = false;
                 ApexRemoteNative.nativeShutdown();
             }
-        }
+        }, "apex-remote-destroy").start();
         super.handleOnDestroy();
     }
 
