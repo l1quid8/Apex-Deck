@@ -1,4 +1,4 @@
-//! One local operation, initiated by an unambiguous request. Only the
+//! Local operations initiated by an unambiguous request. Only the
 //! helper sees the original document contents or the rest of the tab list.
 //! A model cannot propose this operation or choose any of its arguments.
 
@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 pub(super) enum Operation<'a> {
     NewLine(&'a str),
+    Focus(&'a str),
+    Append { name: &'a str, text: &'a str },
     Replace(&'a str, &'a str),
     Select(&'a str, u32),
     Undo,
@@ -19,6 +21,8 @@ impl Operation<'_> {
     fn wire(&self) -> Value {
         match self {
             Self::NewLine(text) => json!({"kind":"new_line","text":text}),
+            Self::Focus(name) => json!({"kind":"focus","name":name}),
+            Self::Append { name, text } => json!({"kind":"append","name":name,"text":text}),
             Self::Replace(find, text) => json!({"kind":"replace","find":find,"text":text}),
             Self::Select(find, n) => json!({"kind":"select","find":find,"ordinal":n}),
             Self::Undo => json!({"kind":"undo"}),
@@ -30,6 +34,8 @@ impl Operation<'_> {
     fn question(&self) -> String {
         match self {
             Self::NewLine(text) => format!("Add “{text}” on a new line at the end of this document?"),
+            Self::Focus(name) => format!("Bring the open document “{name}” to the front?"),
+            Self::Append { name, text } => format!("Append “{text}” to the end of “{name}”?"),
             Self::Replace(find, text) => format!("Replace “{find}” with “{text}” in this document?"),
             Self::Select(find, n) => format!("Select occurrence {n} of “{find}” in this document?"),
             Self::Undo => "Ask the focused document to undo its last typing edit?".into(),
@@ -69,6 +75,31 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         }).ok_or(())
     };
     let op = match words.as_slice() {
+        ["add" | "append" | "insert","v1","at","the","end","of",target] |
+        ["append","v1","to",target] => {
+            // Keep the spelling of a filename. Never interpret a path or
+            // turn a missing destination into a request to type at focus.
+            let quoted = *target == "v2";
+            let name = if quoted {
+                literal("v2")?
+            } else {
+                let original = goal.text.trim();
+                let leaf = original.strip_suffix('.').unwrap_or(original)
+                    .split_whitespace().last().ok_or(())?;
+                if !leaf.contains('.') { return Err(()); }
+                leaf
+            };
+            if goal.handles.len() != if quoted { 2 } else { 1 }
+                || name.encode_utf16().count() > 100 || name.trim() != name
+                || name.starts_with('.') || name.ends_with('.') || name.contains("..")
+                || !name.chars().any(char::is_alphanumeric)
+                || !name.chars().all(|c| c.is_alphanumeric() || " ._-()".contains(c)) {
+                return Err(());
+            }
+            Operation::Append { name, text: literal("v1")? }
+        }
+        ["append", ..] if words.contains(&"to") => return Err(()),
+        ["add" | "append" | "insert", ..] if words.contains(&"end") => return Err(()),
         ["switch" | "go", "to", "the", "tab", "titled" | "named", "v1"]
             if goal.handles.len() == 1 => Operation::Tab(literal("v1")?),
         ["switch" | "go", "to", "the", "tab", "titled" | "named", ..] => return Err(()),
@@ -114,14 +145,24 @@ impl Ready {
     }
 }
 
-fn reference<'a>(value: &'a Value, view: u64, kind: &str) -> Option<&'a str> {
-    if value.as_object()?.len() != 3 || value["view"].as_u64()? != view || value["native_kind"] != kind {
+fn reference<'a>(value: &'a Value, view: u64, kind: &str, locating: bool) -> Option<(&'a str,bool)> {
+    if value.as_object()?.len() != 3 + usize::from(locating) || value["view"].as_u64()? != view || value["native_kind"] != kind {
         return None;
     }
-    value["native_ref"].as_str().filter(|s| is_element_ref(s))
+    let focused = locating && value["focused"].as_bool()?;
+    Some((value["native_ref"].as_str().filter(|s| is_element_ref(s))?,focused))
 }
 
 pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>) -> Option<()> {
+    if let Operation::Append { name, .. } = &op {
+        // Only a verified handoff or an exact already-focused destination
+        // may proceed. The append always starts a new observation pair.
+        perform(run,gen,rev,level,Operation::Focus(name)).await?;
+    }
+    perform(run,gen,rev,level,op).await
+}
+
+async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>) -> Option<()> {
     let caps = (run.deps.caps)();
     if !caps.decide || !caps.supervised || level != Level::Supervised {
         return run.end(gen,"warn","needs_supervised","This action needs supervised mode");
@@ -140,13 +181,18 @@ pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Ope
     };
     let operation = op.wire();
     let menu = matches!(op, Operation::Undo | Operation::Save);
+    let locating = matches!(op, Operation::Focus(_));
     let initial = next()?;
     let frame = run.rpc.frame();
     let draft = run.rpc.observe_direct(initial,gen,kind,&operation,None).await.ok();
     run.alive(gen)?;
-    let field = draft.as_ref().and_then(|v| reference(v,initial,kind));
+    let field = draft.as_ref().and_then(|v| reference(v,initial,kind,locating));
     run.deps.activity.log("observe",json!({"view":initial,"parsed":field.is_some()}));
+    if field.is_some_and(|(_,focused)| focused) { return Some(()); }
     if field.is_none() {
+        if locating {
+            return run.end(gen,"steer","document_unavailable","I couldn't identify one open document with that exact name");
+        }
         if tab {
             return run.end(gen,"steer","tab_unavailable","I couldn't confirm one other tab with that exact title");
         }
@@ -159,19 +205,21 @@ pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Ope
     let fresh = run.rpc.observe_direct(view,gen,kind,&operation,Some(initial)).await.ok();
     run.alive(gen)?;
     let current = run.rpc.frame();
-    let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view,kind)) == field;
+    let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view,kind,locating)) == field;
     run.deps.activity.log("native_refresh",json!({"view":view,"matched":matched,"repainted":frame.1!=current.1}));
     if !matched {
         if tab { return run.end(gen,"steer","tab_changed","The browser changed, so I stopped"); }
         return run.end(gen,"steer","document_changed","The document or selection changed, so I stopped");
     }
-    if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
+    if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot, if locating { 2 } else { 1 }) {
         return run.end(gen,"warn","budget_limit","That's my limit for this session");
     }
     let bound = Ready { view, operation, kind };
     let selecting = matches!(op,Operation::Select(..));
     let doing = match op {
+        Operation::Focus(_) => "Bringing the document forward",
         Operation::Select(..) => "Selecting text",
+        Operation::Append { .. } => "Appending text",
         Operation::Undo => "Requesting Undo",
         Operation::Save => "Requesting Save",
         Operation::Tab(..) => "Switching tabs",
@@ -185,6 +233,13 @@ pub(super) async fn execute(run: &Run, gen: u64, rev: u64, level: Level, op: Ope
         if core.planning_generation != gen { return None; }
         core.settle_sent(false,confirmed,receipt.effects == 1 ||
             matches!(receipt.status,ReceiptStatus::Verified|ReceiptStatus::Uncertain));
+    }
+    if locating {
+        return if confirmed {
+            Some(())
+        } else {
+            run.end(gen,"warn","document_unverified","I couldn't verify the window switch, so I stopped before editing")
+        };
     }
     if tab {
         return if confirmed {
@@ -226,6 +281,30 @@ mod tests {
         for other in ["Replace the mail field with “Hi”","Type “Hello”","Find “a word”",
                       "Replace the selection with “yes”", "Press Return"] {
             assert!(parse(&Goal::parse(other).unwrap()).unwrap().is_none(),"{other}");
+        }
+    }
+
+    #[test]
+    fn named_append_is_literal_and_never_implicit_typing() {
+        for (request, name, suffix) in [
+            ("Add “✅” at the end of Log.txt.", "Log.txt", "✅"),
+            ("Append “ end” to “Field Notes.md”.", "Field Notes.md", " end"),
+            ("Insert “Ö” at the end of “Édition 9.txt”", "Édition 9.txt", "Ö"),
+        ] {
+            let goal = Goal::parse(request).unwrap();
+            let Ok(Some(operation)) = parse(&goal) else { panic!("missing named operation") };
+            assert_eq!(operation.wire(),json!({"kind":"append","name":name,"text":suffix}));
+        }
+        for request in [
+            "Add “X” at the end of A.txt and save.", "Add “X” at the end of A.txt, then send",
+            "Append “X” to ../File.txt", "Append “X” to “dir/leaf.txt”",
+            "Append “X” to “.hidden”", "Append “X” to file:///Folder/Leaf.txt",
+            "Append “X” to “File.txt ”", "Append “X” to “File\u{202e}txt”",
+            "Append “X” to “A.txt” or “B.txt”", "Append “X” to the newest file",
+            "Add “X” at the end of file", "Add X at the end of A.txt",
+            "Insert “X” at the end of ", "Add “X” at the end of A.txt..",
+        ] {
+            assert!(Goal::parse(request).is_none_or(|g|parse(&g).is_err()),"{request}");
         }
     }
 

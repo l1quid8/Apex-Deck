@@ -2,11 +2,26 @@
 import AppKit
 import SpikeCore
 
+/// One literal last path component, kept in the spelling the person supplied.
+/// No path, resolver, or implicit extension crosses the wire.
+struct LiveDocumentName: Equatable {
+  let units: [UInt16]
+  init?(_ raw: Any?) {
+    guard let name = raw as? String, (1...100).contains(name.utf16.count),
+      !name.hasPrefix("."), !name.hasSuffix("."), !name.contains(".."),
+      !name.hasPrefix(" "), !name.hasSuffix(" "),
+      name.unicodeScalars.contains(where: { $0.properties.isAlphabetic || $0.properties.numericType != nil }),
+      name.unicodeScalars.allSatisfy({ $0.properties.isAlphabetic || $0.properties.numericType != nil
+        || " ._-()".unicodeScalars.contains($0) }) else { return nil }
+    units = Array(name.utf16)
+  }
+}
+
 /// Host-owned, whole-request operations. No range, shortcut, filename or
 /// field reference is supplied by a model. Compare literals as UTF-16,
 /// since Swift String equality also accepts different encodings of a glyph.
 struct LiveDocumentOperation: Equatable {
-  enum Kind: String { case newLine = "new_line", replace, select, undo, save }
+  enum Kind: String { case newLine = "new_line", focus, append, replace, select, undo, save }
   var menu: LiveDocumentMenu.Command? {
     switch kind {
     case .undo: return .undo
@@ -15,6 +30,7 @@ struct LiveDocumentOperation: Equatable {
     }
   }
   let kind: Kind
+  private(set) var name: LiveDocumentName?
   let find: [UInt16]
   let text: [UInt16]
   let ordinal: Int
@@ -29,6 +45,19 @@ struct LiveDocumentOperation: Equatable {
     }
     self.kind = kind
     switch kind {
+    case .focus:
+      guard fields.count == 2, let name = LiveDocumentName(fields["name"]) else { return nil }
+      self.name = name
+      self.find = []
+      self.text = []
+      self.ordinal = 0
+    case .append:
+      guard fields.count == 3, let name = LiveDocumentName(fields["name"]),
+        let text = literal("text") else { return nil }
+      self.name = name
+      self.find = []
+      self.text = text
+      self.ordinal = 0
     case .undo, .save:
       guard fields.count == 1 else { return nil }
       self.find = []
@@ -57,11 +86,14 @@ struct LiveDocumentOperation: Equatable {
   /// Deliberately bounded. Never normalize the file or split a grapheme.
   /// An overlapping match gives two plausible ways of counting occurrences.
   func resolve(value: String, selection: NSRange) -> LiveDocumentPlan? {
-    guard menu == nil, selection.length == 0, value.utf16.count <= 8192,
+    guard menu == nil, kind != .focus, selection.length == 0, value.utf16.count <= 8192,
       LiveFocusedEdit.validSelection(selection,in:value) else { return nil }
     let units = Array(value.utf16)
     let range: NSRange, insert: [UInt16]
-    if kind == .newLine {
+    if kind == .append {
+      range = NSRange(location:units.count,length:0)
+      insert = text
+    } else if kind == .newLine {
       guard !units.isEmpty, selection.location == units.count,
         value.last?.isNewline == false else { return nil }
       let separators = Set(value.filter(\.isNewline))
@@ -93,7 +125,8 @@ struct LiveDocumentOperation: Equatable {
     let caret = NSRange(location:range.location+insert.count,length:0)
     guard result.utf16.elementsEqual(changed), LiveFocusedEdit.validSelection(caret,in:result),
       LiveFocusedEdit.validSelection(NSRange(location:range.location,length:0),in:result) else { return nil }
-    return LiveDocumentPlan(range:range,replacement:String(decoding:insert,as:UTF16.self),result:result,caret:caret)
+    return LiveDocumentPlan(range:range,replacement:String(decoding:insert,as:UTF16.self),result:result,
+      caret:caret,moveToEnd:kind == .append && range != selection)
   }
 }
 
@@ -115,12 +148,13 @@ struct LiveDocumentPlan {
   let replacement: String?
   let result: String
   let caret: NSRange
+  var moveToEnd = false
 
   /// A single attempt. Selection itself is an effect. In particular, a
   /// cancellation after selecting must leave the range alone and stop.
   func apply(check: (NSRange) throws -> Void, select: (NSRange) throws -> Void,
     write: (String) throws -> Void, verify: (String,NSRange) throws -> Bool) throws -> Bool {
-    if range.length > 0 { try select(range) }
+    if range.length > 0 || moveToEnd { try select(range) }
     // Selection-only requests must prove that nothing else changed too.
     try check(range)
     if let replacement { try write(replacement) }

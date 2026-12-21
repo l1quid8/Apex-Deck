@@ -195,15 +195,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   #endif
   private var table = ViewTable<AXUIElement>()
   private var target: WindowTarget?
-  private var capture: LiveCapture?
+  private let streams = LiveCaptureSlot()
+  private var capture: LiveCapture? { streams.current }
   private var captureStarted = false
   var captureContinuity: UInt64? { captureStarted ? capture?.continuity : nil }
   /// Called on the capture queue for each material repaint, already bound to the session's notice. It carries the
   /// capture's generation as well as its revision: a new capture starts counting again from one (review of 805f34df).
   private var onFrame: (@Sendable (UInt64, UInt64) -> Void)?
-  /// Which capture this binding is, handed to the new `LiveCapture`. Only ever counts up, so a late notice from the
-  /// window before it is told apart from the current one.
-  private var frameGeneration: UInt64 = 0
   private var timing = LiveObservationTiming()
   func observationTiming(for view: UInt64) -> [String: Any]? { timing.fields(for: view) }
   private var appName = ""
@@ -224,6 +222,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private typealias EditScene = LiveEditScene<AXUIElement>
   private var nativeEdit: (view: UInt64, scene: EditScene, kind: String, exempt: [CGRect])?
   private var documentMenu: (view: UInt64, menu: LiveDocumentMenu, refreshed: Bool)?
+  private struct NamedWindow {
+    let view: UInt64
+    let proof: LiveDocumentWindow.Proof
+    let ready, refreshed: Bool
+  }
+  private var namedWindow: NamedWindow?
   private var nativeTab: TabView?
   private typealias Player = LivePlayer<AXUIElement>
   private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect], pause: Bool)
@@ -342,6 +346,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   /// Drops the previous binding (capture, input latch, tap listener) before a new goal binds its own.
   private func releaseTarget() {
+    namedWindow = nil
     nativeEdit = nil
     nativeTab = nil
     documentMenu = nil
@@ -350,7 +355,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     webView = nil
     matchedTitle = nil
     searchBinding = nil
-    capture?.stop(); capture = nil; captureStarted = false
+    streams.retire(); captureStarted = false
     if let listener { activity?.remove(listener); self.listener = nil }
     latch.stop()
     target = nil; resolved = nil; frozen = nil; observedFocus = nil; lastElementCount = -1
@@ -422,10 +427,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     latch.setTarget(row.pid); latch.start()
     listener = activity?.add(latch)
     // Capture is optional: without Screen Recording the AX-only projection still works.
-    frameGeneration &+= 1
-    let capture = LiveCapture(windowID: CGWindowID(row.windowID), generation: frameGeneration)
-    capture.onFrameChange = onFrame
-    self.capture = capture
+    guard let frameGeneration = streams.reserveGeneration() else { releaseTarget(); throw Refusal("target_gone") }
+    let capture = LiveCapture(windowID: CGWindowID(row.windowID), generation: frameGeneration, expectedOwner:row.pid)
+    guard streams.install(capture,onFrame:onFrame) else { releaseTarget(); throw Refusal("target_gone") }
     let started = DispatchSemaphore(value: 0)
     var ok = false
     capture.start { result in if case .success = result { ok = true }; started.signal() }
@@ -2785,9 +2789,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   func abortDial() { dials.abort() }
 
   func close() {
+    streams.shutdown()
     pageTracker.reset(closing: true)
     guard dials.shutdown() else { return }
-    capture?.stop()
     if let listener { activity?.remove(listener) }
     latch.stop()
     pages?.close()
@@ -2949,6 +2953,131 @@ extension LiveHelperBackend {
 
 extension LiveHelperBackend {
   /// No keyboard emulation, pasteboard, selection retry or synthetic Return.
+  /// A document window ref has no authority over the general view table.
+  private func clearForDocumentWindow() {
+    nativeEdit = nil
+    nativeTab = nil
+    documentMenu = nil
+    nativePlayer = nil
+    pageTracker.reset()
+    webView = nil
+    matchedTitle = nil
+    searchBinding = nil
+    resolved = nil
+    frozen = nil
+    observedFocus = nil
+    lastElementCount = -1
+    lastEdit = nil
+    table = ViewTable<AXUIElement>()
+  }
+
+  private func documentProof(_ name: LiveDocumentName, front: WindowTarget) -> LiveDocumentWindow.Proof? {
+    let state = latch.state()
+    guard !state.1, state.2, front.launch != nil, !ax.browser(front.app), !ElectronAccess.bundled(front.app)
+    else { return nil }
+    let proof = ax.withDeadline(0.6) {
+      LiveDocumentWindow.proof(name,front:front,epoch:state.0,projector:projector)
+    }
+    let after = latch.state()
+    guard !after.1, after.2, after.0 == state.0 else { return nil }
+    return proof
+  }
+
+  func locateDocument(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?, exempt: [CGRect]) -> Bool? {
+    #if APEX_DRIVER_PRACTICE
+    return nil
+    #else
+    let previous = namedWindow
+    namedWindow = nil
+    clearForDocumentWindow()
+    guard operation.kind == .focus, let name = operation.name, let t = target,
+      let continuity = captureContinuity, let proof = documentProof(name,front:t), continuity == captureContinuity
+    else { return nil }
+    let focused = proof.destination.windowID == t.windowID
+    if let from {
+      guard let previous, previous.view == from, !previous.refreshed, !previous.ready, !focused,
+        previous.proof.matches(proof,raised:false) else { return nil }
+    }
+    observedWindowFrame = t.frame
+    namedWindow = NamedWindow(view:view,proof:proof,ready:focused,refreshed:from != nil)
+    return focused
+    #endif
+  }
+
+  private func raiseDocument(_ operation: LiveDocumentOperation, view: UInt64, id: String,
+    checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    let request = namedWindow
+    namedWindow = nil
+    guard let t = target, let old = capture, let continuity = captureContinuity,
+      let request, request.view == view, request.refreshed, !request.ready, operation.kind == .focus,
+      let name = operation.name, request.proof.name == name, request.proof.source == t.windowID,
+      request.proof.destination.windowID != t.windowID, let nextGeneration = streams.reserveGeneration()
+    else { throw LiveNotDelivered(code:"target_changed") }
+    let approved = request.proof, destination = approved.destination
+    let owner = t.app.processIdentifier, root = AXUIElementCreateApplication(owner)
+    let attempt = LiveDocumentAttempt()
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    func gate() throws {
+      try Self.lastCheck(.foreground,stillOpen:{
+        try checkDelivery(attempt.sent)
+        try self.latch.check(id,epoch:approved.epoch)
+        guard self.capture === old, old.continuity == continuity else { throw Refusal("frame_changed") }
+      },targetInFront:{
+        t.app.isActive && !t.app.isTerminated && t.app.launchDate == t.launch &&
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == owner
+      })
+    }
+    func checkDestination() throws {
+      try gate()
+      guard same(element(root,kAXFocusedWindowAttribute),destination.window),
+        same(element(root,kAXFocusedUIElementAttribute),approved.field),
+        windowNumber(destination.window) == destination.windowID else { throw Refusal("target_changed") }
+      try gate()
+    }
+    do {
+      try gate()
+      guard let current = documentProof(name,front:t), approved.matches(current,raised:false)
+      else { throw Refusal("target_changed") }
+      try attempt.set(gate:gate) {
+        AXUIElementPerformAction(destination.window,kAXRaiseAction as CFString)
+      }
+      try LiveDocumentWindow.waitForRaise(read:{ limit in
+        guard let window = LiveDocumentWindow.focused(root,kAXFocusedWindowAttribute,until:limit) else { return .other }
+        if CFEqual(window,destination.window) { return .destination }
+        return CFEqual(window,t.window) &&
+          same(LiveDocumentWindow.focused(root,kAXFocusedUIElementAttribute,until:limit),approved.responder)
+          ? .source : .other
+      },check:gate)
+      guard let focused = documentProof(name,front:destination), approved.matches(focused,raised:true)
+      else { throw Refusal("target_changed") }
+      try checkDestination()
+      let next = LiveCapture(windowID:destination.windowID,generation:nextGeneration,
+        expectedOwner:owner,documentOnly:true)
+      guard streams.stage(next,replacing:old) else { throw Refusal("capture_unavailable") }
+      defer { streams.discard(next) }
+      try checkDestination()
+      guard try streams.awaitFirstFrame(next,check:checkDestination),
+        let pinned = documentProof(name,front:destination), focused.matches(pinned,raised:false)
+      else { throw Refusal("target_changed") }
+      try checkDestination()
+      guard streams.promote(next,replacing:old,continuity:continuity),
+        capture === next, next.continuity == 0 else {
+        streams.retire()
+        captureStarted = false
+        throw Refusal("capture_unavailable")
+      }
+      // Do not rebind the app or restart the takeover latch. Only the
+      // captured window has changed. A new approval is required for input.
+      clearForDocumentWindow()
+      target = destination
+      observedWindowFrame = destination.frame
+      lastTitle = destination.title
+      namedWindow = NamedWindow(view:view,proof:pinned,ready:true,refreshed:false)
+      return true
+    } catch { throw Self.settled(error,sent:attempt.sent,acting:false) }
+  }
+
   private func documentPlan(_ operation: LiveDocumentOperation, view: UInt64, in t: WindowTarget)
     -> (EditScene,LiveDocumentPlan)? {
     guard let edit = nativeEdit, edit.kind == "document", edit.view == view,
@@ -2959,6 +3088,20 @@ extension LiveHelperBackend {
 
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool {
     guard let t = target else { return false }
+    if let name = operation.name {
+      let located = namedWindow
+      namedWindow = nil
+      guard operation.kind == .append, let located, located.ready, !located.refreshed,
+        from == nil || located.view == from, located.proof.name == name,
+        let (scene,_) = documentPlan(operation,view:view,in:t),
+        let current = documentProof(name,front:t), located.proof.matches(current,raised:false),
+        current.source == current.destination.windowID, scene.epoch == current.epoch,
+        CFEqual(current.field,scene.field.handle), scene.document == current.inventory.file.address,
+        let value = scene.field.value, current.original.matches(value,scene.selection) else { return false }
+      namedWindow = NamedWindow(view:view,proof:current,ready:true,refreshed:from != nil)
+      return true
+    }
+    namedWindow = nil
     if let command = operation.menu {
       guard let edit = nativeEdit, edit.kind == "document", edit.view == view,
         canReturn(edit.scene,in:t),
@@ -2976,11 +3119,24 @@ extension LiveHelperBackend {
 
   private func applyDocument(_ operation: LiveDocumentOperation, view: UInt64, id: String,
     checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    if operation.kind == .focus {
+      return try raiseDocument(operation,view:view,id:id,checkDelivery:checkDelivery)
+    }
+    let located = namedWindow
+    namedWindow = nil
     guard let t = target, let edit = nativeEdit, edit.kind == "document", edit.view == view,
       let value = edit.scene.field.value, canReturn(edit.scene,in:t)
     else { throw LiveNotDelivered(code:"target_changed") }
     let scene = edit.scene
     let approved = documentMenu
+    let destination: LiveDocumentWindow.Proof?
+    if let name = operation.name {
+      guard operation.kind == .append, let located, located.ready, located.refreshed, located.view == view,
+        located.proof.name == name, located.proof.epoch == scene.epoch, located.proof.source == t.windowID,
+        CFEqual(located.proof.field,scene.field.handle), located.proof.original.matches(value,scene.selection)
+      else { throw LiveNotDelivered(code:"target_changed") }
+      destination = located.proof
+    } else { destination = nil }
     documentMenu = nil
     nativeEdit = nil
     let field = scene.field.handle
@@ -2993,6 +3149,12 @@ extension LiveHelperBackend {
     }
     func check(_ text: String, _ range: NSRange) throws {
       try gate()
+      if let destination {
+        guard let inventory = self.ax.withDeadline(0.4,{ LiveDocumentWindow.inventory(destination.name,front:t) }),
+          destination.inventory.matches(inventory), inventory.selected.id == t.windowID,
+          LiveEditDocument.read(field,window:t.window,operation:"document") == inventory.file.address
+        else { throw Refusal("target_changed") }
+      }
       guard self.ownsEditor(scene,window:t,exempt:edit.exempt),
         LiveEditDocument.quiet(window:t.window,field:field),
         let selected = string(field,kAXSelectedTextAttribute),
@@ -3028,7 +3190,7 @@ extension LiveHelperBackend {
       guard let plan = operation.resolve(value:value,selection:scene.selection)
         else { throw Refusal("target_changed") }
       return try plan.apply(check:{ range in
-        if range.length > 0 {
+        if range.length > 0 || plan.moveToEnd {
           // Only our selection may differ, even when it is the final effect.
           guard let (now,_,_) = self.readEditor(t,kind:"document",exempt:edit.exempt),
             scene.matches(now,afterSelecting:range,same:Self.identical) else { throw Refusal("field_changed") }

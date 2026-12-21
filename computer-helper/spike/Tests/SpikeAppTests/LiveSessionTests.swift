@@ -49,6 +49,12 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   var timing: [String: Any]?
   func observationTiming(for view: UInt64) -> [String: Any]? { timing }
   var exactField: String?
+  var documentFront: Bool?
+  var focusStream = true
+  var promotedContinuity: UInt64 = 0
+  func locateDocument(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?, exempt: [CGRect]) -> Bool? {
+    documentFront
+  }
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { exactField }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { exactField != nil }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
@@ -92,6 +98,10 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     try checkDelivery(false)
     delivered.append(act)
     if let afterEffect { afterEffect(); try checkDelivery(true) }
+    if case .document(let operation) = act, operation.kind.rawValue == "focus", focusStream {
+      captureContinuity = promotedContinuity
+      repaint?(2,1)
+    }
     return result
   }
   func dial(view: UInt64, ref: String, op: String, value: Double?) throws -> (value: Double, min: Double, max: Double) {
@@ -149,10 +159,12 @@ final class LiveSessionTests: XCTestCase {
   }
   @discardableResult private func call(_ method: String, _ extra: [String: Any] = [:]) -> [String: Any]? {
     sink.lock(); let before = sent.count; sink.unlock()
+    let request = nextID
     live.receive(line(method, extra))
     drain()
     sink.lock(); defer { sink.unlock() }
-    return sent.count > before ? sent.last : nil
+    // A frame notice from the new window can race the action reply.
+    return sent.dropFirst(before).last { $0["id"] as? Int == request }
   }
   private func result(_ r: [String: Any]?) -> [String: Any] { (r?["result"] as? [String: Any]) ?? [:] }
   private func error(_ r: [String: Any]?) -> String? { (r?["error"] as? [String: Any])?["message"] as? String }
@@ -1464,6 +1476,63 @@ final class LiveSessionTests: XCTestCase {
       if mode=="return" { p=["verb":"press_key","view":view,"keys":"return"] }
       _ = act(p,value:mode=="return" ? nil : (mode=="empty" ? "" : "new"),view:view,arm:mode=="arm")
       XCTAssertEqual(backend.delivered.count,mode=="ok" ? 1 : 0,mode)
+    }
+  }
+
+  func testNamedAppendNeedsItsOwnWindowProofAndApproval() {
+    for mode in ["already","behind","unbound","declined","stale","uncertain","noStream","takeover","recovered",
+      "wrongName","generation","noSecondApproval","closed","rebound","replay"] {
+      setUp()
+      call("driver/fence",["open":false,"planning_generation":1,"intent_revision":1])
+      call("driver/target")
+      backend.exactField = "e2"
+      backend.documentFront = mode == "already"
+      backend.focusStream = mode != "noStream"
+      if mode == "recovered" { backend.promotedContinuity = 1 }
+      let focus = ["kind":"focus","name":"Plans.txt"]
+      let append = ["kind":"append","name":mode == "wrongName" ? "Different.txt":"Plans.txt","text":"OK"]
+      func read(_ op:[String:String],_ view:Int,_ from:Int? = nil) -> [String:Any] {
+        var p: [String:Any] = ["native_action":"document","document":op,"view":view,"detail":"ax",
+          "planning_generation":mode == "generation" && view >= 3 ? 2:1]
+        if let from { p["native_from"] = from }
+        return result(call("driver/observe",p))
+      }
+      if mode == "unbound" {
+        XCTAssertTrue(read(append,1).isEmpty,"No previous matching window")
+        continue
+      }
+      let first = read(focus,1)
+      XCTAssertEqual(Set(first.keys),["native_kind","native_ref","view","focused"],mode)
+      XCTAssertEqual(first["focused"] as? Bool,mode=="already")
+      if mode != "already" {
+        XCTAssertEqual(read(focus,2,1)["focused"] as? Bool,false)
+        if mode != "declined" {
+          call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+          approve(action1)
+          if mode == "uncertain" { backend.result = nil }
+          let receipt = act(["view":2,"verb":"document","operation":focus],view:2)
+          if mode == "recovered" { XCTAssertEqual(receipt["status"] as? String,"uncertain") }
+          XCTAssertEqual(backend.delivered.count,1,mode)
+          backend.result = true
+        }
+      }
+      if mode == "generation" { call("driver/fence",["open":false,"planning_generation":2]) }
+      if mode == "closed" { call("driver/fence",["open":false,"planning_generation":1]) }
+      if mode == "rebound" { call("driver/target") }
+      if mode == "stale" { backend.captureContinuity = 12 }
+      if mode == "takeover" { live.human(LiveHumanEvent(kind:.pointerButton,location:CGPoint(x:300,y:300))) }
+      let draft = read(append,3)
+      guard ["already","behind","noSecondApproval","replay"].contains(mode) else {
+        XCTAssertTrue(draft.isEmpty,mode)
+        continue
+      }
+      XCTAssertEqual(draft["native_ref"] as? String,"e2",mode)
+      XCTAssertEqual(read(append,4,3)["native_ref"] as? String,"e2",mode)
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+      if mode != "noSecondApproval" { approve(action2) }
+      _ = act(["view":4,"verb":"document","operation":append],view:4,id:action2)
+      XCTAssertEqual(backend.delivered.count,["already","noSecondApproval"].contains(mode) ? 1:2,mode)
+      if mode == "replay" { XCTAssertTrue(read(append,5).isEmpty) }
     }
   }
 

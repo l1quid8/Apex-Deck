@@ -11,6 +11,10 @@ final class LiveProjector {
   static let maxDepth = 24, maxNodes = 8000, maxJPEGBytes = 1_500_000
   static let longEdge = 1280.0
 
+  static func deadline(now: Double, budget: Double, outer: Double?) -> Double {
+    min(now + budget,outer ?? .infinity)
+  }
+
   // The two AppKit practice tables have no headers or non-row children.
   // Other applications can expose extra controls, so retain the full tree there.
   private let practiceTables: Bool
@@ -57,7 +61,7 @@ final class LiveProjector {
     let key = "axDeadline"
     let dict = Thread.current.threadDictionary
     let previous = dict[key]
-    let deadline = ProcessInfo.processInfo.systemUptime + budget
+    let deadline = Self.deadline(now:ProcessInfo.processInfo.systemUptime,budget:budget,outer:previous as? Double)
     dict[key] = deadline
     defer { if let previous { dict[key] = previous } else { dict.removeObject(forKey: key) } }
 

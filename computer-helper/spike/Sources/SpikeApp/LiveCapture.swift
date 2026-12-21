@@ -10,6 +10,9 @@ import SpikeCore
 /// no audio, no cursor, no files. Bookkeeping lives in `LiveRevisions` (pure, tested).
 final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   private let windowID: CGWindowID
+  private let expectedOwner: pid_t?
+  private let documentOnly: Bool
+  private let control = DispatchQueue(label:"dev.apexdeck.live-capture.control")
   private let lock = NSLock()
   private let queue = DispatchQueue(label: "dev.apexdeck.live-capture")
   private var revs = LiveRevisions(startedAt: ProcessInfo.processInfo.systemUptime)
@@ -38,9 +41,11 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   /// Called on the capture queue with each new revision. Coalesced: one call per frame that moved.
   var onFrameChange: (@Sendable (UInt64, UInt64) -> Void)?
 
-  init(windowID: CGWindowID, generation: UInt64 = 0) {
+  init(windowID: CGWindowID, generation: UInt64 = 0, expectedOwner: pid_t? = nil, documentOnly: Bool = false) {
     self.windowID = windowID
     self.generation = generation
+    self.expectedOwner = expectedOwner
+    self.documentOnly = documentOnly
   }
 
   /// Identical thumbnails can represent different positions or scales, even after a resize.
@@ -170,11 +175,24 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     if let notice { onFrameChange?(generation, notice) }
   }
 
+  /// Start and stop issuance share a serial queue. A platform callback
+  /// may still report success after stop, so retire that stream again.
+  static func issueStart(current: @escaping () -> Bool, start: (@escaping (Bool) -> Void) -> Void,
+    retire: @escaping () -> Void, done: @escaping (Bool) -> Void) {
+    guard current() else { done(false); return }
+    start { success in
+      let accepted = success && current()
+      if success && !accepted { retire() }
+      done(accepted)
+    }
+  }
+
   /// Always reports `capture_unavailable` on any failure so AX-only observation still works.
   func start(_ done: @escaping (Result<Void, Refusal>) -> Void) {
     guard CGPreflightScreenCaptureAccess() else { return done(.failure(Refusal("capture_unavailable"))) }
     SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { [self] content, error in
       guard error == nil, let window = content?.windows.first(where: { $0.windowID == windowID }),
+        expectedOwner == nil || window.owningApplication?.processID == expectedOwner,
         window.frame.width >= 1, window.frame.height >= 1 else {
         return done(.failure(Refusal("capture_unavailable")))
       }
@@ -186,12 +204,12 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       config.capturesAudio = false
       config.queueDepth = 3
       config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
-      if #available(macOS 14.2, *) { config.includeChildWindows = true }
+      if #available(macOS 14.2, *) { config.includeChildWindows = !documentOnly }
       if #available(macOS 14.0, *) { config.ignoreShadowsSingleWindow = true }
       let filter = SCContentFilter(desktopIndependentWindow: window)
       let stream = SCStream(filter: filter, configuration: config, delegate: self)
       lock.lock()
-      if stopped { lock.unlock(); return done(.failure(Refusal("capture_unavailable"))) }
+      if stopped || self.stream != nil { lock.unlock(); return done(.failure(Refusal("capture_unavailable"))) }
       frame = window.frame; scale = pixelScale; self.stream = stream; self.filter = filter
       let timer = DispatchSource.makeTimerSource(queue: queue)
       timer.setEventHandler { [weak self] in self?.checkSilence(at: ProcessInfo.processInfo.systemUptime) }
@@ -200,9 +218,16 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       lock.unlock()
       do {
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-      } catch { return done(.failure(Refusal("capture_unavailable"))) }
-      stream.startCapture { error in
-        done(error == nil ? .success(()) : .failure(Refusal("capture_unavailable")))
+      } catch { stop(); return done(.failure(Refusal("capture_unavailable"))) }
+      control.async { [self] in
+        Self.issueStart(current:{ [self] in
+          lock.withLock { !stopped && self.stream === stream }
+        },start:{ finish in
+          stream.startCapture { error in finish(error == nil) }
+        },retire:{ stream.stopCapture { _ in } },done:{ [self] accepted in
+          if !accepted { stop() }
+          done(accepted ? .success(()) : .failure(Refusal("capture_unavailable")))
+        })
       }
     }
   }
@@ -417,7 +442,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     watchdog?.cancel(); watchdog = nil
     clearEvidenceLocked()
     lock.unlock()
-    s?.stopCapture { _ in }
+    if let s { control.async { s.stopCapture { _ in } } }
   }
 }
 #endif

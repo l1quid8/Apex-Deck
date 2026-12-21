@@ -8,6 +8,30 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveHelperBackendTests: XCTestCase {
+  func testARejectedCaptureCannotLendItsGenerationToANewBinding() throws {
+    let slot = LiveCaptureSlot()
+    let initial = try XCTUnwrap(slot.reserveGeneration())
+    let old = LiveCapture(windowID:10,generation:initial)
+    XCTAssertTrue(slot.install(old,onFrame:nil))
+    let attempt = try XCTUnwrap(slot.reserveGeneration())
+    let pending = LiveCapture(windowID:11,generation:attempt)
+    XCTAssertTrue(slot.stage(pending,replacing:old))
+    XCTAssertFalse(slot.promote(pending,replacing:old,continuity:0))
+    slot.retire()
+    let rebound = try XCTUnwrap(slot.reserveGeneration())
+    XCTAssertGreaterThan(attempt,initial)
+    XCTAssertGreaterThan(rebound,attempt)
+    slot.shutdown()
+    XCTAssertNil(slot.reserveGeneration())
+  }
+
+  func testNestedProjectionRespectsTheOuterTimeLimit() {
+    XCTAssertEqual(LiveProjector.deadline(now:11,budget:0.32,outer:11.03),11.03)
+    XCTAssertEqual(LiveProjector.deadline(now:11,budget:0.32,outer:10.9),10.9)
+    XCTAssertEqual(LiveProjector.deadline(now:11,budget:0.32,outer:13),11.32)
+    XCTAssertEqual(LiveProjector.deadline(now:11,budget:0.32,outer:nil),11.32)
+  }
+
   func testLinkReadsRequireExactOwnershipOnBothSidesOfValidation() {
     typealias Hit = LiveHelperBackend.LinkHit
     let cases: [([Hit], Bool, Int)] = [
@@ -236,6 +260,61 @@ final class LiveHelperBackendTests: XCTestCase {
       for i in 0..<count { animated[i] += UInt8(delta) }
       XCTAssertTrue(decisions.advance(quiet))
       XCTAssertTrue(decisions.advance(animated))
+    }
+  }
+
+  func testCancelledStreamStartCannotPublishOrKeepAnUnownedCapture() {
+    for mode in ["early","late","failed","ok"] {
+      var running = mode != "early", requests = 0, stops = 0
+      var reply: ((Bool) -> Void)?
+      var outcomes = [Bool]()
+      LiveCapture.issueStart(current:{ running },start:{ finish in
+        requests += 1
+        reply = finish
+      },retire:{ stops += 1 },done:{ outcomes.append($0) })
+      if mode == "late" { running = false }
+      reply?(mode != "failed")
+      XCTAssertEqual(outcomes,[mode=="ok"],mode)
+      XCTAssertEqual(requests,mode=="early" ? 0:1,mode)
+      XCTAssertEqual(stops,mode=="late" ? 1:0,mode)
+    }
+  }
+
+  func testDocumentStreamPromotionNeedsTwoUnbrokenStreamsAndOnlyPublishesTheActiveOne() throws {
+    for mode in ["ok","closed","cancelled","oldGap","newGap","late","changed"] {
+      let slot = LiveCaptureSlot()
+      let seen = OSAllocatedUnfairLock(initialState:[UInt64]())
+      let old = LiveCapture(windowID:0,generation:4), next = LiveCapture(windowID:0,generation:5)
+      func frame(_ stream:LiveCapture) throws {
+        let sample = try thumbnailSample(patch:0,grey:128)
+        stream.receive(.complete,attachments:[.displayTime:mach_absolute_time(),.scaleFactor:1.0,.contentScale:1.0,
+          .contentRect:CGRect(x:0,y:0,width:96,height:64).dictionaryRepresentation],pixels:sample)
+      }
+      XCTAssertTrue(slot.install(old) { g,_ in seen.withLock { $0.append(g) } })
+      try frame(old)
+      let continuity = try XCTUnwrap(old.continuity)
+      XCTAssertTrue(slot.stage(next,replacing:old))
+      if mode == "late" { slot.shutdown() }
+      try frame(next)
+      XCTAssertEqual(seen.withLock { $0 },[4])
+      if mode == "oldGap" { old.receive(.blank,attachments:[:],pixels:nil);try frame(old) }
+      if mode == "newGap" { next.receive(.blank,attachments:[:],pixels:nil);try frame(next) }
+      if mode == "closed" { slot.shutdown() }
+      if mode == "cancelled" { slot.discard(next) }
+      let source = mode == "changed" ? LiveCapture(windowID:0,generation:7) : old
+      XCTAssertEqual(slot.promote(next,replacing:source,continuity:continuity),mode == "ok",mode)
+      XCTAssertEqual(seen.withLock { $0.contains(5) },mode == "ok",mode)
+      if mode == "ok" {
+        XCTAssertTrue(slot.current === next)
+        XCTAssertNil(old.continuity)
+        old.onFrameChange?(4,45)
+        XCTAssertEqual(seen.withLock { $0 },[4,5])
+      }
+      slot.shutdown()
+      XCTAssertNil(slot.current)
+      XCTAssertNil(next.continuity)
+      XCTAssertNil(old.continuity)
+      XCTAssertFalse(slot.install(LiveCapture(windowID:0)) { _,_ in XCTFail() })
     }
   }
 

@@ -290,7 +290,9 @@ struct LiveEditScene<H> {
 
   func matches(_ other: Self, afterFocusing: Bool = false, afterSelecting: NSRange? = nil, same: (H,H) -> Bool) -> Bool {
     if let afterSelecting {
-      guard document != nil, !afterFocusing, selection.length == 0, afterSelecting.length > 0,
+      let end = field.value.map { NSRange(location:$0.utf16.count,length:0) }
+      guard document != nil, !afterFocusing, selection.length == 0,
+        afterSelecting.length > 0 || (afterSelecting == end && afterSelecting != selection),
         tree.filter({same($0.handle,field.handle)}).count == 1 else { return false }
     }
     guard sameProjection(other,afterFocusing:afterFocusing,selection:afterSelecting ?? selection,same:same),

@@ -1606,6 +1606,98 @@ mod live {
     }
 
     #[tokio::test]
+    async fn named_append_checks_window_then_field_without_reusing_an_approval() {
+        for mode in ["already", "behind", "ambiguous", "shape", "moved", "unknown", "changed", "uncertain", "revoked",
+            "manual", "decline_raise", "decline_append"] {
+            let d = decider(|_,r| Ok(finish(view_of(r))),false);
+            let panel = panel_helper("matched");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" { return panel(m,p); }
+                if m == "driver/observe" && p["native_action"] == "document" {
+                    let mut reply = json!({"view":p["view"],"native_kind":"document","native_ref":"e2"});
+                    if p["document"]["kind"] == "focus" {
+                        if mode == "ambiguous" { return Some(json!({})); }
+                        reply["focused"] = json!(mode=="already" || (mode=="moved" && p["view"]==2));
+                        if mode == "shape" { reply["focused"] = json!(1); }
+                    } else if mode == "changed" && p.get("native_from").is_some() {
+                        reply["native_ref"] = json!("e5");
+                    }
+                    return Some(reply);
+                }
+                let mut reply = default_reply(m,p)?;
+                if m == "driver/act" {
+                    let focus = p["proposal"]["operation"]["kind"] == "focus";
+                    reply["detail"] = json!("changed");
+                    if (focus && mode=="unknown") || (!focus && mode=="uncertain") {
+                        reply["status"] = json!("uncertain");
+                    }
+                    if focus && mode=="revoked" { reply["effects"] = json!(0); }
+                }
+                Some(reply)
+            });
+            let mut r = rig(d.clone(), Level::Supervised, true, helper, with_vision(true)).await;
+            let manual = matches!(mode,"manual"|"decline_raise"|"decline_append");
+            r.autopilot.store(!manual,Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            if manual {
+                r.app.send("island_rects",json!({"rects":bar})).await;
+                assert_eq!(r.app.next().await["state"],"ready");
+            }
+            goal(&mut r.app,"Append “ ready” to “Shared Notes.txt”.").await;
+            if manual {
+                let first = r.app.until(is_confirm).await.pop().unwrap();
+                assert_eq!(r.count("driver/act"),0);
+                assert_eq!(r.count("driver/observe"),2);
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":first["action_id"],"approved":mode!="decline_raise"}}));
+                if mode != "decline_raise" {
+                    let progress = r.app.event("progress").await;
+                    assert_eq!(progress["panel_id"],first["action_id"]);
+                    r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+                    let second = r.app.until(is_confirm).await.pop().unwrap();
+                    assert_eq!(r.count("driver/act"),1);
+                    assert_eq!(r.count("driver/observe"),4);
+                    assert_ne!(first["action_id"],second["action_id"]);
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                        "session":r.app.session,"action_id":second["action_id"],"approved":mode=="manual"}}));
+                    if mode == "manual" {
+                        let progress = r.app.event("progress").await;
+                        assert_eq!(progress["panel_id"],second["action_id"]);
+                        r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+                    }
+                }
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            let log = r.log.lock().unwrap();
+            let sent: Vec<_> = log.iter().filter(|(m,_)| m=="driver/act").map(|(_,p)|p).collect();
+            let want: &[&str] = match mode {
+                "already" => &["append"],
+                "behind" | "uncertain" | "manual" => &["focus","append"],
+                "unknown" | "changed" | "revoked" | "decline_append" => &["focus"],
+                _ => &[],
+            };
+            assert_eq!(sent.len(),want.len(),"{mode}");
+            for (p,expected) in sent.iter().zip(want) {
+                let op = &p["proposal"]["operation"];
+                assert_eq!(op["kind"],*expected,"{mode}");
+                assert_eq!(op["name"],"Shared Notes.txt");
+                if *expected=="focus" { assert!(op.get("text").is_none()); }
+                else { assert_eq!(op["text"]," ready"); }
+            }
+            if sent.len()==2 {
+                assert_ne!(sent[0]["binding"]["action_id"],sent[1]["binding"]["action_id"]);
+                assert_eq!(sent[0]["binding"]["view"],2);
+                assert_eq!(sent[1]["binding"]["view"],4);
+            }
+            if matches!(mode,"ambiguous"|"shape"|"moved"|"unknown"|"revoked"|"decline_raise") {
+                assert!(log.iter().all(|(_,p)| p["document"]["kind"]!="append"),"{mode}");
+            }
+            assert_eq!(last_text(&done).contains("Updated the document"),matches!(mode,"already"|"behind"|"manual"),"{mode}");
+        }
+    }
+
+    #[tokio::test]
     async fn document_commands_require_two_equivalent_reads_and_one_native_act() {
         for (request, operation) in [
             ("Undo the last edit.", json!({"kind":"undo"})),

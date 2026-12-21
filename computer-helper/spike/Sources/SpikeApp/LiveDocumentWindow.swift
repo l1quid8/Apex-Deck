@@ -1,0 +1,216 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import ApplicationServices
+import SpikeCore
+
+/// A filename is a selector, never a URL or a capability. Resolve against all
+/// the current app's document windows. Keep the URL and inode in the helper.
+enum LiveDocumentWindow {
+  enum Position { case source, destination, other }
+
+  /// Avoid extending a transfer by a full per-attribute timeout on each
+  /// read. No missing or late responder can stand in for the requested one.
+  static func focused(_ root: AXUIElement, _ key: String, until deadline: Double) -> AXUIElement? {
+    let remaining = deadline - ProcessInfo.processInfo.systemUptime
+    var value: CFTypeRef?
+    guard remaining >= 0.001,
+      AXUIElementSetMessagingTimeout(root,Float(min(0.04,remaining))) == .success,
+      ProcessInfo.processInfo.systemUptime < deadline,
+      AXUIElementCopyAttributeValue(root,key as CFString,&value) == .success,
+      ProcessInfo.processInfo.systemUptime < deadline,
+      let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+  }
+
+  /// The system can return from AXRaise before moving the key window.
+  /// Only a direct transfer is valid, and we never issue a second raise.
+  static func waitForRaise(read: (Double) -> Position, check: () throws -> Void,
+    now: () -> Double = { ProcessInfo.processInfo.systemUptime },
+    pause: () -> Void = { Thread.sleep(forTimeInterval:0.006) }) throws {
+    let limit = now() + 0.15
+    for _ in 0..<25 {
+      try check()
+      guard now() < limit else { break }
+      let position = read(limit)
+      try check()
+      guard now() < limit else { break }
+      switch position {
+      case .destination: return
+      case .source: pause()
+      case .other: throw Refusal("target_changed")
+      }
+    }
+    throw Refusal("target_changed")
+  }
+
+  struct File: Equatable {
+    let address: [UInt8]
+    let volume: dev_t
+    let inode: ino_t
+    let birth: Int
+    let nanos: Int
+  }
+
+  private static func plausible(_ url: URL) -> Bool {
+    guard url.baseURL == nil, url.isFileURL, url.user == nil, url.password == nil,
+      url.port == nil, url.host?.isEmpty != false, url.fragment == nil, url.query == nil,
+      !url.hasDirectoryPath, let components = URLComponents(url:url,resolvingAgainstBaseURL:false),
+      components.percentEncodedPath.hasPrefix("/"), !components.percentEncodedPath.lowercased().contains("%2f"),
+      !components.path.contains("//"), !components.path.contains("\\"),
+      !components.path.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains)
+    else { return false }
+    let names = components.path.split(separator:"/")
+    return !names.isEmpty && !names.contains("..") && !names.contains(".")
+  }
+
+  static func unique(_ name: LiveDocumentName, files: [URL?], count: Int) -> Int? {
+    guard (1...12).contains(count), count == files.count else { return nil }
+    let requested = String(decoding:name.units,as:UTF16.self)
+    var result: Int?
+    for (index,item) in files.enumerated() {
+      guard let item, plausible(item) else { return nil }
+      let leaf = item.lastPathComponent
+      if leaf.caseInsensitiveCompare(requested) == .orderedSame {
+        guard result == nil, leaf.utf16.elementsEqual(name.units) else { return nil }
+        result = index
+      }
+    }
+    return result
+  }
+
+  static func file(_ url: URL) -> File? {
+    guard plausible(url), url.path.utf8.elementsEqual(url.resolvingSymlinksInPath().path.utf8),
+      let values = try? url.resourceValues(forKeys:[.isRegularFileKey,.isAliasFileKey,.isSymbolicLinkKey,.volumeIsLocalKey]),
+      values.isRegularFile == true, values.isAliasFile == false, values.isSymbolicLink == false,
+      values.volumeIsLocal == true else { return nil }
+    var info = stat()
+    guard url.withUnsafeFileSystemRepresentation({ path in
+      guard let path else { return false }
+      return lstat(path,&info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+    }) else { return nil }
+    return File(address:Array(url.absoluteString.utf8),volume:info.st_dev,inode:info.st_ino,
+      birth:info.st_birthtimespec.tv_sec,nanos:info.st_birthtimespec.tv_nsec)
+  }
+
+  struct Entry {
+    let id: CGWindowID
+    let window: AXUIElement
+    let frame: CGRect
+    let url: URL
+    func matches(_ other: Self) -> Bool {
+      id == other.id && CFEqual(window,other.window) && frame == other.frame
+        && url.absoluteString.utf8.elementsEqual(other.url.absoluteString.utf8)
+    }
+  }
+
+  struct Inventory {
+    let entries: [Entry]
+    let file: File
+    let index: Int
+    var selected: Entry { entries[index] }
+    func matches(_ other: Self) -> Bool {
+      index == other.index && file == other.file && entries.count == other.entries.count &&
+        zip(entries,other.entries).allSatisfy { $0.matches($1) }
+    }
+  }
+
+  /// Fail on a hidden, unreadable, additional or duplicate document. Look
+  /// up a file identity only for the unique matching local URL.
+  static func inventory(_ name: LiveDocumentName, front: WindowTarget) -> Inventory? {
+    let owner = front.app.processIdentifier, root = AXUIElementCreateApplication(owner)
+    guard front.app.isActive, !front.app.isTerminated, front.app.launchDate == front.launch,
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == owner,
+      same(element(root,kAXFocusedWindowAttribute),front.window),
+      let windows = attr(root,kAXWindowsAttribute) as? [AXUIElement], (1...12).contains(windows.count) else { return nil }
+    var count = 0
+    guard AXUIElementGetAttributeValueCount(root,kAXWindowsAttribute as CFString,&count) == .success,
+      count == windows.count else { return nil }
+    let rows = LiveHelperBackend.windowRows()
+    let visible = rows.filter { $0.pid == owner && LiveTargetChoice.visible($0) && LiveTargetChoice.roomy($0) }
+    guard visible.count == count, LiveTargetChoice.preserved(rows:rows,ownPID:getpid(),pid:owner,windowID:front.windowID,
+      bundle:{ NSRunningApplication(processIdentifier:$0)?.bundleIdentifier },usable:{ _ in true }) != nil
+    else { return nil }
+    var entries = [Entry]()
+    for window in windows {
+      guard pid(window) == owner, let id = windowNumber(window),
+        !entries.contains(where:{ $0.id == id || CFEqual($0.window,window) }),
+        let row = visible.first(where:{ $0.windowID == id }), let frame = rect(window), row.frame == frame,
+        string(window,kAXRoleAttribute) == kAXWindowRole, string(window,kAXSubroleAttribute) == "AXStandardWindow",
+        attr(window,kAXMainAttribute) as? Bool == (id == front.windowID),
+        attr(window,kAXModalAttribute) as? Bool == false, attr(window,kAXMinimizedAttribute) as? Bool == false,
+        let document = attr(window,kAXDocumentAttribute),
+        let url = (document as? URL) ?? (document as? String).flatMap(URL.init(string:))
+      else { return nil }
+      entries.append(Entry(id:id,window:window,frame:frame,url:url))
+    }
+    entries.sort { $0.id < $1.id }
+    guard entries.contains(where: { $0.id == front.windowID && CFEqual($0.window,front.window) && $0.frame == front.frame }),
+      let index = unique(name,files:entries.map { $0.url },count:count),
+      let file = file(entries[index].url),
+      let after = attr(root,kAXWindowsAttribute) as? [AXUIElement], windows.count == after.count,
+      zip(windows,after).allSatisfy({ CFEqual($0,$1) }),
+      !front.app.isTerminated, front.app.isActive, same(element(root,kAXFocusedWindowAttribute),front.window)
+    else { return nil }
+    return Inventory(entries:entries,file:file,index:index)
+  }
+
+  struct Proof {
+    let name: LiveDocumentName
+    let inventory: Inventory
+    let destination: WindowTarget
+    let field: AXUIElement
+    let original: ApexDriver.State
+    let epoch: UInt64
+    let responder: AXUIElement
+    let source: CGWindowID
+
+    func matches(_ other: Proof, raised: Bool) -> Bool {
+      name == other.name && inventory.matches(other.inventory) &&
+        !destination.app.isTerminated && destination.app.processIdentifier == other.destination.app.processIdentifier &&
+        destination.launch == other.destination.launch &&
+        destination.title.utf16.elementsEqual(other.destination.title.utf16) && CFEqual(field,other.field) &&
+        original.matches(other.original.value,other.original.selection) && epoch == other.epoch &&
+        (raised ? other.source == destination.windowID && CFEqual(field,other.responder)
+                : source == other.source && CFEqual(responder,other.responder))
+    }
+  }
+
+  /// Read only the selected document's editor. Its window may be behind
+  /// another window of this same application. Nothing is raised here.
+  static func proof(_ name: LiveDocumentName, front: WindowTarget, epoch: UInt64, projector: LiveProjector) -> Proof? {
+    let owner = front.app.processIdentifier
+    let root = AXUIElementCreateApplication(owner)
+    guard let before = inventory(name,front:front),
+      let responder = element(root,kAXFocusedUIElementAttribute), pid(responder) == owner,
+      same(element(responder,kAXWindowAttribute),front.window),
+      string(responder,kAXRoleAttribute) == "AXTextArea" else { return nil }
+    let entry = before.selected
+    let focused = front.windowID == entry.id
+    guard let title = string(entry.window,kAXTitleAttribute),
+      focused || actions(entry.window).contains(kAXRaiseAction) else { return nil }
+    let read = projector.read(window:entry.window,windowID:entry.id,frame:entry.frame,
+      budget:0.32,checkImage:true,forEdit:true)
+    let fields = read.nodes.filter { ActionCheck.textRoles.contains($0.role) }
+    guard read.imageSafe, read.ax.frame == entry.frame, let tree = read.editTree,
+      !tree.contains(where:{ ["AXSheet","AXPopover","AXMenu","AXWebArea","AXList","AXTable","AXOutline","AXTabGroup"].contains($0.role) }),
+      fields.count == 1, let node = fields.first, node.role == "AXTextArea",
+      tree.filter({ ActionCheck.textRoles.contains($0.role) }).count == 1,
+      let value = node.value, value.utf16.count <= 8192,
+      node.focused == focused, CFEqual(node.handle,responder) == focused else { return nil }
+    let field = node.handle
+    let state = LiveHelperBackend.liveRead(field)
+    guard state.readable, !state.secure, state.rawRole == "AXTextArea",
+      pid(field) == owner, same(element(field,kAXWindowAttribute),entry.window),
+      LiveEditDocument.read(field,window:entry.window,operation:"document") == before.file.address,
+      let snapshot = LiveFocusedEdit.snapshot(field), snapshot.focused == focused, snapshot.state.selection.length == 0,
+      snapshot.state.value.utf16.elementsEqual(value.utf16), string(field,kAXSelectedTextAttribute) == "",
+      LiveFocusedEdit.validSelection(snapshot.state.selection,in:value),
+      let after = inventory(name,front:front), before.matches(after),
+      same(element(root,kAXFocusedUIElementAttribute),responder) else { return nil }
+    let destination = WindowTarget(app:front.app,launch:front.launch,window:entry.window,
+      windowID:entry.id,frame:entry.frame,title:title)
+    return Proof(name:name,inventory:before,destination:destination,field:field,original:snapshot.state,
+      epoch:epoch,responder:responder,source:front.windowID)
+  }
+}
+#endif

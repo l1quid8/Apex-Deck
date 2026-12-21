@@ -200,6 +200,11 @@ final class LiveEditSceneTests: XCTestCase {
     let initial = try scene(NSRange(location:0,length:0))
     XCTAssertTrue(initial.matches(try scene(selected),afterSelecting:selected,same:==))
     XCTAssertFalse(initial.matches(try scene(selected),same:==))
+    let end = NSRange(location:8,length:0), middle = NSRange(location:4,length:0)
+    XCTAssertTrue(initial.matches(try scene(end),afterSelecting:end,same:==))
+    XCTAssertFalse(initial.matches(try scene(middle),afterSelecting:middle,same:==))
+    XCTAssertFalse(initial.matches(try scene(end,change:"file"),afterSelecting:end,same:==))
+    XCTAssertFalse(initial.matches(try scene(end,change:"window"),afterSelecting:end,same:==))
     for change in ["window","file","range"] {
       XCTAssertFalse(initial.matches(try scene(selected,change:change),afterSelecting:selected,same:==),change)
     }

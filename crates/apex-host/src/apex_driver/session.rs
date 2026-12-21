@@ -773,8 +773,12 @@ impl Core {
     pub(super) fn budget_left(&self) -> bool { self.budget_left_for(false) }
 
     pub(super) fn budget_left_for(&self, autopilot: bool) -> bool {
+        self.room_for_effects(autopilot, 1)
+    }
+
+    pub(super) fn room_for_effects(&self, autopilot: bool, count: u32) -> bool {
         let max = if autopilot { MAX_EFFECTS_AUTOPILOT } else { MAX_EFFECTS };
-        self.effects.saturating_add(self.unresolved_effects) < max && self.started.elapsed() < MAX_SESSION
+        self.effects.saturating_add(self.unresolved_effects).saturating_add(count) <= max && self.started.elapsed() < MAX_SESSION
     }
 }
 

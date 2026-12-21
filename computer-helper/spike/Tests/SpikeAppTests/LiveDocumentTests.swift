@@ -5,8 +5,98 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveDocumentTests: XCTestCase {
+  func testRaiseWaitsOnlyForItsOwnWindowAndStopsIfTheReadIsInterrupted() throws {
+    enum Halt: Error { case stop }
+    typealias Position = LiveDocumentWindow.Position
+    func assess(_ inputs:[Position], interrupt:Int? = nil, expired:Bool = false) throws -> Int {
+      var reads = 0
+      try LiveDocumentWindow.waitForRaise(read:{ deadline in
+        XCTAssertEqual(deadline,0.15)
+        defer { reads += 1 }
+        return inputs.indices.contains(reads) ? inputs[reads] : .source
+      }, check:{
+        if reads == interrupt { throw Halt.stop }
+      }, now:{ expired && reads > 0 ? 1 : 0 }, pause:{})
+      return reads
+    }
+    XCTAssertEqual(try assess([.source,.source,.destination]),3)
+    XCTAssertEqual(try assess([.destination]),1)
+    XCTAssertThrowsError(try assess([.other,.destination]))
+    XCTAssertThrowsError(try assess([.destination],interrupt:1)) { XCTAssertTrue($0 is Halt) }
+    XCTAssertThrowsError(try assess([.destination],expired:true))
+    XCTAssertThrowsError(try assess([]))
+  }
+
   private func plan(_ operation: [String:Any], _ value: String, _ selection: NSRange? = nil) -> LiveDocumentPlan? {
     LiveDocumentOperation(operation)?.resolve(value:value,selection:selection ?? NSRange(location:value.utf16.count,length:0))
+  }
+
+  func testWindowChoiceNeedsAnExactUniqueLocalFileAndCompleteEnumeration() throws {
+    let goal = try XCTUnwrap(LiveDocumentName("Notes.txt"))
+    let match = URL(fileURLWithPath:"/tmp/Notes.txt")
+    let other = URL(fileURLWithPath:"/tmp/Other.txt")
+    func pick(_ files:[URL?], _ count:Int? = nil) -> Int? {
+      LiveDocumentWindow.unique(goal,files:files,count:count ?? files.count)
+    }
+    XCTAssertEqual(pick([other, match]),1)
+    XCTAssertEqual(pick([match]),0)
+    XCTAssertNil(pick([match],2))
+    XCTAssertNil(pick([match,nil]))
+    XCTAssertNil(pick([URL(fileURLWithPath:"/elsewhere/Notes.txt"),match]))
+    XCTAssertNil(pick([URL(fileURLWithPath:"/elsewhere/notes.TXT"),match]))
+    XCTAssertNil(pick([URL(fileURLWithPath:"/tmp/notes.txt")]))
+    XCTAssertNil(pick([URL(fileURLWithPath:"/tmp/LongerNotes.txt")]))
+    for u in ["https://example.org/Notes.txt","file://elsewhere/Notes.txt","file:///tmp/Notes.txt/",
+              "file:///tmp/Notes.txt?x","file:///tmp/Notes.txt#x","file:///tmp/x%2FNotes.txt",
+              "file:///tmp/../Notes.txt","file:///tmp/%2E%2E/Notes.txt"] {
+      XCTAssertNil(pick([URL(string:u)]),u)
+    }
+    XCTAssertNil(LiveDocumentOperation(["kind":"focus","name":"Notes.txt","text":"write"]))
+    XCTAssertNil(LiveDocumentOperation(["kind":"focus","name":"Notes.txt"])?.resolve(
+      value:"Notes",selection:NSRange(location:0,length:0)))
+  }
+
+  func testFileAtSameNameCannotInheritTheOldWindow() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false)
+    defer { try? FileManager.default.removeItem(at:folder) }
+    let original = folder.resolvingSymlinksInPath().appendingPathComponent("Daily.txt")
+    try Data("test".utf8).write(to:original)
+    let saved = try XCTUnwrap(LiveDocumentWindow.file(original))
+    XCTAssertEqual(LiveDocumentWindow.file(original),saved)
+    let other = original.deletingLastPathComponent().appendingPathComponent("Alias.txt")
+    try FileManager.default.createSymbolicLink(at:other,withDestinationURL:original)
+    XCTAssertNil(LiveDocumentWindow.file(other))
+    try Data("test".utf8).write(to:original,options:.atomic)
+    XCTAssertNotEqual(LiveDocumentWindow.file(original),saved)
+  }
+
+  func testNamedAppendMovesOnceThenChecksExactEndBeforeWriting() throws {
+    let op = ["kind":"append","text":"🎗","name":"日誌.txt"]
+    let value = "A🟠\n"
+    let p = try XCTUnwrap(plan(op,value,NSRange(location:0,length:0)))
+    let end = NSRange(location:4,length:0)
+    XCTAssertEqual(p.range,end)
+    XCTAssertEqual(p.result,value + "🎗")
+    var steps = [String]()
+    XCTAssertTrue(try p.apply(check:{ XCTAssertEqual($0,end); steps.append("check") },
+      select:{ XCTAssertEqual($0,end); steps.append("move") },
+      write:{ XCTAssertEqual($0,"🎗"); steps.append("write") },
+      verify:{ $0 == value + "🎗" && $1 == NSRange(location:6,length:0) }))
+    XCTAssertEqual(steps,["move","check","write"])
+    XCTAssertThrowsError(try p.apply(check:{ _ in throw Refusal("stale") },select:{ _ in },
+      write:{ _ in XCTFail("changed after caret move") },verify:{ _,_ in false }))
+    let atEnd = try XCTUnwrap(plan(op,value))
+    XCTAssertTrue(try atEnd.apply(check:{ _ in },select:{ _ in XCTFail("already at end") },
+      write:{ _ in },verify:{ _,_ in true }))
+    XCTAssertNil(plan(op,value,NSRange(location:0,length:1)))
+    XCTAssertNil(plan(op,value,NSRange(location:2,length:0)))
+    XCTAssertNil(plan(["kind":"append","name":"A.txt","text":"\u{301}"],"e"))
+    for name in [".x","", "x.txt/", "a/b.txt","A.txt..","file:///tmp/A.txt","../a"," x","x ","x\u{202e}t"] {
+      XCTAssertNil(LiveDocumentOperation(["kind":"append","text":"ok","name":name]))
+    }
+    XCTAssertNil(LiveDocumentOperation(["kind":"append","text":"ok"]))
+    XCTAssertNil(LiveDocumentOperation(["kind":"append","text":"ok","name":"A.txt","path":"A.txt"]))
   }
 
   func testAppendRequiresCurrentLineAtEndWithUnambiguousLineEnding() {

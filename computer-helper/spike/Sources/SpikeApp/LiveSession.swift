@@ -98,6 +98,8 @@ protocol LiveBackend: AnyObject {
   /// fresh projection. Only the first read may fall back to ordinary vision.
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])?
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool
+  /// A unique named document in the current app. True only when already focused.
+  func locateDocument(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?, exempt: [CGRect]) -> Bool?
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String?
   /// LiveVerifier.revalidate: the ref still names the same live element in the latest view,
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
@@ -130,6 +132,7 @@ extension LiveBackend {
   func observationTiming(for view: UInt64) -> [String: Any]? { nil }
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { nil }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { false }
+  func locateDocument(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?, exempt: [CGRect]) -> Bool? { nil }
   func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws {
     try check()
     try revalidate(view:view,ref:ref,exempt:exempt)
@@ -294,6 +297,15 @@ final class LiveSession: @unchecked Sendable {
     }
   }
   private var nativeView: NativeView?
+  /// One immediately following draft can use this window. The helper also
+  /// pins the file, app launch, field and window locally, including across
+  /// the stream change caused by an explicitly approved raise.
+  private struct DocumentWindow {
+    let name: LiveDocumentName
+    let view, plan, capture, continuity: UInt64
+    let intent: UInt64?
+  }
+  private var documentWindow: DocumentWindow?
   private var cueAction: String?
   private var cueSerial = 0
   private var cueReady = false
@@ -479,6 +491,7 @@ final class LiveSession: @unchecked Sendable {
     let previouslyBound = bound
     retireCueLocked()
     bound = false; observedFrame = nil; fenceOpen = false; approvedAction = nil
+    documentWindow = nil
     nativeView = nil
     watchingPlan = nil
     takeoverLatched = interruptedPlan == generation
@@ -537,6 +550,17 @@ final class LiveSession: @unchecked Sendable {
     }
     let previous = nativeView
     let continuity = nativeKind == nil ? nil : backend.captureContinuity
+    let located = documentWindow
+    documentWindow = nil
+    if document?.kind == .append, from == nil {
+      guard let located, previous?.document?.kind == .focus, previous?.view == located.view,
+        located.view == latestView, located.plan == plan, plan == watchingPlan,
+        located.name == document?.name, located.capture == latestFrame.generation,
+        located.continuity == continuity, located.intent == fenceIntent,
+        !fenceOpen, approvedAction == nil, !takeoverLatched else {
+        lock.unlock(); return .fail("stale")
+      }
+    }
     if let from {
       guard let previous, !previous.refreshed, previous.plan == plan, watchingPlan == plan,
         previous.continuity == continuity, previous.document == document, previous.tab == tab,
@@ -558,7 +582,18 @@ final class LiveSession: @unchecked Sendable {
     do {
       let projection: [String:Any]
       var edit: NativeView?
-      if let tab {
+      var alreadyFocused: LiveDocumentName?
+      if let document, document.kind == .focus {
+        guard let plan, let continuity, let name = document.name,
+          from == nil || located == nil,
+          let focused = backend.locateDocument(document,view:view,from:from,exempt:exempt),
+          (!focused || from == nil), continuity == backend.captureContinuity else { return .fail("stale") }
+        // The ref never indexes the general AX table and cannot authorize a click.
+        projection = ["native_kind":"document","native_ref":"e1","view":view,"focused":focused]
+        edit = NativeView(view:view,plan:plan,kind:"document",ref:"e1",refreshed:from != nil,
+          capture:frame.generation,continuity:continuity,document:document,tab:nil)
+        if focused { alreadyFocused = name }
+      } else if let tab {
         guard let plan, let continuity, let ref = backend.observeTab(tab,view:view,from:from,exempt:exempt),
           LiveProposal.isRef(ref), from == nil || previous?.ref == ref, continuity == backend.captureContinuity
         else { return .fail("stale") }
@@ -600,6 +635,10 @@ final class LiveSession: @unchecked Sendable {
         lock.unlock(); return .fail("stale")
       }
       nativeView = edit
+      if let alreadyFocused, let edit, !fenceOpen, frame.generation == latestFrame.generation {
+        documentWindow = DocumentWindow(name:alreadyFocused,view:view,plan:edit.plan,capture:edit.capture,
+          continuity:edit.continuity,intent:fenceIntent)
+      }
       // A draft can only inform a proposal. No fence can turn it into input.
       observedFrame = edit?.refreshed == false ? nil : frame
       lock.unlock()
@@ -652,6 +691,7 @@ final class LiveSession: @unchecked Sendable {
       approvedAction = nil; approvedGeneration = nil; autopilotFence = false
     }
     if gen > generation || !open { watchingPlan = nil }
+    documentWindow = nil
     generation = gen
     if !open {
       armedReturn = nil
@@ -897,6 +937,27 @@ final class LiveSession: @unchecked Sendable {
       }
       switch changed {
       case .some(true):
+        if let document, document.kind == .focus, let name = document.name {
+          lock.lock()
+          guard !stopping, !takeoverLatched, fenceOpen, generation == pg, watchingPlan == pg,
+            latestView == view, editorIsland == islandRevision, latestFrame.generation > decisionFrame.generation,
+            // A staged capture always begins at zero. A nonzero token
+            // here means a loss and recovery since the last backend gate.
+            let continuity = backend.captureContinuity, continuity == 0 else {
+            lock.unlock()
+            return receipt(id,view,"uncertain",1,"not_checked")
+          }
+          documentWindow = DocumentWindow(name:name,view:view,plan:pg,capture:latestFrame.generation,
+            continuity:continuity,intent:fenceIntent)
+          let promoted = latestFrame
+          lock.unlock()
+          // Capture callbacks normally enqueue a notice on a separate
+          // queue. Publish this new generation before the raise reply so a
+          // following observation cannot start on the old generation.
+          // The Host ignores duplicate and out-of-order frame numbers.
+          emit(["jsonrpc":"2.0","method":"driver/frame","params":["session":session,
+            "generation":NSNumber(value:promoted.generation),"revision":NSNumber(value:promoted.revision)]])
+        }
         // A verified replacement arms exactly one Host Return into it, unless anything interrupted meanwhile.
         if arm, Self.armable(act) {
           lock.lock()
