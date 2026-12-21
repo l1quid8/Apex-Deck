@@ -193,6 +193,82 @@ final class LiveItemTests: XCTestCase {
       read:{ clock += 0.85; return .single(result) },now:{ clock },wait:{}))
   }
 
+  func testScopedSelectionRequiresTheSameVisibleMatchingFileAndUniqueTarget() throws {
+    typealias List = LiveItemList<Int>
+    let volume = try XCTUnwrap(URL(fileURLWithPath:"/").resourceValues(forKeys:[.volumeNameKey]).volumeName)
+    let parts = ["Users","Owner","Tides"]
+    func location(_ names: [String], _ directory: Bool, id: Int) -> LiveItemLocation {
+      LiveItemLocation(path:Array(("/"+names.joined(separator:"/")).utf8),parts:names.map { Array($0.utf16) },
+        chain:names.indices.map { LiveItemLocation.Identity(volume:1,
+          inode:ino_t($0 == names.count-1 ? id : $0+1),birth:4,nanos:6) },directory:directory)
+    }
+    let base = location(parts,true,id:3)
+    func read(_ name: String, _ other: String, peerID: Int = 7, folder: Bool = false, hidden: Bool = false,
+      selected: [Int] = []) -> List? {
+      func row(_ key: Int, _ text: String, _ directory: Bool, _ inode: Int, _ y: Int) -> List.Row {
+        List.Row(row:key,cell:key+1,label:key+2,name:Array(text.utf16),
+          location:location(parts+[text],directory,id:inode),box:CGRect(x:40,y:y,width:400,height:20),
+          field:CGRect(x:60,y:y+1,width:265,height:18))
+      }
+      return List(window:1,outline:2,frame:CGRect(x:0,y:0,width:500,height:400),
+        parent:base,path:[volume]+parts+(selected.isEmpty ? [] : [name]),
+        rows:[row(41,name,false,6,80),row(51,other,folder,peerID,101)],
+        all:[41,51],visible:hidden ? [41] : [41,51],selected:selected)
+    }
+    let name = "Lake Map.pdf", peer = "Lake Map Copy.pdf"
+    let exact = try XCTUnwrap(LiveItemRequest(["action":"select","name":name,"source":"similar_files"]))
+    let named = try XCTUnwrap(LiveItemRequest(["action":"select","name":name,"source":"folder","parent":"Tides"]))
+    let other = try XCTUnwrap(LiveItemRequest(["action":"select","name":name,"source":"folder","parent":"tides"]))
+    let list = try XCTUnwrap(read(name,peer))
+    XCTAssertEqual(list.target(named),0)
+    XCTAssertNil(list.target(other))
+    XCTAssertEqual(list.target(exact),0)
+    for fault in ["none","changed","swapped","missing","covered","newpeer","hidden"] {
+      let current: List?
+      switch fault {
+      case "changed": current = read(name,peer,peerID:334)
+      case "swapped": current = read(peer,name)
+      case "missing": current = nil
+      case "newpeer": current = read(name,"Lake.pdf")
+      default: current = list
+      }
+      let exempt = fault == "covered" ? [list.rows[1].field] : []
+      var inspected = [Int]()
+      var state = list as List?
+      let ready = list.sourceHolds(exact,exempt:exempt,visible:{ witness in
+        inspected.append(witness.row)
+        // The peer handle survives a rename while the second hit is pending.
+        if witness.row == 41 { state = current }
+        return fault != "hidden"
+      },resolve:{ row in state?.rows.first(where:{ $0.row == row.row }) })
+      XCTAssertEqual(ready,fault == "none",fault)
+      XCTAssertEqual(inspected,fault == "covered" ? [] : fault == "hidden" ? [51] : [51,41],fault)
+    }
+    XCTAssertNil(read(peer,"Lake.pdf")?.target(exact))
+    XCTAssertNil(read(name,peer,peerID:6))
+    XCTAssertNil(read(name,peer,hidden:true))
+    XCTAssertNil(read(name,peer,folder:true)?.target(exact))
+    XCTAssertEqual(read(name,"Lake.pdf")?.target(exact),0)
+    for wrong in ["Lake Map","Lake Maps.PDF","Lake Map.txt","New Lake Map.pdf","Archive.pdf","Lake…pdf",
+                  "lake Map Copy.pdf","Lake Map.pdf.zip","Lake Mapﬁle.docx","Lake Map… .pdf"] {
+      XCTAssertNil(read(name,wrong)?.target(exact),wrong)
+    }
+    XCTAssertTrue(list.matches(try XCTUnwrap(read(name,peer,selected:[41])),for:exact))
+    XCTAssertFalse(list.matches(try XCTUnwrap(read(name,peer,peerID:9,selected:[41])),for:exact))
+    XCTAssertFalse(list.matches(try XCTUnwrap(read(name,"Lake.pdf",selected:[41])),for:exact))
+    let unicode = try XCTUnwrap(LiveItemRequest(["action":"select","name":"Café.pdf","source":"similar_files"]))
+    XCTAssertNil(read("Café.pdf","Cafe\u{301} News.pdf")?.target(unicode))
+    for wire in [
+      ["action":"select","name":name,"source":"folder"],
+      ["action":"open_folder","name":"Docs","source":"similar_files"],
+      ["action":"select","name":name,"source":"similar_files","parent":"Tides"],
+      ["action":"select","name":name,"source":"folder","parent":"../Tides"],
+      ["action":"select","name":name,"source":"folder","parent":"Tides","path":"/"],
+      ["action":"select","name":name,"source":"results"],
+      ["action":"open_document","name":"Sea.txt","source":"folder","application":"Writer"],
+    ] { XCTAssertNil(LiveItemRequest(wire)) }
+  }
+
   func testFullLocalIdentityAndPathBarRequired() throws {
     let fm = FileManager.default
     let dir = URL(fileURLWithPath:"/private/tmp",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)

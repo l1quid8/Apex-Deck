@@ -13,6 +13,8 @@ mod field_state;
 mod guarded;
 pub(super) use field_state::FieldState;
 mod inventory;
+mod item_source;
+pub(super) use item_source::ItemSource;
 mod menu;
 mod web_source;
 pub(super) use web_source::WebSource;
@@ -122,7 +124,7 @@ impl Goal {
 
     pub(super) fn parse(text: &str) -> Option<Self> {
         if DocumentMenu::unsupported(text) { return None; }
-        if WebSource::requested(text) {
+        if WebSource::requested(text) || ItemSource::requested(text) {
             let (masked, _) = super::protocol::extract_literals(text);
             let lower = masked.trim().to_ascii_lowercase();
             if WebSource::split(&lower).is_some_and(|(_,action)| WebSource::requested(action)) {
@@ -408,6 +410,7 @@ impl Goal {
         // Unwrapping a quoted example must not promote it to a native edit
         // or pass its precondition to the planner.
         if wrapped.is_some() && (InventoryCount::requested(command) || WebSource::requested(command)
+            || ItemSource::requested(command)
             || DocumentMenu::unsupported(command) || FieldState::requested(command)
             || GuardedEdit::parse(command).ok()?.is_some()) { return None; }
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {

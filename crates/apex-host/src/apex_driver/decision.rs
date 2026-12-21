@@ -3279,6 +3279,7 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     // An unsupported condition must not first launch an app or change pages.
     let conditional = super::session::FieldState::requested(text)
         || super::session::WebSource::requested(text)
+        || super::session::ItemSource::requested(text)
         || super::session::InventoryCount::requested(text)
         || super::session::DocumentMenu::unsupported(text);
     let navigation = if conditional { None } else { super::navigation::parse(text) };

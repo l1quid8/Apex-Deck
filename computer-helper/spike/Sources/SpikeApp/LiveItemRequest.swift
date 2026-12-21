@@ -6,6 +6,9 @@ import SpikeCore
 /// cross the bridge. Do not allow Swift to normalize two different names.
 struct LiveItemRequest: Equatable {
   enum Action: String { case select, openFolder = "open_folder", openDocument = "open_document" }
+  enum Source: String { case folder, similarFiles = "similar_files" }
+  private(set) var source: Source?
+  private(set) var parent: [UInt16]?
   let action: Action
   let name: [UInt16]
   let application: String?
@@ -24,11 +27,41 @@ struct LiveItemRequest: Equatable {
         ["txt","text"].contains((text as NSString).pathExtension.lowercased()) else { return nil }
       application = app
     } else {
-      guard obj.count == 2 else { return nil }
+      if let raw = obj["source"] {
+        guard let condition = raw as? String, let source = Source(rawValue:condition) else { return nil }
+        switch source {
+        case .folder:
+          guard obj.count == 4, let parent = obj["parent"] as? String, Self.leaf(parent),
+            parent.utf16.count <= 100, LivePolicy.fieldValueOK(parent), LivePolicy.typeTextOK(parent),
+            parent.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return nil }
+          self.parent = Array(parent.utf16)
+        case .similarFiles:
+          guard obj.count == 3, action == .select, Self.filename(Array(text.utf16)) != nil else { return nil }
+        }
+        self.source = source
+      } else if obj.count != 2 { return nil }
       application = nil
     }
     self.action = action
     self.name = Array(text.utf16)
+  }
+
+  private static func filename(_ units: [UInt16]) -> (stem: String, suffix: [UInt16])? {
+    let value = String(decoding:units,as:UTF16.self)
+    guard value.utf16.elementsEqual(units), leaf(value), let dot = value.lastIndex(of:".") else { return nil }
+    let stem = String(value[..<dot]), ext = value[value.index(after:dot)...]
+    guard !stem.isEmpty, !ext.isEmpty, !stem.hasSuffix(" "),
+      ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+    return (stem, Array(ext.utf16))
+  }
+
+  /// A witness for visible context, never an alternative action target.
+  /// Compare raw units on a character boundary, preserving case and form.
+  func similar(to other: [UInt16]) -> Bool {
+    guard source == .similarFiles, let a = Self.filename(name), let b = Self.filename(other),
+      a.suffix == b.suffix, a.stem.utf16.count != b.stem.utf16.count else { return false }
+    let (short,long) = a.stem.utf16.count < b.stem.utf16.count ? (a.stem,b.stem) : (b.stem,a.stem)
+    return long.prefix(short.count).utf16.elementsEqual(short.utf16)
   }
 
   static func leaf(_ text: String) -> Bool {

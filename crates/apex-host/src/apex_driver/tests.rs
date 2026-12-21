@@ -1597,6 +1597,93 @@ mod live {
     }
 
     #[tokio::test]
+    async fn folder_and_peer_conditions_are_checked_twice_before_the_exact_finder_action() {
+        for (request, action, name, source, folder) in [
+            ("Inside the test folder, open the folder named Receipts.", "open_folder","Receipts","folder",Some("test")),
+            ("In the MAPS folder, select “Field Trip.pdf”.", "select","Field Trip.pdf","folder",Some("MAPS")),
+            ("With similar filenames visible, select Report Final.pdf.", "select","Report Final.pdf","similar_files",None),
+            ("With similar file names visible, select “Ice Cap.png”.", "select","Ice Cap.png","similar_files",None),
+        ] {
+            for mode in ["ok","unsupported","old","changed","path","unknown","decline"] {
+                let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+                let helper: Arc<Reply> = Arc::new(move |m,p| {
+                    if m=="driver/observe" && p["native_action"]=="item" {
+                        let mut info = json!({"native_kind":"item","view":p["view"],"native_ref":"e4"});
+                        if mode!="old" { info["confirmed_source"] = json!(source); }
+                        if mode=="path" { info["path"] = json!(true); }
+                        if mode=="changed" && p["view"]==2 { info["confirmed_source"] = json!("other"); }
+                        return Some(info);
+                    }
+                    let mut reply = default_reply(m,p)?;
+                    if m=="driver/target" && mode!="unsupported" { reply["bundle_id"] = json!("com.apple.finder"); }
+                    if m=="driver/act" {
+                        reply["detail"] = json!("changed");
+                        if mode=="unknown" { reply["status"] = json!("uncertain"); }
+                    }
+                    Some(reply)
+                });
+                let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+                r.autopilot.store(mode!="decline",Ordering::SeqCst);
+                goal(&mut r.app,request).await;
+                if mode=="decline" {
+                    let cue = r.app.until(|v|is_confirm(v)||v["phase"]=="ready").await.pop().unwrap();
+                    assert!(is_confirm(&cue));
+                    let text = cue["message"]["spans"][0]["text"].as_str().unwrap();
+                    assert!(text.contains(name) && text.contains(folder.unwrap_or("similar")), "{text}");
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                        "session":r.app.session,"action_id":cue["action_id"],"approved":false}}));
+                }
+                let done = r.app.goal_over().await;
+                let success = if action=="select" { "Selected the requested item" } else { "Opened the requested folder" };
+                assert_eq!(last_text(&done).contains(success),mode=="ok","{request} {mode}: {}",last_text(&done));
+                r.app.send("continue",json!({})).await;
+                r.app.until(|v|v["phase"]=="ready").await;
+                assert_eq!(r.count("driver/act"),usize::from(matches!(mode,"ok"|"unknown")),"{mode}");
+                assert_eq!(r.count("driver/observe"),match mode { "unsupported"=>0, "old"|"path"=>1, _=>2 },"{mode}");
+                assert_eq!(r.count("driver/navigate")+r.count("driver/resolve_app")+d.calls.load(Ordering::SeqCst),0);
+                let mut op = json!({"action":action,"name":name,"source":source});
+                if let Some(parent) = folder { op["parent"] = json!(parent); }
+                for (m,p) in r.log.lock().unwrap().iter() {
+                    if m=="driver/observe" { assert_eq!(p["item"],op); assert_eq!(p["detail"],"ax"); }
+                    if m=="driver/act" { assert_eq!(p["proposal"],json!({"verb":"item","view":2,"operation":op})); }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unverified_folder_condition_cannot_become_a_launch_search_or_selection() {
+        for request in [
+            "Inside a folder, open the folder named Maps.",
+            "Inside the ../Sales folder, open the folder named Maps.",
+            "Inside the sales folder, open the folder named Maps then open Mail.",
+            "Open the folder named Maps inside the sales folder.",
+            "Select Maps.pdf with similar files visible",
+            "With similar filenames visible, select Maps.pdf and press Return.",
+            "With similar filenames visible, select all.",
+            "With similar filenames visible, open “Notes.txt” with TextEdit.",
+            "In the Projects folder, select Report.pdf if it is new.",
+            "Inside the test folder, open example.org in Brave.",
+            "Open Brave, if similar filenames are visible.",
+            "Open Safari, with the Blue folder visible",
+            "Open Safari, with similar-looking filenames visible",
+            "Open Brave, as long as the Blue folder is visible",
+            "Open Chrome, when these files are similar",
+            "Select the file if similar names are present",
+            "Select Report.pdf if the folder is named Maps.",
+        ] {
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,Arc::new(default_reply),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            for op in ["driver/act","driver/observe","driver/navigate","driver/resolve_app","driver/cue"] {
+                assert_eq!(r.count(op),0,"{request} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{request}");
+        }
+    }
+
+    #[tokio::test]
     async fn local_list_item_needs_two_matching_reads_and_one_verified_effect() {
         for (request, action, name) in [
             ("Select Field Trip.pdf.", "select", "Field Trip.pdf"),

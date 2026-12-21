@@ -3,7 +3,7 @@
 //! A model cannot propose this operation or choose any of its arguments.
 
 use super::{confirm_and_act, Dispatch, Goal, Level, ReceiptStatus, Run};
-use super::super::session::{DocumentMenu, GuardedEdit, InventoryCount as Count, WebSource};
+use super::super::session::{DocumentMenu, GuardedEdit, InventoryCount as Count, ItemSource, WebSource};
 use apex_core::computer_live::is_element_ref;
 use serde_json::{json, Value};
 mod item;
@@ -38,7 +38,7 @@ pub(super) enum Operation<'a> {
     Tab(&'a str, Option<u8>),
     OpenLink(&'a str, Option<WebSource>),
     Address(Navigation,AddressPhase),
-    Item(ItemAction, &'a str),
+    Item(ItemAction, &'a str, Option<ItemSource<'a>>),
     OpenDocument { name: &'a str, application: &'a str },
 }
 
@@ -54,6 +54,7 @@ impl Operation<'_> {
         match self {
             Self::OpenLink(_,source) => source.map(WebSource::name),
             Self::Address(..) => Some("blank"),
+            Self::Item(_,_,source) => source.map(ItemSource::name),
             _ => None,
         }
     }
@@ -85,7 +86,13 @@ impl Operation<'_> {
             Self::Tab(title,_) => json!({"title":title}),
             Self::Address(nav,phase) => json!({"browser":nav.browser,"address":nav.url.as_str(),"phase":phase.name()}),
             Self::OpenLink(title,_) => json!({"title":title,"disposition":"new_active"}),
-            Self::Item(action,name) => json!({"action":action.wire(),"name":name}),
+            Self::Item(action,name,source) => {
+                let mut request = json!({"action":action.wire(),"name":name});
+                if let Some(ItemSource::Folder(parent)) = source {
+                    request["parent"] = json!(parent);
+                }
+                request
+            }
             Self::OpenDocument { name, application } =>
                 json!({"action":"open_document","name":name,"application":application}),
         };
@@ -131,8 +138,18 @@ impl Operation<'_> {
             Self::OpenLink(title,None) => format!("Open “{title}” in a new tab and switch to it?"),
             Self::OpenLink(title,Some(WebSource::Results)) =>
                 format!("Open “{title}” from the results in a new tab and switch to it?"),
-            Self::Item(ItemAction::Select,name) => format!("Select “{name}” in the current folder?"),
-            Self::Item(ItemAction::OpenFolder,name) => format!("Open the folder “{name}” in Finder?"),
+            Self::Item(action,name,source) => {
+                let verb = match action {
+                    ItemAction::Select => format!("Select “{name}”"),
+                    ItemAction::OpenFolder => format!("Open the folder “{name}”"),
+                };
+                match source {
+                    Some(ItemSource::Folder(parent)) => format!("{verb} if the current folder is named “{parent}”?"),
+                    Some(ItemSource::SimilarFiles) => format!("{verb} if a similar filename is also visible?"),
+                    None if *action == ItemAction::Select => format!("{verb} in the current folder?"),
+                    None => format!("{verb} in Finder?"),
+                }
+            }
             Self::OpenDocument { name, application } =>
                 format!("Open the local file “{name}” in “{application}”?"),
         }
@@ -186,6 +203,12 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         return Ok(Some(Operation::Guarded(edit)));
     }
     let lower = goal.text.trim().to_ascii_lowercase();
+    if ItemSource::requested(&goal.text) {
+        let (source, action) = ItemSource::split(goal).ok_or(())?;
+        let action = action.strip_suffix('.').unwrap_or(action).to_ascii_lowercase();
+        let words = action.split_whitespace().collect::<Vec<_>>();
+        return item::parse(goal, &words, Some(source))?.map(Some).ok_or(());
+    }
     if let Some(nav) = navigation::blank_destination(&lower) {
         if goal.field.is_some() || goal.then.is_some() || !goal.handles.is_empty()
             || !WebSource::requested(&goal.text) { return Err(()); }
@@ -205,7 +228,7 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         None => link_disposition(&words)?,
     };
     if count.is_none() && !link {
-        if let Some(item) = item::parse(goal,&words)? { return Ok(Some(item)); }
+        if let Some(item) = item::parse(goal,&words,None)? { return Ok(Some(item)); }
     }
     if goal.field.is_some() || goal.then.is_some() { return if link { Err(()) } else { Ok(None) }; }
     let literal = |key: &str| -> Result<&str, ()> {
@@ -491,8 +514,8 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         Operation::Address(_,AddressPhase::Stage) => "Entering the address",
         Operation::Address(_,AddressPhase::Load) => "Opening the address in the same tab",
         Operation::OpenLink(..) => "Opening the link in a new tab",
-        Operation::Item(ItemAction::Select,_) => "Selecting the item",
-        Operation::Item(ItemAction::OpenFolder,_) => "Opening the folder",
+        Operation::Item(ItemAction::Select,_,_) => "Selecting the item",
+        Operation::Item(ItemAction::OpenFolder,_,_) => "Opening the folder",
         Operation::OpenDocument { .. } => "Opening the document in the requested app",
         _ => "Editing the document",
     };
@@ -526,8 +549,8 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     if item {
         return if confirmed {
             let result = match op {
-                Operation::Item(ItemAction::Select,_) => "Selected the requested item",
-                Operation::Item(ItemAction::OpenFolder,_) => "Opened the requested folder",
+                Operation::Item(ItemAction::Select,_,_) => "Selected the requested item",
+                Operation::Item(ItemAction::OpenFolder,_,_) => "Opened the requested folder",
                 Operation::OpenDocument { .. } => "Opened the requested document in the named app",
                 _ => unreachable!(),
             };

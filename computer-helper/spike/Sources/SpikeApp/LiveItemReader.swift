@@ -274,7 +274,13 @@ enum LiveItemReader {
       if let focusWindow, !same(focusWindow,t.window) { return .conflict }
       if let role, role != "AXOutline" { return .conflict }
       if request.action == .select, let control, !same(control,original.outline) { return .conflict }
-      return read(t).map(List.Effect.single)
+      guard let latest = read(t) else { return nil }
+      if request.source == .similarFiles {
+        guard latest.rows == original.rows, latest.parent == original.parent,
+          let i = original.target(request), let j = original.peer(for:request,at:i),
+          visible(latest.rows[j],in:t), visible(latest.rows[i],in:t) else { return .conflict }
+      }
+      return .single(latest)
     }
     guard request.action == .openFolder, windows.count == 2, original.window == t.window,
       let index = original.target(request), let other = windows.first(where:{ !same($0,t.window) })
@@ -304,6 +310,11 @@ enum LiveItemReader {
     return .pair(source:source,destination:opened,id:id)
   }
 
+  private static func visible(_ row: List.Row, in t: WindowTarget) -> Bool {
+    let point = CGPoint(x:row.field.midX,y:row.field.midY)
+    return LiveNativePointer.strictPermit(point,in:t,matching:row.label) != nil
+  }
+
   static func ready(_ expected: List, request: LiveItemRequest, in t: WindowTarget, exempt: [CGRect]) -> Bool {
     guard let index = expected.target(request) else { return false }
     let row = expected.rows[index]
@@ -321,6 +332,16 @@ enum LiveItemReader {
     var hit: AXUIElement?
     guard AXUIElementCopyElementAtPosition(app,Float(row.field.midX),Float(row.field.midY),&hit) == .success,
       same(hit,row.label) else { return false }
+    if request.source != nil {
+      guard let deadline = Thread.current.threadDictionary["axDeadline"] as? Double,
+        let title = string(t.window,kAXTitleAttribute), Array(title.utf16) == expected.parent.parts.last,
+        expected.sourceHolds(request,exempt:exempt,visible:{ visible($0,in:t) },resolve:{
+          Self.row($0.row,outline:expected.outline,chosen:false,in:t)
+        }),
+        attr(expected.outline,"AXRows") as? [AXUIElement] == expected.rows.map(\.row),
+        attr(expected.outline,"AXVisibleRows") as? [AXUIElement] == expected.rows.map(\.row),
+        ProcessInfo.processInfo.systemUptime < deadline else { return false }
+    }
     return focusedAndEmpty(expected,in:t)
   }
 

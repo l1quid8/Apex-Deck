@@ -57,11 +57,44 @@ struct LiveItemList<H: Equatable>: Equatable {
     self.selected = index
   }
 
+  func peer(for request: LiveItemRequest, at index: Int) -> Int? {
+    guard rows.indices.contains(index), request.source == .similarFiles, !rows[index].location.directory,
+      rows[index].name == request.name else { return nil }
+    return rows.indices.first { i in
+      i != index && !rows[i].location.directory
+        && rows[i].location.chain.last != rows[index].location.chain.last
+        && request.similar(to:rows[i].name)
+    }
+  }
+
   func target(_ request: LiveItemRequest) -> Int? {
     guard selected == nil, let i = rows.firstIndex(where:{ $0.name == request.name }),
       request.action != .openFolder || rows[i].location.directory,
       request.action != .openDocument || !rows[i].location.directory else { return nil }
+    switch request.source {
+    case .folder: guard let name = request.parent, name == parent.parts.last else { return nil }
+    case .similarFiles: guard peer(for:request,at:i) != nil else { return nil }
+    case nil: break
+    }
     return i
+  }
+
+  /// The full-list read has already matched the approved list before
+  /// acquiring a short-lived input permit. Revalidate the same rows again
+  /// after hit testing, including their raw names and local identities.
+  func sourceHolds(_ request: LiveItemRequest, exempt: [CGRect],
+    visible: (Row) -> Bool, resolve: (Row) -> Row?) -> Bool {
+    guard request.source != nil else { return true }
+    guard let i = target(request), !exempt.contains(where:{ $0.intersects(rows[i].field) })
+      else { return false }
+    let j = peer(for:request,at:i)
+    if request.source == .similarFiles {
+      guard let j, !exempt.contains(where:{ $0.intersects(rows[j].field) }), visible(rows[j])
+      else { return false }
+    }
+    guard visible(rows[i]) else { return false }
+    if let j, resolve(rows[j]) != rows[j] { return false }
+    return resolve(rows[i]) == rows[i]
   }
 
   func matches(_ later: Self, for request: LiveItemRequest) -> Bool {

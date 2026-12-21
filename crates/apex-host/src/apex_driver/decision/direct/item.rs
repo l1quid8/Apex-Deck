@@ -1,7 +1,7 @@
 //! Parse one explicitly named local list item. Never resolve a path, look
 //! up a directory, or infer a destination from the contents of the screen.
 pub(super) use super::super::super::navigation::plain_document_leaf as text_leaf;
-use super::{Goal, Operation};
+use super::{Goal, ItemSource, Operation};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum Action {
@@ -111,7 +111,10 @@ fn explicit_document<'a>(goal: &'a Goal, words: &[&str]) -> Result<Option<Operat
 
 /// Unquoted leaves are deliberately narrow. A second filename or a clause
 /// must not become part of the destination. Quoting preserves exact spacing.
-pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str]) -> Result<Option<Operation<'a>>, ()> {
+pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str], source: Option<ItemSource<'a>>) -> Result<Option<Operation<'a>>, ()> {
+    if let Some(ItemSource::Folder(leaf)) = source {
+        if !valid(leaf) { return Err(()); }
+    }
     let parts = words.strip_prefix(&["please"]).unwrap_or(words);
     let (action, rest, bare) = match parts {
         ["open", "the", "folder", rest @ ..] | ["open", "folder", rest @ ..] => {
@@ -133,6 +136,7 @@ pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str]) -> Result<Option<Operati
             (Action::Select, &parts[1..], false)
         }
         _ => {
+            if source.is_some() { return Err(()); }
             if let Some(operation) = explicit_document(goal, words)? {
                 return Ok(Some(operation));
             }
@@ -190,7 +194,11 @@ pub(super) fn parse<'a>(goal: &'a Goal, words: &[&str]) -> Result<Option<Operati
     if !valid(name) {
         return Err(());
     }
-    Ok(Some(Operation::Item(action, name)))
+    if source == Some(ItemSource::SimilarFiles) && (action != Action::Select ||
+        !name.rsplit_once('.').is_some_and(|(stem,ext)| !stem.is_empty() && !ext.is_empty())) {
+        return Err(());
+    }
+    Ok(Some(Operation::Item(action, name, source)))
 }
 
 #[cfg(test)]
@@ -284,7 +292,7 @@ mod tests {
         ] {
             let g = Goal::parse(goal).unwrap();
             assert!(
-                matches!(super::super::parse(&g),Ok(Some(Operation::Item(_,n))) if n==expected)
+                matches!(super::super::parse(&g),Ok(Some(Operation::Item(_,n,None))) if n==expected)
             );
         }
         for goal in [

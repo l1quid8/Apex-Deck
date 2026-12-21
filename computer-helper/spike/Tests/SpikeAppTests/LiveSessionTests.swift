@@ -1728,6 +1728,17 @@ final class LiveSessionTests: XCTestCase {
     checkDocumentAct(["kind":"undo"],other:["kind":"save"])
   }
 
+  func testFileListConditionsMustMatchAcrossBothObservationsAndAct() {
+    let item = ["action":"select","name":"Lake Map.pdf"]
+    let siblings = item.merging(["source":"similar_files"]) { _,v in v }
+    let current = item.merging(["source":"folder","parent":"Town"]) { _,v in v }
+    let renamed = item.merging(["source":"folder","parent":"town"]) { _,v in v }
+    checkDocumentAct(siblings,other:item,kind:"item")
+    checkDocumentAct(item,other:current,kind:"item")
+    checkDocumentAct(current,other:renamed,kind:"item")
+    checkDocumentAct(siblings,other:current,kind:"item")
+  }
+
   func testListItemProofSeparatesSelectionAndFolderNavigation() {
     let pick = ["action":"select","name":"Folder"]
     let open = ["action":"open_folder","name":"Folder"]

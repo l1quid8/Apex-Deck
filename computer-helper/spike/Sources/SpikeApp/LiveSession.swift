@@ -758,6 +758,7 @@ final class LiveSession: @unchecked Sendable {
         result["confirmed_count"] = count
       }
       if edit?.kind == "result_query" { result["confirmed_source"] = LiveWebSource.results.rawValue }
+      if let source = edit?.item?.source { result["confirmed_source"] = source.rawValue }
       if let phase = edit?.tab?.address?.phase { result["confirmed_phase"] = phase.rawValue }
       if let source = edit?.tab?.source {
         result["confirmed_source"] = source.rawValue
