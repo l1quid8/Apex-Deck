@@ -373,25 +373,27 @@ impl Ctx {
         let _ = self.out.send(value);
     }
 
-    /// §2 priority: the fence closes first (queued on the wire before
-    /// anything else), then the generation moves on, inference is cancelled
-    /// and the pending proposal and its cue are dropped.
-    fn fence_closed(&self, bump: bool) {
-        let (gen, intent, rects) = {
-            let core = self.core.lock().unwrap();
-            (core.planning_generation + u64::from(bump), core.intent_revision, core.rects.clone())
-        };
-        drop(self.rpc.fence_start(false, gen, intent, Some(&rects)));
+    fn interrupt(&mut self) {
+        self.invalidate(false);
     }
 
-    fn interrupt(&mut self) {
+    /// Queue the closing fence and retire the generation under the same
+    /// lock as act admission. Aborting a task alone cannot stop a running
+    /// poll on another worker. The helper already fenced a local takeover.
+    fn invalidate(&mut self, close_fence: bool) {
+        let cleared = {
+            let mut core = self.core.lock().unwrap();
+            if close_fence {
+                drop(self.rpc.fence_start(false, core.planning_generation + 1, core.intent_revision, Some(&core.rects)));
+            }
+            core.interrupt()
+        };
         if let Some(cancel) = self.cancel.take() {
             cancel.send_replace(true);
         }
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        let cleared = self.core.lock().unwrap().interrupt();
         if let Some(action) = cleared {
             self.say(confirm_cleared(&action, "invalidated"));
             let (rpc, core) = (self.rpc.clone(), self.core.clone());
@@ -680,8 +682,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, None, false)
                     }
                     Some(Effect::Goal { text, app }) => {
-                        ctx.fence_closed(true);
-                        ctx.interrupt();
+                        ctx.invalidate(true);
                         let preserve = app.is_none();
                         bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, app, preserve);
                         let (gen, cancel) = new_goal(&ctx.core, &text);
@@ -694,8 +695,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         ctx.start_goal(&deps, &target_rx, gen, cancel);
                     }
                     Some(Effect::Continue) => {
-                        ctx.fence_closed(true);
-                        ctx.interrupt();
+                        ctx.invalidate(true);
                         let (gen, has_goal) = {
                             let core = ctx.core.lock().unwrap();
                             (core.planning_generation, core.goal.is_some())
@@ -707,13 +707,11 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         }
                     }
                     Some(Effect::Onset) => {
-                        ctx.fence_closed(true);
-                        ctx.interrupt();
+                        ctx.invalidate(true);
                         ctx.say(phase_event("listening"));
                     }
                     Some(Effect::Interrupt) => {
-                        ctx.fence_closed(true);
-                        ctx.interrupt();
+                        ctx.invalidate(true);
                         if name == "paused" {
                             ctx.say(phase_event("paused"));
                         }
@@ -739,7 +737,8 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         if blocked && !busy {
                             // Closing the helper fence aborts the open dial without a write.
                             // A stale dial request must never disturb a separate cue or act.
-                            ctx.fence_closed(false);
+                            let core = ctx.core.lock().unwrap();
+                            drop(rpc.fence_start(false, core.planning_generation, core.intent_revision, Some(&core.rects)));
                         }
                         // The reply keeps the session's own state (`ready`) so the app's
                         // reply decoder never meets an unknown state; `value/min/max`

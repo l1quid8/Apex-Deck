@@ -9,7 +9,7 @@ mod progress;
 use super::activity::{code, Activity};
 use super::driver_rpc::{DriverRpc, NotQueued, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
-use super::session::{random_hex, Cue, Goal, Shared, Submit};
+use super::session::{random_hex, ActCharge, Cue, Goal, Shared, Submit};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
@@ -2832,7 +2832,14 @@ async fn confirm_and_act(
     let pending = {
         // No await or logging between the last generation/frame checks and enqueue.
         let mut core = run.core.lock().unwrap();
-        if core.planning_generation != gen { return None; }
+        if core.planning_generation != gen || core.intent_revision != rev { return None; }
+        if !core.budget_left_for(autopilot) {
+            core.acting = false;
+            drop(run.rpc.fence_start(false, gen, rev, None));
+            drop(core);
+            run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+            return None;
+        }
         let rechecked = match (refreshed,verb) {
             (None,None) => true, // the two matching observations in direct::Ready
             (Some(proof),Some(action)) => proof.matches(view,action,value) && !arm && submit_into.is_none(),
@@ -2842,7 +2849,8 @@ async fn confirm_and_act(
             let current = run.rpc.frame();
             if current.0 == frame_before.0 { current } else { frame_before }
         } else { frame_before };
-        let queued = run.rpc.act_start(slot, frame, binding, wire, value, submit_into, arm);
+        let charge = ActCharge::new(&run.core, &action_id, view);
+        let queued = run.rpc.act_start(slot, frame, binding, wire, value, submit_into, arm, charge);
         if queued.is_ok() { core.spend_pending(); }
         queued
     };
@@ -2865,9 +2873,7 @@ async fn confirm_and_act(
     run.deps.activity.log("act_sent", json!({"verb":verb.map(verb_name).or(local)}));
     let result = DriverRpc::wait(pending).await;
     let receipt = match &result {
-        Ok(v) => serde_json::from_value::<Receipt>(v.clone())
-            .ok()
-            .filter(|r| r.action_id == action_id && r.view == view && r.effects <= 1),
+        Ok(v) => ActCharge::receipt(v, &action_id, view),
         _ => None,
     };
     run.deps.activity.log("act_result", match (&result, &receipt) {
@@ -2880,11 +2886,8 @@ async fn confirm_and_act(
         run.deps.activity.log("verdict", json!({"status":format!("{:?}",r.status).to_lowercase(),"effects":r.effects,"detail":detail}));
     }
     {
-        // The effect happened even if the person interrupted meanwhile.
+        // The wire reader accounted for delivery before waking this goal.
         let mut core = run.core.lock().unwrap();
-        if let Some(r) = &receipt {
-            core.effects += u32::from(r.effects);
-        }
         if core.planning_generation == gen {
             core.acting = false;
         }

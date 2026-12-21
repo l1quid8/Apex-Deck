@@ -1,7 +1,7 @@
 //! Session state. `Preview` is the ordered, bound command state machine from
 //! PR 1 (now with the §3.4 operations); `Core` is the part the decision task
 //! shares with the session loop. Nothing here does I/O.
-use super::decision::Deps;
+use super::decision::{Deps, Receipt, ReceiptStatus};
 use super::protocol::Command;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashMap;
@@ -632,6 +632,9 @@ pub(super) struct Core {
     pub intent_revision: u64,
     pub next_view: u64,
     pub effects: u32,
+    /// Queued actions without a definitive receipt count toward the session
+    /// limit across corrections. They are not reported as confirmed effects.
+    unresolved_effects: u32,
     pub started: Instant,
     pub cue: Option<Cue>,
     /// A cue was (or may have been) switched on in the helper and not yet off.
@@ -676,6 +679,7 @@ pub(super) struct Core {
 impl Core {
     /// Marks the pending step tried and the act sent and unproven: called right before its act goes to the helper.
     pub(super) fn spend_pending(&mut self) {
+        self.unresolved_effects += 1;
         if std::mem::take(&mut self.pending_step) {
             self.step_tried = true;
         }
@@ -725,6 +729,7 @@ impl Core {
             intent_revision: 0,
             next_view: 1,
             effects: 0,
+            unresolved_effects: 0,
             started: Instant::now(),
             cue: None,
             cue_off: None,
@@ -764,11 +769,43 @@ impl Core {
 
     pub(super) fn budget_left_for(&self, autopilot: bool) -> bool {
         let max = if autopilot { MAX_EFFECTS_AUTOPILOT } else { MAX_EFFECTS };
-        self.effects < max && self.started.elapsed() < MAX_SESSION
+        self.effects.saturating_add(self.unresolved_effects) < max && self.started.elapsed() < MAX_SESSION
     }
 }
 
 pub(super) type Shared = Arc<Mutex<Core>>;
+
+/// Owned by the one pending RPC, independent of the cancelable goal task.
+/// A late answer can settle the session budget only, never an approval,
+/// a new goal's state, a submission or permission to replay an old action.
+pub(super) struct ActCharge {
+    owner: std::sync::Weak<Mutex<Core>>,
+    action_id: String,
+    view: u64,
+}
+
+impl ActCharge {
+    pub(super) fn new(owner: &Shared, action_id: &str, view: u64) -> Self {
+        Self { owner: Arc::downgrade(owner), action_id: action_id.into(), view }
+    }
+
+    pub(super) fn receipt(value: &serde_json::Value, action_id: &str, view: u64) -> Option<Receipt> {
+        use serde::Deserialize;
+        Receipt::deserialize(value).ok()
+            .filter(|r| r.action_id == action_id && r.view == view && r.effects <= 1)
+    }
+
+    pub(super) fn settle(self, value: &serde_json::Value) {
+        let Some(receipt) = Self::receipt(value, &self.action_id, self.view) else { return };
+        if receipt.effects == 0 && !matches!(receipt.status, ReceiptStatus::Refused | ReceiptStatus::Stale) {
+            return;
+        }
+        let Some(owner) = self.owner.upgrade() else { return };
+        let mut core = owner.lock().unwrap();
+        core.unresolved_effects -= 1;
+        core.effects += u32::from(receipt.effects);
+    }
+}
 
 pub(super) struct Preview {
     pub(super) session: String,

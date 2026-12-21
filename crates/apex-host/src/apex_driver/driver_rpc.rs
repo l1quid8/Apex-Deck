@@ -3,6 +3,7 @@
 //! request is in flight (a gate that the *reply* releases, even if the caller
 //! was cancelled); `driver/fence` and `driver/stop` bypass the gate. Responses
 //! are read with an explicit 4 MiB bound, separate from `helper_channel::rpc`.
+use super::session::ActCharge;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,7 @@ pub(super) enum NotQueued { FrameChanged, Unavailable }
 
 struct Pending {
     tx: oneshot::Sender<Reply>,
+    charge: Option<ActCharge>,
     // Dropped (releasing the gate) only when the helper has answered.
     _gate: Option<OwnedMutexGuard<()>>,
 }
@@ -115,14 +117,15 @@ impl DriverRpc {
     /// Write one request synchronously (no await before the bytes are queued,
     /// so a fence is on the wire before anything the caller does next).
     fn send(&self, method: &str, params: Value, gate: Option<OwnedMutexGuard<()>>) -> oneshot::Receiver<Reply> {
-        self.enqueue(&mut self.state.lock().unwrap(), method, params, gate).unwrap_or_else(|_| {
+        self.enqueue(&mut self.state.lock().unwrap(), method, params, gate, None).unwrap_or_else(|_| {
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(Err(RpcError::Closed));
             rx
         })
     }
 
-    fn enqueue(&self, state: &mut State, method: &str, mut params: Value, gate: Option<OwnedMutexGuard<()>>) -> Result<oneshot::Receiver<Reply>, NotQueued> {
+    fn enqueue(&self, state: &mut State, method: &str, mut params: Value, gate: Option<OwnedMutexGuard<()>>,
+        charge: Option<ActCharge>) -> Result<oneshot::Receiver<Reply>, NotQueued> {
         if state.closed { return Err(NotQueued::Unavailable); }
         params["session"] = json!(self.session);
         let id = state.next_id;
@@ -135,7 +138,7 @@ impl DriverRpc {
         }
         state.next_id += 1;
         let (tx, rx) = oneshot::channel();
-        state.pending.insert(id, Pending { tx, _gate: gate });
+        state.pending.insert(id, Pending { tx, charge, _gate: gate });
         Ok(rx)
     }
 
@@ -238,6 +241,7 @@ impl DriverRpc {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn act_start(&self, slot: OwnedMutexGuard<()>, frame: (u64, u64),
         binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>, arm: bool,
+        charge: ActCharge,
     ) -> Result<oneshot::Receiver<Reply>, NotQueued> {
         let mut params = json!({"binding":binding,"proposal":proposal});
         if arm {
@@ -251,7 +255,7 @@ impl DriverRpc {
         }
         let mut state = self.state.lock().unwrap();
         if frame != state.frame { return Err(NotQueued::FrameChanged); }
-        self.enqueue(&mut state, "driver/act", params, Some(slot))
+        self.enqueue(&mut state, "driver/act", params, Some(slot), Some(charge))
     }
 
     pub(super) async fn dial(&self, view: u64, target: &str, op: &str, value: Option<f64>) -> Reply {
@@ -335,7 +339,10 @@ async fn read_loop<R: AsyncRead + Unpin>(
         }
         let Ok(message) = serde_json::from_slice::<Value>(&line) else { break };
         if let Some(id) = message["id"].as_u64() {
-            let Some(pending) = state.lock().unwrap().pending.remove(&id) else { break };
+            // Admission locks the session before the RPC table. Release the
+            // table before acquiring the session lock to settle a receipt.
+            let entry = { state.lock().unwrap().pending.remove(&id) };
+            let Some(pending) = entry else { break };
             let reply = match message.get("error") {
                 Some(error) if !error.is_null() => Err(RpcError::Refused(code_of(error))),
                 _ => message
@@ -344,6 +351,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     .map(Ok)
                     .unwrap_or(Err(RpcError::Closed)),
             };
+            if let (Some(charge), Ok(value)) = (pending.charge, &reply) {
+                charge.settle(value);
+            }
             let _ = pending.tx.send(reply);
             continue;
         }
@@ -484,13 +494,14 @@ mod tests {
         let mut helper = BufReader::new(helper);
         let (rpc, _notes) = DriverRpc::start(host, "s");
         let too_large = "x".repeat(65536);
+        let owner = Arc::new(Mutex::new(crate::apex_driver::session::Core::new("s".into())));
         assert_eq!(rpc.act_start(rpc.act_slot().await, rpc.frame(), json!({}), json!({}),
-            Some(&too_large), None, false).unwrap_err(), NotQueued::Unavailable);
+            Some(&too_large), None, false, ActCharge::new(&owner, "a", 1)).unwrap_err(), NotQueued::Unavailable);
         let _pending = rpc.fence_start(false, 1, 1, None);
         assert_eq!(line(&mut helper).await["id"], 2);
         rpc.shutdown();
         assert_eq!(rpc.act_start(rpc.act_slot().await, rpc.frame(), json!({}), json!({}),
-            None, None, false).unwrap_err(), NotQueued::Unavailable);
+            None, None, false, ActCharge::new(&owner, "b", 2)).unwrap_err(), NotQueued::Unavailable);
     }
 
     #[tokio::test]

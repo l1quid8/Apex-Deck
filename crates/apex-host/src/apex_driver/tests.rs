@@ -3585,6 +3585,79 @@ mod live {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    // Real Host loop and both socket pairs. Speech arrives after the helper has
+    // received the act but before it answers. No clock-driven interruption.
+    async fn speech_during_last_act() -> (Rig, serde_json::Value) {
+        let reply: Arc<Reply> = Arc::new(|m, p| {
+            if m == "driver/act" { return None; }
+            default_reply(m, p)
+        });
+        let mut r = rig(decider(|_, d| Ok(click(view_of(d), "e1")), false),
+            Level::Supervised, true, reply, |p| {
+                p.core.lock().unwrap().effects = crate::apex_driver::session::MAX_EFFECTS - 1;
+            }).await;
+        goal(&mut r.app, "press it").await;
+        let cue = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed",
+            "params":{"session":r.app.session,"action_id":cue["action_id"],"approved":true}}));
+        let req = timeout(Duration::from_secs(2), async {
+            loop {
+                let act = r.raw.lock().unwrap().iter().find(|v| v["method"] == "driver/act").cloned();
+                if let Some(act) = act { break act; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        r.app.send("onset", json!({"epoch":1,"utterance":2})).await;
+        r.app.until(|v| v["phase"] == "listening").await;
+        let binding = &req["params"]["binding"];
+        let late = json!({"jsonrpc":"2.0","id":req["id"],"result":{
+            "action_id":binding["action_id"],"view":binding["view"],"status":"verified",
+            "effects":1,"detail":"selection_changed","next_view":null}});
+        (r, late)
+    }
+
+    #[tokio::test]
+    async fn onset_after_dispatch_cannot_restore_the_last_effect_or_replay_it() {
+        let (mut r, late) = speech_during_last_act().await;
+        assert!(!r.core.lock().unwrap().budget_left(), "an unanswered act must reserve the last effect");
+        r.helper_says(late);
+        r.app.send("goal", json!({"source":"speech","epoch":1,"utterance":2,"text":"press the other one"})).await;
+        let seen = r.app.until(|v| v["event"] == "ended" || is_confirm(v)).await;
+        assert_eq!(seen.last().unwrap()["reason"], "finished");
+        assert_eq!(r.count("driver/act"), 1);
+        assert_eq!(r.core.lock().unwrap().effects, crate::apex_driver::session::MAX_EFFECTS);
+    }
+
+    #[tokio::test]
+    async fn onset_after_dispatch_refunds_only_a_bound_definitive_zero() {
+        for mode in ["refused", "stale", "uncertain", "foreign", "other_view", "unparseable", "contradiction"] {
+            let (mut r, mut late) = speech_during_last_act().await;
+            assert!(!r.core.lock().unwrap().budget_left(), "{mode}");
+            let receipt = &mut late["result"];
+            receipt["status"] = json!(match mode {
+                "stale" | "uncertain" => mode,
+                "contradiction" => "verified",
+                _ => "refused",
+            });
+            receipt["effects"] = json!(0);
+            receipt["detail"] = json!("fence_closed");
+            match mode {
+                "foreign" => receipt["action_id"] = json!("other"),
+                "other_view" => receipt["view"] = json!(999),
+                "unparseable" => receipt["unexpected"] = json!(true),
+                _ => {}
+            }
+            r.helper_says(late);
+            goal(&mut r.app, "press the other one").await;
+            let seen = r.app.until(|v| v["event"] == "ended" || is_confirm(v)).await;
+            let refund = matches!(mode, "refused" | "stale");
+            assert_eq!(is_confirm(seen.last().unwrap()), refund, "{mode}");
+            assert_eq!(r.core.lock().unwrap().budget_left(), refund, "{mode}");
+            assert_eq!(r.core.lock().unwrap().effects, crate::apex_driver::session::MAX_EFFECTS - 1);
+            assert_eq!(r.count("driver/act"), 1, "{mode}");
+        }
+    }
+
     /// Review of 26332ff5: a takeover while an act was out, a late refusal, then Continue: one act only, and never
     /// "I already pressed Return" or "I already did the steps" for something not seen to go in.
     #[tokio::test]
