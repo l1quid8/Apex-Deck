@@ -2538,6 +2538,27 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   // MARK: replace_field (foreground)
 
+  private func focusTransfer(_ t: WindowTarget, field: AXUIElement, approved: LiveExact,
+    button: LiveNode<AXUIElement>, prior: EditScene) -> LiveFocusTransfer.Sample? {
+    let owner = t.app.processIdentifier
+    let root = AXUIElementCreateApplication(owner)
+    guard !t.app.isTerminated, t.app.isActive, t.app.launchDate == t.launch,
+      windowNumber(t.window) == t.windowID, rect(t.window) == t.frame,
+      let title = string(t.window,kAXTitleAttribute), title.utf16.elementsEqual(prior.title),
+      same(element(root,kAXFocusedWindowAttribute),t.window),
+      pid(field) == owner, belongs(field,to:t.window), rect(field) == prior.field.frame,
+      pid(button.handle) == owner, belongs(button.handle,to:t.window), rect(button.handle) == button.frame,
+      fieldHolds(field,approved,value:true) else { return nil }
+    let expected = LiveExact(role:button.role, subrole:button.subrole, label:button.label, value:button.value,
+      enabled:button.enabledRead, title:button.titleRead, description:button.descriptionRead)
+    let old = Self.liveRead(button.handle)
+    guard old.readable, !old.secure, !Policy.protectedRole(old.rawRole,old.subrole),
+      Self.exactHolds(expected,old.exact), let responder = focusedElement(t),
+      let current = LiveFocusedEdit.snapshot(field) else { return nil }
+    return .init(responder:CFEqual(responder,field) ? .field : CFEqual(responder,button.handle) ? .original : .other,
+      focused:current.focused,state:current.state)
+  }
+
   /// The field must read exactly as approved (`approved`: whole label and value, enabled state as read) before it is
   /// focused and again once focus lands, and only that approved text is selected (primitive review of the ab9f59fb
   /// candidate: a draft whose end or line break changed, or one the app restored when focus landed, was selected and
@@ -2566,11 +2587,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         var canFocus: DarwinBoolean = false
         guard AXUIElementIsAttributeSettable(field,kAXFocusedAttribute as CFString,&canFocus) == .success,
           canFocus.boolValue, let (prior,_,_) = readEditor(t,kind:edit.kind,exempt:edit.exempt),
-          edit.scene.matches(prior,same:Self.identical) else { throw Refusal("field_changed") }
+          edit.scene.matches(prior,same:Self.identical),
+          let button = prior.nodes.first(where:{ $0.focused }), button.role == "AXButton",
+          button.enabledRead == true, !CFEqual(button.handle,field) else { throw Refusal("field_changed") }
         try check()
         try preparing(true)
         guard AXUIElementSetAttributeValue(field,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
         else { throw Refusal("field_focus_failed") }
+        try ax.withDeadline(0.1) {
+          try LiveFocusTransfer.wait(value:value,selection:prior.selection,read:{
+            self.focusTransfer(t,field:field,approved:approved,button:button,prior:prior)
+          },check:check)
+        }
         try check()
         guard let (now,_,_) = readEditor(t,kind:edit.kind,exempt:edit.exempt),
           prior.matches(now,afterFocusing:true,same:Self.identical) else { throw Refusal("field_changed") }
@@ -2587,7 +2615,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       guard same(element(root, kAXFocusedWindowAttribute), t.window) else { return .other }
       var responder: CFTypeRef?
       let status = AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &responder)
-      if status == .noValue { return .absent }
+      if status == .noValue { return self.nativeEdit == nil ? .absent : .other }
       guard status == .success, let responder, CFEqual(responder, field) else { return .other }
       return .matched
     }, unchanged: {

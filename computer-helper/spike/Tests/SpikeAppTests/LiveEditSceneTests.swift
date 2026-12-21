@@ -5,6 +5,55 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveEditSceneTests: XCTestCase {
+  func testOwnedFocusWaitsOnlyForTheKnownResponderToYield() throws {
+    typealias Sample = LiveFocusTransfer.Sample
+    func sample(_ role: LiveFocusTransfer.Responder, _ focused: Bool?, _ value: String = "é",
+      _ caret: Int = 0) -> Sample {
+      Sample(responder:role,focused:focused,state:.init(value:value,selection:.init(location:caret,length:0)))
+    }
+    let prior = sample(.original,false), next = sample(.field,true)
+    var calls = 0
+    func wait(_ sequence: [Sample?], cancelled: Int = 0, slow: Bool = false) throws {
+      calls = 0
+      var time = 1.0
+      try LiveFocusTransfer.wait(value:Array("é".utf16),selection:.init(location:0,length:0),read:{
+        defer { calls += 1 }
+        if slow { time += 0.101 }
+        return sequence[min(calls,sequence.count-1)]
+      },check:{ if cancelled > 0 && calls >= cancelled { throw Refusal("stopped") } },
+      now:{ time },pause:{ time += 0.006 })
+    }
+    try wait([prior,prior,next])
+    XCTAssertEqual(calls,3)
+    try wait([next,prior])
+    XCTAssertEqual(calls,1)
+    for wrong: Sample? in [sample(.other,false),sample(.other,true),sample(.original,true),sample(.field,false),
+      sample(.original,nil),sample(.field,nil),sample(.original,false,"e\u{301}"),sample(.field,true,"é",1),nil] {
+      XCTAssertThrowsError(try wait([prior,wrong,next]))
+      XCTAssertEqual(calls,2)
+    }
+    XCTAssertThrowsError(try wait([prior]))
+    XCTAssertLessThanOrEqual(calls,18)
+    XCTAssertThrowsError(try wait([prior,next],cancelled:2))
+    XCTAssertThrowsError(try wait([next],slow:true))
+    calls = 0
+    XCTAssertThrowsError(try LiveFocusTransfer.wait(value:Array("é".utf16),selection:next.state.selection,
+      read:{ calls += 1; return prior },check:{},now:{ 1 },pause:{}))
+    XCTAssertEqual(calls,18)
+  }
+
+  func testTransferRequiresAnExplicitBooleanAndNeverApprovesAnUnfocusedBatch() throws {
+    var range = CFRange(location:0,length:0)
+    let caret = try XCTUnwrap(AXValueCreate(.cfRange,&range))
+    let pending: [AnyObject] = ["é" as NSString,caret,false as NSNumber]
+    let observation = try XCTUnwrap(LiveFocusedEdit.decode(pending))
+    XCTAssertFalse(observation.focused)
+    XCTAssertNil(LiveFocusedEdit.focusedState(pending))
+    XCTAssertNil(LiveFocusedEdit.decode(["é" as NSString,caret,1 as NSNumber]))
+    XCTAssertNil(LiveFocusedEdit.decode(["é" as NSString,caret]))
+    XCTAssertNil(LiveFocusedEdit.decode(["é" as NSString,caret,NSNull()]))
+  }
+
   func testLastBatchReadRequiresTheSameFocusedValueAndRangeAfterSlowChecks() throws {
     func read(_ text: String = "mail", _ location: Int = 2, _ focus: Bool = true) -> ApexDriver.State? {
       var range = CFRange(location:location,length:0)

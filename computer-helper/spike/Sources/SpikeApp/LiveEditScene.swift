@@ -2,6 +2,37 @@
 import AppKit
 import SpikeCore
 
+enum LiveFocusTransfer {
+  enum Responder { case original, field, other }
+  struct Sample {
+    let responder: Responder
+    let focused: Bool?
+    let state: ApexDriver.State
+  }
+
+  static func wait(value: [UInt16], selection: NSRange, read: () -> Sample?,
+    check: () throws -> Void, now: () -> Double = { ProcessInfo.processInfo.systemUptime },
+    pause: () -> Void = { Thread.sleep(forTimeInterval:0.006) }) throws {
+    // A successful AXFocused write can return while the previous button
+    // still owns focus. Wait only for this one transfer, never to recover it.
+    let deadline = now() + 0.1
+    for _ in 0..<18 {
+      try check()
+      guard now() < deadline else { break }
+      let sample = read()
+      try check()
+      guard now() < deadline, let sample, sample.state.selection == selection,
+        sample.state.value.utf16.elementsEqual(value) else { throw Refusal("field_focus_changed") }
+      switch (sample.responder,sample.focused) {
+      case (.field,true?): return
+      case (.original,false?): pause()
+      default: throw Refusal("field_focus_changed")
+      }
+    }
+    throw Refusal("field_focus_changed")
+  }
+}
+
 /// Read these three properties in the same AX call after the slower
 /// ownership and focus checks. A lost responder must not get a key.
 enum LiveFocusedEdit {
@@ -15,22 +46,42 @@ enum LiveFocusedEdit {
   }
 
   static func read(_ field: AXUIElement) -> ApexDriver.State? {
+    guard let snapshot = snapshot(field), snapshot.focused else { return nil }
+    return snapshot.state
+  }
+
+  static func snapshot(_ field: AXUIElement) -> (state:ApexDriver.State,focused:Bool)? {
     var result: CFArray?
     let names = [kAXValueAttribute,kAXSelectedTextRangeAttribute,kAXFocusedAttribute]
+    // This batched call bypasses attr(). Do not start another full AX
+    // timeout when only a fraction of the focus transfer budget remains.
+    let deadline = Thread.current.threadDictionary["axDeadline"] as? Double
+    if let deadline {
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      guard remaining >= 0.001,
+        AXUIElementSetMessagingTimeout(field,Float(min(remaining,0.1))) == .success,
+        ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+    }
     guard AXUIElementCopyMultipleAttributeValues(field,names as CFArray,[],&result) == .success,
+      deadline.map({ ProcessInfo.processInfo.systemUptime < $0 }) ?? true,
       let items = result as? [AnyObject] else { return nil }
-    return focusedState(items)
+    return decode(items)
   }
 
   static func focusedState(_ items: [AnyObject]) -> ApexDriver.State? {
-    guard items.count == 3, CFGetTypeID(items[2]) == CFBooleanGetTypeID(), items[2] as? Bool == true,
+    guard let snapshot = decode(items), snapshot.focused else { return nil }
+    return snapshot.state
+  }
+
+  static func decode(_ items: [AnyObject]) -> (state:ApexDriver.State,focused:Bool)? {
+    guard items.count == 3, CFGetTypeID(items[2]) == CFBooleanGetTypeID(), let focused = items[2] as? Bool,
       let text = items[0] as? String, CFGetTypeID(items[1]) == AXValueGetTypeID() else { return nil }
     let ax = items[1] as! AXValue
     var range = CFRange()
     guard AXValueGetType(ax) == .cfRange, AXValueGetValue(ax,.cfRange,&range) else { return nil }
     let selection = NSRange(location:range.location,length:range.length)
     guard validSelection(selection,in:text) else { return nil }
-    return ApexDriver.State(value:text,selection:selection)
+    return (ApexDriver.State(value:text,selection:selection),focused)
   }
 }
 
