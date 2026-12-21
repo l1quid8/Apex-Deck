@@ -8,6 +8,7 @@ struct LiveTabTitle: Equatable {
   let units: [UInt16]
   let opensLink: Bool
   private(set) var tabCount: Int?
+  private(set) var source: LiveWebSource?
   init?(_ value: Any?) {
     guard let object = value as? [String:Any], let text = object["title"] as? String,
       text.utf16.count <= 100, Self.valid(text) else { return nil }
@@ -17,7 +18,12 @@ struct LiveTabTitle: Equatable {
       opensLink = false
       tabCount = count
     } else {
-      guard object.count == 2, object["disposition"] as? String == "new_active" else { return nil }
+      guard object["disposition"] as? String == "new_active" else { return nil }
+      if let raw = object["source"] {
+        guard object.count == 3, let name = raw as? String, let condition = LiveWebSource(rawValue:name)
+        else { return nil }
+        source = condition
+      } else if object.count != 2 { return nil }
       opensLink = true
     }
     units = Array(text.utf16)

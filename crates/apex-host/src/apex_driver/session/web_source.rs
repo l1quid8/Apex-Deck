@@ -1,0 +1,77 @@
+//! A page constraint travels with a supported operation. Parsing an
+//! introductory clause alone never certifies the page or allows input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::apex_driver) enum WebSource {
+    Results,
+}
+
+impl WebSource {
+    /// Check unquoted location clauses before ordinary dictation, URL
+    /// resolution or app launch can absorb them into an operand.
+    pub(in crate::apex_driver) fn requested(request: &str) -> bool {
+        let (masked,_) = super::super::protocol::extract_literals(request);
+        let lower = masked.to_ascii_lowercase();
+        let words: Vec<_> = lower.split(|c:char| !c.is_alphanumeric()).filter(|s|!s.is_empty()).collect();
+        (0..words.len()).any(|i| {
+            let [place,rest @ ..] = &words[i..] else { return false };
+            if !matches!(*place, "from" | "on" | "in" | "with") { return false; }
+            // A bare plural inside ordinary dictation ("focus on
+            // results") does not by itself name a browser location.
+            let command = words.strip_prefix(&["please"]).unwrap_or(&words);
+            if matches!(command.first(),Some(&"type")) && matches!(rest,["results"]) {
+                return false;
+            }
+            let rest = match rest {
+                ["the" | "this" | "that" | "these" | "those" | "a" | "my",rest @ ..] => rest,
+                rest => rest,
+            };
+            let rest = rest.strip_prefix(&["search"]).unwrap_or(rest);
+            matches!(rest,["results",..])
+        })
+    }
+
+    pub(in crate::apex_driver) fn split(command: &str) -> Option<(Self, &str)> {
+        let (clause, action) = command.trim().split_once(',')?;
+        let words: Vec<_> = clause.split_whitespace().collect();
+        let words = words.strip_prefix(&["please"]).unwrap_or(&words);
+        let source = match words {
+            ["from" | "on", "results"] | ["from" | "on", "the", "results"] |
+            ["from" | "on", "the", "results", "page"] | ["with", "results", "visible"] => Self::Results,
+            _ => return None,
+        };
+        let action = action.trim();
+        (!action.is_empty()).then_some((source, action))
+    }
+
+    pub(in crate::apex_driver) fn name(self) -> &'static str {
+        match self { Self::Results => "results" }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WebSource,super::Goal};
+
+    #[test]
+    fn quoted_page_description_remains_data() {
+        let dictation = "Type focus on results";
+        assert!(!WebSource::requested(dictation));
+        assert_eq!(Goal::parse(dictation).unwrap().handles["v1"],"focus on results");
+        let request = "Search for “lavender on the results page”.";
+        assert!(!WebSource::requested(request));
+        let goal = Goal::parse(request).unwrap();
+        assert_eq!(goal.handles["v1"],"lavender on the results page");
+        assert!(!WebSource::requested(&goal.text));
+        for request in ["Search for lavender on the results page", "From results, search on results",
+            "Open Brave with results visible", "Type “go” on the search results page"] {
+            assert!(WebSource::requested(request),"{request}");
+            // Unsupported context can remain intact for classification,
+            // but cannot become plain search text, an edit, or a launch.
+            if let Some(goal) = Goal::parse(request) {
+                assert!(WebSource::requested(&goal.text),"{request}");
+                assert!(goal.field.is_none() && goal.then.is_none());
+                assert!(goal.handles.values().all(|value| !WebSource::requested(value)));
+            }
+        }
+    }
+}

@@ -707,6 +707,9 @@ final class LiveSession: @unchecked Sendable {
       if let count = edit?.document?.name?.windowCount ?? edit?.tab?.tabCount {
         result["confirmed_count"] = count
       }
+      if let source = edit?.tab?.source {
+        result["confirmed_source"] = source.rawValue
+      }
       guard let data = try? JSONSerialization.data(withJSONObject: result), data.count <= Self.maxResponseLine
       else { return .fail("too_large") }
       if edit == nil, projection["withheld"] is NSNull, Self.uint(projection["view"]) == view,

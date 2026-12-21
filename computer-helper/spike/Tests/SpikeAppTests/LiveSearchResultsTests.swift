@@ -1,0 +1,129 @@
+#if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+import AppKit
+import XCTest
+import SpikeCore
+@testable import SpikeApp
+
+final class LiveSearchResultsTests: XCTestCase {
+  typealias Node = LiveNode<Int>
+  typealias Page = LiveWebProof.Page
+  typealias Results = LiveSearchResults<Int>
+  let viewport = CGRect(x:0,y:50,width:900,height:570)
+  let url = "https://example.org/catalog?query=river+caf%C3%A9"
+  let query = "river café"
+
+  func fixture(_ change: String = "") -> (Page,[Node],[Int:LiveWebProof]) {
+    let pageURL = change == "other" ? "https://example.org/catalog?query=other" :
+      (change == "twice" ? url+"&query=other" : url)
+    let origin = Page(URL(string:pageURL),revision:change == "revision" ? 8 : 7)!
+    var nodes = [
+      Node(role:"AXSearchField",label:"Search",value:query,frame:CGRect(x:100,y:70,width:330,height:35),handle:1),
+      Node(role:"AXButton",label:"Search",frame:CGRect(x:435,y:70,width:65,height:35),actions:["AXPress"],handle:2),
+      Node(role:"AXLink",label:"River Market 12 minutes",frame:CGRect(x:150,y:150,width:295,height:24),actions:["AXPress"],handle:3),
+      Node(role:"AXLink",label:"River Walk 9 minutes",frame:CGRect(x:160,y:291,width:280,height:25),actions:["AXPress"],handle:4),
+    ]
+    switch change {
+    case "query": nodes[0].value = "other"
+    case "composed": nodes[0].value = "river cafe\u{301}"
+    case "blank": nodes[0].value = ""
+    case "duplicate": nodes += [nodes[0]]
+    case "disabled": nodes[2].enabledRead = false
+    case "ambiguous": nodes += [nodes[2]]
+    case "missing": nodes.removeLast()
+    case "insert":
+      nodes.append(Node(role:"AXLink",label:"Harbor 3 minutes",frame:CGRect(x:155,y:210,width:290,height:26),
+        actions:["AXPress"],handle:12))
+    case "heading-foreign","heading-sibling","heading-owned":
+      nodes[2].label = "River Market"
+      nodes.append(Node(role:"AXHeading",label:"River Market",frame:nodes[2].frame,handle:15))
+    case "same-row": nodes[3].frame = nodes[2].frame
+    case "other-column": nodes[3].frame?.origin.x = 490
+    case "clipped": nodes[3].frame?.origin.y = 600
+    case "handle": nodes[3].handle = 8
+    case "reorder": let first = nodes[2].frame; nodes[2].frame = nodes[3].frame; nodes[3].frame = first
+    case "button": nodes[1].handle = 11
+    case "modal": nodes[0].subrole = "AXSecureTextField"
+    default: break
+    }
+    var proofs: [Int:LiveWebProof] = [:]
+    for row in nodes where row.role == "AXLink" {
+      let id = row.handle == 12 ? 6 : (row.handle == 3 || change == "same-link" ? 1 : (change == "href" ? 5 : 2))
+      let site = change == "external" ? "other.example.org" : "example.org"
+      let heading = row.handle == 12 ? "Harbor" : (row.handle == 3 ? "River Market" : "River Walk")
+      proofs[row.handle] = LiveWebProof(origin:origin,link:URL(string:"https://\(site)/title?id=\(id)"),
+        title:change == "thumbnail" ? nil : heading)
+    }
+    return (origin,nodes,proofs)
+  }
+
+  func read(_ change: String = "") -> Results? {
+    let (origin,nodes,proofs) = fixture(change)
+    let form = LiveSearchForm(nodes,bounds:viewport,owner:{ field,button in
+      guard change != "unowned" else { return nil }
+      return LiveSearchOwner(field:field,button:button,area:99,parent:{ _ in 10 },
+        group:{ _ in "AXLandmarkSearch" },children:{ _ in [field,button] })
+    })
+    return Results(area:change == "page" ? 111 : 99,origin:origin,bounds:viewport,
+      title:change == "heading" ? "Results" : (change == "substring" ? "river cafés - test" : "river café - test"),
+      form:form,nodes:nodes,proof:{proofs[$0]},
+      owned:{ h in !(change == "iframe" && h == 3) && !(change == "heading-foreign" && h == 15) },
+      headingOf:{ h,l in h == 15 && l == 3 && change != "heading-sibling" },
+      inventory:{ rows in
+        LiveResultList(rows:rows,area:99,parent:{ $0 == 42 ? 99 : 42 },read:{ _ in rows })
+      })
+  }
+
+  func testQueryNeedsAgreementAcrossFormDocumentAndOrderedResults() throws {
+    let original = try XCTUnwrap(read())
+    XCTAssertEqual(original.rows.map(\.control.handle),[3,4])
+    for fail in ["other","twice","query","composed","blank","duplicate","disabled","ambiguous","missing",
+      "same-row","other-column","clipped","modal","same-link","external","thumbnail","unowned","heading",
+      "substring","iframe"] {
+      XCTAssertNil(read(fail),fail)
+    }
+    XCTAssertNotNil(read("heading-owned"))
+    XCTAssertNil(read("heading-foreign"))
+    XCTAssertNil(read("heading-sibling"))
+    XCTAssertEqual(read("insert")?.rows.map(\.control.handle),[3,12,4])
+    for drift in ["revision","handle","button","page","reorder","href","insert"] {
+      XCTAssertNotEqual(original,try XCTUnwrap(read(drift)),drift)
+    }
+    XCTAssertEqual(original,read())
+  }
+
+  func testLastMembershipReadDetectsInsertsAfterApprovalEvenWithUnchangedRows() throws {
+    let parents = [1:11,2:12,11:50,12:50,50:99]
+    func pin(_ rows:[Int], _ children:[Int]) -> LiveResultList<Int>? {
+      LiveResultList(rows:rows,area:99,parent:{ parents[$0] },read:{ $0 == 50 ? children : nil })
+    }
+    let before = try XCTUnwrap(pin([1,2],[11,12]))
+    XCTAssertTrue(before.holds(read:{ $0 == 50 ? [11,12] : nil }))
+    XCTAssertFalse(before.holds(read:{ _ in [11,13,12] }))
+    XCTAssertFalse(before.holds(read:{ _ in [12,11] }))
+    XCTAssertFalse(before.holds(read:{ _ in nil }))
+    XCTAssertNil(pin([1,2],[12,11]))
+    XCTAssertNil(pin([1,2],[11,12,12]))
+    XCTAssertNil(pin([1,3],[11,12]))
+    XCTAssertNil(pin([1,2],Array(1...401)))
+    XCTAssertNil(LiveResultList(rows:[1,2],area:99,parent:{_ in 99},read:{_ in [1,2]}))
+    XCTAssertNil(LiveResultList(rows:[1,2],area:99,parent:{$0},read:{_ in [1,2]}))
+  }
+
+  func testNamedTabLinkBelongsToThisResultsSnapshot() throws {
+    let scope = try XCTUnwrap(read())
+    let goal = try XCTUnwrap(LiveTabTitle(["title":"River Walk","source":"results","disposition":"new_active"]))
+    let plain = try XCTUnwrap(LiveTabTitle(["title":"River Walk","disposition":"new_active"]))
+    func link(_ goal: LiveTabTitle,_ page: Results?, change:String = "") -> LiveTabLink<Int>? {
+      let (origin,nodes,proofs) = fixture(change)
+      return LiveTabLink(goal,origin:origin,bounds:viewport,nodes:nodes,results:page,proof:{ proofs[$0] },safe:{_ in true})
+    }
+    XCTAssertNotNil(link(goal,scope))
+    XCTAssertNotNil(link(plain,nil))
+    XCTAssertNil(link(goal,nil))
+    XCTAssertNil(link(plain,scope))
+    for mismatch in ["handle","href","revision","other","reorder"] {
+      XCTAssertNil(link(goal,scope,change:mismatch),mismatch)
+    }
+  }
+}
+#endif

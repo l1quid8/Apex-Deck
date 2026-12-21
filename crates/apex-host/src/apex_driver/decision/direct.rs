@@ -3,7 +3,7 @@
 //! A model cannot propose this operation or choose any of its arguments.
 
 use super::{confirm_and_act, Dispatch, Goal, Level, ReceiptStatus, Run};
-use super::super::session::{DocumentMenu, GuardedEdit, InventoryCount as Count};
+use super::super::session::{DocumentMenu, GuardedEdit, InventoryCount as Count, WebSource};
 use apex_core::computer_live::is_element_ref;
 use serde_json::{json, Value};
 mod item;
@@ -23,7 +23,7 @@ pub(super) enum Operation<'a> {
     Undo,
     Save,
     Tab(&'a str, Option<u8>),
-    OpenLink(&'a str),
+    OpenLink(&'a str, Option<WebSource>),
     Item(ItemAction, &'a str),
     OpenDocument { name: &'a str, application: &'a str },
 }
@@ -34,6 +34,10 @@ impl Operation<'_> {
             Self::Focus(_,n) | Self::Append { windows:n, .. } | Self::Tab(_,n) => *n,
             _ => None,
         }
+    }
+
+    fn source(&self) -> Option<WebSource> {
+        match self { Self::OpenLink(_,source) => *source, _ => None }
     }
 
     fn wire(&self) -> Value {
@@ -57,11 +61,12 @@ impl Operation<'_> {
             Self::Undo => json!({"kind":"undo"}),
             Self::Save => json!({"kind":"save"}),
             Self::Tab(title,_) => json!({"title":title}),
-            Self::OpenLink(title) => json!({"title":title,"disposition":"new_active"}),
+            Self::OpenLink(title,_) => json!({"title":title,"disposition":"new_active"}),
             Self::Item(action,name) => json!({"action":action.wire(),"name":name}),
             Self::OpenDocument { name, application } =>
                 json!({"action":"open_document","name":name,"application":application}),
         };
+        if let Some(source) = self.source() { op["source"] = json!(source.name()); }
         if let Some(n) = self.count() {
             let key = if matches!(self, Self::Tab(..)) { "tab_count" } else { "window_count" };
             op[key] = json!(n);
@@ -96,7 +101,9 @@ impl Operation<'_> {
             Self::Save => "Save the focused document at its current location?".into(),
             Self::Tab(title,None) => format!("Switch to the existing tab “{title}”?"),
             Self::Tab(title,Some(n)) => format!("Switch to “{title}” if this window has exactly {n} tabs?"),
-            Self::OpenLink(title) => format!("Open “{title}” in a new tab and switch to it?"),
+            Self::OpenLink(title,None) => format!("Open “{title}” in a new tab and switch to it?"),
+            Self::OpenLink(title,Some(WebSource::Results)) =>
+                format!("Open “{title}” from the results in a new tab and switch to it?"),
             Self::Item(ItemAction::Select,name) => format!("Select “{name}” in the current folder?"),
             Self::Item(ItemAction::OpenFolder,name) => format!("Open the folder “{name}” in Finder?"),
             Self::OpenDocument { name, application } =>
@@ -155,7 +162,16 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
     let (count, action) = Count::split(lower.strip_suffix('.').unwrap_or(&lower))?;
     let words: Vec<_> = action.split_whitespace().collect();
     if count.is_some() && (goal.field.is_some() || goal.then.is_some()) { return Err(()); }
-    let link = link_disposition(&words)?;
+    // Only a named link operation consumes the prefix here. No other
+    // path receives an action stripped of its page requirement.
+    let qualified = WebSource::split(action);
+    let link = match qualified {
+        Some((_,body)) => {
+            let inner = body.split_whitespace().collect::<Vec<_>>();
+            if link_disposition(&inner)? { true } else { link_disposition(&words)? }
+        }
+        None => link_disposition(&words)?,
+    };
     if count.is_none() && !link {
         if let Some(item) = item::parse(goal,&words)? { return Ok(Some(item)); }
     }
@@ -172,7 +188,7 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         if title != title.trim() || goal.handles.len() != 1 || title.contains('…') || title.ends_with("...") {
             return Err(());
         }
-        return Ok(Some(Operation::OpenLink(title)));
+        return Ok(Some(Operation::OpenLink(title,qualified.map(|(source,_)| source))));
     }
     let op = match words.as_slice() {
         ["add" | "append" | "insert","v1","at","the","end","of",target] |
@@ -250,8 +266,12 @@ impl Ready {
     }
 }
 
-fn reference<'a>(value: &'a Value, view: u64, kind: &str, locating: bool, count: Option<u8>) -> Option<(&'a str,bool)> {
-    if value.as_object()?.len() != 3 + usize::from(locating) + usize::from(count.is_some())
+fn reference<'a>(value: &'a Value, view: u64, kind: &str, locating: bool,
+    op: &Operation<'_>) -> Option<(&'a str,bool)> {
+    let count = op.count();
+    let source = op.source();
+    if value.as_object()?.len() != 3 + usize::from(locating) + usize::from(count.is_some()) + usize::from(source.is_some())
+        || source.is_some_and(|s| value["confirmed_source"].as_str() != Some(s.name()))
         || value["view"].as_u64()? != view || value["native_kind"] != kind
         || count.is_some_and(|n| value["confirmed_count"].as_u64() != Some(n.into())) {
         return None;
@@ -343,7 +363,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     if !caps.decide || !caps.supervised || level != Level::Supervised {
         return run.end(gen,"warn","needs_supervised","This action needs supervised mode");
     }
-    let opening = matches!(op, Operation::OpenLink(_));
+    let opening = matches!(op, Operation::OpenLink(..));
     let tab = opening || matches!(op, Operation::Tab(..));
     let item = matches!(op, Operation::Item(..) | Operation::OpenDocument { .. });
     let kind = if item { "item" } else if tab { "tab" } else { "document" };
@@ -367,7 +387,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     let frame = run.rpc.frame();
     let draft = run.rpc.observe_direct(initial,gen,kind,&operation,None).await.ok();
     run.alive(gen)?;
-    let field = draft.as_ref().and_then(|v| reference(v,initial,kind,locating,op.count()));
+    let field = draft.as_ref().and_then(|v| reference(v,initial,kind,locating,&op));
     run.deps.activity.log("observe",json!({"view":initial,"parsed":field.is_some()}));
     if field.is_some_and(|(_,focused)| focused) { return Some(()); }
     if field.is_none() {
@@ -395,7 +415,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     let fresh = run.rpc.observe_direct(view,gen,kind,&operation,Some(initial)).await.ok();
     run.alive(gen)?;
     let current = run.rpc.frame();
-    let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view,kind,locating,op.count())) == field;
+    let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view,kind,locating,&op)) == field;
     run.deps.activity.log("native_refresh",json!({"view":view,"matched":matched,"repainted":frame.1!=current.1}));
     if !matched {
         if item { return run.end(gen,"steer","item_changed","The file list changed, so I stopped"); }
@@ -491,7 +511,7 @@ mod tests {
                      "Open the link \"Route 5\" in a new active tab",
                      "Open link “Route 5” in a new foreground tab"] {
             let goal = Goal::parse(text).unwrap();
-            assert!(matches!(parse(&goal),Ok(Some(Operation::OpenLink("Route 5")))),"{text}");
+            assert!(matches!(parse(&goal),Ok(Some(Operation::OpenLink("Route 5",None)))),"{text}");
         }
         for text in ["Open a new tab","Open new tab","Open “Route 5”"] {
             assert!(matches!(parse(&Goal::parse(text).unwrap()),Ok(None)),"{text}");

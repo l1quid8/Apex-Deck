@@ -1693,6 +1693,16 @@ final class LiveSessionTests: XCTestCase {
     checkDocumentAct(link,other:["title":"Other","disposition":"new_active"],kind:"tab")
   }
 
+  func testTabSourceMustHoldAcrossBothReadsAndApproval() {
+    let open = ["title":"River","disposition":"new_active"]
+    let fromResults = open.merging(["source":"results"]) { $1 }
+    checkDocumentAct(fromResults,other:open,kind:"tab")
+    checkDocumentAct(open,other:fromResults,kind:"tab")
+    XCTAssertNil(LiveTabTitle(["title":"River","source":"results"]))
+    XCTAssertNil(LiveTabTitle(["title":"River","tab_count":3,"source":"results"]))
+    XCTAssertNil(LiveTabTitle(["title":"River","disposition":"new_active","source":"other"]))
+  }
+
   func testInventoryCountBindsTabDraftAndApproval() {
     let tab: [String:Any] = ["title":"City","tab_count":3]
     checkDocumentAct(tab,other:["title":"City","tab_count":4],kind:"tab")
@@ -1714,6 +1724,8 @@ final class LiveSessionTests: XCTestCase {
       guard draft["native_ref"] as? String == "e2" else { XCTFail("No draft"); return }
       var keys: Set<String> = ["view","native_ref","native_kind"]
       if op["tab_count"] != nil { keys.insert("confirmed_count") }
+      if op["source"] != nil { keys.insert("confirmed_source") }
+      XCTAssertEqual(draft["confirmed_source"] as? String,op["source"] as? String)
       XCTAssertEqual(Set(draft.keys),keys)
       XCTAssertEqual(draft["confirmed_count"] as? Int,op["tab_count"] as? Int)
       read["native_from"] = 1
@@ -1723,6 +1735,7 @@ final class LiveSessionTests: XCTestCase {
       if mode == "changed" { XCTAssertTrue(fresh.isEmpty); continue }
       XCTAssertEqual(fresh["view"] as? UInt64,2)
       XCTAssertEqual(fresh["confirmed_count"] as? Int,op["tab_count"] as? Int)
+      XCTAssertEqual(fresh["confirmed_source"] as? String,op["source"] as? String)
       let automatic = mode == "autopilot" || mode == "revoked"
       call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1,"autopilot":automatic])
       if mode == "revoked" {

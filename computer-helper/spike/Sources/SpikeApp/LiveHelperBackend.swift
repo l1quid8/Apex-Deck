@@ -3496,11 +3496,17 @@ extension LiveHelperBackend {
     guard read.imageSafe, read.ax.frame == t.frame, read.ax.childSurfaces == 0,
       read.nodes.count < LiveObservationBuilder.maxElements else { return nil }
     let web = LiveWebView(view:view,document:document,nodes:read.nodes,responder:focus)
+    func owned(_ node: AXUIElement) -> Bool {
+      pid(node) == t.app.processIdentifier && self.belongs(node,to:t.window) && !self.protectedElement(node)
+        && LiveWebView.topDocument(node,is:document.area)
+    }
+    let results = title.source == .results ? LiveSearchResults(area:document.area,origin:document.page,
+      bounds:document.bounds,title:string(document.area,kAXTitleAttribute),form:web.form,nodes:read.nodes,
+      proof:{ web.links[$0] },owned:owned,headingOf:LiveSearchResults<AXUIElement>.headingOf,
+      inventory:{ LiveResultList.read($0,area:document.area) }) : nil
     guard let link = LiveTabLink(title,origin:document.page,bounds:document.bounds,nodes:read.nodes,
-      proof:{ web.links[$0] },safe:{ node in
-        pid(node) == t.app.processIdentifier && self.belongs(node,to:t.window) && !self.protectedElement(node)
-          && LiveWebView.topDocument(node,is:document.area)
-      }), !exempt.contains(where:{ $0.intersects(link.frame) }) else { return nil }
+      results:results,proof:{ web.links[$0] },safe:owned),
+      !exempt.contains(where:{ $0.intersects(link.frame) }) else { return nil }
     do {
       try Self.confirmLink(read:{ self.linkHit(link.handle,at:link.point,in:t) },
         settle:{ Thread.sleep(forTimeInterval:0.055) },validate:{
@@ -3514,6 +3520,9 @@ extension LiveHelperBackend {
   private func linkHolds(_ link: LiveTabLink<AXUIElement>, document: LiveWebView.Document,
     in t: WindowTarget) -> Bool {
     let node = link.handle
+    if let results = link.results {
+      guard results.holds(in:document,owner:t.app.processIdentifier) else { return false }
+    }
     guard pid(node) == t.app.processIdentifier, belongs(node,to:t.window),
       rect(node) == link.frame, LiveWebView.topDocument(node,is:document.area),
       attr(document.area,"AXLoaded") as? Bool == true,
@@ -3565,14 +3574,23 @@ extension LiveHelperBackend {
           let chrome = ax.withDeadline(0.35,{
             LiveTabChrome.read(goal:nil,owner:owner,window:t.window,area:approved.document.area,
               metrics:approved.browser == "Brave")
-          }), approved.chrome.sameInventory(chrome),
-          let permit = LiveNativePointer.permit(link.point,in:t) else { throw Refusal("target_changed") }
+          }), approved.chrome.sameInventory(chrome) else { throw Refusal("target_changed") }
+        // Tab-strip inspection can block while a page inserts another
+        // result or a duplicate title at the same URL. A reread of just
+        // the previous handles cannot prove current membership.
+        if link.results != nil {
+          try gate()
+          guard self.tabLink(approved.title,in:t,document:approved.document,view:approved.view,
+            focus:approved.focus,exempt:approved.exempt) == link else { throw Refusal("target_changed") }
+        }
+        guard let permit = LiveNativePointer.permit(link.point,in:t) else { throw Refusal("target_changed") }
         try gate()
         guard Input.idlePointer(), same(focusedElement(t),approved.focus),
           self.tabFocus(approved.focus,owner:owner,document:approved.document,chrome:chrome,afterPress:false),
           self.linkHolds(link,document:approved.document,in:t) else { throw Refusal("target_changed") }
         try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:open,
-          front:front,idle:{ Input.idlePointer() })
+          front:front,source:{ link.results?.inventory.current() ?? (approved.title.source == nil) },
+          idle:{ Input.idlePointer() })
         sent = true
       }
       guard sent else { throw Refusal("target_changed") }

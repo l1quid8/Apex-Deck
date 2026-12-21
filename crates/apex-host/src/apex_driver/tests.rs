@@ -1673,6 +1673,88 @@ mod live {
     }
 
     #[tokio::test]
+    async fn page_condition_is_never_an_unquoted_query_or_launch_hint() {
+        for text in [
+            "Search for lavender on the results page",
+            "Search for lavender on this results page",
+            "Search for lavender on that search results page",
+            "Search for red flowers from results.",
+            "Look up blue on the search results page",
+            "Open Brave and search for news with results visible",
+            "Search for “news” on the results page and press Enter",
+            "From results, open Mail and type “go”",
+        ] {
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,Arc::new(default_reply),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,text).await;
+            r.app.goal_over().await;
+            for op in ["driver/act","driver/observe","driver/navigate","driver/resolve_app"] {
+                assert_eq!(r.count(op),0,"{text} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn source_page_stays_bound_through_new_tab_approval() {
+        for mode in ["ok","variant","legacy","lost","changed","extra","unknown","compound","wrong_target"] {
+            let d = decider(|_,r| Ok(press_key(view_of(r),"cmd+t")),false);
+            let panel = panel_helper("matched");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" { return panel(m,p); }
+                if m == "driver/observe" && p["native_action"] == "tab" {
+                    let mut read = json!({"native_kind":"tab","view":p["view"],"native_ref":"e4"});
+                    if mode != "legacy" && !(mode == "lost" && p["view"] == 2) {
+                        read["confirmed_source"] = json!(if mode == "changed" && p["view"] == 2 { "home" } else { "results" });
+                    }
+                    if mode == "extra" { read["url"] = json!("private"); }
+                    return Some(read);
+                }
+                let mut reply = default_reply(m,p)?;
+                if m == "driver/target" && mode != "wrong_target" { reply["bundle_id"] = json!("com.brave.Browser"); }
+                if m == "driver/act" { reply["detail"] = json!("changed"); }
+                Some(reply)
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(mode != "ok",Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            if mode == "ok" {
+                r.app.send("island_rects",json!({"rects":bar})).await;
+                assert_eq!(r.app.next().await["state"],"ready");
+            }
+            goal(&mut r.app,match mode {
+                "variant" => "On the results page, open the link “Brief | Harbor” in a new active tab.",
+                "unknown" => "From a list, open “Brief | Harbor” in a new active tab.",
+                "compound" => "From results, open “Brief | Harbor” in a new active tab and then close it.",
+                _ => "From results, open “Brief | Harbor” in a new tab and switch to it.",
+            }).await;
+            if mode == "ok" {
+                let cue = r.app.until(|v| is_confirm(v) || v["phase"]=="ready").await.pop().unwrap();
+                assert!(is_confirm(&cue),"the qualified link never reached approval");
+                assert!(cue["message"]["spans"][0]["text"].as_str().unwrap().contains("results"));
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":cue["action_id"],"approved":true}}));
+                let progress = r.app.event("progress").await;
+                assert_eq!(progress["panel_id"],cue["action_id"]);
+                r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+            }
+            let done = r.app.goal_over().await;
+            let ok = matches!(mode,"ok"|"variant");
+            assert_eq!(r.count("driver/act"),usize::from(ok),"{mode}");
+            assert_eq!(last_text(&done).contains("Opened the link in a new tab"),ok,"{mode}");
+            assert_eq!(r.count("driver/navigate")+d.calls.load(Ordering::SeqCst),0,"{mode}");
+            assert_eq!(r.count("driver/observe"),match mode {
+                "wrong_target"|"unknown"|"compound"=>0,"legacy"|"extra"=>1,_=>2
+            },"{mode}");
+            let op = json!({"title":"Brief | Harbor","disposition":"new_active","source":"results"});
+            for (m,p) in r.log.lock().unwrap().iter() {
+                if m=="driver/observe" { assert_eq!(p["tab"],op); assert_eq!(p["detail"],"ax"); }
+                if m=="driver/act" { assert_eq!(p["proposal"],json!({"verb":"tab","view":2,"operation":op})); }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn opening_a_named_link_does_not_create_a_blank_tab_or_lose_the_link() {
         for mode in ["ok","unsupported","changed","untrusted","extra","decline","uncertain","bare","invalid"] {
             // A model may propose a blank tab before preserving the source

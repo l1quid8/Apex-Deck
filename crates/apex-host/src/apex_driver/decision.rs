@@ -1370,10 +1370,14 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         };
         let goal = local_goal.clone().or(goal);
         if let Some(request) = &goal {
+            let source = super::session::WebSource::requested(&request.text);
             match direct::parse(request) {
-                Ok(Some(operation)) if !acted && local_goal.is_none() => {
+                Ok(Some(operation)) if !acted && local_goal.is_none()
+                    && (!source || matches!(operation,direct::Operation::OpenLink(_,Some(_)))) => {
                     return direct::execute(run,gen,rev,level,operation).await;
                 }
+                Ok(None) if source =>
+                    return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the starting page for this action"),
                 Ok(None) => {}
                 _ => return run.end(gen,"steer","document_unclear","Give me one exact action"),
             }
@@ -3225,6 +3229,7 @@ async fn confirm_and_act(
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
     // An unsupported condition must not first launch an app or change pages.
     let conditional = super::session::FieldState::requested(text)
+        || super::session::WebSource::requested(text)
         || super::session::InventoryCount::requested(text)
         || super::session::DocumentMenu::unsupported(text);
     let navigation = if conditional { None } else { super::navigation::parse(text) };

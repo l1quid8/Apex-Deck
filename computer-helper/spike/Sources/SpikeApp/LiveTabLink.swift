@@ -11,11 +11,13 @@ struct LiveTabLink<H: Equatable>: Equatable {
   let actions: [String]
   let address: [UInt8]
   private let title: [UInt16]?
+  let results: LiveSearchResults<H>?
   var point: CGPoint { CGPoint(x:frame.midX,y:frame.midY) }
 
   init?(_ goal: LiveTabTitle, origin: LiveWebProof.Page, bounds: CGRect, nodes: [LiveNode<H>],
-    proof: (H) -> LiveWebProof?, safe: (H) -> Bool) {
-    guard goal.opensLink, nodes.count < LiveObservationBuilder.maxElements else { return nil }
+    results: LiveSearchResults<H>? = nil, proof: (H) -> LiveWebProof?, safe: (H) -> Bool) {
+    guard goal.opensLink, nodes.count < LiveObservationBuilder.maxElements,
+      (goal.source == .results) == (results != nil) else { return nil }
     // Count matching visible names before URL or enabled-state filtering.
     // Overlapping text can veto a choice but never authorize a press.
     let labels = nodes.compactMap { node -> CGRect? in
@@ -39,6 +41,14 @@ struct LiveTabLink<H: Equatable>: Equatable {
       match = (node,candidate)
     }
     guard let (node,link) = match, let frame = node.frame, let target = link.target else { return nil }
+    if let results {
+      guard results.revision == origin.revision, origin.address.utf8.elementsEqual(results.address),
+        bounds == results.bounds, results.rows.contains(where:{
+          $0.control.handle == node.handle && $0.control.frame == frame && $0.title == goal.units &&
+            target.address.utf8.elementsEqual($0.address)
+        }) else { return nil }
+    }
+    self.results = results
     handle = node.handle
     self.frame = frame
     actions = node.actions

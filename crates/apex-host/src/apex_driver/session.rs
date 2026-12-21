@@ -14,6 +14,8 @@ mod guarded;
 pub(super) use field_state::FieldState;
 mod inventory;
 mod menu;
+mod web_source;
+pub(super) use web_source::WebSource;
 pub(super) use guarded::GuardedEdit;
 pub(super) use inventory::Count as InventoryCount;
 pub(super) use menu::DocumentMenu;
@@ -120,6 +122,18 @@ impl Goal {
 
     pub(super) fn parse(text: &str) -> Option<Self> {
         if DocumentMenu::unsupported(text) { return None; }
+        if WebSource::requested(text) {
+            let (masked, _) = super::protocol::extract_literals(text);
+            let lower = masked.trim().to_ascii_lowercase();
+            if WebSource::split(&lower).is_some_and(|(_,action)| WebSource::requested(action)) {
+                return None;
+            }
+            // Preserve compound context, e.g. a prior page in the
+            // browser's history. Admission must prove the whole request.
+            let goal = Self::parse_command(text)?;
+            return (goal.text.trim() == masked.trim() && goal.field.is_none() && goal.then.is_none()
+                && goal.guarded.is_none()).then_some(goal);
+        }
         if FieldState::requested(text) { return FieldState::parse(text); }
         // A polite lead-in must not turn a named edit into a generic
         // plan. Remove it only for an intact, independently bound field.
@@ -393,7 +407,8 @@ impl Goal {
         }
         // Unwrapping a quoted example must not promote it to a native edit
         // or pass its precondition to the planner.
-        if wrapped.is_some() && (InventoryCount::requested(command) || DocumentMenu::unsupported(command) || FieldState::requested(command)
+        if wrapped.is_some() && (InventoryCount::requested(command) || WebSource::requested(command)
+            || DocumentMenu::unsupported(command) || FieldState::requested(command)
             || GuardedEdit::parse(command).ok()?.is_some()) { return None; }
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
             if verb.eq_ignore_ascii_case("type") {
