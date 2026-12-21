@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -932,6 +932,11 @@ export type RoomSnapshot = {
    * without them.
    */
   plan_runs?: Array<PlanRun>;
+  /**
+   * The parent this sub-thread was started from. A fork is not a
+   * sub-thread, so it starts without it.
+   */
+  subThreadSeed?: SubThreadSeed | null;
   transcript: Array<Message>;
   /**
    * The effective untagged responders at the time the snapshot was taken.
@@ -1090,6 +1095,16 @@ export type SearchKind = "project" | "thread" | "agent" | "message" | "task" | "
 
 export type SearchLane = "content" | "steps" | "files";
 
+export type SeedMessage = {
+  at?: number | null;
+  human: boolean;
+  originSeq: number;
+  /** The speaker's name at creation: it may not be in the sub-thread. */
+  speakerLabel: string;
+  text: string;
+  truncated?: boolean;
+};
+
 export type Selection = {
   assetId: string;
   generationId: string;
@@ -1171,6 +1186,24 @@ export type StopCondition = {
   exitCode?: number | null;
   outputContains?: string | null;
   outputLacks?: string | null;
+};
+
+/**
+ * The parent as it was when the sub-thread was created. Never updated: a
+ * resumed command-line session continues only while the start of its view
+ * stays the same.
+ */
+export type SubThreadSeed = {
+  /** The reply's `origin_seq`; none for a sub-thread made from the menu. */
+  branchOriginSeq?: number | null;
+  createdAt: number;
+  parentId: string;
+  /** The parent's title at creation, on one line. */
+  parentTitle: string;
+  /** The message the reply answered, when there is one. */
+  prompt?: SeedMessage | null;
+  /** The reply the sub-thread was started from. */
+  reply?: SeedMessage | null;
 };
 
 export type TaskDestination = {
@@ -2447,11 +2480,26 @@ export type Command = {
   cmd: "room_delete_preview";
 } | {
   args: {
+    /** That reply's `originSeq` (or `seq` when it has none), so a reply that moved is caught. */
+    fromOriginSeq?: number | null;
+    /**
+     * The agent reply to start from, by transcript index. Sent with
+     * `from_origin_seq` or not at all.
+     */
+    fromSeq?: number | null;
     id: string;
     parentId: string;
     title?: string | null;
   };
   cmd: "sub_thread_create";
+} | {
+  args: {
+    bot: string;
+    message?: string | null;
+    recent?: number | null;
+    room: string;
+  };
+  cmd: "thread_parent_read";
 } | {
   args: {
     question: string;
@@ -5403,6 +5451,13 @@ export interface Commands {
   };
   startup_folders: Record<string, never>;
   sub_thread_create: {
+    /** That reply's `originSeq` (or `seq` when it has none), so a reply that moved is caught. */
+    fromOriginSeq?: number | null;
+    /**
+     * The agent reply to start from, by transcript index. Sent with
+     * `from_origin_seq` or not at all.
+     */
+    fromSeq?: number | null;
     id: string;
     parentId: string;
     title?: string | null;
@@ -5430,6 +5485,12 @@ export interface Commands {
   };
   task_status: {
     bot: string;
+    room: string;
+  };
+  thread_parent_read: {
+    bot: string;
+    message?: string | null;
+    recent?: number | null;
     room: string;
   };
   tool_inventory: {

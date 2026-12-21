@@ -162,17 +162,54 @@ pub fn clean_parent_id(room_id: &str, parent_id: Option<&str>) -> Option<String>
     Some(p.to_owned())
 }
 
+/// The parent reply a sub-thread is started from, as the client saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubThreadAnchor {
+    /// Its index in the transcript.
+    pub seq: usize,
+    /// Its stable position, which shows whether another message took the index.
+    pub origin_seq: usize,
+}
+
+impl SubThreadAnchor {
+    /// Both parts or neither: one alone would skip the moved-message check.
+    pub fn from_request(from_seq: Option<usize>, from_origin_seq: Option<usize>) -> Result<Option<Self>, String> {
+        match (from_seq, from_origin_seq) {
+            (None, None) => Ok(None),
+            (Some(seq), Some(origin_seq)) => Ok(Some(Self { seq, origin_seq })),
+            _ => Err("Send from_seq and from_origin_seq together.".into()),
+        }
+    }
+
+    /// Check that the anchor still names an agent's saved reply.
+    pub fn check(&self, transcript: &[apex_core::Message]) -> Result<(), String> {
+        let message = transcript
+            .get(self.seq)
+            .filter(|message| matches!(message.speaker, apex_core::Speaker::Bot(_)))
+            .ok_or("Start a sub-thread from an agent's reply.")?;
+        if message.stable_seq() != self.origin_seq {
+            return Err("That message moved. Try again.".into());
+        }
+        Ok(())
+    }
+}
+
 /// Compute a deterministic 64-bit FNV-1a hex digest for idempotent `sub_thread_create` retries.
-pub fn create_request_digest(parent_id: &str, id: &str, title: Option<&str>) -> String {
+/// A request without an anchor keeps the digest saved before anchors existed.
+pub fn create_request_digest(parent_id: &str, id: &str, title: Option<&str>, anchor: Option<SubThreadAnchor>) -> String {
     let normalized_title = title.map(str::trim).unwrap_or("");
+    let (version, anchor) = match anchor {
+        Some(anchor) => ("st2", format!("{}:{}\0", anchor.seq, anchor.origin_seq)),
+        None => ("st1", String::new()),
+    };
     let mut hash: u64 = 0xcbf29ce484222325;
-    for part in [parent_id, "\0", id, "\0", normalized_title] {
+    for part in [parent_id, "\0", id, "\0", &anchor, normalized_title] {
         for b in part.as_bytes() {
             hash ^= u64::from(*b);
             hash = hash.wrapping_mul(0x100000001b3);
         }
     }
-    format!("st1:{hash:016x}")
+    format!("{version}:{hash:016x}")
 }
 
 /// Validate a `sub_thread_create` request against canonical parent metadata.
@@ -791,7 +828,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn truncate_bytes(s: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();
     }
@@ -968,11 +1005,34 @@ mod tests {
 
     #[test]
     fn idempotency_digest_distinguishes_requests() {
-        let d1 = create_request_digest("p", "c1", Some("Token reuse"));
-        let d2 = create_request_digest("p", "c1", Some("  Token reuse  "));
-        let d3 = create_request_digest("p", "c1", Some("Different title"));
-        assert_eq!(d1, d2);
-        assert_ne!(d1, d3);
+        let digest = |title: &str, anchor| create_request_digest("p", "c1", Some(title), anchor);
+        let at = |seq, origin_seq| Some(SubThreadAnchor { seq, origin_seq });
+        let d1 = digest("Token reuse", None);
+        assert_eq!(d1, digest("  Token reuse  ", None));
+        assert_ne!(d1, digest("Different title", None));
+        // Saved by hosts from before anchors: a retry after an update must still match.
+        assert_eq!(create_request_digest("p", "c1", None, None), "st1:8df848d280287063");
+        assert_eq!(digest("Token reuse", at(3, 5)), digest("Token reuse", at(3, 5)));
+        for other in [None, at(3, 6), at(4, 5), at(35, 5)] {
+            assert_ne!(digest("Token reuse", at(3, 5)), digest("Token reuse", other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn an_anchor_is_a_pair_that_names_an_agent_reply_which_has_not_moved() {
+        assert_eq!(SubThreadAnchor::from_request(None, None), Ok(None));
+        assert!(SubThreadAnchor::from_request(Some(1), None).is_err());
+        assert!(SubThreadAnchor::from_request(None, Some(1)).is_err());
+        let mut transcript = vec![msg("User", "ask", 1, None), msg("bot", "reply", 2, None)];
+        transcript[0].seq = 0;
+        transcript[1].seq = 1;
+        let check = |transcript: &[Message], seq, origin_seq| SubThreadAnchor { seq, origin_seq }.check(transcript);
+        assert_eq!(check(&transcript, 1, 1), Ok(()));
+        assert!(check(&transcript, 0, 0).unwrap_err().contains("agent's reply"));
+        assert!(check(&transcript, 9, 9).unwrap_err().contains("agent's reply"));
+        transcript[1].origin_seq = Some(7);
+        assert!(check(&transcript, 1, 1).unwrap_err().contains("moved"));
+        assert_eq!(check(&transcript, 1, 7), Ok(()));
     }
 
     #[test]

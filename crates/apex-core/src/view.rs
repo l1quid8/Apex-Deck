@@ -378,10 +378,13 @@ pub fn render_view_after(
     me: &ParticipantId,
     roster: &[ParticipantConfig],
 ) -> Vec<ViewTurn> {
-    render_view_hiding(summary, transcript, &[], me, roster)
+    render_view_hiding(None, summary, transcript, &[], me, roster)
 }
 
+/// `preface` opens the view, before the summary: the parent a sub-thread was
+/// started from.
 pub fn render_view_hiding(
+    preface: Option<&str>,
     summary: Option<&str>,
     transcript: &[Message],
     hidden: &[[usize; 2]],
@@ -389,10 +392,15 @@ pub fn render_view_hiding(
     roster: &[ParticipantConfig],
 ) -> Vec<ViewTurn> {
     let mut turns: Vec<ViewTurn> = Vec::new();
-    if let Some(summary) = summary {
+    let opening: Vec<String> = preface
+        .map(str::to_owned)
+        .into_iter()
+        .chain(summary.map(|summary| format!("{SUMMARY_LABEL}:\n{summary}")))
+        .collect();
+    if !opening.is_empty() {
         turns.push(ViewTurn {
             role: Role::User,
-            content: format!("{SUMMARY_LABEL}:\n{summary}"),
+            content: opening.join("\n\n"),
         });
     }
 

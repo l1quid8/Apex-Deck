@@ -694,6 +694,22 @@ pub enum Command {
         id: String,
         #[serde(default)]
         title: Option<String>,
+        /// The agent reply to start from, by transcript index. Sent with
+        /// `from_origin_seq` or not at all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_seq: Option<usize>,
+        /// That reply's `originSeq` (or `seq` when it has none), so a reply that moved is caught.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_origin_seq: Option<usize>,
+    },
+    /// An agent's own command line reading the parent of its sub-thread.
+    ThreadParentRead {
+        room: String,
+        bot: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recent: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     LinkedThreadQuery {
         source_id: String,
@@ -1738,7 +1754,8 @@ impl Command {
             | PhoneBot { .. }
             | PhoneChatQueued { .. } => Policy::OPEN,
             // Task branches: an agent's own command line, like the phone's
-            TaskStart { .. } | TaskStatus { .. } | TaskDelegate { .. } | TaskRun { .. } => {
+            TaskStart { .. } | TaskStatus { .. } | TaskDelegate { .. } | TaskRun { .. }
+            | ThreadParentRead { .. } => {
                 Policy::OPEN
             }
             // Local
@@ -2963,8 +2980,12 @@ impl Host {
                 reply(self.room_delete_owned_confirmed(id, confirmation_token).await?)
             }
             RoomDeletePreview { id } => reply(self.room_delete_preview(id)?),
-            SubThreadCreate { parent_id, id, title } => {
-                reply(self.sub_thread_create(parent_id, id, title)?)
+            SubThreadCreate { parent_id, id, title, from_seq, from_origin_seq } => {
+                let anchor = crate::sub_threads::SubThreadAnchor::from_request(from_seq, from_origin_seq)?;
+                reply(self.sub_thread_create(parent_id, id, title, anchor)?)
+            }
+            ThreadParentRead { room, bot, recent, message } => {
+                reply(self.thread_parent_read(room, bot, recent, message)?)
             }
             LinkedThreadQuery { source_id, target_id, question } => {
                 reply(self.linked_thread_query(source_id, target_id, question)?)
@@ -4255,7 +4276,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 304);
+        assert_eq!(names.len(), 305);
         for name in [
             "settings_telemetry_layer_set",
             "room_delete_preview",
