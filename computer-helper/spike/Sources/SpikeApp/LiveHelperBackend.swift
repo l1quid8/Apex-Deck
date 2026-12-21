@@ -3143,6 +3143,7 @@ extension LiveHelperBackend {
     let epoch: UInt64
     let chrome: LiveTabChrome
     let focus: AXUIElement
+    let idleField: LiveTabSource<AXUIElement>?
     let document: LiveWebView.Document
 
     func matches(_ next: Self, afterPress: Bool) -> Bool {
@@ -3152,7 +3153,7 @@ extension LiveHelperBackend {
         return document.page.revision < next.document.page.revision &&
           !document.page.address.utf8.elementsEqual(next.document.page.address.utf8)
       }
-      return CFEqual(focus,next.focus) && document.matches(next.document)
+      return CFEqual(focus,next.focus) && idleField == next.idleField && document.matches(next.document)
     }
   }
 
@@ -3197,6 +3198,7 @@ extension LiveHelperBackend {
     in t: WindowTarget, exempt: [CGRect], afterPress: Bool) -> TabView? {
     let state = latch.state()
     let owner = t.app.processIdentifier
+    var idleField: LiveTabSource<AXUIElement>?
     guard !state.1, state.2, t.app.isActive, !t.app.isTerminated, let launch = t.launch,
       t.app.launchDate == launch, ax.browser(t.app), rect(t.window) == t.frame,
       windowNumber(t.window) == t.windowID, string(t.window,kAXSubroleAttribute) == "AXStandardWindow",
@@ -3210,7 +3212,11 @@ extension LiveHelperBackend {
       afterPress || chrome.strip.target != chrome.strip.selected,
       ax.withDeadline(0.25,{
         LiveTabReadback.bounded(deadline:Thread.current.threadDictionary["axDeadline"] as? Double) {
-          self.tabFocus(focus,owner:owner,document:document,chrome:chrome,afterPress:afterPress)
+          if !afterPress, string(focus,kAXRoleAttribute) == "AXComboBox" {
+            idleField = LiveTabSource.read(focus,owner:owner,document:document)
+            return idleField != nil
+          }
+          return self.tabFocus(focus,owner:owner,document:document,chrome:chrome,afterPress:afterPress)
         }
       }),
       !exempt.contains(where:{ $0.intersects(chrome.button.frame) }),
@@ -3219,7 +3225,7 @@ extension LiveHelperBackend {
     let frame = chrome.button.frame
     guard LiveNativePointer.owns(CGPoint(x:frame.midX,y:frame.midY),in:t) else { return nil }
     return TabView(title:title,view:view,refreshed:refreshed,browser:browser,exempt:exempt,
-      epoch:state.0,chrome:chrome,focus:focus,document:document)
+      epoch:state.0,chrome:chrome,focus:focus,idleField:idleField,document:document)
   }
 
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? {
@@ -3272,12 +3278,20 @@ extension LiveHelperBackend {
       guard BrowserNavigation.verifiedBrowser(t.app) == approved.browser,
         let now = read(false), approved.matches(now,afterPress:false),
         LiveNativePointer.owns(CGPoint(x:now.chrome.button.frame.midX,y:now.chrome.button.frame.midY),in:t),
+        let current = pageInfo(t).1, current.matches(now.document),
         ax.withDeadline(0.25,{
           LiveTabReadback.bounded(deadline:Thread.current.threadDictionary["axDeadline"] as? Double) {
-            now.chrome.ready(owner:t.app.processIdentifier,window:t.window)
+            let owner = t.app.processIdentifier
+            if let field = now.idleField {
+              guard field == LiveTabSource.read(now.focus,owner:owner,document:current) else { return false }
+            } else {
+              guard self.tabFocus(now.focus,owner:owner,document:current,chrome:now.chrome,afterPress:false)
+              else { return false }
+            }
+            return now.chrome.ready(owner:owner,window:t.window)
           }
         }),
-        same(focusedElement(t),now.focus)
+        same(focusedElement(t),now.focus), windowNumber(t.window) == t.windowID, rect(t.window) == t.frame
       else { throw Refusal("target_changed") }
       try attempt.set(gate:gate) {
         AXUIElementPerformAction(now.chrome.button.handle,kAXPressAction as CFString)
