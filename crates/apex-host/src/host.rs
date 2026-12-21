@@ -2454,10 +2454,10 @@ impl Host {
     }
 
     pub(crate) async fn prepare_post(self: &Arc<Self>, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>) -> Result<TurnBatch, String> {
-        self.prepare_post_keeping_default(id, handle, text, targets, false).await
+        self.prepare_post_with_skills(id, handle, text, vec![], targets, false).await
     }
 
-    pub(crate) async fn prepare_post_keeping_default(self: &Arc<Self>, id: &str, handle: &RoomHandle, text: &str, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
+    pub(crate) async fn prepare_post_with_skills(self: &Arc<Self>, id: &str, handle: &RoomHandle, text: &str, skills: Vec<String>, targets: Option<Vec<ParticipantId>>, keep_default: bool) -> Result<TurnBatch, String> {
         self.refuse_moved_chat(id)?;
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         self.prepare_post_context(id, handle, text, targets.as_deref()).await?;
@@ -2472,8 +2472,8 @@ impl Host {
         // Publish only after the complete snapshot (including routing) is
         // committed. A client refreshing on MessageAdded must not see the new
         // transcript paired with the previous message's responders.
-        let batch = handle.runtime.begin_post_with_commit_keeping_default(
-            apex_core::Speaker::Human, text, targets, keep_default,
+        let batch = handle.runtime.begin_post_with_skills(
+            apex_core::Speaker::Human, text, skills, targets, keep_default,
             &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
             &|event| {
                 if let RoomEvent::MessageAdded { message } = &event {
@@ -2580,8 +2580,8 @@ impl Host {
         };
         let preferred_targets = recipients.clone();
         let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
-        let accepted = handle.runtime.begin_client_post_keeping_default(
-            &held.text, Some(recipients), held.id.clone(), false, None, held.keep_default,
+        let accepted = handle.runtime.begin_client_post_with_skills(
+            &held.text, held.skills.clone(), Some(recipients), held.id.clone(), false, None, held.keep_default,
             &|snapshot| self.commit_client_snapshot(id, handle, snapshot),
             &|event| {
                 if let RoomEvent::MessageAdded { message } = &event {
@@ -2722,14 +2722,18 @@ impl Host {
     }
 
     pub(crate) async fn room_post_with_answer_guidance(self: &Arc<Self>, id: String, text: String, answers: Option<bool>, capability: apex_core::GeneratedUiCapability) -> Result<(), String> {
-        if self.assistant_continue_thread(&id, Some(text.clone()), vec![], None, answers, capability).await? { return Ok(()); }
+        self.room_post_with_skills(id, text, vec![], answers, capability).await
+    }
+
+    pub(crate) async fn room_post_with_skills(self: &Arc<Self>, id: String, text: String, skills: Vec<String>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability) -> Result<(), String> {
+        if self.assistant_continue_thread_with_skills(&id, Some(text.clone()), skills.clone(), vec![], None, answers, capability).await? { return Ok(()); }
         let gate = self.runner_gate(&id);
         let guard = gate.lock().await;
         let handle = self.handle(&id)?;
         let interrupted = self.runner_service.lock().unwrap().yield_to_human(&id)?;
         if interrupted { handle.runtime.stop(None); handle.approvals.reject_all(); }
         self.runner_changed(&id);
-        let batch = self.prepare_post(&id, &handle, &text, None).await?.with_answer_guidance(answers, capability);
+        let batch = self.prepare_post_with_skills(&id, &handle, &text, skills, None, false).await?.with_answer_guidance(answers, capability);
         drop(guard);
         self.run_batch(&id, &handle, batch).await
     }
@@ -2749,7 +2753,12 @@ impl Host {
     }
 
     pub(crate) async fn room_post_to_with_answer_guidance(self: &Arc<Self>, id: String, text: String, targets: Vec<ParticipantId>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool, respect_participant_holds: bool) -> Result<(), String> {
-        if self.assistant_continue_thread_keeping_default(&id, Some(text.clone()), targets.clone(), answers, capability, keep_default).await? { return Ok(()); }
+        self.room_post_to_with_skills(id, text, vec![], targets, answers, capability, keep_default, respect_participant_holds).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn room_post_to_with_skills(self: &Arc<Self>, id: String, text: String, skills: Vec<String>, targets: Vec<ParticipantId>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool, respect_participant_holds: bool) -> Result<(), String> {
+        if self.assistant_continue_thread_keeping_default_with_skills(&id, Some(text.clone()), skills.clone(), targets.clone(), answers, capability, keep_default).await? { return Ok(()); }
         let gate = self.runner_gate(&id);
         let guard = gate.lock().await;
         let handle = self.handle(&id)?;
@@ -2764,7 +2773,7 @@ impl Host {
         let interrupted = self.runner_service.lock().unwrap().yield_to_human(&id)?;
         if interrupted { handle.runtime.stop(None); handle.approvals.reject_all(); }
         self.runner_changed(&id);
-        let batch = self.prepare_post_keeping_default(&id, &handle, &text, Some(targets), keep_default).await?.with_answer_guidance(answers, capability);
+        let batch = self.prepare_post_with_skills(&id, &handle, &text, skills, Some(targets), keep_default).await?.with_answer_guidance(answers, capability);
         drop(guard);
         self.run_batch_in_background(id, handle, batch);
         Ok(())
@@ -2818,7 +2827,7 @@ impl Host {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) async fn room_client_post(self: &Arc<Self>, id: String, text: String, targets: Option<Vec<ParticipantId>>, request_id: String, voice: bool, background: bool, hops: Option<usize>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability) -> Result<serde_json::Value, String> {
         self.room_client_post_checked(id, text, targets, request_id, voice, background, hops, answers, capability, &|| Ok(())).await
     }
@@ -2831,6 +2840,11 @@ impl Host {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn room_client_post_keeping_default(self: &Arc<Self>, id: String, text: String, targets: Option<Vec<ParticipantId>>, request_id: String, voice: bool, background: bool, hops: Option<usize>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool, mode: ClientTurn, check: &(dyn Fn() -> Result<(), String> + Send + Sync)) -> Result<serde_json::Value, String> {
+        self.room_client_post_with_skills(id, text, vec![], targets, request_id, voice, background, hops, answers, capability, keep_default, mode, check).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn room_client_post_with_skills(self: &Arc<Self>, id: String, text: String, skills: Vec<String>, targets: Option<Vec<ParticipantId>>, request_id: String, voice: bool, background: bool, hops: Option<usize>, answers: Option<bool>, capability: apex_core::GeneratedUiCapability, keep_default: bool, mode: ClientTurn, check: &(dyn Fn() -> Result<(), String> + Send + Sync)) -> Result<serde_json::Value, String> {
         if self.assistant_tasks.execution(&id).map_err(|error| error.to_string())?.is_some() { return Err("Call the agent in a regular thread; task execution owns this conversation".into()); }
         if !self.rooms.lock().unwrap().contains_key(&id) { self.room_open(id.clone(), vec![], RoomOptions::default(), None, true)?; }
         let runner_gate = self.runner_gate(&id);
@@ -2861,7 +2875,7 @@ impl Host {
         let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Acceptance already committed this event. Publishing it must not do
         // a second fallible save and abandon an accepted batch before launch.
-        let admitted = handle.runtime.begin_client_post_keeping_default(&text, targets, request_id.clone(), voice, hops, keep_default, &|snapshot| { check()?; self.commit_client_snapshot(&id, &handle, snapshot) }, &|event| {
+        let admitted = handle.runtime.begin_client_post_with_skills(&text, skills, targets, request_id.clone(), voice, hops, keep_default, &|snapshot| { check()?; self.commit_client_snapshot(&id, &handle, snapshot) }, &|event| {
             if let RoomEvent::MessageAdded { message } = &event {
                 update_chat_message_meta(&self.store, &id, handle.checkpoint.lock().unwrap().snapshot.kind.is_chat(), message);
                 if matches!(message.speaker, apex_core::Speaker::Human) {
@@ -6565,7 +6579,7 @@ mod tests {
             let handle = host.handle("r").unwrap();
             let draft = apex_core::HeldMessage {
                 id: "held-work-1".into(), text: "Update work.txt".into(),
-                interactive_answers: None, keep_default: false,
+                interactive_answers: None, keep_default: false, skills: vec![],
             };
             {
                 let mut room = handle.room.lock().await;
@@ -7550,7 +7564,7 @@ mod tests {
         let (handle, store, path) = checkpoint_fixture("history-mismatch");
         let message = |seq: usize, speaker: apex_core::Speaker, text: &str| apex_core::Message {
             origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
-            late_reply_from: None, servers: vec![], seq, speaker, text: text.into(), at: Some(1_000 + seq as u64),
+            late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq, speaker, text: text.into(), at: Some(1_000 + seq as u64),
         };
         let first = message(0, apex_core::Speaker::Human, "private words");
         persist_event(&handle, &store, "room", &RoomEvent::MessageAdded { message: first.clone() }).unwrap();
@@ -8427,9 +8441,9 @@ mod host_tests {
             // Capture the real room's requests without a provider or live daemon.
             *host.handle("r").unwrap().room.lock().await = Room::new(vec![bot.clone()], RoomOptions::default());
             let verified = apex_core::GeneratedUiCapability::Verified;
-            let post = crate::Command::RoomPost { id: "r".into(), text: "calculator".into(), interactive_answers: None, client_message_id: None };
+            let post = crate::Command::RoomPost { id: "r".into(), text: "calculator".into(), interactive_answers: None, client_message_id: None, skills: vec![] };
             host.call_with_client_capability_assuming_verified_ui_for_test(post, verified).await.unwrap();
-            let post_to = crate::Command::RoomPostTo { respect_participant_holds: false, decision_key: None, id: "r".into(), text: "chart".into(), targets: vec![ParticipantId::new("bot")], interactive_answers: None, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default: false };
+            let post_to = crate::Command::RoomPostTo { respect_participant_holds: false, decision_key: None, id: "r".into(), text: "chart".into(), targets: vec![ParticipantId::new("bot")], interactive_answers: None, client_turn_id: None, max_bot_hops: None, client_message_id: None, keep_default: false, skills: vec![] };
             host.call_with_client_capability_assuming_verified_ui_for_test(post_to, verified).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while host.handle("r").unwrap().runtime.busy() { tokio::task::yield_now().await; }
@@ -8439,7 +8453,7 @@ mod host_tests {
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while host.handle("r").unwrap().runtime.busy() { tokio::task::yield_now().await; }
             }).await.unwrap();
-            let legacy = crate::Command::RoomPost { id: "r".into(), text: "phone follow-up".into(), interactive_answers: None, client_message_id: None };
+            let legacy = crate::Command::RoomPost { id: "r".into(), text: "phone follow-up".into(), interactive_answers: None, client_message_id: None, skills: vec![] };
             host.call_assuming_verified_ui_for_test(legacy).await.unwrap();
             let requests = bot.requests();
             assert_eq!(requests.len(), 4);
@@ -10632,7 +10646,7 @@ done
         let other = host.save_attachment("other", "private.png", png).unwrap();
         let mut saved = host.store.room("source").unwrap().unwrap();
         saved.snapshot.transcript.push(apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 0, speaker: apex_core::Speaker::Human,
-            text: format!("Attached image: {own}\nAttached image: {own}\nAttached image: {other}"), servers: vec![], at: None });
+            text: format!("Attached image: {own}\nAttached image: {own}\nAttached image: {other}"), servers: vec![], skills: vec![], dropped_skills: vec![], at: None });
         host.store.save_room("source", &saved).unwrap();
         host.room_fork("source".into(), "fork".into(), None).unwrap();
         let fork = host.store.room("fork").unwrap().unwrap();
@@ -10654,7 +10668,7 @@ done
         let image = host.save_attachment("source", "gone.png", b"image").unwrap();
         let mut saved = host.store.room("source").unwrap().unwrap();
         saved.snapshot.transcript.push(apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 0, speaker: apex_core::Speaker::Human,
-            text: format!("Attached image: {image}"), servers: vec![], at: None });
+            text: format!("Attached image: {image}"), servers: vec![], skills: vec![], dropped_skills: vec![], at: None });
         host.store.save_room("source", &saved).unwrap();
         std::fs::remove_file(image).unwrap();
         assert!(host.room_fork("source".into(), "fork".into(), None).unwrap_err().contains("Could not copy fork image"));

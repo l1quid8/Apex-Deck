@@ -133,3 +133,24 @@ test('runner mutations respect chat move and reconnect fences', async () => {
   await adapted.roomRunnerAction('r');
   assert.deepEqual(calls, ['start', 'action']);
 });
+
+test('chatThreadBackend forwards explicit skills without confusing targets for skills', async () => {
+  const sent = [];
+  const adapted = chatThreadBackend({}, {
+    room: 'r',
+    online: () => true,
+    blocked: () => null,
+    cached: () => null,
+    remember() {},
+    send: (text, skills) => sent.push({ text, skills }),
+    profile: () => undefined,
+  });
+  await adapted.roomPostTo('r', 'hello', ['null']);
+  await adapted.roomPostTo('r', 'with skills', ['null'], undefined, undefined, false, false, ['ui-101']);
+  await adapted.roomPost('r', 'plain post', true, ['code-review']);
+  assert.deepEqual(sent, [
+    { text: 'hello', skills: undefined },
+    { text: 'with skills', skills: ['ui-101'] },
+    { text: 'plain post', skills: ['code-review'] },
+  ]);
+});

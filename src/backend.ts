@@ -175,13 +175,13 @@ export interface Backend extends ArtifactUpdateStore {
   worktreeRemove(path: string, worktree: string, force: boolean): Promise<void>;
   worktreeForget(path: string, worktree: string, force: boolean): Promise<void>;
   worktreePrune(path: string): Promise<void>;
-  roomPost(id: string, text: string, interactiveAnswers?: boolean): Promise<void>;
+  roomPost(id: string, text: string, interactiveAnswers?: boolean, skills?: string[]): Promise<void>;
   roomTargets(id: string, text: string): Promise<string[]>;
   /** Read this thread's bots' plans again; the answer arrives as `plan_usage` events. */
   roomRefreshPlans(id: string): Promise<void>;
   /** Stop a working bot and run it again under the access just saved. */
   roomApplyAccess(id: string, participant: string): Promise<void>;
-  roomPostTo(id: string, text: string, targets: string[], interactiveAnswers?: boolean, voice?: { client_turn_id: string; max_bot_hops: 0 }, keepDefault?: boolean, respectParticipantHolds?: boolean): Promise<void>;
+  roomPostTo(id: string, text: string, targets: string[], interactiveAnswers?: boolean, voice?: { client_turn_id: string; max_bot_hops: 0 }, keepDefault?: boolean, respectParticipantHolds?: boolean, skills?: string[]): Promise<void>;
   /** Run participants on the transcript as it is, one after another, without
    *  posting anything. `hops` caps the rounds of bots answering bots that may
    *  follow: null keeps the room's limit (which itself may be unlimited),
@@ -191,7 +191,7 @@ export interface Backend extends ArtifactUpdateStore {
   voiceCapabilities?(): Promise<{voice_turn_correlation_v1:boolean}>;
   postCapabilities?(): Promise<{keep_default_v1:boolean; participant_holds_v1?: boolean}>;
   roomHoldPause?(id: string, participant: string): Promise<{pauseId: string}>;
-  roomHoldPost?(id: string, participant: string, messageId: string, text: string, interactiveAnswers?: boolean, keepDefault?: boolean): Promise<WorkPostReceipt>;
+  roomHoldPost?(id: string, participant: string, messageId: string, text: string, interactiveAnswers?: boolean, keepDefault?: boolean, skills?: string[]): Promise<WorkPostReceipt>;
   roomHoldResume?(id: string, participant: string, pauseId: string): Promise<WorkResumeReceipt>;
   roomHoldEdit?(id: string, participant: string, pauseId: string, messageId: string, text: string): Promise<{messageId: string}>;
   roomHoldRemove?(id: string, participant: string, pauseId: string, messageId: string): Promise<{messageId: string}>;
@@ -719,12 +719,12 @@ function demoBackend(): Backend {
     }
   };
 
-  const postPreview = async (id: string, text: string, targets: string[], keepDefault = false) => {
+  const postPreview = async (id: string, text: string, targets: string[], keepDefault = false, skills?: string[]) => {
     const room = rooms.get(id);
     if (!room) throw new Error(`no group chat with id ${id}`);
     if (targets.some(target => !room.participants.some(p => p.id === target))) throw new Error("a message recipient is no longer in this room");
     if (!keepDefault) room.last = targets;
-    emitRoom(id, {type: "message_added", message: {seq: room.seq++, speaker: {kind: "human"}, text, at: Date.now()}});
+    emitRoom(id, {type: "message_added", message: {seq: room.seq++, speaker: {kind: "human"}, text, ...(skills?.length ? { skills } : {}), at: Date.now()}});
     await runChain(id, targets, room.options.policy === "round_robin", room.options.max_bot_hops);
   };
 
@@ -927,11 +927,11 @@ function demoBackend(): Backend {
     roomTargets: async (id, text) => targetsFor(id, text),
     roomRefreshPlans: async () => {},
     roomApplyAccess: async () => {},
-    roomPost: async (id, text) => postPreview(id, text, targetsFor(id, text)),
+    roomPost: async (id, text, _answers, skills) => postPreview(id, text, targetsFor(id, text), false, skills),
     postCapabilities: async () => ({keep_default_v1:true}),
-    roomPostTo: async (id, text, targets, _answers, _voice, keepDefault) => {
+    roomPostTo: async (id, text, targets, _answers, _voice, keepDefault, _respectHolds, skills) => {
       if (!rooms.has(id) || targets.some(target => !rooms.get(id)!.participants.some(p => p.id === target))) throw new Error("a message recipient is no longer in this room");
-      void postPreview(id, text, targets, keepDefault).catch(error => emitRoom(id, {type: "failed", id: "storage", error: String(error)}));
+      void postPreview(id, text, targets, keepDefault, skills).catch(error => emitRoom(id, {type: "failed", id: "storage", error: String(error)}));
     },
     roomTurn: async (id, participants, hops) => {
       const room = rooms.get(id);

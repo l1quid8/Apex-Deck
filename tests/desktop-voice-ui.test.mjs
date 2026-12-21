@@ -30,6 +30,8 @@ test("desktop calls wait for an explicit singleton thread choice", { timeout: 15
     export const voiceRegistration = () => ({ settings, save() {} });
     export const warmVoice = () => {};
     export const callEngine = () => "local";
+    export const startScreenShare = async () => false;
+    export const stopScreenShare = async () => {};
     window.setCallStatus = (status) => { state = { ...state, status }; emit(); };
     window.askThread = () => {
       state = { ...state, status: "needs-attention", error: "Choose which thread to call.", threadQuery: "voise call", candidates: [elsewhere] };

@@ -1705,7 +1705,7 @@ done
         if matches!(tag, "once" | "retry-fails") {
             let original = request.turns[0].content.clone();
             request.unseen = [original, "Continue".into()].into_iter().enumerate().map(|(seq,text)| apex_core::Message {
-                seq, text, speaker: apex_core::Speaker::Human, servers: vec![], at: None,
+                seq, text, speaker: apex_core::Speaker::Human, servers: vec![], skills: vec![], dropped_skills: vec![], at: None,
                 late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
             }).collect();
         }
@@ -1923,7 +1923,7 @@ done
         let request = TurnRequest { computer: None, effort_override: None, access: None, system: "s".into(),
             turns: vec![apex_core::ViewTurn { role: Role::User, content: text.clone() },
                 apex_core::ViewTurn { role: Role::Assistant, content: text.clone() }],
-            unseen: vec![apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 0, speaker: apex_core::Speaker::Human, text, servers: vec![], at: None }], plan: false, cwd: None, ..Default::default() };
+            unseen: vec![apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 0, speaker: apex_core::Speaker::Human, text, servers: vec![], skills: vec![], dropped_skills: vec![], at: None }], plan: false, cwd: None, ..Default::default() };
         let body = request_body("vision", None, &request, &[path.parent().unwrap().canonicalize().unwrap()]).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(body["messages"][1]["content"][1]["type"], "image_url");
@@ -1934,7 +1934,7 @@ done
     fn a_left_out_older_image_is_noted_with_the_messages_not_in_the_system_prompt() {
         let stale = "Attached image: /nowhere/asst-1/Pasted-Graphic.png";
         let message = |seq, text: &str| apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None,
-            reply_to_client_message_id: None, seq, speaker: apex_core::Speaker::Human, text: text.into(), servers: vec![], at: None };
+            reply_to_client_message_id: None, seq, speaker: apex_core::Speaker::Human, text: text.into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None };
         let request = TurnRequest { computer: None, effort_override: None, access: None, system: "s".into(),
             turns: vec![apex_core::ViewTurn { role: Role::User, content: stale.into() },
                 apex_core::ViewTurn { role: Role::User, content: "please reply".into() }],

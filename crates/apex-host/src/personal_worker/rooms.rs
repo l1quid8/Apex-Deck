@@ -795,7 +795,7 @@ mod tests {
     use crate::personal_workspace::ProjectTools;
 
     fn msg(n: usize, text: &str) -> apex_core::Message {
-        apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], seq: n, speaker: apex_core::Speaker::Human, text: text.into(), at: Some(n as u64) }
+        apex_core::Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: n, speaker: apex_core::Speaker::Human, text: text.into(), at: Some(n as u64) }
     }
     fn read(transcript: &[apex_core::Message], options: Option<&str>) -> String {
         render_read("Chat: T (t)\nState: idle\nBots: B\n", transcript, &|_| "Human".into(), &read_options(options.map(str::to_owned).as_ref()).unwrap()).unwrap()

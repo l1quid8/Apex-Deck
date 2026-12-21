@@ -558,7 +558,7 @@ pub fn voice_needs(request: &crate::voice::session::VoiceRequest) -> Need {
     match request {
         VoiceServerStatus {} | VoiceServerClose { .. } => Need::Paired,
         VoiceServerInstall {} | VoiceServerInstallCancel {} => Need::Paired,
-        VoiceServerWarm { .. } | VoiceServerOpen { .. } | VoiceRealtimeSession { .. } | VoiceMetaSession { .. } => Need::Paired,
+        VoiceServerWarm { .. } | VoiceServerOpen { .. } | VoiceRealtimeSession { .. } | VoiceMetaSession { .. } | VoiceLiveSession { .. } => Need::Paired,
     }
 }
 

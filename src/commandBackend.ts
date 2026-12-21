@@ -157,17 +157,17 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     worktreeRemove: (path, worktree, force) => call("worktree_remove", { path, worktree, force }),
     worktreeForget: (path, worktree, force) => call("worktree_forget", { path, worktree, force }),
     worktreePrune: (path) => call("worktree_prune", { path }),
-    roomPost: (id, text, interactiveAnswers) => call("room_post", { id, text, ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }) }),
+    roomPost: (id, text, interactiveAnswers, skills) => call("room_post", { id, text, ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(skills?.length ? { skills } : {}) }),
     roomTargets: (id, text) => call<string[]>("room_targets", { id, text }),
     roomRefreshPlans: (id) => call<void>("room_refresh_plans", { id }),
     roomApplyAccess: (id, participant) => call<void>("room_apply_access", { id, participant }),
-    roomPostTo: (id, text, targets, interactiveAnswers, voice, keepDefault, respectParticipantHolds) => call("room_post_to", { id, text, targets, ...voice, ...(respectParticipantHolds ? { respectParticipantHolds } : {}), ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(keepDefault ? {keep_default: true} : {}) }),
+    roomPostTo: (id, text, targets, interactiveAnswers, voice, keepDefault, respectParticipantHolds, skills) => call("room_post_to", { id, text, targets, ...voice, ...(respectParticipantHolds ? { respectParticipantHolds } : {}), ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }), ...(keepDefault ? {keep_default: true} : {}), ...(skills?.length ? { skills } : {}) }),
     roomTurn: (id, participants, hops, interactiveAnswers) => call("room_turn", { id, participants, hops, ...(interactiveAnswers === undefined ? {} : { interactive_answers: interactiveAnswers }) }),
     voiceCapabilities: () => call("voice_capabilities", {}),
     postCapabilities: () => call("post_capabilities", {}),
     roomHoldPause: (id, participant) => call("room_hold_pause", { id, participant }),
-    roomHoldPost: (id, participant, messageId, text, interactiveAnswers, keepDefault) =>
-      call("room_hold_post", { id, participant, messageId, text, interactiveAnswers, keepDefault }),
+    roomHoldPost: (id, participant, messageId, text, interactiveAnswers, keepDefault, skills) =>
+      call("room_hold_post", { id, participant, messageId, text, interactiveAnswers, keepDefault, ...(skills?.length ? { skills } : {}) }),
     roomHoldResume: (id, participant, pauseId) => call("room_hold_resume", { id, participant, pauseId }),
     roomHoldEdit: (id, participant, pauseId, messageId, text) =>
       call("room_hold_edit", { id, participant, pauseId, messageId, text }),

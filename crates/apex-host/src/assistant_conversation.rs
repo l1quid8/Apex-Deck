@@ -537,6 +537,8 @@ mod tests {
                 seq: 0,
                 at: None,
                 servers: vec![],
+            skills: vec![],
+            dropped_skills: vec![],
             });
         let duplicate = store.begin(duplicate_request, false).unwrap();
         assert!(matches!(duplicate, BeginOutcome::Existing(_)));
@@ -702,6 +704,8 @@ mod tests {
                     .enumerate()
                     .map(|(seq, (speaker, text, at))| apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
                         servers: vec![],
+            skills: vec![],
+            dropped_skills: vec![],
                         seq,
                         speaker,
                         text,

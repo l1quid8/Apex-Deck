@@ -371,6 +371,8 @@ mod tests {
             reply_to_client_message_id: Some(request.client_id.clone()),
             late_reply_from: None,
             servers: Vec::new(),
+            skills: Vec::new(),
+            dropped_skills: Vec::new(),
             speaker: Speaker::Bot(ParticipantId::new(&request.participant)),
             text: format!("Reviewed retries.\nDeck review passed {}", request.key.head),
         }

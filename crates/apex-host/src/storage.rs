@@ -2345,11 +2345,11 @@ mod tests {
         let mut snapshot = Room::new(roster.clone(), RoomOptions::default()).snapshot();
         let first = HeldMessage {
             id: "first".into(), text: "already accepted".into(),
-            interactive_answers: None, keep_default: false,
+            interactive_answers: None, keep_default: false, skills: vec![],
         };
         let second = HeldMessage {
             id: "second".into(), text: "still waiting".into(),
-            interactive_answers: None, keep_default: false,
+            interactive_answers: None, keep_default: false, skills: vec![],
         };
         snapshot.participant_holds.pause(participant.clone(), "before-restart".into());
         for message in [first.clone(), second.clone()] {
