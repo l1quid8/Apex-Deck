@@ -168,7 +168,7 @@ struct LiveWebView {
     self.document = document
     var fields = [AXUIElement:LiveWebField]()
     for input in LiveWebField.candidates(nodes,in:document.bounds) {
-      fields[input.handle] = LiveWebField(document:document,target:input,responder:responder)
+      fields[input.handle] = LiveWebField(document:document,target:input,responder:responder,nodes:nodes)
     }
     self.fields = fields
     var bound = [AXUIElement:LiveWebProof]()

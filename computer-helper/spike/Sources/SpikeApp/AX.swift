@@ -428,8 +428,13 @@ final class Accessibility {
     return result
   }
   func withDeadline<T>(_ seconds: Double, _ body: () throws -> T) rethrows -> T {
-    Thread.current.threadDictionary["axDeadline"] = ProcessInfo.processInfo.systemUptime + seconds
-    defer { Thread.current.threadDictionary.removeObject(forKey: "axDeadline") }
+    let scope = Thread.current.threadDictionary
+    let prior = scope["axDeadline"]
+    scope["axDeadline"] = min(prior as? Double ?? .infinity,ProcessInfo.processInfo.systemUptime + seconds)
+    defer {
+      if let prior { scope["axDeadline"] = prior }
+      else { scope.removeObject(forKey:"axDeadline") }
+    }
     return try body()
   }
   /// The app's focused window, or its best other window. No tree walk, and nothing needs the app in front.

@@ -4,6 +4,71 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveSearchBindingTests: XCTestCase {
+  func testAnOuterSelectionDeadlineSurvivesSlowNestedDocumentReads() throws {
+    let ax = Accessibility()
+    let scope = Thread.current.threadDictionary
+    let previous = scope["axDeadline"] as? Double
+    func deadline() -> Double? { scope["axDeadline"] as? Double }
+    try ax.withDeadline(0.1) {
+      let outer = try XCTUnwrap(deadline())
+      ax.withDeadline(0.5) { XCTAssertEqual(deadline(),outer) }
+      XCTAssertEqual(deadline(),outer)
+      XCTAssertThrowsError(try ax.withDeadline(0.001) { () throws -> Void in
+        XCTAssertLessThan(try XCTUnwrap(deadline()),outer)
+        throw Refusal("stopped")
+      })
+      XCTAssertEqual(deadline(),outer)
+    }
+    XCTAssertEqual(deadline(),previous)
+  }
+
+  func testSelectionExpiryBetweenDirectHitsCannotAuthorizeTheNextRead() {
+    var checks = 0, hits = 0
+    XCTAssertThrowsError(try LiveWebField.pinReplacement(layout(),approved:[],transferred:true,
+      read:{ self.layout(490) },direct:{ _ in hits += 1; return true },
+      check:{ checks += 1 },pause:{},deadline:4,now:{hits == 0 ? 3 : 4}))
+    XCTAssertEqual(hits,1)
+    XCTAssertGreaterThanOrEqual(checks,2)
+  }
+
+  func testWebReplacementCanOnlyWaitOnTheOriginalInPageButton() throws {
+    typealias Origin = LiveWebOrigin<Int>
+    let bounds = CGRect(x:0,y:40,width:100,height:100)
+    let frame = CGRect(x:12,y:53,width:24,height:24)
+    let button = LiveNode(role:"AXButton",label:"Menu",frame:frame,actions:["AXPress"],handle:1,focused:true)
+    func proof(_ nodes:[LiveNode<Int>],groups:[Int]? = [5,6],noneditable:Bool = true) -> Origin? {
+      Origin(nodes,focused:1,bounds:bounds,groups:groups,noneditable:noneditable)
+    }
+    let approved = try XCTUnwrap(proof([button]))
+    XCTAssertEqual(approved,proof([button]))
+    XCTAssertNil(proof([button,button]))
+    XCTAssertNil(proof([button],groups:nil))
+    XCTAssertNil(proof([button],noneditable:false))
+    XCTAssertNotEqual(proof([button],groups:[7,6]),approved)
+    var different = button
+    different.handle = 2
+    XCTAssertNil(proof([different]))
+    XCTAssertNil(proof([button,different]))
+    different = button
+    different.titleRead = "Other"
+    XCTAssertNotEqual(proof([different]),approved)
+    different = button
+    different.frame = frame.offsetBy(dx:1,dy:0)
+    XCTAssertNotEqual(proof([different]),approved)
+    different = button
+    different.actions = []
+    XCTAssertNil(proof([different]))
+    different = button
+    different.enabledRead = nil
+    XCTAssertNil(proof([different]))
+    different = button
+    different.focused = false
+    XCTAssertNil(proof([different]))
+    different = button
+    different.role = "AXTextField"
+    XCTAssertNil(proof([different]))
+  }
+
   private typealias Layout = LiveWebField.Layout
   private func layout(_ width: CGFloat = 491, _ caret: Int = 0, _ length: Int = 0,
     x: CGFloat = 368, y: CGFloat = 126, height: CGFloat = 24) -> Layout {

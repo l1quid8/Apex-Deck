@@ -1486,6 +1486,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       throw LiveNotDelivered(code:"target_changed")
     }
     var replacementPin: LiveWebField.Layout?
+    var webLanding: LiveWebField.Layout?
+    var webSelectionDeadline: Double?
     func checkedDocument(_ binding: LiveWebField, beforeFocus: Bool) -> LiveWebView.Document? {
       guard let web else { return nil }
       guard !t.app.isTerminated, t.app.isActive, t.app.launchDate == t.launch,
@@ -1504,6 +1506,22 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         same(element(AXUIElementCreateApplication(t.app.processIdentifier),kAXFocusedWindowAttribute),t.window),
         same(focusedElement(t),beforeFocus ? webField.responder : webField.field)
       else { throw LiveNotDelivered(code:"target_changed") }
+    }
+    // Browsers can acknowledge AXFocused while the page still owns
+    // focus. Wait once, only for that exact page to yield this field.
+    func awaitWebField(_ began: Double, _ check: () throws -> Void) throws {
+      guard let webField, let web, let approved = entry?.exact, let units = approved.value
+      else { throw Refusal("field_changed") }
+      webSelectionDeadline = began + 0.4
+      guard webField.allowsWait(in:web.document) else { return }
+      let f = webField.field
+      let limit = began + 0.10
+      try self.ax.withDeadline(max(0,limit - ProcessInfo.processInfo.systemUptime)) {
+        webLanding = try webField.awaitFocus(in:web.document,window:t,units:units,until:limit,approved:{
+          self.belongs(f,to:t.window) && self.belongs(web.document.area,to:t.window)
+            && self.fieldHolds(f,approved,value:true)
+        },check:check)
+      }
     }
     let proof: LiveWebProof? = {
       guard case .click(let ref) = act, let web, web.view == view, let entry, entry.recognized == nil else { return nil }
@@ -1796,6 +1814,13 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             destination = self.fieldKind(entry.handle).flatMap { $0.agrees(entry.exact) ? (entry.handle, $0) : nil }
             try verifyField(true)
             try self.focusField(entry.handle, approved: entry.exact, window: t, stillOpen: stillOpen,
+              browserField:webField != nil, afterFocus:{ began in
+                try awaitWebField(began) {
+                  try Self.lastCheck(.foreground,stillOpen:stillOpen,targetInFront:{
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+                  })
+                }
+              },
               preparing: { beforeFocus in
                 if let binding = webField {
                   guard let approved = entry.exact, let value = approved.value, replacementPin == nil
@@ -1806,24 +1831,31 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                   } else {
                     // The sole call after focusField's successful AX focus
                     // write. No later batch can rebase this pinned geometry.
-                    replacementPin = try LiveWebField.pinReplacement(
-                      .init(frame:binding.frame,selection:binding.selection),approved:value,
-                      transferred:!CFEqual(binding.responder,binding.field), read:{
-                        guard let fresh = checkedDocument(binding,beforeFocus:false), let bounds = rect(binding.field),
-                          binding.holds(fresh,beforeFocus:false,pinned:bounds),
-                          self.fieldHolds(binding.field,approved,value:true),
-                          let current = LiveFocusedEdit.read(binding.field), current.value.utf16.elementsEqual(value)
-                        else { return nil }
-                        return .init(frame:bounds,selection:current.selection)
-                      }, direct:{ self.fieldHit(binding,in:t,at:$0) == .field },check:{
-                        try Self.lastCheck(.foreground,stillOpen:stillOpen,targetInFront:{
-                          NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
-                      },pause:{ Thread.sleep(forTimeInterval:0.02) })
+                    guard let deadline = webSelectionDeadline else { throw Refusal("field_focus_changed") }
+                    replacementPin = try self.ax.withDeadline(deadline - ProcessInfo.processInfo.systemUptime) {
+                      try LiveWebField.pinReplacement(
+                        .init(frame:binding.frame,selection:binding.selection),approved:value,
+                        transferred:!CFEqual(binding.responder,binding.field), read:{
+                          guard let fresh = checkedDocument(binding,beforeFocus:false), let bounds = rect(binding.field),
+                            binding.holds(fresh,beforeFocus:false,pinned:bounds),
+                            self.fieldHolds(binding.field,approved,value:true),
+                            let current = LiveFocusedEdit.read(binding.field), current.value.utf16.elementsEqual(value)
+                          else { return nil }
+                          return .init(frame:bounds,selection:current.selection)
+                        }, direct:{ self.fieldHit(binding,in:t,at:$0) == .field },check:{
+                          try Self.lastCheck(.foreground,stillOpen:stillOpen,targetInFront:{
+                            NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+                        },pause:{ Thread.sleep(forTimeInterval:0.02) },deadline:deadline)
+                    }
+                    guard webLanding == nil || webLanding == replacementPin else { throw Refusal("field_changed") }
                   }
                 }
                 // Focus and selection are already effects, including for a
                 // generic field that never receives any subsequent keys.
                 try Self.lastCheck(.foreground,stillOpen:stillOpen,targetInFront:{ t.app.isActive })
+                if let deadline = webSelectionDeadline, ProcessInfo.processInfo.systemUptime >= deadline {
+                  throw Refusal("field_focus_changed")
+                }
                 sent = true
               })
           }
@@ -2581,7 +2613,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// candidate: a draft whose end or line break changed, or one the app restored when focus landed, was selected and
   /// replaced as if it were the approved one, and a field that turned secure on focus was typed into).
   private func focusField(_ field: AXUIElement, approved: LiveExact?, window t: WindowTarget,
-    stillOpen: () throws -> Void, preparing: (Bool) throws -> Void) throws {
+    stillOpen: () throws -> Void, browserField: Bool, afterFocus: (Double) throws -> Void,
+    preparing: (Bool) throws -> Void) throws {
     let role = string(field, kAXRoleAttribute) ?? ""
     guard ActionCheck.textRoles.contains(role) else { throw Refusal("not_a_text_field") }
     guard let approved, let value = approved.value else { throw Refusal("field_not_readable") }
@@ -2624,15 +2657,17 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       }
     } else {
       try preparing(true)
+      let began = ProcessInfo.processInfo.systemUptime
       let result = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
       guard result == .success else { throw Refusal("field_focus_failed") }
+      if browserField { try afterFocus(began) }
     }
     let length = value.count
     try Self.prepareReplacement(stillOpen: check, focus: {
       guard same(element(root, kAXFocusedWindowAttribute), t.window) else { return .other }
       var responder: CFTypeRef?
       let status = AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &responder)
-      if status == .noValue { return self.nativeEdit == nil ? .absent : .other }
+      if status == .noValue { return self.nativeEdit == nil && !browserField ? .absent : .other }
       guard status == .success, let responder, CFEqual(responder, field) else { return .other }
       return .matched
     }, unchanged: {

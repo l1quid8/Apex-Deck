@@ -5,6 +5,37 @@ import SpikeCore
 @testable import SpikeApp
 
 final class LiveEditSceneTests: XCTestCase {
+  func testWebFocusWaitHonorsTheWriteTimeAndOnlyTheLandingCanMoveTheCaret() throws {
+    let text = "a🌻b"
+    typealias Sample = LiveFocusTransfer.Sample
+    func sample(_ who:LiveFocusTransfer.Responder,_ focused:Bool,_ location:Int) -> Sample {
+      Sample(responder:who,focused:focused,state:.init(value:text,selection:.init(location:location,length:0)))
+    }
+    let pending = sample(.original,false,0), landed = sample(.field,true,4)
+    var calls = 0
+    func wait(_ stream:[Sample?], start:Double = 0, stop:Int? = nil) throws {
+      var now = start
+      calls = 0
+      try LiveFocusTransfer.wait(value:Array(text.utf16),selection:.init(location:0,length:0),
+        until:0.1,allowEndOnLanding:true,read:{
+          defer { calls += 1 }
+          return stream[min(calls,stream.count-1)]
+        },check:{ if stop == calls { throw Refusal("stopped") } },now:{now},pause:{now += 0.006})
+    }
+    try wait([pending,pending,landed,sample(.other,false,0)])
+    XCTAssertEqual(calls,3)
+    try wait([sample(.field,true,0)])
+    for invalid: Sample? in [nil, sample(.other,false,0),sample(.original,true,0),
+      sample(.original,false,4),sample(.field,false,0),sample(.field,true,1)] {
+      XCTAssertThrowsError(try wait([pending,invalid,landed]))
+      XCTAssertEqual(calls,2)
+    }
+    XCTAssertThrowsError(try wait([pending,landed],start:0.097))
+    XCTAssertThrowsError(try wait([landed],start:0.11))
+    XCTAssertEqual(calls,0)
+    XCTAssertThrowsError(try wait([pending,landed],stop:2))
+  }
+
   func testOwnedFocusWaitsOnlyForTheKnownResponderToYield() throws {
     typealias Sample = LiveFocusTransfer.Sample
     func sample(_ role: LiveFocusTransfer.Responder, _ focused: Bool?, _ value: String = "é",

@@ -10,22 +10,28 @@ enum LiveFocusTransfer {
     let state: ApexDriver.State
   }
 
-  static func wait(value: [UInt16], selection: NSRange, read: () -> Sample?,
+  static func wait(value: [UInt16], selection: NSRange, until: Double? = nil,
+    allowEndOnLanding: Bool = false, read: () -> Sample?,
     check: () throws -> Void, now: () -> Double = { ProcessInfo.processInfo.systemUptime },
     pause: () -> Void = { Thread.sleep(forTimeInterval:0.006) }) throws {
-    // A successful AXFocused write can return while the previous button
+    // A successful AXFocused write can return while the previous responder
     // still owns focus. Wait only for this one transfer, never to recover it.
-    let deadline = now() + 0.1
+    let deadline = min(until ?? .infinity,now() + 0.1)
     for _ in 0..<18 {
       try check()
       guard now() < deadline else { break }
       let sample = read()
       try check()
-      guard now() < deadline, let sample, sample.state.selection == selection,
+      guard now() < deadline, let sample,
         sample.state.value.utf16.elementsEqual(value) else { throw Refusal("field_focus_changed") }
       switch (sample.responder,sample.focused) {
-      case (.field,true?): return
-      case (.original,false?): pause()
+      case (.field,true?):
+        guard sample.state.selection == selection || (allowEndOnLanding && selection == NSRange(location:0,length:0)
+          && sample.state.selection == NSRange(location:value.count,length:0)) else {
+          throw Refusal("field_focus_changed")
+        }
+        return
+      case (.original,false?) where sample.state.selection == selection: pause()
       default: throw Refusal("field_focus_changed")
       }
     }
