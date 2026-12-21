@@ -102,18 +102,26 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
       - uses: actions/setup-node@v7
+        if: runner.environment != 'self-hosted'
         with:
           node-version: 24
           cache: npm
-      # On the Mac, keep CI's Rust toolchains and cargo registry inside this runner's own
-      # folder: rust-toolchain would otherwise change the user's rustup default, and
-      # rust-cache prunes the cargo registry it finds.
-      - name: Keep Rust inside the runner on a self-hosted Mac
+      - uses: actions/setup-node@v7
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: 24
+      # On the Mac, keep CI's Rust toolchains, cargo registry, and npm cache inside
+      # this runner's own folder: rust-toolchain would otherwise change the user's
+      # rustup default, rust-cache prunes the cargo registry it finds, and GitHub's
+      # cloud npm cache would upload gigabytes of ~/.npm over home internet.
+      - name: Keep Rust and npm caches inside the runner on a self-hosted Mac
         if: runner.environment == 'self-hosted'
         run: |
+          mkdir -p "$RUNNER_TOOL_CACHE/npm-cache"
           {
             echo "RUSTUP_HOME=$RUNNER_TOOL_CACHE/rustup"
             echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo"
+            echo "npm_config_cache=$RUNNER_TOOL_CACHE/npm-cache"
           } >> "$GITHUB_ENV"
           echo "$RUNNER_TOOL_CACHE/cargo/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable

@@ -13,10 +13,13 @@ on:
 
 jobs:
   # Which parts of the repository a pull request touches. A push to main always
-  # runs everything. The lists are deliberately wide, because the suites read
-  # across the tree:
-  #   - Rust tests read crates/, shared/, src/, tests/ and voice-sidecar/, and
-  #     the Linux job runs the VPS updater checks in scripts/ and tests/.
+  # runs everything.
+  #   - Rust/Swift tests read crates/, apex-driver/, computer-helper/, shared/,
+  #     voice-sidecar/, desktop/channels.json, docs/apexdriver/fixtures/, and the
+  #     specific src/ and tests/ fixtures embedded or executed by Cargo tests.
+  #   - The Linux updater suite also checks scripts/vps_update*.py,
+  #     scripts/check-vps-candidate.py, tests/test_vps_update*.py, and
+  #     tests/fixtures/vps-update/.
   #   - The app tests read nearly everything (crates/, docs/, mockups/,
   #     branding/, npm/, .github/ and the root Markdown files), so they are
   #     skipped only for changes confined to artifacts/ and screenshots/.
@@ -26,7 +29,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      updater: ${{ steps.filter.outputs.updater }}
       app: ${{ steps.filter.outputs.app }}
+      test_matrix: ${{ steps.filter.outputs.test_matrix }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -38,14 +43,24 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           rust=true
+          updater=true
           app=true
           if [ "$EVENT" = "pull_request" ] && files=$(git diff --name-only "$BASE...$HEAD") && [ -n "$files" ]; then
             rust=false
+            updater=false
             app=false
             while IFS= read -r file; do
               echo "$file"
               case "$file" in
-                apex-driver/*|crates/*|computer-helper/*|shared/*|src/*|tests/*|voice-sidecar/*|scripts/*|Cargo.toml|Cargo.lock|.github/workflows/daemon.yml) rust=true ;;
+                apex-driver/*|crates/*|computer-helper/*|shared/*|voice-sidecar/*|desktop/channels.json|docs/apexdriver/fixtures/*|src/commandBackend.ts|src/electronShell.ts|src/mods/host.ts|tests/linux-jail/*|tests/fixtures/assistant-handoff-replies.tsv|tests/e2e/desktop-lifecycle-client.mjs|Cargo.toml|Cargo.lock|.github/workflows/daemon.yml|.github/workflows/pick-mac-runner.yml)
+                  rust=true
+                  updater=true
+                  ;;
+              esac
+              case "$file" in
+                scripts/vps_update*.py|scripts/check-vps-candidate.py|tests/test_vps_update*.py|tests/fixtures/vps-update/*)
+                  updater=true
+                  ;;
               esac
               case "$file" in
                 artifacts/*|screenshots/*) ;;
@@ -53,9 +68,18 @@ jobs:
               esac
             done <<< "$files"
           fi
-          echo "rust=$rust app=$app"
+          if [ "$rust" = "true" ]; then
+            test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04","suite":"host"},{"os":"ubuntu-22.04","suite":"daemon"},{"os":"ubuntu-22.04-arm","suite":"updater"},{"os":"ubuntu-22.04-arm","suite":"host"},{"os":"ubuntu-22.04-arm","suite":"daemon"},{"os":"macos-latest","suite":"host"},{"os":"macos-latest","suite":"daemon"},{"os":"macos-latest","suite":"mobile"}]'
+          elif [ "$updater" = "true" ]; then
+            test_matrix='[{"os":"ubuntu-22.04","suite":"updater"},{"os":"ubuntu-22.04-arm","suite":"updater"}]'
+          else
+            test_matrix='[]'
+          fi
+          echo "rust=$rust updater=$updater app=$app"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "updater=$updater" >> "$GITHUB_OUTPUT"
           echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "test_matrix=$test_matrix" >> "$GITHUB_OUTPUT"
 
   # One release version everywhere it is written: Cargo workspace, both
   # lockfiles, package.json, package-lock.json and the npm CLI packages.
@@ -116,34 +140,43 @@ jobs:
 
   test:
     needs: [changes, pick-runner]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.updater == 'true'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-22.04, suite: updater }
-          - { os: ubuntu-22.04, suite: host }
-          - { os: ubuntu-22.04, suite: daemon }
-          - { os: ubuntu-22.04-arm, suite: updater }
-          - { os: ubuntu-22.04-arm, suite: host }
-          - { os: ubuntu-22.04-arm, suite: daemon }
-          - { os: macos-latest, suite: host }
-          - { os: macos-latest, suite: daemon }
-          - { os: macos-latest, suite: mobile }
+        include: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
     # The check name keeps saying macos-latest wherever the job runs, so required checks still match.
     name: test (${{ matrix.os }}, ${{ matrix.suite }})
     runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.pick-runner.outputs.runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      # On the Mac, keep CI's Rust toolchains and cargo registry inside this runner's own
-      # folder: rust-toolchain would otherwise change the user's rustup default, and
-      # rust-cache prunes the cargo registry it finds.
-      - name: Keep Rust inside the runner on a self-hosted Mac
+      # On the Mac, keep CI's Rust toolchains, cargo registry, and incremental
+      # Cargo/Swift build outputs inside this runner's own folder on local SSD:
+      # rust-toolchain would otherwise change the user's rustup default, and
+      # actions/checkout wipes in-tree target/ and .build/ on every job.
+      - name: Keep Rust and Swift caches inside the runner on a self-hosted Mac
         if: runner.environment == 'self-hosted'
         run: |
+          if [ "${{ matrix.suite }}" = "mobile" ]; then
+            target_dir="$RUNNER_TOOL_CACHE/cargo-target/daemon-mobile"
+            cap_kib=6291456
+          else
+            target_dir="$RUNNER_TOOL_CACHE/cargo-target/daemon"
+            cap_kib=16777216
+          fi
+          if [ -d "$target_dir" ] && [ "$(du -sk "$target_dir" | awk '{print $1}')" -gt "$cap_kib" ]; then
+            rm -rf "$target_dir"
+          fi
+          swift_dir="$RUNNER_TOOL_CACHE/swift-build"
+          if [ -d "$swift_dir" ] && [ "$(du -sk "$swift_dir" | awk '{print $1}')" -gt 6291456 ]; then
+            rm -rf "$swift_dir"
+          fi
+          mkdir -p "$target_dir" "$swift_dir"
           {
             echo "RUSTUP_HOME=$RUNNER_TOOL_CACHE/rustup"
             echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo"
+            echo "CARGO_TARGET_DIR=$target_dir"
+            echo "SWIFT_SCRATCH_BASE=$swift_dir"
           } >> "$GITHUB_ENV"
           echo "$RUNNER_TOOL_CACHE/cargo/bin" >> "$GITHUB_PATH"
       # A self-hosted Mac runs the job from a background launchd session, which has
@@ -157,6 +190,7 @@ jobs:
             || echo "::warning::Could not unlock the login Keychain; the Muse sign-in test may fail."
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       # Linux gateway and talk-only integration tests require the real sandbox.
       - name: Install bubblewrap
         if: runner.os == 'Linux'
@@ -176,12 +210,24 @@ jobs:
         run: cargo test --locked -p apex-core -p apex-adapters -p apex-host
       - name: Test macOS Computer Use helper TurnRegistry
         if: runner.os == 'macOS' && matrix.suite == 'host'
-        run: swift test --package-path computer-helper/spike --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
+        run: |
+          if [ -n "${SWIFT_SCRATCH_BASE:-}" ]; then
+            swift test --package-path computer-helper/spike --scratch-path "$SWIFT_SCRATCH_BASE/computer-helper-spike" --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
+          else
+            swift test --package-path computer-helper/spike --filter 'TurnRegistryTests|testBrowserGrantBelongsToItsAgentAndThreadAndAReadApprovalNeverActs'
+          fi
       - name: Test ApexDriver preview with local fixtures
         if: runner.os == 'macOS' && matrix.suite == 'host'
         run: |
-          swift test --package-path apex-driver -Xswiftc -DAPEXDRIVER_PREVIEW
-          swift test --package-path computer-helper/spike -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
+          # Run apex-driver tests serially: socket peers use blocking poll() in Task.detached,
+          # which starves Swift's cooperative thread pool on 3-4 core runners under parallel load.
+          if [ -n "${SWIFT_SCRATCH_BASE:-}" ]; then
+            swift test --package-path apex-driver --scratch-path "$SWIFT_SCRATCH_BASE/apex-driver" --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW
+            swift test --package-path computer-helper/spike --scratch-path "$SWIFT_SCRATCH_BASE/computer-helper-spike-preview" -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
+          else
+            swift test --package-path apex-driver --no-parallel -Xswiftc -DAPEXDRIVER_PREVIEW
+            swift test --package-path computer-helper/spike -Xswiftc -DAPEXDRIVER_PREVIEW --filter 'DriverRegistryTests|TurnRegistryTests'
+          fi
           cargo test --locked -p apex-host --lib --features apexdriver-preview apex_driver::
           cargo check --locked -p apex-daemon --bin apex-daemon --features apexdriver-preview
       - if: matrix.suite == 'daemon'
@@ -194,7 +240,7 @@ jobs:
         run: cargo test --locked -p apex-host-production-check
       - name: Test the standalone mobile bridge with its committed lockfile
         if: matrix.suite == 'mobile'
-        run: CARGO_TARGET_DIR=target cargo test --locked --manifest-path crates/iroh-mobile/Cargo.toml
+        run: CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}" cargo test --locked --manifest-path crates/iroh-mobile/Cargo.toml
 
   # The crate checks and checkpoint stress loop run independently of the Rust suites.
   test-windows:

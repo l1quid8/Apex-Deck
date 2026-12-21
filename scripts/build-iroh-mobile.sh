@@ -76,12 +76,13 @@ done
 
 # Build the new xcframework in a temporary folder, then swap it in; the stamp is
 # written last so an interrupted build is redone next time.
+target_dir="${CARGO_TARGET_DIR:-crates/iroh-mobile/target}"
 rm -f "$stamp_file"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/apex-remote.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 xcodebuild -create-xcframework \
-    -library crates/iroh-mobile/target/aarch64-apple-ios/release/libapex_remote.a -headers iphone/ApexRemote/include \
-    -library crates/iroh-mobile/target/aarch64-apple-ios-sim/release/libapex_remote.a -headers iphone/ApexRemote/include \
+    -library "$target_dir/aarch64-apple-ios/release/libapex_remote.a" -headers iphone/ApexRemote/include \
+    -library "$target_dir/aarch64-apple-ios-sim/release/libapex_remote.a" -headers iphone/ApexRemote/include \
     -output "$tmp/ApexRemote.xcframework"
 rm -rf "$out"
 mv "$tmp/ApexRemote.xcframework" "$out"
