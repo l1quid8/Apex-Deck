@@ -1,14 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  canNavigateThreadCitation,
   cleanParentId,
   formatDeleteFamilyTitle,
   formatSubThreadCitation,
   isSubThread,
+  isThreadCitationUrl,
+  parseThreadCitationLink,
   projectSubThreads,
   topLevelThreadCount,
 } from "../src/subThreads.ts";
 import { paneMenuItems } from "../src/paneMenu.ts";
+import { readFolds } from "../src/phone/threadListRules.ts";
+import { deleteThreadWords } from "../src/phone/threadDelete.ts";
 
 test("projectSubThreads groups direct children by host and keeps top-level count separate", () => {
   const rows = [
@@ -80,4 +85,67 @@ test("paneMenuItems places New sub-thread directly above Fork and disables insid
   assert.equal(childSub.disabled, true);
   assert.equal(childSub.hint, "1-level max");
   assert.equal(childSub.reason, "1-level max");
+});
+
+test("readFolds preserves persisted sub-thread fold keys and drops invalid entries", () => {
+  const folds = readFolds(JSON.stringify({
+    "sub:mac:p1": true,
+    "sub:vps:p2": false,
+    "project:proj-1": true,
+    "unknown:foo": true,
+    "sub:bad": "yes",
+  }));
+  assert.deepEqual(folds, {
+    "sub:mac:p1": true,
+    "sub:vps:p2": false,
+    "project:proj-1": true,
+  });
+});
+
+test("deleteThreadWords includes sub-thread count for family deletes", () => {
+  const single = deleteThreadWords("Auth refactor", 0);
+  assert.equal(single.title, "Delete Auth refactor?");
+  assert.equal(single.action, "Delete thread");
+
+  const family = deleteThreadWords("Auth refactor", 2);
+  assert.equal(family.title, "Delete Auth refactor and 2 sub-threads?");
+  assert.equal(family.action, "Delete family");
+  assert.match(family.body, /2 sub-threads/);
+});
+
+test("parseThreadCitationLink validates internal apex-thread URIs and rejects malformed links", () => {
+  assert.equal(isThreadCitationUrl("apex-thread://child-1#m1"), true);
+  assert.equal(isThreadCitationUrl("https://example.com"), false);
+  assert.deepEqual(parseThreadCitationLink("apex-thread://child-1#msg-1"), {
+    roomId: "child-1",
+    messageRef: "msg-1",
+  });
+  assert.deepEqual(parseThreadCitationLink("apex-thread://child-1#seq:4"), {
+    roomId: "child-1",
+    messageRef: "seq:4",
+  });
+  assert.deepEqual(parseThreadCitationLink("apex-thread://child-1"), {
+    roomId: "child-1",
+    messageRef: null,
+  });
+  assert.equal(parseThreadCitationLink("apex-thread://../escape#m1"), null);
+  assert.equal(parseThreadCitationLink("apex-thread://a/b#m1"), null);
+  assert.equal(parseThreadCitationLink("https://example.com"), null);
+});
+
+test("canNavigateThreadCitation allows only direct same-host live parent <-> child jumps", () => {
+  const rows = [
+    { id: "p1", hostId: "mac" },
+    { id: "c1", hostId: "mac", parentId: "p1" },
+    { id: "c2", hostId: "mac", parentId: "p1" },
+    { id: "c3", hostId: "mac", parentId: "p1", trashedAt: 12345 },
+    { id: "c1", hostId: "vps", parentId: "p1" },
+    { id: "p1", hostId: "vps" },
+  ];
+  assert.equal(canNavigateThreadCitation("mac", "p1", "c1", rows), true);
+  assert.equal(canNavigateThreadCitation("mac", "c1", "p1", rows), true);
+  assert.equal(canNavigateThreadCitation("mac", "c1", "c2", rows), false); // sibling denied
+  assert.equal(canNavigateThreadCitation("mac", "p1", "c3", rows), false); // trashed denied
+  assert.equal(canNavigateThreadCitation("mac", "p1", "forged", rows), false); // missing denied
+  assert.equal(canNavigateThreadCitation("other", "p1", "c1", rows), false); // cross-host denied
 });

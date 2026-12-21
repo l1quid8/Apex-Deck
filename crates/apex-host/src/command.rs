@@ -502,7 +502,7 @@ impl Command {
             // surface: a same-user socket peer on Linux (SSH, the terminal
             // app, a Full-access agent) cannot open it; a paired device can.
             ProjectTriageFeedback { .. } | ProjectTriageQueue { .. } | ProjectTriageDiff { .. } | ProjectTriageReview { .. }
-            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } | ProjectTriageMerge { .. } | ProjectTriageReady { .. } | SearchOpen { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
+            | ProjectTriageReviewers { .. } | ProjectTriageDispatchReview { .. } | ProjectTriageMerge { .. } | ProjectTriageReady { .. } | SearchOpen { .. } | SubThreadCreate { .. } | LinkedThreadQuery { .. } | RefreshToolServers { .. } => Policy::PROTECTED,
             // Open at this gate, and useless without a grant: the search
             // module refuses both before any store is read.
             Search { .. } | SearchCancel { .. } => Policy::OPEN,
@@ -567,7 +567,7 @@ impl Command {
             ExportThread { .. } | CopyAttachment { .. } | GenerateImage { .. } | ReadAttachment { .. } | ImportReplyImage { .. } | LibraryList { .. }
             | LibraryRemove { .. } | LibraryRename { .. } => Policy::OPEN,
             // Chat
-            ChatProfiles { .. } | ChatList { .. } | ChatCreate { .. } | SubThreadCreate { .. } | LinkedThreadQuery { .. } | ChatUpdateMeta { .. } | ChatAddParticipant { .. } | ChatUpdateParticipant { .. }
+            ChatProfiles { .. } | ChatList { .. } | ChatCreate { .. } | ChatUpdateMeta { .. } | ChatAddParticipant { .. } | ChatUpdateParticipant { .. }
             | ChatRemoveParticipant { .. } | ChatImport { .. } | ChatMessageClaim { .. } | ChatMergeHistory { .. } | ChatPromoteAbandon { .. } => Policy::OPEN,
             // Quit
             QuitHeard { .. } | QuitApp { .. } => Policy::OPEN,

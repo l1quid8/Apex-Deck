@@ -131,6 +131,7 @@ import { MediaPinContext } from "../media/MediaView";
 import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
+import { canNavigateThreadCitation, isThreadCitationUrl, parseThreadCitationLink, SUB_THREADS_CAPABILITY, type SubThreadDeletePreview } from "../subThreads";
 import { AgentSheet } from "./AgentSheet";
 import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
@@ -281,7 +282,7 @@ type Room = {
 type PillMeter = { context: number | null; low: boolean; planLow: boolean };
 /** Long-press or ⋯ on a row, + at the top of Threads, renaming a thread, or checking it for updates. */
 type Menu = { kind: "thread"; id: string } | { kind: "project"; id: string } | { kind: "new" } | { kind: "draft-bots" } | { kind: "rename"; id: string; text: string } | { kind: "bots"; id: string }
-  | { kind: "artifacts"; id: string; artifact?: string } | { kind: "delete"; id: string } | { kind: "archived" } | { kind: "remove"; id: string };
+  | { kind: "artifacts"; id: string; artifact?: string } | { kind: "delete"; id: string; preview?: SubThreadDeletePreview; previewLoading?: boolean; previewError?: string } | { kind: "archived" } | { kind: "remove"; id: string };
 /** What a chat adds to the thread view: its banner and the messages its outbox still holds. */
 interface ChatThreadExtras {
   banner: ReactNode;
@@ -2911,7 +2912,7 @@ export function PhoneApp() {
    * The list is saved first: a machine that then keeps its copy leaves a file on
    * disk, where the other order would leave a row that opens nothing.
    */
-  async function deleteThread(pane: Pane) {
+  async function deleteThread(pane: Pane, preview?: SubThreadDeletePreview) {
     const workspace = workspaces.find((item) => item.id === pane.workspaceId) ?? null;
     const hostId = workspace ? workspaceHost(workspace) : "local";
     const host = phoneHost(hostId);
@@ -2927,16 +2928,24 @@ export function PhoneApp() {
     }
     for (const key of queuedDrafts.current.keys()) if (key.startsWith(`${queueKey(hostId, pane.id)}\u0000`)) queuedDrafts.current.delete(key);
     try {
-      await saveSession((current) => removeThreadFrom(current, pane.id));
+      await saveSession((current) => {
+        let next = removeThreadFrom(current, pane.id);
+        for (const cid of preview?.memberIds ?? []) next = removeThreadFrom(next, cid);
+        return next;
+      });
     } catch (error) {
       setNotice(`Couldn't take “${pane.title}” off the list, so nothing was deleted: ${words(error)}`);
       return;
     }
-    if (openId === pane.id) setOpenId(null);
+    if (openId === pane.id || (preview?.memberIds ?? []).includes(openId ?? "")) setOpenId(null);
     // A deleted thread must leave the open set too, or a swipe would land on a page that opens nothing.
-    setOpenThreads((list) => withoutOpenThread(list, threadKey({ id: pane.id, hostId }, hostId)));
+    setOpenThreads((list) => {
+      let next = withoutOpenThread(list, threadKey({ id: pane.id, hostId }, hostId));
+      for (const cid of preview?.memberIds ?? []) next = withoutOpenThread(next, threadKey({ id: cid, hostId }, hostId));
+      return next;
+    });
     try {
-      await host.backend.roomDelete(pane.id);
+      await host.backend.roomDelete(pane.id, preview?.token);
     } catch (error) {
       setNotice(`“${pane.title}” left the list, but ${host.machine.name} kept its copy: ${words(error)}`);
     }
@@ -3845,6 +3854,39 @@ export function PhoneApp() {
             onSheet={openChat ? (kind) => { if (kind === "where") setChatSheet({ kind: "where" }); } : openSheet}
             onOpenComposer={openComposer}
             onPasteFiles={(files) => readAttachments(openKey ?? openId, files)}
+            onOpenLink={(target) => {
+              if (isThreadCitationUrl(target)) {
+                const parsed = parseThreadCitationLink(target);
+                const sourceHost = openHostId || "local";
+                const sourceId = openPane?.id ?? openChat?.id ?? "";
+                if (!parsed || !sourceId) { setNotice("Source unavailable."); return; }
+                const allRows: Array<{ id: string; hostId: string; parentId?: string; trashedAt?: number | null }> = [
+                  ...(chatView.hosts[sourceHost]?.rooms ?? []).map((row) => ({ id: row.id, hostId: row.hostId, parentId: row.parentId, trashedAt: row.trashedAt })),
+                  ...panes.map((pane) => {
+                    const ws = workspaces.find((item) => item.id === pane.workspaceId);
+                    return { id: pane.id, hostId: ws ? workspaceHost(ws) : "local", parentId: pane.parentId, trashedAt: null };
+                  }),
+                ];
+                if (!canNavigateThreadCitation(sourceHost, sourceId, parsed.roomId, allRows)) {
+                  setNotice("Source unavailable.");
+                  return;
+                }
+                const targetChat = findRoom(chatView, sourceHost, parsed.roomId);
+                const targetPane = panes.find((item) => {
+                  const ws = workspaces.find((w) => w.id === item.workspaceId);
+                  return item.id === parsed.roomId && (ws ? workspaceHost(ws) : "local") === sourceHost;
+                });
+                if (targetChat && targetChat.kind === "chat") {
+                  openChatRow(targetChat);
+                } else if (targetPane) {
+                  openThread(targetPane.id);
+                } else {
+                  setNotice("Source unavailable.");
+                }
+                return;
+              }
+              if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener");
+            }}
             chat={chatExtras}
           />
           </MediaPinContext.Provider>
@@ -4321,7 +4363,21 @@ export function PhoneApp() {
               )}
               <MenuRow label="Artifacts" detail="Pages, drawings and documents its replies made" onClick={() => setMenu({ kind: "artifacts", id: menuPane.id })} />
               <MenuRow label="Archive" danger onClick={() => { patchPane(menuPane, { archived: true, pinned: false }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />
-              <MenuRow label="Delete thread…" danger onClick={() => setMenu({ kind: "delete", id: menuPane.id })} />
+              <MenuRow label="Delete thread…" danger onClick={() => {
+                const target = menuPane;
+                const ws = workspaces.find((item) => item.id === target.workspaceId) ?? null;
+                const hId = ws ? workspaceHost(ws) : "local";
+                const host = phoneHost(hId);
+                const needsPreview = Boolean(host && toLink(host.connection.get().status) === "online" && host.backend.supports?.(SUB_THREADS_CAPABILITY) === true);
+                setMenu({ kind: "delete", id: target.id, previewLoading: needsPreview });
+                if (needsPreview && host) {
+                  host.backend.call<SubThreadDeletePreview>("room_delete_preview", { id: target.id }).then((preview) => {
+                    setMenu((cur) => (cur?.kind === "delete" && cur.id === target.id ? { ...cur, preview, previewLoading: false, previewError: undefined } : cur));
+                  }).catch((error: unknown) => {
+                    setMenu((cur) => (cur?.kind === "delete" && cur.id === target.id ? { ...cur, previewLoading: false, previewError: `Could not check sub-threads: ${words(error)}` } : cur));
+                  });
+                }
+              }} />
             </Sheet>
           );
         })()}
@@ -4424,17 +4480,19 @@ export function PhoneApp() {
           );
         })()}
         {menu?.kind === "delete" && menuPane && (() => {
-          const asked = deleteThreadWords(menuPane.title);
+          const asked = deleteThreadWords(menuPane.title, menu.preview?.count ?? 0);
           const workspace = workspaces.find((item) => item.id === menuPane.workspaceId) ?? null;
           const hostId = workspace ? workspaceHost(workspace) : "local";
           const host = phoneHost(hostId);
           // The host decides, from this phone's level on that machine; the phone only says so before trying.
-          const why = deleteThreadGate({ paired: !!host, online: !!host && toLink(host.connection.get().status) === "online", full: true, machine: host?.machine.name ?? "its machine" });
+          const why = deleteThreadGate({ paired: !!host, online: !!host && toLink(host.connection.get().status) === "online", full: true, machine: host?.machine.name ?? "its machine" })
+            || (menu.previewLoading ? "Checking sub-threads…" : null)
+            || (menu.previewError ?? null);
           return (
             <Sheet title={asked.title} onClose={() => setMenu(null)}>
               <p className="ph-sheet-text">{asked.body}</p>
               {why && <p className="ph-sheet-text ph-quiet">{why}</p>}
-              <button type="button" className="danger ph-wide" disabled={!!why} onClick={() => void deleteThread(menuPane)}>{asked.action}</button>
+              <button type="button" className="danger ph-wide" disabled={!!why} onClick={() => void deleteThread(menuPane, menu.preview)}>{asked.action}</button>
               <button type="button" className="ph-plain ph-wide" onClick={() => setMenu(null)}>Cancel</button>
             </Sheet>
           );
@@ -5014,9 +5072,15 @@ function ThreadView(props: {
   goingBack: GoingBack | null; onGoingBack(next: GoingBack | null): void; onAnswerGoBack(always: boolean): void;
   /** Set for a talk-only chat: no folder, no files, and its own outbox that outlives the app. */
   chat?: ChatThreadExtras;
+  /** Open a web link or internal linked-thread citation (`apex-thread://...`). */
+  onOpenLink?: (target: string) => void;
   /** An agent copy in the Worktrees pane (opened from ⋯) needs you: ⋯ wears an amber dot. */
   worktreesNeedYou?: boolean;
 }) {
+  const openMarkdownLink = (target: string) => {
+    if (props.onOpenLink) { props.onOpenLink(target); return; }
+    if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener");
+  };
   const paused = props.link.status !== "online";
   const decisionBackend = props.suggestionHost?.backend ?? null;
   const latest = props.messages.at(-1);
@@ -5498,7 +5562,7 @@ function ThreadView(props: {
               {by(message.speaker.id)}
               {message.lateReplyFrom && <p className="late-reply-label">Late reply from {message.lateReplyFrom}</p>}
               {(() => {
-                const renderText = (text: string, final = false) => <div className="ph-md"><Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} fence={(code) => (code.language === CARD_LANGUAGE
+                const renderText = (text: string, final = false) => <div className="ph-md"><Markdown text={text} onOpen={openMarkdownLink} fence={(code) => (code.language === CARD_LANGUAGE
                 ? <ThreadCard threadId={props.paneId} hostId={props.link.id} source={code.text} seq={message.seq} author={message.speaker.kind === "bot" ? person(message.speaker.id).display_name : "Human"} versions={versions} answers={null} readOnly autoStartKey={generatedCandidate?.key}
                   renderGenerated={final && generatedCandidate?.source === code.text && nativeCards && props.cardHostId && !props.load?.failed && (props.cardSessionFresh || props.stale || props.load) ? (card, version) =>
                     <PhoneGeneratedCard key={JSON.stringify([props.link.id, props.paneId, message.seq, code.text, props.cardEpoch])}
@@ -5508,7 +5572,7 @@ function ThreadView(props: {
                         const author = message.speaker.kind === "bot" ? person(message.speaker.id).display_name : "";
                         props.onDraft(discussDraft(props.draft.text, `From ${author}'s interface "${card.title}" (v${version}):\n${snapshot}`));
                         inputRef.current?.focus();
-                      }} /> : undefined} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />
+                      }} /> : undefined} onOpen={openMarkdownLink} />
                 : undefined)} /></div>;
                 const saved = savedEntry(props.stepsIndex, message.seq);
                 return saved ? <SavedSteps key={`${props.link.id}:${props.paneId}:${message.seq}`} count={saved.count} todoCount={saved.todo_count} todoCompleted={saved.todo_completed} cached={props.loadedSteps.get(message.seq) ?? null} load={() => props.loadSteps(message.seq)} finalText={visibleReply(message.text)} renderText={renderText} renderFinalText={generatedCandidate?.seq === message.seq ? text => renderText(text, true) : undefined} /> : renderText(visibleReply(message.text), true);
@@ -5546,7 +5610,7 @@ function ThreadView(props: {
         {Object.entries(props.progress ?? {}).filter(([, turn]) => turn.outcome).map(([id, turn]) => {
           // A longer local partial survives host truncation; show its text once, above these retained tool details.
           const displayed = props.cut[id]?.text ? { ...turn, timeline: turn.timeline?.filter((entry) => entry.kind !== "text") } : turn;
-          return <InterruptedSteps key={`ended-${id}`} name={person(id).display_name} turn={displayed} renderText={(text) => <Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />} />;
+          return <InterruptedSteps key={`ended-${id}`} name={person(id).display_name} turn={displayed} renderText={(text) => <Markdown text={text} onOpen={openMarkdownLink} />} />;
         })}
         {/* Each bot's turn: one line with what it is doing and a Stop. Its chevron opens the steps and the reply so far. */}
         {working.map(([id, turn]) => {
@@ -5570,13 +5634,13 @@ function ThreadView(props: {
               workingPhrases={props.workingPhrases} activity={phaseLabel ? null : words}
               runKey={`${props.paneId}:${id}:${turn.startedAt}`}
               onStop={!paused ? () => props.onStop(id) : undefined}>
-              {structured && <div className="ph-progress"><WorkSteps turn={turn.work} live maxShown={MAX_STEPS_SHOWN} renderText={(text) => <Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />} /></div>}
+              {structured && <div className="ph-progress"><WorkSteps turn={turn.work} live maxShown={MAX_STEPS_SHOWN} renderText={(text) => <Markdown text={text} onOpen={openMarkdownLink} />} /></div>}
               {open && (
                 <div id={`ph-progress-${id}`} className="ph-progress">
 
                   {!turn.work.structured && turn.steps.length > 0 && <PhoneActivitySteps name={name} steps={turn.steps} active={turn.phase === "tool"} />}
                   {turn.text && !(structured && turn.work.timeline?.length)
-                    ? <div className="ph-md ph-draft"><Markdown text={turn.text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} fence={(code) => (code.language === CARD_LANGUAGE ? <PreparingCard author={name} /> : undefined)} /></div>
+                    ? <div className="ph-md ph-draft"><Markdown text={turn.text} onOpen={openMarkdownLink} fence={(code) => (code.language === CARD_LANGUAGE ? <PreparingCard author={name} /> : undefined)} /></div>
                     : turn.steps.length === 0 && !turn.work.structured && <p className="ph-progress-none">Nothing to show yet. Steps and the reply appear here as {name} works.</p>}
                 </div>
               )}

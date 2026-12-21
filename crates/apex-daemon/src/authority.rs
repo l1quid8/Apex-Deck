@@ -953,6 +953,9 @@ pub(crate) mod tests {
             ("monitor_watch_save", AccessEffect::Raises, "watch settings persist a provider profile with an access field"),
             // Proven NOT to raise:
             ("chat_create", AccessEffect::None, "chat enforces Read-only: ChatBotPatch refuses access field, host forces Read (host.rs:1082,5435)"),
+            ("sub_thread_create", AccessEffect::None, "sub_thread_create forces all participants to Access::Read and strips media for Chat rooms; never raises access"),
+            ("linked_thread_query", AccessEffect::None, "read-only parent <-> child transcript lookup; cannot mutate rooms or access"),
+            ("room_delete_preview", AccessEffect::None, "read-only family deletion preview and confirmation token computation"),
             ("chat_add_participant", AccessEffect::None, "chat clamps to Read, strips media (host.rs:5474)"),
             ("chat_update_participant", AccessEffect::None, "chat clamps to Read (host.rs:5485)"),
             ("chat_import", AccessEffect::None, "chat import also forces Read via room_open_with_kind"),

@@ -401,6 +401,8 @@ pub struct Store {
     profile_changes: RwLock<()>,
     #[cfg(test)]
     fail_room_save: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_meta_save: std::sync::atomic::AtomicBool,
 }
 
 /// The window resends a refused layout save through the broker on this text.
@@ -414,12 +416,19 @@ impl Store {
             profile_changes: RwLock::new(()),
             #[cfg(test)]
             fail_room_save: Default::default(),
+            #[cfg(test)]
+            fail_meta_save: Default::default(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn fail_next_room_save(&self) {
         self.fail_room_save.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_meta_save(&self) {
+        self.fail_meta_save.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The folder Deck keeps its own files in, so a promotion can refuse it
@@ -920,17 +929,31 @@ impl Store {
     /// existing transcript was already empty. A shortened transcript still
     /// prunes reply details beyond its new end.
     pub(crate) fn save_room_preserving_reply_details(&self, id: &str, room: &SavedRoom) -> Result<(), String> {
-        self.save_room_inner(id, room, None, true)
+        self.save_room_inner(id, room, None, true, None)
     }
 
     /// Create an admin chat's scope in the same protected manifest transaction
     /// as its kind/permissions. Ordinary saves preserve that scope; explicit
     /// imports and forks write a fresh manifest without inheriting it.
     pub(crate) fn save_room_with_chat_project(&self, id: &str, room: &SavedRoom, project: Option<crate::personal_workspace::ProjectRef>) -> Result<(), String> {
-        self.save_room_inner(id, room, project, false)
+        self.save_room_inner(id, room, project, false, None)
     }
 
-    fn save_room_inner(&self, id: &str, room: &SavedRoom, project: Option<crate::personal_workspace::ProjectRef>, preserve_reply_details: bool) -> Result<(), String> {
+    /// Persist a new room together with initial `ChatRoomMeta` (such as a sub-thread
+    /// `parent_id` and idempotency digest) under the store write lock. Writes the
+    /// metadata first and rolls it back if saving the room file or authority fails,
+    /// so a crash or error can never expose an unlinked room in `chat_list()`.
+    pub(crate) fn save_room_with_initial_meta(
+        &self,
+        id: &str,
+        room: &SavedRoom,
+        project: Option<crate::personal_workspace::ProjectRef>,
+        initial_meta: Option<ChatRoomMeta>,
+    ) -> Result<(), String> {
+        self.save_room_inner(id, room, project, false, initial_meta)
+    }
+
+    fn save_room_inner(&self, id: &str, room: &SavedRoom, project: Option<crate::personal_workspace::ProjectRef>, preserve_reply_details: bool, initial_meta: Option<ChatRoomMeta>) -> Result<(), String> {
         if project.is_some() && (!room.snapshot.kind.is_chat() || room.cwd.is_some()) {
             return Err("Only a talk-only chat can have an administrative project.".into());
         }
@@ -947,6 +970,27 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("Could not read saved data: {e}")),
         };
+        let meta_path = self.root.join("chat-meta-v1.json");
+        let meta_before = if initial_meta.is_some() {
+            match std::fs::read(&meta_path) {
+                Ok(bytes) => Some(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                Err(e) => return Err(format!("Could not read saved metadata: {e}")),
+            }
+        } else {
+            None
+        };
+        let restore_meta = |meta_before: &Option<Option<Vec<u8>>>| -> Result<(), String> {
+            match meta_before {
+                Some(Some(bytes)) => self.write_bytes_held(&meta_path, bytes),
+                Some(None) => match std::fs::remove_file(&meta_path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                },
+                None => Ok(()),
+            }
+        };
         // One fresh broker read for this transaction, shared by validation and
         // the eventual permission update. Never cache authority across saves.
         let authorities = self.room_authorities()?;
@@ -962,16 +1006,33 @@ impl Store {
             }
             None => 0,
         };
+        if let Some(mut meta) = initial_meta {
+            #[cfg(test)]
+            if self.fail_meta_save.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err("Injected metadata save failure.".into());
+            }
+            let mut metas = self.chat_metas_held()?;
+            if meta.metadata_revision == 0 {
+                meta.metadata_revision = 1;
+            }
+            metas.insert(id.into(), meta);
+            self.write_held(&meta_path, &metas)?;
+        }
         #[cfg(test)]
         if self.fail_room_save.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = restore_meta(&meta_before);
             return Err("Injected room save failure.".into());
         }
-        self.write_held(&room_path, room)?;
+        if let Err(why) = self.write_held(&room_path, room) {
+            let _ = restore_meta(&meta_before);
+            return Err(why);
+        }
         if let Err(why) = self.save_room_authority_held(id,room,authorities,assistant_project) {
             let restored = match &before {
                 Some(bytes) => self.write_bytes_held(&room_path, bytes),
                 None => std::fs::remove_file(&room_path).map_err(|e| e.to_string()),
             };
+            let _ = restore_meta(&meta_before);
             return Err(match restored {
                 Ok(()) => why,
                 Err(undo) => format!("{why} (and the previous chat file could not be restored: {undo})"),
@@ -1582,8 +1643,26 @@ impl Store {
     pub(crate) fn update_chat_meta_checked(
         &self, id: &str, expected: Option<u64>, expected_created_room: Option<&str>, f: impl FnOnce(&mut ChatRoomMeta),
     ) -> Result<ChatRoomMeta, String> {
+        self.update_chat_metas_atomic(id, expected, expected_created_room, f, Vec::new())
+            .map(|(meta, _)| meta)
+    }
+
+    /// Atomically update a primary room's metadata together with zero or more
+    /// dependent child rooms in a single `chat-meta-v1.json` write under the
+    /// store write lock. Returns the updated primary metadata and the list of
+    /// child IDs whose metadata actually changed. If the disk write fails, no
+    /// room's persisted metadata is modified.
+    pub(crate) fn update_chat_metas_atomic(
+        &self,
+        id: &str,
+        expected: Option<u64>,
+        expected_created_room: Option<&str>,
+        mutate_primary: impl FnOnce(&mut ChatRoomMeta),
+        child_updates: Vec<(String, Box<dyn FnOnce(&mut ChatRoomMeta) -> bool>)>,
+    ) -> Result<(ChatRoomMeta, Vec<String>), String> {
         let _guard = self.writes.lock().unwrap();
         self.require_room_not_deleted(id)?;
+        let deleted: std::collections::BTreeSet<String> = self.deleted_threads()?.into_iter().collect();
         let mut metas = self.chat_metas_held()?;
         let mut meta = metas.remove(id).unwrap_or_default();
         if expected.is_some_and(|revision| revision != meta.metadata_revision) {
@@ -1599,11 +1678,36 @@ impl Store {
                 return Err("This thread has been used or changed since it was created.".into());
             }
         }
-        f(&mut meta);
-        meta.metadata_revision=meta.metadata_revision.checked_add(1).ok_or("Thread metadata revision exhausted.")?;
+        mutate_primary(&mut meta);
+        meta.metadata_revision = meta
+            .metadata_revision
+            .checked_add(1)
+            .ok_or("Thread metadata revision exhausted.")?;
         metas.insert(id.into(), meta.clone());
+
+        let mut applied_children = Vec::new();
+        for (child_id, mutate_child) in child_updates {
+            if deleted.contains(&child_id) || self.room(&child_id)?.is_none() {
+                continue;
+            }
+            let mut cm = metas.get(&child_id).cloned().unwrap_or_default();
+            if !mutate_child(&mut cm) {
+                continue;
+            }
+            cm.metadata_revision = cm
+                .metadata_revision
+                .checked_add(1)
+                .ok_or("Thread metadata revision exhausted.")?;
+            metas.insert(child_id.clone(), cm);
+            applied_children.push(child_id);
+        }
+
+        #[cfg(test)]
+        if self.fail_meta_save.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err("Injected metadata save failure.".into());
+        }
         self.write_held(&self.root.join("chat-meta-v1.json"), &metas)?;
-        Ok(meta)
+        Ok((meta, applied_children))
     }
 
     /// Every authority-validated saved chat or Work room. Catalog metadata is optional.

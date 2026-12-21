@@ -1412,7 +1412,11 @@ impl Host {
     }
 
     /// Create an explicit one-level sub-thread under an existing live root room.
-    /// Copies no history, sessions, drafts, attachments, or temporary grants.
+    /// Copies no history, sessions, drafts, attachments, temporary grants, or
+    /// elevated participant access levels (all participants start at `Access::Read`).
+    /// Holds `room_lifecycle` across validation, room creation, and parent-link write,
+    /// committing the link and room together under the store write lock so failures
+    /// or crashes never expose an unlinked child.
     pub fn sub_thread_create(
         self: &Arc<Self>,
         parent_id: String,
@@ -1420,74 +1424,76 @@ impl Host {
         title: Option<String>,
     ) -> Result<RoomSnapshot, String> {
         let digest = crate::sub_threads::create_request_digest(&parent_id, &id, title.as_deref());
-        let (parent_saved, parent_meta_opt, existing_snapshot) = {
-            let _lifecycle = self.room_lifecycle.lock().unwrap();
-            let parent_deleted = self.store.deleted_threads()?.contains(&parent_id);
-            let parent_saved = self.store.room(&parent_id)?;
-            let parent_meta = self.store.chat_meta(&parent_id)?;
-            crate::sub_threads::validate_create_parent(
-                &parent_id,
-                &id,
-                parent_meta.as_ref(),
-                parent_saved.is_some(),
-                parent_deleted,
-                parent_saved.as_ref().map(|s| s.snapshot.kind),
-            )?;
-            let parent_saved = parent_saved.ok_or("Parent thread is unavailable.")?;
-            if self.store.deleted_threads()?.contains(&id) {
-                return Err("That sub-thread id is already deleted.".into());
-            }
-            if let Some(existing) = self.store.room(&id)? {
-                let existing_meta = self.store.chat_meta(&id)?;
-                if existing_meta.as_ref().and_then(|m| m.parent_id.as_deref()) == Some(parent_id.as_str())
-                    && existing_meta.as_ref().and_then(|m| m.sub_thread_create_digest.as_deref())
-                        == Some(digest.as_str())
-                {
-                    (parent_saved, parent_meta, Some(existing.snapshot))
-                } else {
-                    return Err("A thread with that id already exists.".into());
-                }
-            } else {
-                (parent_saved, parent_meta, None)
-            }
-        };
-        if let Some(snapshot) = existing_snapshot {
-            return Ok(snapshot);
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        let parent_deleted = self.store.deleted_threads()?.contains(&parent_id);
+        let parent_saved = self.store.room(&parent_id)?;
+        let parent_meta = self.store.chat_meta(&parent_id)?;
+        crate::sub_threads::validate_create_parent(
+            &parent_id,
+            &id,
+            parent_meta.as_ref(),
+            parent_saved.is_some(),
+            parent_deleted,
+            parent_saved.as_ref().map(|s| s.snapshot.kind),
+        )?;
+        if self.assistant_tasks.execution(&parent_id).map_err(|e| e.to_string())?.is_some() {
+            return Err("Task worker rooms cannot have sub-threads.".into());
         }
-        let _ = parent_meta_opt;
-        // Start with an empty child using parent's eligible participants and normal defaults.
+        let parent_saved = parent_saved.ok_or("Parent thread is unavailable.")?;
+        if self.store.deleted_threads()?.contains(&id) {
+            return Err("That sub-thread id is already deleted.".into());
+        }
+        if let Some(existing) = self.store.room(&id)? {
+            let existing_meta = self.store.chat_meta(&id)?;
+            if existing_meta.as_ref().and_then(|m| m.parent_id.as_deref()) == Some(parent_id.as_str())
+                && existing_meta.as_ref().and_then(|m| m.sub_thread_create_digest.as_deref())
+                    == Some(digest.as_str())
+            {
+                return Ok(existing.snapshot);
+            }
+            return Err("A thread with that id already exists.".into());
+        }
+        // Start with an empty child using parent's participants reset to least-privilege Read access.
         let options = apex_core::RoomOptions::default();
         let cwd = if parent_saved.snapshot.kind == apex_core::RoomKind::Work {
             parent_saved.cwd.clone()
         } else {
             None
         };
-        let participants = parent_saved.snapshot.participants.clone();
-        let snapshot = self.room_open_with_kind(
+        let mut participants = parent_saved.snapshot.participants.clone();
+        for p in &mut participants {
+            p.access = Access::Read;
+            if parent_saved.snapshot.kind.is_chat() {
+                p.media = None;
+            }
+        }
+        let now = now_millis();
+        let mut initial_meta = crate::storage::ChatRoomMeta {
+            parent_id: Some(parent_id.clone()),
+            sub_thread_create_digest: Some(digest.clone()),
+            updated_at: now,
+            metadata_revision: 1,
+            ..Default::default()
+        };
+        if let Some(t) = title.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            initial_meta.title = t.to_string();
+            initial_meta.title_managed = true;
+            initial_meta.title_auto = false;
+        } else {
+            initial_meta.title = "New sub-thread".to_string();
+        }
+        let snapshot = self.room_open_with_kind_locked(
             id.clone(),
             parent_saved.snapshot.kind,
             participants,
             options,
             cwd,
             false,
-            false,
+            true,
             None,
+            Some(initial_meta),
         )?;
-        let now = now_millis();
-        self.store.update_chat_meta(&id, |meta| {
-            meta.parent_id = Some(parent_id.clone());
-            meta.sub_thread_create_digest = Some(digest.clone());
-            if let Some(t) = title.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                meta.title = t.to_string();
-                meta.title_managed = true;
-                meta.title_auto = false;
-            } else if meta.title.trim().is_empty() {
-                meta.title = "New sub-thread".to_string();
-            }
-            if meta.updated_at == 0 {
-                meta.updated_at = now;
-            }
-        })?;
+        drop(_lifecycle);
         self.emit(HostEvent::ThreadCatalogChanged {});
         Ok(snapshot)
     }
@@ -1503,6 +1509,32 @@ impl Host {
         Ok(crate::sub_threads::plan_family_delete(&id, &metas, &deleted))
     }
 
+    fn linked_rooms_compatible(
+        &self,
+        source_id: &str,
+        source_saved: &crate::storage::SavedRoom,
+        target_id: &str,
+        target_saved: &crate::storage::SavedRoom,
+    ) -> bool {
+        if source_saved.snapshot.kind != target_saved.snapshot.kind {
+            return false;
+        }
+        if self.assistant_tasks.execution(source_id).ok().flatten().is_some()
+            || self.assistant_tasks.execution(target_id).ok().flatten().is_some()
+        {
+            return false;
+        }
+        if source_saved.snapshot.kind == apex_core::RoomKind::Work {
+            fn canonical_cwd(s: &crate::storage::SavedRoom) -> Option<&str> {
+                s.mounts.first().map(|m| m.from.as_str()).or(s.cwd.as_deref())
+            }
+            if canonical_cwd(source_saved) != canonical_cwd(target_saved) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Read-only linked-thread query between a direct parent and child.
     /// Never delivers a message, wakes an agent, or mutates target state.
     pub fn linked_thread_query(
@@ -1511,10 +1543,8 @@ impl Host {
         target_id: String,
         question: String,
     ) -> Result<crate::sub_threads::LinkedThreadQueryResult, String> {
-        let metas = self.store.chat_metas_held()?;
-        let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
-        let Some(direction) = crate::sub_threads::direct_link_direction(&source_id, &target_id, &metas, &deleted) else {
-            return Ok(crate::sub_threads::LinkedThreadQueryResult {
+        let unavailable = |target_id: String| {
+            crate::sub_threads::LinkedThreadQueryResult {
                 target_id,
                 target_title: "Unavailable".into(),
                 direction: None,
@@ -1525,26 +1555,26 @@ impl Host {
                 latest_cited_at: None,
                 partial: false,
                 note: Some("Source unavailable.".into()),
-            });
+            }
         };
+        let metas = self.store.chat_metas_held()?;
+        let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+        let Some(direction) = crate::sub_threads::direct_link_direction(&source_id, &target_id, &metas, &deleted) else {
+            return Ok(unavailable(target_id));
+        };
+        let Some(source_saved) = self.store.room(&source_id)? else {
+            return Ok(unavailable(target_id));
+        };
+        let Some(saved) = self.store.room(&target_id)? else {
+            return Ok(unavailable(target_id));
+        };
+        if !self.linked_rooms_compatible(&source_id, &source_saved, &target_id, &saved) {
+            return Ok(unavailable(target_id));
+        }
         let target_title = metas
             .get(&target_id)
             .map(|m| m.title.clone())
             .unwrap_or_else(|| "New chat".into());
-        let Some(saved) = self.store.room(&target_id)? else {
-            return Ok(crate::sub_threads::LinkedThreadQueryResult {
-                target_id,
-                target_title: crate::sub_threads::sanitize_manifest_title(&target_title),
-                direction: Some(direction),
-                status: crate::sub_threads::LinkedThreadQueryStatus::Unavailable,
-                excerpts: Vec::new(),
-                cited_message_ids: Vec::new(),
-                cited_count: 0,
-                latest_cited_at: None,
-                partial: false,
-                note: Some("Source unavailable.".into()),
-            });
-        };
         Ok(crate::sub_threads::search_messages_for_evidence(
             &target_id,
             &target_title,
@@ -1565,6 +1595,8 @@ impl Host {
         let mut restore_archived_override: Option<bool> = None;
         let mut trash_children: Vec<(String, bool)> = Vec::new();
         let mut restore_children: Vec<(String, bool)> = Vec::new();
+        let mut child_handles = Vec::new();
+        let mut child_action_guards = Vec::new();
         if trashed {
             let plan = crate::sub_threads::plan_parent_trash(&id, &metas, &deleted);
             for (child_id, _) in &plan.target_children {
@@ -1572,7 +1604,15 @@ impl Host {
                     if ch.runtime.busy() || ch.has_pending_human_waits() {
                         return Err("Stop work and resolve outstanding requests in sub-threads before moving this thread to Trash.".into());
                     }
+                    child_handles.push(ch);
                 }
+            }
+            for ch in &child_handles {
+                child_action_guards.push(
+                    ch.checkout_action
+                        .try_write()
+                        .map_err(|_| "Wait for the current sub-thread action to finish.")?,
+                );
             }
             trash_children = plan.target_children;
         } else {
@@ -1584,57 +1624,93 @@ impl Host {
                 }
             }
             let plan = crate::sub_threads::plan_parent_restore(&id, &metas, &deleted);
+            for (child_id, _) in &plan.target_children {
+                if let Ok(ch) = self.handle(child_id) {
+                    child_handles.push(ch);
+                }
+            }
+            for ch in &child_handles {
+                child_action_guards.push(
+                    ch.checkout_action
+                        .try_write()
+                        .map_err(|_| "Wait for the current sub-thread action to finish.")?,
+                );
+            }
             restore_children = plan.target_children;
         }
         let now = now_millis();
-        let meta = self.store.update_chat_meta_checked(&id,expected,created_room,|meta| {
-            if trashed {
-                meta.trashed_at=Some(meta.trashed_at.unwrap_or(now));
-                // Independent child trash clears parent trash provenance.
-                if meta.parent_id.is_some() {
+        let child_updates: Vec<(String, Box<dyn FnOnce(&mut crate::storage::ChatRoomMeta) -> bool>)> = if trashed {
+            trash_children
+                .into_iter()
+                .map(|(child_id, prior_archived)| {
+                    let parent = id.clone();
+                    let f: Box<dyn FnOnce(&mut crate::storage::ChatRoomMeta) -> bool> = Box::new(move |cm| {
+                        if cm.trashed_at.is_some() {
+                            return false;
+                        }
+                        cm.trashed_at = Some(now);
+                        cm.trash_by_parent = Some(parent);
+                        cm.trash_prior_archived = Some(prior_archived);
+                        cm.updated_at = cm.updated_at.max(now);
+                        true
+                    });
+                    (child_id, f)
+                })
+                .collect()
+        } else {
+            restore_children
+                .into_iter()
+                .map(|(child_id, prior_archived)| {
+                    let parent = id.clone();
+                    let f: Box<dyn FnOnce(&mut crate::storage::ChatRoomMeta) -> bool> = Box::new(move |cm| {
+                        if cm.trashed_at.is_none() || cm.trash_by_parent.as_deref() != Some(parent.as_str()) {
+                            return false;
+                        }
+                        cm.trashed_at = None;
+                        cm.archived = prior_archived;
+                        cm.trash_by_parent = None;
+                        cm.trash_prior_archived = None;
+                        cm.updated_at = cm.updated_at.max(now);
+                        true
+                    });
+                    (child_id, f)
+                })
+                .collect()
+        };
+        let (meta, applied_children) = self.store.update_chat_metas_atomic(
+            &id,
+            expected,
+            created_room,
+            |meta| {
+                if trashed {
+                    meta.trashed_at = Some(meta.trashed_at.unwrap_or(now));
+                    // Independent child trash clears parent trash provenance.
+                    if meta.parent_id.is_some() {
+                        meta.trash_by_parent = None;
+                        meta.trash_prior_archived = None;
+                    }
+                } else {
+                    meta.trashed_at = None;
                     meta.trash_by_parent = None;
                     meta.trash_prior_archived = None;
+                    if let Some(arch) = restore_archived_override {
+                        meta.archived = arch;
+                    }
                 }
-            } else {
-                meta.trashed_at=None;
-                meta.trash_by_parent = None;
-                meta.trash_prior_archived = None;
-                if let Some(arch) = restore_archived_override {
-                    meta.archived = arch;
-                }
-            }
-            meta.updated_at=meta.updated_at.max(now);
-        })?;
+                meta.updated_at = meta.updated_at.max(now);
+            },
+            child_updates,
+        )?;
         if trashed {
-            for (child_id, prior_archived) in trash_children {
-                let _ = self.store.try_update_chat_meta(&child_id, |cm| {
-                    if cm.trashed_at.is_some() { return false; }
-                    cm.trashed_at = Some(now);
-                    cm.trash_by_parent = Some(id.clone());
-                    cm.trash_prior_archived = Some(prior_archived);
-                    cm.updated_at = cm.updated_at.max(now);
-                    true
-                });
-                if let Ok(ch) = self.handle(&child_id) {
+            for child_id in &applied_children {
+                if let Ok(ch) = self.handle(child_id) {
                     ch.context.retire_sessions(None);
                 }
-                self.command_wake.cancel(&child_id, None);
-            }
-        } else {
-            for (child_id, prior_archived) in restore_children {
-                let _ = self.store.try_update_chat_meta(&child_id, |cm| {
-                    if cm.trashed_at.is_none() || cm.trash_by_parent.as_deref() != Some(id.as_str()) {
-                        return false;
-                    }
-                    cm.trashed_at = None;
-                    cm.archived = prior_archived;
-                    cm.trash_by_parent = None;
-                    cm.trash_prior_archived = None;
-                    cm.updated_at = cm.updated_at.max(now);
-                    true
-                });
+                self.command_wake.cancel(child_id, None);
             }
         }
+        drop(child_action_guards);
+        drop(child_handles);
         if trashed { if let Some(handle) = &handle { handle.context.retire_sessions(None); } }
         if trashed {
             self.command_wake.cancel(&id, None);
@@ -1673,60 +1749,82 @@ impl Host {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let meta = self.store.update_chat_meta_if(&id, expected, |meta| {
-            if let Some(t) = title {
-                meta.title_managed = true;
-                meta.title_auto = false;
-                let trimmed = t.trim();
-                meta.title = if trimmed.is_empty() { "New chat".to_string() } else { trimmed.to_string() };
-            }
-            if let Some(a) = archived {
-                meta.archive_managed=true;
-                meta.archived = a;
-                // Manual archive/unarchive on a child overrides parent provenance.
-                if meta.parent_id.is_some() {
-                    meta.archive_by_parent = None;
-                }
-            }
-            if let Some(m) = moved_to {
-                meta.moved_to = m;
-            }
-            meta.updated_at = meta.updated_at.max(now);
-        })?;
-        match archived {
+        let child_updates: Vec<(String, Box<dyn FnOnce(&mut crate::storage::ChatRoomMeta) -> bool>)> = match archived {
             Some(true) => {
                 let plan = crate::sub_threads::plan_parent_archive(&id, &metas, &deleted);
-                for child_id in plan.target_child_ids {
-                    let _ = self.store.try_update_chat_meta(&child_id, |cm| {
-                        if cm.trashed_at.is_some() || cm.archived { return false; }
-                        cm.archived = true;
-                        cm.archive_managed = true;
-                        cm.archive_by_parent = Some(id.clone());
-                        cm.updated_at = cm.updated_at.max(now);
-                        true
-                    });
-                    self.command_wake.cancel(&child_id, None);
-                }
-                self.command_wake.cancel(&id, None);
+                plan.target_child_ids
+                    .into_iter()
+                    .map(|child_id| {
+                        let parent = id.clone();
+                        let f: Box<dyn FnOnce(&mut crate::storage::ChatRoomMeta) -> bool> = Box::new(move |cm| {
+                            if cm.trashed_at.is_some() || cm.archived {
+                                return false;
+                            }
+                            cm.archived = true;
+                            cm.archive_managed = true;
+                            cm.archive_by_parent = Some(parent);
+                            cm.updated_at = cm.updated_at.max(now);
+                            true
+                        });
+                        (child_id, f)
+                    })
+                    .collect()
             }
             Some(false) => {
                 let plan = crate::sub_threads::plan_parent_unarchive(&id, &metas, &deleted);
-                for child_id in plan.target_child_ids {
-                    let _ = self.store.try_update_chat_meta(&child_id, |cm| {
-                        if cm.trashed_at.is_some()
-                            || !cm.archived
-                            || cm.archive_by_parent.as_deref() != Some(id.as_str())
-                        {
-                            return false;
-                        }
-                        cm.archived = false;
-                        cm.archive_by_parent = None;
-                        cm.updated_at = cm.updated_at.max(now);
-                        true
-                    });
-                }
+                plan.target_child_ids
+                    .into_iter()
+                    .map(|child_id| {
+                        let parent = id.clone();
+                        let f: Box<dyn FnOnce(&mut crate::storage::ChatRoomMeta) -> bool> = Box::new(move |cm| {
+                            if cm.trashed_at.is_some()
+                                || !cm.archived
+                                || cm.archive_by_parent.as_deref() != Some(parent.as_str())
+                            {
+                                return false;
+                            }
+                            cm.archived = false;
+                            cm.archive_by_parent = None;
+                            cm.updated_at = cm.updated_at.max(now);
+                            true
+                        });
+                        (child_id, f)
+                    })
+                    .collect()
             }
-            None => {}
+            None => Vec::new(),
+        };
+        let (meta, applied_children) = self.store.update_chat_metas_atomic(
+            &id,
+            expected,
+            None,
+            |meta| {
+                if let Some(t) = title {
+                    meta.title_managed = true;
+                    meta.title_auto = false;
+                    let trimmed = t.trim();
+                    meta.title = if trimmed.is_empty() { "New chat".to_string() } else { trimmed.to_string() };
+                }
+                if let Some(a) = archived {
+                    meta.archive_managed = true;
+                    meta.archived = a;
+                    // Manual archive/unarchive on a child overrides parent provenance.
+                    if meta.parent_id.is_some() {
+                        meta.archive_by_parent = None;
+                    }
+                }
+                if let Some(m) = moved_to {
+                    meta.moved_to = m;
+                }
+                meta.updated_at = meta.updated_at.max(now);
+            },
+            child_updates,
+        )?;
+        if archived == Some(true) {
+            for child_id in &applied_children {
+                self.command_wake.cancel(child_id, None);
+            }
+            self.command_wake.cancel(&id, None);
         }
         self.emit(HostEvent::ThreadCatalogChanged {});
         Ok(meta)
@@ -1752,6 +1850,24 @@ impl Host {
             return Err("A chat project can only be assigned when creating a talk-only thread.".into());
         }
         let _lifecycle = self.room_lifecycle.lock().unwrap();
+        self.room_open_with_kind_locked(id, default_kind, participants, options, cwd, saved_only, create_only, chat_project, None)
+    }
+
+    fn room_open_with_kind_locked(
+        self: &Arc<Self>,
+        id: String,
+        default_kind: apex_core::RoomKind,
+        participants: Vec<ParticipantConfig>,
+        options: RoomOptions,
+        cwd: Option<String>,
+        saved_only: bool,
+        create_only: bool,
+        chat_project: Option<crate::personal_workspace::ProjectRef>,
+        initial_meta: Option<crate::storage::ChatRoomMeta>,
+    ) -> Result<RoomSnapshot, String> {
+        if chat_project.is_some() && (!create_only || !default_kind.is_chat()) {
+            return Err("A chat project can only be assigned when creating a talk-only thread.".into());
+        }
         self.store.require_room_not_deleted(&id)?;
         if create_only && (self.store.room(&id)?.is_some() || self.rooms.lock().unwrap().contains_key(&id)) {
             return Err("A thread with this id already exists".into());
@@ -1819,6 +1935,10 @@ impl Host {
             deck: if !kind.is_chat() { std::env::current_exe().ok().map(|bin| apex_adapters::DeckEnv { bin, socket: self.paths.data.join(apex_adapters::DAEMON_SOCKET), room: id.clone(), simulator: cfg!(target_os = "macos") }) } else { None },
             data_dir: Some(self.paths.data.clone()),
             observed_addrs: Vec::new(),
+            linked_threads: Some(Arc::new(HostLinkedThreadReader {
+                host: Arc::downgrade(self),
+                source_id: id.clone(),
+            })),
         };
         let mut seen: Vec<&ParticipantId> = Vec::new();
         for config in &participants {
@@ -1862,7 +1982,7 @@ impl Host {
             std::thread::spawn(move || { let _maintenance = maintenance; let _ = snapshots.take_open_if_live(&thread, &cwd, seq, &retired, expected_epoch); });
         }
         let journal = if kind.is_chat() { None } else { Some(crate::journal::path_for(&self.paths.data.join("attachments"), &id)?) };
-        if let Err(error) = self.store.save_room_with_chat_project(&id, &SavedRoom { mounts: mounts.clone(), cwd: context.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), snapshot: snapshot.clone() }, chat_project) {
+        if let Err(error) = self.store.save_room_with_initial_meta(&id, &SavedRoom { mounts: mounts.clone(), cwd: context.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), snapshot: snapshot.clone() }, chat_project, initial_meta) {
             return Err(invalidate_journal(&mut room, journal.as_deref(), error));
         }
         let journal_warning = sync_journal(&mut room, journal.as_deref(), &snapshot);
@@ -2915,6 +3035,13 @@ impl Host {
             return Err("Only a chat can become a Work thread.".into());
         }
         let mut meta = self.store.chat_meta(&source)?.unwrap_or_default();
+        let metas = self.store.chat_metas_held()?;
+        let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+        if meta.parent_id.is_some()
+            || !crate::sub_threads::direct_children(&source, &metas, &deleted).is_empty()
+        {
+            return Err("Linked sub-threads cannot be promoted to a Work thread in v1.".into());
+        }
         // One move per chat: a retry returns the thread it already made, and
         // anything else is refused rather than making a second one.
         if let Some(to) = meta.promoted_to.clone() {
@@ -4514,22 +4641,66 @@ impl Host {
     }
 
     pub fn room_delete(&self, id: String) -> Result<(), String> {
+        {
+            let _lifecycle = self.room_lifecycle.lock().unwrap();
+            self.ensure_no_sub_threads_locked(&id)?;
+        }
         self.computer.revoke(Some(&id),None);
         self.invalidate_room_runner(&id)?;
         self.runner_service.lock().unwrap().remove(&id)?;
         let _lifecycle = self.room_lifecycle.lock().unwrap();
-        let handle = self.handle(&id).ok();
-        let execution = self.assistant_tasks.execution(&id).map_err(|e| e.to_string())?;
+        self.ensure_no_sub_threads_locked(&id)?;
+        let (result, execution) = self.room_delete_body_locked(&id)?;
+        drop(_lifecycle);
+        self.emit(HostEvent::ThreadCatalogChanged {});
+        if let Some(entry) = execution {
+            self.emit(HostEvent::AssistantTasksChanged {
+                workspace_id: entry.workspace_id,
+                revision: self.assistant_tasks.snapshot_revision(),
+            });
+        }
+        result
+    }
+
+    fn ensure_no_sub_threads_locked(&self, id: &str) -> Result<(), String> {
+        let metas = self.store.chat_metas_held()?;
+        let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+        let preview = crate::sub_threads::plan_family_delete(id, &metas, &deleted);
+        if preview.count > 0 {
+            return Err(format!(
+                "Confirm deletion of {} sub-thread{} before deleting this thread.",
+                preview.count,
+                if preview.count == 1 { "" } else { "s" }
+            ));
+        }
+        Ok(())
+    }
+
+    fn preflight_room_delete_locked(&self, id: &str) -> Result<(), String> {
+        let handle = self.handle(id).ok();
+        let execution = self.assistant_tasks.execution(id).map_err(|e| e.to_string())?;
+        if execution.is_some() && handle.as_ref().is_some_and(|h| h.busy()) {
+            return Err("Stop this task and wait for its worker cleanup before deleting its chat.".into());
+        }
+        Ok(())
+    }
+
+    fn room_delete_body_locked(
+        &self,
+        id: &str,
+    ) -> Result<(Result<(), String>, Option<crate::assistant_tasks::ExecutionEntry>), String> {
+        let handle = self.handle(id).ok();
+        let execution = self.assistant_tasks.execution(id).map_err(|e| e.to_string())?;
         if execution.is_some() {
             if handle.as_ref().is_some_and(|h|h.busy()) { return Err("Stop this task and wait for its worker cleanup before deleting its chat.".into()); }
-            self.assistant_tasks.tombstone_execution(&id).map_err(|e|e.to_string())?;
+            self.assistant_tasks.tombstone_execution(id).map_err(|e|e.to_string())?;
         }
         // Only once deletion can no longer be refused.
-        self.command_wake.forget_room(&id);
-        self.forget_snapshots(&id);
+        self.command_wake.forget_room(id);
+        self.forget_snapshots(id);
         if let Some(handle) = &handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
-        self.rooms.lock().unwrap().remove(&id);
-        if let Ok(name) = export::safe_file_name(&id) {
+        self.rooms.lock().unwrap().remove(id);
+        if let Ok(name) = export::safe_file_name(id) {
             let _ = std::fs::remove_dir_all(thread_temp_root().join(name));
         }
         for copy in crate::bot_copies::load_copies(&self.paths.data) {
@@ -4544,23 +4715,18 @@ impl Host {
             }
         }
         let result = match handle {
-            Some(handle) => delete_checkpoint(&handle, &self.store, &id),
-            None => self.store.delete_room(&id),
+            Some(handle) => delete_checkpoint(&handle, &self.store, id),
+            None => self.store.delete_room(id),
         };
-        let result = combine_result(result, crate::journal::remove(&self.paths.data.join("attachments"), &id));
-        drop(_lifecycle);
-        self.emit(HostEvent::ThreadCatalogChanged {});
-        // Publish after the durable tombstone, including when later cleanup
-        // fails. Every client must evict this worker, not just the deleting UI.
-        // Assistant-initiated deletion may hold the personal authority lock;
-        // no task results changed, so do not reconcile personal records here.
-        if let Some(entry) = execution {
-            self.emit(HostEvent::AssistantTasksChanged {
-                workspace_id: entry.workspace_id,
-                revision: self.assistant_tasks.snapshot_revision(),
-            });
-        }
-        result
+        let result = combine_result(result, crate::journal::remove(&self.paths.data.join("attachments"), id));
+        Ok((result, execution))
+    }
+
+    /// Fail closed if `id` currently has direct sub-threads (used by single/bulk delete paths
+    /// that do not supply a family confirmation token).
+    pub(crate) fn ensure_no_sub_threads(&self, id: &str) -> Result<(), String> {
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        self.ensure_no_sub_threads_locked(id)
     }
 
     /// Explicit deletion waits for a task's exact worker attempt before removing its saved room.
@@ -4570,6 +4736,7 @@ impl Host {
 
     /// Family-safe permanent deletion: when `id` has direct sub-threads, a fresh
     /// matching `confirmation_token` from `room_delete_preview` is required.
+    /// Re-verifies the token and deletes every family member under one `room_lifecycle` lock.
     pub async fn room_delete_owned_confirmed(
         self: &Arc<Self>,
         id: String,
@@ -4601,10 +4768,78 @@ impl Host {
                 Vec::new()
             }
         };
-        for child_id in member_ids {
-            self.room_delete_owned_checked(child_id, &|| Ok(None)).await?;
+        let mut all_ids = member_ids;
+        all_ids.push(id.clone());
+        // Cancel any owning tasks before acquiring `room_lifecycle` for atomic removal.
+        for rid in &all_ids {
+            if let Some(entry) = self.assistant_tasks.execution(rid).map_err(|e| e.to_string())? {
+                let task = self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?.ok_or("Owning task not found")?;
+                if !matches!(task.status, crate::assistant_tasks::TaskStatus::Done | crate::assistant_tasks::TaskStatus::Cancelled) {
+                    self.assistant_task_action(crate::assistant_service::AssistantActionInput { task_id: task.id.clone(), revision: task.revision, owner: task.owner.clone(), action: "cancel".into(), text: None, destination: None, new_worker_profiles: vec![], checks: None, mode: None, spend_limit_micros: None }).await?;
+                }
+                self.assistant_changed(&entry.workspace_id);
+            }
         }
-        self.room_delete_owned_checked(id, &|| Ok(None)).await
+        // Revoke runners before taking `room_lifecycle` to preserve lock ordering.
+        for rid in &all_ids {
+            self.computer.revoke(Some(rid), None);
+            self.invalidate_room_runner(rid)?;
+            self.runner_service.lock().unwrap().remove(rid)?;
+        }
+        let mut executions = Vec::new();
+        let mut first_err: Option<String> = None;
+        {
+            let _lifecycle = self.room_lifecycle.lock().unwrap();
+            let metas = self.store.chat_metas_held()?;
+            let deleted: std::collections::BTreeSet<String> = self.store.deleted_threads()?.into_iter().collect();
+            let preview = crate::sub_threads::plan_family_delete(&id, &metas, &deleted);
+            if preview.count > 0 {
+                match confirmation_token.as_deref() {
+                    Some(tok) if tok == preview.token => {}
+                    _ => {
+                        return Err(
+                            "The sub-threads under this thread changed. Please review and confirm deletion again."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            let mut delete_order = preview.member_ids;
+            delete_order.push(id.clone());
+            // Preflight every family member before mutating any room so a busy
+            // room can never leave a partially deleted family.
+            for rid in &delete_order {
+                self.preflight_room_delete_locked(rid)?;
+            }
+            for rid in &delete_order {
+                match self.room_delete_body_locked(rid) {
+                    Ok((res, exec)) => {
+                        if let Err(e) = res {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        if let Some(entry) = exec {
+                            executions.push(entry);
+                        }
+                    }
+                    Err(e) => {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        self.emit(HostEvent::ThreadCatalogChanged {});
+        for entry in executions {
+            self.emit(HostEvent::AssistantTasksChanged {
+                workspace_id: entry.workspace_id,
+                revision: self.assistant_tasks.snapshot_revision(),
+            });
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
     pub(crate) async fn room_delete_owned_checked(self:&Arc<Self>,id:String,check:&(dyn Fn()->Result<Option<std::sync::MutexGuard<'static,()>>,String> + Send + Sync))->Result<(),String> {
         drop(check()?);
@@ -6129,6 +6364,53 @@ fn bot_model(bot: &ParticipantConfig) -> Option<String> {
         apex_core::Backend::Agent { model, .. } => model.clone(),
         apex_core::Backend::OpenAiCompatible { model, .. } => Some(model.clone()),
         apex_core::Backend::Cli { .. } | apex_core::Backend::Scripted { .. } => None,
+    }
+}
+
+/// Host-backed read-only reader for linked sub-thread lookups during an agent turn.
+struct HostLinkedThreadReader {
+    host: std::sync::Weak<Host>,
+    source_id: String,
+}
+
+impl std::fmt::Debug for HostLinkedThreadReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostLinkedThreadReader")
+            .field("source_id", &self.source_id)
+            .finish()
+    }
+}
+
+impl apex_adapters::LinkedThreadReader for HostLinkedThreadReader {
+    fn manifest_instructions(&self) -> Option<String> {
+        let host = self.host.upgrade()?;
+        let source_saved = host.store.room(&self.source_id).ok()??;
+        let metas = host.store.chat_metas_held().ok()?;
+        let deleted: std::collections::BTreeSet<String> =
+            host.store.deleted_threads().ok()?.into_iter().collect();
+        let entries: Vec<_> = crate::sub_threads::authorized_manifest(&self.source_id, &metas, &deleted)
+            .into_iter()
+            .filter(|entry| {
+                host.store
+                    .room(&entry.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|target_saved| {
+                        host.linked_rooms_compatible(&self.source_id, &source_saved, &entry.id, &target_saved)
+                    })
+            })
+            .collect();
+        crate::sub_threads::format_manifest_instructions(&entries)
+    }
+
+    fn query(&self, target_id: &str, question: &str) -> Result<String, String> {
+        let host = self.host.upgrade().ok_or("Host is no longer available.")?;
+        let result = host.linked_thread_query(
+            self.source_id.clone(),
+            target_id.to_owned(),
+            question.to_owned(),
+        )?;
+        Ok(crate::sub_threads::format_query_result_for_tool(&result))
     }
 }
 
@@ -10851,6 +11133,7 @@ done
             deck: None,
             data_dir: None,
             observed_addrs: Vec::new(),
+            linked_threads: None,
         };
         let bot = apex_adapters::participant_for_room(apex_core::RoomKind::Work, config.clone(), &context);
         let answer = runtime.block_on(async { bot.respond_with_progress(turn(), &|_| {}).await }).expect("the promoted bot answers");
@@ -11335,5 +11618,257 @@ mod assistant_permission_delivery_tests {
         host.change_assistant("a",|a|{a.permissions.set(Capability::CommandRun,Scope::AllProjects,GrantMode::Ask,false)}).unwrap();
         assert!(host.personal_room_approve("a","pt-1",&operation).is_err(),"revoked authority cannot execute");
         drop(host);let _=std::fs::remove_dir_all(root);
+    }
+
+    fn sub_thread_test_host(name: &str) -> (Arc<Host>, tokio::runtime::Runtime, PathBuf) {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let data = std::env::temp_dir().join(format!("apex-{name}-{}-{}", std::process::id(), now_millis()));
+        let _ = std::fs::remove_dir_all(&data);
+        let host = Host::new(HostPaths { data: data.clone(), downloads: None }, runtime.handle().clone());
+        (host, runtime, data)
+    }
+
+    #[test]
+    fn sub_thread_create_clamps_access_prevents_depth_two_and_is_atomic_on_failed_writes() {
+        let (host, runtime, data) = sub_thread_test_host("sub-thread-create-atomic");
+        let project = data.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_string_lossy().into_owned();
+        let mut full_bot: ParticipantConfig = serde_json::from_value(serde_json::json!({
+            "id": "bot-a",
+            "display_name": "Bot A",
+            "backend": { "kind": "scripted", "reply": "ok" }
+        })).unwrap();
+        full_bot.access = Access::Full;
+        host.room_create("parent".into(), vec![full_bot], RoomOptions::default(), Some(cwd.clone())).unwrap();
+
+        // 1. Metadata save failure during creation leaves zero room, zero meta, zero tombstone.
+        host.store.fail_next_meta_save();
+        assert!(host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into())).is_err());
+        assert!(host.store.room("child-1").unwrap().is_none());
+        assert!(host.store.chat_meta("child-1").unwrap().is_none());
+        assert!(!host.store.deleted_threads().unwrap().iter().any(|id| id == "child-1"));
+
+        // 2. Room file save failure during creation rolls back chat-meta-v1.json cleanly.
+        host.store.fail_next_room_save();
+        assert!(host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into())).is_err());
+        assert!(host.store.room("child-1").unwrap().is_none());
+        assert!(host.store.chat_meta("child-1").unwrap().is_none());
+
+        // 3. Successful creation clamps participant access to Read (never copies parent's Full).
+        let snap = host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into())).unwrap();
+        assert!(snap.transcript.is_empty());
+        assert_eq!(snap.participants.len(), 1);
+        assert_eq!(snap.participants[0].access, Access::Read);
+        let meta = host.store.chat_meta("child-1").unwrap().unwrap();
+        assert_eq!(meta.parent_id.as_deref(), Some("parent"));
+        assert_eq!(meta.title, "Auth");
+
+        // 4. Identical retry is idempotent; conflicting request fails closed; depth-2 fails closed.
+        let retry = host.sub_thread_create("parent".into(), "child-1".into(), Some("Auth".into())).unwrap();
+        assert_eq!(retry.participants[0].access, Access::Read);
+        assert!(host.sub_thread_create("parent".into(), "child-1".into(), Some("Different".into())).is_err());
+        assert!(host.sub_thread_create("child-1".into(), "grandchild".into(), None).is_err());
+
+        // 5. Concurrent identical creation serializes cleanly with zero orphans.
+        let h1 = Arc::clone(&host);
+        let h2 = Arc::clone(&host);
+        let t1 = std::thread::spawn(move || h1.sub_thread_create("parent".into(), "child-race".into(), Some("Race".into())));
+        let t2 = std::thread::spawn(move || h2.sub_thread_create("parent".into(), "child-race".into(), Some("Race".into())));
+        assert!(t1.join().unwrap().is_ok());
+        assert!(t2.join().unwrap().is_ok());
+        assert_eq!(host.store.chat_meta("child-race").unwrap().unwrap().parent_id.as_deref(), Some("parent"));
+
+        host.shutdown();
+        drop(host);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn sub_thread_lifecycle_cascades_are_atomic_and_respect_child_checkout_locks() {
+        let (host, runtime, data) = sub_thread_test_host("sub-thread-lifecycle-atomic");
+        let bot: ParticipantConfig = serde_json::from_value(serde_json::json!({
+            "id": "bot-a",
+            "display_name": "Bot A",
+            "backend": { "kind": "scripted", "reply": "ok" }
+        })).unwrap();
+        host.room_open_with_kind("p".into(), apex_core::RoomKind::Chat, vec![bot], RoomOptions::default(), None, false, true, None).unwrap();
+        host.sub_thread_create("p".into(), "a".into(), Some("Active A".into())).unwrap();
+        host.sub_thread_create("p".into(), "b".into(), Some("Archived B".into())).unwrap();
+        host.sub_thread_create("p".into(), "c".into(), Some("Trashed C".into())).unwrap();
+
+        host.chat_update_meta("b".into(), None, Some(true), None).unwrap();
+        host.room_set_trashed("c".into(), true).unwrap();
+
+        // Linked chat rooms cannot be promoted in v1.
+        assert!(host.chat_promote("p".into(), "work-p".into(), data.to_string_lossy().into_owned(), None, None, None).is_err());
+        assert!(host.chat_promote("a".into(), "work-a".into(), data.to_string_lossy().into_owned(), None, None, None).is_err());
+
+        // Failed archive write leaves NEITHER parent NOR child mutated.
+        host.store.fail_next_meta_save();
+        assert!(host.chat_update_meta("p".into(), None, Some(true), None).is_err());
+        assert!(host.store.chat_meta("p").unwrap().is_none_or(|m| !m.archived));
+        assert!(!host.store.chat_meta("a").unwrap().unwrap().archived);
+
+        // Archive and unarchive parent: only A follows.
+        host.chat_update_meta("p".into(), None, Some(true), None).unwrap();
+        assert!(host.store.chat_meta("a").unwrap().unwrap().archived);
+        host.chat_update_meta("p".into(), None, Some(false), None).unwrap();
+        assert!(!host.store.chat_meta("a").unwrap().unwrap().archived);
+        assert!(host.store.chat_meta("b").unwrap().unwrap().archived);
+        assert!(host.store.chat_meta("c").unwrap().unwrap().trashed_at.is_some());
+
+        // Holding child A's checkout_action write lock blocks parent trash cleanly.
+        let handle_a = host.handle("a").unwrap();
+        let guard = handle_a.checkout_action.try_write().unwrap();
+        assert!(host.room_set_trashed("p".into(), true).is_err());
+        assert!(host.store.chat_meta("p").unwrap().unwrap().trashed_at.is_none());
+        assert!(host.store.chat_meta("a").unwrap().unwrap().trashed_at.is_none());
+        drop(guard);
+
+        // Failed trash write leaves NEITHER parent NOR children trashed.
+        host.store.fail_next_meta_save();
+        assert!(host.room_set_trashed("p".into(), true).is_err());
+        assert!(host.store.chat_meta("p").unwrap().unwrap().trashed_at.is_none());
+        assert!(host.store.chat_meta("a").unwrap().unwrap().trashed_at.is_none());
+        assert!(host.store.chat_meta("b").unwrap().unwrap().trashed_at.is_none());
+
+        // Trash succeeds atomically, then failed restore leaves all trashed.
+        host.room_set_trashed("p".into(), true).unwrap();
+        assert!(host.store.chat_meta("a").unwrap().unwrap().trashed_at.is_some());
+        assert!(host.store.chat_meta("b").unwrap().unwrap().trashed_at.is_some());
+        host.store.fail_next_meta_save();
+        assert!(host.room_set_trashed("p".into(), false).is_err());
+        assert!(host.store.chat_meta("p").unwrap().unwrap().trashed_at.is_some());
+        assert!(host.store.chat_meta("a").unwrap().unwrap().trashed_at.is_some());
+
+        // Restore succeeds: A active, B remains archived, C stays in Trash.
+        host.room_set_trashed("p".into(), false).unwrap();
+        assert!(host.store.chat_meta("a").unwrap().unwrap().trashed_at.is_none());
+        assert!(!host.store.chat_meta("a").unwrap().unwrap().archived);
+        assert!(host.store.chat_meta("b").unwrap().unwrap().trashed_at.is_none());
+        assert!(host.store.chat_meta("b").unwrap().unwrap().archived);
+        assert!(host.store.chat_meta("c").unwrap().unwrap().trashed_at.is_some());
+
+        host.shutdown();
+        drop(host);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[tokio::test]
+    async fn sub_thread_family_delete_requires_fresh_confirmation_and_blocks_direct_delete() {
+        let root = std::env::temp_dir().join(format!("apex-sub-del-{}-{}", std::process::id(), now_millis()));
+        let host = Host::new(HostPaths { data: root.clone(), downloads: None }, tokio::runtime::Handle::current());
+        let bot: ParticipantConfig = serde_json::from_value(serde_json::json!({
+            "id": "bot-a",
+            "display_name": "Bot A",
+            "backend": { "kind": "scripted", "reply": "ok" }
+        })).unwrap();
+        host.room_open_with_kind("p".into(), apex_core::RoomKind::Chat, vec![bot.clone()], RoomOptions::default(), None, false, true, None).unwrap();
+        host.room_open_with_kind("unrelated".into(), apex_core::RoomKind::Chat, vec![bot], RoomOptions::default(), None, false, true, None).unwrap();
+        host.sub_thread_create("p".into(), "c1".into(), Some("Child 1".into())).unwrap();
+        host.sub_thread_create("p".into(), "c2".into(), Some("Child 2".into())).unwrap();
+
+        // Direct room_delete and unconfirmed room_delete_owned both fail closed.
+        assert!(host.room_delete("p".into()).is_err());
+        assert!(host.room_delete_owned("p".into()).await.is_err());
+        assert!(host.store.room("p").unwrap().is_some());
+        assert!(host.store.room("c1").unwrap().is_some());
+
+        // Preview bound to 2 children becomes stale once a 3rd child is created.
+        let stale_preview = host.room_delete_preview("p".into()).unwrap();
+        assert_eq!(stale_preview.count, 2);
+        host.sub_thread_create("p".into(), "c3".into(), Some("Child 3".into())).unwrap();
+        assert!(host.room_delete_owned_confirmed("p".into(), Some(stale_preview.token)).await.is_err());
+        assert!(host.store.room("p").unwrap().is_some());
+        assert!(host.store.room("c3").unwrap().is_some());
+
+        // Fresh preview with 3 children deletes the entire family atomically; unrelated survives.
+        let fresh = host.room_delete_preview("p".into()).unwrap();
+        assert_eq!(fresh.count, 3);
+        host.room_delete_owned_confirmed("p".into(), Some(fresh.token)).await.unwrap();
+        assert!(host.store.room("p").unwrap().is_none());
+        assert!(host.store.room("c1").unwrap().is_none());
+        assert!(host.store.room("c2").unwrap().is_none());
+        assert!(host.store.room("c3").unwrap().is_none());
+        assert!(host.store.room("unrelated").unwrap().is_some());
+
+        host.shutdown();
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sub_thread_conversational_reader_queries_direct_links_and_enforces_boundaries() {
+        let (host, runtime, data) = sub_thread_test_host("sub-thread-reader");
+        let proj1 = data.join("proj1");
+        let proj2 = data.join("proj2");
+        std::fs::create_dir_all(&proj1).unwrap();
+        std::fs::create_dir_all(&proj2).unwrap();
+        let bot: ParticipantConfig = serde_json::from_value(serde_json::json!({
+            "id": "bot-a",
+            "display_name": "Bot A",
+            "backend": { "kind": "scripted", "reply": "ok" }
+        })).unwrap();
+        host.room_create("parent".into(), vec![bot.clone()], RoomOptions::default(), Some(proj1.to_string_lossy().into_owned())).unwrap();
+        host.sub_thread_create("parent".into(), "child-1".into(), Some("Token reuse test".into())).unwrap();
+        host.sub_thread_create("parent".into(), "child-2".into(), Some("Sibling thread".into())).unwrap();
+        host.room_create("other-proj".into(), vec![bot], RoomOptions::default(), Some(proj2.to_string_lossy().into_owned())).unwrap();
+
+        // Save visible evidence message into child-1 without touching parent.
+        let mut child_saved = host.store.room("child-1").unwrap().unwrap();
+        child_saved.snapshot.transcript.push(apex_core::Message {
+            seq: 0,
+            speaker: apex_core::Speaker::Human,
+            text: "We decided to reject reused tokens immediately after rotation.".into(),
+            at: Some(1_700_000_000_000),
+            reply_to_client_message_id: None,
+            origin: None,
+            origin_seq: None,
+            client_message_id: Some("msg-reuse-1".into()),
+            late_reply_from: None,
+            servers: Vec::new(),
+        });
+        host.store.save_room("child-1", &child_saved).unwrap();
+
+        // Verify provenance gates on SubThreadCreate & LinkedThreadQuery.
+        let create_cmd = crate::Command::from_json(serde_json::json!({"cmd":"sub_thread_create","args":{"parentId":"parent","id":"x"}})).unwrap();
+        let query_cmd = crate::Command::from_json(serde_json::json!({"cmd":"linked_thread_query","args":{"sourceId":"parent","targetId":"child-1","question":"reuse"}})).unwrap();
+        assert_eq!(create_cmd.policy(), crate::command::Policy::PROTECTED);
+        assert_eq!(query_cmd.policy(), crate::command::Policy::PROTECTED);
+        assert!(apex_provenance::protected("sub_thread_create"));
+        assert!(apex_provenance::protected("linked_thread_query"));
+
+        // Exercise the REAL HostLinkedThreadReader wired onto parent's BuildContext.
+        let parent_reader = host.handle("parent").unwrap().context.linked_threads.clone().expect("parent reader wired");
+        let manifest = parent_reader.manifest_instructions().expect("parent sees direct children");
+        assert!(manifest.contains("child-1"));
+        assert!(manifest.contains("Token reuse test"));
+        assert!(!manifest.contains("other-proj"));
+        assert!(!manifest.contains("reject reused tokens"), "manifest must never leak transcript text");
+
+        let tool_out = parent_reader.query("child-1", "What did we decide about reuse after rotation?").unwrap();
+        assert!(tool_out.contains("<linked-thread-evidence>"));
+        assert!(tool_out.contains("reject reused tokens immediately after rotation"));
+        assert!(tool_out.contains("↳ [Token reuse test](apex-thread://child-1#msg-reuse-1)"));
+        // Target transcript was not mutated by the read-only lookup.
+        assert_eq!(host.store.room("child-1").unwrap().unwrap().snapshot.transcript.len(), 1);
+
+        // Child cannot read sibling via its reader.
+        let child_reader = host.handle("child-1").unwrap().context.linked_threads.clone().expect("child reader wired");
+        let sibling_out = child_reader.query("child-2", "anything").unwrap();
+        assert!(sibling_out.contains("Source unavailable."));
+
+        // Trashing child-1 immediately revokes read access.
+        host.room_set_trashed("child-1".into(), true).unwrap();
+        let revoked_out = parent_reader.query("child-1", "reuse after rotation").unwrap();
+        assert!(revoked_out.contains("Source unavailable."));
+
+        host.shutdown();
+        drop(host);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
     }
 }

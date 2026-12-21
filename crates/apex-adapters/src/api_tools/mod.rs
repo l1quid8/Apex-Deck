@@ -43,8 +43,7 @@ const MCP_DEFAULT: Duration = Duration::from_secs(120);
 
 /// Read-only hook supplied by the host for turn-scoped linked sub-thread lookups.
 /// Defaults to `None` on callers without an authorized linked-thread manifest.
-#[allow(dead_code)]
-pub trait LinkedThreadReader: Send + Sync {
+pub trait LinkedThreadReader: Send + Sync + std::fmt::Debug {
     /// Delimited, untrusted metadata-only manifest instructions for the current room.
     fn manifest_instructions(&self) -> Option<String>;
     /// Execute one bounded, read-only query against a directly linked thread.
@@ -64,6 +63,9 @@ pub(crate) struct ToolBox {
     /// The host-issued computer server and nothing else: no files, commands,
     /// web fetches or personal MCP servers.
     pub computer_only: bool,
+    /// Talk-only chat room mode: exposes only `query_linked_thread` when
+    /// authorized direct links exist, and zero file/shell/web/MCP tools.
+    pub linked_threads_only: bool,
     /// Deck's command line, for a text bot built with tools. Each command
     /// decides from the turn's live access whether it gets the socket.
     pub deck: Option<crate::DeckEnv>,
@@ -102,9 +104,10 @@ impl ToolBox {
             processes: Registry::new(context.process_registry.clone()),
             mcp: mcp_client::Pool::default(),
             computer_only: false,
+            linked_threads_only: false,
             deck: None,
             bot_name: String::new(),
-            linked_threads: None,
+            linked_threads: context.linked_threads.clone(),
         }
     }
 }
@@ -215,7 +218,7 @@ impl<'a> Turn<'a> {
         // Plan mode can resume the saved access after approval. A scoped Read
         // turn has no such transition and must also use Read for its children.
         let own = if !plan && access == Access::Read { Access::Read } else { own };
-        let servers = if review || tools.computer_only || approver.print_scope().is_some() {
+        let servers = if review || tools.computer_only || tools.linked_threads_only || approver.print_scope().is_some() {
             Vec::new()
         } else {
             tools.mcp.servers(tools.env.cwd.as_deref(), Some(own))
@@ -233,7 +236,7 @@ impl<'a> Turn<'a> {
     /// computer-only turn. Checked per command, since leaving Plan mode
     /// raises the access mid-turn.
     pub fn deck_cli(&self) -> Option<&crate::DeckEnv> {
-        self.tools.deck.as_ref().filter(|_| self.access == Access::Full && !self.plan && !self.tools.computer_only
+        self.tools.deck.as_ref().filter(|_| self.access == Access::Full && !self.plan && !self.tools.computer_only && !self.tools.linked_threads_only
             && !self.approver.read_only_review() && self.approver.print_scope().is_none())
     }
 
@@ -274,6 +277,13 @@ impl<'a> Turn<'a> {
         !self.plan && matches!(self.access, Access::Ask | Access::Edits | Access::Full)
     }
 
+    fn linked_manifest(&self) -> Option<String> {
+        if self.tools.computer_only || self.approver.read_only_review() || self.approver.print_scope().is_some() {
+            return None;
+        }
+        self.tools.linked_threads.as_ref().and_then(|r| r.manifest_instructions())
+    }
+
     /// What to add to the bot's instructions, so it knows what it has.
     pub fn instructions(&self) -> String {
         if let Some(scope) = self.approver.print_scope().filter(|s| !s.is_full()) {
@@ -281,6 +291,12 @@ impl<'a> Turn<'a> {
         }
         if self.tools.computer_only {
             return "\nYour only tools are mcp_list_tools and mcp_call on the apex-computer server. Never say you did or saw something unless a tool result in this reply shows it.\n".into();
+        }
+        if self.tools.linked_threads_only {
+            return match self.linked_manifest() {
+                Some(manifest) => format!("\n{manifest}\n"),
+                None => String::new(),
+            };
         }
         let folder = self.roots.workspace.as_ref().map(|w| format!(" ({})", w.display())).unwrap_or_default();
         let mut out = format!(
@@ -311,7 +327,7 @@ impl<'a> Turn<'a> {
         if self.tools.code_mode_policy.enabled() {
             out.push_str("For a multi-file task, deck_code_mode can batch file calls and filter intermediate results before they enter your context. Write one short plan: a single forEach call covers any number of files. It runs up to four independent reads at a time, with ordered writes, per-child permissions and batch-only retention. Metrics are bytes, not tokens.\n");
         }
-        if let Some(manifest) = self.tools.linked_threads.as_ref().and_then(|r| r.manifest_instructions()) {
+        if let Some(manifest) = self.linked_manifest() {
             out.push('\n');
             out.push_str(&manifest);
             out.push('\n');
@@ -321,6 +337,26 @@ impl<'a> Turn<'a> {
 
     /// The tools offered now, as the API's `tools` list.
     pub fn definitions(&self) -> Vec<Value> {
+        let linked_tool = || {
+            tool(
+                "query_linked_thread",
+                "Read-only lookup in a directly linked parent or sub-thread from the authorized manifest. Only call when the user explicitly asks to check that linked thread. Never sends messages or wakes agents.",
+                object(
+                    json!({
+                        "target_id": { "type": "string", "description": "Exact target room id from <linked-threads-manifest>." },
+                        "question": { "type": "string", "description": "Specific question to search for (max 1000 chars)." }
+                    }),
+                    &["target_id", "question"],
+                ),
+            )
+        };
+        if self.tools.linked_threads_only {
+            return if self.linked_manifest().is_some() {
+                vec![linked_tool()]
+            } else {
+                Vec::new()
+            };
+        }
         let mut definitions = self.all_definitions();
         if let Some(scope) = self.approver.print_scope() {
             if !scope.is_full() { return print::definitions(scope, definitions); }
@@ -332,18 +368,8 @@ impl<'a> Turn<'a> {
         if self.tools.computer_only {
             definitions.retain(|t| matches!(t["function"]["name"].as_str(), Some("mcp_list_tools" | "mcp_call")));
         }
-        if self.tools.linked_threads.as_ref().and_then(|r| r.manifest_instructions()).is_some() {
-            definitions.push(tool(
-                "query_linked_thread",
-                "Read-only lookup in a directly linked parent or sub-thread from the authorized manifest. Only call when the user explicitly asks to check that linked thread. Never sends messages or wakes agents.",
-                object(
-                    json!({
-                        "target_id": { "type": "string", "description": "Exact target room id from <linked-threads-manifest>." },
-                        "question": { "type": "string", "description": "Specific question to search for (max 1000 chars)." }
-                    }),
-                    &["target_id", "question"],
-                ),
-            ));
+        if self.linked_manifest().is_some() {
+            definitions.push(linked_tool());
         }
         definitions
     }
@@ -594,12 +620,18 @@ impl<'a> Turn<'a> {
         if self.tools.computer_only && !matches!(call.name.as_str(), "mcp_list_tools" | "mcp_call") {
             return (self.step(call, StepKind::Tool, "Refused tool", ""), Err("Only the computer tools are available in this conversation.".into()));
         }
+        if self.tools.linked_threads_only && call.name != "query_linked_thread" {
+            return (self.step(call, StepKind::Tool, "Refused tool", ""), Err("Only read-only linked-thread lookup is available in this talk-only chat.".into()));
+        }
         let s = |key: &str| args[key].as_str().unwrap_or("").to_string();
         match call.name.as_str() {
             "query_linked_thread" => {
                 let target_id = s("target_id");
                 let question = s("question");
                 let step = self.step(call, StepKind::Tool, "Check linked thread", &target_id);
+                if self.approver.read_only_review() || self.approver.print_scope().is_some() {
+                    return (step, Err("Linked-thread lookup is unavailable for this turn.".into()));
+                }
                 let Some(reader) = self.tools.linked_threads.clone() else {
                     return (step, Err("Linked-thread lookup is unavailable for this conversation.".into()));
                 };
@@ -1769,6 +1801,71 @@ done
         let second = recorded.iter().find(|s| s.detail == "git status").unwrap();
         assert_eq!(second.label, "Checking git status");
         assert_eq!(activities.lock().unwrap().as_slice(), ["Checking project files", "Checking git status"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn query_linked_thread_dispatches_bounded_calls_and_enforces_linked_threads_only_isolation() {
+        #[derive(Debug)]
+        struct MockReader {
+            manifest: Option<String>,
+        }
+        impl LinkedThreadReader for MockReader {
+            fn manifest_instructions(&self) -> Option<String> {
+                self.manifest.clone()
+            }
+            fn query(&self, target_id: &str, question: &str) -> Result<String, String> {
+                Ok(format!(
+                    "<linked-thread-evidence>\n[m1] User: {question}\n</linked-thread-evidence>\n↳ [Token reuse test](apex-thread://{target_id}#m1) · 1 message referenced"
+                ))
+            }
+        }
+
+        let dir = scratch("linked-only");
+        let quiet = |_: Progress<'_>| {};
+
+        // 1. Standalone talk-only chat (no links) exposes zero tools and empty instructions.
+        let empty_ctx = crate::BuildContext {
+            linked_threads: Some(std::sync::Arc::new(MockReader { manifest: None })),
+            ..Default::default()
+        };
+        let mut empty_box = ToolBox::new(&empty_ctx);
+        empty_box.linked_threads_only = true;
+        let empty_turn = Turn::new(&empty_box, Access::Read, false, Access::Read, &NoApprover, &quiet);
+        assert!(empty_turn.definitions().is_empty());
+        assert!(empty_turn.instructions().is_empty());
+
+        // 2. Linked talk-only chat exposes ONLY query_linked_thread and refuses file/shell tools.
+        let linked_ctx = crate::BuildContext {
+            cwd: Some(dir.clone()),
+            linked_threads: Some(std::sync::Arc::new(MockReader {
+                manifest: Some("<linked-threads-manifest>\n- [child] id=\"child-1\" title=\"Token reuse test\"\n</linked-threads-manifest>".into()),
+            })),
+            ..Default::default()
+        };
+        let mut chat_box = ToolBox::new(&linked_ctx);
+        chat_box.linked_threads_only = true;
+        let mut turn = Turn::new(&chat_box, Access::Read, false, Access::Read, &NoApprover, &quiet);
+        let defs = turn.definitions();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["function"]["name"], "query_linked_thread");
+        assert!(turn.instructions().contains("<linked-threads-manifest>"));
+        assert!(!turn.instructions().contains("edit files"));
+
+        let blocked = turn.run(&call("read_file", json!({"path": "secret.txt"}))).await.text;
+        assert!(blocked.contains("Only read-only linked-thread lookup"));
+
+        let long_q = "x".repeat(1_001);
+        let too_long = turn.run(&call("query_linked_thread", json!({"target_id": "child-1", "question": long_q}))).await.text;
+        assert!(too_long.contains("1,000-character limit"));
+
+        let first = turn.run(&call("query_linked_thread", json!({"target_id": "child-1", "question": "token reuse"}))).await.text;
+        assert!(first.contains("apex-thread://child-1#m1"));
+        let second = turn.run(&call("query_linked_thread", json!({"target_id": "child-1", "question": "rotation"}))).await.text;
+        assert!(second.contains("apex-thread://child-1#m1"));
+        let third = turn.run(&call("query_linked_thread", json!({"target_id": "child-1", "question": "third call"}))).await.text;
+        assert!(third.contains("limit of 2 linked-thread lookups"));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

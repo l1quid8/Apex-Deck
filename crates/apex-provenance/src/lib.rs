@@ -818,6 +818,8 @@ pub fn protected(name: &str) -> bool {
             | "room_set_trashed"
             | "room_import"
             | "room_fork"
+            | "sub_thread_create"
+            | "linked_thread_query"
             | "chat_promote"
             | "room_update_participant"
             | "room_add_participant"

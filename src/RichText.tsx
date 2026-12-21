@@ -1,6 +1,7 @@
 import { parseServerRequests } from "./serverRequests";
 import { memo, useEffect, useState, type ReactNode } from "react";
 import { copyText } from "./copyText";
+import { isThreadCitationUrl } from "./subThreads.ts";
 
 interface Props {
   text: string;
@@ -13,6 +14,7 @@ interface Props {
 const LINK = /\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()\]`]+[^\s<>()\]`.,;:!?'"*_~])/g;
 
 const isWeb = (target: string) => /^https?:\/\//.test(target);
+const isInternalThread = (target: string) => isThreadCitationUrl(target);
 
 /** The name of the file browser on this computer. */
 const FILE_BROWSER = /Mac/i.test(navigator.platform) ? "Finder" : /Win/i.test(navigator.platform) ? "File Explorer" : "file manager";
@@ -78,8 +80,9 @@ export const RichText = memo(function RichText({ text, onOpen }: Props) {
         onClick={(e) => {
           e.preventDefault();
           // A click shows a file or folder in the file browser; opening it
-          // in its own app is on the right-click menu.
-          onOpen(target, !isWeb(target));
+          // in its own app is on the right-click menu. Web and internal
+          // thread citation links open directly.
+          onOpen(target, !isWeb(target) && !isInternalThread(target));
         }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -104,16 +107,16 @@ export const RichText = memo(function RichText({ text, onOpen }: Props) {
       {parts}
       {menu && (
         <span className="link-menu" role="menu" style={{ left: menu.x, top: menu.y }}>
-          <button role="menuitem" onClick={() => onOpen(menu.target)}>
-            Open
+          <button role="menuitem" onClick={() => onOpen(menu.target, false)}>
+            {isInternalThread(menu.target) ? "Open thread" : "Open"}
           </button>
-          {!isWeb(menu.target) && (
+          {!isWeb(menu.target) && !isInternalThread(menu.target) && (
             <button role="menuitem" onClick={() => onOpen(menu.target, true)}>
               Show in {FILE_BROWSER}
             </button>
           )}
           <button role="menuitem" onClick={() => copy(menu.target)}>
-            {isWeb(menu.target) ? "Copy link" : "Copy path"}
+            {isWeb(menu.target) || isInternalThread(menu.target) ? "Copy link" : "Copy path"}
           </button>
         </span>
       )}

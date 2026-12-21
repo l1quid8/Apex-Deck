@@ -175,3 +175,70 @@ export function writeSubThreadFolds(folds: ReadonlySet<string>, storageKey = "ap
     // Ignore storage quota/privacy failures.
   }
 }
+
+export interface ParsedThreadCitationLink {
+  roomId: string;
+  messageRef: string | null;
+}
+
+/** True when `target` is an internal linked-thread citation URI (`apex-thread://...`). */
+export function isThreadCitationUrl(target: string): boolean {
+  return /^apex-thread:\/\//i.test(target.trim());
+}
+
+/**
+ * Parse a validated internal thread citation URI (`apex-thread://<roomId>` or
+ * `apex-thread://<roomId>#<messageRef>`). Rejects empty, path-like, or malformed IDs.
+ */
+export function parseThreadCitationLink(target: string): ParsedThreadCitationLink | null {
+  const trimmed = target.trim();
+  if (!isThreadCitationUrl(trimmed)) return null;
+  const rest = trimmed.slice("apex-thread://".length);
+  const hash = rest.indexOf("#");
+  const rawRoom = (hash >= 0 ? rest.slice(0, hash) : rest).trim();
+  const rawRef = hash >= 0 ? rest.slice(hash + 1).trim() : "";
+  let roomId: string;
+  try {
+    roomId = decodeURIComponent(rawRoom);
+  } catch {
+    return null;
+  }
+  if (!roomId || roomId.length > 160 || /[/\\\0]|\.\./.test(roomId)) return null;
+  let messageRef: string | null = null;
+  if (rawRef) {
+    try {
+      const decoded = decodeURIComponent(rawRef).trim();
+      if (decoded && decoded.length <= 200) messageRef = decoded;
+    } catch {
+      return null;
+    }
+  }
+  return { roomId, messageRef };
+}
+
+/**
+ * True when `targetRoomId` is a live, directly linked parent or child of
+ * `sourceRoomId` on the same host (`sourceHostId`). Prevents cross-host,
+ * sibling, trashed, or forged citation jumps.
+ */
+export function canNavigateThreadCitation<T extends SubThreadLinkable & { trashedAt?: number | null }>(
+  sourceHostId: string,
+  sourceRoomId: string,
+  targetRoomId: string,
+  rows: readonly T[],
+): boolean {
+  if (!sourceRoomId || !targetRoomId || sourceRoomId === targetRoomId) return false;
+  const host = sourceHostId || "local";
+  let source: T | undefined;
+  let target: T | undefined;
+  for (const row of rows) {
+    if ((row.hostId || "local") !== host) continue;
+    if (row.id === sourceRoomId) source = row;
+    else if (row.id === targetRoomId) target = row;
+  }
+  if (!source || !target) return false;
+  if (source.trashedAt || target.trashedAt) return false;
+  const sourceParent = cleanParentId(source.id, source.parentId);
+  const targetParent = cleanParentId(target.id, target.parentId);
+  return (sourceParent === target.id && !targetParent) || (targetParent === source.id && !sourceParent);
+}

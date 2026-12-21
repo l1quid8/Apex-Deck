@@ -688,7 +688,7 @@ impl Host {
             RENAME => { let _authority=self.personal_room_authority(assistant_id,task_id,op)?; self.chat_update_meta(room.thread.clone(),Some(op.argv[1].clone()),None,None)?; Ok(ToolRun{exit_code:0,output:"Thread renamed.".into()}) },
             ARCHIVE => { let _authority=self.personal_room_authority(assistant_id,task_id,op)?; if self.room_is_busy(&room.thread) {return Err("Stop work before archiving this thread.".into())} self.chat_update_meta(room.thread.clone(),None,Some(true),None)?; Ok(ToolRun{exit_code:0,output:"Thread archived; its history is retained.".into()}) },
             TRASH | RESTORE => { let _authority=self.personal_room_authority(assistant_id,task_id,op)?; self.room_set_trashed(room.thread.clone(),op.tool==TRASH)?; Ok(ToolRun{exit_code:0,output:if op.tool==TRASH {"Thread moved to Trash; history is retained."} else {"Thread restored; work remains stopped."}.into()}) },
-            DELETE => { self.room_delete_owned_checked(room.thread.clone(),&||self.personal_room_authority(assistant_id,task_id,op)).await?; Ok(ToolRun{exit_code:0,output:"Thread permanently deleted.".into()}) },
+            DELETE => { self.ensure_no_sub_threads(&room.thread)?; self.room_delete_owned_checked(room.thread.clone(),&||self.personal_room_authority(assistant_id,task_id,op)).await?; Ok(ToolRun{exit_code:0,output:"Thread permanently deleted.".into()}) },
             CREATE => {
                 let _authority=self.personal_room_authority(assistant_id,task_id,op)?;
                 let id=&op.argv[1];
