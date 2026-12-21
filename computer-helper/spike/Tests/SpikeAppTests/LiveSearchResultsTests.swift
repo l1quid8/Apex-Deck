@@ -132,6 +132,39 @@ final class LiveSearchResultsTests: XCTestCase {
     XCTAssertNil(LiveResultList(rows:[1,2],area:99,parent:{$0},read:{_ in [1,2]}))
   }
 
+  func testEditedResultsRejectReflowOrChangedMembershipWithSameURLAndForm() throws {
+    let before = try XCTUnwrap(read())
+    let query = "Morning walk"
+    let caret = NSRange(location:query.utf16.count,length:0)
+    func edited(_ shrink: CGFloat, old: Bool = false) -> LiveSearchForm<Int>? {
+      var nodes = fixture().1
+      nodes[0].focused = true
+      nodes[0].frame?.size.width -= shrink
+      if !old { nodes[0].value = query }
+      return LiveSearchForm(nodes,bounds:viewport,owner:{ f,b in
+        LiveSearchOwner(field:f,button:b,area:99,parent:{ _ in 10 },
+          group:{ _ in "AXLandmarkSearch" },children:{ _ in [f,b] })
+      })
+    }
+    let locked = try XCTUnwrap(edited(14))
+    let proof = try XCTUnwrap(LiveEditedResults(before:before,form:locked,frame:locked.field.frame,query:query,selection:caret))
+    XCTAssertTrue(proof.matches(before,form:locked,query:query,selection:caret))
+    for drift in ["insert","href","reorder","handle","page","revision","button","missing"] {
+      XCTAssertFalse(proof.matches(read(drift),form:locked,query:query,selection:caret),drift)
+    }
+    let shifted = try XCTUnwrap(edited(45))
+    XCTAssertTrue(shifted.follows(before.form,query:query))
+    XCTAssertFalse(proof.matches(before,form:shifted,query:query,selection:caret))
+    XCTAssertNil(LiveEditedResults(before:before,form:shifted,frame:locked.field.frame,query:query,selection:caret))
+    let changed = NSRange(location:0,length:0)
+    XCTAssertFalse(proof.matches(before,form:locked,query:query,selection:changed))
+    XCTAssertFalse(proof.matches(before,form:locked,query:"other",selection:caret))
+    XCTAssertNil(LiveEditedResults(before:before,form:locked,frame:locked.field.frame,query:query,selection:changed))
+    let identical = try XCTUnwrap(edited(14,old:true))
+    XCTAssertNil(LiveEditedResults(before:before,form:identical,frame:identical.field.frame,
+      query:self.query,selection:NSRange(location:self.query.utf16.count,length:0)))
+  }
+
   func testNamedTabLinkBelongsToThisResultsSnapshot() throws {
     let scope = try XCTUnwrap(read())
     let goal = try XCTUnwrap(LiveTabTitle(["title":"River Walk","source":"results","disposition":"new_active"]))

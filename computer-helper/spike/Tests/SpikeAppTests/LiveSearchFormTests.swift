@@ -45,6 +45,38 @@ final class LiveSearchFormTests: XCTestCase {
     XCTAssertNotEqual(original,try XCTUnwrap(read()))
   }
 
+  func testPrivateQueryProjectionRetainsTheRealSelectionTargetAndHidesTheOriginalQuery() throws {
+    let bounds = CGRect(x:0,y:0,width:900,height:600)
+    let field = LiveNode(role:"AXSearchField",label:"private prior query",value:"private prior query",
+      frame:CGRect(x:100,y:100,width:150,height:22),handle:1)
+    let button = LiveNode(role:"AXButton",label:"Search",value:"extra",frame:CGRect(x:270,y:100,width:45,height:22),
+      actions:["AXPress"],handle:2)
+    let form = try XCTUnwrap(LiveSearchForm([field,button],bounds:bounds,owner:{ f,b in
+      LiveSearchOwner(field:f,button:b,area:99,parent:{ _ in 10 },
+        group:{ _ in "AXLandmarkSearch" },children:{ _ in [f,b] })
+    }))
+    let geometry = try LiveGeometry.virtual(windowFrame:bounds,generation:1)
+    let nodes = [button,field]
+    let (obs,entries) = try XCTUnwrap(form.privateProjection(nodes,view:1,scene:4,app:"Browser",geometry:geometry,after:nil))
+    let encoded = String(decoding:try JSONEncoder().encode(obs),as:UTF8.self)
+    XCTAssertFalse(encoded.contains("private prior query"))
+    XCTAssertFalse(encoded.contains("extra"))
+    XCTAssertTrue(obs.windowTitle.isEmpty)
+    XCTAssertEqual(obs.elements.count,2)
+    XCTAssertTrue(obs.elements.allSatisfy{ $0.value == nil && $0.label == "Search" })
+    XCTAssertEqual(entries["e1"]?.handle,2)
+    XCTAssertEqual(entries["e2"]?.handle,1)
+    XCTAssertEqual(entries["e2"]?.exact?.value,Array("private prior query".utf16))
+    XCTAssertNil(form.privateProjection([field],view:1,scene:4,app:"Browser",geometry:geometry,after:nil))
+    XCTAssertNil(form.privateProjection(nodes+[field],view:1,scene:4,app:"Browser",geometry:geometry,after:nil))
+    XCTAssertNil(form.privateProjection(nodes,view:1,scene:4,app:"Browser",geometry:geometry,after:"wrong"))
+    let (next,_) = try XCTUnwrap(form.privateProjection(nodes,view:1,scene:4,app:"Browser",
+      geometry:geometry,after:"private prior query"))
+    XCTAssertEqual(LiveSearchBinding(next)?.field,"e2")
+    XCTAssertEqual(LiveSearchBinding(next)?.button,"e1")
+    XCTAssertEqual(LiveSearchBinding(next)?.query,"private prior query")
+  }
+
   func testExactOriginalControlsAndFocusedQuerySurviveOnlyTheExpectedFieldResize() throws {
     typealias Node = LiveNode<Int>
     let frame = CGRect(x:0,y:0,width:640,height:480)

@@ -247,6 +247,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var searchSource: SearchSource?
   private var nativeSearch: SearchView?
   private var nativeResult: ResultView?
+  private var nativeQuery: QueryView?
   /// UCU's switch for Electron apps and Chromium browsers (Deck, Slack, VS Code, Brave...): their page
   /// is invisible to accessibility until it is on. Shared with UCU so the two never fight over an app.
   private let pages: DriverPageAccess?
@@ -375,6 +376,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     searchSource = nil
     nativeSearch = nil
     nativeResult = nil
+    nativeQuery = nil
     namedWindow = nil
     nativeEdit = nil
     nativeTab = nil
@@ -768,9 +770,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       ? (target.map { ElectronAccess.bundled($0.app) } == true ? "draft_cursor" : "document") : requested
     let source = searchSource
     let priorSearch = nativeSearch
+    let priorQuery = nativeQuery
     searchSource = nil
     nativeSearch = nil
     nativeResult = nil
+    nativeQuery = nil
     nativeTab = nil
     nativeItem = nil
     webView = nil
@@ -783,6 +787,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     if kind != "document" || from == nil || documentMenu?.view != from { documentMenu = nil }
     nativePlayer = nil
     nativeEdit = nil
+    if kind == "result_query" {
+      return try observeQuery(view:view,from:from,previous:priorQuery,exempt:exempt)
+    }
     if kind == "search_submit" {
       return try observeSearch(view:view,from:from,source:source,previous:priorSearch,exempt:exempt)
     }
@@ -835,6 +842,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     searchSource = nil
     nativeSearch = nil
     nativeResult = nil
+    nativeQuery = nil
     nativeTab = nil
     nativeItem = nil
     nativeEdit = nil
@@ -1647,10 +1655,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
 
   func deliver(_ act: LiveAct, view: UInt64, id: String, checkDelivery: (_ sent: Bool) throws -> Void) throws -> Bool? {
+    let resultQuery = nativeQuery
     let resultClick = nativeResult
     let nativeSubmit = nativeSearch
     nativeSearch = nil
     nativeResult = nil
+    nativeQuery = nil
     searchSource = nil
     let edit = lastEdit
     lastEdit = nil
@@ -1679,6 +1689,15 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         CFEqual(binding.field,entry.handle) else { return nil }
       return binding
     }()
+    if let pin = resultQuery {
+      guard pin.checked, pin.refreshed, pin.view == view,
+        case .replace(let ref,let text) = act, ref == pin.ref, !text.isEmpty, text.utf16.count <= 120,
+        LiveText.clean(text).utf16.elementsEqual(text.utf16),
+        let field = webField, field.field == pin.results.form.field.handle, field.responder == pin.focus,
+        let old = pin.results.form.field.exact.value, !text.utf16.elementsEqual(old),
+        pin.matches(try queryTree(t,view:view,refreshed:true,exempt:pin.exempt).pin)
+      else { throw LiveNotDelivered(code:"search_changed") }
+    }
     if case .replace = act, ax.browser(t.app), webField == nil {
       throw LiveNotDelivered(code:"target_changed")
     }
@@ -1694,8 +1713,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         same(focusedElement(t),beforeFocus ? binding.responder : binding.field) else { return nil }
       return fresh
     }
+    var priorQueryConsumed = false
     func verifyField(_ beforeFocus: Bool) throws {
       guard let webField else { return }
+      if let pin = resultQuery {
+        try self.latch.check(id,epoch:pin.epoch)
+        guard pin.stamp.sameStream(as:self.captureFrame), pin.results.form.stillOwned(in:pin.document.area)
+        else { throw LiveNotDelivered(code:"search_changed") }
+        if !priorQueryConsumed {
+          guard beforeFocus || replacementPin != nil,
+            self.queryHolds(pin,in:t,focusedFrame:beforeFocus ? nil : replacementPin?.frame)
+          else { throw LiveNotDelivered(code:"search_changed") }
+          if !beforeFocus { priorQueryConsumed = true }
+        }
+      }
       guard beforeFocus == (replacementPin == nil),
         let fresh = checkedDocument(webField,beforeFocus:beforeFocus),
         webField.holds(fresh,beforeFocus:beforeFocus,pinned:replacementPin?.frame),
@@ -1867,6 +1898,20 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try Self.finalRecipient(permit,id:id,latch:latch,epoch:pointerEpoch,open:guardOpen,
         front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier },
         source:{
+          if let submit = nativeSubmit, let edited = submit.source.original {
+            return self.ax.withDeadline(0.10) {
+              let field = submit.form.field.handle
+              guard let doc = self.pageInfo(t,strictSurface:true).1, doc.matches(submit.source.document),
+                submit.source.stamp.sameStream(as:self.captureFrame), submit.form == edited.form,
+                submit.form.stillOwned(in:doc.area), same(self.focusedElement(t),field),
+                rect(field) == edited.form.field.frame, rect(submit.form.button.handle) == edited.form.button.frame,
+                self.hit(point,is:submit.form.button.handle,pid:t.app.processIdentifier),
+                Self.exactHolds(submit.form.button.exact,Self.liveRead(submit.form.button.handle).exact),
+                let snapshot = LiveFocusedEdit.read(field), snapshot.matches(submit.source.query,edited.selection),
+                same(self.focusedElement(t),field) else { return false }
+              return edited.before.inventory.current()
+            }
+          }
           guard let pin = resultClick else { return true }
           return self.ax.withDeadline(0.10) {
             guard let web, let proof, pin.prefix.holds(read:{
@@ -1891,7 +1936,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             nativeSubmit != nil || nativePlayer != nil || proof?.target != nil {
             // For a positional result, acquire the short-lived routing
             // permit after the slower document and hover checks below.
-            if resultClick == nil {
+            if resultClick == nil && nativeSubmit?.source.original == nil {
               guard let permit = LiveNativePointer.permit(spot,in:t) else { throw LiveNotDelivered(code:"window_covered") }
               pointerPermit = permit
             }
@@ -1910,6 +1955,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         guard mode == .foreground, self.resultHolds(pin,in:t),
           let permit = LiveNativePointer.permit(spot,in:t)
         else { throw LiveNotDelivered(code:"target_changed") }
+        pointerPermit = permit
+      } else if let submit = nativeSubmit, submit.source.original != nil {
+        guard mode == .foreground, self.searchHolds(submit.source,form:submit.form,in:t,exempt:submit.exempt),
+          let permit = LiveNativePointer.permit(spot,in:t) else { throw LiveNotDelivered(code:"search_changed") }
         pointerPermit = permit
       }
       // Hover, a new child, or a changed responder can invalidate the
@@ -2078,7 +2127,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         },
         focus: {
           try guardOpen()
-          try Self.focusForAction(passive:exposed || documentReturn || conditionalDraft || nativeSubmit != nil || resultClick != nil,holds:{
+          try Self.focusForAction(passive:exposed || documentReturn || conditionalDraft || nativeSubmit != nil
+            || resultClick != nil || resultQuery != nil,holds:{
+            if let pin = resultQuery { return self.queryHolds(pin,in:t) }
             if conditionalDraft {
               guard let edit = self.nativeEdit, edit.view == view, edit.scene.field.focused else { return false }
               return self.ownsEditor(edit.scene,window:t,exempt:edit.exempt)
@@ -2146,6 +2197,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                         },pause:{ Thread.sleep(forTimeInterval:0.02) },deadline:deadline)
                     }
                     guard webLanding == nil || webLanding == replacementPin else { throw Refusal("field_changed") }
+                    if let pin = resultQuery {
+                      guard let layout = replacementPin, self.queryHolds(pin,in:t,focusedFrame:layout.frame),
+                        let live = LiveFocusedEdit.read(binding.field),
+                        live.matches(String(decoding:value,as:UTF16.self),layout.selection)
+                      else { throw Refusal("field_changed") }
+                    }
                   }
                 }
                 // Focus and selection are already effects, including for a
@@ -2222,7 +2279,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             do {
               try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
                 keepPointer:exposed, keepFocus:nativeSubmit != nil || resultClick != nil, finalCheck:{
-                  if resultClick != nil {
+                  if resultClick != nil || nativeSubmit?.source.original != nil {
                     guard pointerPermit != nil, Input.idlePointer(point)
                     else { throw LiveNotDelivered(code:"target_changed") }
                     try finalRecipient()
@@ -2437,9 +2494,19 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           let geometry = table.geometry, geometry.crop == nil, let stamp = captureFrame,
           let current = pageInfo(t).1, current.matches(web.document),
           form.stillOwned(in:current.area) {
-          searchSource = SearchSource(document:current,form:form,geometry:geometry,stamp:stamp,
-            window:t.window,windowID:t.windowID,query:text,epoch:latch.state().0)
+          var transition: SearchTransition?
+          if let pin = resultQuery {
+            guard priorQueryConsumed, pin.stamp.sameStream(as:stamp), let layout = replacementPin,
+              let committed = editedResults(pin,in:t,query:text,frame:layout.frame,document:current) else { return nil }
+            try checkDelivery(true)
+            try latch.check(id,epoch:pin.epoch)
+            transition = committed
+          }
+          searchSource = SearchSource(document:current,form:form,geometry:geometry,stamp:resultQuery?.stamp ?? stamp,
+            window:t.window,windowID:t.windowID,query:text,epoch:resultQuery?.epoch ?? latch.state().0,
+            original:transition)
         }
+        if resultQuery != nil && searchSource?.original == nil { return nil }
       } else if LiveSession.armable(act) || act.isTyping {
         // Typing or a key: a Return right after it goes only into the field this act was verified in, in the bound
         // window, while it still holds exactly the text the verifying sample saw there. That text is the sample's own,
@@ -3330,10 +3397,11 @@ extension LiveHelperBackend {
     }
   }
 
-  private func resultList(_ web: LiveWebView, nodes: [LiveNode<AXUIElement>], in t: WindowTarget) -> Results? {
+  private func resultList(_ web: LiveWebView, nodes: [LiveNode<AXUIElement>], in t: WindowTarget,
+    original: SearchForm? = nil) -> Results? {
     let document = web.document
     return Results(area:document.area,origin:document.page,bounds:document.bounds,
-      title:string(document.area,kAXTitleAttribute),form:web.form,nodes:nodes,
+      title:string(document.area,kAXTitleAttribute),form:original ?? web.form,nodes:nodes,
       proof:{ web.links[$0] },owned:{ node in
         pid(node) == t.app.processIdentifier && self.belongs(node,to:t.window) && !self.protectedElement(node)
           && LiveWebView.topDocument(node,is:document.area)
@@ -3419,6 +3487,7 @@ extension LiveHelperBackend {
   func observeResult(view: UInt64, position: UInt64, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? {
     let previous = nativeResult
     nativeResult = nil
+    nativeQuery = nil
     nativeEdit = nil
     nativeSearch = nil
     nativePlayer = nil
@@ -3470,6 +3539,140 @@ extension LiveHelperBackend {
 
 extension LiveHelperBackend {
   private typealias SearchForm = LiveSearchForm<AXUIElement>
+  /// A conditional edit starts on a specific loaded results page. The
+  /// ordinary form witness for its later Search click is minted only if
+  /// this edit settles and the same document still owns both controls.
+  private struct QueryView {
+    let view: UInt64
+    let ref: String
+    let results: Results
+    let document: LiveWebView.Document
+    let stamp: LiveCapture.ReadStamp
+    let epoch: UInt64
+    let focus: AXUIElement
+    let selection: NSRange
+    let window: AXUIElement
+    let windowID: CGWindowID
+    let frame: CGRect
+    let refreshed: Bool
+    var exempt: [CGRect]
+    var checked = false
+
+    func matches(_ next: QueryView) -> Bool {
+      ref == next.ref && results == next.results && document.matches(next.document)
+        && stamp.sameStream(as:next.stamp) && epoch == next.epoch && focus == next.focus
+        && selection == next.selection && window == next.window && windowID == next.windowID && frame == next.frame
+    }
+  }
+
+  private func queryHolds(_ pin: QueryView, in t: WindowTarget, focusedFrame: CGRect? = nil) -> Bool {
+    let form = pin.results.form
+    let responder = focusedFrame == nil ? pin.focus : form.field.handle
+    let state = latch.state()
+    let owner = t.app.processIdentifier
+    guard state.0 == pin.epoch, !state.1, state.2, pin.stamp.sameStream(as:captureFrame),
+      t.app.isActive, !t.app.isTerminated, let launch = t.launch, t.app.launchDate == launch,
+      t.windowID == pin.windowID, same(t.window,pin.window), windowNumber(t.window) == pin.windowID,
+      t.frame == pin.frame, rect(t.window) == pin.frame,
+      string(t.window,kAXSubroleAttribute) == "AXStandardWindow",
+      same(element(AXUIElementCreateApplication(owner),kAXFocusedWindowAttribute),t.window),
+      pid(responder) == owner, belongs(responder,to:t.window), !protectedElement(responder),
+      !pin.exempt.contains(where:{ $0.intersects(focusedFrame ?? form.field.frame) || $0.intersects(form.button.frame) }),
+      let current = pageInfo(t,strictSurface:true).1, current.matches(pin.document),
+      pin.results.holds(in:current,owner:owner,focusedFrame:focusedFrame),
+      pin.results.inventory.current(), same(focusedElement(t),responder),
+      pin.stamp.sameStream(as:captureFrame) else { return false }
+    return true
+  }
+
+  private typealias QueryRead = (pin:QueryView,web:LiveWebView,obs:LiveObservation,table:ViewTable<AXUIElement>)
+
+  private func queryTree(_ t: WindowTarget, view: UInt64, refreshed: Bool, exempt: [CGRect]) throws -> QueryRead {
+    let state = latch.state()
+    guard !state.1, state.2, let capture, let stamp = captureFrame, ax.browser(t.app),
+      t.app.isActive, let focus = focusedElement(t), !protectedElement(focus),
+      let document = pageInfo(t,strictSurface:true).1 else { throw Refusal("stale") }
+    let read = projector.read(window:t.window,windowID:t.windowID,frame:t.frame,checkImage:true,requireWebArea:true)
+    guard read.imageSafe, read.ax.frame == t.frame, read.ax.childSurfaces == 0,
+      read.nodes.count < LiveObservationBuilder.maxElements else { throw Refusal("stale") }
+    let web = LiveWebView(view:view,document:document,nodes:read.nodes,responder:focus)
+    let geometry = try LiveGeometry.virtual(windowFrame:t.frame,generation:view)
+    guard let results = resultList(web,nodes:read.nodes,in:t), let binding = web.fields[results.form.field.handle],
+      binding.responder == focus, binding.field == results.form.field.handle,
+      focus == binding.field || binding.allowsWait(in:document),
+      binding.holds(document,beforeFocus:true),
+      let (obs,entries) = results.form.privateProjection(read.nodes,view:view,scene:capture.revisions.scene,
+        app:appName,geometry:geometry,after:nil),
+      let ref = entries.first(where:{ $0.value.handle == binding.field })?.key
+    else { throw Refusal("content_changed") }
+    var table = ViewTable<AXUIElement>()
+    try table.install(view:view,geometry:geometry,entries:entries)
+    let pin = QueryView(view:view,ref:ref,results:results,document:document,stamp:stamp,epoch:state.0,
+      focus:focus,selection:binding.selection,window:t.window,windowID:t.windowID,frame:t.frame,
+      refreshed:refreshed,exempt:exempt)
+    guard queryHolds(pin,in:t) else { throw Refusal("content_changed") }
+    return (pin,web,obs,table)
+  }
+
+  private func observeQuery(view: UInt64, from: UInt64?, previous: QueryView?, exempt: [CGRect]) throws -> (String,[String:Any])? {
+    resolved = nil
+    frozen = nil
+    observedFocus = nil
+    searchBinding = nil
+    lastEdit = nil
+    table = ViewTable<AXUIElement>()
+    guard let t = target, captureStarted, BrowserNavigation.verifiedBrowser(t.app) != nil else { return nil }
+    let next = try queryTree(t,view:view,refreshed:from != nil,exempt:exempt)
+    if let from {
+      guard let previous, previous.view == from, !previous.refreshed, previous.matches(next.pin)
+      else { throw Refusal("content_changed") }
+    }
+    guard let obj = try JSONSerialization.jsonObject(with:JSONEncoder().encode(next.obs)) as? [String:Any]
+    else { return nil }
+    nativeQuery = next.pin
+    webView = next.web
+    table = next.table
+    observedWindowFrame = t.frame
+    return (next.pin.ref,obj)
+  }
+
+  func revalidateQuery(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws {
+    try check()
+    guard let t = target, var pin = nativeQuery, pin.refreshed, !pin.checked,
+      pin.view == view, pin.ref == ref, let web = webView, web.view == view,
+      web.document.matches(pin.document), pin.matches(try queryTree(t,view:view,refreshed:true,exempt:exempt).pin)
+    else { throw Refusal("content_changed") }
+    pin.exempt = exempt
+    try check()
+    try revalidateReplacement(view:view,ref:ref,exempt:exempt,check:check)
+    pin.checked = true
+    nativeQuery = pin
+  }
+
+  private typealias SearchTransition = LiveEditedResults<AXUIElement>
+
+  /// Re-read the form at the end of the verified replacement. The
+  /// width change allowed when focusing must never become permission
+  /// for another layout change during submit approval.
+  private func editedResults(_ pin: QueryView, in t: WindowTarget, query: String,
+    frame: CGRect, document: LiveWebView.Document) -> SearchTransition? {
+    guard pin.document.matches(document), pin.stamp.sameStream(as:captureFrame),
+      same(t.window,pin.window), t.frame == pin.frame, t.windowID == pin.windowID else { return nil }
+    let field = pin.results.form.field.handle
+    let read = projector.read(window:t.window,windowID:t.windowID,frame:t.frame,checkImage:true,requireWebArea:true)
+    guard read.imageSafe, read.ax.frame == pin.frame, read.ax.childSurfaces == 0 else { return nil }
+    let web = LiveWebView(view:pin.view,document:document,nodes:read.nodes,responder:field)
+    guard let form = web.form, let state = LiveFocusedEdit.read(field), state.value.utf16.elementsEqual(query.utf16),
+      let proof = SearchTransition(before:pin.results,form:form,frame:frame,query:query,selection:state.selection),
+      proof.matches(resultList(web,nodes:read.nodes,in:t,original:pin.results.form),form:form,
+        query:query,selection:state.selection),
+      let current = pageInfo(t,strictSurface:true).1, pin.document.matches(current),
+      pin.results.holds(in:current,owner:t.app.processIdentifier,edited:proof),
+      pin.results.inventory.current(), pin.stamp.sameStream(as:captureFrame), same(focusedElement(t),field),
+      let final = LiveFocusedEdit.read(field), final.matches(query,proof.selection) else { return nil }
+    return proof
+  }
+
   private struct SearchSource {
     let document: LiveWebView.Document
     let form: SearchForm
@@ -3479,6 +3682,7 @@ extension LiveHelperBackend {
     let windowID: CGWindowID
     let query: String
     let epoch: UInt64
+    let original: SearchTransition?
   }
 
   private struct SearchView {
@@ -3516,14 +3720,18 @@ extension LiveHelperBackend {
       same(focusedElement(t),field), belongs(field,to:t.window), belongs(button,to:t.window),
       !protectedElement(field), !protectedElement(button),
       rect(field) == form.field.frame, rect(button) == box, !exempt.contains(where:{ $0.intersects(box) }),
-      let doc = pageInfo(t).1, doc.matches(source.document),
+      let doc = pageInfo(t,strictSurface:source.original != nil).1, doc.matches(source.document),
       form.stillOwned(in:doc.area),
       LiveNativePointer.owns(spot,in:t),
       hit(spot,is:button,pid:owner), Self.exactHolds(form.button.exact,Self.liveRead(button).exact),
       let current = LiveFocusedEdit.read(field),
       current.matches(source.query,NSRange(location:source.query.utf16.count,length:0)),
       same(focusedElement(t),field) else { return false }
-    return true
+    guard let original = source.original else { return true }
+    return original.form == form && current.selection == original.selection
+      && original.before.holds(in:doc,owner:owner,edited:original)
+      && original.before.inventory.current() && source.stamp.sameStream(as:captureFrame)
+      && same(focusedElement(t),field)
   }
 
   /// Read the secure tree again, including after hover. No ref from the
@@ -3532,11 +3740,18 @@ extension LiveHelperBackend {
     exempt: [CGRect]) -> (SearchForm,LiveProjector.Read)? {
     let frame = source.geometry.windowFrame
     guard ax.browser(t.app), t.frame == frame, source.stamp.sameStream(as:captureFrame),
-      let before = pageInfo(t).1, before.matches(source.document) else { return nil }
+      let before = pageInfo(t,strictSurface:source.original != nil).1, before.matches(source.document) else { return nil }
     let read = projector.read(window:t.window,windowID:t.windowID,frame:frame,checkImage:true,requireWebArea:true)
     guard read.imageSafe, read.ax.frame == frame, read.nodes.count <= LiveObservationBuilder.maxElements,
-      let form = SearchForm(read.nodes,in:before), form.follows(source.form,query:source.query),
-      searchHolds(source,form:form,in:t,exempt:exempt) else { return nil }
+      let form = SearchForm(read.nodes,in:before), form.follows(source.form,query:source.query) else { return nil }
+    if let original = source.original {
+      let web = LiveWebView(view:source.geometry.generation,document:before,nodes:read.nodes,responder:form.field.handle)
+      guard web.form == form, let snapshot = LiveFocusedEdit.read(form.field.handle),
+        snapshot.value.utf16.elementsEqual(source.query.utf16),
+        original.matches(resultList(web,nodes:read.nodes,in:t,original:original.before.form),
+          form:form,query:source.query,selection:snapshot.selection) else { return nil }
+    }
+    guard searchHolds(source,form:form,in:t,exempt:exempt) else { return nil }
     return (form,read)
   }
 
@@ -3551,10 +3766,17 @@ extension LiveHelperBackend {
     let g = pinned.geometry
     let geometry = try LiveGeometry(windowFrame:g.windowFrame,scale:g.scale,imageSize:g.imageSize,
       padding:g.padding,generation:view)
-    let nodes = read.nodes.filter { $0.handle == form.field.handle || $0.handle == form.button.handle
-      || ["AXLink","AXRow","AXCell","AXListItem"].contains($0.role) }
-    let (obs,entries) = LiveObservationBuilder.build(view:view,scene:capture.revisions.scene,app:appName,
-      windowTitle:t.title,geometry:geometry,nodes:nodes,image:nil)
+    let obs: LiveObservation, entries: [String:LiveEntry<AXUIElement>]
+    if pinned.original != nil {
+      guard let pair = form.privateProjection(read.nodes,view:view,scene:capture.revisions.scene,app:appName,
+        geometry:geometry,after:pinned.query) else { throw Refusal("stale") }
+      (obs,entries) = pair
+    } else {
+      let nodes = read.nodes.filter { $0.handle == form.field.handle || $0.handle == form.button.handle
+        || ["AXLink","AXRow","AXCell","AXListItem"].contains($0.role) }
+      (obs,entries) = LiveObservationBuilder.build(view:view,scene:capture.revisions.scene,app:appName,
+        windowTitle:t.title,geometry:geometry,nodes:nodes,image:nil)
+    }
     guard let pair = LiveSearchBinding(obs), pair.query.utf16.elementsEqual(pinned.query.utf16),
       entries[pair.field]?.handle == form.field.handle, entries[pair.button]?.handle == form.button.handle,
       from == nil || previous?.button == pair.button,
@@ -3701,6 +3923,7 @@ extension LiveHelperBackend {
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? {
     let previous = nativeTab
     nativeResult = nil
+    nativeQuery = nil
     nativeItem = nil
     nativeTab = nil
     nativeEdit = nil
@@ -3926,6 +4149,7 @@ extension LiveHelperBackend {
     searchSource = nil
     nativeSearch = nil
     nativeResult = nil
+    nativeQuery = nil
     #if APEX_DRIVER_PRACTICE
     return nil
     #else
@@ -4030,6 +4254,7 @@ extension LiveHelperBackend {
   /// A document window ref has no authority over the general view table.
   private func clearForDocumentWindow() {
     nativeResult = nil
+    nativeQuery = nil
     nativeEdit = nil
     nativeItem = nil
     nativeTab = nil

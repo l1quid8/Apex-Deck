@@ -55,6 +55,7 @@ fn unique(obs: &Observation, matches: fn(&Element) -> bool) -> Option<&Element> 
 /// Keep a named site separate from the query. A qualifier is a constraint
 /// on the bound page, never permission to visit a different site.
 pub(super) struct SearchRequest {
+    pub source: Option<super::super::session::WebSource>,
     pub site: Option<String>,
     pub tail: String,
 }
@@ -69,6 +70,10 @@ pub(super) fn search_request(goal: &Goal) -> Result<Option<SearchRequest>, ()> {
     }
     let lower = goal.text.to_ascii_lowercase();
     let request = lower.strip_suffix('.').unwrap_or(&lower);
+    if let Some((source,body)) = super::super::session::WebSource::split(request) {
+        if !matches!(body, "change the search to v1" | "search for v1") { return Ok(None); }
+        return Ok(Some(SearchRequest { source:Some(source), site:None, tail:String::new() }));
+    }
     let (site, body) = match request.strip_prefix("on ").and_then(|s| s.split_once(", ")) {
         Some((site, rest)) if rest.starts_with("search for v1") => (Some(site), rest),
         _ => (None, request),
@@ -97,7 +102,7 @@ pub(super) fn search_request(goal: &Goal) -> Result<Option<SearchRequest>, ()> {
         let url = super::super::navigation::address(name).ok_or(())?;
         url.domain().map(str::to_owned).ok_or(())
     }).transpose()?;
-    Ok(Some(SearchRequest { site, tail:tail.into() }))
+    Ok(Some(SearchRequest { source:None, site, tail:tail.into() }))
 }
 
 #[derive(PartialEq)]
@@ -137,6 +142,15 @@ pub(super) enum Search {
 }
 
 impl Search {
+    // A prior query can contain private text. The trusted helper retains
+    // the actual form state and only projects its two controls.
+    pub(super) fn bound_query(obs: &Observation, target: &str) -> bool {
+        obs.elements.len() == 2 && obs.window_title.is_empty()
+            && obs.elements.iter().all(|e| e.value.is_none() && e.enabled)
+            && unique(obs, search_box).is_some_and(|e| e.element_ref == target)
+            && unique(obs, search_button).is_some_and(|e| e.element_ref != target && action(e))
+    }
+
     pub(super) fn bound_submit(obs: &Observation, target: &str) -> bool {
         unique(obs, search_button).is_some_and(|b| b.enabled && b.element_ref == target)
             && unique(obs, search_box).is_some_and(|field| field.enabled && field.element_ref != target

@@ -111,6 +111,7 @@ protocol LiveBackend: AnyObject {
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws
+  func revalidateQuery(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws
   func revalidateResult(view: UInt64, ref: String, position: UInt64, exempt: [CGRect]) throws
   func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws
@@ -157,6 +158,7 @@ extension LiveBackend {
     try revalidate(view: view, ref: ref, exempt: exempt)
   }
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
+  func revalidateQuery(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws { throw Refusal("stale") }
   func revalidateResult(view: UInt64, ref: String, position: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateDocumentReturn(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
@@ -296,7 +298,7 @@ final class LiveSession: @unchecked Sendable {
     var resultPosition: UInt64? = nil
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "replace_empty", "replace_draft", "replace_with_search", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit", "result_link"].contains(kind)
+      refreshed && ["insert", "replace", "replace_empty", "replace_draft", "replace_with_search", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit", "result_link", "result_query"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
@@ -314,6 +316,9 @@ final class LiveSession: @unchecked Sendable {
           || CharacterSet.newlines.contains($0) }) else { return false }
       switch verb {
       case .replaceField(let target, "v1"):
+        if kind == "result_query" {
+          return ref == target && text.utf16.count <= 120 && LiveText.clean(text).utf16.elementsEqual(text.utf16)
+        }
         return ref == target && (kind == "replace"
           || (LiveFieldState(rawValue:kind) != nil && LiveFieldBinding.message(text)))
       case .typeText(nil, "v1"): return kind == "insert" || kind == "selection"
@@ -566,7 +571,7 @@ final class LiveSession: @unchecked Sendable {
       guard item != nil, nativeKind == "item", detail == "ax", p.count == (from == nil ? 6 : 7)
       else { return .end }
     }
-    if nativeKind == "search_submit" {
+    if nativeKind == "search_submit" || nativeKind == "result_query" {
       guard detail == "ax", p.count == (from == nil ? 5 : 6) else { return .end }
     }
     if nativeKind == "tab" || p["tab"] != nil {
@@ -581,7 +586,7 @@ final class LiveSession: @unchecked Sendable {
       guard detail == "ax", p.count == (from == nil ? 5 : 6) else { return .end }
     }
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","replace_empty","replace_draft","replace_with_search","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit","result_link"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","replace_empty","replace_draft","replace_with_search","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit","result_link","result_query"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?
@@ -716,7 +721,7 @@ final class LiveSession: @unchecked Sendable {
       } else {
         // An ambiguous selection or player never grants pixel authority.
         guard from == nil, LiveFieldState(rawValue:nativeKind ?? "") == nil,
-          !["pause","resume","resume_revealed","selection","search_submit"].contains(nativeKind ?? ""), document == nil
+          !["pause","resume","resume_revealed","selection","search_submit","result_query"].contains(nativeKind ?? ""), document == nil
         else { return .fail("stale") }
         projection = try backend.observe(view: view, detail: detail, crop: crop, exempt: exempt)
       }
@@ -726,6 +731,7 @@ final class LiveSession: @unchecked Sendable {
       if let count = edit?.document?.name?.windowCount ?? edit?.tab?.tabCount {
         result["confirmed_count"] = count
       }
+      if edit?.kind == "result_query" { result["confirmed_source"] = LiveWebSource.results.rawValue }
       if let source = edit?.tab?.source {
         result["confirmed_source"] = source.rawValue
       }
@@ -1079,7 +1085,13 @@ final class LiveSession: @unchecked Sendable {
       return (fenceOpen && generation == pg && !takeoverLatched && !stopping && !covered, latestFrame)
     }
     do {
-      if case .replace(let ref, _) = act {
+      if case .replace(let ref, _) = act, native?.kind == "result_query" {
+        try backend.revalidateQuery(view:view,ref:ref,exempt:exempt) {
+          let current = gate()
+          guard current.open, holds(decisionFrame,current.frame) else { throw Refusal("stale") }
+        }
+      }
+      else if case .replace(let ref, _) = act {
         try backend.revalidateReplacement(view:view,ref:ref,exempt:exempt) {
           let current = gate()
           guard current.open, holds(decisionFrame,current.frame) else { throw Refusal("stale") }
@@ -1157,7 +1169,7 @@ final class LiveSession: @unchecked Sendable {
           emit(["jsonrpc":"2.0","method":"driver/frame","params":["session":session,
             "generation":NSNumber(value:promoted.generation),"revision":NSNumber(value:promoted.revision)]])
         }
-        if case .replace = act, !arm, native == nil {
+        if case .replace = act, !arm, native == nil || native?.kind == "result_query" {
           lock.lock()
           if !stopping, !takeoverLatched, fenceOpen, generation == pg, watchingPlan == pg,
             latestView == view, fenceIntent == binding.intentRevision, latestFrame.generation == decisionFrame.generation,

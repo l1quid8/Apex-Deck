@@ -12,6 +12,7 @@ pub(super) enum Kind {
     Insert,
     Selection,
     Newline,
+    ResultQuery,
     SearchSubmit,
     ResultLink(usize),
     Pause,
@@ -35,7 +36,7 @@ impl Kind {
 
     pub(super) fn rechecks_native_state(self) -> bool {
         matches!(self, Self::Insert | Self::Replace | Self::Conditional(_) | Self::Selection | Self::Newline | Self::SearchSubmit
-            | Self::ResultLink(_) | Self::Pause | Self::Resume | Self::ResumeRevealed)
+            | Self::ResultQuery | Self::ResultLink(_) | Self::Pause | Self::Resume | Self::ResumeRevealed)
     }
 
     pub(super) fn position(self) -> Option<usize> {
@@ -96,6 +97,7 @@ impl Kind {
             Self::Insert => "insert",
             Self::Selection => "selection",
             Self::Newline => "newline",
+            Self::ResultQuery => "result_query",
             Self::SearchSubmit => "search_submit",
             Self::ResultLink(_) => "result_link",
             Self::Pause => "pause",
@@ -118,7 +120,7 @@ impl Draft {
         requested: Option<Kind>,
     ) -> Option<(Observation, Option<Self>)> {
         if raw.get("native_kind").is_none() {
-            if matches!(requested, Some(Kind::Conditional(_) | Kind::Selection | Kind::SearchSubmit | Kind::ResultLink(_)))
+            if matches!(requested, Some(Kind::Conditional(_) | Kind::Selection | Kind::ResultQuery | Kind::SearchSubmit | Kind::ResultLink(_)))
                 || requested.and_then(Kind::playback).is_some() {
                 return None;
             }
@@ -128,12 +130,17 @@ impl Draft {
             Kind::Resume if raw["native_kind"] == "reveal" => Kind::Reveal,
             k => k,
         };
-        if raw.as_object()?.len() != 3 + usize::from(kind.position().is_some())
+        if raw.as_object()?.len() != 3 + usize::from(kind.position().is_some() || kind == Kind::ResultQuery)
             || raw["native_kind"].as_str()? != kind.name() {
             return None;
         }
         let field = raw["native_ref"].as_str()?.to_owned();
         let obs = parse_observation(raw["observation"].clone(), view)?;
+        if kind == Kind::ResultQuery {
+            if raw["confirmed_source"] != "results" || obs.image.is_some() || obs.withheld.is_some()
+                || !super::progress::Search::bound_query(&obs,&field) { return None; }
+            return Some((obs,Some(Self {kind,field})));
+        }
         if let Kind::ResultLink(rank) = kind {
             if !(1..=5).contains(&rank) || raw["confirmed_position"].as_u64()? != rank as u64
                 || obs.image.is_some() || obs.withheld.is_some()
@@ -185,7 +192,7 @@ impl Draft {
         match (self.kind, verb) {
             (Kind::Pause | Kind::Resume | Kind::ResumeRevealed | Kind::SearchSubmit | Kind::ResultLink(_), Verb::Click { target }) => target == &self.field,
             (Kind::Newline, Verb::PressKey { keys }) => keys == "return",
-            (Kind::Replace | Kind::Conditional(_), Verb::ReplaceField { target, value }) => {
+            (Kind::Replace | Kind::Conditional(_) | Kind::ResultQuery, Verb::ReplaceField { target, value }) => {
                 target == &self.field && value == "v1"
             }
             (
@@ -222,7 +229,7 @@ impl Draft {
             return false;
         };
         fresh.view = original.view;
-        if matches!(self.kind,Kind::SearchSubmit | Kind::ResultLink(_)) { fresh.scene = original.scene; }
+        if matches!(self.kind,Kind::ResultQuery | Kind::SearchSubmit | Kind::ResultLink(_)) { fresh.scene = original.scene; }
         proof.kind == self.kind && proof.field == self.field && fresh == *original
     }
 

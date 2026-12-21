@@ -201,6 +201,28 @@ struct LiveSearchResults<H: Equatable>: Equatable {
   }
 }
 
+/// The stable results list and the exact terminal state of the one
+/// authorized edit. The original form is retained only to identify the
+/// original document and rows, never as permission to submit a new value.
+struct LiveEditedResults<H: Equatable> {
+  let before: LiveSearchResults<H>
+  let form: LiveSearchForm<H>
+  let selection: NSRange
+
+  init?(before: LiveSearchResults<H>, form: LiveSearchForm<H>, frame: CGRect, query: String, selection: NSRange) {
+    guard form.follows(before.form,query:query), form.field.frame == frame,
+      before.form.field.exact.value != form.field.exact.value,
+      selection == NSRange(location:query.utf16.count,length:0) else { return nil }
+    self.before = before
+    self.form = form
+    self.selection = selection
+  }
+
+  func matches(_ rows: LiveSearchResults<H>?, form current: LiveSearchForm<H>, query: String, selection caret: NSRange) -> Bool {
+    rows == before && current == form && caret == selection && form.field.exact.value == Array(query.utf16)
+  }
+}
+
 extension LiveSearchResults where H == AXUIElement {
   static func headingOf(_ heading: AXUIElement, link: AXUIElement) -> Bool {
     guard pid(heading) == pid(link), string(heading,kAXRoleAttribute) == "AXHeading",
@@ -211,13 +233,14 @@ extension LiveSearchResults where H == AXUIElement {
   /// The full projected rows are compared again on refresh and inside
   /// the input callback. Re-read their raw handles after slower tab
   /// strip checks so a same-address SPA update cannot reuse a title.
-  func holds(in document: LiveWebView.Document, owner: pid_t) -> Bool {
+  func holds(in document: LiveWebView.Document, owner: pid_t, focusedFrame: CGRect? = nil,
+    edited: LiveEditedResults<H>? = nil) -> Bool {
     guard CFEqual(document.area,area), pid(area) == owner, bounds == document.bounds,
       revision == document.page.revision, document.page.address.utf8.elementsEqual(address),
       form.stillOwned(in:area) else { return false }
-    func unchanged(_ control: Control) -> Bool {
+    func unchanged(_ control: Control, pinned: CGRect? = nil) -> Bool {
       let node = control.handle
-      guard pid(node) == owner, LiveWebView.topDocument(node,is:area), rect(node) == control.frame,
+      guard pid(node) == owner, LiveWebView.topDocument(node,is:area), rect(node) == (pinned ?? control.frame),
         actions(node) == control.actions else { return false }
       let live = LiveHelperBackend.liveRead(node)
       return live.readable && !live.secure && live.exact == control.exact
@@ -228,7 +251,8 @@ extension LiveSearchResults where H == AXUIElement {
         LiveWebView.address(row.control.handle)?.absoluteString.utf8.elementsEqual(row.address) == true
       else { return false }
     }
-    return unchanged(form.field) && unchanged(form.button)
+    if let edited, edited.before != self || focusedFrame != nil { return false }
+    return unchanged(edited?.form.field ?? form.field,pinned:focusedFrame) && unchanged(form.button)
       && string(area,kAXTitleAttribute)?.utf16.elementsEqual(title) == true
       && LiveWebView.address(area)?.absoluteString.utf8.elementsEqual(address) == true
       && attr(area,"AXLoaded") as? Bool == true

@@ -92,6 +92,14 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     if let revalidateError { throw revalidateError }
   }
   var beforeClickCheck: (() throws -> Void)?
+  var queryChecks = 0
+  var rejectQuery = false
+  func revalidateQuery(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws {
+    queryChecks += 1
+    try check()
+    if rejectQuery { throw Refusal("content_changed") }
+    try revalidate(view:view,ref:ref,exempt:exempt)
+  }
   var resultChecks = [UInt64]()
   var rejectResult = false
   func revalidateResult(view: UInt64, ref: String, position: UInt64, exempt: [CGRect]) throws {
@@ -1815,6 +1823,52 @@ final class LiveSessionTests: XCTestCase {
         _ = act(actWire,view:2)
       }
       XCTAssertEqual(backend.delivered.count,["ok","autopilot","replay"].contains(mode) ? 1 : 0,mode)
+    }
+  }
+
+  func testPriorResultsAuthorizeOnlyOneReplacementThenAFreshSearch() {
+    for fault in ["missing","wrongRef","arm","return","blank","long","capture","stale","draft","uncertain","ok"] {
+      setUp()
+      backend.repaint?(1,1)
+      call("driver/fence",["open":false,"planning_generation":1,"intent_revision":1])
+      call("driver/target")
+      if fault != "missing" { backend.exactField = "e1" }
+      var fallback = false
+      backend.projection = { _ in fallback = true; return [:] }
+      let draft = readEdit(1,"result_query")
+      XCTAssertFalse(fallback)
+      if fault == "missing" { XCTAssertNil(draft?["result"]); continue }
+      guard let result = draft?["result"] as? [String:Any] else { XCTFail("No prior results"); continue }
+      XCTAssertEqual(result["confirmed_source"] as? String,"results")
+      if fault == "capture" { backend.captureContinuity = nil }
+      let view = fault == "draft" ? 1 : 2
+      if view > 1 {
+        let fresh = readEdit(2,"result_query",from:1)
+        if fault=="capture" { XCTAssertNil(fresh?["result"]); continue }
+        XCTAssertNotNil(fresh?["result"])
+      }
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+      if fault == "uncertain" { backend.result = nil }
+      if fault == "stale" { backend.rejectQuery = true }
+      if fault == "return" {
+        _ = act(["verb":"press_key","keys":"return","view":view],view:view)
+      } else {
+        let value = fault == "blank" ? " " : (fault == "long" ? String(repeating:"x",count:121) : "new query")
+        _ = act(["verb":"replace_field","value":"v1","ref":fault=="wrongRef" ? "e2" : "e1","view":view],
+          value:value,view:view,arm:fault=="arm")
+      }
+      XCTAssertEqual(backend.delivered.count,["ok","uncertain"].contains(fault) ? 1 : 0,fault)
+      backend.result = true
+      backend.exactField = "e2"
+      let second = readEdit(3,"search_submit")
+      if fault != "ok" { XCTAssertNil(second?["result"],fault); continue }
+      XCTAssertNotNil(second?["result"])
+      XCTAssertNotNil(readEdit(4,"search_submit",from:3)?["result"])
+      call("driver/fence",["open":true,"planning_generation":1,"intent_revision":1])
+      _ = act(["verb":"click","ref":"e2","view":4],view:4,id:action2)
+      XCTAssertEqual(backend.delivered.count,2)
+      XCTAssertEqual(backend.queryChecks,1)
+      XCTAssertEqual(backend.searchChecks,1)
     }
   }
 

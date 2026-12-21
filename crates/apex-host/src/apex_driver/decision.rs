@@ -1369,7 +1369,17 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
         };
         let goal = local_goal.clone().or(goal);
+        let search_request = match goal.as_ref().map(progress::search_request).transpose() {
+            Ok(request) => request.flatten(),
+            Err(()) => return run.end(gen,"steer","search_site_unclear","I couldn't verify the search location"),
+        };
+        let scoped_search = search_request.as_ref().is_some_and(|request| request.source.is_some());
         let result_position = goal.as_ref().and_then(progress::scoped_position);
+        if scoped_search && (!run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle)
+            || (acted || local_goal.is_some() || edited_search.is_some())
+                && !(acted && local_goal.is_some() && edited_search.is_some())) {
+            return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the search results in this browser");
+        }
         if result_position.is_some() && (acted || local_goal.is_some()
             || !run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle)) {
             return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the original results in a browser");
@@ -1381,7 +1391,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     && (!source || matches!(operation,direct::Operation::OpenLink(_,Some(_)))) => {
                     return direct::execute(run,gen,rev,level,operation).await;
                 }
-                Ok(None) if source && result_position.is_none() =>
+                Ok(None) if source && result_position.is_none() && !scoped_search =>
                     return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the starting page for this action"),
                 Ok(None) => {}
                 _ => return run.end(gen,"steer","document_unclear","Give me one exact action"),
@@ -1402,7 +1412,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let submit_read = edited_search.is_some() && local_goal.is_some() && acted
             && run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
         let native_request = if let Some(rank) = result_position { Some(native_action::Kind::ResultLink(rank)) }
-        else if submit_read { Some(native_action::Kind::SearchSubmit) } else {
+        else if submit_read { Some(native_action::Kind::SearchSubmit) }
+        else if scoped_search { Some(native_action::Kind::ResultQuery) } else {
             goal.as_ref().filter(|_| !acted && local_goal.is_none())
             .and_then(|goal| match player.map(|p| p.transition) {
                 Some(playback::Transition::PausePlaying) => Some(native_action::Kind::Pause),
@@ -1416,10 +1427,6 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if needs_player && !matches!(native_request, Some(native_action::Kind::Pause | native_action::Kind::Resume)) {
             return run.end(gen, "steer", "player_missing", "I couldn't check the state of the player in this window");
         }
-        let search_request = match goal.as_ref().map(progress::search_request).transpose() {
-            Ok(request) => request.flatten(),
-            Err(()) => return run.end(gen,"steer","search_site_unclear","I couldn't verify the search location"),
-        };
         let search_site = search_request.as_ref().and_then(|request| request.site.as_deref());
         let search_tail = search_request.as_ref().map(|request| request.tail.clone());
         let resume = goal.as_ref().filter(|_| native_request == Some(native_action::Kind::Resume)).cloned();
@@ -1509,10 +1516,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
         let mut allow_image = vision && !replaces_selection && !submit_read && !needs_player
-            && field_state.is_none() && result_position.is_none();
+            && field_state.is_none() && result_position.is_none() && !scoped_search;
         let observe_started = std::time::Instant::now();
         let mut observed = run.rpc.observe_for_action(view, allow_image, gen,
-            native_request.map(native_action::Kind::name), !submit_read && field_state.is_none() && result_position.is_none(),
+            native_request.map(native_action::Kind::name), !submit_read && field_state.is_none() && result_position.is_none() && !scoped_search,
             result_position).await;
         let observed_at = std::time::Instant::now();
         run.alive(gen)?;
@@ -1531,6 +1538,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             "visual_timing":timing.filter(|_| observation.is_some() && draft.is_none()),
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
+        if scoped_search && draft.is_none() {
+            return run.end(gen,"steer","search_unavailable","I couldn't verify the search form on this results page");
+        }
         if result_position.is_some() && draft.is_none() {
             return run.end(gen,"steer","results_unclear","I couldn't confirm the order of the results");
         }
@@ -1639,7 +1649,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 Ok(Some(target)) => Some(progress::Selection::Ordinal { target }),
                 Err(()) => return run.end(gen, "steer", "results_unclear", "I couldn't confirm the order of the results"),
             }
-        } else if field.is_some() || then.is_some() { None } else {
+        } else if scoped_search || field.is_some() || then.is_some() { None } else {
             match progress::Selection::resolve(&goal_text, &handles, &observation, browser, player.map(|p| p.transition)) {
                 Ok(step) => step,
                 Err(why) => return run.end(gen, "steer", "selection_missing", why),
@@ -1712,7 +1722,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             submit
         } else {
             match search_tail.map(|tail| progress::Search::start(tail, &observation)) {
-                Some(Ok(None)) if search_site.is_some() =>
+                Some(Ok(None)) if search_site.is_some() || scoped_search =>
                     return run.end(gen,"steer","search_missing","I couldn't identify the search field on this site"),
                 Some(Err(())) => return run.end(gen, "steer", "search_ambiguous", "I couldn't identify one search field and button"),
                 Some(Ok(step)) => step,
@@ -1727,7 +1737,15 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "steer", "query_unverifiable",
                 "Use up to 120 characters with no spaces at either end so I can check the search");
         }
-        let mut proposal = if result_position.is_some() {
+        let mut proposal = if scoped_search && !submit_read {
+            let Some(progress::Search::Edit { field,.. }) = &search else {
+                return run.end(gen,"steer","search_missing","I couldn't verify the existing query");
+            };
+            if !browser || !draft.as_ref().is_some_and(|d| d.kind == native_action::Kind::ResultQuery && &d.field == field) {
+                return run.end(gen,"steer","search_changed","The search field changed, so I stopped");
+            }
+            Proposal { view, verb:Verb::ReplaceField { target:field.clone(), value:"v1".into() }, note:None }
+        } else if result_position.is_some() {
             // The Host's independently ordered visible links and native
             // proof agree on exactly one ref. Never let the planner pick
             // another row, send the search query, or try a pixel fallback.

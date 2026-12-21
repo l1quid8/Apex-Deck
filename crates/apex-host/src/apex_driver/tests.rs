@@ -4444,6 +4444,83 @@ mod live {
     }
 
     #[tokio::test]
+    async fn changing_a_search_on_results_needs_a_proven_prior_form_and_a_separate_submission() {
+        for mode in ["ok","manual","not_browser","stripped","plain","fallback","source","ref","disabled",
+            "old_value","title","timing","changed","edited","old","wrong","submit","loss","extra","blank"] {
+            let base = search_projection("ok");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = base(m,p)?;
+                if m == "driver/target" && mode == "not_browser" { return default_reply(m,p); }
+                if m == "driver/act" && mode == "edited" { a["status"]=json!("not_checked"); }
+                if m == "driver/act" && mode == "loss" && p["binding"]["view"] == 4 { a["status"]=json!("uncertain"); }
+                if m != "driver/observe" { return Some(a); }
+                a["window_title"] = json!("");
+                let refresh = p.get("native_from").is_some();
+                if p["native_action"] == "result_query" {
+                    a["elements"][0]["ref"] = json!("e1");
+                    a["elements"][1]["ref"] = json!("e2");
+                    a["elements"][1]["value"] = if mode == "old_value" { json!("old") } else { json!(null) };
+                    if mode == "title" { a["window_title"] = json!("old"); }
+                    if mode == "disabled" { a["elements"][0]["enabled"] = json!(false); }
+                    if mode == "changed" && refresh { a["elements"][1]["frame"][1] = json!(12); }
+                    if mode == "plain" || mode == "fallback" && refresh { return Some(a); }
+                    let mut out = json!({"native_kind":"result_query","native_ref":"e2","confirmed_source":"results","observation":a});
+                    if mode == "stripped" { out.as_object_mut().unwrap().remove("confirmed_source"); }
+                    if mode == "source" { out["confirmed_source"] = json!("page"); }
+                    if mode == "timing" { out["other"] = json!(true); }
+                    if mode == "ref" && refresh { out["native_ref"] = json!("e1"); }
+                    return Some(out);
+                }
+                if mode == "submit" && refresh { return Some(a); }
+                if mode == "old" || (mode == "wrong" && refresh) { a["elements"][1]["value"]=json!("old"); }
+                Some(search_envelope(p,a))
+            });
+            let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(mode!="manual",Ordering::SeqCst);
+            goal(&mut r.app,match mode {
+                "extra" => "With results visible, change the search to “jazz trio” and send it.",
+                "blank" => "With results visible, change the search to “ ”.",
+                _ => "With results visible, change the search to “jazz trio”.",
+            }).await;
+            if mode=="manual" { approve(&mut r).await; approve(&mut r).await; }
+            let done = if mode == "loss" { r.app.until(|v| v["phase"]=="held").await }
+                else { r.app.goal_over().await };
+            let ok = matches!(mode,"ok"|"manual");
+            let expected = match mode {
+                "ok"|"manual"|"loss" => 2,
+                "edited"|"submit"|"old"|"wrong" => 1,
+                _ => 0,
+            };
+            assert_eq!(r.count("driver/act"),expected,"{mode}: {}",last_text(&done));
+            assert_eq!(last_text(&done)=="Clicked Search",ok,"{mode}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            {
+                let log = r.log.lock().unwrap();
+                let requests = log.iter().filter(|(m,_)|m=="driver/observe").map(|(_,p)|p);
+                for (n,p) in requests.enumerate() {
+                    assert_eq!(p["detail"],"ax");
+                    assert_eq!(p["native_action"],if n<2 {"result_query"} else {"search_submit"});
+                    assert!(p.get("visual_timing").is_none() && p.get("result_position").is_none());
+                }
+                for (n,(_,p)) in log.iter().filter(|(m,_)|m=="driver/act").enumerate() {
+                    assert_ne!(p["arm"],true);
+                    if n==0 {
+                        assert_eq!(p["proposal"],json!({"verb":"replace_field","value":"v1","view":2,"ref":"e2"}));
+                        assert_eq!(p["value"],"jazz trio");
+                    } else {
+                        assert_eq!(p["proposal"],json!({"verb":"click","view":4,"ref":"e8"}));
+                        assert!(p.get("value").is_none());
+                    }
+                }
+            }
+            r.app.send("continue",json!({})).await;
+            r.app.until(|v|v["phase"]=="ready").await;
+            assert_eq!(r.count("driver/act"),expected,"{mode} retried");
+        }
+    }
+
+    #[tokio::test]
     async fn native_search_authorizes_one_fresh_submit_only_for_the_verified_edit() {
         for fault in ["paint","rebind","ref","query","changed","declined","unverified"] {
             let base = search_projection("ok");
