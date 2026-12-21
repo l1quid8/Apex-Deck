@@ -4,6 +4,51 @@ import AppKit
 @testable import SpikeApp
 
 final class LiveTabTests: XCTestCase {
+  func testRestoredPageFieldIsEvidenceOnlyAfterTheApprovedTabBecomesSelected() {
+    let document = CGRect(x:0,y:100,width:800,height:600)
+    func allowed(_ role: String = "AXComboBox", _ subrole: String? = "", after: Bool = true,
+      selected: Bool = true, enabled: Bool? = true, focused: Bool? = true, inPage: Bool = true,
+      rect: CGRect? = CGRect(x:200,y:120,width:350,height:22)) -> Bool {
+      LiveTabReadback.restoredField(afterPress:after,selectedTarget:selected,role:role,subrole:subrole,
+        enabled:enabled,focused:focused,bounds:rect,document:document,inDocument:{ inPage })
+    }
+    for role in ["AXComboBox","AXTextField","AXSearchField","AXTextArea"] { XCTAssertTrue(allowed(role)) }
+    XCTAssertFalse(allowed(after:false))
+    XCTAssertFalse(allowed(selected:false))
+    XCTAssertFalse(allowed(enabled:nil))
+    XCTAssertFalse(allowed(enabled:false))
+    XCTAssertFalse(allowed(focused:nil))
+    XCTAssertFalse(allowed(focused:false))
+    XCTAssertFalse(allowed(inPage:false))
+    XCTAssertFalse(allowed("AXSecureTextField"))
+    XCTAssertFalse(allowed("AXTextField","AXSecureTextField"))
+    XCTAssertFalse(allowed("AXTextField","AXPassword"))
+    XCTAssertFalse(allowed("AXTextField",nil))
+    XCTAssertFalse(allowed("AXMenu"))
+    XCTAssertFalse(allowed(rect:nil))
+    XCTAssertFalse(allowed(rect:.zero))
+    XCTAssertFalse(allowed(rect:document.offsetBy(dx:0,dy:-1)))
+  }
+
+  func testTabFocusProofCannotOutliveTheAXDeadline() throws {
+    var clock = 10.0
+    var reads = 0
+    func prove(_ budget: Double?) -> Bool {
+      LiveTabReadback.bounded(deadline:budget,now:{ clock }) {
+        reads += 1
+        clock += 0.04
+        return true
+      }
+    }
+    XCTAssertFalse(prove(nil))
+    XCTAssertFalse(prove(10))
+    XCTAssertEqual(reads,0)
+    XCTAssertFalse(prove(10.03))
+    XCTAssertEqual(reads,1)
+    XCTAssertTrue(prove(10.3))
+    XCTAssertEqual(reads,2)
+  }
+
   typealias Tabs = LiveTabStrip<Int>
   let suffix = " - Memory usage - 52.3 MB"
   private func strip(_ names: [String], title: String = "Review", selected: [Int] = [0],

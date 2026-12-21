@@ -94,6 +94,24 @@ struct LiveTabStrip<Handle: Equatable> {
 /// check immediately and there is no dispatch closure to repeat.
 enum LiveTabReadback {
   enum Sample { case pending, selected, conflict }
+
+  static func bounded(deadline: Double?, now: () -> Double = { ProcessInfo.processInfo.systemUptime },
+    read: () -> Bool) -> Bool {
+    guard let deadline, now() < deadline, read() else { return false }
+    return now() < deadline
+  }
+
+  /// Browsers restore the selected page's keyboard focus on activation.
+  /// This can corroborate the destination, never authorize a tab press.
+  static func restoredField(afterPress: Bool, selectedTarget: Bool, role: String, subrole: String?,
+    enabled: Bool?, focused: Bool?, bounds: CGRect?, document: CGRect,
+    inDocument: () -> Bool) -> Bool {
+    guard afterPress, selectedTarget, ActionCheck.textRoles.contains(role), let subrole,
+      !Policy.protectedRole(role,subrole), enabled == true, focused == true,
+      let bounds, bounds.width > 0, bounds.height > 0, !bounds.isInfinite,
+      !document.isEmpty, !document.isInfinite, document.contains(bounds) else { return false }
+    return inDocument()
+  }
   static func verify(check: () throws -> Void, read: () -> Sample,
     now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
     wait: () -> Void = { Thread.sleep(forTimeInterval:0.04) }) rethrows -> Bool {
