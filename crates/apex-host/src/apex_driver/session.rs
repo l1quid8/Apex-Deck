@@ -452,7 +452,7 @@ impl Goal {
                 }
                 // Unquoted text that names sending or a Return is instructions, not text: "type hello but do not
                 // submit and press Enter" never types "hello but do not submit" (review of c83f2a78).
-                if super::decision::dictation_sends(value) {
+                if super::decision::dictation_sends(value) || FieldState::ambiguous_payload(value) {
                     return None;
                 }
                 let text = if after.is_empty() { "Type v1".to_string() } else { format!("Type v1, then {after}") };
@@ -732,6 +732,7 @@ impl Goal {
         const DETERMINERS: [&str; 4] = ["the", "this", "that", "my"];
         const BOXES: [&str; 6] = ["box", "field", "bar", "area", "input", "textbox"];
         let quotes = ['"', '“', '”'];
+        if !value.starts_with(quotes) && FieldState::ambiguous_payload(value) { return None; }
         let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
             .or_else(|| value.strip_prefix('“').and_then(|v| v.strip_suffix('”')))
             .unwrap_or(value);

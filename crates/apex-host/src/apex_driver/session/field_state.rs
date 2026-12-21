@@ -35,6 +35,20 @@ impl FieldState {
         false
     }
 
+    /// Check the *payload* after removing the destination and any next
+    /// step. A field subject with following words can be a condition on
+    /// the edit. We cannot infer the end of that condition from a list of
+    /// familiar verbs. Literal quotes disambiguate it without clipping.
+    pub(super) fn ambiguous_payload(value: &str) -> bool {
+        let lower = value.to_ascii_lowercase();
+        let words = lower.split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        words.windows(2).enumerate().any(|(i,pair)| {
+            i > 0 && (Goal::box_role(pair[0]) || matches!(pair[0], "composer" | "draft")
+                || matches!((words[i-1],pair[0]), ("search","bar") | ("text","area")))
+        })
+    }
+
     pub(super) fn parse(request: &str) -> Option<Goal> {
         if request.chars().any(char::is_control) || request.contains(['\u{2028}','\u{2029}']) { return None; }
         let (prefix,body) = request.trim().split_once(',')?;
@@ -126,6 +140,28 @@ impl FieldState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unquoted_editor_conditions_cannot_become_dictation() {
+        for phrase in [
+            "provided the search box remains open",
+            "as long as the draft stays empty",
+            "provided the composer contains no text",
+            "assuming the notes field looks blank",
+            "provided the second text input exists",
+            "after the subject textbox clears",
+        ] {
+            for suffix in ["", " in the message box", " in the message box and press enter"] {
+                let request = format!("Type tea {phrase}{suffix}.");
+                assert!(Goal::parse(&request).is_none(),"{request}");
+            }
+            let data = format!("tea {phrase}");
+            let request = format!("Type “{data}” in the message box.");
+            let goal = Goal::parse(&request).unwrap();
+            assert_eq!(goal.handles["v1"],data);
+            assert_eq!(goal.field.as_deref(),Some("message box"));
+        }
+    }
+
     #[test]
     fn field_condition_is_a_single_edit_of_the_same_subject() {
         for request in [
