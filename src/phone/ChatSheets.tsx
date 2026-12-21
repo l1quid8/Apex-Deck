@@ -9,6 +9,7 @@ import { ageWords } from "../sidebarModel";
 import type { LinkView } from "../phoneRules";
 import type { Access, FolderListing, ParticipantConfig } from "../types";
 import { botNames, type ChatEntry, type ChatProfile, type LegacyChat } from "../chatCatalog";
+import { projectSubThreads, topLevelThreadCount } from "../subThreads.ts";
 import { startingBots } from "./chatRoutes";
 import { ArrowLeft, Check, ChevronRight, Folder, Lock, MessageSquare, Plus } from "./icons";
 
@@ -35,36 +36,52 @@ export function ChatRows(props: {
   onFold(): void; onOpen(row: ChatEntry): void; onMenu(row: ChatEntry): void; onArchived(): void;
 }) {
   const machine = (id: string) => props.machines.find((item) => item.id === id);
+  const projected = projectSubThreads(props.rows);
+  const rootCount = topLevelThreadCount(props.rows);
+  const renderRow = (row: ChatEntry, isChild: boolean) => {
+    const where = machine(row.hostId);
+    const waiting = props.waiting(row);
+    const busy = props.working(row) > 0;
+    const off = !where || where.status !== "online";
+    return (
+      <button key={`${row.hostId}/${row.id}`} type="button" className="ph-tl-thread"
+        data-sub-thread={isChild ? "true" : undefined}
+        style={isChild ? { paddingLeft: 28 } : undefined}
+        aria-label={`${row.title}. ${botNames(row)} on ${where?.name ?? "a machine this phone no longer has"}`}
+        onContextMenu={(event) => { event.preventDefault(); props.onMenu(row); }} onClick={() => props.onOpen(row)}>
+        {isChild && (
+          <svg aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" style={{ opacity: 0.72, flexShrink: 0, marginRight: 2 }}>
+            <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
+          </svg>
+        )}
+        {waiting ? <i className="ph-tl-dot wait" role="img" aria-label="Waiting to send" /> : busy ? <i className="ph-tl-dot work" role="img" aria-label="An agent is answering" /> : null}
+        <span className="ph-tl-l1"><span className="ph-tl-name">{row.title}</span><span className="ph-tl-age">{row.archived ? "Archived" : row.updatedAt ? ageWords(props.now - row.updatedAt) : "New"}</span></span>
+        <span className="ph-tl-l2">
+          <span className="ph-chat-stack" aria-hidden="true">{row.bots.slice(0, 3).map((bot) => { const face = legacyAppearance(bot.id); return <Avatar key={bot.id} seed={face.seed} color={face.color} size="sm" />; })}</span>
+          {waiting ? <><span className="ph-tl-warn">Waiting</span><span>·</span></> : null}
+          <span className="ph-tl-where">{botNames(row)}</span><span>·</span>
+          {where && <Dot status={where.status} />}{props.machineIcon(row.hostId, 12)}<span className="ph-chat-host">{where?.name ?? "Unpaired"}</span>
+          {off && !waiting && where ? <><span>·</span><span className="ph-tl-warn">{where.status === "offline" ? "Can't be reached" : "Connecting…"}</span></> : null}
+        </span>
+      </button>
+    );
+  };
   return (
     <section className="ph-tl-machine ph-chats" aria-label="Chats">
       <div className="ph-tl-heading">
         <button type="button" className="ph-tl-p ph-tl-section" aria-expanded={!props.folded} onClick={props.onFold}>
           <MessageSquare size={14} /><span className="ph-tl-pname">Chats</span>
-          {props.folded && <span className="ph-tl-count" aria-label={`${props.rows.length} chats`}>{props.rows.length}</span>}
+          {props.folded && <span className="ph-tl-count" aria-label={`${rootCount} chats`}>{rootCount}</span>}
           <span className="ph-tl-chev"><ChevronRight size={15} /></span>
         </button>
       </div>
-      {!props.folded && props.rows.map((row) => {
-        const where = machine(row.hostId);
-        const waiting = props.waiting(row);
-        const busy = props.working(row) > 0;
-        const off = !where || where.status !== "online";
-        return (
-          <button key={`${row.hostId}/${row.id}`} type="button" className="ph-tl-thread"
-            aria-label={`${row.title}. ${botNames(row)} on ${where?.name ?? "a machine this phone no longer has"}`}
-            onContextMenu={(event) => { event.preventDefault(); props.onMenu(row); }} onClick={() => props.onOpen(row)}>
-            {waiting ? <i className="ph-tl-dot wait" role="img" aria-label="Waiting to send" /> : busy ? <i className="ph-tl-dot work" role="img" aria-label="An agent is answering" /> : null}
-            <span className="ph-tl-l1"><span className="ph-tl-name">{row.title}</span><span className="ph-tl-age">{row.archived ? "Archived" : row.updatedAt ? ageWords(props.now - row.updatedAt) : "New"}</span></span>
-            <span className="ph-tl-l2">
-              <span className="ph-chat-stack" aria-hidden="true">{row.bots.slice(0, 3).map((bot) => { const face = legacyAppearance(bot.id); return <Avatar key={bot.id} seed={face.seed} color={face.color} size="sm" />; })}</span>
-              {waiting ? <><span className="ph-tl-warn">Waiting</span><span>·</span></> : null}
-              <span className="ph-tl-where">{botNames(row)}</span><span>·</span>
-              {where && <Dot status={where.status} />}{props.machineIcon(row.hostId, 12)}<span className="ph-chat-host">{where?.name ?? "Unpaired"}</span>
-              {off && !waiting && where ? <><span>·</span><span className="ph-tl-warn">{where.status === "offline" ? "Can't be reached" : "Connecting…"}</span></> : null}
-            </span>
-          </button>
-        );
-      })}
+      {!props.folded && projected.groups.map((group) => (
+        <div key={`${group.root.hostId}/${group.root.id}`}>
+          {renderRow(group.root, false)}
+          {group.children.map((child) => renderRow(child, true))}
+        </div>
+      ))}
+      {!props.folded && projected.orphans.map((orphan) => renderRow(orphan, true))}
       {!props.folded && props.rows.length === 0 && <p className="ph-tl-none">No chats yet. Tap + to start one.</p>}
       {!props.folded && props.archivedCount > 0 && <button type="button" className="ph-tl-archived" onClick={props.onArchived}>{props.showArchived ? "Hide archived" : `Show ${props.archivedCount} archived`}</button>}
     </section>

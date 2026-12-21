@@ -78,6 +78,7 @@ import { hostLabel } from "./previewAddress";
 import { CodeReview } from "./CodeReview";
 import { getReviewAttention, reviewUnavailable } from "./reviewQueue";
 import { copyMenuItems, paneMenuItems, projectMenuItems, type CopyKind, type PaneMenuAction, type ProjectMenuAction } from "./paneMenu";
+import { canNavigateThreadCitation, cleanParentId, formatDeleteFamilyTitle, readSubThreadFolds, SUB_THREADS_CAPABILITY, subThreadKey, writeSubThreadFolds, type ParsedThreadCitationLink, type SubThreadDeletePreview } from "./subThreads.ts";
 import { ProjectSidebar } from "./Sidebar";
 import { scheduledLoops } from "./scheduledSidebar.ts";
 import { runnerView } from "./runner/viewModel.ts";
@@ -259,6 +260,7 @@ export function App() {
   /** Search Deck: the setting to mark, the message to land on, and a counter that focuses the field. */
   const [settingsJump, setSettingsJump] = useState<{ id: string; nonce: number } | undefined>();
   const [reveal, setReveal] = useState<{ id: string; hostId: string; room: string; target: MessageTarget } | null>(null);
+  const [citationReveal, setCitationReveal] = useState<{ id: string; hostId: string; room: string; messageRef: string | null } | null>(null);
   const [searchFocus, setSearchFocus] = useState(0);
   /** False until settings.json has been read, so a file that can't be read is never overwritten. */
   const settingsRead = useRef(false);
@@ -524,7 +526,7 @@ export function App() {
   const [deleting, setDeleting] = useState<Set<string>>(new Set());
   const deleteTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   /** The latest delete, offered for undo. */
-  const [undoable, setUndoable] = useState<{ id: string; title: string } | null>(null);
+  const [undoable, setUndoable] = useState<{ id: string; title: string; memberIds?: string[] } | null>(null);
   /** The latest workspace removed from the list, offered for undo with the threads that were open. */
   const [undoableRemove, setUndoableRemove] = useState<{ id: string; name: string; reopen: string[] } | null>(null);
   const removeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -1670,29 +1672,99 @@ export function App() {
     else end();
   };
 
+  /** Create an explicit one-level sub-thread under `parent`. */
+  const createSubThread = async (parent: Pane) => {
+    const { hostId } = hostOfPane(parent);
+    if (cleanParentId(parent.id, parent.parentId)) {
+      toast("Sub-threads are limited to one level deep (1-level max).");
+      return;
+    }
+    if (offlineHost(hostId)) {
+      toast("Connect to this machine first.");
+      return;
+    }
+    const backend = backendFor(parent);
+    if (backend.supports?.(SUB_THREADS_CAPABILITY) !== true) {
+      toast("This machine doesn't support sub-threads yet.");
+      return;
+    }
+    const id = crypto.randomUUID();
+    try {
+      await backend.call("sub_thread_create", { parentId: parent.id, id });
+      // Expand parent fold so the new child is visible immediately.
+      const folds = readSubThreadFolds();
+      const fKey = subThreadKey(hostId, parent.id);
+      if (folds.delete(fKey)) writeSubThreadFolds(folds);
+      const child: Pane = {
+        id,
+        workspaceId: parent.workspaceId,
+        kind: "chat",
+        title: "New sub-thread",
+        parentId: parent.id,
+        activeAt: Date.now(),
+      };
+      setPanes((list) => (list.some((p) => p.id === id) ? list : [...list, child]));
+      focusPane(child);
+      void chats.refresh(hostId).catch(() => {});
+    } catch (error) {
+      toast(`Could not create sub-thread: ${String(error)}`);
+    }
+  };
+
   /** Delete a thread once the undo time runs out. Quitting before then keeps it. */
   const deleteThread = (pane: Pane) => {
-    setQuestion({
-      title: `Delete ${pane.title}?`,
-      body: "Its messages, pins and temp files are removed. This can't be undone after a few seconds.",
-      action: "Delete thread",
-      onConfirm: () => {
-        setDeleting((set) => new Set(set).add(pane.id));
-        takeOff(pane.id);
-        setUndoable({ id: pane.id, title: pane.title });
-        deleteTimers.current.set(pane.id, setTimeout(async () => {
-          deleteTimers.current.delete(pane.id);
-          try {
-            await backendFor(pane).roomDelete(pane.id);
-            setPanes((list) => list.filter((p) => p.id !== pane.id));
-          } catch (error) {
-            setStorageError(`Could not delete ${pane.title}: ${String(error)}`);
-          }
-          setDeleting((set) => { const next = new Set(set); next.delete(pane.id); return next; });
-          setUndoable((u) => (u?.id === pane.id ? null : u));
-        }, UNDO_MS));
-      },
-    });
+    void (async () => {
+      const backend = backendFor(pane);
+      let preview: SubThreadDeletePreview | null = null;
+      if (pane.kind === "chat" && backend.supports?.(SUB_THREADS_CAPABILITY) === true) {
+        try {
+          preview = await backend.call<SubThreadDeletePreview>("room_delete_preview", { id: pane.id });
+        } catch (error) {
+          setStorageError(`Could not check sub-threads for ${pane.title}: ${String(error)}`);
+          return;
+        }
+      }
+      const childCount = preview?.count ?? 0;
+      const memberIds = preview?.memberIds ?? [];
+      const token = preview?.token;
+      const title = formatDeleteFamilyTitle(pane.title, childCount);
+      const body = childCount > 0
+        ? `Its messages, ${childCount} sub-thread${childCount === 1 ? "" : "s"}, pins and temp files are removed. This can't be undone after a few seconds.`
+        : "Its messages, pins and temp files are removed. This can't be undone after a few seconds.";
+      setQuestion({
+        title,
+        body,
+        action: childCount > 0 ? "Delete family" : "Delete thread",
+        onConfirm: () => {
+          setDeleting((set) => {
+            const next = new Set(set);
+            next.add(pane.id);
+            for (const cid of memberIds) next.add(cid);
+            return next;
+          });
+          takeOff(pane.id);
+          for (const cid of memberIds) takeOff(cid);
+          setUndoable({ id: pane.id, title: pane.title, memberIds });
+          deleteTimers.current.set(pane.id, setTimeout(async () => {
+            deleteTimers.current.delete(pane.id);
+            try {
+              await backend.roomDelete(pane.id, token);
+              const removed = new Set([pane.id, ...memberIds]);
+              setPanes((list) => list.filter((p) => !removed.has(p.id)));
+            } catch (error) {
+              setStorageError(`Could not delete ${pane.title}: ${String(error)}`);
+            }
+            setDeleting((set) => {
+              const next = new Set(set);
+              next.delete(pane.id);
+              for (const cid of memberIds) next.delete(cid);
+              return next;
+            });
+            setUndoable((u) => (u?.id === pane.id ? null : u));
+          }, UNDO_MS));
+        },
+      });
+    })();
   };
 
   /** Delete a task's worker chat. The task and its result stay in Tasks; the host marks the chat deleted so it can't come back. */
@@ -1727,7 +1799,12 @@ export function App() {
     if (!undoable) return;
     clearTimeout(deleteTimers.current.get(undoable.id));
     deleteTimers.current.delete(undoable.id);
-    setDeleting((set) => { const next = new Set(set); next.delete(undoable.id); return next; });
+    const restoreIds = [undoable.id, ...(undoable.memberIds ?? [])];
+    setDeleting((set) => {
+      const next = new Set(set);
+      for (const id of restoreIds) next.delete(id);
+      return next;
+    });
     setUndoable(null);
   };
 
@@ -2122,6 +2199,7 @@ export function App() {
     } else if (action === "copy_address") {
       if (pane.url) void copyText(pane.url).then((ok) => toast(ok ? "Copied the address." : "Couldn't reach the clipboard, so nothing was copied."));
     } else if (action === "close") closePane(pane.id);
+    else if (action === "new_sub_thread") void createSubThread(pane);
     else if (action === "fork" || action === "export" || action === "share_pdf") {
       if (pane.closed) focusPane(pane);
       const id = `${++menuSeq.current}`;
@@ -2163,10 +2241,16 @@ export function App() {
     }
     const { workspace, hostId } = hostOfPane(pane);
     const found = agentsOn(hostId);
-    const items = paneMenuItems(pane.kind, { running: isRunning(runs[pane.id]), installed: toolInstalled(pane.agent, found), tool: toolName(pane.agent, found), folder: workspace?.path ?? "" }, { address: pane.url ?? "" }, { pinned: pane.pinned, unread: pane.unread, mac: isMac });
+    const isChild = Boolean(cleanParentId(pane.id, pane.parentId));
+    const subThreadDisabledReason = offlineHost(hostId)
+      ? "Connect to this machine first."
+      : backendFor(pane).supports?.(SUB_THREADS_CAPABILITY) === false
+        ? "This machine doesn't support sub-threads yet."
+        : undefined;
+    const items = paneMenuItems(pane.kind, { running: isRunning(runs[pane.id]), installed: toolInstalled(pane.agent, found), tool: toolName(pane.agent, found), folder: workspace?.path ?? "" }, { address: pane.url ?? "" }, { pinned: pane.pinned, unread: pane.unread, mac: isMac, isSubThread: isChild, subThreadDisabledReason });
     const ssh = hostId === "local" ? undefined : hostList.find((h) => h.id === hostId)?.ssh;
     const entries: MenuEntry[] = items.map((item) => ({
-      key: item.action, label: item.label, disabled: item.disabled, reason: item.reason, danger: item.danger, separated: item.separated, keys: item.keys,
+      key: item.action, label: item.label, disabled: item.disabled, reason: item.reason, danger: item.danger, separated: item.separated, keys: item.keys ?? item.hint,
       submenu: item.action === "project" ? projectEntries(pane)
         : item.submenu ? copyMenuItems({ hasReply: !!threadStatus[pane.id]?.hasReply, path: folderCopyText(chatFolder(pane, workspace), ssh), id: pane.id })
           .map((c) => ({ key: c.kind, label: c.label, side: c.side, disabled: c.disabled, reason: c.reason, onSelect: () => copyFromThread(pane, c.kind) })) : undefined,
@@ -3003,6 +3087,62 @@ export function App() {
     setReveal((current) => (current?.id === id ? null : current));
     if (changed) toast("Search Deck couldn’t verify the exact reply.");
   };
+  const onCitationRevealed = (id: string, missing: boolean) => {
+    setCitationReveal((current) => (current?.id === id ? null : current));
+    if (missing) toast("Source unavailable.");
+  };
+  const openThreadCitation = (sourceHostId: string, sourceRoomId: string, target: ParsedThreadCitationLink) => {
+    const hostId = sourceHostId || "local";
+    const hostOf = (pane: Pane) => { const w = workspaces.find((x) => x.id === pane.workspaceId); return w ? workspaceHost(w) : "local"; };
+    const knownRows: Array<{ id: string; hostId: string; parentId?: string; trashedAt?: number | null }> = [
+      ...(chats.catalog.hosts[hostId]?.rooms ?? []).map((row) => ({ id: row.id, hostId: row.hostId, parentId: row.parentId, trashedAt: row.trashedAt })),
+      ...viewPanes
+        .filter((pane) => pane.kind === "chat" && !deleting.has(pane.id))
+        .map((pane) => ({ id: pane.id, hostId: hostOf(pane), parentId: pane.parentId, trashedAt: null })),
+    ];
+    if (deleting.has(target.roomId) || !canNavigateThreadCitation(hostId, sourceRoomId, target.roomId, knownRows)) {
+      toast("Source unavailable.");
+      return;
+    }
+    const row = findRoom(chats.catalog, hostId, target.roomId);
+    const pane = viewPanes.find((p) => p.id === target.roomId && p.kind === "chat" && hostOf(p) === hostId);
+    if (!row && !pane) {
+      toast("Source unavailable.");
+      return;
+    }
+    if (row?.trashedAt) {
+      toast("Source unavailable.");
+      return;
+    }
+    // Expand parent fold if navigating to a hidden sub-thread.
+    const parentId = cleanParentId(target.roomId, row?.parentId ?? pane?.parentId);
+    if (parentId) {
+      const folds = readSubThreadFolds();
+      if (folds.delete(subThreadKey(hostId, parentId))) writeSubThreadFolds(folds);
+    }
+    const askReveal = () => {
+      if (target.messageRef) {
+        setCitationReveal({ id: `${Date.now()}:${target.roomId}:${target.messageRef}`, hostId, room: target.roomId, messageRef: target.messageRef });
+      }
+    };
+    if (pane) {
+      setOpenChat(null);
+      focusPane(pane);
+      askReveal();
+      return;
+    }
+    if (row && row.kind === "work") {
+      openWorkThread(row, row.id);
+      askReveal();
+      return;
+    }
+    if (row) {
+      setMainView({ kind: "workspace" });
+      setCreatingAssistant(false);
+      setOpenChat({ hostId, room: row.id });
+      askReveal();
+    }
+  };
   const createTaskWorkerThread = async (project:ProjectRef, profile:ParticipantConfig, assistant:AssistantRef) => {
     const workspace = resolveAssistantProject(project, workspaces, authenticatedProjectHost, canonicalProjectForWorkspace);
     if (!workspace || project.hostId !== assistant.hostId) throw new Error('Reconnect this project before choosing a worker.');
@@ -3439,7 +3579,9 @@ export function App() {
           {chatShown && (openChatRow
             ? <TalkOnlyChat onManageSkills={() => setSettingsOpen("extensions")} onOpenChat={id => setOpenChat({hostId:openChat!.hostId,room:id})} settings={settings} agents={agents} profiles={profiles} onProfilesChange={saveAgents} key={chatKey(openChat!)} row={openChatRow} chats={chats} onClose={() => setOpenChat(null)}
                 draft={chatDrafts[chatKey(openChat!)] ?? ""} onDraft={(text) => { const key = chatKey(openChat!); setChatDrafts((all) => ({ ...all, [key]: text })); }}
-                onOpenWork={openWorkThread} reveal={reveal && reveal.room === openChat!.room && reveal.hostId === openChat!.hostId ? reveal : undefined} onRevealed={onRevealed} />
+                onOpenWork={openWorkThread} reveal={reveal && reveal.room === openChat!.room && reveal.hostId === openChat!.hostId ? reveal : undefined} onRevealed={onRevealed}
+                citationReveal={citationReveal && citationReveal.room === openChat!.room && citationReveal.hostId === openChat!.hostId ? citationReveal : undefined} onCitationRevealed={onCitationRevealed}
+                onOpenThreadCitation={(target) => openThreadCitation(openChat!.hostId, openChat!.room, target)} />
             : <div className="picker"><p role="status">Opening the chat…</p><button onClick={() => setOpenChat(null)}>Close</button></div>)}
           <div className="workspace-canvas-content" style={{display:mainView.kind==='workspace'&&!creatingAssistant&&!chatShown?'flex':'none'}} inert={mainView.kind!=='workspace'||creatingAssistant||chatShown?true:undefined}>
           {section === "agents" && <AgentsSection agents={agents} backend={backend} profiles={profiles} disabledProviders={disabledProviders} onChange={saveAgents} addRequest={newAgentRequest} voiceSettings={settings.voice} />}
@@ -3535,7 +3677,7 @@ export function App() {
                         onOpenInBrowser={openInBrowser}
                       />
                     ) : (
-                      <ChatPane onManageSkills={() => setSettingsOpen("extensions")} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
+                      <ChatPane onManageSkills={() => setSettingsOpen("extensions")} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
                         const origin = designOrigin(pane, workspace);
                         openDesign(path, { ...origin, cwd: originCwd ?? origin.cwd });
                       }} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={findRoom(chats.catalog, hostOfPane(pane).hostId, pane.id)?.workingPhrases} codeRunButtons={settings.codeRunButtons} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />

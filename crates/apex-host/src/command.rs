@@ -683,6 +683,22 @@ pub enum Command {
     },
     RoomDelete {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_token: Option<String>,
+    },
+    RoomDeletePreview {
+        id: String,
+    },
+    SubThreadCreate {
+        parent_id: String,
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    LinkedThreadQuery {
+        source_id: String,
+        target_id: String,
+        question: String,
     },
     StartupFolders {},
     AgentsDetect {},
@@ -1567,6 +1583,8 @@ impl Command {
             | ProjectTriageMerge { .. }
             | ProjectTriageReady { .. }
             | SearchOpen { .. }
+            | SubThreadCreate { .. }
+            | LinkedThreadQuery { .. }
             | RefreshToolServers { .. } => Policy::PROTECTED,
             // Open at this gate, and useless without a grant: the search
             // module refuses both before any store is read.
@@ -1593,6 +1611,7 @@ impl Command {
             // Room
             RoomSteps { .. }
             | RoomDelete { .. }
+            | RoomDeletePreview { .. }
             | ListToolServers { .. }
             | ToolInventory { .. }
             | RoomDiff { .. }
@@ -2940,7 +2959,16 @@ impl Host {
             ApiKeyRemove { name } => {
                 reply(blocking(move || apex_adapters::keys::remove(&name)).await?)
             }
-            RoomDelete { id } => reply(self.room_delete_owned(id).await?),
+            RoomDelete { id, confirmation_token } => {
+                reply(self.room_delete_owned_confirmed(id, confirmation_token).await?)
+            }
+            RoomDeletePreview { id } => reply(self.room_delete_preview(id)?),
+            SubThreadCreate { parent_id, id, title } => {
+                reply(self.sub_thread_create(parent_id, id, title)?)
+            }
+            LinkedThreadQuery { source_id, target_id, question } => {
+                reply(self.linked_thread_query(source_id, target_id, question)?)
+            }
             StartupFolders {} => reply(self.startup_folders()),
             AgentsDetect {} => reply(self.agents_detect()),
             ListToolServers { room, agent } => reply(self.list_tool_servers(room, agent).await?),
@@ -4227,9 +4255,12 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 301);
+        assert_eq!(names.len(), 304);
         for name in [
             "settings_telemetry_layer_set",
+            "room_delete_preview",
+            "sub_thread_create",
+            "linked_thread_query",
             "usage_snapshot",
             "usage_plan_reset",
             "finance_snapshot",

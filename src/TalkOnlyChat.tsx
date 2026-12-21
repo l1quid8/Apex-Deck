@@ -11,11 +11,15 @@ import { type ChatEntry, type ChatProfile } from './chatCatalog';
 import type { AgentInfo, ParticipantConfig, RoomSnapshot, RoomState } from './types';
 import type { AppSettings } from './settings';
 import { deckClipboard } from "./copyText";
+import { cleanParentId, SUB_THREADS_CAPABILITY, type ParsedThreadCitationLink } from "./subThreads.ts";
 
 interface Props {
   /** A message Search Deck landed on in this chat. */
   reveal?: { id: string; target: import("./globalSearch.ts").MessageTarget };
   onRevealed?(id: string, changed: boolean): void;
+  citationReveal?: { id: string; messageRef: string | null };
+  onCitationRevealed?(id: string, missing: boolean): void;
+  onOpenThreadCitation?: (target: ParsedThreadCitationLink) => void;
   row: ChatEntry; chats: DesktopChats; settings: AppSettings; agents: AgentInfo[];
   profiles: ParticipantConfig[]; onProfilesChange(profiles: ParticipantConfig[]): void;
   draft: string; onDraft(text: string): void; onClose(): void;
@@ -82,10 +86,20 @@ export function TalkOnlyChat(props: Props) {
     live.current.onOpenChat(result.id);
     return title;
   };
+  const isChild = Boolean(cleanParentId(row.id, row.parentId));
+  const canCreateSubThread = !isChild && online && !row.promotedTo && raw?.supports?.(SUB_THREADS_CAPABILITY) === true;
+  const createSubThread = async () => {
+    if (!raw || !canCreateSubThread) return;
+    const id = `chat-${crypto.randomUUID()}`;
+    await raw.call('sub_thread_create', { parentId: row.id, id });
+    await chats.refresh(row.hostId);
+    live.current.onOpenChat(id);
+  };
   const entries:MenuEntry[] = [
     {key:'rename',label:'Rename…',disabled:!online || !!row.promotedTo,onSelect:()=>setRename(n=>n+1)},
-    {key:'move',label:'Move to a Work thread…',disabled:!online || !!row.promotedTo,onSelect:()=>setMoving(true)},
-    {key:'fork',label:'Copy into a new chat',separated:true,disabled:!online,onSelect:()=>command('fork')},
+    {key:'move',label:'Move to a Work thread…',disabled:!online || !!row.promotedTo || isChild,onSelect:()=>setMoving(true)},
+    {key:'new_sub_thread',label:'New sub-thread',side:isChild ? '1-level max' : undefined,reason:isChild ? '1-level max' : undefined,separated:true,disabled:!canCreateSubThread,onSelect:()=>act(createSubThread())},
+    {key:'fork',label:'Copy into a new chat',disabled:!online,onSelect:()=>command('fork')},
     {key:'export',label:'Export…',onSelect:()=>command('export')},
     {key:'pdf',label:'Share as PDF…',onSelect:()=>command('share_pdf')},
     {key:'copy',label:'Copy',submenu:[{key:'markdown',label:'Markdown',onSelect:()=>command('copy_markdown')},{key:'reply',label:'Last reply',onSelect:()=>command('copy_reply')}]},
@@ -120,7 +134,7 @@ export function TalkOnlyChat(props: Props) {
     <div className="pane-body">{backend ? <ChatPane key={key} talkOnly attach pane={{id:row.id,kind:'chat',workspaceId:'',title:row.title}} cwd="" backend={backend}
       chatDraft={props.draft} onChatDraft={props.onDraft} onChatSend={send} onManageSkills={props.onManageSkills} chatBlocked={blocked} chatReadOnly={!!row.promotedTo || !!ticket || moving} onChatAddBot={online?addBot:undefined} chatDelivery={delivery} onChatParticipants={setBots}
       agents={props.agents} profiles={props.profiles} onProfilesChange={props.onProfilesChange} disabledProviders={settings.disabledProviders} focused onActivity={()=>{}} onStatus={(_id,s)=>setStatus(s.text)}
-      reveal={props.reveal} onRevealed={props.onRevealed} onFork={fork} menuRequest={request} onMenuDone={()=>setRequest(undefined)} onCopy={text=>act(deckClipboard.writeText(text))}
+      reveal={props.reveal} onRevealed={props.onRevealed} citationReveal={props.citationReveal} onCitationRevealed={props.onCitationRevealed} onOpenThreadCitation={props.onOpenThreadCitation} onFork={fork} menuRequest={request} onMenuDone={()=>setRequest(undefined)} onCopy={text=>act(deckClipboard.writeText(text))}
       chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={row.workingPhrases} confirmSteer={settings.confirmSteer} landingTexture={settings.landingTexture} codeRunButtons={false} /> : <p role="status">The chat's machine is unavailable.</p>}</div>
   </section>;
 }

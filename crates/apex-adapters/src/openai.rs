@@ -139,6 +139,15 @@ impl OpenAiCompatParticipant {
         self
     }
 
+    /// Read-only linked sub-thread lookup as this talk-only chat's only tool
+    /// (zero file, shell, web, or MCP tools).
+    pub fn with_linked_threads_only(mut self, context: &crate::BuildContext) -> Self {
+        let mut tools = ToolBox::new_with_bot(context, self.config.id.as_str());
+        tools.linked_threads_only = true;
+        self.tools = Some(Arc::new(tools));
+        self
+    }
+
     /// Let the bot make pictures and videos when its model does, saving
     /// them in `dir`.
     pub fn with_media_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
@@ -513,8 +522,11 @@ impl Participant for OpenAiCompatParticipant {
                 let mut body = base.clone();
                 body["messages"] = json!(messages);
                 if let Some(turn) = &turn {
-                    body["tools"] = json!(turn.definitions());
-                    body["tool_choice"] = json!("auto");
+                    let defs = turn.definitions();
+                    if !defs.is_empty() {
+                        body["tools"] = json!(defs);
+                        body["tool_choice"] = json!("auto");
+                    }
                 }
                 if thinking_off {
                     body["thinking"] = json!({"type": "disabled"});

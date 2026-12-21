@@ -28,6 +28,7 @@ import { ConnectionBanner } from "./ConnectionBanner";
 import { subscribeToImports } from "./legacyImportRefresh.ts";
 import { LegacyBadge, LegacyImportPanel } from "./LegacyImportScreen";
 import { hostCanMutate } from "./hostAvailability";
+import { isThreadCitationUrl, parseThreadCitationLink, type ParsedThreadCitationLink } from "./subThreads.ts";
 import { createAttachRetry, createRoomRecovery, createRoomTotalsRefresh, isWaitingForOwner, loadRoomAttach, loadRoomState, loadRoomTotals, logMessageCollision, messageDedup, representedRoomEvent } from "./roomRecovery.ts";
 import { aboveAnchor } from "./floating";
 import { fitHeight, fitSteps } from "./fit";
@@ -267,6 +268,12 @@ interface Props {
   reveal?: { id: string; target: MessageTarget };
   /** `changed` when that message is gone or no longer the one that was found. */
   onRevealed?(id: string, changed: boolean): void;
+  /** Open a linked-thread citation (`apex-thread://...`) clicked inside a reply. */
+  onOpenThreadCitation?: (target: ParsedThreadCitationLink) => void;
+  /** A cited message landed on from a linked-thread citation link: scroll to it and outline it. */
+  citationReveal?: { id: string; messageRef: string | null };
+  /** `missing` when the cited message could not be found in this transcript. */
+  onCitationRevealed?: (id: string, missing: boolean) => void;
   /** Copy › text this thread built (as Markdown, or its last reply), for App to put on the clipboard. */
   onCopy?: (text: string, kind: "markdown" | "reply") => void;
   /** The request was taken, so a remount must not run it again. */
@@ -658,7 +665,7 @@ const MessageStamp = memo(function MessageStamp({ at, today }: { at: number; tod
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
-export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
+export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -1610,11 +1617,20 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
 
   /** Open a file, folder or web address a message links to. A local server opens in the Browser tab. */
   const openTarget = useCallback((target: string, reveal = false) => {
+    if (isThreadCitationUrl(target)) {
+      const parsed = parseThreadCitationLink(target);
+      if (parsed && onOpenThreadCitation) {
+        onOpenThreadCitation(parsed);
+      } else {
+        notify("Source unavailable.", "info");
+      }
+      return;
+    }
     if (talkOnly && !/^https?:\/\//i.test(target)) return;
     const address = /^https?:\/\//i.test(target) ? normalizeAddress(target) : null;
     if (address && isLocalHost(new URL(address).hostname) && preview.current) return preview.current(address, false);
     backend.openTarget(target, cwd || null, reveal).catch((error) => notify(`Could not open ${target}: ${String(error)}`, "error"));
-  }, [backend, cwd, talkOnly, notify]);
+  }, [backend, cwd, talkOnly, notify, onOpenThreadCitation]);
 
   // Paths named in code spans, asked about once per folder; a file written
   // later is picked up when the thread is opened again.
@@ -3414,6 +3430,42 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     setTimeout(() => mark.classList.remove("search-found"), 2100);
     onRevealed?.(reveal.id, false);
   }, [reveal, roomReady, entries]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Linked-thread citation jump: scroll to the cited message by `seq:<n>` or `clientMessageId`.
+  const citationRevealed = useRef("");
+  useEffect(() => {
+    if (!citationReveal || citationReveal.id === citationRevealed.current || !roomReady) return;
+    citationRevealed.current = citationReveal.id;
+    const ref = citationReveal.messageRef;
+    if (!ref) {
+      onCitationRevealed?.(citationReveal.id, false);
+      return;
+    }
+    let seq: number | null = null;
+    const seqMatch = /^seq:(\d+)$/.exec(ref);
+    if (seqMatch) {
+      seq = Number(seqMatch[1]);
+    } else {
+      const matched = entries.find(
+        (entry): entry is Extract<Entry, { kind: "message" }> =>
+          entry.kind === "message" && entry.message.clientMessageId === ref,
+      );
+      if (matched) seq = matched.message.seq;
+    }
+    const row = seq !== null ? scroller.current?.querySelector<HTMLElement>(`[data-seq="${seq}"]`) : null;
+    if (!row) {
+      onCitationRevealed?.(citationReveal.id, true);
+      return;
+    }
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    row.scrollIntoView({ behavior: calm ? "auto" : "smooth", block: "center" });
+    const mark = row.querySelector<HTMLElement>(":scope > .bubble") ?? row;
+    mark.classList.remove("search-found");
+    void mark.offsetWidth;
+    mark.classList.add("search-found");
+    setTimeout(() => mark.classList.remove("search-found"), 2100);
+    onCitationRevealed?.(citationReveal.id, false);
+  }, [citationReveal, roomReady, entries]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** The quick menu's Resets row for `p`'s provider, when it has granted any. */
   const resetsFor = (p: ParticipantConfig | undefined) => {

@@ -205,7 +205,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     roomCurate: (id) => call<CurateReply>("room_curate", { id }),
     roomCurateUndo: (id) => call<CurationUndo>("room_curate_undo", { id }),
     roomClose: (id) => call("room_close", { id }),
-    roomDelete: (id) => call("room_delete", { id }),
+    roomDelete: (id, confirmationToken?: string) => call("room_delete", confirmationToken ? { id, confirmationToken } : { id }),
     onRoomRunnerChanged: (cb) => transport.listen<{room: string; snapshot: import("./runner/types.ts").RunnerSnapshot | null}>("room-runner-changed", p => cb(p.room,p.snapshot)),
     roomRunnerState: (id) => call("room_runner_state", { id }),
     // Older hosts don't know the command; the sidebar's Scheduled list just stays empty.

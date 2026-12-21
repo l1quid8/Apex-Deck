@@ -14,7 +14,15 @@
 import type { AppSession } from "../types";
 
 /** The question asked before a thread is deleted on the phone. Nothing can bring it back. */
-export function deleteThreadWords(title: string): { title: string; body: string; action: string } {
+export function deleteThreadWords(title: string, childCount = 0): { title: string; body: string; action: string } {
+  if (childCount > 0) {
+    const noun = childCount === 1 ? "sub-thread" : "sub-threads";
+    return {
+      title: `Delete ${title} and ${childCount} ${noun}?`,
+      body: `Its messages, ${childCount} ${noun}, pins and temp files are removed from the machine. There is no undo here, and the Mac can't bring them back either.`,
+      action: "Delete family",
+    };
+  }
   return {
     title: `Delete ${title}?`,
     body: "Its messages, pins and temp files are removed from the machine. There is no undo here, and the Mac can't bring it back either.",
