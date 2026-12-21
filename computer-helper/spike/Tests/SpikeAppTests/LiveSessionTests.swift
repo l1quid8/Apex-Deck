@@ -59,6 +59,7 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     documentFront
   }
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { exactField }
+  func observeItem(_ item: LiveItemRequest, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { exactField }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { exactField != nil }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
     guard let exactField else { return nil }
@@ -1556,6 +1557,15 @@ final class LiveSessionTests: XCTestCase {
     checkDocumentAct(["kind":"replace","find":"Lunch","text":"Café"],other:["kind":"replace","find":"Lunch","text":"Cafe\u{301}"])
     checkDocumentAct(["kind":"save"],other:["kind":"undo"])
     checkDocumentAct(["kind":"undo"],other:["kind":"save"])
+  }
+
+  func testListItemProofSeparatesSelectionAndFolderNavigation() {
+    let pick = ["action":"select","name":"Folder"]
+    let open = ["action":"open_folder","name":"Folder"]
+    checkDocumentAct(pick,other:open,kind:"item")
+    checkDocumentAct(open,other:pick,kind:"item")
+    checkDocumentAct(["action":"select","name":"Café.pdf"],
+      other:["action":"select","name":"Cafe\u{301}.pdf"],kind:"item")
   }
 
   func testTabRequestBindsBothObservationsThroughApprovalAndNeverChangesIntoAClick() {

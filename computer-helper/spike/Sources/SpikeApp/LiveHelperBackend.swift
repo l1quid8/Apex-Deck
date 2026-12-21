@@ -230,6 +230,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   }
   private var namedWindow: NamedWindow?
   private var nativeTab: TabView?
+  private var nativeItem: ItemView?
   private typealias Player = LivePlayer<AXUIElement>
   private typealias PlayerView = (view: UInt64, scene: Player, start: Double, exempt: [CGRect], pause: Bool, exposed: Bool)
   private var nativePlayer: PlayerView?
@@ -374,6 +375,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     namedWindow = nil
     nativeEdit = nil
     nativeTab = nil
+    nativeItem = nil
     documentMenu = nil
     nativePlayer = nil
     pageTracker.reset()
@@ -717,6 +719,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     searchSource = nil
     nativeSearch = nil
     nativeTab = nil
+    nativeItem = nil
     webView = nil
     matchedTitle = nil
     #if APEX_DRIVER_PRACTICE
@@ -778,6 +781,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     searchSource = nil
     nativeSearch = nil
     nativeTab = nil
+    nativeItem = nil
     nativeEdit = nil
     documentMenu = nil
     nativePlayer = nil
@@ -1272,7 +1276,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// What kind of effect an act's verification must find (`ActionCheck.confirmed`).
   static func effectKind(_ act: LiveAct) -> ActionCheck.EffectKind {
     switch act {
-    case .click, .clickAt, .tab, .reveal: return .click
+    case .click, .clickAt, .tab, .item, .reveal: return .click
     case .scroll, .scrollAt: return .scroll
     case .replace, .typeText, .typeTextAt, .document: return .text
     case .pressKey, .pressKeyIn: return .key
@@ -1472,6 +1476,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     else { throw Refusal("target_gone") }
     guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
     try revalidateEditor(view:view,window:t,exempt:exempt)
+    if var candidate = nativeItem {
+      nativeItem = nil
+      guard candidate.refreshed, candidate.view == view, !candidate.checked,
+        candidate.capture.sameStream(as:captureFrame), candidate.epoch == latch.state().0,
+        let i = candidate.list.target(candidate.request),
+        !exempt.contains(where:{ $0.intersects(candidate.list.rows[i].field) }) else { throw Refusal("stale") }
+      candidate.exempt += exempt
+      candidate.checked = true
+      nativeItem = candidate
+    }
     resolved = nil
   }
 
@@ -1572,6 +1586,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     }
     if case .tab(let title) = act {
       return try switchTab(title,view:view,id:id,checkDelivery:checkDelivery)
+    }
+    if case .item(let item) = act {
+      return try applyItem(item,view:view,id:id,checkDelivery:checkDelivery)
     }
     if case .reveal(let ref) = act {
       return try revealPlayer(ref,view:view,id:id,checkDelivery:checkDelivery)
@@ -2067,7 +2084,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           guard t.app.isActive else { throw LiveNotDelivered(code: "target_changed") }
           #endif
           switch act {
-          case .document, .tab, .reveal: throw LiveNotDelivered(code:"bad_proposal")
+          case .document, .tab, .item, .reveal: throw LiveNotDelivered(code:"bad_proposal")
           case .click, .clickAt:
             do {
               try input.click(at: point, button: "left", count: 1, target: t, id: id, mode: delivery,
@@ -3289,6 +3306,7 @@ extension LiveHelperBackend {
 
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? {
     let previous = nativeTab
+    nativeItem = nil
     nativeTab = nil
     nativeEdit = nil
     nativePlayer = nil
@@ -3468,10 +3486,115 @@ extension LiveHelperBackend {
 }
 
 extension LiveHelperBackend {
+  private struct ItemView {
+    let request: LiveItemRequest
+    let view, epoch: UInt64
+    let capture: LiveCapture.ReadStamp
+    let list: LiveItemReader.List
+    let refreshed: Bool
+    var exempt: [CGRect]
+    var checked = false
+  }
+
+  private func itemList(_ t: WindowTarget) -> LiveItemReader.List? {
+    ax.withDeadline(0.50) {
+      guard let end = Thread.current.threadDictionary["axDeadline"] as? Double,
+        let list = LiveItemReader.read(t), ProcessInfo.processInfo.systemUptime < end
+      else { return nil }
+      return list
+    }
+  }
+
+  /// Keep the native handles in this helper. Only an opaque, view-bound
+  /// reference can go back to the Host, never a model or general click.
+  func observeItem(_ item: LiveItemRequest, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? {
+    let previous = nativeItem
+    nativeItem = nil
+    clearForDocumentWindow()
+    namedWindow = nil
+    searchSource = nil
+    nativeSearch = nil
+    #if APEX_DRIVER_PRACTICE
+    return nil
+    #else
+    let state = latch.state()
+    guard !state.1, state.2, let t = target, let stamp = captureFrame,
+      let list = itemList(t), let index = list.target(item),
+      ax.withDeadline(0.25,{ LiveItemReader.ready(list,request:item,in:t,exempt:exempt) })
+    else { return nil }
+    if let from {
+      guard let previous, !previous.refreshed, previous.request == item, previous.view == from,
+        previous.list == list, previous.epoch == state.0, previous.capture.sameStream(as:stamp)
+      else { return nil }
+    }
+    let field = list.rows[index].field
+    guard LiveNativePointer.owns(CGPoint(x:field.midX,y:field.midY),in:t),
+      stamp.sameStream(as:captureFrame), latch.state().0 == state.0 else { return nil }
+    nativeItem = ItemView(request:item,view:view,epoch:state.0,capture:stamp,list:list,
+      refreshed:from != nil,exempt:exempt)
+    observedWindowFrame = t.frame
+    return "e" + String(index+1)
+    #endif
+  }
+
+  private func applyItem(_ request: LiveItemRequest, view: UInt64, id: String,
+    checkDelivery: (Bool) throws -> Void) throws -> Bool? {
+    let candidate = nativeItem
+    nativeItem = nil
+    guard let t = target, let approved = candidate, approved.refreshed, approved.checked,
+      approved.view == view, approved.request == request, let index = approved.list.target(request)
+    else { throw LiveNotDelivered(code:"target_changed") }
+    let row = approved.list.rows[index]
+    let point = CGPoint(x:row.field.midX,y:row.field.midY)
+    let attempt = LiveDocumentAttempt()
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    func front() -> Bool {
+      t.app.isActive && !t.app.isTerminated && t.app.launchDate == t.launch &&
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+    }
+    func check() throws {
+      guard approved.capture.sameStream(as:captureFrame) else { throw LiveNotDelivered(code:"frame_changed") }
+      try checkDelivery(attempt.sent)
+      try latch.check(id,epoch:approved.epoch)
+    }
+    func gate() throws {
+      try Self.lastCheck(.foreground,stillOpen:check,targetInFront:front)
+    }
+    do {
+      try gate()
+      guard let latest = itemList(t), latest == approved.list else { throw Refusal("target_changed") }
+      try gate()
+      guard let permit = LiveNativePointer.permit(point,in:t),
+        ax.withDeadline(0.10,{ LiveItemReader.ready(latest,request:request,in:t,exempt:approved.exempt) })
+      else { throw Refusal("target_changed") }
+      let selected = [row.row] as CFArray
+      func last() throws {
+        if attempt.sent { try gate(); return }
+        try Self.finalRecipient(permit,id:id,latch:latch,epoch:approved.epoch,open:check,
+          front:front,idle:{ Input.idlePointer() })
+      }
+      try attempt.set(gate:last) {
+        switch request.action {
+        case .select:
+          return AXUIElementSetAttributeValue(latest.outline,"AXSelectedRows" as CFString,selected)
+        case .openFolder:
+          return AXUIElementPerformAction(row.label,"AXOpen" as CFString)
+        }
+      }
+      guard try latest.confirm(request,check:gate,read:{ self.itemList(t) }) else { throw Refusal("target_changed") }
+      try gate()
+      return true
+    } catch { throw Self.settled(error,sent:attempt.sent,acting:false) }
+  }
+}
+
+extension LiveHelperBackend {
   /// No keyboard emulation, pasteboard, selection retry or synthetic Return.
   /// A document window ref has no authority over the general view table.
   private func clearForDocumentWindow() {
     nativeEdit = nil
+    nativeItem = nil
     nativeTab = nil
     documentMenu = nil
     nativePlayer = nil

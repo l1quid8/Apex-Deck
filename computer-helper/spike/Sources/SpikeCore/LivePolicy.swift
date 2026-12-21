@@ -25,6 +25,8 @@ public enum LiveEffect: Equatable {
   case document
   /// A separately bound native tab, never a model-proposed selector.
   case tab
+  /// A local file list action. The model cannot provide a path or choose a row.
+  case item
   /// A move onto a proven player control. No button event.
   case reveal(ref: String)
   case click(ref: String)
@@ -110,6 +112,12 @@ public enum LivePolicy {
     view: UInt64, ledger: LiveActionLedger) -> LiveDecision {
     if let error = invalidBinding(binding,state:state,view:view) { return error }
     return checked(.document,level:level,binding:binding,state:state,ledger:ledger)
+  }
+
+  public static func checkItem(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
+    view: UInt64, ledger: LiveActionLedger) -> LiveDecision {
+    if let error = invalidBinding(binding,state:state,view:view) { return error }
+    return checked(.item,level:level,binding:binding,state:state,ledger:ledger)
   }
 
   public static func checkTab(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,

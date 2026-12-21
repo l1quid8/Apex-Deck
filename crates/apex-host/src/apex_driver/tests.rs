@@ -1546,6 +1546,66 @@ mod live {
     }
 
     #[tokio::test]
+    async fn local_list_item_needs_two_matching_reads_and_one_verified_effect() {
+        for (request, action, name) in [
+            ("Select Field Trip.pdf.", "select", "Field Trip.pdf"),
+            ("Open the folder named Maps.", "open_folder", "Maps"),
+        ] {
+            for mode in ["ok", "missing", "wrong_ref", "extra", "unsupported", "uncertain", "refused", "bare"] {
+                let d = decider(|_,r| Ok(finish(view_of(r))), false);
+                let helper: Arc<Reply> = Arc::new(move |m,p| {
+                    if m == "driver/observe" && p["native_action"] == "item" {
+                        if mode == "missing" { return Some(json!({})); }
+                        let mut v = json!({"native_kind":"item", "view":p["view"], "native_ref":"e4"});
+                        if p["view"]==2 && mode=="wrong_ref" { v["native_ref"] = json!("e5"); }
+                        if mode=="extra" { v["path"] = json!(true); }
+                        return Some(v);
+                    }
+                    let mut reply = default_reply(m,p)?;
+                    if m=="driver/target" && mode!="unsupported" { reply["bundle_id"] = json!("com.apple.finder"); }
+                    if m=="driver/act" && mode!="bare" {
+                        reply["detail"] = json!("changed");
+                        if mode=="uncertain" { reply["status"] = json!("uncertain"); }
+                    }
+                    Some(reply)
+                });
+                let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+                r.autopilot.store(mode!="refused",Ordering::SeqCst);
+                goal(&mut r.app,request).await;
+                if mode=="refused" {
+                    let cue = r.app.until(|v| is_confirm(v) || v["phase"]=="ready").await.pop().unwrap();
+                    assert!(is_confirm(&cue));
+                    assert!(cue["message"]["spans"][0]["text"].as_str().unwrap().contains(name));
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                        "session":r.app.session,"action_id":cue["action_id"],"approved":false}}));
+                }
+                let done = r.app.goal_over().await;
+                assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+                let success = if action=="select" {"Selected the requested item"} else {"Opened the requested folder"};
+                assert_eq!(last_text(&done).contains(success),mode=="ok","{mode}: {}",last_text(&done));
+                r.app.send("continue",json!({})).await;
+                r.app.until(|v|v["phase"]=="ready").await;
+                assert_eq!(r.count("driver/act"),usize::from(matches!(mode,"ok"|"uncertain"|"bare")),"{mode}");
+                assert_eq!(r.count("driver/observe"),match mode {
+                    "unsupported"=>0, "missing"|"extra"=>1, _=>2
+                },"{mode}");
+                assert_eq!(r.count("driver/navigate"),0);
+                let operation = json!({"action":action,"name":name});
+                for (method,p) in r.log.lock().unwrap().iter() {
+                    if method=="driver/observe" {
+                        assert_eq!(p["detail"],"ax");
+                        assert_eq!(p["item"],operation);
+                        if p["view"]==2 { assert_eq!(p["native_from"],1); }
+                    } else if method=="driver/act" {
+                        assert_eq!(p["proposal"],json!({"verb":"item","view":2,"operation":operation}));
+                        assert_eq!(p.as_object().unwrap().len(),3);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn opening_a_named_link_does_not_create_a_blank_tab_or_lose_the_link() {
         for mode in ["ok","unsupported","changed","untrusted","extra","decline","uncertain","bare","invalid"] {
             // A model may propose a blank tab before preserving the source

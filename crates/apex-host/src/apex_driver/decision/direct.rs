@@ -5,6 +5,8 @@
 use super::{confirm_and_act, Dispatch, Goal, Level, ReceiptStatus, Run};
 use apex_core::computer_live::is_element_ref;
 use serde_json::{json, Value};
+mod item;
+use item::Action as ItemAction;
 
 pub(super) enum Operation<'a> {
     NewLine(&'a str),
@@ -16,6 +18,7 @@ pub(super) enum Operation<'a> {
     Save,
     Tab(&'a str),
     OpenLink(&'a str),
+    Item(ItemAction, &'a str),
 }
 
 impl Operation<'_> {
@@ -30,6 +33,7 @@ impl Operation<'_> {
             Self::Save => json!({"kind":"save"}),
             Self::Tab(title) => json!({"title":title}),
             Self::OpenLink(title) => json!({"title":title,"disposition":"new_active"}),
+            Self::Item(action,name) => json!({"action":action.wire(),"name":name}),
         }
     }
 
@@ -44,6 +48,8 @@ impl Operation<'_> {
             Self::Save => "Save the focused document at its current location?".into(),
             Self::Tab(title) => format!("Switch to the existing tab “{title}”?"),
             Self::OpenLink(title) => format!("Open “{title}” in a new tab and switch to it?"),
+            Self::Item(ItemAction::Select,name) => format!("Select “{name}” in the current folder?"),
+            Self::Item(ItemAction::OpenFolder,name) => format!("Open the folder “{name}” in this window?"),
         }
     }
 }
@@ -93,6 +99,9 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
     let lower = goal.text.trim().to_ascii_lowercase();
     let words: Vec<_> = lower.strip_suffix('.').unwrap_or(&lower).split_whitespace().collect();
     let link = link_disposition(&words)?;
+    if !link {
+        if let Some(item) = item::parse(goal,&words)? { return Ok(Some(item)); }
+    }
     if goal.field.is_some() || goal.then.is_some() { return if link { Err(()) } else { Ok(None) }; }
     let literal = |key: &str| -> Result<&str, ()> {
         goal.handles.get(key).map(String::as_str).filter(|s| {
@@ -271,7 +280,11 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     }
     let opening = matches!(op, Operation::OpenLink(_));
     let tab = opening || matches!(op, Operation::Tab(_));
-    let kind = if tab { "tab" } else { "document" };
+    let item = matches!(op, Operation::Item(..));
+    let kind = if item { "item" } else if tab { "tab" } else { "document" };
+    if item && run.core.lock().unwrap().target_bundle.as_deref() != Some("com.apple.finder") {
+        return run.end(gen,"steer","item_unavailable","I need a local file list in front");
+    }
     if tab && !run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::super::navigation::browser_bundle) {
         return run.end(gen,"steer","tab_unavailable","I need a browser in front to switch tabs");
     }
@@ -293,6 +306,9 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     run.deps.activity.log("observe",json!({"view":initial,"parsed":field.is_some()}));
     if field.is_some_and(|(_,focused)| focused) { return Some(()); }
     if field.is_none() {
+        if item {
+            return run.end(gen,"steer","item_unavailable","I couldn't confirm one visible local item with that exact name");
+        }
         if locating {
             return run.end(gen,"steer","document_unavailable","I couldn't identify one open document with that exact name");
         }
@@ -314,6 +330,7 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
     let matched = frame.0 == current.0 && fresh.as_ref().and_then(|v| reference(v,view,kind,locating)) == field;
     run.deps.activity.log("native_refresh",json!({"view":view,"matched":matched,"repainted":frame.1!=current.1}));
     if !matched {
+        if item { return run.end(gen,"steer","item_changed","The file list changed, so I stopped"); }
         if tab { return run.end(gen,"steer","tab_changed","The browser changed, so I stopped"); }
         return run.end(gen,"steer","document_changed","The document or selection changed, so I stopped");
     }
@@ -330,6 +347,8 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
         Operation::Save => "Requesting Save",
         Operation::Tab(..) => "Switching tabs",
         Operation::OpenLink(..) => "Opening the link in a new tab",
+        Operation::Item(ItemAction::Select,_) => "Selecting the item",
+        Operation::Item(ItemAction::OpenFolder,_) => "Opening the folder",
         _ => "Editing the document",
     };
     let receipt = confirm_and_act(run,gen,view,Dispatch::Direct(&bound),doing,&op.question(),None,None,false,current,None).await?;
@@ -346,6 +365,17 @@ async fn perform(run: &Run, gen: u64, rev: u64, level: Level, op: Operation<'_>)
             Some(())
         } else {
             run.end(gen,"warn","document_unverified","I couldn't verify the window switch, so I stopped before editing")
+        };
+    }
+    if let Operation::Item(action,_) = op {
+        return if confirmed {
+            let result = match action {
+                ItemAction::Select => "Selected the requested item",
+                ItemAction::OpenFolder => "Opened the requested folder",
+            };
+            run.end(gen,"status","item_verified",result)
+        } else {
+            run.end(gen,"warn","item_unverified","I couldn't verify the result in this folder, so I stopped")
         };
     }
     if opening {
