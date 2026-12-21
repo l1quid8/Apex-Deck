@@ -3039,6 +3039,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   };
   const admittingOwn = useRef(false);
   const [ownSending, setOwnSending] = useState(false);
+  const sendChecks = useRef({ participants, serverLists, providerModels });
+  sendChecks.current = { participants, serverLists, providerModels };
   // This identity covers only the unsent, active room draft. Its text
   // can change which bots a future Send would address. Typing carries
   // no permission to deliver it. Retire on any confirmed audience change.
@@ -3050,8 +3052,6 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const bindComposer = useMemo(() => composerRef(bindInput, activeEditor), [
     bindInput, activeEditor, draftOwner, dock?.target, dock?.slot, audience,
   ]);
-  const sendChecks = useRef({ participants, serverLists, providerModels });
-  sendChecks.current = { participants, serverLists, providerModels };
   const checkSend = (to: string[], servers: string[], pictures: boolean): string | null => {
     const now = sendChecks.current;
     const images = pictures && imageNoticeFor(to, now.participants, now.providerModels);
