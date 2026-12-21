@@ -65,6 +65,70 @@ public enum LiveText {
   }
 }
 
+/// One element exactly as read at one moment: raw role and subrole, the label (title, else description) and value
+/// whole (never cleaned, cut or published; no value for a secure field or one that couldn't be read), and the enabled
+/// state as read (nil when it couldn't be read, never assumed true). Every check right before input compares the
+/// element against this, not the signature (primitive review of the ab9f59fb candidate: a label or draft that changed
+/// past the signature's first 120 characters, or only in a line break, and an enabled state that stopped reading,
+/// still passed).
+public struct LiveExact: Equatable {
+  public let role: String
+  public let subrole: String
+  public let label: [UInt16]
+  /// The title and the description each whole, as read (nil when unreadable): the label shows only one of them, and a
+  /// field titled "Message" whose description went from "To Amber" to "To Blue" kept its label (primitive review of the
+  /// 011479e5 candidate: the Return still went).
+  public let title: [UInt16]?
+  public let description: [UInt16]?
+  public let value: [UInt16]?
+  public let enabled: Bool?
+  public init(role: String, subrole: String, label: String, value: String?, enabled: Bool?, title: String?,
+              description: String?) {
+    let secure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    self.role = role; self.subrole = subrole; self.label = Array(label.utf16)
+    self.title = title.map { Array($0.utf16) }; self.description = description.map { Array($0.utf16) }
+    self.value = secure ? nil : value.map { Array($0.utf16) }; self.enabled = enabled
+  }
+
+  /// The same element, apart from its value: role, subrole, label, title, description and enabled state, each as read
+  /// both times.
+  public func sameKind(_ other: LiveExact) -> Bool {
+    role == other.role && subrole == other.subrole && label == other.label && title == other.title
+      && description == other.description && enabled == other.enabled
+  }
+
+  /// A later read may act on it: its role reads, it isn't disabled, and an enabled state read before still reads
+  /// (losing evidence is never permission).
+  public static func enabledHolds(_ before: Bool?, _ now: Bool?) -> Bool {
+    now != false && (before == nil || now != nil)
+  }
+}
+
+/// The scroll area a named list, table or outline sat in when the view read it, found on the way down from the window
+/// (primitive review of 6359e2bc: the list "Messages" moved from area "Conversation A" to "Conversation B" between the
+/// look and the scroll, and the scroll bound B, the area it found then, so all three wheel events reached B and B's
+/// bar verified them). Helper-local, never on the wire, and kept whether or not the area itself was projected.
+public enum LiveArea<H> {
+  /// No scroll area above it: every element on the way down from the window read its role, and none was one.
+  case outside
+  /// The nearest scroll area above it, exactly as it read then.
+  case area(H, LiveExact)
+  /// A role on the way down, or the area itself, didn't read: nothing may scroll the list.
+  case unknown
+
+  /// What the children of an element see, when the element itself sees `self`: a scroll area (read whole by `read`)
+  /// becomes the nearest one, an element whose role didn't read makes it unknown, anything else passes it on.
+  public func below(role: String?, handle: H, read: () -> LiveExact?) -> LiveArea<H> {
+    guard let role, !role.isEmpty else { return .unknown }
+    guard role == "AXScrollArea" else { return self }
+    guard let exact = read(), !exact.role.isEmpty else { return .unknown }
+    return .area(handle, exact)
+  }
+
+  /// Roles that record the area they sit in: the named containers that can be scrolled without being the scroll area.
+  public static var recorded: Set<String> { ["AXList", "AXTable", "AXOutline"] }
+}
+
 /// One AX node as the projector read it. `frame` is global points.
 /// Where in the window a node sits. Decides which nodes survive when the window has more than
 /// `maxElements` of them.
@@ -77,16 +141,23 @@ public struct LiveNode<H> {
   public var role: String, subrole: String, label: String
   public var value: String?
   public var enabled: Bool
+  /// The enabled state exactly as read: nil when it couldn't be (`enabled` then shows true).
+  public var enabledRead: Bool?
+  /// The title and the description each exactly as read, nil when unreadable (`LiveExact.title`, `.description`).
+  public var titleRead: String?
+  public var descriptionRead: String?
   public var frame: CGRect?
   public var actions: [String]
   public var handle: H
   /// Set for a line of text read off the frame (`handle` is then the element under it). Never on the wire.
   public var recognized: LiveRecognized?
+  /// For a list, table or outline: the scroll area it sat in when read (`LiveArea`). nil otherwise.
+  public var area: LiveArea<H>?
   public init(role: String, subrole: String = "", label: String, value: String? = nil, enabled: Bool = true,
               frame: CGRect?, actions: [String] = [], handle: H, zone: LiveZone = .body, focused: Bool = false) {
     self.zone = zone; self.focused = focused
     self.role = role; self.subrole = subrole; self.label = label; self.value = value
-    self.enabled = enabled; self.frame = frame; self.actions = actions; self.handle = handle
+    self.enabled = enabled; self.enabledRead = enabled; self.frame = frame; self.actions = actions; self.handle = handle
   }
 }
 
@@ -101,8 +172,20 @@ public struct LiveEntry<H> {
   public let signature: String
   /// A line of text read off the frame: `handle`, `role`, `frame` and `signature` are its backing element's.
   public let recognized: LiveRecognized?
-  public init(handle: H, role: String, frame: CGRect, signature: String = "", recognized: LiveRecognized? = nil) {
+  /// The element's whole value as it read when projected, UTF-16 unit by unit: never cleaned, cut or published, and
+  /// nil when it couldn't be read or the element is secure. A draft that changed past what the signature keeps (its
+  /// first 120 characters, line breaks dropped) still differs here (primitive review of the 0a262acf candidate).
+  public let value: [UInt16]?
+  /// The element exactly as projected (for a word or pixel, its backing element's): what every check before input
+  /// compares. nil only for an entry built without a read, which no check accepts.
+  public let exact: LiveExact?
+  /// For a list, table or outline: the scroll area it sat in when the view read it (`LiveArea`). nil for anything
+  /// else, and for a line of text read off the frame; a named scroll of a container with none never goes.
+  public let area: LiveArea<H>?
+  public init(handle: H, role: String, frame: CGRect, signature: String = "", recognized: LiveRecognized? = nil,
+              value: [UInt16]? = nil, exact: LiveExact? = nil, area: LiveArea<H>? = nil) {
     self.handle = handle; self.role = role; self.frame = frame; self.signature = signature; self.recognized = recognized
+    self.value = value; self.exact = exact; self.area = area
   }
 
   /// Secure fields contribute no value. Text is cleaned exactly as the projection cleans it.
@@ -200,9 +283,14 @@ public enum LiveObservationBuilder {
                              enabled: n.enabled, frame: [r.x, r.y, r.w, r.h],
                              value: secure ? nil : n.value.map { LiveText.clean($0) }, actions: actions))
       table[ref] = n.recognized.map {
-        LiveEntry(handle: n.handle, role: $0.backingRole, frame: $0.backingFrame, signature: $0.backingSignature, recognized: $0)
+        LiveEntry(handle: n.handle, role: $0.backingRole, frame: $0.backingFrame, signature: $0.backingSignature, recognized: $0,
+                  exact: $0.backingExact)
       } ?? LiveEntry(handle: n.handle, role: role, frame: f,
-                     signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure))
+                     signature: LiveEntry<H>.signature(label: n.label, value: n.value, enabled: n.enabled, secure: secure),
+                     value: secure ? nil : n.value.map { Array($0.utf16) },
+                     exact: LiveExact(role: n.role, subrole: n.subrole, label: n.label, value: n.value, enabled: n.enabledRead,
+                                       title: n.titleRead, description: n.descriptionRead),
+                     area: n.area)
     }
     return (LiveObservation(view: view, scene: scene, app: app, windowTitle: title, imageSize: size,
                             elements: out, image: image, withheld: nil), table)

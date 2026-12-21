@@ -26,8 +26,11 @@ final class LiveKeysTests: XCTestCase {
     }
   }
 
-  func testTypeTextRulesAllowNewlineAndTabOnly() {
-    XCTAssertTrue(LivePolicy.typeTextOK("a\nb\tc"))
+  func testTypeTextRulesAllowNoControlCharacters() {
+    XCTAssertTrue(LivePolicy.typeTextOK("a b c"))
+    for hidden in ["a\nb", "a\tb", "hello\n", "hello\n\n", "a\u{85}b", "a\u{7f}b"] {
+      XCTAssertFalse(LivePolicy.typeTextOK(hidden), hidden)
+    }
     XCTAssertTrue(LivePolicy.typeTextOK(String(repeating: "x", count: 4000)))
     for bad in ["", String(repeating: "x", count: 4001), "a\rb", "a\u{1b}b", "a\u{2028}b", "a\u{0}b"] {
       XCTAssertFalse(LivePolicy.typeTextOK(bad), bad)

@@ -99,11 +99,17 @@ pub enum Verb {
     /// `target` is `Ref` or `At`.
     Point { target: Target },
     Click { target: String },
+    /// A click on a pixel of the screenshot the model was shown (`[x, y]` in image pixels).
+    ClickAt { at: [u32; 2] },
     Scroll { target: String, direction: Direction, steps: u8 },
+    /// Scroll with the pointer over a screenshot pixel.
+    ScrollAt { at: [u32; 2], direction: Direction, steps: u8 },
     ReplaceField { target: String, value: String },
     /// Insert text at the caret without replacing anything. `target` (optional) is focused first;
     /// `value` is a value handle the host resolves.
     TypeText { target: Option<String>, value: String },
+    /// `type_text` that first clicks a screenshot pixel (which must land in an editable field).
+    TypeTextAt { at: [u32; 2], value: String },
     /// A key or shortcut such as `return` or `cmd+t`; always passes `is_key_combo`.
     PressKey { keys: String },
     Wait { predicate: WaitPredicate, target: Option<String>, seconds: u8 },
@@ -307,6 +313,21 @@ fn ref_list(v: Strict, max: usize) -> Result<Vec<String>, ProposalError> {
     items.into_iter().map(element_ref).collect()
 }
 
+enum Spot {
+    Ref(String),
+    At([u32; 2]),
+}
+
+/// Exactly one of `ref` / `at` (a screenshot pixel).
+fn spot(f: &mut Fields) -> Result<Spot, ProposalError> {
+    match (take(f, "ref"), take(f, "at")) {
+        (Some(_), Some(_)) => Err(ProposalError::BadValue),
+        (None, None) => Err(ProposalError::MissingKey),
+        (Some(r), None) => Ok(Spot::Ref(element_ref(r)?)),
+        (None, Some(a)) => Ok(Spot::At(int_array::<2>(a, 2)?)),
+    }
+}
+
 fn int_array<const N: usize>(v: Strict, min_from: usize) -> Result<[u32; N], ProposalError> {
     let Strict::Arr(items) = v else { return Err(ProposalError::BadValue) };
     if items.len() != N {
@@ -378,10 +399,10 @@ fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
     let allowed: &[&str] = match verb_name.as_str() {
         "inspect" => &["view", "ref", "crop"],
         "point" => &["view", "ref", "at"],
-        "click" => &["view", "ref"],
-        "scroll" => &["view", "ref", "direction", "steps"],
+        "click" => &["view", "ref", "at"],
+        "scroll" => &["view", "ref", "at", "direction", "steps"],
         "replace_field" => &["view", "ref", "value"],
-        "type_text" => &["view", "ref", "value"],
+        "type_text" => &["view", "ref", "at", "value"],
         "press_key" => &["view", "keys"],
         "wait" => &["view", "predicate", "ref", "seconds"],
         "ask" => &["view", "reason", "candidates"],
@@ -408,15 +429,22 @@ fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
             };
             if verb_name == "inspect" { Verb::Inspect { target } } else { Verb::Point { target } }
         }
-        "click" => Verb::Click { target: element_ref(need(&mut f, "ref")?)? },
-        "scroll" => Verb::Scroll {
-            target: element_ref(need(&mut f, "ref")?)?,
-            direction: en(
+        "click" => match spot(&mut f)? {
+            Spot::Ref(target) => Verb::Click { target },
+            Spot::At(at) => Verb::ClickAt { at },
+        },
+        "scroll" => {
+            let target = spot(&mut f)?;
+            let direction = en(
                 need(&mut f, "direction")?,
                 &[("up", Direction::Up), ("down", Direction::Down)],
-            )?,
-            steps: uint(need(&mut f, "steps")?, 1, 5)? as u8,
-        },
+            )?;
+            let steps = uint(need(&mut f, "steps")?, 1, 5)? as u8;
+            match target {
+                Spot::Ref(target) => Verb::Scroll { target, direction, steps },
+                Spot::At(at) => Verb::ScrollAt { at, direction, steps },
+            }
+        }
         "replace_field" => {
             let target = element_ref(need(&mut f, "ref")?)?;
             let value = text(need(&mut f, "value")?)?;
@@ -426,12 +454,17 @@ fn build(mut f: Fields) -> Result<Proposal, ProposalError> {
             Verb::ReplaceField { target, value }
         }
         "type_text" => {
-            let target = take(&mut f, "ref").map(element_ref).transpose()?;
+            let r = take(&mut f, "ref");
+            let a = take(&mut f, "at");
             let value = text(need(&mut f, "value")?)?;
             if !is_value_handle(&value) {
                 return Err(E::BadValue);
             }
-            Verb::TypeText { target, value }
+            match (r, a) {
+                (Some(_), Some(_)) => return Err(E::BadValue),
+                (None, Some(a)) => Verb::TypeTextAt { at: int_array::<2>(a, 2)?, value },
+                (r, None) => Verb::TypeText { target: r.map(element_ref).transpose()?, value },
+            }
         }
         "press_key" => {
             let keys = text(need(&mut f, "keys")?)?;

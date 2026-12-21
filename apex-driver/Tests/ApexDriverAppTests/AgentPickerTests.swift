@@ -181,6 +181,24 @@ struct DriverWireParserTests {
         }
         let four: [String: Any] = ["decide": true, "supervised": true, "voice_local": false, "voice_cloud": false]
         #expect(try parse(four)?.autopilot == false)
+        // The old Venice-only switch is gone: the host no longer sends it, and the app refuses it.
+        #expect(throws: (any Error).self) { try parse(four.merging(["venice_screenshots": true]) { $1 }) }
+        // Vision is a property of the profile, recorded by the host's image test.
+        let payload = try jsonData(["version": 1, "state": "profiles", "capabilities": four, "profiles": [
+            ["id": "sees", "name": "Flash", "level": "supervised", "vision": true],
+            ["id": "text", "name": "Flash", "level": "supervised", "vision": false],
+            ["id": "old", "name": "Flash", "level": "supervised"]
+        ]])
+        let settings = try RuntimeSession.parseDriverSettings(payload)
+        #expect(settings.profiles.map { $0.vision } == [true, false, false])
+        #expect(throws: (any Error).self) {
+            try RuntimeSession.parseProfiles(try jsonData(["version": 1, "state": "profiles", "profiles": [
+                ["id": "x", "name": "Flash", "level": "supervised", "vision": "yes"]]]))
+        }
+        #expect(throws: (any Error).self) {
+            try RuntimeSession.parseProfiles(try jsonData(["version": 1, "state": "profiles", "profiles": [
+                ["id": "x", "name": "Flash", "level": "supervised", "venice_screenshots": true]]]))
+        }
         #expect(try parse(four.merging(["autopilot": true]) { $1 })?.autopilot == true)
         // Autopilot never reads on without supervised.
         let off = ["decide": true, "supervised": false, "voice_local": false, "voice_cloud": false, "autopilot": true] as [String: Any]
@@ -881,6 +899,8 @@ struct AgentPickerControllerTests {
 
         try await waitUntil { ui.model.phase == .consent && prompts.withLock { $0 } == 1 }
         #expect(!daemon.server.hasPendingInput())
+        ui.chooseProfile("profile-full")
+        #expect(ui.selectedProfile == "profile-preset")
         ui.stop()
     }
 
@@ -1022,6 +1042,9 @@ struct AgentPickerControllerTests {
         try firstDaemon.answer("ready")
         try await waitUntil { ui.model.phase == .ready && !ui.busy }
 
+        // The raw Model submenu must also keep showing the consented profile.
+        ui.chooseProfile("profile-b")
+        #expect(ui.selectedProfile == "profile-a")
         // Mid-drive switch while ready must be blocked.
         ui.chooseAgent("driver-b")
         #expect(ui.activeAgent?.id == "driver-a")

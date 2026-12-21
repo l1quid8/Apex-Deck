@@ -9,6 +9,7 @@ mod launch;
 mod navigation;
 mod protocol;
 mod qualify;
+mod screenshots;
 mod session;
 
 use crate::helper_channel;
@@ -40,6 +41,8 @@ pub(crate) struct LiveSessionCoordinator {
     data: PathBuf,
     deps: Deps,
     writer: std::sync::Mutex<()>,
+    // Cancels an in-flight model request when decisions or the driver are switched off.
+    images: screenshots::Gate,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -118,7 +121,8 @@ impl LiveSessionCoordinator {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .is_some_and(|doc| doc == json!({"enabled":true}));
-        let mut deps = Deps::production(data.to_path_buf());
+        let images = screenshots::Gate::new(data.to_path_buf());
+        let mut deps = Deps::production(data.to_path_buf(), images.clone());
         deps.saved_agents = saved_agents;
         Arc::new(Self {
             settings,
@@ -128,6 +132,7 @@ impl LiveSessionCoordinator {
             slot: Mutex::new(()),
             qualify_lock: Mutex::new(()),
             writer: std::sync::Mutex::new(()),
+            images,
         })
     }
 
@@ -144,6 +149,7 @@ impl LiveSessionCoordinator {
         let _writer = self.writer.lock().unwrap();
         let enable = setting == Setting::Enable;
         if !enable {
+            self.images.revoke();
             self.enabled.send_replace(false);
             // Wait for the cancelled attempt to drop both peer channels.
             // New reservations are already barred, even during a slow save.
@@ -184,6 +190,7 @@ impl LiveSessionCoordinator {
         } else {
             "save_failed"
         };
+        if !on && name == "decide" { self.images.revoke(); }
         self.deps.activity.log("capability_change", json!({"name":log_code(name),"on":on,"result":result}));
         result
     }
@@ -579,6 +586,23 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     ctx.say(phase_event("held"));
                 }
                 Some(Note::Confirmed { action_id, approved }) => ctx.confirmed(&action_id, approved),
+                Some(Note::Frame { generation, revision }) => {
+                    // Only the counter moves. A notice is not an observation: it never publishes a
+                    // view, never clears a takeover and never touches the fence. The newest
+                    // revision wins within a binding, so a burst that arrives out of order can't go
+                    // backwards. A newer binding counts from one again, and a notice from the window
+                    // before it is dropped (review of 805f34df: a stale 41 from the old window would
+                    // otherwise swallow every low revision of the new one).
+                    let mut core = ctx.core.lock().unwrap();
+                    if generation > core.frame_generation {
+                        core.frame_generation = generation;
+                        core.frame_revision = revision;
+                        activity.log("note", json!({"kind":"frame","generation":generation,"revision":revision}));
+                    } else if generation == core.frame_generation && revision > core.frame_revision {
+                        core.frame_revision = revision;
+                        activity.log("note", json!({"kind":"frame","generation":generation,"revision":revision}));
+                    }
+                }
             },
             _ = &mut deadline => {
                 // One-shot: an elapsed `Sleep` stays ready, so looping here would starve
@@ -642,9 +666,10 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         let resolved = (deps.profile)(profile.as_deref());
                         activity.log("consent", json!({"voice":log_code(&voice),"caps":caps_json(&(deps.caps)()),
                             "profile_selected":profile.is_some(),"qualified":resolved.is_some(),
-                            "provider":resolved.as_ref().and_then(|(c, _)| c.key_name.as_deref().map(log_code)),
-                            "model":resolved.as_ref().map(|(c, _)| log_code(&c.model)),
-                            "level":resolved.as_ref().map_or("none", |(_, l)| if *l == decision::Level::Supervised { "supervised" } else { "preview" })}));
+                            "provider":resolved.as_ref().and_then(|(c, _, _)| c.key_name.as_deref().map(log_code)),
+                            "model":resolved.as_ref().map(|(c, _, _)| log_code(&c.model)),
+                            "vision":resolved.as_ref().is_some_and(|(_, _, v)| *v),
+                            "level":resolved.as_ref().map_or("none", |(_, l, _)| if *l == decision::Level::Supervised { "supervised" } else { "preview" })}));
                         // A first bind with no hint, so By Feel can work before any goal. Every goal
                         // re-picks its own app below.
                         bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, None)
@@ -705,7 +730,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                             (core.cue.is_some() || core.acting, core.profile.clone())
                         };
                         let blocked = busy || !(deps.caps)().supervised
-                            || !matches!((deps.profile)(profile.as_deref()), Some((_, decision::Level::Supervised)));
+                            || !matches!((deps.profile)(profile.as_deref()), Some((_, decision::Level::Supervised, _)));
                         if blocked && !busy {
                             // Closing the helper fence aborts the open dial without a write.
                             // A stale dial request must never disturb a separate cue or act.

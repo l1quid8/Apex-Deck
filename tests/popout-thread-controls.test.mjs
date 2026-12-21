@@ -17,9 +17,11 @@ test("task threads never pop out: the one door refuses them before any window op
 });
 
 test("the owner sends found agents and settings with a popped thread, and keeps pushing them", () => {
+  assert.match(app, /findRoom\(chats.catalog, hostId, roomId\)\?\.workingPhrases/);
+  assert.equal((popout.match(/workingPhrases=\{bundle\.workingPhrases\}/g) ?? []).length, 2);
   assert.match(app, /agents: agentsOn\(hostId\)/);
-  assert.match(app, /chatConfig: chatConfigOf\(workspace, hostId\)/);
-  assert.match(app, /pane\.kind === "chat" \? \{ chatConfig: chatConfigOf\(workspace, hostId\) \}/);
+  assert.match(app, /chatConfig: chatConfigOf\(workspace, hostId, pane\.id\)/);
+  assert.match(app, /pane\.kind === "chat" \? \{ chatConfig: chatConfigOf\(workspace, hostId, pane\.id\) \}/);
   assert.match(app, /tab\.kind === "details" \|\| tab\.kind === "tasks"/);
   assert.match(app, /newThread: settings\.newThread/);
   assert.match(app, /confirmSteer: settings\.confirmSteer/);

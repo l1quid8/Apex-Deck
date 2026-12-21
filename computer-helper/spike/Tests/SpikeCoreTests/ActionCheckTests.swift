@@ -681,4 +681,148 @@ final class ActionCheckTests: XCTestCase {
     XCTAssertEqual(reads, 0, "no trace clock is read without a trace")
     _ = clock
   }
+
+  /// Primitive review of c83f2a78: only the act's own effect verifies it.
+  func testOnlyTheActsOwnEffectConfirmsIt() {
+    let base = view()
+    var title = base; title.windowTitle = "Other"
+    var focus = base; focus.focusedElement = 12
+    var selection = base; selection.selection = [1, 2]
+    var windows = base; windows.windowCount = 2
+    for kind in [ActionCheck.EffectKind.text, .key, .click, .scroll] {
+      for unrelated in [title, focus, selection, windows] {
+        XCTAssertNotEqual(ActionCheck.confirmed(kind, before: base, after: unrelated, strayFront: nil), true, "\(kind)")
+      }
+      // Another app in front at any sample: unknown, whatever else changed.
+      var stray = base; stray.frontPID = 9; stray.focusedValue = 2
+      XCTAssertNil(ActionCheck.confirmed(kind, before: base, after: stray, strayFront: stray))
+      // No pixels and nothing at all changed: can't tell.
+      XCTAssertNil(ActionCheck.confirmed(kind, before: base, after: base, strayFront: nil))
+    }
+    // The focused field's own value changing in place verifies a key, not a click or a scroll.
+    var typed = base; typed.focusedValue = 2
+    XCTAssertEqual(ActionCheck.confirmed(.key, before: base, after: typed, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: base, after: typed, strayFront: nil), true)
+    // A value change in a different focused element is not the key's.
+    var moved = typed; moved.focusedElement = 12
+    XCTAssertNotEqual(ActionCheck.confirmed(.key, before: base, after: moved, strayFront: nil), true)
+    // The clicked element's own attribute changing verifies a click.
+    var labelled = base; labelled.targetState = ["AXButton", nil, "Pause", nil, nil, "1"]
+    var flipped = base; flipped.targetState = ["AXButton", nil, "Play", nil, nil, "1"]
+    XCTAssertEqual(ActionCheck.confirmed(.click, before: labelled, after: flipped, strayFront: nil), true)
+    // Primitive review of the 0a262acf candidate: a title or value read that failed on one side only is no change.
+    var lostTitle = base; lostTitle.targetState = ["AXButton", nil, nil, nil, nil, "1"]
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: labelled, after: lostTitle, strayFront: nil), true)
+    var field = base; field.targetState = ["AXTextField", nil, "To", nil, "bob", "1"]
+    var lostValue = base; lostValue.targetState = ["AXTextField", nil, "To", nil, nil, "1"]
+    var lostEnabled = base; lostEnabled.targetState = ["AXTextField", nil, "To", nil, "bob", nil]
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: field, after: lostValue, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: field, after: lostEnabled, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: field, after: field, strayFront: nil), true)
+    var short = base; short.targetState = ["AXTextField", nil, "To", nil, "bob"]
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: field, after: short, strayFront: nil), true)
+    // Primitive review of the 9b2760b5 candidate: focus on another window of the app is not an act's effect; a new
+    // window it opened (one more than before, and focused) is.
+    var otherWindow = base; otherWindow.windowID = 77
+    XCTAssertNotEqual(ActionCheck.confirmed(.key, before: base, after: otherWindow, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: base, after: otherWindow, strayFront: nil), true)
+    var opened = otherWindow; opened.windowCount = 2
+    XCTAssertEqual(ActionCheck.confirmed(.key, before: base, after: opened, strayFront: nil), true)
+    XCTAssertEqual(ActionCheck.confirmed(.click, before: base, after: opened, strayFront: nil), true)
+    // Pixels never verify any act: a held change is unknown; still pixels with nothing else is "no visible change".
+    let changed = flat.enumerated().map { $0.offset < 2000 ? UInt8(200) : $0.element }
+    var shot = base; shot.pixels = flat
+    var after = base; after.pixels = changed; after.pixelsConfirmed = true
+    for kind in [ActionCheck.EffectKind.text, .key, .click, .scroll] {
+      XCTAssertNil(ActionCheck.confirmed(kind, before: shot, after: after, strayFront: nil, typed: "a"), "\(kind)")
+    }
+    var unjudged = after; unjudged.pixelsConfirmed = nil
+    XCTAssertNil(ActionCheck.confirmed(.scroll, before: shot, after: unjudged, strayFront: nil))
+    var still = base; still.pixels = flat; still.pixelsConfirmed = false
+    XCTAssertEqual(ActionCheck.confirmed(.scroll, before: shot, after: still, strayFront: nil), false)
+    // Still pixels and an unrelated AX change: unknown, never verified.
+    var stillTitle = still; stillTitle.windowTitle = "Other"
+    XCTAssertNil(ActionCheck.confirmed(.click, before: shot, after: stillTitle, strayFront: nil))
+  }
+
+  /// Primitive review of 0a262acf: a key that types a known character is verified only by exactly that character
+  /// landing in place; a scroll only by its own scroll bar moving the requested way; an unreadable click target
+  /// (nil signature) never.
+  func testAKeysCharacterAScrollBarAndAReadableTargetAreTheOnlyProofs() {
+    var base = view(); base.focusedElement = 5; base.windowID = 3; base.focusedText = "ab"; base.selection = [2, 0]
+    base.focusedValue = 1
+    var minus = base; minus.focusedText = "ab-"; minus.focusedValue = 2
+    var draft = base; draft.focusedText = "unrelated draft"; draft.focusedValue = 3
+    XCTAssertEqual(ActionCheck.confirmed(.key, before: base, after: minus, strayFront: nil, typed: "-"), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.key, before: base, after: draft, strayFront: nil, typed: "-"), true)
+    var low = base; low.targetScroll = 0.2
+    var high = base; high.targetScroll = 0.5
+    XCTAssertEqual(ActionCheck.confirmed(.scroll, before: low, after: high, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.scroll, before: high, after: low, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.scroll, before: low, after: low, strayFront: nil), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.scroll, before: base, after: high, strayFront: nil), true)
+    var readable = base; readable.targetState = ["AXButton", nil, "Send", nil, nil, "1"]
+    XCTAssertNotEqual(ActionCheck.confirmed(.click, before: readable, after: base, strayFront: nil), true)
+    XCTAssertEqual(LiveKeys.typedCharacter("minus"), "-")
+    XCTAssertEqual(LiveKeys.typedCharacter("a"), "a")
+    XCTAssertEqual(LiveKeys.typedCharacter("7"), "7")
+    for none in ["shift+a", "cmd+minus", "tab", "return", "delete", "up", "f1"] { XCTAssertNil(LiveKeys.typedCharacter(none), none) }
+  }
+
+  /// Primitive review of the 9b2760b5 candidate: a field that took "hel" of "hello", or other text, counted as typed
+  /// and armed the Return. Typing is verified only when the same field holds exactly the text before it with the
+  /// typed text in place of the selection.
+  func testTypingIsVerifiedOnlyByTheExactExpectedText() {
+    var before = view(value: 1); before.focusedText = "Hi "; before.selection = [3, 0]
+    func after(_ text: String?, element: Int = 11, window: UInt32 = 3) -> ActionView {
+      var v = view(value: text?.hashValue ?? 1); v.focusedText = text; v.focusedElement = element; v.windowID = window
+      return v
+    }
+    XCTAssertEqual(ActionCheck.confirmed(.text, before: before, after: after("Hi hello"), strayFront: nil, typed: "hello"), true)
+    for wrong in ["Hi hel", "Hi hellp", "Hi hello ", "hello", "Hi hello.com"] {
+      XCTAssertNotEqual(ActionCheck.confirmed(.text, before: before, after: after(wrong), strayFront: nil, typed: "hello"),
+        true, wrong)
+    }
+    // Another field, another window, an unreadable value, or no typed text named: never verified.
+    XCTAssertNotEqual(ActionCheck.confirmed(.text, before: before, after: after("Hi hello", element: 8), strayFront: nil,
+      typed: "hello"), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.text, before: before, after: after("Hi hello", window: 77), strayFront: nil,
+      typed: "hello"), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.text, before: before, after: after(nil), strayFront: nil, typed: "hello"), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.text, before: before, after: after("Hi hello"), strayFront: nil), true)
+    // The selection is replaced, in UTF-16 units; a selection that doesn't fit the text proves nothing.
+    var selected = before; selected.focusedText = "a\u{1F600}b"; selected.selection = [1, 2]
+    XCTAssertEqual(ActionCheck.expectedText(selected, typing: "x").map { String(utf16CodeUnits: $0, count: $0.count) }, "axb")
+    selected.selection = [2, 5]
+    XCTAssertNil(ActionCheck.expectedText(selected, typing: "x"))
+    var unread = before; unread.selection = nil
+    XCTAssertNil(ActionCheck.expectedText(unread, typing: "x"))
+    // Primitive review of the ab9f59fb candidate: "hello" typed over its own selected "hello" leaves the field as it
+    // was, which a dropped input looks like too, so it proves nothing. The same text typed at an empty caret does.
+    var same = before; same.focusedText = "hello"; same.selection = [0, 5]
+    XCTAssertFalse(ActionCheck.typedExactly(same, after("hello"), typed: "hello"))
+    XCTAssertNotEqual(ActionCheck.confirmed(.text, before: same, after: after("hello"), strayFront: nil, typed: "hello"), true)
+    XCTAssertNotEqual(ActionCheck.confirmed(.key, before: same, after: after("hello"), strayFront: nil, typed: "hello"), true)
+    var empty = before; empty.focusedText = ""; empty.selection = [0, 0]
+    XCTAssertTrue(ActionCheck.typedExactly(empty, after("hello"), typed: "hello"))
+    var unknown = before; unknown.focusedText = nil
+    XCTAssertFalse(ActionCheck.typedExactly(unknown, after("hello"), typed: "hello"))
+  }
+
+  /// The check waits for the exact text: a field still taking the keys is not judged half-typed.
+  func testTheCheckWaitsForTheExactText() throws {
+    var t = 0.0, samples = 0
+    var before = view(value: 1); before.focusedText = ""; before.selection = [0, 0]
+    let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+      observe: {
+        samples += 1
+        guard samples > 1 else { return before }
+        let text = samples < 4 ? "hel" : "hello"
+        var v = self.view(value: text.hashValue); v.focusedText = text; v.selection = [text.utf16.count, 0]; return v
+      },
+      act: {}, wait: { t += $0 }, now: { t },
+      settled: { ActionCheck.typedExactly($0, $1, typed: "hello") })
+    XCTAssertEqual(r.after.focusedText, "hello")
+    XCTAssertEqual(ActionCheck.confirmed(.text, before: r.before, after: r.after, strayFront: nil, typed: "hello"), true)
+  }
 }
