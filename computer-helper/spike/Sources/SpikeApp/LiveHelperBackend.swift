@@ -176,6 +176,12 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var target: WindowTarget?
   private var capture: LiveCapture?
   private var captureStarted = false
+  /// Called on the capture queue for each material repaint, already bound to the session's notice. It carries the
+  /// capture's generation as well as its revision: a new capture starts counting again from one (review of 805f34df).
+  private var onFrame: (@Sendable (UInt64, UInt64) -> Void)?
+  /// Which capture this binding is, handed to the new `LiveCapture`. Only ever counts up, so a late notice from the
+  /// window before it is told apart from the current one.
+  private var frameGeneration: UInt64 = 0
   private var appName = ""
   private var observedWindowFrame = CGRect.zero
   private var lastTitle = ""
@@ -199,6 +205,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// UCU's switch for Electron apps and Chromium browsers (Deck, Slack, VS Code, Brave...): their page
   /// is invisible to accessibility until it is on. Shared with UCU so the two never fight over an app.
   private let pages: DriverPageAccess?
+
+  /// Wired by `Server` to the session's `driver/frame` notice, so the backend needs no session handle.
+  func onFrameChange(_ handler: @escaping @Sendable (UInt64, UInt64) -> Void) { onFrame = handler }
 
   init(activity: ActivityTap?, electron: ElectronAccess? = nil) {
     self.activity = activity
@@ -321,7 +330,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     latch.setTarget(row.pid); latch.start()
     listener = activity?.add(latch)
     // Capture is optional: without Screen Recording the AX-only projection still works.
-    let capture = LiveCapture(windowID: CGWindowID(row.windowID))
+    frameGeneration &+= 1
+    let capture = LiveCapture(windowID: CGWindowID(row.windowID), generation: frameGeneration)
+    capture.onFrameChange = onFrame
     self.capture = capture
     let started = DispatchSemaphore(value: 0)
     var ok = false
@@ -986,6 +997,9 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     // Set by `goingOut` right before the first click, wheel event, key or text write could reach the app, including
     // a click made only to focus a field. From then on nothing thrown is "not delivered" (`settled`).
     var sent = false
+    // The same instant, for the visual check. `dispatch` runs before `act`, and `act` still has to move and settle
+    // the pointer, so its stamp can predate the first event by the whole hover delay.
+    var dispatchedAt: Double?
     // Where a type_text with a ref must type, fixed when its field took focus.
     var keyTarget: KeyTarget<AXUIElement>?
     // The element a type_text's keys were checked against, once they went.
@@ -1068,6 +1082,120 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       try Self.lastCheck(mode, stillOpen: stillOpen,
         targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
       sent = true
+      // The first event, not the last: a frame captured before it cannot be the act's effect.
+      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
+    }
+    // `goingOut` for every click or wheel event, including a click made only to focus a field: in the foreground
+    // (and always on a screenshot pixel) the first window at the point, past our cursor overlay, must be the bound
+    // window, so a floating window over it never takes the press. The window list read can be slow, so Stop, a
+    // takeover and the latch are checked again after it (review of 7c911d70). Refusing here, before `sent`, posts nothing.
+    // `hold` is the act's fast target proof (a hit test), run once more last, after the window list read: a control can
+    // take the point during any slower read (primitive review of 0a262acf).
+    func goingPress(_ mode: DeliveryMode, at spot: CGPoint, aim: () throws -> Void, hold: () throws -> Void) throws {
+      // The act's own target proof first (slow AX and pixel reads), then the usual last checks after it.
+      try aim()
+      try Self.lastCheck(mode, stillOpen: stillOpen,
+        targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+      if mode == .foreground || pixel != nil {
+        do { try Input.requireTopWindow(at: pixel ?? spot, windowID: t.windowID) } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
+        try stillOpen()
+      }
+      try hold()
+      // The window list and hit reads are slow: the front app is read again after them, with Stop and a takeover
+      // around it (primitive review of the 0a262acf candidate: another app came forward during the window read).
+      try Self.lastCheck(mode, stillOpen: stillOpen,
+        targetInFront: { NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
+      sent = true
+      // The instant the press really goes: this is the last thing before mouse-down or the first
+      // wheel event, after the pointer has moved and settled. `dispatch`'s own stamp was taken
+      // before that move, so a hover repaint could otherwise be read as the click's effect
+      // (review of 805f34df).
+      if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
+    }
+    let pid = t.app.processIdentifier
+    let role: (AXUIElement) -> String? = { string($0, kAXRoleAttribute) }
+    let parent: (AXUIElement) -> AXUIElement? = { element($0, kAXParentAttribute) }
+    // At mouse-down (after the pointer moved and hovered): the exact control approved is under the pointer, reading
+    // as it did, and for a screenshot pixel the pixels there still match (primitive review of c83f2a78: a swapped,
+    // relabelled, disabled or nested button, or a protected field under a pixel, still got mouse-down).
+    // The approved control (or a passive part of it) is what the pointer is over now.
+    func landed() throws {
+      guard let entry else { throw LiveNotDelivered(code: "stale") }
+      guard Self.pressLandsOn(entry.handle, hit: self.hitElement(point, pid: pid), role: role, parent: parent,
+        same: { CFEqual($0, $1) }) else { throw LiveNotDelivered(code: "target_changed") }
+    }
+    // What the clicked control read as at mouse-down: the baseline its effect is judged from, never the state before
+    // the pointer moved (primitive review of the ab9f59fb candidate: a hover that changed the label counted as the
+    // click's effect).
+    var pressState: [String?]?
+    func aimClick() throws {
+      guard let entry else { throw LiveNotDelivered(code: "stale") }
+      try landed()
+      // Exactly as approved: role, subrole, whole label and value, and the enabled state as read (primitive review of
+      // the ab9f59fb candidate: a label changed past its first 120 characters or in a line break, or an enabled state
+      // that stopped reading, still got mouse-down).
+      let live = Self.liveRead(entry.handle)
+      guard live.readable, live.role == entry.role, !live.secure, !Policy.protectedRole(live.rawRole, live.subrole),
+        Self.exactHolds(entry.exact, live.exact)
+      else { throw LiveNotDelivered(code: "target_changed") }
+      do {
+        if act.at != nil { try self.pixelsStill(view: view, point: point) }
+        else if let rec = entry.recognized, let frame = rect(t.window) { try self.recheck(rec, windowFrame: frame) }
+      } catch let e as LiveNotDelivered { throw e } catch { throw LiveNotDelivered(code: Self.shortCode(error)) }
+      // The reads above are slow; another control can take the point meanwhile (primitive review of 0a262acf).
+      try landed()
+      pressState = Self.liveState(entry.handle)
+      guard pressState != nil else { throw LiveNotDelivered(code: "target_changed") }
+    }
+    // The scroller every wheel event must reach, fixed before the pointer moves (primitive review of c83f2a78: a
+    // scroll at a button or a pixel reached a different list after the hover or the first wheel event).
+    var wheelOwner: AXUIElement?
+    // The owner's role when the scroll was aimed: it must still read so at every wheel event.
+    var wheelOwnerRole = ""
+    // The owner exactly as it read when the scroll was aimed, apart from its value (`ownerHolds`): role, subrole, whole
+    // title, description and label, and an enabled state that read then must still read (primitive review of the
+    // ab9f59fb candidate). A list renamed from "Conversation A" to "Conversation B" when the pointer moved or after the
+    // first wheel event took the rest (primitive review of the 011479e5 candidate).
+    var wheelOwnerExact: LiveExact?
+    // The scroll area a named list, table or outline sat in when the view read it (`bindArea`, `areaHolds`). nil only
+    // for an owner that is itself a scroll area.
+    var wheelArea: LiveArea<AXUIElement>?
+    // The path from the pointer up to the owner when the scroll was aimed, each element with its role then.
+    var wheelPath = [(AXUIElement, String)]()
+    // The scroll area, axis and scroll bar a scroll's proof reads, fixed before the first sample (primitive review of
+    // the 0a262acf candidate: each sample found its own area and bar, so a list moved to another area, or bars swapped,
+    // read as movement).
+    var scrollBar: ScrollBar?
+    // Where the bound bar stood right before the first wheel event (nil: not read, so no proof).
+    var wheelBase: Double?
+    let scrollDirection: String? = {
+      switch act {
+      case .scroll(_, let direction, _), .scrollAt(_, let direction, _): return direction
+      default: return nil
+      }
+    }()
+    let containerScroll: Bool = {
+      if case .scroll = act, let entry, Self.containerRoles.contains(entry.role) { return true }
+      return false
+    }()
+    // The one guard for delivery and proof: the owner reads as it was bound, and so does the area it sits in.
+    func wheelBound() -> Bool {
+      guard let owner = wheelOwner, Self.ownerHolds(wheelOwnerExact, now: Self.liveRead(owner).exact) else { return false }
+      guard let bound = wheelArea else { return wheelOwnerExact?.role == "AXScrollArea" }
+      return Self.areaHolds(bound: bound, now: Self.areaAbove(owner, top: t.window, role: role, parent: parent,
+        same: { CFEqual($0, $1) }), read: { Self.liveRead($0).exact }, same: { CFEqual($0, $1) })
+    }
+    // The bound bar's position, only while the owner and its area still read as they were bound (`ownedPosition`).
+    func boundPosition() -> Double? {
+      guard let bound = scrollBar else { return nil }
+      return Self.ownedPosition(holds: wheelBound, read: { self.scrollPosition(bound) })
+    }
+    func aimWheel() throws {
+      guard let owner = wheelOwner else { throw LiveNotDelivered(code: "scroll_owner_unknown") }
+      guard Self.wheelOwnerHolds(owner: owner, ownerRole: wheelOwnerRole, container: containerScroll, chain: wheelPath,
+        hit: self.hitElement(point, pid: pid), role: role, parent: parent, same: { CFEqual($0, $1) }),
+        wheelBound()
+      else { throw LiveNotDelivered(code: "target_changed") }
     }
     // `goingOut` for every click or wheel event, including a click made only to focus a field: in the foreground
     // (and always on a screenshot pixel) the first window at the point, past our cursor overlay, must be the bound
@@ -1357,6 +1485,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             })
           }
         },
+        // The instant the input really goes out: the last check, then one clock read. A frame
+        // captured before this cannot be the action's effect (review of 9c8bb0f3). `sent` is put
+        // back so `act` still marks delivery itself and a refusal before the post stays a refusal.
+        dispatch: {
+          try goingOut(delivery)
+          sent = false
+          return ProcessInfo.processInfo.systemUptime
+        },
+        // The instant the first event really went, recorded by `goingOut` inside `act`.
+        dispatched: { dispatchedAt },
         wait: { seconds in if let watch { watch.wait(seconds) } else { Thread.sleep(forTimeInterval: seconds) } },
         now: { ProcessInfo.processInfo.systemUptime },
         // Stream-backed reference and after-samples when the bound stream is delivering; otherwise

@@ -16,6 +16,7 @@ export interface ChatEntry {
   archived: boolean;
   metadataRevision?: number;
   titleExplicit?: boolean;
+  workingPhrases?: string[];
   archiveExplicit?: boolean;
   /** Recoverable host-owned Trash; absent means available. */
   trashedAt?: number;
@@ -62,12 +63,17 @@ function entry(hostId: string, raw: unknown): ChatEntry | null {
     const name = typeof bot.display_name === "string" && bot.display_name ? bot.display_name : typeof bot.name === "string" && bot.name ? bot.name : bot.id;
     return [{ id: bot.id, name }];
   });
+  // Both the host and the saved offline catalog can supply this optional batch.
+  const workingPhrases = Array.isArray(raw.workingPhrases) ? raw.workingPhrases.slice(0, 10).filter(
+    (line): line is string => typeof line === "string" && /^[\p{Alphabetic} '’-]{1,36}…$/u.test(line) && /\p{L}/u.test(line),
+  ) : [];
   const moved = record(raw.movedTo) && text(raw.movedTo.host) && text(raw.movedTo.room) ? { host: raw.movedTo.host as string, room: raw.movedTo.room as string } : null;
   const profiles = record(raw.profiles) ? Object.fromEntries(Object.entries(raw.profiles).filter((pair): pair is [string, string] => typeof pair[1] === "string" && pair[1].length > 0)) : {};
   return {
     hostId,
     id: raw.id,
     kind: raw.kind,
+    ...(workingPhrases.length ? { workingPhrases } : {}),
     title: typeof raw.title === "string" && raw.title.trim() ? raw.title : raw.kind === "chat" ? "New chat" : "Work thread",
     bots,
     updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,

@@ -1360,6 +1360,7 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_subscription_auth_muse_rejects_inactive_and_unverified_base_url() {
         let write = |iso: &Isolation, doc: serde_json::Value| {
@@ -1427,6 +1428,7 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_subscription_auth_grok_validates_session_structure_and_expiry() {
         let write = |iso: &Isolation, doc: serde_json::Value| {
@@ -1458,6 +1460,7 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
         assert!(iso.verify_subscription_auth(AgentTool::Grok).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn verify_subscription_auth_gemini_checks_access_lifetime_independently() {
         let write = |iso: &Isolation, doc: serde_json::Value| {

@@ -1,3 +1,4 @@
+import { DEFAULT_THINKING_INDICATOR } from '../src/thinkingMotion.ts';
 import { observeDesignContext, captureDesignContext, publishDesignContext } from '../src/designContext.ts';
 import { historyHookFor } from './helpers/composer-history-hook.mjs';
 import { assistantHistoryTexts } from '../src/composerHistory.ts';
@@ -74,6 +75,7 @@ function harness(props, { effects = false, voice = {} } = {}) {
   };
   const bindings = { observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, assistantConversationMessages, PersonalAlwaysPermission: () => null, taskMessageDeleted, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
   Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up', Plan: 'plan-icon', Bell: 'bell-icon', Clock: 'clock-icon', Coins: 'coins-icon', useSuggestionsMode: () => ({ mode: null }), getSpeech, mergeDictatedDraft });
+  Object.assign(bindings, { DEFAULT_THINKING_INDICATOR, ParticleActivity: 'particle-activity' });
   const component = new Function(...Object.keys(bindings), `${compiled}\nreturn ApexAgentAll;`)(...Object.values(bindings));
   const replies = [], mutations = [];
   const callbacks = { onReply: async (...args) => { replies.push(args); }, onMutate: async (...args) => { mutations.push(args); }, onSetUp() {}, onClose() {} };
@@ -1358,6 +1360,21 @@ test('the real shared TLDR control decorates the exact personal reply without al
  find(tree,n=>n.type==='button'&&n.props['aria-label']==='TL;DR mode').props.onClick();tree=h.render();assert.equal(find(tree,n=>n.props['aria-label']==='TL;DR mode').props['aria-pressed'],true);
  find(tree,n=>n.type==='textarea').props.onChange({target:{value:'Explain this result'}});tree=h.render();find(tree,n=>n.type==='form').props.onSubmit({preventDefault(){}});await new Promise(resolve=>setImmediate(resolve));
  assert.deepEqual(calls,[['send',`Explain this result\n\n${TLDR_LINE}`]]);assert.equal(h.replies.length,0);
+});
+
+test('desktop assistant uses the saved indicator only for active connected replies', () => {
+  const { lane } = personalLane();
+  const event = { id: 'turn-1', source: { kind: 'human' }, state: 'received' };
+  lane.assistant.events = [event];
+  const prefs = { ...DEFAULT_THINKING_INDICATOR, shape: 'cube' };
+  const h = harness({ embedded: true, personal: lane, personalLaneId: 'lane', thinkingIndicator: prefs, workspaces: [], monitors: [] });
+  const indicator = () => find(h.render(), n => n.type === 'particle-activity');
+  assert.equal(indicator(), null);
+  event.state = 'processing';
+  assert.equal(indicator().props.prefs, prefs);
+  assert.equal(indicator().props.runKey, 'assistant:lane:turn-1');
+  lane.offline = true;
+  assert.equal(indicator(), null);
 });
 
 test('Escape with a pending reply on an older host preserves the draft without calling unsupported Stop',async()=>{

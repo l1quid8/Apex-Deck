@@ -292,15 +292,53 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
         assert_eq!(vision_test(&ChatCompletionsCodec, &Blind, &config(), None, rx).await, Ok(false));
     }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn subscription_image_reaches_fake_cli_only_when_qualified_with_vision_and_not_revoked() {
         use std::os::unix::fs::PermissionsExt;
 
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvRestore {
+            fn set(key: &'static str, val: &std::path::Path) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::set_var(key, val);
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
+        let claude_dir = dir.path().join("claude-config");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        std::fs::write(
+            claude_dir.join(".credentials.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "oauth-sub-tok",
+                    "refreshToken": "canonical-refresh",
+                    "expiresAt": now_ms + 3_600_000
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _claude_cfg = EnvRestore::set("CLAUDE_CONFIG_DIR", &claude_dir);
         let log_path = dir.path().join("cli-invocations.log");
         let script_path = bin_dir.join("claude");
         let script = format!(

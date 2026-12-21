@@ -49,6 +49,16 @@ export const COMPANION_PHRASES: readonly string[] = [
   "Wrestling a raccoon…", "Doing wizard stuff…", "Asking the universe…", "Questioning reality…",
 ];
 
+// Match against visible work labels locally. Never interpolate a command, path,
+// or assistant event into a decorative phrase or send it back to the model.
+const ACTIVITY_PHRASES: [RegExp, readonly string[]][] = [
+  [/\b(tests?|testing|pytest|vitest|jest)\b/i, ["Chasing edge cases…", "Tickling the tests…", "Looking for cracks…"]],
+  [/\b(searching|search|looking up|finding|grep|rg)\b/i, ["Following the clues…", "Sifting for signals…", "Hunting for matches…"]],
+  [/\b(reading|reviewing|inspecting|checking)\b/i, ["Reading between lines…", "Checking the fine print…", "Following the thread…"]],
+  [/\b(editing|patching|updating|refactoring)\b/i, ["Fitting the pieces…", "Smoothing rough edges…", "Tuning the details…"]],
+  [/\b(building|build|compiling|bundling)\b/i, ["Wrangling the build…", "Gathering the pieces…", "Bribing the compiler…"]],
+];
+
 const TARGET_TIER_SHARE: Record<CompanionTier, number> = {
   relaxed: 0.6,
   playful: 0.25,
@@ -111,10 +121,22 @@ export class CompanionDirector {
     return shape;
   }
 
-  /** Pick a phrase not present in the last 8 phrases. */
-  nextPhrase(): string {
-    const fresh = COMPANION_PHRASES.filter((phrase) => !this.recentPhrases.includes(phrase));
-    const phrase = pick(this.rng, fresh.length > 0 ? fresh : COMPANION_PHRASES);
+  /** Favor the thread's own words, especially ones matching the current step. */
+  nextPhrase(phrases: readonly string[] = [], activity?: string | null): string {
+    const fresh = (phrase: string) => !this.recentPhrases.includes(phrase);
+    const topical = phrases.filter(fresh);
+    let choices = topical;
+    if (activity) {
+      const label = activity.slice(0, 200);
+      const words = new Set(label.toLowerCase().match(/\p{L}{4,}/gu));
+      const matches = topical.filter(line => line.toLowerCase().match(/\p{L}{4,}/gu)?.some(word => words.has(word)));
+      const local = ACTIVITY_PHRASES.find(([pattern]) => pattern.test(label))?.[1].filter(fresh);
+      if (matches.length) choices = matches;
+      else if (local?.length) choices = local;
+    }
+    // A partial batch can be shorter than the history window. Use the built-ins
+    // until a topical phrase is eligible again instead of repeating it.
+    const phrase = pick(this.rng, choices.length ? choices : COMPANION_PHRASES.filter(fresh));
     this.recentPhrases.push(phrase);
     if (this.recentPhrases.length > PHRASE_MEMORY) this.recentPhrases.shift();
     return phrase;
