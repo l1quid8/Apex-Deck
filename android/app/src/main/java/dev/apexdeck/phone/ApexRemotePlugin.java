@@ -292,8 +292,9 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
                 synchronized (nativeLock) {
                     if (destroyed) return false;
                     shutdownNative();
-                    // A newer instance may already own the bridge; then it is up.
-                    return registered || register();
+                    // A newer instance may already own the bridge; then it is up,
+                    // but this instance is only up if it is the owner.
+                    return registered ? owner == this : register();
                 }
             });
             NATIVE.execute(task);
