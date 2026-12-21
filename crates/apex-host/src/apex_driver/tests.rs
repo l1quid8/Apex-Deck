@@ -2017,6 +2017,58 @@ mod live {
     }
 
     #[tokio::test]
+    async fn conditional_menu_requests_cannot_become_unrelated_clicks_or_shortcuts() {
+        let mut errors = Vec::new();
+        for request in [
+            "After a seeded edit, undo the last edit.",
+            "After editing a saved local file, save this document.",
+            "After a change undo the last edit",
+            "With an unsaved edit, please save the file.",
+            "If the folder is open, undo.",
+            "In the draft, could you undo my previous change?",
+            "Once I have typed a note, save it.",
+            "Undo the last edit only if the title matches.",
+            "In that window: save the document.",
+            "Please, after that edit — undo it.",
+            "Type “Ready”, then save this file.",
+            "Type “Ready” and undo the last edit.",
+            "Type “Ready” into Note, then save.",
+            "Click “Draft”, then save the file.",
+            "Open TextEdit, then undo the last edit.",
+            "Save the file and close this window.",
+            "Save as “Copy.txt”.",
+            "Save changes under a new name.",
+            "Undo in the other window.",
+            "Save it unless I say stop.",
+            "If the last edit was typing, click Undo.",
+            "After editing the title, click Save.",
+            "If the last edit was typing, click “Undo”.",
+            "After editing the title, click “Save”.",
+            "Click the “Save” button if the document is edited.",
+            "Click Undo if the edit was made here.",
+            "Please (Undo) the last paste.",
+            "Type Ready, save the document.",
+            "Search for summer, undo the last edit.",
+            "Type Done, please undo.",
+            "Press the Save button once the editor is ready.",
+            "After opening the editor, click “Undo Typing”.",
+            "Press Enter then click Save if the file changed.",
+        ] {
+            let d = decider(click_then_finish,false);
+            let mut r = rig(d.clone(),Level::Supervised,true,Arc::new(default_reply),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let acts = r.count("driver/act");
+            let reads = r.count("driver/observe");
+            let launches = r.count("driver/resolve_app");
+            if calls + acts + reads + launches != 0 { errors.push((request,calls,acts,reads,launches)); }
+        }
+        assert!(errors.is_empty(),"Unexpected (request, planner, acts, reads, launches): {errors:?}");
+    }
+
+    #[tokio::test]
     async fn heading_replacement_never_drops_a_document_or_offers_a_planner_fallback() {
         let mut unexpected = Vec::new();
         for request in [

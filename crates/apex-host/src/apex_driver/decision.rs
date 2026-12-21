@@ -3125,9 +3125,9 @@ async fn confirm_and_act(
 }
 
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
-    // A launch or navigation must not consume the first part of an
-    // inventory-qualified request before its precondition is checked.
-    let conditional = super::session::InventoryCount::requested(text);
+    // An unsupported condition must not first launch an app or change pages.
+    let conditional = super::session::InventoryCount::requested(text)
+        || super::session::DocumentMenu::unsupported(text);
     let navigation = if conditional { None } else { super::navigation::parse(text) };
     // A literal file and its destination cannot be looked up as one
     // application. Keep the entire request for local item admission.

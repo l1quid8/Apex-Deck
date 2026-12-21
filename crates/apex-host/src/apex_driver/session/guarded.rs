@@ -178,6 +178,29 @@ mod tests {
     use super::super::Goal;
 
     #[test]
+    fn spoken_search_retains_only_the_recognized_site_outside_the_query() {
+        for (request, text, value) in [
+            ("Search for how to change text in a file on YouTube.", "Search for v1 on YouTube", "how to change text in a file"),
+            ("Search for how to change text in a file in Finder.", "Search for v1 in Finder", "how to change text in a file"),
+            ("Search YouTube for how to change text in a file.", "Search YouTube for v1", "how to change text in a file"),
+            ("Search for “change in a file on YouTube”.", "Search for v1.", "change in a file on YouTube"),
+        ] {
+            let g = Goal::parse(request).unwrap_or_else(|| panic!("{request}"));
+            assert_eq!(g.text,text,"{request}");
+            assert_eq!(g.handles["v1"], value);
+            assert!(g.field.is_none() && g.then.is_none() && g.guarded.is_none());
+        }
+        for request in [
+            "Search for how to change text in a file on YouTube if approved.",
+            "Search for how to change text in a file on YouTube, then click Next.",
+            "Search for how to change text in a file on YouTube and press Return.",
+            "Search for how to change text in a file on YouTube without submitting.",
+        ] {
+            assert!(Goal::parse(request).is_none(),"{request}");
+        }
+    }
+
+    #[test]
     fn spoken_payloads_and_please_preserve_the_existing_edit_boundary() {
         let mut missing = Vec::new();
         for (request,value,field) in [

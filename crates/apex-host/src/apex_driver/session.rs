@@ -11,8 +11,10 @@ use tokio::sync::oneshot;
 
 mod guarded;
 mod inventory;
+mod menu;
 pub(super) use guarded::GuardedEdit;
 pub(super) use inventory::Count as InventoryCount;
+pub(super) use menu::DocumentMenu;
 
 /// Only for recognizing potential preconditions in already masked text.
 /// Punctuation can separate a subject and its predicate, but can never
@@ -114,6 +116,7 @@ impl Goal {
     }
 
     pub(super) fn parse(text: &str) -> Option<Self> {
+        if DocumentMenu::unsupported(text) { return None; }
         // A polite lead-in must not turn a named edit into a generic
         // plan. Remove it only for an intact, independently bound field.
         let request = text.trim();
@@ -185,10 +188,14 @@ impl Goal {
         }) {
             return false;
         }
-        Self::parse_command(request).is_some_and(|g| {
+        // The ordinary search parser preserves an explicit site outside
+        // the payload. The value handle need not be the last word.
+        let parsed = Self::searching(request, request.trim())
+            .unwrap_or_else(|| Self::parse_command(request));
+        parsed.is_some_and(|g| {
             g.guarded.is_none() && g.field.is_none() && g.then.is_none()
                 && g.handles.len() == 1 && g.handles.contains_key("v1")
-                && g.text.ends_with(" v1") && !g.text.contains(", then ")
+                && !g.text.contains(", then ")
         })
     }
 
@@ -363,7 +370,7 @@ impl Goal {
         }
         // Unwrapping a quoted example must not promote it to a native edit
         // or pass its precondition to the planner.
-        if wrapped.is_some() && (InventoryCount::requested(command)
+        if wrapped.is_some() && (InventoryCount::requested(command) || DocumentMenu::unsupported(command)
             || GuardedEdit::parse(command).ok()?.is_some()) { return None; }
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
             if verb.eq_ignore_ascii_case("type") {

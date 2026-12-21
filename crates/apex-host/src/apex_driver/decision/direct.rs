@@ -3,7 +3,7 @@
 //! A model cannot propose this operation or choose any of its arguments.
 
 use super::{confirm_and_act, Dispatch, Goal, Level, ReceiptStatus, Run};
-use super::super::session::{GuardedEdit, InventoryCount as Count};
+use super::super::session::{DocumentMenu, GuardedEdit, InventoryCount as Count};
 use apex_core::computer_live::is_element_ref;
 use serde_json::{json, Value};
 mod item;
@@ -203,14 +203,11 @@ pub(super) fn parse(goal: &Goal) -> Result<Option<Operation<'_>>, ()> {
         ["switch" | "go", "to", "the", "tab", "titled" | "named", "v1"]
             if goal.handles.len() == 1 => Operation::Tab(literal("v1")?,None),
         ["switch" | "go", "to", "the", "tab", "titled" | "named", ..] => return Err(()),
-        ["undo"] | ["undo", "the", "last", "edit" | "change"]
-            if goal.handles.is_empty() => Operation::Undo,
-        ["save"] | ["save", "this" | "the", "document" | "file"]
-            if goal.handles.is_empty() => Operation::Save,
-        // A named destination, extra action or conditional is outside the
-        // focused editor's authority. Never pass these through as a shortcut.
-        ["undo", ..] | ["save", "this" | "the", "document" | "file", ..] |
-        ["save", "as" | "all", ..] => return Err(()),
+        ["undo" | "save", ..] if goal.handles.is_empty() => match DocumentMenu::exact(&words).ok_or(())? {
+            DocumentMenu::Undo => Operation::Undo,
+            DocumentMenu::Save => Operation::Save,
+        },
+        ["undo" | "save", ..] => return Err(()),
         ["add" | "append" | "insert", "v1", "on", "a", "new", "line"] |
         ["add" | "append" | "insert", "v1", "on", "a", "new", "line", "below"]
             if goal.handles.len() == 1 => Operation::NewLine(literal("v1")?),
