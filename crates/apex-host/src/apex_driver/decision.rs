@@ -318,10 +318,21 @@ pub(super) async fn mint_token(deps: &Deps, core: &Shared, route: &str) -> Optio
 
 /// Send any pending cue-off to the helper (once). Safe to call repeatedly.
 pub(super) async fn ensure_cue_clear(rpc: &DriverRpc, core: &Shared) {
-    let id = core.lock().unwrap().cue_off.take();
-    if let Some(id) = id {
-        let _ = rpc.cue(&id, false).await;
-    }
+    let id = {
+        let core = core.lock().unwrap();
+        if core.cue.is_some() { return; }
+        let Some(id) = core.cue_off.clone() else { return };
+        id
+    };
+    let slot = rpc.act_slot().await;
+    let reply = {
+        let mut core = core.lock().unwrap();
+        if core.cue.is_some() || core.cue_off.as_ref() != Some(&id) { return; }
+        let Ok(reply) = rpc.cue_off_start(slot, &id) else { return };
+        core.cue_off = None;
+        reply
+    };
+    let _ = DriverRpc::wait(reply).await;
 }
 
 pub(super) struct BackRequest {
@@ -2585,87 +2596,84 @@ async fn confirm_action(
     run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool,
 ) -> Option<(String, bool)> {
     let action_id = random_hex(16)?;
-    // Autopilot (owner-enabled): no cue and no ⌘↵ wait; the rest of admission is unchanged.
     let autopilot = (run.deps.caps)().autopilot;
-    if autopilot {
+    if !autopilot || navigation.is_some() {
+        let slot = run.rpc.act_slot().await;
+        let (answer, mut approval) = oneshot::channel();
+        let (queued, deadline) = {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen || core.cue.is_some() || core.cue_off.is_some()
+                || navigation.as_ref().is_some_and(|(_, rev)| *rev != core.intent_revision) {
+                return None;
+            }
+            if !core.budget_left_for(autopilot) {
+                drop(core);
+                run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+                return None;
+            }
+            // No await separates the final check, enqueue and installation.
+            let deadline = Instant::now() + core.cue_window;
+            let queued = run.rpc.cue_start(slot, &action_id, gen, navigation, autopilot);
+            if !autopilot && queued.is_ok() {
+                core.cue = Some(Cue {
+                    action_id: action_id.clone(),
+                    published: false,
+                    deadline: deadline.into_std(),
+                    answer: Some(answer),
+                });
+                core.cue_off = Some(action_id.clone());
+            }
+            (queued, deadline)
+        };
+        let on = match queued {
+            Ok(reply) if autopilot => DriverRpc::wait(reply).await,
+            Ok(reply) => tokio::select! {
+                biased;
+                _ = &mut approval => Err(RpcError::Closed),
+                result = timeout_at(deadline, DriverRpc::wait(reply)) => result.unwrap_or(Err(RpcError::Timeout)),
+            },
+            Err(_) => Err(RpcError::Closed),
+        };
         run.alive(gen)?;
-        if let Some((fields, rev)) = &navigation {
-            let reply = run.rpc.navigation_cue(&action_id, gen, *rev, fields.clone(), true).await;
-            run.alive(gen)?;
-            if !matches!(reply, Ok(v) if v["prepared"] == true && v["pending"] == false) {
+        if autopilot {
+            if !matches!(on, Ok(v) if v["prepared"] == true && v["pending"] == false) {
                 run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare the browser request");
                 return None;
             }
-        }
-        run.deps.activity.log("approval", json!({"outcome":"autopilot"}));
-    } else {
-        let (answer, approval) = oneshot::channel();
-        let window = run.core.lock().unwrap().cue_window;
-        let deadline = Instant::now() + window;
-        {
-            let mut core = run.core.lock().unwrap();
-            if core.planning_generation != gen || core.cue.is_some() {
-                return None;
-            }
-            core.cue = Some(Cue {
-                action_id: action_id.clone(),
-                deadline: deadline.into_std(),
-                answer: Some(answer),
-            });
-            core.cue_off = Some(action_id.clone());
-        }
-        let on = match navigation {
-            Some((fields, rev)) => run.rpc.navigation_cue(&action_id, gen, rev, fields, false).await,
-            None => run.rpc.cue(&action_id, true).await,
-        };
-        if on.is_err() {
-            // The helper may have armed its tap even though the reply failed: switch it off.
-            {
+        } else {
+            let shown = {
                 let mut core = run.core.lock().unwrap();
-                if core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
+                if core.planning_generation != gen { return None; }
+                let shown = if let Some(cue) = core.cue.as_mut().filter(|c| c.action_id == action_id) {
+                    // A takeover already read by the RPC task owns the next
+                    // transition. Preserve the goal for the session loop.
+                    cue.published = run.rpc.publish_cue(&action_id, || {
+                        matches!(&on, Ok(v) if v["pending"] == true)
+                            && std::time::Instant::now() < cue.deadline
+                            && run.out.send(confirm_event(&action_id, ask)).is_ok()
+                    })?;
+                    cue.published
+                } else { false };
+                if !shown && core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
                     core.cue = None;
                 }
-            }
-            ensure_cue_clear(&run.rpc, &run.core).await;
-        }
-        run.alive(gen)?;
-        run.deps.activity.log("cue", json!({"shown":on.is_ok(),"rpc":match &on { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) }}));
-        if on.is_err() {
-            run.end(gen, "warn", "cue_failed", "I couldn't ask for your OK");
-            return None;
-        }
-        run.emit(confirm_event(&action_id, ask));
-
-        let waited = timeout_at(deadline, approval).await;
-        run.deps.activity.log("approval", json!({"outcome":match &waited {
-            Ok(Ok(true)) => "approved", Ok(Ok(false)) => "declined", Ok(Err(_)) => "invalidated", Err(_) => "timeout" }}));
-        match waited {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                run.end(gen, "status", "declined", if typed { "Typed, but I didn't press Return" } else { "Okay, I won't do that" });
+                shown
+            };
+            run.deps.activity.log("cue", json!({"shown":shown,"rpc":match &on {
+                Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) }}));
+            if !shown {
+                // Close immediately even when the ordinary RPC slot is
+                // still awaiting a late or missing helper reply.
+                run.end(gen, "warn", "cue_failed", "I couldn't ask for your OK");
+                let (rpc, core) = (run.rpc.clone(), run.core.clone());
+                tokio::spawn(async move { ensure_cue_clear(&rpc, &core).await });
                 return None;
             }
-            Ok(Err(_)) => return None, // invalidated; whoever took the cue reported it
-            Err(_) => {
-                let expired = {
-                    let mut core = run.core.lock().unwrap();
-                    let ours = core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id);
-                    if ours {
-                        core.cue = None;
-                    }
-                    ours
-                };
-                if expired {
-                    // The helper's ⌘↵/Esc tap must not outlive the cue the person was shown.
-                    ensure_cue_clear(&run.rpc, &run.core).await;
-                    run.emit(super::protocol::confirm_cleared(&action_id, "expired"));
-                    // Only the Return expired: the edit before it was made and verified (review of 69b7809d).
-                    let note = if typed { "Typed, but I didn't press Return" } else { "Nothing was changed — ask again whenever you're ready" };
-                    run.end(gen, "status", "approval_expired", note);
-                }
-                return None;
-            }
+            await_published_cue(run, gen, &action_id, typed, deadline, approval).await?;
         }
+    }
+    if autopilot {
+        run.deps.activity.log("approval", json!({"outcome":"autopilot"}));
     }
     run.alive(gen)?;
     // A capability pulled while the cue was pending voids the approval.
@@ -2683,6 +2691,34 @@ async fn confirm_action(
         return None;
     }
     Some((action_id, autopilot))
+}
+
+async fn await_published_cue(run: &Run, gen: u64, action_id: &str, typed: bool,
+    deadline: Instant, approval: oneshot::Receiver<bool>) -> Option<()> {
+    let waited = timeout_at(deadline, approval).await;
+    run.deps.activity.log("approval", json!({"outcome":match &waited {
+        Ok(Ok(true)) => "approved", Ok(Ok(false)) => "declined", Ok(Err(_)) => "invalidated", Err(_) => "timeout" }}));
+    match waited {
+        Ok(Ok(true)) => Some(()),
+        Ok(Ok(false)) => run.end(gen, "status", "declined",
+            if typed { "Typed, but I didn't press Return" } else { "Okay, I won't do that" }),
+        Ok(Err(_)) => None, // invalidated; whoever took the cue reported it
+        Err(_) => {
+            {
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen || !core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
+                    return None;
+                }
+                core.cue = None;
+                run.emit(super::protocol::confirm_cleared(action_id, "expired"));
+            }
+            // Only the Return expired: the edit before it was made and verified.
+            let note = if typed { "Typed, but I didn't press Return" } else { "Nothing was changed — ask again whenever you're ready" };
+            run.end(gen, "status", "approval_expired", note);
+            ensure_cue_clear(&run.rpc, &run.core).await;
+            None
+        }
+    }
 }
 
 enum Dispatch<'a> {

@@ -100,16 +100,18 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
 }
 
 final class FakeCapture: LiveCueCapturing, @unchecked Sendable {
-  var handler: (@Sendable (LiveCueKey) -> Void)?
+  var handler: (@Sendable (LiveCueKey) -> Bool)?
+  var beforeInstall: (() -> Void)?
   var starts = 0, stops = 0
   var canStart = true
-  func start(_ handler: @escaping @Sendable (LiveCueKey) -> Void) -> Bool {
+  func start(serial: Int, _ handler: @escaping @Sendable (LiveCueKey) -> Bool) -> Bool {
     starts += 1
     guard canStart else { return false }
+    beforeInstall?()
     self.handler = handler
     return true
   }
-  func stop() { stops += 1; handler = nil }
+  func stop(through serial: Int) { stops += 1; handler = nil }
 }
 
 final class LiveSessionTests: XCTestCase {
@@ -160,7 +162,7 @@ final class LiveSessionTests: XCTestCase {
   /// What the person's ⌘↵ does: cue pending, approve key, keys already up.
   private func approve(_ id: String) {
     call("driver/cue", ["action_id": id, "pending": true])
-    capture.handler?(.approve)
+    _ = capture.handler?(.approve)
     drain()
   }
   var autoApprove = true
@@ -453,7 +455,7 @@ final class LiveSessionTests: XCTestCase {
     browserCue()
     XCTAssertFalse(live.isFenceOpen)
     XCTAssertTrue(backend.navigated.isEmpty)
-    capture.handler?(.approve); drain()
+    _ = capture.handler?(.approve); drain()
     let reply = result(call("driver/navigate", navBinding))
     XCTAssertEqual(reply["accepted"] as? Bool, true)
     XCTAssertEqual(reply["frontmost"] as? Bool, true)
@@ -466,7 +468,7 @@ final class LiveSessionTests: XCTestCase {
   func testBackgroundHandoffIsReportedAndConsumesApproval() {
     backend.navigationOutcome = .accepted(frontmost: false)
     browserCue()
-    capture.handler?(.approve); drain()
+    _ = capture.handler?(.approve); drain()
     let reply = result(call("driver/navigate", navBinding))
     XCTAssertEqual(reply["accepted"] as? Bool, true)
     XCTAssertEqual(reply["frontmost"] as? Bool, false)
@@ -501,7 +503,7 @@ final class LiveSessionTests: XCTestCase {
     for fault in ["id", "revision", "generation", "takeover", "pause", "decline", "not_approved", "stop", "late_takeover"] {
       setUp()
       browserCue()
-      if fault != "not_approved" { capture.handler?(fault == "decline" ? .decline : .approve); drain() }
+      if fault != "not_approved" { _ = capture.handler?(fault == "decline" ? .decline : .approve); drain() }
       var binding = navBinding
       switch fault {
       case "id": binding["action_id"] = action2
@@ -522,7 +524,7 @@ final class LiveSessionTests: XCTestCase {
     ready(); autoApprove = false
     browserCue()
     call("driver/fence", ["open": false, "planning_generation": 2, "intent_revision": 1])
-    capture.handler?(.approve); drain()
+    _ = capture.handler?(.approve); drain()
     call("driver/fence", ["open": true, "planning_generation": 2, "intent_revision": 1])
     XCTAssertNotEqual(act(click, gen: 2)["status"] as? String, "verified")
     XCTAssertTrue(backend.delivered.isEmpty)
@@ -847,11 +849,11 @@ final class LiveSessionTests: XCTestCase {
   func testDeclinedOrUnreleasedApprovalDoesNotCount() {
     ready(); autoApprove = false
     call("driver/cue", ["action_id": action1, "pending": true])
-    capture.handler?(.decline); drain()
+    _ = capture.handler?(.decline); drain()
     XCTAssertEqual(act(click)["detail"] as? String, "not_approved")
     keysUp = false
     call("driver/cue", ["action_id": action1, "pending": true])
-    capture.handler?(.approve); drain()   // keys never released within the timeout ⇒ approved:false
+    _ = capture.handler?(.approve); drain()   // keys never released within the timeout ⇒ approved:false
     XCTAssertEqual(act(click, id: action1)["detail"] as? String, "not_approved")
     XCTAssertTrue(backend.delivered.isEmpty)
   }
@@ -1048,7 +1050,7 @@ final class LiveSessionTests: XCTestCase {
       XCTAssertEqual(result(call("driver/cue", ["action_id": action1, "pending": true]))["pending"] as? Bool, true)
       call("driver/fence", ["open": false, "planning_generation": 2, "intent_revision": 2])
       XCTAssertFalse(live.isCuePending)
-      capture.handler?(.approve); drain()
+      _ = capture.handler?(.approve); drain()
       call("driver/fence", ["open": true, "planning_generation": 2, "intent_revision": 2])
       XCTAssertEqual(act(proposal, gen: 2, intent: 2)["detail"] as? String, "not_approved", name)
       XCTAssertTrue(backend.delivered.isEmpty, name)
@@ -1696,7 +1698,7 @@ final class LiveSessionTests: XCTestCase {
     ready()
     XCTAssertEqual(result(call("driver/cue", ["action_id": action1, "pending": true]))["pending"] as? Bool, true)
     XCTAssertEqual(capture.starts, 1)
-    capture.handler?(.approve); drain()
+    _ = capture.handler?(.approve); drain()
     sink.lock()
     let confirmed = sent.last?["params"] as? [String: Any]
     sink.unlock()
@@ -1708,7 +1710,7 @@ final class LiveSessionTests: XCTestCase {
   func testApprovalWithKeysStillDownIsNotApproved() {
     ready(); keysUp = false
     call("driver/cue", ["action_id": action1, "pending": true])
-    capture.handler?(.approve); drain()
+    _ = capture.handler?(.approve); drain()
     sink.lock(); let confirmed = sent.last?["params"] as? [String: Any]; sink.unlock()
     XCTAssertEqual(confirmed?["approved"] as? Bool, false)
   }
@@ -1716,7 +1718,7 @@ final class LiveSessionTests: XCTestCase {
   func testDeclineSendsFalseAndFeedsTheEscapeCounter() {
     ready()
     call("driver/cue", ["action_id": action1, "pending": true])
-    capture.handler?(.decline); drain()
+    _ = capture.handler?(.decline); drain()
     sink.lock(); let confirmed = sent.last?["params"] as? [String: Any]; let e = escapes; sink.unlock()
     XCTAssertEqual(confirmed?["approved"] as? Bool, false); XCTAssertEqual(e, 1)
   }
@@ -1726,7 +1728,7 @@ final class LiveSessionTests: XCTestCase {
     call("driver/cue", ["action_id": action1, "pending": true])
     live.human(LiveHumanEvent(kind: .pointerButton, location: CGPoint(x: 900, y: 900))); drain()
     XCTAssertFalse(live.isCuePending)
-    capture.handler?(.approve) // handler was dropped by stop(); even if invoked late it is ignored
+    _ = capture.handler?(.approve) // handler was dropped by stop(); even if invoked late it is ignored
     drain()
     sink.lock(); let methods = sent.compactMap { $0["method"] as? String }; sink.unlock()
     XCTAssertEqual(methods, ["driver/takeover"])
@@ -1741,6 +1743,158 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertFalse(live.isCuePending)
   }
 
+  func testCueRetirementIsSpecificToTheActionEvenAfterApproval() {
+    ready(); autoApprove = false
+    let on = call("driver/cue", ["action_id":action2,"pending":true,"planning_generation":1])
+    XCTAssertEqual(result(on)["pending"] as? Bool,true)
+    call("driver/cue", ["action_id":action1,"pending":false])
+    XCTAssertTrue(live.isCuePending)
+    XCTAssertNotNil(capture.handler)
+    _ = capture.handler?(.approve); drain()
+    call("driver/cue", ["action_id":action1,"pending":false])
+    XCTAssertEqual(act(click,id:action2)["status"] as? String,"verified")
+    XCTAssertEqual(backend.delivered.count,1)
+  }
+
+  func testCueRetirementCanNeverRevokeAnUnrelatedPreparedNavigation() {
+    browserCue()
+    call("driver/cue", ["action_id":action2,"pending":false])
+    XCTAssertTrue(live.isCuePending)
+    _ = capture.handler?(.approve); drain()
+    call("driver/cue", ["action_id":action2,"pending":false])
+    XCTAssertEqual(result(call("driver/navigate",navBinding))["accepted"] as? Bool,true)
+    XCTAssertEqual(backend.navigated.count,1)
+  }
+
+  func testCueRetirementOnNewGenerationDisarmsBrowserImmediately() {
+    browserCue()
+    let late = capture.handler
+    call("driver/fence", ["open":false,"planning_generation":2,"intent_revision":1])
+    XCTAssertFalse(live.isCuePending)
+    XCTAssertNil(capture.handler)
+    XCTAssertEqual(late?(.approve), false); drain()
+    XCTAssertFalse(sent.contains { $0["method"] as? String == "driver/confirmed" })
+    XCTAssertTrue(backend.navigated.isEmpty)
+  }
+
+  func testCueRetirementOldFencesCannotRevokeTheCurrentListenerOrApproval() {
+    for open in [true, false] {
+      setUp(); ready(); autoApprove = false
+      call("driver/fence", ["open": false, "planning_generation": 2, "intent_revision": 4])
+      call("driver/cue", ["action_id": action2, "pending": true, "planning_generation": 2])
+      let late: [String: Any] = ["open": open, "planning_generation": 1,
+        "intent_revision": 1, "island_rects": [[0, 0, 990, 990]]]
+      XCTAssertEqual(result(call("driver/fence", late))["open"] as? Bool, false)
+      XCTAssertTrue(live.isCuePending)
+      XCTAssertEqual(capture.handler?(.approve), true); drain()
+      call("driver/fence", late)
+      XCTAssertEqual(result(call("driver/fence", ["open": true, "planning_generation": 2]))["open"] as? Bool, true)
+      XCTAssertEqual(act(click, gen: 2, intent: 4, id: action2)["status"] as? String, "verified")
+      XCTAssertTrue(backend.exempt.isEmpty)
+      XCTAssertEqual(backend.delivered.count, 1)
+    }
+  }
+
+  func testCueRetirementOldCloseCannotDiscardANewerBrowserDestination() {
+    call("driver/fence", ["open": false, "planning_generation": 2, "intent_revision": 7])
+    let nav: [String: Any] = ["app_bundle": "com.apple.TextEdit", "planning_generation": 2, "intent_revision": 7]
+    let binding: [String: Any] = ["action_id": action2, "planning_generation": 2, "intent_revision": 7]
+    call("driver/cue", ["action_id": action2, "pending": true, "navigation": nav])
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    XCTAssertEqual(capture.handler?(.approve), true); drain()
+    call("driver/fence", ["open": false, "planning_generation": 1, "intent_revision": 1])
+    XCTAssertEqual(result(call("driver/navigate", binding))["accepted"] as? Bool, true)
+  }
+
+  func testCueRetirementRejectsAnAlreadyRetiredOrMalformedGeneration() {
+    for value:Any in [1,3,-1,true,"2",NSNull()] {
+      setUp(); ready()
+      call("driver/fence", ["open":false,"planning_generation":2,"intent_revision":1])
+      let reply=call("driver/cue", ["action_id":action1,"pending":true,"planning_generation":value])
+      XCTAssertEqual(error(reply),"not_allowed")
+      XCTAssertEqual(capture.starts,0)
+      XCTAssertFalse(live.isCuePending)
+    }
+  }
+
+  func testCueRetirementFencesAQueuedLegacyOrCurrentCue() {
+    for legacy in [false,true] {
+      for next in [1,2] {
+        setUp(); ready()
+        let blocked=DispatchSemaphore(value:0)
+        live.actionQueue.async { _=blocked.wait(timeout:.now()+2) }
+        var cue:[String:Any]=["action_id":action1,"pending":true]
+        if !legacy {cue["planning_generation"]=1}
+        live.receive(line("driver/cue",cue))
+        live.receive(line("driver/fence",["open":false,"planning_generation":next,"intent_revision":1]))
+        blocked.signal();drain()
+        XCTAssertEqual(capture.starts,0)
+        XCTAssertFalse(live.isCuePending)
+        XCTAssertNil(capture.handler)
+      }
+    }
+  }
+
+  func testCueRetirementDuringTapStartupLeavesNoTapOrApproval() {
+    for stop in [true,false] {
+      setUp();ready()
+      capture.beforeInstall = { [unowned self] in
+        if stop { live.receive(line("driver/stop")) }
+        else { live.receive(line("driver/fence",["open":false,"planning_generation":2,"intent_revision":1])) }
+      }
+      let outcome=call("driver/cue",["action_id":action1,"pending":true,"planning_generation":1])
+      XCTAssertNotEqual(result(outcome)["pending"] as? Bool,true)
+      XCTAssertNil(capture.handler)
+      XCTAssertFalse(live.isCuePending)
+    }
+  }
+
+  func testCueRetirementDuringReleaseCannotDisarmTheNextListener() {
+    ready(); autoApprove = false
+    call("driver/cue", ["action_id": action1, "pending": true])
+    let blocked = DispatchSemaphore(value: 0)
+    live.notifyQueue.async { _ = blocked.wait(timeout: .now() + 2) }
+    _ = capture.handler?(.approve)
+    live.receive(line("driver/cue", ["action_id": action1, "pending": false]))
+    live.actionQueue.sync {}
+    live.receive(line("driver/cue", ["action_id": action2, "pending": true]))
+    live.actionQueue.sync {}
+    blocked.signal(); drain()
+    XCTAssertNotNil(capture.handler)
+    XCTAssertFalse(sent.contains { $0["method"] as? String == "driver/confirmed" })
+    _ = capture.handler?(.approve); drain()
+    XCTAssertEqual(act(click, id: action2)["status"] as? String, "verified")
+  }
+
+  func testCueRetirementOnRebindDisallowsAnOldKeyEvenInTheSameGeneration() {
+    ready(); autoApprove = false
+    call("driver/cue", ["action_id": action1, "pending": true])
+    let old = capture.handler
+    call("driver/target")
+    XCTAssertEqual(old?(.approve), false); drain()
+    XCTAssertFalse(live.isCuePending)
+    XCTAssertNil(capture.handler)
+    XCTAssertFalse(sent.contains { $0["method"] as? String == "driver/confirmed" })
+  }
+
+  func testCueRetirementEscapeAndLostTapDuringReleaseStillCancel() {
+    for key: LiveCueKey in [.decline, .tapLost] {
+      setUp(); ready(); autoApprove = false
+      call("driver/cue", ["action_id": action1, "pending": true])
+      let blocked = DispatchSemaphore(value: 0)
+      live.notifyQueue.async { _ = blocked.wait(timeout: .now() + 2) }
+      XCTAssertEqual(capture.handler?(.approve), true)
+      XCTAssertEqual(capture.handler?(key), true)
+      blocked.signal(); drain()
+      XCTAssertNil(capture.handler)
+      XCTAssertFalse(live.isCuePending)
+      XCTAssertEqual(escapes, key == .decline ? 1 : 0)
+      XCTAssertFalse(sent.contains { ($0["params"] as? [String: Any])?["approved"] as? Bool == true })
+      XCTAssertNotEqual(act(click)["status"] as? String, "verified")
+      XCTAssertTrue(backend.delivered.isEmpty)
+    }
+  }
+
   func testCueNeedsATapAndAHexActionId() {
     ready(); capture.canStart = false
     XCTAssertEqual(error(call("driver/cue", ["action_id": action1, "pending": true])), "tap_unavailable")
@@ -1751,7 +1905,7 @@ final class LiveSessionTests: XCTestCase {
   func testTapLossInvalidatesCueAndNotifiesTakeover() {
     ready()
     call("driver/cue", ["action_id": action1, "pending": true])
-    capture.handler?(.tapLost); drain()
+    _ = capture.handler?(.tapLost); drain()
     sink.lock(); let note = sent.last; sink.unlock()
     XCTAssertEqual((note?["params"] as? [String: Any])?["reason"] as? String, "tap_lost")
   }
@@ -1797,6 +1951,167 @@ final class LiveSessionTests: XCTestCase {
   }
 
   // MARK: key classification
+  private final class TestPorts: @unchecked Sendable {
+    var endpoints: [LiveKeyCapture.Endpoint] = []
+    var events: [LiveCueKey] = []
+    var removed: [Int] = []
+    var now: TimeInterval = 1
+    lazy var tap = LiveKeyCapture(uptime: { [weak self] in self?.now ?? 100 }, makePort: { [weak self] e in
+      guard let self else { return nil }
+      self.endpoints.append(e)
+      let id = self.endpoints.count
+      return .init(install: { true }, remove: { [weak self] in self?.removed.append(id) })
+    })
+    func arm(_ serial: Int, accept: Bool = true, retireImmediately: Bool = false) {
+      XCTAssertTrue(tap.start(serial: serial) { [weak self] key in
+        guard let self else { return false }
+        self.events.append(key)
+        if retireImmediately || key == .tapLost { self.tap.stop(through: serial) }
+        return accept
+      })
+    }
+    func key(_ code: Int64, _ endpoint: Int = 1, up: Bool = false, repeating: Bool = false) -> Bool {
+      endpoints[endpoint - 1].receive(.key(code, code == 53 || up ? [] : .maskCommand, up: up, autorepeat: repeating))
+    }
+  }
+
+  func testTapPairingReleaseAfterDeclineOrStopConsumesJustTheMatchingUp() {
+    for code: Int64 in [53, 36, 76] {
+      let p = TestPorts()
+      p.arm(1, retireImmediately: code == 53)
+      XCTAssertTrue(p.key(code))
+      if code != 53 { p.tap.stop(through: 1) }
+      XCTAssertTrue(p.removed.isEmpty)
+      XCTAssertFalse(p.key(code == 53 ? 36 : 53))
+      XCTAssertFalse(p.key(23, up: true))
+      XCTAssertTrue(p.key(code, repeating: true))
+      XCTAssertTrue(p.key(code, up: true))
+      XCTAssertFalse(p.key(code, up: true))
+      XCTAssertEqual(p.removed, [1])
+      XCTAssertEqual(p.events, [code == 53 ? .decline : .approve])
+    }
+  }
+
+  func testTapPairingPredatingRepeatsRejectedDownsAndDoubleEscapePassThrough() {
+    let p = TestPorts()
+    p.arm(1, accept: false, retireImmediately: true)
+    XCTAssertFalse(p.key(36, repeating: true))
+    XCTAssertFalse(p.key(36, up: true))
+    XCTAssertFalse(p.key(36))
+    XCTAssertFalse(p.key(36, up: true))
+    XCTAssertEqual(p.removed, [1])
+    p.arm(2, retireImmediately: true)
+    XCTAssertTrue(p.key(53, 2))
+    XCTAssertFalse(p.key(53, 2)) // fresh Escape must reach the global hard-stop handler
+    XCTAssertFalse(p.key(53, 2, up: true))
+    XCTAssertEqual(p.events, [.approve, .decline])
+    XCTAssertEqual(p.removed, [1, 2])
+  }
+
+  func testTapPairingDoesNotOutliveLossOrTheOriginalDeadline() {
+    for lost in [true, false] {
+      let p = TestPorts()
+      p.arm(1, retireImmediately: true)
+      XCTAssertTrue(p.key(36))
+      p.now += 1.9
+      XCTAssertTrue(p.key(36, repeating: true))
+      if lost { XCTAssertFalse(p.endpoints[0].receive(.lost)) } else { p.now += 0.2 }
+      XCTAssertFalse(p.key(36, up: true))
+      XCTAssertEqual(p.events, [.approve])
+      XCTAssertEqual(p.removed, [1])
+    }
+  }
+
+  func testTapPairingSupersessionHandlesEitherTapOrder() {
+    for oldFirst in [false, true] {
+      let p = TestPorts()
+      p.arm(1, retireImmediately: true)
+      XCTAssertTrue(p.key(36))
+      p.arm(2)
+      XCTAssertTrue(p.removed.isEmpty)
+      if oldFirst { XCTAssertFalse(p.key(36, 1)) }
+      XCTAssertTrue(p.key(36, 2))
+      XCTAssertEqual(p.removed, [1])
+      XCTAssertFalse(p.key(36, 1, up: true))
+      XCTAssertTrue(p.key(36, 2, up: true))
+      XCTAssertEqual(p.events, [.approve, .approve])
+      p.tap.stop(through: 2)
+    }
+  }
+
+  func testTapOwnershipStopBeforeOrDuringCreationCannotInstallAnOldTap() {
+    for stopBefore in [false, true] {
+      var tap: LiveKeyCapture!
+      var installs = 0, removals = 0
+      var endpoint: LiveKeyCapture.Endpoint?
+      tap = LiveKeyCapture { e in
+        endpoint = e
+        if !stopBefore { tap.stop(through: 1) }
+        return .init(install: { installs += 1; return true }, remove: { removals += 1 })
+      }
+      if stopBefore { tap.stop(through: 1) }
+      XCTAssertFalse(tap.start(serial: 1) { _ in XCTFail("retired callback"); return true })
+      XCTAssertEqual(installs, 0)
+      XCTAssertEqual(removals, stopBefore ? 0 : 1)
+      XCTAssertFalse(endpoint?.receive(.key(36, .maskCommand, up: false, autorepeat: false)) ?? false)
+      tap = nil
+    }
+  }
+
+  func testTapOwnershipOldCallbacksAndOldStopCannotTouchAReplacement() {
+    var endpoints: [LiveKeyCapture.Endpoint] = []
+    var removals = 0
+    let tap = LiveKeyCapture { endpoint in
+      endpoints.append(endpoint)
+      return .init(install: { true }, remove: { removals += 1 })
+    }
+    XCTAssertTrue(tap.start(serial: 1) { _ in XCTFail("retired callback"); return true })
+    tap.stop(through: 1)
+    XCTAssertTrue(tap.start(serial: 2) { key in XCTAssertEqual(key, .approve); return true })
+    let down = LiveKeyCapture.Input.key(36, .maskCommand, up: false, autorepeat: false)
+    let up = LiveKeyCapture.Input.key(36, [], up: true, autorepeat: false)
+    XCTAssertFalse(endpoints[0].receive(.lost))
+    XCTAssertFalse(endpoints[0].receive(.key(53, [], up: false, autorepeat: false)))
+    XCTAssertFalse(endpoints[0].receive(down))
+    XCTAssertFalse(endpoints[1].receive(up))
+    tap.stop(through: 1)
+    XCTAssertEqual(removals, 1)
+    XCTAssertTrue(endpoints[1].receive(down))
+    XCTAssertTrue(endpoints[1].receive(up))
+    tap.stop(through: 2)
+    XCTAssertFalse(endpoints[1].receive(down))
+    XCTAssertEqual(removals, 2)
+  }
+
+  func testTapOwnershipFailedInstallOrInactiveSessionPassesThrough() {
+    var endpoints: [LiveKeyCapture.Endpoint] = []
+    var removals = 0
+    let tap = LiveKeyCapture { endpoint in
+      endpoints.append(endpoint)
+      return .init(install: { endpoints.count > 1 }, remove: { removals += 1 })
+    }
+    XCTAssertFalse(tap.start(serial: 1) { _ in XCTFail("install failed"); return true })
+    XCTAssertEqual(removals, 1)
+    XCTAssertFalse(endpoints[0].receive(.key(53, [], up: false, autorepeat: false)))
+    XCTAssertTrue(tap.start(serial: 2) { _ in false })
+    XCTAssertFalse(endpoints[1].receive(.key(36, .maskCommand, up: false, autorepeat: false)))
+    XCTAssertFalse(endpoints[1].receive(.key(36, [], up: true, autorepeat: false)))
+    tap.stop(through: 2)
+  }
+
+  func testTapOwnershipTeardownRemovesPortBeforeOpaqueContextIsReleased() {
+    var endpoint: LiveKeyCapture.Endpoint?
+    var removals = 0
+    var tap: LiveKeyCapture? = LiveKeyCapture { e in
+      endpoint = e
+      return .init(install: { true }, remove: { removals += 1 })
+    }
+    XCTAssertEqual(tap?.start(serial: 1) { _ in true }, true)
+    tap = nil
+    XCTAssertEqual(removals, 1)
+    XCTAssertEqual(endpoint?.receive(.key(53, [], up: false, autorepeat: false)), false)
+  }
+
   func testKeyClassification() {
     func c(_ code: Int64, _ flags: CGEventFlags, up: Bool = false, repeat r: Bool = false, consumed: Set<Int64> = []) -> LiveKeyCapture.Decision {
       LiveKeyCapture.classify(keyCode: code, flags: flags, isKeyUp: up, autorepeat: r, consumedDown: consumed)
@@ -1870,7 +2185,7 @@ final class LiveSessionTests: XCTestCase {
       live.receive(Data(line.utf8)); drain()
       let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
       if request["method"] as? String == "driver/cue", (request["params"] as? [String: Any])?["pending"] as? Bool == true {
-        capture.handler?(.approve); drain()   // the person's ⌘↵
+        _ = capture.handler?(.approve); drain()   // the person's ⌘↵
       }
     }
     XCTAssertEqual(backend.delivered, [.click(ref: "e1")])

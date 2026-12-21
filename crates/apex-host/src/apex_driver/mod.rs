@@ -381,12 +381,13 @@ impl Ctx {
     /// lock as act admission. Aborting a task alone cannot stop a running
     /// poll on another worker. The helper already fenced a local takeover.
     fn invalidate(&mut self, close_fence: bool) {
-        let cleared = {
+        let (cleared, published) = {
             let mut core = self.core.lock().unwrap();
             if close_fence {
                 drop(self.rpc.fence_start(false, core.planning_generation + 1, core.intent_revision, Some(&core.rects)));
             }
-            core.interrupt()
+            let published = core.cue.as_ref().is_some_and(|c| c.published);
+            (core.interrupt(), published)
         };
         if let Some(cancel) = self.cancel.take() {
             cancel.send_replace(true);
@@ -395,7 +396,7 @@ impl Ctx {
             task.abort();
         }
         if let Some(action) = cleared {
-            self.say(confirm_cleared(&action, "invalidated"));
+            if published { self.say(confirm_cleared(&action, "invalidated")); }
             let (rpc, core) = (self.rpc.clone(), self.core.clone());
             tokio::spawn(async move { ensure_cue_clear(&rpc, &core).await });
         }
@@ -422,12 +423,14 @@ impl Ctx {
     fn confirmed(&mut self, action_id: &str, approved: bool) {
         let cue = {
             let mut core = self.core.lock().unwrap();
-            let current = core.cue.as_ref().is_some_and(|c| {
-                c.action_id == action_id && std::time::Instant::now() <= c.deadline
-            });
-            if !current {
+            let Some(cue) = core.cue.as_ref().filter(|c| c.action_id == action_id) else { return };
+            if !cue.published {
+                // The listener has already consumed its only answer. Wake the
+                // startup waiter and leave the matching cue-off for cleanup.
+                core.cue = None;
                 return;
             }
+            if std::time::Instant::now() >= cue.deadline { return; }
             core.cue_off = None;
             core.cue.take()
         };

@@ -5355,6 +5355,96 @@ mod live {
 
     // ── review fixes ─────────────────────────────────────────────────────────
 
+    async fn delayed_cue(window: Duration) -> (Rig, serde_json::Value) {
+        let reply: Arc<Reply> = Arc::new(|m, p| {
+            if m == "driver/cue" && p["pending"] == true { None } else { default_reply(m, p) }
+        });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |p| {
+            p.core.lock().unwrap().cue_window = window;
+        }).await;
+        goal(&mut r.app, "press it").await;
+        let request = timeout(Duration::from_secs(2), async {
+            loop {
+                let request = r.raw.lock().unwrap().iter().find(|q| q["method"] == "driver/cue").cloned();
+                if let Some(request) = request { break request; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        (r, request)
+    }
+
+    fn acknowledge_cue(r: &Rig, request: &serde_json::Value, result: serde_json::Value) {
+        r.helper_says(json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
+    }
+
+    async fn check_unseen_cue(r: &mut Rig) {
+        let seen = timeout(Duration::from_secs(2), r.app.goal_over()).await.expect("a missing tap must end the goal");
+        assert!(!seen.iter().any(|v| is_confirm(v) || v["event"] == "confirm_cleared"), "{seen:?}");
+        assert_eq!(r.count("driver/act"), 0);
+        assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
+    }
+
+    #[tokio::test]
+    async fn cue_admission_sends_the_bound_generation_and_accepts_a_current_reply() {
+        let (mut r, q) = delayed_cue(Duration::from_secs(3)).await;
+        assert_eq!(q["params"]["planning_generation"], r.core.lock().unwrap().planning_generation);
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        assert_eq!(approve(&mut r).await["action_id"], q["params"]["action_id"]);
+        r.app.goal_over().await;
+        assert_eq!(r.count("driver/act"), 1);
+    }
+
+    #[tokio::test]
+    async fn cue_admission_requires_a_real_pending_acknowledgment() {
+        for result in [json!({"pending":false}), json!({}), json!({"pending":1}), json!({"pending":"true"})] {
+            let (mut r, q) = delayed_cue(Duration::from_millis(350)).await;
+            acknowledge_cue(&r, &q, result);
+            check_unseen_cue(&mut r).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cue_admission_rechecks_deadline_after_a_delayed_answer() {
+        let (mut r, q) = delayed_cue(Duration::from_millis(400)).await;
+        r.core.lock().unwrap().cue.as_mut().unwrap().deadline = std::time::Instant::now();
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        check_unseen_cue(&mut r).await;
+    }
+
+    #[tokio::test]
+    async fn cue_admission_discards_approval_before_publication_even_if_ack_immediately_follows() {
+        let (mut r, q) = delayed_cue(Duration::from_millis(600)).await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+            "session":r.app.session,"action_id":q["params"]["action_id"],"approved":true}}));
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        check_unseen_cue(&mut r).await;
+    }
+
+    #[tokio::test]
+    async fn cue_admission_ends_a_missing_reply_without_waiting_for_the_ordinary_slot() {
+        let (mut r, q) = delayed_cue(Duration::from_millis(250)).await;
+        check_unseen_cue(&mut r).await;
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        assert!(r.app.quiet().await.iter().all(|v| !is_confirm(v)));
+        let log = r.log.lock().unwrap();
+        let mut after = log.iter().skip_while(|(m, _)| m != "driver/cue").skip(1);
+        assert!(after.next().is_some_and(|(m,p)| m == "driver/fence" && p["open"] == false));
+        assert_eq!(after.filter(|(m,p)| m == "driver/cue" && p["pending"] == false
+            && p["action_id"] == q["params"]["action_id"]).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn cue_admission_speech_during_startup_retires_without_display() {
+        let (mut r, q) = delayed_cue(Duration::from_secs(2)).await;
+        r.app.send("onset", json!({"epoch":1,"utterance":1})).await;
+        let mut seen = r.app.until(|v| v["phase"] == "listening").await;
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        seen.extend(r.app.quiet().await);
+        assert!(!seen.iter().any(|v| is_confirm(v) || v["event"] == "confirm_cleared"));
+        assert_eq!(r.count("driver/act"), 0);
+        assert_eq!(r.count("driver/cue"), 2);
+    }
+
     /// A cue that times out on the host must switch the helper's ⌘↵/Esc tap off.
     #[tokio::test]
     async fn an_expired_cue_switches_the_helpers_key_tap_off() {

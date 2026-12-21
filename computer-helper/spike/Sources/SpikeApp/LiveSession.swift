@@ -199,8 +199,8 @@ enum LiveCueKey: Equatable { case approve, decline, tapLost }
 
 protocol LiveCueCapturing: AnyObject {
   /// Creates the active tap. Returns false when it cannot be created (then no cue may be shown).
-  func start(_ handler: @escaping @Sendable (LiveCueKey) -> Void) -> Bool
-  func stop()
+  func start(serial: Int, _ handler: @escaping @Sendable (LiveCueKey) -> Bool) -> Bool
+  func stop(through serial: Int)
 }
 
 // MARK: - Session
@@ -294,6 +294,7 @@ final class LiveSession: @unchecked Sendable {
   private var nativeView: NativeView?
   private var cueAction: String?
   private var cueSerial = 0
+  private var cueReady = false
   private var releasing = false
   private let ledger = LiveActionLedger()
   /// The one action ⌘↵ approved and no act has spent yet. Set only by the key capture.
@@ -378,11 +379,13 @@ final class LiveSession: @unchecked Sendable {
       guard !inFlight else { lock.unlock(); return end() }
       inFlight = true
     }
+    // The reader can process a closing fence before an older ordinary request gets CPU.
+    let receivedSerial = cueSerial
     lock.unlock()
     if method == "driver/stop" { return end() }
     if method == "driver/fence" { return reply(id, fence(params)) }
     actionQueue.async { [self] in
-      let result = run(method, params)
+      let result = method == "driver/cue" ? cue(params, receivedSerial: receivedSerial) : run(method, params)
       lock.lock(); inFlight = false; lock.unlock()
       reply(id, result)
     }
@@ -417,15 +420,21 @@ final class LiveSession: @unchecked Sendable {
   #endif
 
   /// Ends the reservation (registry sends `driver/ended` and shuts the channel).
-  func end() { onEnd() }
+  func end() {
+    lock.lock()
+    stopping = true; fenceOpen = false
+    retireCueLocked()
+    lock.unlock()
+    onEnd()
+  }
 
   /// Called by the registry from `endLocked`. Never blocks.
   func shutdown() {
     lock.lock()
-    ended = true; stopping = true; fenceOpen = false; cueAction = nil; cueSerial += 1; approvedAction = nil; autopilotFence = false
+    ended = true; stopping = true; fenceOpen = false
+    retireCueLocked()
     armedReturn = nil; dependentReturn = nil
     lock.unlock()
-    capture.stop()
     backend.abortDial()
     backend.close()
   }
@@ -434,7 +443,6 @@ final class LiveSession: @unchecked Sendable {
     switch method {
     case "driver/target": return target(p)
     case "driver/observe": return observe(p)
-    case "driver/cue": return cue(p)
     case "driver/navigate": return navigate(p)
     case "driver/resolve_app": return resolveApp(p)
     case "driver/page": return page()
@@ -467,6 +475,7 @@ final class LiveSession: @unchecked Sendable {
     }
     lock.lock()
     let previouslyBound = bound
+    retireCueLocked()
     bound = false; observedFrame = nil; fenceOpen = false; approvedAction = nil
     nativeView = nil
     watchingPlan = nil
@@ -605,6 +614,12 @@ final class LiveSession: @unchecked Sendable {
     var intent: UInt64?
     if let raw = p["intent_revision"] { guard let n = Self.uint(raw) else { return .end }; intent = n }
     lock.lock(); defer { lock.unlock() }
+    // An old plan can still finish a poll after its task was cancelled.
+    // Deny that generation before even its intent or exemption rects can
+    // overwrite a newer binding. Stop and takeover have independent paths.
+    if !rectsOnly, gen < generation {
+      return .ok(["open": false, "planning_generation": NSNumber(value: generation)])
+    }
     if let rects, rects != islandRects {
       islandRects = rects
       islandRevision &+= 1
@@ -613,18 +628,21 @@ final class LiveSession: @unchecked Sendable {
     // Any non-rect fence invalidates a prepared browser action.
     navigation = nil
     if let intent { fenceIntent = intent }
-    var droppedCue = false
+    // A late listener must not capture keys for a discarded browser handoff,
+    // a closed plan, or any cue queued before this fence.
+    let pendingAtOpen = cueAction != nil
+    if !open || gen > generation || (browserCue && pendingAtOpen) {
+      retireCueLocked()
+    } else if !pendingAtOpen {
+      cueSerial += 1
+    }
     if gen > generation {
       armedReturn = nil; dependentReturn = nil
       // A new generation voids whatever the old one cued or approved: the approval was for that plan only.
       approvedAction = nil; approvedGeneration = nil; autopilotFence = false
-      if cueAction != nil, !browserCue { droppedCue = true; cueAction = nil; cueSerial += 1; releasing = false }
     }
-    if gen >= generation {
-      if gen > generation || !open { watchingPlan = nil }
-      generation = gen
-    }
-    defer { if droppedCue { capture.stop() } }
+    if gen > generation || !open { watchingPlan = nil }
+    generation = gen
     if !open {
       armedReturn = nil
       fenceOpen = false; autopilotFence = false
@@ -633,7 +651,7 @@ final class LiveSession: @unchecked Sendable {
       backend.abortDial()
     } else {
       // Open only for the current generation, never while a takeover/cue/stop is in force.
-      fenceOpen = bound && gen == generation && !takeoverLatched && cueAction == nil && !stopping
+      fenceOpen = bound && gen == generation && !takeoverLatched && !pendingAtOpen && !stopping
       autopilotFence = fenceOpen && (p["autopilot"] as? Bool) == true
     }
     return .ok(["open": fenceOpen, "planning_generation": NSNumber(value: generation)])
@@ -1031,19 +1049,28 @@ final class LiveSession: @unchecked Sendable {
     return BrowserNavigation(browser: browser, address: address)
   }
 
-  private func cue(_ p: [String: Any]) -> Reply {
+  /// Only the current listener's owner may tear it down. Hold the session lock through
+  /// detachment so a delayed cleanup cannot remove the next request's listener.
+  private func retireCueLocked() {
+    let installed = cueAction != nil, serial = cueSerial
+    cueAction = nil; cueReady = false; cueSerial += 1; releasing = false
+    approvedAction = nil; approvedGeneration = nil; autopilotFence = false
+    navigation = nil; browserCue = false
+    if installed { capture.stop(through: serial) }
+  }
+
+  private func cue(_ p: [String: Any], receivedSerial: Int) -> Reply {
     guard let id = p["action_id"] as? String, Self.isHex(id, 32), let pending = p["pending"] as? Bool else { return .end }
     lock.lock()
     guard !stopping else { lock.unlock(); return .fail("not_allowed") }
     if !pending {
-      navigation = nil
-      let was = cueAction != nil
-      cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
+      if cueAction == id || approvedAction == id || navigation?.id == id { retireCueLocked() }
       lock.unlock()
-      if was { capture.stop() }
       return .ok(["pending": false])
     }
-    guard !takeoverLatched, cueAction == nil, navigation == nil else { lock.unlock(); return .fail("not_allowed") }
+    guard !takeoverLatched, cueAction == nil, navigation == nil, receivedSerial == cueSerial,
+      p["planning_generation"] == nil || (generation > 0 && Self.uint(p["planning_generation"]) == generation)
+    else { lock.unlock(); return .fail("not_allowed") }
     if let raw = p["navigation"] {
       guard !fenceOpen, !executing, !ledger.contains(id), let fields = raw as? [String: Any],
         let request = Self.openRequest(fields),
@@ -1062,15 +1089,22 @@ final class LiveSession: @unchecked Sendable {
       return .ok(["pending": false, "prepared": true])
     }
     browserCue = navigation != nil
-    cueAction = id; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
+    cueAction = id; cueReady = false; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
     cueGeneration = generation
     let serial = cueSerial
     lock.unlock()
-    let started = capture.start { [weak self] key in self?.captured(key, serial: serial) }
-    if !started {
-      lock.lock(); if cueSerial == serial { cueAction = nil; navigation = nil }; lock.unlock()
-      return .fail("tap_unavailable")
+    let started = capture.start(serial: serial) { [weak self] key in self?.captured(key, serial: serial) ?? false }
+    lock.lock()
+    guard started, !ended, !stopping, !takeoverLatched, serial == cueSerial, cueAction == id,
+      cueGeneration == generation else {
+      // Stop can race tap creation. This ordinary request still owns actionQueue
+      // so no later cue can be installing its tap here.
+      if serial == cueSerial { retireCueLocked() } else { capture.stop(through: serial) }
+      lock.unlock()
+      return .fail(started ? "not_allowed" : "tap_unavailable")
     }
+    cueReady = true
+    lock.unlock()
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + config.cueWindow) { [weak self] in
       self?.expireCue(serial: serial)
     }
@@ -1082,37 +1116,35 @@ final class LiveSession: @unchecked Sendable {
   private func expireCue(serial: Int) {
     lock.lock()
     guard !ended, cueSerial == serial, cueAction != nil, !releasing else { lock.unlock(); return }
-    navigation = nil
-    cueAction = nil; cueSerial += 1; approvedAction = nil; autopilotFence = false
+    retireCueLocked()
     lock.unlock()
-    capture.stop()
   }
 
   /// Runs on the tap thread: only flips state and enqueues. No AX, no IO.
-  private func captured(_ key: LiveCueKey, serial: Int) {
+  private func captured(_ key: LiveCueKey, serial: Int) -> Bool {
     lock.lock()
-    guard !ended, cueSerial == serial, let action = cueAction, !releasing else { lock.unlock(); return }
+    guard !ended, cueSerial == serial, let action = cueAction else { lock.unlock(); return false }
+    if !cueReady, key != .tapLost { retireCueLocked(); lock.unlock(); return false }
     switch key {
     case .tapLost:
-      navigation = nil
-      cueAction = nil; cueSerial += 1; fenceOpen = false; takeoverLatched = true; approvedAction = nil; autopilotFence = false
+      retireCueLocked()
+      fenceOpen = false; takeoverLatched = true
       lock.unlock()
-      capture.stop()
       backend.abortDial()
       notify("driver/takeover", ["reason": "tap_lost"])
     case .decline:
-      navigation = nil
-      cueAction = nil; cueSerial += 1
+      retireCueLocked()
       lock.unlock()
       // Double Esc stays a hard end during review: the registry may end the reservation here.
       onEscape()
-      capture.stop()
       notify("driver/confirmed", ["action_id": action, "approved": false])
     case .approve:
+      if releasing { lock.unlock(); return true }
       releasing = true
       lock.unlock()
       notifyQueue.async { [self] in finishApproval(action: action, serial: serial) }
     }
+    return true
   }
 
   /// §3.3: send `approved:true` only after ⌘ and Return are both up (≤ 2 s), else `approved:false`.
@@ -1121,9 +1153,9 @@ final class LiveSession: @unchecked Sendable {
     var released = config.keysUp()
     while !released, config.uptime() < deadline { config.sleep(config.releasePoll); released = config.keysUp() }
     lock.lock()
-    guard !ended, cueSerial == serial, cueAction == action else { lock.unlock(); capture.stop(); return } // invalidated
+    guard !ended, cueSerial == serial, cueAction == action else { lock.unlock(); return }
     let approved = released && !takeoverLatched && (!browserCue || navigation?.id == action)
-    cueAction = nil; cueSerial += 1; releasing = false
+    cueAction = nil; cueReady = false; cueSerial += 1; releasing = false
     // The only place an approval is minted: the helper's own key capture, after both keys are up.
     if browserCue {
       if approved { navigation?.approved = true } else { navigation = nil }
@@ -1133,8 +1165,8 @@ final class LiveSession: @unchecked Sendable {
       approvedAction = current ? action : nil
       approvedGeneration = current ? cueGeneration : nil
     }
+    capture.stop(through: serial)
     lock.unlock()
-    capture.stop()
     emit(["jsonrpc": "2.0", "method": "driver/confirmed",
       "params": ["session": session, "action_id": action, "approved": approved] as [String: Any]])
   }
@@ -1173,16 +1205,14 @@ final class LiveSession: @unchecked Sendable {
     guard let reason = Self.takeoverReason(e, releasing: letGo, cuePending: cueAction != nil || letGo)
     else { lock.unlock(); return }
     armedReturn = nil
-    let hadCue = cueAction != nil
     if let plan = watchingPlan {
       interruptedPlan = plan
       watchingPlan = nil
       observedFrame = nil
     }
-    navigation = nil
-    fenceOpen = false; takeoverLatched = true; cueAction = nil; cueSerial += 1; releasing = false; approvedAction = nil; autopilotFence = false
+    retireCueLocked()
+    fenceOpen = false; takeoverLatched = true
     lock.unlock()
-    if hadCue { capture.stop() }
     backend.abortDial()
     notify("driver/takeover", ["reason": reason])
   }

@@ -46,9 +46,16 @@ struct Pending {
     // Dropped (releasing the gate) only when the helper has answered.
     _gate: Option<OwnedMutexGuard<()>>,
 }
+struct UnpublishedCue {
+    id: String,
+    interrupted: bool,
+}
 struct State {
     next_id: u64,
     pending: HashMap<u64, Pending>,
+    // A confirmation read before the app event is queued consumes this
+    // one-shot listener even if the session loop sees the note much later.
+    unpublished_cue: Option<UnpublishedCue>,
     closed: bool,
     // Ordered by binding first, then by revision within that binding.
     frame: (u64, u64),
@@ -78,6 +85,7 @@ impl DriverRpc {
         let state = Arc::new(Mutex::new(State {
             next_id: 2,
             pending: HashMap::new(),
+            unpublished_cue: None,
             closed: false,
             frame: (0, 0),
         }));
@@ -202,15 +210,49 @@ impl DriverRpc {
         self.call("driver/observe",params).await
     }
 
-    pub(super) async fn cue(&self, action_id: &str, pending: bool) -> Reply {
+    #[cfg(test)]
+    async fn cue(&self, action_id: &str, pending: bool) -> Reply {
         self.call("driver/cue", json!({"action_id":action_id,"pending":pending})).await
     }
 
-    /// `fields` is `{browser, url}` or `{app_bundle}`; the helper re-validates either.
-    pub(super) async fn navigation_cue(&self, id: &str, gen: u64, rev: u64, mut fields: Value, autopilot: bool) -> Reply {
-        fields["planning_generation"] = json!(gen);
-        fields["intent_revision"] = json!(rev);
-        self.call("driver/cue", json!({"action_id":id, "pending":true, "autopilot":autopilot, "navigation":fields})).await
+    /// Caller holds the generation lock. A later interruption will queue
+    /// its fence strictly after this request, never before it.
+    pub(super) fn cue_start(&self, slot: OwnedMutexGuard<()>, id: &str, gen: u64,
+        navigation: Option<(Value, u64)>, autopilot: bool,
+    ) -> Result<oneshot::Receiver<Reply>, NotQueued> {
+        let params = if let Some((mut fields, rev)) = navigation {
+            fields["planning_generation"] = json!(gen);
+            fields["intent_revision"] = json!(rev);
+            json!({"action_id":id,"pending":true,"autopilot":autopilot,"navigation":fields})
+        } else {
+            if autopilot { return Err(NotQueued::Unavailable); }
+            json!({"action_id":id,"pending":true,"planning_generation":gen})
+        };
+        let mut state = self.state.lock().unwrap();
+        let reply = self.enqueue(&mut state, "driver/cue", params, Some(slot), None)?;
+        if !autopilot {
+            state.unpublished_cue = Some(UnpublishedCue { id: id.to_owned(), interrupted: false });
+        }
+        Ok(reply)
+    }
+
+    pub(super) fn cue_off_start(&self, slot: OwnedMutexGuard<()>, id: &str)
+        -> Result<oneshot::Receiver<Reply>, NotQueued> {
+        let mut state = self.state.lock().unwrap();
+        if state.unpublished_cue.as_ref().is_some_and(|c| c.id == id) { state.unpublished_cue = None; }
+        self.enqueue(&mut state, "driver/cue", json!({"action_id":id,"pending":false}), Some(slot), None)
+    }
+
+    /// Serialize queuing the app event with reading the helper's notification.
+    /// The callback only sends to the in-memory channel and never waits.
+    /// None means a takeover or revocation already owns the transition.
+    pub(super) fn publish_cue(&self, id: &str, publish: impl FnOnce() -> bool) -> Option<bool> {
+        let mut state = self.state.lock().unwrap();
+        let Some(cue) = state.unpublished_cue.as_ref().filter(|c| c.id == id) else { return Some(false) };
+        let interrupted = cue.interrupted;
+        state.unpublished_cue = None;
+        if interrupted { return None; }
+        Some(!state.closed && publish())
     }
 
     /// Read-only: which installed app a spoken name means. Refused `app_not_found` / `target_refused`.
@@ -375,7 +417,13 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 _ => break,
             },
             Some("driver/confirmed") => match (params["action_id"].as_str(), params["approved"].as_bool()) {
-                (Some(id), Some(approved)) => Note::Confirmed { action_id: id.into(), approved },
+                (Some(id), Some(approved)) => {
+                    let mut state = state.lock().unwrap();
+                    if state.unpublished_cue.as_ref().is_some_and(|c| c.id == id && !c.interrupted) {
+                        state.unpublished_cue = None;
+                    }
+                    Note::Confirmed { action_id: id.into(), approved }
+                }
                 _ => break,
             },
             // Additive: a helper that never sends it still works, and one that does must count up. A
@@ -394,6 +442,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
             },
             _ => break,
         };
+        if matches!(note, Note::Ended(_) | Note::Takeover(_)) {
+            if let Some(cue) = state.lock().unwrap().unpublished_cue.as_mut() { cue.interrupted = true; }
+        }
         if notes.send(note).is_err() {
             break;
         }
@@ -425,6 +476,30 @@ mod tests {
     }
     async fn send(r: &mut BufReader<UnixStream>, v: Value) {
         r.get_mut().write_all(format!("{v}\n").as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_notification_already_read_prevents_publication_even_before_the_session_loop_runs() {
+        for (method, params, allow) in [
+            ("driver/takeover", json!({"session":"s","reason":"pointer"}), false),
+            ("driver/ended", json!({"session":"s","reason":"app_stop"}), false),
+            ("driver/confirmed", json!({"session":"s","action_id":"a","approved":true}), false),
+            ("driver/confirmed", json!({"session":"s","action_id":"old","approved":true}), true),
+        ] {
+            let (host, helper) = UnixStream::pair().unwrap();
+            let mut helper = BufReader::new(helper);
+            let (rpc, mut notes) = DriverRpc::start(host, "s");
+            let rx = rpc.cue_start(rpc.act_slot().await, "a", 7, None, false).unwrap();
+            let q = line(&mut helper).await;
+            send(&mut helper, json!({"jsonrpc":"2.0","method":method,"params":params})).await;
+            send(&mut helper, json!({"jsonrpc":"2.0","id":q["id"],"result":{"pending":true}})).await;
+            assert!(DriverRpc::wait(rx).await.is_ok());
+            let publication = rpc.publish_cue("a", || true);
+            assert_eq!(publication == Some(true), allow, "{method}");
+            assert_eq!(publication.is_none(), method != "driver/confirmed");
+            assert_eq!(rpc.publish_cue("a", || true), Some(false));
+            assert!(notes.recv().await.is_some());
+        }
     }
 
     #[tokio::test]

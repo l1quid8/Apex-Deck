@@ -47,6 +47,7 @@ pub(super) struct TargetHint {
 
 pub(super) struct Cue {
     pub action_id: String,
+    pub published: bool,
     pub deadline: Instant,
     pub answer: Option<oneshot::Sender<bool>>,
 }
@@ -1331,7 +1332,7 @@ mod tests {
         let g = core.planning_generation;
         assert_eq!(core.interrupt(), None);
         assert_eq!(core.planning_generation, g + 1);
-        core.cue = Some(Cue { action_id: "a".into(), deadline: Instant::now(), answer: None });
+        core.cue = Some(Cue { action_id: "a".into(), published: true, deadline: Instant::now(), answer: None });
         assert_eq!(core.interrupt(), Some("a".into()));
         assert!(core.cue.is_none());
         assert_eq!(core.cue_off, Some("a".into()));
