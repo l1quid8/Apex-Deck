@@ -99,6 +99,7 @@ protocol LiveBackend: AnyObject {
   func observationTiming(for view: UInt64) -> [String: Any]?
   /// Optional AX-only proposal followed by a native identity check and a
   /// fresh projection. Only the first read may fall back to ordinary vision.
+  func observeResult(view: UInt64, position: UInt64, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])?
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])?
   var playerNeedsReveal: Bool { get }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool
@@ -110,6 +111,7 @@ protocol LiveBackend: AnyObject {
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws
+  func revalidateResult(view: UInt64, ref: String, position: UInt64, exempt: [CGRect]) throws
   func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateReplacement(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws
   /// For acts that name no element (`press_key`, an untargeted `type_text`): the bound window is
@@ -149,11 +151,13 @@ extension LiveBackend {
   var captureContinuity: UInt64? { nil }
   var captureFrame: LiveCapture.ReadStamp? { nil }
   func takeMatchingTitle(id:String,view:UInt64) -> Bool { false }
+  func observeResult(view: UInt64, position: UInt64, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? { nil }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? { nil }
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
     try revalidate(view: view, ref: ref, exempt: exempt)
   }
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
+  func revalidateResult(view: UInt64, ref: String, position: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateDocumentReturn(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
   func revalidateAt(view: UInt64, at: [Int], ref: String, exempt: [CGRect]) throws { throw Refusal("stale") }
@@ -289,14 +293,15 @@ final class LiveSession: @unchecked Sendable {
     var resumeIntent: UInt64? = nil
     var documentRead: LiveCapture.ReadStamp? = nil
     var searchEdit: SearchEdit? = nil
+    var resultPosition: UInt64? = nil
 
     var rechecksNativeState: Bool {
-      refreshed && ["insert", "replace", "replace_empty", "replace_draft", "replace_with_search", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit"].contains(kind)
+      refreshed && ["insert", "replace", "replace_empty", "replace_draft", "replace_with_search", "selection", "newline", "pause", "resume", "resume_revealed", "document", "tab", "item", "search_submit", "result_link"].contains(kind)
     }
 
     func permits(_ verb: LiveProposal.Verb, text: String?) -> Bool {
       guard !moveOnly else { return false }
-      if kind == "pause" || kind == "resume" || kind == "resume_revealed" || kind == "search_submit" {
+      if kind == "pause" || kind == "resume" || kind == "resume_revealed" || kind == "search_submit" || kind == "result_link" {
         guard refreshed, text == nil, case .click(let target) = verb else { return false }
         return target == ref
       }
@@ -552,6 +557,11 @@ final class LiveSession: @unchecked Sendable {
     let document = LiveDocumentOperation(p["document"])
     let tab = LiveTabTitle(p["tab"])
     let item = LiveItemRequest(p["item"])
+    let resultPosition = Self.uint(p["result_position"])
+    if nativeKind == "result_link" || p["result_position"] != nil {
+      guard nativeKind == "result_link", let rank = resultPosition, (1...5).contains(rank),
+        detail == "ax", p.count == (from == nil ? 6 : 7) else { return .end }
+    }
     if nativeKind == "item" || p["item"] != nil {
       guard item != nil, nativeKind == "item", detail == "ax", p.count == (from == nil ? 6 : 7)
       else { return .end }
@@ -571,7 +581,7 @@ final class LiveSession: @unchecked Sendable {
       guard detail == "ax", p.count == (from == nil ? 5 : 6) else { return .end }
     }
     if p["native_action"] != nil || p["native_from"] != nil {
-      guard let nativeKind, ["insert","replace","replace_empty","replace_draft","replace_with_search","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit"].contains(nativeKind), plan != nil, p["crop"] == nil,
+      guard let nativeKind, ["insert","replace","replace_empty","replace_draft","replace_with_search","selection","newline","pause","resume","resume_revealed","document","tab","item","search_submit","result_link"].contains(nativeKind), plan != nil, p["crop"] == nil,
         p["native_from"] == nil || (from != nil && detail == "ax") else { return .end }
     }
     var crop: [Int]?
@@ -624,7 +634,7 @@ final class LiveSession: @unchecked Sendable {
     if let from {
       guard let previous, !previous.refreshed, previous.plan == plan, watchingPlan == plan,
         previous.continuity == continuity, previous.document == document, previous.tab == tab, previous.item == item,
-        previous.kind == nativeKind, previous.view == from, latestView == from, previous.capture == latestFrame.generation,
+        previous.kind == nativeKind, previous.resultPosition == resultPosition, previous.view == from, latestView == from, previous.capture == latestFrame.generation,
         !fenceOpen, approvedAction == nil, !takeoverLatched
       else { lock.unlock(); return .fail("stale") }
     }
@@ -673,6 +683,15 @@ final class LiveSession: @unchecked Sendable {
         projection = ["native_kind":"tab","native_ref":ref,"view":view]
         edit = NativeView(view:view,plan:plan,kind:"tab",ref:ref,refreshed:from != nil,
           capture:frame.generation,continuity:continuity,document:nil,tab:tab)
+      } else if let position = resultPosition {
+        guard let plan, let continuity,
+          let (ref,read) = try backend.observeResult(view:view,position:position,from:from,exempt:exempt),
+          LiveProposal.isRef(ref), read["image"] is NSNull, read["withheld"] is NSNull,
+          Self.uint(read["view"]) == view, from == nil || previous?.ref == ref,
+          continuity == backend.captureContinuity else { return .fail("stale") }
+        projection = ["native_kind":"result_link","native_ref":ref,"observation":read,"confirmed_position":position]
+        edit = NativeView(view:view,plan:plan,kind:"result_link",ref:ref,refreshed:from != nil,
+          capture:frame.generation,continuity:continuity,document:nil,tab:nil,resultPosition:position)
       } else if let nativeKind, let plan,
         let (ref, read) = try backend.observeNative(view:view,
           kind:document?.focusedEditor == true ? "focused_cursor" : nativeKind,from:from,exempt:exempt) {
@@ -1066,6 +1085,10 @@ final class LiveSession: @unchecked Sendable {
           guard current.open, holds(decisionFrame,current.frame) else { throw Refusal("stale") }
         }
       }
+      else if case .click(let ref) = act, native?.kind == "result_link" {
+        guard let position = native?.resultPosition else { return fail("refused","bad_proposal") }
+        try backend.revalidateResult(view:view,ref:ref,position:position,exempt:exempt)
+      }
       else if case .click(let ref) = act, native?.kind == "search_submit" {
         try backend.revalidateSearch(view:view,ref:ref,exempt:exempt)
       }
@@ -1149,7 +1172,7 @@ final class LiveSession: @unchecked Sendable {
           if generation == pg, !takeoverLatched, !stopping { armedReturn = pg }
           lock.unlock()
         }
-        return receipt(id, view, "verified", 1, "changed")
+        return receipt(id, view, "verified", 1, native?.kind == "result_link" ? "playback_advanced" : "changed")
       case .some(false): return receipt(id, view, "no_visible_change", 1, "no_visible_change")
       case .none:
         if case .click = act, backend.takeMatchingTitle(id:id,view:view), gate().open {

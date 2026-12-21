@@ -64,7 +64,8 @@ final class LiveWebProofTests: XCTestCase {
     let other = try XCTUnwrap(LiveWebProof.Page(URL(string:destination+"0"),revision:2))
     let expected = AXUIElementCreateApplication(getpid())
     let stream = UUID()
-    for fault in ["none","handle","address","bounds","window","generation","stream","continuity","rewind"] {
+    let reloaded = try XCTUnwrap(LiveWebProof.Page(URL(string:destination),revision:3))
+    for fault in ["none","handle","address","sameURL","bounds","window","generation","stream","continuity","rewind"] {
       var reads = 0
       func sample() -> LiveWebProof.Sample? {
         let second = reads > 0
@@ -74,7 +75,7 @@ final class LiveWebProofTests: XCTestCase {
           generation:breakAt("generation") ? 8 : 7,revision:breakAt("rewind") ? 1 : UInt64(3+reads),
           continuity:breakAt("continuity") ? 2 : 1)
         let doc = LiveWebView.Document(area:breakAt("handle") ? AXUIElementCreateSystemWide() : expected,
-          page:breakAt("address") ? other : page,
+          page:breakAt("address") ? other : (breakAt("sameURL") ? reloaded : page),
           bounds:CGRect(x:0,y:100,width:breakAt("bounds") ? 790 : 800,height:600))
         return link.sample(doc,window:breakAt("window") ? 13 : 12,stamp:stamp,heading:nil,query:nil)
       }

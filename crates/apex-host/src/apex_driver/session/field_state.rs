@@ -19,7 +19,8 @@ impl FieldState {
         let subject = |word: &&str| Goal::box_role(word) || matches!(*word,"composer" | "draft" | "message");
         for (i,word) in words.iter().enumerate() {
             if Goal::condition_marker(word)
-                || (matches!(*word,"after" | "before" | "once" | "until") && words[i+1..].iter().any(subject))
+                || (matches!(*word,"after" | "before" | "once" | "until") && words[i+1..].iter()
+                    .take_while(|w| !Goal::destination(w)).any(subject))
             { return true; }
             // A field followed by a predicate is a claim about the
             // current UI. Never turn that claim into unquoted dictation,
@@ -50,8 +51,13 @@ impl FieldState {
                 _ => return false,
             };
             let rest = rest.strip_prefix(&["that"]).unwrap_or(rest);
-            // A subject and a possible predicate are enough to make
-            // dictation ambiguous. Do not guess the verb or truncate it.
+            // A determiner belongs to its noun, so “after the meeting”
+            // alone is a time phrase. With a possible predicate left,
+            // ask for an explicit literal instead of guessing the verb.
+            let rest = match rest {
+                ["the" | "this" | "that" | "a" | "an" | "my" | "your",rest @ ..] => rest,
+                rest => rest,
+            };
             matches!(rest, [_,_,..])
         })
     }
@@ -177,7 +183,8 @@ mod tests {
     #[test]
     fn ordinary_control_words_inside_dictation_remain_literal() {
         for value in ["bring a box of tea", "the first draft looks good", "book the field trip",
-            "the film composer won", "pack the first aid box", "draft a short memo", "lunch at noon"] {
+            "the film composer won", "pack the first aid box", "draft a short memo", "lunch at noon",
+            "lunch after the meeting", "arrive before the show", "focus on results"] {
             for suffix in [""," in the Note box"] {
                 let goal = Goal::parse(&format!("Type {value}{suffix}")).unwrap_or_else(|| panic!("{value} {suffix}"));
                 assert_eq!(goal.handles["v1"],value);

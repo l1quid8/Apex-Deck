@@ -186,19 +186,20 @@ impl DriverRpc {
     }
 
     pub(super) async fn observe(&self, view: u64, image: bool, planning_generation: u64) -> Reply {
-        self.observe_for_action(view, image, planning_generation, None, false).await
+        self.observe_for_action(view, image, planning_generation, None, false, None).await
     }
 
     /// The helper may opt into a strictly native, single-field projection. A
     /// second read names the draft view it must match and cannot use a picture.
     pub(super) async fn observe_for_action(&self, view: u64, image: bool, planning_generation: u64,
-        kind: Option<&str>, timing: bool) -> Reply {
+        kind: Option<&str>, timing: bool, result_position: Option<usize>) -> Reply {
         // A previous signed helper accepted ax+image without the two secure
         // tree checks. Its strict parser rejects this new detail instead.
         let detail = if image { "ax+safe-image-v1" } else { "ax" };
         let mut params = json!({"view":view,"detail":detail,"planning_generation":planning_generation});
         if timing { params["visual_timing"] = json!(true); }
         if let Some(kind) = kind { params["native_action"] = json!(kind); }
+        if let Some(position) = result_position { params["result_position"] = json!(position); }
         self.call("driver/observe", params).await
     }
 
@@ -206,12 +207,13 @@ impl DriverRpc {
     /// proof. Once the read is queued, no newer revision can replace its
     /// baseline. A different capture never receives this refresh.
     pub(super) fn refresh_start(&self, slot: OwnedMutexGuard<()>, capture: u64, view: u64,
-        gen: u64, kind: &str, from: u64) -> ((u64,u64), Result<oneshot::Receiver<Reply>, NotQueued>) {
+        gen: u64, kind: &str, from: u64, result_position: Option<usize>) -> ((u64,u64), Result<oneshot::Receiver<Reply>, NotQueued>) {
         let mut state = self.state.lock().unwrap();
         let baseline = state.frame;
         if baseline.0 != capture { return (baseline,Err(NotQueued::FrameChanged)); }
-        let params = json!({"view":view,"detail":"ax","planning_generation":gen,
+        let mut params = json!({"view":view,"detail":"ax","planning_generation":gen,
             "native_action":kind,"native_from":from});
+        if let Some(position) = result_position { params["result_position"] = json!(position); }
         (baseline,self.enqueue(&mut state,"driver/observe",params,Some(slot),None))
     }
 
@@ -574,7 +576,7 @@ mod tests {
         send(&mut helper,frame(7,2)).await;
         assert_eq!(notes.recv().await,Some(Note::Frame { generation:7,revision:2 }));
         drop(busy);
-        let (baseline,pending) = rpc.refresh_start(slot.await,7,5,12,"newline",4);
+        let (baseline,pending) = rpc.refresh_start(slot.await,7,5,12,"newline",4,None);
         assert_eq!(baseline,(7,2));
         let request = line(&mut helper).await;
         assert_eq!(request["method"],"driver/observe");
@@ -588,7 +590,7 @@ mod tests {
         send(&mut helper,frame(8,1)).await;
         assert_eq!(notes.recv().await,Some(Note::Frame { generation:7,revision:3 }));
         assert_eq!(notes.recv().await,Some(Note::Frame { generation:8,revision:1 }));
-        let (_,pending) = rpc.refresh_start(rpc.act_slot().await,7,6,12,"newline",4);
+        let (_,pending) = rpc.refresh_start(rpc.act_slot().await,7,6,12,"newline",4,None);
         assert_eq!(pending.unwrap_err(),NotQueued::FrameChanged);
         let _fence = rpc.fence_start(false,13,2,None);
         let next = line(&mut helper).await;

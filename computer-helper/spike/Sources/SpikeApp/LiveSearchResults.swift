@@ -153,6 +153,34 @@ struct LiveSearchResults<H: Equatable>: Equatable {
     rows = visible
   }
 
+  /// An ordinary article heading is insufficient. Require a delimited
+  /// positive duration outside the title. Do not silently skip a row
+  /// with ambiguous metadata and promote another one in its place.
+  func media(at position: UInt64) -> (control:Control,duration:Double)? {
+    guard (1...5).contains(position), rows.count >= position else { return nil }
+    var duration = 0
+    for row in rows.prefix(Int(position)) {
+      let label = row.control.exact.label
+      guard label.count <= 512, label.starts(with:row.title + [32]) else { return nil }
+      let suffix = String(decoding:label.dropFirst(row.title.count + 1),as:UTF16.self)
+      let components = suffix.components(separatedBy:", ")
+      guard components.count <= 3 else { return nil }
+      var last = 3
+      duration = 0
+      for part in components {
+        let fields = part.components(separatedBy:" ")
+        guard fields.count == 2, let number = Int(fields[0]), (0...9999).contains(number),
+          String(number) == fields[0],
+          let unit = ["second","minute","hour"].firstIndex(where:{ $0 + (number == 1 ? "" : "s") == fields[1] }),
+          unit < last, last == 3 || number < 60 else { return nil }
+        last = unit
+        duration += number * [1,60,3600][unit]
+      }
+      guard duration > 0 else { return nil }
+    }
+    return (rows[Int(position) - 1].control,Double(duration))
+  }
+
   private static func namesQuery(_ title: String, query: String) -> Bool {
     let part = Array(query.utf16)
     let whole = Array(title.utf16)

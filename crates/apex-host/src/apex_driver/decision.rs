@@ -1369,6 +1369,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
         };
         let goal = local_goal.clone().or(goal);
+        let result_position = goal.as_ref().and_then(progress::scoped_position);
+        if result_position.is_some() && (acted || local_goal.is_some()
+            || !run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle)) {
+            return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the original results in a browser");
+        }
         if let Some(request) = &goal {
             let source = super::session::WebSource::requested(&request.text);
             match direct::parse(request) {
@@ -1376,7 +1381,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     && (!source || matches!(operation,direct::Operation::OpenLink(_,Some(_)))) => {
                     return direct::execute(run,gen,rev,level,operation).await;
                 }
-                Ok(None) if source =>
+                Ok(None) if source && result_position.is_none() =>
                     return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the starting page for this action"),
                 Ok(None) => {}
                 _ => return run.end(gen,"steer","document_unclear","Give me one exact action"),
@@ -1396,7 +1401,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         // submit. Neither a proposed click nor an existing field value can.
         let submit_read = edited_search.is_some() && local_goal.is_some() && acted
             && run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
-        let native_request = if submit_read { Some(native_action::Kind::SearchSubmit) } else {
+        let native_request = if let Some(rank) = result_position { Some(native_action::Kind::ResultLink(rank)) }
+        else if submit_read { Some(native_action::Kind::SearchSubmit) } else {
             goal.as_ref().filter(|_| !acted && local_goal.is_none())
             .and_then(|goal| match player.map(|p| p.transition) {
                 Some(playback::Transition::PausePlaying) => Some(native_action::Kind::Pause),
@@ -1502,10 +1508,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "field_unbound", "I couldn't check the field before editing");
             }
         }
-        let mut allow_image = vision && !replaces_selection && !submit_read && !needs_player && field_state.is_none();
+        let mut allow_image = vision && !replaces_selection && !submit_read && !needs_player
+            && field_state.is_none() && result_position.is_none();
         let observe_started = std::time::Instant::now();
         let mut observed = run.rpc.observe_for_action(view, allow_image, gen,
-            native_request.map(native_action::Kind::name), !submit_read && field_state.is_none()).await;
+            native_request.map(native_action::Kind::name), !submit_read && field_state.is_none() && result_position.is_none(),
+            result_position).await;
         let observed_at = std::time::Instant::now();
         run.alive(gen)?;
         let timing = observed.as_mut().ok().and_then(|raw| take_visual_timing(raw, view, allow_image));
@@ -1523,6 +1531,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             "visual_timing":timing.filter(|_| observation.is_some() && draft.is_none()),
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
+        if result_position.is_some() && draft.is_none() {
+            return run.end(gen,"steer","results_unclear","I couldn't confirm the order of the results");
+        }
         if field_state.is_some() && draft.is_none() {
             return run.end(gen, "steer", "field_state_unknown", "I couldn't verify the focused field and its contents");
         }
@@ -1601,7 +1612,13 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen,"steer","search_site_changed","I couldn't verify the requested site in this window");
             }
         }
-        let selection = if let Some(results) = &mut previous_results {
+        let selection = if let Some(rank) = result_position {
+            let Some(checked) = draft.as_ref().filter(|d|
+                browser && d.kind == native_action::Kind::ResultLink(rank)) else {
+                return run.end(gen,"steer","results_unclear","I couldn't confirm the requested result");
+            };
+            Some(progress::Selection::Ordinal { target:checked.field.clone() })
+        } else if let Some(results) = &mut previous_results {
             let request = run.search_page.get()?;
             let page = run.rpc.page().await;
             run.alive(gen)?;
@@ -1710,7 +1727,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "steer", "query_unverifiable",
                 "Use up to 120 characters with no spaces at either end so I can check the search");
         }
-        let mut proposal = if field_state.is_some() {
+        let mut proposal = if result_position.is_some() {
+            // The Host's independently ordered visible links and native
+            // proof agree on exactly one ref. Never let the planner pick
+            // another row, send the search query, or try a pixel fallback.
+            Proposal { view, verb: Verb::Click { target:draft.as_ref()?.field.clone() }, note:None }
+        } else if field_state.is_some() {
             // Neither the previous draft nor the typed literal goes to the planner.
             Proposal { view, verb: Verb::ReplaceField { target:direct_target?.clone(), value:"v1".into() }, note:None }
         } else if let Some(progress::Search::Submit { button, .. }) = &search {
@@ -1890,7 +1912,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 if core.planning_generation != gen || core.intent_revision != rev || *cancel.borrow() { return None; }
                 let next = core.next_view;
                 core.next_view += 1;
-                let (baseline,pending) = run.rpc.refresh_start(slot,frame_before.0,next,gen,draft.kind.name(),view);
+                let (baseline,pending) = run.rpc.refresh_start(slot,frame_before.0,next,gen,draft.kind.name(),view,draft.kind.position());
                 (next,baseline,pending)
             };
             let queued = Instant::now();
@@ -1905,6 +1927,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 "repainted":frame_before.1 != baseline.1,"detail":result.err().unwrap_or("ok"),
                 "ms":queued.duration_since(started).as_millis() as u64}));
             if result.is_err() {
+                if draft.kind.position().is_some() {
+                    return run.end(gen,"steer","results_changed","The list of results changed, so I stopped");
+                }
                 if playback.is_some() { return run.end(gen,"steer","player_changed","The player changed, so I stopped"); }
                 return run.end(gen, "steer", "field_changed", "I couldn't verify the same field and selection, so I stopped");
             }
@@ -2320,6 +2345,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         return run.end(gen, "status", "typed", "Typed without submitting");
                     }
                     if matches!(step, progress::Selection::Ordinal { .. }) {
+                        if result_position.is_some() {
+                            if receipt.detail == "playback_advanced" {
+                                return run.end(gen, "status", "playback_advanced", "The requested video is playing");
+                            }
+                            return run.end(gen, "warn", "playback_unverified", "I couldn't confirm the video started");
+                        }
                         if previous_results.is_some() {
                             return run.end(gen, "status", "result_clicked", "Clicked the result");
                         }

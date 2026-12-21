@@ -306,7 +306,7 @@ pub(super) async fn expose(run: &Run, gen: u64, rev: u64, level: Level,
     let (baseline,request) = {
         let core = run.core.lock().unwrap();
         if core.planning_generation != gen || core.intent_revision != rev { return None; }
-        run.rpc.refresh_start(slot,frame.0,view,gen,"resume",original.view)
+        run.rpc.refresh_start(slot,frame.0,view,gen,"resume",original.view,None)
     };
     let reply = match request {
         Ok(rx) => super::DriverRpc::wait(rx).await,
@@ -337,7 +337,7 @@ pub(super) async fn expose(run: &Run, gen: u64, rev: u64, level: Level,
     let fresh = next()?;
     let baseline = run.rpc.frame();
     if baseline.0 != frame.0 { return fail("player_changed","The window changed, so I stopped"); }
-    let raw = run.rpc.observe_for_action(fresh,false,gen,Some(Kind::ResumeRevealed.name()),false).await;
+    let raw = run.rpc.observe_for_action(fresh,false,gen,Some(Kind::ResumeRevealed.name()),false,None).await;
     run.alive(gen)?;
     let projected = raw.ok().and_then(|v| Draft::read(v,fresh,Some(Kind::ResumeRevealed)));
     run.deps.activity.log("observe",json!({"view":fresh,"parsed":projected.is_some()}));

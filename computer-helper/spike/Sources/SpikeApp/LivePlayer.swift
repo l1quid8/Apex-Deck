@@ -187,6 +187,44 @@ struct LivePlayer<H: Equatable> {
     return false
   }
 
+  /// Navigation alone does not prove playback. Establish a new player
+  /// only at the exact approved destination. Once observed, never rebase
+  /// to another player, a seek, a reset clock or an interrupted session.
+  static func confirmPlayback(expected: Double, open: () -> Bool, read: () -> Self?,
+    now: () -> Double = { ProcessInfo.processInfo.systemUptime },
+    wait: (Double) -> Void = { Thread.sleep(forTimeInterval:$0) }) -> Bool {
+    let deadline = now() + 4.5
+    var previous: Self?
+    var start = 0.0, firstPosition = 0.0, advances = 0
+    for _ in 0..<30 {
+      guard expected.isFinite, expected > 0, open(), now() < deadline else { return false }
+      guard let current = read() else {
+        guard previous == nil, open(), now() < deadline else { return false }
+        wait(0.15)
+        continue
+      }
+      let time = now()
+      guard time < deadline, open(), abs(current.duration - expected) <= 1,
+        current.position.isFinite, current.position > 0, current.position < current.duration,
+        Self.pauseLabel(String(decoding:current.control.exact.label,as:UTF16.self)) == true
+      else { return false }
+      if let previous {
+        guard previous.matches(current,advance:false), current.control == previous.control,
+          current.position - firstPosition <= 2 * (time - start) + 1 else { return false }
+        if current.position > previous.position { advances += 1 }
+        if advances >= 2 && time - start >= 0.3 && current.position - firstPosition >= 0.25 {
+          return open() && now() < deadline
+        }
+      } else {
+        firstPosition = current.position
+        start = time
+      }
+      previous = current
+      wait(0.17)
+    }
+    return false
+  }
+
   /// Poll state only while the same approved control is under the pointer.
   /// There is no retry of a press, missing player or failed ownership proof.
   func waitForMotion(since start: Double, open: () -> Bool, read: () -> Self?,

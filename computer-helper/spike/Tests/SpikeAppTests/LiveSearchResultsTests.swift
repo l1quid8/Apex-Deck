@@ -30,6 +30,12 @@ final class LiveSearchResultsTests: XCTestCase {
     case "disabled": nodes[2].enabledRead = false
     case "ambiguous": nodes += [nodes[2]]
     case "missing": nodes.removeLast()
+    case "not-media": nodes[2].label = "River Market 12 minutes ago"
+    case "zero": nodes[3].label = "River Walk 0 seconds"
+    case "partial": nodes[2].label = "River Market 4 minutes read"
+    case "mixed": nodes[2].label = "River Market 1 hour, 9 minutes, 41 seconds"
+    case "repeat": nodes[2].label = "River Market 1 hour, 3 hours"
+    case "suffix": nodes[3].label = "River Walk 3 minutes, 5 seconds"
     case "insert":
       nodes.append(Node(role:"AXLink",label:"Harbor 3 minutes",frame:CGRect(x:155,y:210,width:290,height:26),
         actions:["AXPress"],handle:12))
@@ -71,6 +77,23 @@ final class LiveSearchResultsTests: XCTestCase {
       inventory:{ rows in
         LiveResultList(rows:rows,area:99,parent:{ $0 == 42 ? 99 : 42 },read:{ _ in rows })
       })
+  }
+
+  func testOrdinalNeedsMediaMetadataOnEveryPrecedingRow() throws {
+    let results = try XCTUnwrap(read())
+    XCTAssertEqual(results.media(at:2)?.control.handle,4)
+    XCTAssertEqual(results.media(at:1)?.control.handle,3)
+    XCTAssertEqual(results.media(at:2)?.duration,540)
+    XCTAssertEqual(read("mixed")?.media(at:1)?.duration,4181)
+    XCTAssertNil(results.media(at:0))
+    XCTAssertNil(results.media(at:3))
+    XCTAssertNil(results.media(at:.max))
+    for missing in ["heading-owned","zero","not-media","repeat","partial"] {
+      XCTAssertNil(try XCTUnwrap(read(missing)).media(at:2),missing)
+    }
+    for pass in ["suffix","mixed"] {
+      XCTAssertEqual(try XCTUnwrap(read(pass)).media(at:2)?.control.handle,4)
+    }
   }
 
   func testQueryNeedsAgreementAcrossFormDocumentAndOrderedResults() throws {

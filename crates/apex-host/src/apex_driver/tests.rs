@@ -4124,6 +4124,73 @@ mod live {
     }
 
     #[tokio::test]
+    async fn result_position_requires_the_same_verified_row_before_clicking() {
+        for mode in ["ok","manual","first","untrusted","plain","stripped","wrong_position",
+            "wrong_ref","reordered","changed","extra","clipped","ad","late","generic_click","unknown","unqualified"] {
+            let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = default_reply(m,p)?;
+                if m == "driver/target" && mode != "untrusted" { a["bundle_id"] = json!("com.apple.Safari"); }
+                if m == "driver/act" && mode != "generic_click" {
+                    a["detail"] = json!("playback_advanced");
+                    if mode == "unknown" { a["status"] = json!("not_checked"); }
+                }
+                if m != "driver/observe" { return Some(a); }
+                a["elements"] = json!([
+                    {"ref":"e1","role":"AXLink","label":"Home","enabled":true,"frame":[0,5,10,8],"actions":["press"]},
+                    {"ref":"e2","role":"AXLink","label":"Blue recital","enabled":true,"frame":[20,50,40,10],"actions":["press"]},
+                    {"ref":"e3","role":"AXLink","label":"Red recital","enabled":true,"frame":[20,20,40,10],"actions":["press"]},
+                    {"ref":"e4","role":"AXStaticText","label":"Red","enabled":true,"frame":[20,20,20,8],"actions":[]},
+                    {"ref":"e5","role":"AXStaticText","label":"Blue","enabled":true,"frame":[20,50,20,8],"actions":[]}
+                ]);
+                if mode=="plain" || mode=="late" && p["view"]==2 { return Some(a); }
+                if mode=="reordered" && p["view"]==2 {
+                    for (ix,y) in [(1,20),(4,20),(2,50),(3,50)] { a["elements"][ix]["frame"][1] = json!(y); }
+                }
+                if mode=="clipped" { a["image_size"]=json!([100,55]); }
+                if mode=="changed" && p["view"]==2 { a["elements"][1]["label"]=json!("Blue concert"); }
+                if mode=="ad" { a["elements"][2]["label"]=json!("Sponsored"); }
+                let rank = if mode=="first" {1} else {2};
+                let target = if matches!(mode,"wrong_ref"|"first") {"e3"} else {"e2"};
+                let mut out = json!({"native_kind":"result_link","native_ref":target,"observation":a,
+                    "confirmed_position":rank});
+                if mode=="stripped" { out.as_object_mut().unwrap().remove("confirmed_position"); }
+                if mode=="wrong_position" { out["confirmed_position"]=json!(1); }
+                if mode=="extra" { out["address"]=json!("never"); }
+                Some(out)
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(mode!="manual",Ordering::SeqCst);
+            goal(&mut r.app,match mode {
+                "first"=>"With results visible, play the first video.",
+                "unqualified"=>"From a list of tabs, play the second video.",
+                _=>"On the results page, play the second video.",
+            }).await;
+            if mode=="manual" { approve(&mut r).await; }
+            let done = r.app.goal_over().await;
+            let ok = matches!(mode,"ok"|"first"|"manual");
+            assert_eq!(last_text(&done)=="The requested video is playing",ok,"{mode}: {}",last_text(&done));
+            assert_eq!(r.count("driver/act"),usize::from(ok || matches!(mode,"generic_click"|"unknown")),"{mode}");
+            if mode!="unqualified" {
+                assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+                for (m,p) in r.log.lock().unwrap().iter() {
+                    if m=="driver/observe" {
+                        assert_eq!(p["detail"],"ax");
+                        assert_eq!(p["native_action"],"result_link");
+                        assert_eq!(p["result_position"],if mode=="first" {1} else {2});
+                    }
+                    if m=="driver/act" {
+                        assert_eq!(p["proposal"],json!({"view":2,"verb":"click","ref":if mode=="first" {"e3"} else {"e2"}}));
+                    }
+                }
+            }
+            r.app.send("continue",json!({})).await;
+            r.app.until(|v|v["phase"]=="ready").await;
+            assert_eq!(r.count("driver/act"),usize::from(ok || matches!(mode,"generic_click"|"unknown")),"{mode} retried");
+        }
+    }
+
+    #[tokio::test]
     async fn video_ordinals_check_the_visible_list_and_ignore_the_helpers_ref_order() {
         for mode in ["ok", "nav", "first", "overlap", "column", "duplicate", "disabled", "clipped", "no_rows", "header", "ad_astra"] {
             let reply = Arc::new(move |m: &str, p: &serde_json::Value| {

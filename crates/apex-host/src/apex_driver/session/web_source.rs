@@ -18,7 +18,8 @@ impl WebSource {
             // A bare plural inside ordinary dictation ("focus on
             // results") does not by itself name a browser location.
             let command = words.strip_prefix(&["please"]).unwrap_or(&words);
-            if matches!(command.first(),Some(&"type")) && matches!(rest,["results"]) {
+            if matches!(command.first(),Some(&"type")) && rest.first() == Some(&"results")
+                && rest.get(1).is_none_or(|w| super::Goal::destination(w)) {
                 return false;
             }
             let rest = match rest {

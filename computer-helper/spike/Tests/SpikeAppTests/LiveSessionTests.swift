@@ -61,6 +61,9 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { exactField }
   func observeItem(_ item: LiveItemRequest, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { exactField }
   func documentReady(_ operation: LiveDocumentOperation, view: UInt64, from: UInt64?) -> Bool { exactField != nil }
+  func observeResult(view: UInt64, position: UInt64, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? {
+    try observeNative(view:view,kind:"result_link",from:from,exempt:exempt)
+  }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? {
     guard let exactField else { return nil }
     duringNativeRead?()
@@ -89,6 +92,13 @@ final class FakeBackend: LiveBackend, @unchecked Sendable {
     if let revalidateError { throw revalidateError }
   }
   var beforeClickCheck: (() throws -> Void)?
+  var resultChecks = [UInt64]()
+  var rejectResult = false
+  func revalidateResult(view: UInt64, ref: String, position: UInt64, exempt: [CGRect]) throws {
+    resultChecks.append(position)
+    guard !rejectResult else { throw Refusal("content_changed") }
+    try revalidateClick(view:view,ref:ref,exempt:exempt)
+  }
   var searchChecks = 0
   func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws {
     searchChecks += 1
@@ -1443,6 +1453,48 @@ final class LiveSessionTests: XCTestCase {
     call("driver/target")
     backend.exactField = "e2"
     XCTAssertEqual(result(readEdit(1, kind))["native_ref"] as? String, "e2")
+  }
+
+  func testOrdinalReadCannotChangePositionOrRefAndNeverFallsBack() {
+    for fault in ["missing","zero","bool","large","image","wrongFrom","wrongRef","capture","wrongVerb","listChanged","ok"] {
+      setUp()
+      call("driver/fence",["open":false,"planning_generation":1])
+      call("driver/target")
+      if fault != "missing" { backend.exactField = "e2" }
+      var fallback = false
+      backend.projection = { _ in fallback = true; return [:] }
+      var p: [String:Any] = ["view":1,"detail":"ax","planning_generation":1,
+        "native_action":"result_link","result_position":2]
+      if fault == "zero" { p["result_position"] = 0 }
+      if fault == "bool" { p["result_position"] = true }
+      if fault == "large" { p["result_position"] = 6 }
+      if fault == "image" { p["detail"] = "ax+safe-image-v1" }
+      let draft = call("driver/observe",p)
+      XCTAssertFalse(fallback)
+      if ["missing","zero","bool","large","image"].contains(fault) {
+        XCTAssertNil(draft?["result"],fault)
+        continue
+      }
+      XCTAssertEqual(result(draft)["confirmed_position"] as? UInt64,2)
+      p["view"] = 2
+      p["native_from"] = 1
+      if fault == "wrongFrom" { p["result_position"] = 1 }
+      if fault == "capture" { backend.captureContinuity = 4 }
+      let fresh = call("driver/observe",p)
+      if ["wrongFrom","capture"].contains(fault) {
+        XCTAssertNil(fresh?["result"])
+        continue
+      }
+      XCTAssertEqual(result(fresh)["confirmed_position"] as? UInt64,2)
+      call("driver/fence",["open":true,"planning_generation":1])
+      var proposal:[String:Any] = ["view":2,"verb":"click","ref":fault=="wrongRef" ? "e1" : "e2"]
+      if fault == "wrongVerb" { proposal = ["view":2,"verb":"press_key","keys":"return"] }
+      backend.rejectResult = fault == "listChanged"
+      let receipt = act(proposal,view:2)
+      XCTAssertEqual(receipt["detail"] as? String == "playback_advanced",fault == "ok",fault)
+      XCTAssertEqual(backend.resultChecks,["ok","listChanged"].contains(fault) ? [2] : [],fault)
+      XCTAssertEqual(backend.delivered.count,fault=="ok" ? 1 : 0,fault)
+    }
   }
 
   func testExactEditFirstProjectionCannotAct() {

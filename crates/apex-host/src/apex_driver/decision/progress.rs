@@ -218,6 +218,24 @@ pub(super) fn result_position(tail: &str) -> Option<usize> {
     ordinal(tail.split_whitespace().nth(2)?)
 }
 
+/// One-based on the wire. Keep the source attached to the intact
+/// instruction and recompute its row independently from the AX projection.
+pub(super) fn scoped_position(goal: &Goal) -> Option<usize> {
+    if goal.field.is_some() || goal.then.is_some() || !goal.handles.is_empty() { return None; }
+    let lower = goal.text.trim().to_ascii_lowercase();
+    let (super::super::session::WebSource::Results, action) = super::super::session::WebSource::split(&lower)?;
+    let words = action.strip_suffix('.').unwrap_or(action).split_whitespace().collect::<Vec<_>>();
+    let ["play","the",rank,"video"] = words.as_slice() else { return None };
+    ordinal(rank)?.checked_add(1)
+}
+
+pub(super) fn scoped_row(obs: &Observation, position: usize) -> Option<String> {
+    let index = position.checked_sub(1)?;
+    let rows = ordered_rows(obs,index)?;
+    let row = rows.get(index)?;
+    (row.role == "AXLink").then(|| row.element_ref.clone())
+}
+
 fn ordinal(word: &str) -> Option<usize> {
     ["first", "second", "third", "fourth", "fifth"].iter().position(|w| word.eq_ignore_ascii_case(w))
 }

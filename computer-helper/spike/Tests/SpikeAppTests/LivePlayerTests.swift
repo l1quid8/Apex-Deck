@@ -85,6 +85,20 @@ final class LivePlayerTests: XCTestCase {
         slider:slider,sliderFrame:box,
         groups:path,playerFrame:box,playerName:[65],duration:end,position:time)
     }
+    for fault in ["ok","frozen","rewind","seek","stale","identity","duration","stop","late","lost","pause"] {
+      var clock = 0.0, count = 0
+      let motion = Player.confirmPlayback(expected:60,open:{ fault != "stop" || count < 2 },read:{
+        count += 1
+        if fault == "late" { clock += 6 }
+        if fault == "lost" && count == 2 { return nil }
+        let time = fault == "frozen" ? 4.0 : fault == "rewind" ? Double(50-count) :
+          fault == "seek" ? Double(count*4) : Double(count)*0.20
+        return sample(time:time,end:fault=="duration" ? 42 : 60,
+          epoch:fault=="stale" && count>1 ? 3 : 1,slider:fault=="identity" && count>1 ? 7 : 2,
+          control:button(fault=="pause" ? "Play (q)" : "Pause (q)"))
+      },now:{ clock },wait:{ clock += $0 })
+      XCTAssertEqual(motion,fault=="ok",fault)
+    }
     let initial = sample()
     let expanded = button("Play keyboard shortcut q")
     // The hidden reading cannot authorize a click or prove motion. A
