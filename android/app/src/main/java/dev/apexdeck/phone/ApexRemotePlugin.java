@@ -56,8 +56,10 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
 
     // Rust's bridge is process-wide, but a plugin instance belongs to one
     // activity. Registration and teardown therefore both run on one shared
-    // thread, so a recreated activity can't start the bridge before the
-    // previous activity's shutdown has finished.
+    // thread, and the instance that started the bridge (owner) is remembered,
+    // so a recreated activity can't start the bridge before the previous
+    // activity's shutdown has finished, and a late teardown can't stop a
+    // newer instance's bridge.
     private static final ExecutorService NATIVE = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "apex-remote-native");
         thread.setDaemon(true);
@@ -65,6 +67,8 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
     });
     private static final Object nativeLock = new Object();
     private static boolean registered;
+    /** The plugin instance the running bridge belongs to; null while stopped. */
+    private static Object owner;
     private volatile boolean destroyed;
 
     // ---- Lifecycle ---------------------------------------------------------
@@ -77,7 +81,7 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
         NATIVE.execute(() -> {
             synchronized (nativeLock) {
                 if (destroyed) return;
-                registered = ApexRemoteNative.nativeInit(this);
+                if (!registered) register();
             }
         });
     }
@@ -93,13 +97,27 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
         super.handleOnDestroy();
     }
 
-    /** Runs on the shared thread, so it can't overlap another instance's start-up. */
+    /**
+     * Runs on the shared thread. Only the instance that started the bridge may
+     * stop it: if a newer instance has already registered, the late teardown of
+     * an older activity leaves the newer bridge alone.
+     */
     private void shutdownNative() {
         synchronized (nativeLock) {
+            if (owner != this) return;
+            owner = null;
             if (!registered) return;
             registered = false;
             ApexRemoteNative.nativeShutdown();
         }
+    }
+
+    /** Starts the bridge for this instance. The caller holds nativeLock. */
+    private boolean register() {
+        if (!ApexRemoteNative.nativeInit(this)) return false;
+        registered = true;
+        owner = this;
+        return true;
     }
 
     /**
@@ -110,8 +128,8 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
         FutureTask<Boolean> task = new FutureTask<>(() -> {
             synchronized (nativeLock) {
                 if (destroyed) return false;
-                if (!registered) registered = ApexRemoteNative.nativeInit(this);
-                return registered;
+                if (registered) return owner == this;
+                return register();
             }
         });
         NATIVE.execute(task);
@@ -261,13 +279,33 @@ public class ApexRemotePlugin extends Plugin implements ApexRemoteNative.Listene
         cancel(call, "pairCancel");
     }
 
-    /** Closes every connection and pairing, waits for them to end, then starts again. */
+    /**
+     * Closes every connection and pairing, waits for them to end, then starts
+     * again. Teardown and restart are one queued step, so a late run can't stop
+     * a newer instance's bridge, and the instance it would leave behind is
+     * checked before answering.
+     */
     @PluginMethod
     public void shutdown(PluginCall call) {
         new Thread(() -> {
-            NATIVE.execute(this::shutdownNative);
-            ensureRegistered();
-            call.resolve();
+            FutureTask<Boolean> task = new FutureTask<>(() -> {
+                synchronized (nativeLock) {
+                    if (destroyed) return false;
+                    shutdownNative();
+                    // A newer instance may already own the bridge; then it is up.
+                    return registered || register();
+                }
+            });
+            NATIVE.execute(task);
+            boolean ok;
+            try {
+                ok = task.get();
+            } catch (Exception e) {
+                call.reject(message(e));
+                return;
+            }
+            if (ok) call.resolve();
+            else call.reject("The remote bridge isn't running.");
         }, "apex-remote-shutdown").start();
     }
 
