@@ -94,6 +94,8 @@ pub(crate) struct AssistantRun {
     pub budget_pause: AtomicBool,
     pub manual_pause: AtomicBool,
     pub watchdog_stop: AtomicBool,
+    /// Set once this run's dispatch has begun the task's attempt.
+    pub began: AtomicBool,
     /// When the result save began; zero until then.
     pub saving_since: AtomicU64,
     pub save_limit_ms: AtomicU64,
@@ -110,6 +112,7 @@ impl AssistantRun {
             budget_pause: AtomicBool::new(false),
             manual_pause: AtomicBool::new(false),
             watchdog_stop: AtomicBool::new(false),
+            began: AtomicBool::new(false),
             saving_since: AtomicU64::new(0),
             save_limit_ms: AtomicU64::new(assistant_git::SAVE_LIMIT.as_millis() as u64),
             error: Mutex::new(None),
@@ -665,6 +668,18 @@ impl Host {
         Ok(())
     }
 
+    /// The saved copy of a job that is still waiting to start. Its
+    /// announcement, a note or a pause can be saved while a dispatch waits, so
+    /// the copy the dispatch began with cannot be used to write.
+    fn fresh_queued_task(&self, id: &str) -> Result<AssistantTask, String> {
+        let task = self.assistant_tasks.get(id).map_err(|e|e.to_string())?.ok_or("Task unavailable.")?;
+        self.ensure_delegated_start(&task)?;
+        if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
+            return Err("This job is no longer waiting to start.".into());
+        }
+        Ok(task)
+    }
+
     fn schedule_dispatch(
         self: &Arc<Self>,
         task: &AssistantTask,
@@ -732,7 +747,7 @@ impl Host {
         child_id: String,
         run: Arc<AssistantRun>,
     ) -> Result<(), String> {
-        self.ensure_delegated_start(&task)?;
+        task = self.fresh_queued_task(&task.id)?;
         let is_new_thread = task
             .destination
             .as_ref()
@@ -795,12 +810,12 @@ impl Host {
             .acquire_retained(task.id.clone(), run.stop.clone())
             .await
             .map_err(|e| format!("Could not reserve checkout: {e:?}"))?) };
+        task = self.fresh_queued_task(&task.id)?;
         let mut baseline_data = task.result_data.clone().unwrap_or_else(|| initial_task_data(input, &profiles));
         baseline_data["leaseHeld"] = json!(input.mode != TaskMode::ReadOnly);
         baseline_data["executionPath"] = json!(owner.cwd);
         if input.mode != TaskMode::ReadOnly {
-            self.ensure_delegated_start(&task)?;
-        let baseline = assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?;
+            let baseline = assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?;
             baseline_data["baselineSnapshot"] = json!(baseline);
             baseline_data["exclusions"] = json!(baseline.exclusions);
         }
@@ -934,6 +949,7 @@ impl Host {
         let (task, run_id) = self
             .begin_delegated_attempt(&task, owner)
             .map_err(|e| e.to_string())?;
+        run.began.store(true, Ordering::SeqCst);
         *self.handle(&child_id)?.task_run_id.lock().unwrap() = Some(run_id.clone());
         if post_source_line {
             self.append_assistant_note(&parent_id, task_started_line(&task.original_request, &self.agent_names(&child_id, &workers)))
@@ -980,7 +996,7 @@ impl Host {
             .acquire(task.id.clone(), run.stop.clone())
             .await
             .map_err(|e| format!("Could not capture the isolated task baseline: {e:?}"))?;
-        self.ensure_delegated_start(&task)?;
+        task = self.fresh_queued_task(&task.id)?;
         let baseline = assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?;
         drop(lease);
         let mut startup_data = task.result_data.clone().unwrap_or_else(|| json!({}));
@@ -1000,7 +1016,7 @@ impl Host {
             .assistant_isolated_slots
             .acquire(Path::new(&owner.cwd).to_path_buf(), &mut stop)
             .await?;
-        self.ensure_delegated_start(&task)?;
+        task = self.fresh_queued_task(&task.id)?;
         let mut selected_profiles = if parent.is_some() || profiles.is_empty() {
             let snapshot = parent
                 .as_ref()
@@ -1030,6 +1046,7 @@ impl Host {
         {
             Ok(prepared) => prepared,
             Err(needs_you) => {
+                task = self.fresh_queued_task(&task.id)?;
                 let mut data = task.result_data.clone().unwrap_or_else(|| json!({}));
                 data["startup"] = serde_json::to_value(&needs_you).map_err(|e| e.to_string())?;
                 data["baselineSnapshot"] =
@@ -1060,7 +1077,8 @@ impl Host {
             }
         };
         let worktree = prepared.path.to_string_lossy().to_string();
-        let mut result_data = task.result_data.clone().unwrap_or_else(|| json!({}));
+        let latest = self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())?.ok_or("Task unavailable.")?;
+        let mut result_data = latest.result_data.clone().unwrap_or_else(|| json!({}));
         result_data["baselineSnapshot"] =
             serde_json::to_value(&baseline).map_err(|e| e.to_string())?;
         result_data["checks"] = json!(input.checks);
@@ -1071,10 +1089,15 @@ impl Host {
         result_data["workerReadiness"] =
             serde_json::to_value(&prepared.workers).map_err(|e| e.to_string())?;
         result_data["leaseHeld"] = json!(false);
-        task = self
-            .assistant_tasks
-            .set_result_data(&task.id, task.revision, owner, Some(result_data.clone()))
-            .map_err(|e| e.to_string())?;
+        // The worktree exists now, so record it even if the job may no longer
+        // start: Retry and cleanup need it. A job started elsewhere keeps its
+        // own record.
+        if latest.attempts.is_empty() {
+            self.assistant_tasks
+                .set_result_data(&latest.id, latest.revision, owner, Some(result_data.clone()))
+                .map_err(|e| e.to_string())?;
+        }
+        task = self.fresh_queued_task(&task.id)?;
         let parent_thread = parent
             .as_ref()
             .map(|room| room.checkpoint.lock().unwrap().snapshot.clone());
@@ -1136,6 +1159,7 @@ impl Host {
         let (task, run_id) = self
             .begin_delegated_attempt(&task, owner)
             .map_err(|e| e.to_string())?;
+        run.began.store(true, Ordering::SeqCst);
         *self.handle(&child_id)?.task_run_id.lock().unwrap() = Some(run_id.clone());
         if post_source_line {
             self.append_assistant_note(&parent_id, task_started_line(&task.original_request, &self.agent_names(&child_id, &workers)))
@@ -1169,39 +1193,45 @@ impl Host {
             if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
                 continue;
             }
-            if let Err(reason) = self.ensure_delegated_start(&task) {
+            if let Err(reason) = self.dispatch_queued(&task) {
                 self.cancel_invalid_standing_queue(&task, &reason)?;
-                continue;
             }
-            let Some(destination) = task.destination.clone() else { continue };
-            let owner = task.owner.clone();
-            let data = task.result_data.clone().unwrap_or_else(|| json!({}));
-            let profiles: Vec<ParticipantConfig> =
-                serde_json::from_value(data["workerProfiles"].clone()).unwrap_or_default();
-            let input = AssistantMessageInput {
-                workspace_id: owner.workspace_id.clone(),
-                cwd: owner.cwd.clone(),
-                host_id: owner.host_id.clone(),
-                conversation_id: owner.conversation_id.clone(),
-                request_id: task.id.clone(),
-                text: task.original_request.clone(),
-                destination: Some(destination.clone()),
-                new_worker_profiles: profiles.clone(),
-                thread_labels: vec![],
-                mode: serde_json::from_value(data["mode"].clone()).unwrap_or(task.mode),
-                checks: serde_json::from_value(data["checks"].clone()).unwrap_or_default(),
-                worker_profiles: vec![],
-                spend_limit_micros: data["spendLimitMicros"].as_u64(),
-            };
-            self.schedule_dispatch(
-                &task,
-                &owner,
-                input,
-                destination.thread_id.clone().unwrap_or_default(),
-                destination.workers.clone(),
-                profiles,
-            );
         }
+        Ok(())
+    }
+
+    /// Start one queued job. Fails with the reason when the job is not allowed
+    /// to start yet, and leaves it as it was.
+    pub(crate) fn dispatch_queued(self: &Arc<Self>, task: &AssistantTask) -> Result<(), String> {
+        self.ensure_delegated_start(task)?;
+        let Some(destination) = task.destination.clone() else { return Ok(()) };
+        let owner = task.owner.clone();
+        let data = task.result_data.clone().unwrap_or_else(|| json!({}));
+        let profiles: Vec<ParticipantConfig> =
+            serde_json::from_value(data["workerProfiles"].clone()).unwrap_or_default();
+        let input = AssistantMessageInput {
+            workspace_id: owner.workspace_id.clone(),
+            cwd: owner.cwd.clone(),
+            host_id: owner.host_id.clone(),
+            conversation_id: owner.conversation_id.clone(),
+            request_id: task.id.clone(),
+            text: task.original_request.clone(),
+            destination: Some(destination.clone()),
+            new_worker_profiles: profiles.clone(),
+            thread_labels: vec![],
+            mode: serde_json::from_value(data["mode"].clone()).unwrap_or(task.mode),
+            checks: serde_json::from_value(data["checks"].clone()).unwrap_or_default(),
+            worker_profiles: vec![],
+            spend_limit_micros: data["spendLimitMicros"].as_u64(),
+        };
+        self.schedule_dispatch(
+            task,
+            &owner,
+            input,
+            destination.thread_id.clone().unwrap_or_default(),
+            destination.workers.clone(),
+            profiles,
+        );
         Ok(())
     }
 
@@ -1212,7 +1242,16 @@ impl Host {
         error: String,
         run: &Arc<AssistantRun>,
     ) {
-        if let Ok(Some(task)) = self.assistant_tasks.get(&queued.id) {
+        // An attempt this dispatch did not begin belongs to whoever did.
+        let began = run.began.load(Ordering::SeqCst);
+        let current = self.assistant_tasks.get(&queued.id).ok().flatten();
+        let started_elsewhere = current.as_ref().filter(|task| !began && !task.attempts.is_empty());
+        // Their reservation has this task's name too, so leave it while in use.
+        let reservation_in_use = started_elsewhere.is_some_and(|task| {
+            task.status == TaskStatus::Running
+                || task.result_data.as_ref().is_some_and(|data| data["leaseHeld"] == true)
+        });
+        if let Some(task) = current.as_ref().filter(|_| started_elsewhere.is_none()) {
             if task.status == TaskStatus::Queued && self.ensure_delegated_start(&task).is_ok() {
                 let _ = self.assistant_tasks.transition(
                     &task.id,
@@ -1236,9 +1275,10 @@ impl Host {
                 }
             }
         }
-        if self
-            .checkout_gate(Path::new(&owner.cwd))
-            .release(&queued.id)
+        if !reservation_in_use
+            && self
+                .checkout_gate(Path::new(&owner.cwd))
+                .release(&queued.id)
         {
             if let Ok(Some(task)) = self.assistant_tasks.get(&queued.id) {
                 if let Some(mut data) = task.result_data.clone() {
@@ -1252,7 +1292,12 @@ impl Host {
                 }
             }
         }
-        self.assistant_runs.lock().unwrap().remove(&queued.id);
+        {
+            let mut runs = self.assistant_runs.lock().unwrap();
+            if runs.get(&queued.id).is_some_and(|active| Arc::ptr_eq(active, run)) {
+                runs.remove(&queued.id);
+            }
+        }
         *run.error.lock().unwrap() = Some(error);
         run.finished.store(true, Ordering::SeqCst);
         run.done.notify_waiters();

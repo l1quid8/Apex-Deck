@@ -241,3 +241,176 @@ fn frozen_ask_before_first_child_does_not_upgrade_to_full() {
     let receipt=f.host.prepare_personal_delegation_with_preparation(input,Some(0),owner,monitor.revision, false).unwrap();
     assert_eq!(task(&f,&receipt).status,TaskStatus::Proposed,"saved Ask preparation must still require approval after an access upgrade");
 }
+
+/// Saves the task again, as releasing its announcement does, so the copy the
+/// dispatch was given is one revision behind.
+fn start_from_a_stale_copy(mode: TaskMode) {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let mut input = new_thread(&f);
+    input.mode = mode;
+    let receipt = f.host.prepare_personal_delegation(input).unwrap();
+    let stale = task(&f, &receipt);
+    f.host.assistant_tasks.set_result_data(&stale.id, stale.revision, &stale.owner, stale.result_data.clone()).unwrap();
+    f.host.dispatch_queued(&stale).unwrap();
+    let finished = wait_for(&f, &stale.id);
+    assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_eq!(finished.attempts.len(), 1);
+}
+
+#[test]
+fn queued_job_starts_from_its_latest_revision() {
+    start_from_a_stale_copy(TaskMode::ReadOnly);
+}
+
+#[test]
+fn queued_isolated_job_starts_from_its_latest_revision() {
+    start_from_a_stale_copy(TaskMode::Isolated);
+}
+
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn dispatch_settled(f: &Fixture, id: &str) -> AssistantTask {
+    eventually("the dispatch to give up", || !f.host.assistant_runs.lock().unwrap().contains_key(id));
+    f.host.assistant_tasks.get(id).unwrap().unwrap()
+}
+
+fn owner_action(f: &Fixture, id: &str, action: &str, text: Option<&str>) {
+    let task = f.host.assistant_tasks.get(id).unwrap().unwrap();
+    f._runtime.block_on(f.host.assistant_task_action(crate::assistant_service::AssistantActionInput {
+        task_id: task.id.clone(), revision: task.revision, owner: task.owner.clone(),
+        action: action.into(), mode: None, text: text.map(str::to_owned),
+        destination: None, new_worker_profiles: vec![], checks: None, spend_limit_micros: None,
+    })).unwrap();
+}
+
+fn project_checkout_gate(f: &Fixture) -> apex_core::CheckoutWriteGate {
+    f.host.checkout_gate(std::path::Path::new(&f.input.project.cwd))
+}
+
+/// Queues the fixture's job behind another writer of the project's checkout.
+fn dispatch_behind_another_writer(f: &Fixture, mode: TaskMode) -> (AssistantTask, apex_core::WriteLease) {
+    let gate = project_checkout_gate(f);
+    let blocker = f._runtime.block_on(gate.acquire("test-blocker", Default::default())).unwrap();
+    let mut input = f.input.clone();
+    input.mode = mode;
+    // Delegation never prepares an in-place job, so save that choice afterwards.
+    input.mode = TaskMode::Isolated;
+    let receipt = f.host.prepare_personal_delegation(input).unwrap();
+    let mut queued = task(f, &receipt);
+    if mode == TaskMode::InPlace {
+        let mut data = queued.result_data.clone().unwrap();
+        data["mode"] = json!(mode);
+        queued = f.host.assistant_tasks.set_result_data(&queued.id, queued.revision, &queued.owner, Some(data)).unwrap();
+    }
+    f.host.dispatch_queued(&queued).unwrap();
+    eventually("the job to wait for the checkout", || gate.queued() == 1);
+    (queued, blocker)
+}
+
+#[test]
+fn job_paused_while_waiting_for_the_checkout_does_not_start() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let (queued, blocker) = dispatch_behind_another_writer(&f, TaskMode::Isolated);
+    owner_action(&f, &queued.id, "pause", None);
+    drop(blocker);
+    let paused = dispatch_settled(&f, &queued.id);
+    assert!(paused.attempts.is_empty());
+    assert_ne!(paused.status, TaskStatus::Failed, "{:?}", paused.result);
+    assert_eq!(project_checkout_gate(&f).owner(), None);
+}
+
+/// Another path starts the job while this dispatch is still waiting.
+fn started_elsewhere(mode: TaskMode) -> (Fixture, AssistantTask) {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let (queued, blocker) = dispatch_behind_another_writer(&f, mode);
+    let current = f.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+    f.host.assistant_tasks.begin_attempt(&current.id, current.revision, &current.owner).unwrap();
+    drop(blocker);
+    let after = dispatch_settled(&f, &queued.id);
+    assert_eq!(after.status, TaskStatus::Running, "{:?}", after.result);
+    assert_eq!(after.attempts.len(), 1);
+    assert_eq!(after.attempts[0].status, TaskStatus::Running);
+    (f, after)
+}
+
+#[test]
+fn job_started_elsewhere_during_the_wait_is_left_alone() {
+    let (f, _) = started_elsewhere(TaskMode::Isolated);
+    assert_eq!(project_checkout_gate(&f).owner(), None);
+}
+
+#[test]
+fn in_place_job_started_elsewhere_keeps_its_checkout_reservation() {
+    let (f, running) = started_elsewhere(TaskMode::InPlace);
+    assert_eq!(project_checkout_gate(&f).owner().as_deref(), Some(running.id.as_str()));
+}
+
+#[test]
+fn note_saved_while_waiting_for_a_slot_survives() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let cwd = std::path::PathBuf::from(&f.input.project.cwd);
+    let (_stop, mut stop) = tokio::sync::watch::channel(false);
+    let mut slots: Vec<_> = (0..2).map(|_| f._runtime.block_on(f.host.assistant_isolated_slots.acquire(cwd.clone(), &mut stop)).unwrap()).collect();
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let queued = task(&f, &receipt);
+    f.host.dispatch_queued(&queued).unwrap();
+    eventually("the job to reach the slot wait", || task(&f, &receipt).result_data.unwrap().get("baselineSnapshot").is_some());
+    owner_action(&f, &queued.id, "note", Some("Keep the old login page."));
+    slots.pop();
+    let finished = wait_for(&f, &queued.id);
+    assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_eq!(finished.result_data.as_ref().unwrap()["queuedNotes"], json!(["Keep the old login page."]));
+}
+
+/// Holds the worktree's `npm ci` open until the returned file is written, and
+/// returns once setup is inside it.
+fn dispatch_and_hold_worktree_setup(f: &Fixture) -> (AssistantTask, std::path::PathBuf) {
+    let root = std::path::Path::new(&f.input.project.cwd);
+    let entered = f.base.join("setup-entered");
+    let release = f.base.join("setup-release");
+    std::fs::write(root.join("hold.js"), format!(
+        "const fs=require('fs');fs.writeFileSync({},'');const end=Date.now()+60000;const wait=()=>{{if(!fs.existsSync({})&&Date.now()<end)setTimeout(wait,20)}};wait();",
+        json!(entered.to_string_lossy()), json!(release.to_string_lossy()),
+    )).unwrap();
+    std::fs::write(root.join("package.json"), r#"{"name":"held","version":"1.0.0","scripts":{"preinstall":"node hold.js"}}"#).unwrap();
+    std::fs::write(root.join("package-lock.json"), r#"{"name":"held","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"held","version":"1.0.0"}}}"#).unwrap();
+    for args in [vec!["add", "."], vec!["commit", "-qm", "held setup"]] {
+        assert!(crate::project_process::fixture_git_command().current_dir(root).args(args).status().unwrap().success());
+    }
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let queued = task(f, &receipt);
+    f.host.dispatch_queued(&queued).unwrap();
+    eventually("worktree setup to start", || entered.exists());
+    (queued, release)
+}
+
+#[test]
+fn note_saved_during_worktree_setup_survives() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let (queued, release) = dispatch_and_hold_worktree_setup(&f);
+    owner_action(&f, &queued.id, "note", Some("Keep the old login page."));
+    std::fs::write(release, "").unwrap();
+    let finished = wait_for(&f, &queued.id);
+    assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_eq!(finished.result_data.as_ref().unwrap()["queuedNotes"], json!(["Keep the old login page."]));
+}
+
+#[test]
+fn job_held_back_during_worktree_setup_still_records_the_worktree() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let (queued, release) = dispatch_and_hold_worktree_setup(&f);
+    f.host.change_assistant(&f.input.assistant_id, |assistant| { assistant.paused = true; Ok(()) }).unwrap();
+    std::fs::write(release, "").unwrap();
+    let held = dispatch_settled(&f, &queued.id);
+    assert_eq!(held.status, TaskStatus::Queued, "{:?}", held.result);
+    assert!(held.attempts.is_empty());
+    let data = held.result_data.unwrap();
+    assert_ne!(data["executionPath"], json!(f.input.project.cwd));
+    assert!(std::path::Path::new(data["executionPath"].as_str().unwrap()).join("tracked.txt").is_file());
+}
