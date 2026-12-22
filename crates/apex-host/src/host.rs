@@ -201,6 +201,10 @@ mod pr_watch_runtime;
 mod agent_instances;
 #[path = "telemetry_layer.rs"]
 mod telemetry_layer;
+#[path = "git_settings.rs"]
+mod git_settings;
+#[path = "open_pr.rs"]
+mod open_pr;
 
 pub(crate) enum ClientTurn {
     Normal,
@@ -222,6 +226,7 @@ pub struct Host {
     pub(crate) review_requests: crate::triage_review_ledger::ReviewLedger,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
     pr_watch: crate::pr_watch::PrWatch,
+    plan_retries: crate::plan_refresh::PlanRetries,
     /// Background commands agents handed Deck with `task run`.
     pub(crate) command_wake: Arc<crate::command_wake::CommandWake>,
     pub(crate) print_grants: crate::print_grants::PrintGrants,
@@ -273,6 +278,7 @@ pub struct Host {
     /// Copies started for a message that isn't admitted yet; the sweep leaves them.
     pub(crate) agent_instances: agent_instances::AgentInstances,
     pub(crate) telemetry_layer: telemetry_layer::TelemetryLayer,
+    pub(crate) git_settings: git_settings::GitSettings,
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
     pub(crate) finance: Arc<crate::finance::Finance>,
@@ -461,6 +467,7 @@ impl Host {
         let store = Store::new(paths.data.join("saved-chats-v1"));
         let agent_instances = agent_instances::AgentInstances::new(store.settings().ok().flatten().as_ref());
         let telemetry_layer = telemetry_layer::TelemetryLayer::new(store.settings().ok().flatten().as_ref());
+        let git_settings = git_settings::GitSettings::new(store.settings().ok().flatten().as_ref());
         store.interrupt_client_messages()?;
         store.settle_promotes()?;
         let snapshots = Arc::new(checkpoints::Snapshots::new(paths.data.join("snapshots")));
@@ -508,6 +515,7 @@ impl Host {
             review_requests: crate::triage_review_ledger::ReviewLedger::new(&paths.data),
             thread_git: crate::thread_git::ThreadGit::new(&paths.data),
             pr_watch: crate::pr_watch::PrWatch::load(&paths.data),
+            plan_retries: Default::default(),
             command_wake: Arc::new(crate::command_wake::CommandWake::load(&paths.data)),
             print_grants: crate::print_grants::PrintGrants::new(&paths.data),
             task_branches: Arc::new(crate::task_branches::TaskBranches::new(&paths.data)),
@@ -576,7 +584,7 @@ impl Host {
             steps: Default::default(),
             phone,
             fold_queue,
-            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer,
+            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer, git_settings,
             finance,
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
@@ -1766,10 +1774,48 @@ impl Host {
                 if let Some(plan) = plan {
                     // The model rides along so a chat with two models of one
                     // provider shows each its own group.
-                    host.room_event(&room, RoomEvent::plan_for(&plan, model));
+                    host.room_event(&room, RoomEvent::plan_for(&plan, model.clone()));
                 }
+                host.retry_plan_later(room, tool, model, context);
             });
         }
+    }
+
+    /// When the provider refused the last read, ask again once it allows it.
+    fn retry_plan_later(
+        self: &Arc<Self>,
+        room: String,
+        tool: AgentTool,
+        model: Option<String>,
+        context: BuildContext,
+    ) {
+        let Some(asked) = apex_adapters::plan_usage_retry_in(tool, model.as_deref()) else {
+            return;
+        };
+        let Some(claim) = self.plan_retries.claim(&room, tool, model.as_deref()) else {
+            return;
+        };
+        let host = Arc::downgrade(self);
+        self.runtime.spawn(async move {
+            let _claim = claim;
+            crate::plan_refresh::until_answered(asked, tokio::time::sleep, || async {
+                // The wait holds neither the host nor the maintenance gate, so
+                // it never keeps an update or a closing app waiting.
+                let host = host.upgrade()?;
+                host.handle(&room).ok()?;
+                // An update may only be asking; if it is called off, the plan is still due.
+                let Ok(_maintenance) = host.maintenance.enter() else {
+                    return Some(crate::plan_refresh::FIRST_WAIT);
+                };
+                // The ordinary freshness: an answer someone else got meanwhile will do.
+                let plan = apex_adapters::plan_usage(tool, model.as_deref(), &context).await;
+                if let Some(plan) = plan {
+                    host.room_event(&room, RoomEvent::plan_for(&plan, model.clone()));
+                }
+                apex_adapters::plan_usage_retry_in(tool, model.as_deref())
+            })
+            .await;
+        });
     }
 
     /// Open group chat `id`, restoring saved data before creating a new room.
@@ -4037,7 +4083,8 @@ impl Host {
         let delegated = batch.is_delegated();
         let error = Mutex::new(None);
         let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off)
-            .with_telemetry_layer(self.telemetry_layer.mode());
+            .with_telemetry_layer(self.telemetry_layer.mode())
+            .with_agents_open_pull_requests(self.git_settings.agents_open_pull_requests());
         // Unattended Read turns may emit ordinary text only. The saved profile
         // can be Full and must never lend its Git authority to a print reply.
         let allow_receipts = batch.access_override().is_none()
@@ -7251,7 +7298,7 @@ impl Host {
     pub fn settings_save(&self, mut settings: serde_json::Value) -> Result<(), String> {
         let _write = self.settings_write.lock().unwrap();
         // Machine preferences an older client does not know are kept, not dropped.
-        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING] {
+        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING, apex_core::git_settings::SETTING] {
             if settings.is_object() && settings.get(key).is_none() {
                 if let Some(kept) = self.settings_load()?.and_then(|s| s.get(key).cloned()) {
                     settings[key] = kept;
@@ -7311,6 +7358,7 @@ impl Host {
             )));
         self.agent_instances.follow_settings(&settings);
         self.telemetry_layer.follow_settings(&settings);
+        self.git_settings.follow_settings(&settings);
         apex_adapters::set_code_mode_enabled(&self.paths.data, settings["apexCodeMode"].as_str() != Some("off"));
         apply_user_identity(&settings);
         // Card guidance stays on across settings saves.
@@ -8165,7 +8213,12 @@ impl Host {
         } else {
             format!("Task branch {branch} is ready in {path}, made from origin/main. You had no changes in a copy of your own, so nothing was moved.")
         };
-        text.push_str(&format!(" Commit, push and open the pull request from that folder. For the rest of this turn use full paths there (git -C {path}); your next turn starts in it."));
+        let publish = if self.git_settings.agents_open_pull_requests() {
+            "Commit, push and open the pull request from that folder."
+        } else {
+            "Commit in that folder; the person opens the pull request unless they asked you to."
+        };
+        text.push_str(&format!(" {publish} For the rest of this turn use full paths there (git -C {path}); your next turn starts in it."));
         if !started.conflicts.is_empty() {
             text.push_str(&format!(
                 " Fix the conflicts in these files first: {}.",
@@ -8354,7 +8407,8 @@ impl Host {
     ) -> Result<crate::git_changes::Outcome, String> {
         use crate::thread_git::ThreadGitAction as Action;
         let _decision = match &action {
-            Action::MergeReady { .. }
+            Action::OpenPullRequest { .. }
+            | Action::MergeReady { .. }
             | Action::RequestMerge { .. }
             | Action::FixChecks { .. }
             | Action::AskFix { .. } => Some(self.triage.lock_room(&id).await),
@@ -8426,7 +8480,8 @@ impl Host {
                     .admit(&id, &crate::thread_git::WorkflowKey::of(shown))?
             }
             // Card actions name the merge request they showed, which may be in a task folder.
-            Action::MergeReady { expected }
+            Action::OpenPullRequest { expected }
+            | Action::MergeReady { expected }
             | Action::FixChecks { expected }
             | Action::AskFix { expected } => {
                 let selected_pr = match expected {
@@ -8480,6 +8535,28 @@ impl Host {
                     );
                 }
                 match &action {
+                    Action::OpenPullRequest { .. } => {
+                        if w.pending() || w.phase == crate::thread_git::Phase::Merged {
+                            return Err("This branch already has a merge in progress or is already merged.".into());
+                        }
+                        // The commit is checked and only that commit is pushed, so a
+                        // slow GitHub need not hold up agents in this checkout.
+                        drop(_lease);
+                        drop(_action);
+                        let out = open_pr::open_pull_request(
+                            data,
+                            &root,
+                            &w.repo,
+                            &w.branch,
+                            "main",
+                            &w.head,
+                        )
+                        .await?;
+                        // Refresh readiness in place so the card updates cleanly.
+                        let ready = crate::thread_git::readiness(data, &w).await;
+                        self.reply_suggestions.observe(&id, &w.head, ready);
+                        out
+                    }
                     Action::MergeReady { .. } => {
                         // A second tap on a merge already in flight shares it; anything else is rechecked now.
                         let mut wait = false;
@@ -8498,7 +8575,7 @@ impl Host {
                             // Words name a pull request whose state the person hasn't seen. With
                             // nothing on GitHub guarding main, only a tap on what they saw merges it.
                             if ready.unguarded && relay.is_some_and(|(_, _, by_words)| by_words) {
-                                return Err("GitHub requires no checks on main, so Deck won't merge on words said here. Tap Ship it on the card or merge it from Code Review.".into());
+                                return Err("GitHub requires no checks on main, so Deck won't merge on words said here. Tap Merge on the card or merge it from Code Review.".into());
                             }
                             // Whatever GitHub would refuse is said now, before anything is asked of it.
                             match &ready.blocker {
@@ -9523,6 +9600,9 @@ fn history_mismatch(saved: &[apex_core::Message], message: &apex_core::Message) 
             }
             if existing.late_reply_from != message.late_reply_from {
                 differs.push("late reply label".into());
+            }
+            if existing.model != message.model {
+                differs.push("model".into());
             }
             if existing.servers != message.servers {
                 differs.push("tool servers".into());
@@ -12339,7 +12419,7 @@ mod tests {
             origin: None,
             client_message_id: None,
             reply_to_client_message_id: None,
-            late_reply_from: None,
+            late_reply_from: None, model: None,
             servers: vec![],
             skills: vec![],
             dropped_skills: vec![],
@@ -16262,7 +16342,7 @@ done
         repo: crate::task_branches::fixture::Repo,
         shas: HashMap<String, String>,
     }
-    const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Ship it once the checks pass.";
+    const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Merge once the checks pass.";
     fn ship_thread(
         name: &str,
         owners: &[&str],
@@ -17601,7 +17681,7 @@ done
         );
         t.host.relay_ship_later("alfred", "pe-1", "ship PR 9006");
         t.until(|| told(&t).len() == 1);
-        assert_eq!(told(&t), vec!["Couldn't ship PR #9006: GitHub requires no checks on main, so Deck won't merge on words said here. Tap Ship it on the card or merge it from Code Review.".to_string()]);
+        assert_eq!(told(&t), vec!["Couldn't ship PR #9006: GitHub requires no checks on main, so Deck won't merge on words said here. Tap Merge on the card or merge it from Code Review.".to_string()]);
         let w = t.workflow().unwrap();
         assert_eq!(
             (w.phase, w.generation, w.relayed_by),
@@ -17631,7 +17711,7 @@ done
     fn words_to_an_assistant_ship_only_under_its_saved_full_access() {
         use crate::thread_git::{Checks, Phase};
         for (name, access, tools, why) in [
-            ("relay-ask", "ask", "full", "Couldn't ship PR #9003: Alfred doesn't have saved Full access, so Deck won't merge on words said here. Tap Ship it on the card instead."),
+            ("relay-ask", "ask", "full", "Couldn't ship PR #9003: Alfred doesn't have saved Full access, so Deck won't merge on words said here. Tap Merge on the card instead."),
             ("relay-tools", "full", "ask", "Couldn't ship PR #9003: none of Alfred's projects has saved Full access. Nothing was merged."),
         ] {
             let t = ship_thread(name, &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);
@@ -17766,6 +17846,15 @@ done
         assert_eq!(
             refused,
             "Couldn't ship PR #9005: This pull request is still a draft. Nothing was merged."
+        );
+        // A tap here only merges, so a pull request that has gone never turns this into "Pull Request".
+        t.host
+            .reply_suggestions
+            .observe("r", &head, crate::thread_git::Readiness::no_pr());
+        let gone = offers();
+        assert_eq!(
+            (gone[0]["card"]["kind"].as_str(), gone[0]["state"].as_str(), gone[0]["card"]["blocked"].as_str()),
+            (Some("merge"), Some("blocked"), Some("This branch has no open pull request."))
         );
         // Once nothing is in the way, the tap is the go-ahead: no saved Full access needed.
         crate::thread_git::fake_checks(&head, Checks::Passed { pr: 9005 });
@@ -18454,7 +18543,7 @@ done
         let folder = crate::assistant_git::external_path(&repo.parent().join("fix-alert-timer"))
             .into_owned();
         assert!(!text.contains(r"\\?\"), "{text}");
-        assert_eq!(text, format!("Task branch fix/alert-timer is ready in {0}, made from origin/main. You had no changes in a copy of your own, so nothing was moved. Commit, push and open the pull request from that folder. For the rest of this turn use full paths there (git -C {0}); your next turn starts in it.", folder.display()));
+        assert_eq!(text, format!("Task branch fix/alert-timer is ready in {0}, made from origin/main. You had no changes in a copy of your own, so nothing was moved. Commit in that folder; the person opens the pull request unless they asked you to. For the rest of this turn use full paths there (git -C {0}); your next turn starts in it.", folder.display()));
         assert_eq!(
             host.task_status("r".into(), "a".into()).unwrap(),
             format!("fix/alert-timer in {} · PR #42", folder.display())
@@ -18543,7 +18632,7 @@ done
         let other = host.save_attachment("other", "private.png", png).unwrap();
         let mut saved = host.store.room("source").unwrap().unwrap();
         saved.snapshot.transcript.push(apex_core::Message {
-            late_reply_from: None,
+            late_reply_from: None, model: None,
             origin_seq: None,
             origin: None,
             client_message_id: None,
@@ -18602,7 +18691,7 @@ done
             .unwrap();
         let mut saved = host.store.room("source").unwrap().unwrap();
         saved.snapshot.transcript.push(apex_core::Message {
-            late_reply_from: None,
+            late_reply_from: None, model: None,
             origin_seq: None,
             origin: None,
             client_message_id: None,
@@ -20929,7 +21018,7 @@ mod assistant_permission_delivery_tests {
             origin: None,
             origin_seq: None,
             client_message_id: Some("msg-reuse-1".into()),
-            late_reply_from: None,
+            late_reply_from: None, model: None,
             servers: Vec::new(),
             skills: Vec::new(),
             dropped_skills: Vec::new(),

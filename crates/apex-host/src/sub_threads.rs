@@ -859,7 +859,7 @@ mod tests {
             origin: None,
             client_message_id: cid.map(str::to_owned),
             reply_to_client_message_id: None,
-            late_reply_from: None,
+            late_reply_from: None, model: None,
             servers: vec![],
             skills: vec![],
             dropped_skills: vec![],

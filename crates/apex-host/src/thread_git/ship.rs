@@ -78,7 +78,7 @@ pub(crate) fn cancel_note(pr: Option<u64>) -> String {
 }
 
 /// Deck's note when a ship line came without the person's words.
-pub(crate) const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Ship it once the checks pass.";
+pub(crate) const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Merge once the checks pass.";
 
 /// The speaker's standing for any merge: Full access with Plan off, both when
 /// the turn began and now. A ship line that fails it is never silent.

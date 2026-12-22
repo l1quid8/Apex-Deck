@@ -28,6 +28,7 @@ import { DesignPanel } from "./DesignPanel";
 import { RightPhone } from "./RightPhone";
 import { RightWorktreesTab } from "./RightWorktrees";
 import { DEFAULT_LANDING_TEXTURE } from "./settings";
+import { DEFAULT_REPLY_NAMES } from "./replyNames";
 import { DEFAULT_THINKING_INDICATOR } from "./thinkingMotion";
 import { TerminalPane } from "./TerminalPane";
 import { DEFAULT_APPEARANCE, type AppearanceValues } from "./themes";
@@ -52,6 +53,7 @@ const EMPTY_BUNDLE: ChatBundle = {
   thinkingIndicator: DEFAULT_THINKING_INDICATOR,
   // No Run buttons until the owner says whether Settings has them on.
   codeRunButtons: false,
+  replyNames: DEFAULT_REPLY_NAMES,
 };
 
 /** A details slot's open and folded state, for this window only: never saved. */
@@ -455,6 +457,7 @@ function PaneBody({ snapshot, route, title, ptyId, url, previewSource, openExter
                 landingTexture={bundle.landingTexture}
                 thinkingIndicator={bundle.thinkingIndicator} workingPhrases={bundle.workingPhrases}
                 codeRunButtons={bundle.codeRunButtons}
+                replyNames={bundle.replyNames}
                 details={details}
                 artifactsHost={paneArtifacts}
                 countsSlot={countsSlot}

@@ -69,6 +69,8 @@ pub enum Command {
     SettingsReplySuggestionsSet { mode: crate::reply_suggestions::Mode },
     /// The Emoji Telemetry & Simplification layer on this machine: off, minimal or full.
     SettingsTelemetryLayerSet { mode: apex_core::telemetry_layer::TelemetryLayerMode },
+    /// Whether Full-access agents are told to open pull requests themselves.
+    SettingsAgentsOpenPullRequestsSet { enabled: bool },
     /// Agent copies on this machine: on or off, and 1 to 4 per agent per thread.
     SettingsAgentCopiesSet {
         enabled: bool,
@@ -1614,7 +1616,7 @@ impl Command {
             // Provenance
             ProvenanceExecute { .. } => Policy::OPEN,
             // Session
-            SessionLoad { .. } | SessionSave { .. } | SessionSaveLayout { .. } | SettingsLoad { .. } | SettingsSave { .. } | SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsTelemetryLayerSet { .. } | SettingsAgentCopiesSet { .. } => Policy::OPEN,
+            SessionLoad { .. } | SessionSave { .. } | SessionSaveLayout { .. } | SettingsLoad { .. } | SettingsSave { .. } | SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsTelemetryLayerSet { .. } | SettingsAgentsOpenPullRequestsSet { .. } | SettingsAgentCopiesSet { .. } => Policy::OPEN,
             // Agent
             AgentProfileList { .. }
             | AgentsDetect { .. }
@@ -2259,6 +2261,7 @@ impl Host {
             SettingsCodeModeSet { enabled } => reply(self.settings_code_mode_set(enabled)?),
             SettingsReplySuggestionsSet { mode } => reply(self.settings_reply_suggestions_set(mode)?),
             SettingsTelemetryLayerSet { mode } => reply(self.settings_telemetry_layer_set(mode)?),
+            SettingsAgentsOpenPullRequestsSet { enabled } => reply(self.settings_agents_open_pull_requests_set(enabled)?),
             SettingsAgentCopiesSet { enabled, max_per_agent } => reply(self.settings_agent_copies_set(enabled, max_per_agent)?),
             ArtifactsLoad { room, with_revision: true } => reply(self.artifacts_load_with_revision(room)?),
             ArtifactsLoad { room, with_revision: false } => reply(self.artifacts_load(room)?),
@@ -4282,10 +4285,11 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 306);
+        assert_eq!(names.len(), 307);
         for name in [
             "folder_create",
             "settings_telemetry_layer_set",
+            "settings_agents_open_pull_requests_set",
             "room_delete_preview",
             "sub_thread_create",
             "linked_thread_query",

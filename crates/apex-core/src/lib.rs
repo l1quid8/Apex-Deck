@@ -15,6 +15,7 @@ mod print_scope;
 pub use print_scope::PrintScope;
 pub mod computer_live;
 pub mod concurrent;
+pub mod git_settings;
 pub mod telemetry_layer;
 mod continuation;
 pub mod curation;

@@ -3,6 +3,7 @@ import { artifactAutoOpen, setArtifactAutoOpen } from "./artifacts";
 import { AppearanceStudio } from "./AppearanceStudio";
 import { ReplySuggestionsSetting } from "./ReplySuggestionsSetting";
 import { TelemetryLayerSetting } from "./TelemetryLayerSetting";
+import { AgentsOpenPullRequestsSetting } from "./AgentsOpenPullRequestsSetting";
 import { CodeModeControl } from "./CodeModeControl";
 import { AgentCopiesControl, COPIES_HINT } from "./AgentCopiesControl";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
@@ -19,6 +20,7 @@ import { providerEnabled } from "./providers";
 import { CALL_VOICES, DEFAULT_LIVE_MODEL, DEFAULT_META_MODEL, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, LIVE_MODELS, LIVE_SUBSCRIPTION_NOTICE, META_MODELS, REALTIME_MODELS, REALTIME_VOICES, defaultVoiceOf, readVoiceSettings, realtimeVoiceLabel } from "./voice/settings";
 import { VoiceSampleButton } from "./voice/VoiceSampleButton";
 import { CALL_LOOKS, voiceLabel } from "./voice/callView";
+import { REPLY_NAME_CHOICES, readReplyNames } from "./replyNames";
 import { FONT_SIZES, MAX_ROUNDS, SCROLLBACK_CHOICES, keyNamesIn, type AppSettings } from "./settings";
 import { HostsSettings } from "./HostsSettings";
 import { LegacyImportPanel } from "./LegacyImportScreen";
@@ -35,7 +37,7 @@ import { updateActions, updateNote, type UpdateStatus } from "./updates.ts";
 import type { Access, AgentInfo, ParticipantConfig, TurnPolicy } from "./types";
 
 // Back-compat + new ids
-export type SettingsSection = 'general' | 'appearance' | 'hosts' | 'phones' | 'providers' | 'gateway' | 'calls' | 'threads' | 'terminal' | 'mods' | 'shortcuts' | 'computer' | 'models' | 'computers' | 'extensions' | 'data' | 'about';
+export type SettingsSection = 'general' | 'appearance' | 'hosts' | 'phones' | 'providers' | 'gateway' | 'calls' | 'threads' | 'git' | 'terminal' | 'mods' | 'shortcuts' | 'computer' | 'models' | 'computers' | 'extensions' | 'data' | 'about';
 
 const LEGACY_TO_NEW: Record<string, SettingsSectionId> = {
   hosts: 'computers',
@@ -61,6 +63,7 @@ const LEADS: Partial<Record<SettingsSectionId, string>> = {
   general: "The everyday details that make Deck yours. Artifact handling and code-block Run buttons live here; other groups live nearby.",
     calls: "Choose how you talk with your agents. Local and GPT-Live keep their preferences separately.",
   threads: "A starting point for the next conversation. Existing threads keep their own settings.",
+  git: "Git and pull request defaults for this machine.",
   terminal: "Make the terminal comfortable to work in. Open terminals update straight away.",
   models: "Your models, connected and ready when you need them. Choose what appears when adding agents.",
   computers: "The machines where your work happens. Friendly name, connection status, and actionable recovery.",
@@ -78,6 +81,7 @@ const ICONS: Record<SettingsSectionId, string> = {
   appearance: '◐',
   calls: '◌',
   threads: '▤',
+  git: '⎇',
   terminal: '›_',
   models: '▦',
   computers: '▱',
@@ -425,6 +429,13 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
             {resolvedSection==='models' && <ProvidersSection settings={settings} onChange={onChange} agents={agents} profiles={profiles} backend={backend} highlightId={highlightId} />}
             {resolvedSection==='calls' && <CallsSection settings={settings} onChange={onChange} backend={backend} highlightId={highlightId} />}
             {resolvedSection==='threads' && <ThreadsSection settings={settings} onChange={onChange} highlightId={highlightId} />}
+            {resolvedSection==='git' && <div className="settings-card">
+              {backend.supports && !backend.supports("git_settings_v1")
+                ? <div className="settings-empty"><strong>Update this machine to use Git settings</strong><span>It runs an older version of Deck.</span></div>
+                : <div className="settings-row" id="agents-open-pull-requests" tabIndex={-1}>
+                  <AgentsOpenPullRequestsSetting backend={backend} />
+                </div>}
+            </div>}
             {resolvedSection==='terminal' && <>
               <TerminalSection settings={settings} onChange={onChange} highlightId={highlightId} />
               {backend.host?.id === 'local' && !backend.demo && <PrintGrantSettings backend={backend} highlight={highlightId === 'print-grants'} />}
@@ -541,6 +552,11 @@ function General({ settings, onChange, backend: _backend, updates: _updates, onR
       </div>
       <Row id="run-buttons" label="Run buttons on code blocks" note="Shell blocks in an agent's reply get a Run button. Clicking it runs the block in the thread's folder on the thread's host.">
         <input type="checkbox" aria-label="Run buttons on code blocks" checked={settings.codeRunButtons} onChange={e=>onChange({ ...settings, codeRunButtons: e.target.checked })} />
+      </Row>
+      <Row id="reply-names" label="Name on replies" note="What shows above each reply in a conversation. Replies made before this setting existed show only the agent's name.">
+        <select aria-label="Name on replies" value={settings.replyNames} onChange={e=>onChange({ ...settings, replyNames: readReplyNames(e.target.value) })}>
+          {REPLY_NAME_CHOICES.map(choice=><option key={choice.value} value={choice.value}>{choice.value==='both' ? 'Agent name and model' : choice.label}</option>)}
+        </select>
       </Row>
     </div>
     <div className="settings-card">

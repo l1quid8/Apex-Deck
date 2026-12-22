@@ -95,7 +95,8 @@ import { Avatar, type Refills } from "./Avatar";
 import { contextLevel, countdown, resetLabel, resetTooltip, contextLine, isLow, liveWindows, percent, planLevel, planLine, shortCount, spendLine, tokenLine, windowLabel, type Levels } from "./battery";
 import { CompactIcon, TokenIcon, UsageRing } from "./QuickControls";
 import { AGENT_LABEL, chipDescription, foldedFor, levelsShown, saveFolded, type ChipParts } from "./botChip";
-import { planOf, usePlans } from "./plans";
+import { planOf, planRefreshEvery, usePlans } from "./plans";
+import { DEFAULT_REPLY_NAMES, modelSetting, modelWords, replyHeading, type ReplyNames } from "./replyNames";
 import { AGENT_COLORS, createAppearance, legacyAppearance, type AgentAppearance } from "./identicon";
 import { HexColorPicker } from "./HexColorPicker";
 import { afterRound, type Attention, type Signal } from "./attention";
@@ -323,6 +324,8 @@ interface Props {
   attach?: boolean;
   /** Settings → General "Run buttons on code blocks". */
   codeRunButtons?: boolean;
+  /** Settings → General "Name on replies". */
+  replyNames?: ReplyNames;
   /** Open a terminal in this thread's project with `command` typed in, not run. */
   onOpenTerminal?: (command: string) => void;
 }
@@ -556,7 +559,6 @@ interface TurnProgress {
 
 /** How long Copy reads "Copied". */
 const COPIED_MS = 1500;
-const PLAN_REFRESH_MS = 60_000;
 /** Said beside a paused queued message, so Resume is never a mystery. */
 const HOLD_REASON: Record<Exclude<QueueHold, "connection">, string> = { stopped: "you stopped this agent", failed: "its last reply failed", behind: "a message ahead needs Retry or Remove" };
 
@@ -679,7 +681,7 @@ const MessageStamp = memo(function MessageStamp({ at, today }: { at: number; tod
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
-export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
+export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -1990,14 +1992,13 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     const changed = () => turnQueue.availabilityChanged();
     changed(); return store.subscribe(changed);
   }, [backend, turnQueue]);
-  // Coming back to a thread, and every minute it keeps working, reads the plan again.
+  // Coming back to a thread, and every so often while it is on screen, reads the plan again.
   // The host shares reads, so several panes asking cost one; a finished turn it reads by itself.
   useEffect(() => {
     if (!watching) return;
     const refresh = () => void backend.roomRefreshPlans(pane.id).catch(() => {});
     refresh();
-    if (!busy) return;
-    const timer = setInterval(refresh, PLAN_REFRESH_MS);
+    const timer = setInterval(refresh, planRefreshEvery(busy));
     return () => clearInterval(timer);
   }, [watching, busy, backend, pane.id]);
   const voiceHost=backend.host?.id??'local';
@@ -3443,6 +3444,14 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     const fallback = listed.find(m => m.id === model)?.default_effort ?? (efforts.length ? defaultEffortFor(efforts) : null);
     return metricsRequest(p, efforts, fallback, backend.supports?.(METRICS_CAPABILITY) === true);
   };
+  /** The heading over a reply. `model` is what the reply recorded; a reply still being written has its agent's setting. */
+  const speakerLine = (id: string, model: string | null | undefined) => {
+    const p = configOf(id);
+    const b = p?.backend;
+    const groups = !p || replyNames === "name" ? [] : botGroups(p, b?.kind === "agent" ? reported[b.tool] ?? [] : [], b?.kind === "open_ai_compatible" ? providerModels[sourceKey(b.base_url, b.api_key_env)] ?? [] : []);
+    const { title, subtitle } = replyHeading(replyNames, agentName(id), modelWords(model, groups));
+    return <span className="speaker">{title}{subtitle && <small className="speaker-model">{subtitle}</small>}</span>;
+  };
   /** Stopping only stops Deck waiting: a picture or video the provider already started may still be billed. */
   const chargeWarning = (ids: string[]) => {
     const kinds = new Set(ids.map((id) => mediaOf(configOf(id))).filter(Boolean));
@@ -4468,9 +4477,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 {...(newestReply.get(entry.message.speaker.id) === entry.message.seq ? { levels: levelsFor(entry.message.speaker.id), refills: refillsFor(entry.message.speaker.id) } : {})}
               />
               <div className="bubble bot completed" data-seq={entry.message.seq} data-activity="idle" style={{ "--agent-color": color(entry.message.speaker.id) } as CSSProperties}>
-                <span className="speaker">
-                  {agentName(entry.message.speaker.id)}
-                </span>
+                {speakerLine(entry.message.speaker.id, entry.message.model)}
                 {entry.message.lateReplyFrom && <p className="late-reply-label">Late reply from {entry.message.lateReplyFrom}</p>}
                 {(() => {
                   const renderText = (text: string) => <Markdown text={text} onOpen={openTarget} pathExists={pathExists} codeAction={(code) => <>{runAction(entry.message, code)}{artifactAction(entry.message, code)}{terminalOpenAction(code)}</>} codeBelow={(code) => runBelow(entry.message, code)} fence={cardIn(entry.message)} />;
@@ -4545,9 +4552,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             <div key={`d${id}`} className="bot-row">
               <Avatar seed={appearance(id).seed} color={color(id)} working={!asks[id]?.length} levels={levelsFor(id)} refills={refillsFor(id)} />
               <div className="bubble bot writing" aria-busy="true" data-activity={asks[id]?.length ? "waiting" : "working"} style={{ "--agent-color": color(id) } as CSSProperties}>
-                <span className="speaker">
-                  {agentName(id)}
-                </span>
+                {speakerLine(id, modelSetting(config))}
                 {turn && (turn.work.structured || turn.work.todo.length > 0) ? (
                   <WorkSteps turn={turn.work} live liveWindow companion={Boolean(companion)} renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />
                 ) : steps.length > 0 && !curating && (

@@ -2921,7 +2921,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         computer: None,
         system: "sys".into(),
         turns: vec![ViewTurn { role: Role::User, content: "[User]: bare first turn".into() }],
-        unseen: vec![apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 0, speaker: Speaker::Human, text: "bare first turn".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }],
+        unseen: vec![apex_core::Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 0, speaker: Speaker::Human, text: "bare first turn".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }],
         access: None,
         effort_override: None,
         plan: false,
@@ -2961,7 +2961,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         ViewTurn { role: Role::Assistant, content: "ok".into() },
         ViewTurn { role: Role::User, content: "[User]: second message".into() },
     ];
-    req2.unseen = vec![apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 1, speaker: Speaker::Human, text: "second message".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }];
+    req2.unseen = vec![apex_core::Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 1, speaker: Speaker::Human, text: "second message".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }];
     let res2 = bot.respond(req2, &|_| {}).await;
     assert_eq!(res2.unwrap().text, "ok");
     let args2 = std::fs::read_to_string(log_dir.join("args_3.txt")).unwrap();
@@ -2981,7 +2981,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         ViewTurn { role: Role::Assistant, content: "ok".into() },
         ViewTurn { role: Role::User, content: "[User]: third message".into() },
     ];
-    req3.unseen = vec![apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 2, speaker: Speaker::Human, text: "third message".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }];
+    req3.unseen = vec![apex_core::Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 2, speaker: Speaker::Human, text: "third message".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }];
     let res3 = bot.respond(req3, &|_| {}).await;
     assert_eq!(res3.unwrap().text, "ok");
     let args3 = std::fs::read_to_string(log_dir.join("args_4.txt")).unwrap();

@@ -51,6 +51,9 @@ test("popped threads follow the chat settings and renames that came with 0.8.0",
   assert.match(popout, /codeRunButtons=\{bundle\.codeRunButtons\}/);
   const empty = popout.slice(popout.indexOf("const EMPTY_BUNDLE"), popout.indexOf("\n};", popout.indexOf("const EMPTY_BUNDLE")));
   assert.match(empty, /codeRunButtons: false/);
+  // So does "Name on replies".
+  assert.match(config, /replyNames: settings\.replyNames/);
+  assert.match(popout, /replyNames=\{bundle\.replyNames\}/);
   // The empty thread's glyph field takes the same appearance-aware colour as in Deck.
   assert.match(config, /landingTexture: effectiveLandingTexture\(settings\.landingTexture \?\? DEFAULT_LANDING_TEXTURE, appearance\)/);
   // Save to Agents from a pop-out renames the agent's chat copies, as it does from Deck.

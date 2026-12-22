@@ -685,6 +685,9 @@ pub struct Room {
     import_skipped: Vec<serde_json::Value>,
     import_profiles: HashMap<String, String>,
     reply_client_message_id: Option<String>,
+    /// The model the turn being settled ran on. Settings can change while a bot
+    /// replies, so the roster may already name the next one.
+    reply_model: Option<(ParticipantId, Option<String>)>,
     kind: RoomKind,
     checklists: Checklists,
     roster: Vec<Arc<dyn Participant>>,
@@ -788,6 +791,7 @@ impl Room {
             import_skipped: snapshot.import_skipped,
             import_profiles: snapshot.import_profiles,
             reply_client_message_id: None,
+            reply_model: None,
             kind: snapshot.kind,
             agent_copies: {
                 let mut copies = snapshot.agent_copies;
@@ -827,6 +831,7 @@ impl Room {
             import_skipped: Vec::new(),
             import_profiles: HashMap::new(),
             reply_client_message_id: None,
+            reply_model: None,
             kind: RoomKind::Work,
             roster,
             agent_copies: HashMap::new(),
@@ -1385,7 +1390,7 @@ impl Room {
         let reply_to_client_message_id = self.reply_client_message_id.clone();
         let origin_seq = Some(self.next_origin_seq);
         self.next_origin_seq = self.next_origin_seq.saturating_add(1);
-        let message = Message { origin_seq, origin: None, client_message_id: None, reply_to_client_message_id: reply_to_client_message_id.clone(), late_reply_from: None, servers, skills, dropped_skills, seq: self.transcript.len(), speaker, text, at };
+        let message = Message { origin_seq, origin: None, client_message_id: None, reply_to_client_message_id: reply_to_client_message_id.clone(), late_reply_from: None, model: self.model_for(&speaker), servers, skills, dropped_skills, seq: self.transcript.len(), speaker, text, at };
         if let Some(record) = reply_to_client_message_id.and_then(|id| self.client_messages.get_mut(&id)) { record.reply_seqs.push(message.seq); }
         self.transcript.push(message.clone());
         on_event(RoomEvent::MessageAdded { message });
@@ -1536,6 +1541,17 @@ impl Room {
     }
 
     pub(crate) fn set_reply_client_message(&mut self, id: Option<String>) { self.reply_client_message_id = id; }
+
+    pub(crate) fn set_reply_model(&mut self, ran: Option<(ParticipantId, Option<String>)>) { self.reply_model = ran; }
+
+    /// The model to record on a message from `speaker`.
+    fn model_for(&self, speaker: &Speaker) -> Option<String> {
+        let Speaker::Bot(id) = speaker else { return None };
+        match &self.reply_model {
+            Some((ran, model)) if ran == id => model.clone(),
+            _ => self.roster.iter().find(|p| &p.config().id == id).and_then(|p| p.config().backend.model_setting()),
+        }
+    }
 
     pub fn finish_client_message(&mut self, id: &str) {
         if let Some(record) = self.client_messages.get_mut(id) {

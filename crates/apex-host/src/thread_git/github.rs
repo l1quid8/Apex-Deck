@@ -964,7 +964,7 @@ pub async fn readiness(data: &Path, w: &Workflow) -> preflight::Readiness {
     if let Some((_, answer)) = FAKE_CHECKS.lock().unwrap().iter().find(|(head, _)| *head == w.head) {
         return answer.clone();
     }
-    preflight::read(&ProjectShell, w, data)
+    preflight::read(&SignedInShell, &ProjectShell, w, data)
         .await
         .unwrap_or_else(|why| preflight::Readiness::unknown(why.chars().take(300).collect::<String>()))
 }

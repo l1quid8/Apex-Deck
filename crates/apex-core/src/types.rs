@@ -172,6 +172,16 @@ impl ParticipantConfig {
 }
 
 impl Backend {
+    /// The model setting as a reply records it: empty for a tool left on its
+    /// own default, `None` for a backend with no model.
+    pub fn model_setting(&self) -> Option<String> {
+        match self {
+            Self::OpenAiCompatible { model, .. } => Some(model.trim().to_string()),
+            Self::Agent { model, .. } => Some(model.as_deref().unwrap_or_default().trim().to_string()),
+            Self::Cli { .. } | Self::Scripted { .. } => None,
+        }
+    }
+
     pub fn enforces_print_read(&self) -> bool {
         match self {
             Self::Cli { .. } | Self::Agent { tool: AgentTool::Gemini, .. } => false,
@@ -268,6 +278,11 @@ pub struct Message {
     /// Display label for a reply merged after the chat moved to another host.
     #[serde(default, rename = "lateReplyFrom", skip_serializing_if = "Option::is_none")]
     pub late_reply_from: Option<String>,
+    /// The model a bot's reply ran on, as its settings named it. Empty when the
+    /// tool used its own default; absent on replies saved before this was
+    /// recorded and from bots that have no model to name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<String>,
     /// Bundled Deck skill IDs applied to this human message's turn only.
