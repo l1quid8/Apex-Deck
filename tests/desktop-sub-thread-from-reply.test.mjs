@@ -112,7 +112,7 @@ test("with sub-threads already there, a menu offers a new one first and then eac
   assert.ok(menu.indexOf('label: START_NEW_SUB_THREAD') >= 0 && menu.indexOf('label: START_NEW_SUB_THREAD') < menu.indexOf('target.title'));
   assert.match(menu, /askSubThread\(\{ quote: subThreadPick\.quote, into: target\.id \}\)/, "adding to one sends no anchor");
   assert.match(source, /useEffect\(\(\) => \{ setSubThreadPick\(null\); \}, \[pane\.id, backend, visible\]\);/);
-  assert.match(source, /onSubThread=\{onSubThread \? subThreadPicked : undefined\} subThreadBlocked=\{subThreadBlocked\}/);
+  assert.match(source, /onSubThread=\{onSubThread && !chatReadOnly \? subThreadPicked : undefined\} subThreadBlocked=\{subThreadBlocked\}/);
 });
 
 /** The incoming-quotes effect, run as React would with the same refs across runs. */
