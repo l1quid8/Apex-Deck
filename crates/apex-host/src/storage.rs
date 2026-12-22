@@ -412,6 +412,8 @@ pub struct Store {
     fail_meta_save: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     before_manifest: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_room_file: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// The window resends a refused layout save through the broker on this text.
@@ -429,6 +431,8 @@ impl Store {
             fail_meta_save: Default::default(),
             #[cfg(test)]
             before_manifest: Default::default(),
+            #[cfg(test)]
+            after_room_file: Default::default(),
         }
     }
 
@@ -446,6 +450,12 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn before_next_manifest(&self, pause: impl FnOnce() + Send + 'static) {
         *self.before_manifest.lock().unwrap() = Some(Box::new(pause));
+    }
+
+    /// Run `pause` in the next room read, between its file and its manifest entry.
+    #[cfg(test)]
+    pub(crate) fn after_next_room_file(&self, pause: impl FnOnce() + Send + 'static) {
+        *self.after_room_file.lock().unwrap() = Some(Box::new(pause));
     }
 
     /// The folder Deck keeps its own files in, so a promotion can refuse it
@@ -766,8 +776,27 @@ impl Store {
     /// caller that already holds the lock uses `room_held`.
     pub fn room(&self, id: &str) -> Result<Option<SavedRoom>, String> {
         if self.room_deleted(id)? { return Ok(None); }
-        let Some(room):Option<SavedRoom>=self.read(&self.room_path(id))? else{return Ok(None)};
-        self.apply_room_authority(room, RoomEntries::open(self)?.get(id)?).map(Some)
+        let Some(room)=self.room_file(id)? else{return Ok(None)};
+        self.settled_room(id, room, RoomEntries::open(self)?.get(id)?)
+    }
+
+    /// `room` with its manifest entry, looked up after waiting for any save. A
+    /// deletion or a failed first save removes the entry or never adds it, then
+    /// removes the file, so a room read before that is gone rather than legacy.
+    fn settled_room(&self, id: &str, room: SavedRoom, entry: Option<&serde_json::Value>) -> Result<Option<SavedRoom>, String> {
+        if entry.is_none() && !crate::authority_file::plain(&self.root)
+            && (matches!(self.room_path(id).try_exists(), Ok(false)) || self.room_deleted(id)?) { return Ok(None); }
+        self.apply_room_authority(room, entry).map(Some)
+    }
+
+    /// The room file as saved: its permission fields are not to be trusted.
+    fn room_file(&self, id: &str) -> Result<Option<SavedRoom>, String> {
+        let room = self.read(&self.room_path(id))?;
+        #[cfg(test)] {
+            let pause = self.after_room_file.lock().unwrap().take();
+            if let Some(pause) = pause { pause(); }
+        }
+        Ok(room)
     }
 
     /// `room` while the caller holds the write lock: no save is in progress,
@@ -1905,8 +1934,6 @@ pub(crate) fn plan_legacy_room(id: &str, bytes: &[u8]) -> Result<(LegacyRoom, us
     Ok((LegacyRoom { id: id.into(), authority, omitted_commands }, allowed, dropped))
 }
 
-/// The room id a saved room file belongs to: "<hex id>.json".
-
 /// The room manifest as read once. A room is saved file first, manifest second,
 /// so a room with no entry may still be on its way: the first one waits for any
 /// save in progress and reads the manifest once more, for every later one too.
@@ -1950,8 +1977,8 @@ impl RoomReader<'_> {
 
     /// Same result as `Store::room`, without rereading the manifest for each room.
     pub(crate) fn room(&self, id: &str) -> Result<Option<SavedRoom>, String> {
-        let Some(room): Option<SavedRoom> = self.store.read(&self.store.room_path(id))? else { return Ok(None) };
-        self.store.apply_room_authority(room, self.authority.get(id)?).map(Some)
+        let Some(room) = self.store.room_file(id)? else { return Ok(None) };
+        self.store.settled_room(id, room, self.authority.get(id)?)
     }
 
     pub(crate) fn meta(&self, id: &str) -> Option<&ChatRoomMeta> { self.metas.get(id) }
@@ -1969,7 +1996,8 @@ impl RoomReader<'_> {
     /// Where `id` lives and who is in it, from the protected manifest.
     /// `Ok(None)` on a plain (Linux) store with no entry: the file's own
     /// fields stand, as in `apply_room_authority`. `Err` when a protected
-    /// store has no entry: a legacy room that was never reauthorized.
+    /// store has no entry: a legacy room that was never reauthorized, or one
+    /// just deleted, which must not be `None` and hand the file its own fields.
     pub(crate) fn place(&self, id: &str) -> Result<Option<RoomPlace>, String> {
         let Some(entry) = self.authority.get(id)? else {
             if crate::authority_file::plain(&self.store.root) { return Ok(None); }
@@ -1993,6 +2021,7 @@ pub(crate) struct RoomPlace {
     pub names: std::collections::HashMap<String, String>,
 }
 
+/// The room id a saved room file belongs to: "<hex id>.json".
 pub(crate) fn room_id_from_file(name: &str) -> Option<String> {
     let stem = name.strip_suffix(".json")?;
     if stem.is_empty() || stem.len() % 2 != 0 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
@@ -2400,15 +2429,17 @@ mod tests {
             paused.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(store.room_path("new").exists() && !store.room_authorities().unwrap().contains_key("new"));
 
+            let (started_tx, started) = channel();
             let (done_tx, done) = channel();
             let read = |what: &'static str, read: Box<dyn FnOnce() -> Result<bool, String> + Send>| {
-                let done = done_tx.clone();
-                scope.spawn(move || { let _ = done.send((what, read())); });
+                let (started, done) = (started_tx.clone(), done_tx.clone());
+                scope.spawn(move || { let _ = started.send(()); let _ = done.send((what, read())); });
             };
             read("Store::room", Box::new(|| Ok(store.room("new")?.is_some())));
             read("RoomReader::room", Box::new(|| Ok(store.room_reader()?.room("new")?.is_some())));
             read("RoomReader::place", Box::new(|| Ok(store.room_reader()?.place("new")?.is_some_and(|place| place.chat))));
             read("RoomReader::assistant_project", Box::new(|| Ok(store.room_reader()?.assistant_project("new")? == Some(project.clone()))));
+            for _ in 0..4 { started.recv_timeout(Duration::from_secs(10)).unwrap(); }
             assert_eq!(done.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout), "a read must wait for the save");
             go.send(()).unwrap();
             for _ in 0..4 {
@@ -2459,6 +2490,39 @@ mod tests {
         }
         let place = reader.place("new").unwrap().unwrap();
         assert_eq!((place.chat, place.cwd.as_deref(), place.names.len()), (true, Some("/trusted"), 0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_room_deleted_while_it_is_read_is_gone_not_legacy() {
+        let root = temp();
+        let store = std::sync::Arc::new(Store::new(root.clone()));
+        let delete = |id: &'static str| { let s = store.clone(); move || s.delete_room(id).unwrap() };
+        // A failed first save takes its file back without ever adding an entry.
+        let roll_back = |id: &'static str| { let path = store.room_path(id); move || std::fs::remove_file(path).unwrap() };
+
+        store.save_room("deleted", &chat_room(None)).unwrap();
+        store.after_next_room_file(delete("deleted"));
+        assert!(store.room("deleted").unwrap().is_none());
+        legacy_room(&store, "undone", &chat_room(None));
+        store.after_next_room_file(roll_back("undone"));
+        assert!(store.room("undone").unwrap().is_none());
+
+        // Opened before the save, so the reader has no entry of its own.
+        let reader = store.room_reader().unwrap();
+        store.save_room("late", &chat_room(None)).unwrap();
+        store.after_next_room_file(delete("late"));
+        assert!(reader.room("late").unwrap().is_none());
+        legacy_room(&store, "late-undone", &chat_room(None));
+        store.after_next_room_file(roll_back("late-undone"));
+        assert!(reader.room("late-undone").unwrap().is_none());
+
+        // A deletion that has not reached the file yet, or never did.
+        legacy_room(&store, "leftover", &raised(chat_room(None)));
+        store.tombstone_room_held("leftover").unwrap();
+        assert!(reader.room("leftover").unwrap().is_none());
+        assert_eq!(reader.place("leftover").err().as_deref(), Some(LEGACY_PLACE), "None would mean the file's own fields stand");
+        assert!(reader.assistant_project("leftover").unwrap().is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

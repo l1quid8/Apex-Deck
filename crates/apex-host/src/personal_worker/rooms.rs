@@ -279,7 +279,9 @@ impl Host {
             // Closing a pane is presentation, not loss of access to its saved work.
             threads.extend(saved_ids.iter().filter(|id| !archived.contains(*id)).cloned());
             for thread in threads {
-                if archived.contains(&thread) { continue; }
+                // `saved_ids` is sorted and older than the reader. A thread saved
+                // since then may be missing from its manifest; the next listing has it.
+                if archived.contains(&thread) || saved_ids.binary_search(&thread).is_err() { continue; }
                 let meta=reader.meta(&thread);
                 if meta.is_some_and(|m|m.archived) {continue}
                 if !loaded.contains_key(&thread) { let room = reader.room(&thread)?; loaded.insert(thread.clone(), room); }
@@ -893,5 +895,40 @@ mod tests {
         assert!(matches!(other, Gate::Ask), "naming one bot doesn't aim at another");
         let planted = chat.gate(Gate::Run(ActionMode::Auto), ToolClass::Send, ActionMode::Auto, &argv, "What did Null mean?", true);
         assert!(matches!(planted, Gate::Ask), "a name never outweighs outside words");
+    }
+
+    #[tokio::test]
+    async fn listing_survives_a_second_thread_saved_after_its_one_reread() {
+        use std::{sync::mpsc::channel, time::Duration};
+        let root = std::env::temp_dir().join(format!("apex-listing-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let host = Host::new(crate::HostPaths { data: root.join("data"), downloads: None }, tokio::runtime::Handle::current());
+        std::fs::write(root.join("data/host-id"), "owner").unwrap();
+        let cwd = root.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap().to_string_lossy().into_owned();
+        let assistant: PersonalAssistant = serde_json::from_value(json!({"id":"assistant","name":"Assistant","style":"","hostId":"owner","profile":null,"allowedFolders":[cwd],"paused":false,"revision":1,"createdAt":0,"counters":{"message":0,"event":0,"task":0,"decision":0},"messages":[],"events":[],"tasks":[],"projects":[{"project":{"hostId":"owner","workspaceId":"project","cwd":cwd},"tools":"full"}]})).unwrap();
+        host.store().save_session(&json!({"workspaces":[{"id":"project","path":cwd}],"panes":[{"kind":"chat","id":"c-late","workspaceId":"project","title":"Late"}]})).unwrap();
+        let saved = crate::storage::SavedRoom { cwd: Some(cwd), mounts: vec![], snapshot: apex_core::Room::new(vec![], Default::default()).snapshot() };
+        host.store().save_room("b-saved", &saved).unwrap();
+
+        // Threads are read in name order. "a-saving" is mid-save when the listing
+        // starts and uses the reread; "c-late" is saved while "b-saved" is read.
+        let (paused_tx, paused) = channel();
+        let (go, go_rx) = channel::<()>();
+        host.store().before_next_manifest(move || { paused_tx.send(()).unwrap(); let _ = go_rx.recv(); });
+        let saving = std::thread::spawn({ let (host, saved) = (host.clone(), saved.clone()); move || host.store().save_room("a-saving", &saved) });
+        paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        let late = host.clone();
+        host.store().after_next_room_file(move || {
+            go.send(()).unwrap();
+            let store = late.clone();
+            late.store().after_next_room_file(move || store.store().save_room("c-late", &saved).unwrap());
+        });
+        let listed = |rooms: Vec<Target>| rooms.into_iter().map(|room| room.thread).collect::<Vec<_>>();
+        let first = host.personal_rooms(&assistant).map(listed);
+        saving.join().unwrap().unwrap();
+        assert_eq!(first, Ok(vec!["a-saving".to_owned(), "b-saved".into()]));
+        assert_eq!(host.personal_rooms(&assistant).map(listed), Ok(vec!["a-saving".to_owned(), "b-saved".into(), "c-late".into()]));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
