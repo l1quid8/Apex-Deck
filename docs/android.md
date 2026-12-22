@@ -38,8 +38,8 @@ To drive Gradle yourself:
 
 ```sh
 sh scripts/build-iroh-mobile-android.sh          # both ABIs
-sh scripts/build-iroh-mobile-android.sh --abi x86_64   # emulator only
-./android/gradlew -p android assembleDebug
+sh scripts/build-iroh-mobile-android.sh --check  # verify both ABIs
+sh android/gradlew -p android assembleDebug
 ```
 
 The `.so` files land in `android/app/src/main/jniLibs/<abi>/` and are not
@@ -65,9 +65,11 @@ seconds. Wait for `device` plus `sys.boot_completed=1` before installing.
 - Keystore holds the endpoint key: it seals the key with AES-GCM and the Keystore
   picks the IV, so the IV is read back after encrypting rather than supplied.
 
-## Not done yet
+## Parity and verification
 
-The iOS-only extras (speech, generated cards, bank sign-in, call screen, app
-lock, push prompts) have no Android version. The TypeScript wrappers check
-`Capacitor.isPluginAvailable`, so those features hide themselves instead of
-breaking.
+See the [Android build specification](android-parity.md) for the release
+criteria, platform gaps and test journeys. After npm ci, run
+`node --test tests/android-parity.test.mjs` to check native declarations.
+Plugin presence alone does not establish runtime support. For example,
+push requires Firebase configuration and Android delivery on the host.
+Use [the emulator smoke test](android-smoke.md) for startup only.

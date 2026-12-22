@@ -1,0 +1,41 @@
+{
+  "ApexRemote": { "ios": "ApexRemotePlugin.swift", "methods": ["identity", "setMode", "connect", "send", "close", "pair", "pairCancel", "shutdown"] },
+  "ApexScanner": { "ios": "ApexScannerPlugin.swift", "methods": ["scan"] },
+  "ApexSsh": { "ios": "ApexSshPlugin.swift", "methods": ["connect", "exec", "open", "write", "closeStream", "disconnect", "saveSignIn", "readSignIn", "forgetSignIn"] },
+  "ApexAppInfo": {
+    "ios": "SceneDelegate.swift", "methods": ["getInfo"],
+    "exception": { "owner": "Identity and SSH", "target": "07", "reason": "No native package identity bridge", "fallback": "Refuse unverified SSH bootstrap" }
+  },
+  "ApexLock": {
+    "ios": "AppLock.swift", "methods": ["status", "setEnabled", "unlock"],
+    "exception": { "owner": "Identity and SSH", "target": "09", "reason": "No native privacy cover", "fallback": "Hide the lock switch" }
+  },
+  "ApexAppearance": {
+    "ios": "SceneDelegate.swift", "methods": ["getTransparency"],
+    "exception": { "owner": "Pairing and navigation", "target": "19", "reason": "No equivalent transparency bridge", "fallback": "Use shared phone theme" }
+  },
+  "ApexDevTrust": {
+    "ios": "SceneDelegate.swift", "methods": [],
+    "exception": { "owner": "Build and regression checks", "target": "20", "reason": "iOS Debug HMR only", "fallback": "Keep production system trust" }
+  },
+  "ApexMediaEmbeds": {
+    "ios": "SceneDelegate.swift", "methods": [],
+    "exception": { "owner": "Pairing and navigation", "target": "19", "reason": "WKWebView-specific navigation handling", "fallback": "Audit WebView restrictions before enabling embeds" }
+  },
+  "ApexBankSignIn": {
+    "ios": "BankSignInPlugin.swift", "methods": ["open"],
+    "exception": { "owner": "Integrator", "target": "16", "reason": "No native browser return handler", "fallback": "Keep browser handoff" }
+  },
+  "ApexGeneratedCards": {
+    "ios": "GeneratedCardsPlugin.swift", "methods": ["capability", "mount", "layout", "dispose"],
+    "exception": { "owner": "Integrator", "target": "17", "reason": "No isolated Android renderer", "fallback": "Keep generated content out of the main WebView" }
+  },
+  "CallScreen": {
+    "ios": "CallScreenPlugin.swift", "methods": ["keepAwake"],
+    "exception": { "owner": "Push and voice availability", "target": "13", "reason": "No window wake control", "fallback": "Use normal device sleep policy" }
+  },
+  "SpeechRecognition": {
+    "ios": "SpeechPlugin.swift", "methods": ["available", "requestPermissions", "start", "stop"],
+    "exception": { "owner": "Push and voice availability", "target": "14", "reason": "No Android recognizer bridge", "fallback": "Keep text input available" }
+  }
+}
