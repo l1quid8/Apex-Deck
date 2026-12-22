@@ -15,7 +15,7 @@ use apex_core::AgentTool;
 /// Tries after the first refusal. The waits double, so the last comes about
 /// half an hour later; by then a new turn or a look at the chat reads anyway.
 const MAX_RETRIES: u32 = 5;
-const FIRST_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(60);
 /// Past the provider's own wait, so the read isn't turned away by the cache.
 const MARGIN: Duration = Duration::from_secs(1);
 

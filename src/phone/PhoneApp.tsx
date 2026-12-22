@@ -5262,7 +5262,7 @@ function ThreadView(props: {
   workingPhrases?: readonly string[];
   /** The bot bar is folded into the title bar; the phone remembers this for every thread. */
   /** What the heading over a reply names, and a model in words: the one a reply recorded, or with none given the agent's current one. */
-  replyNames: ReplyNames; modelName(id: string, model?: string | null): string | null;
+  replyNames?: ReplyNames; modelName?(id: string, model?: string | null): string | null;
   crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator | null; onCrew(shut: boolean): void;
   botOpen: string | null; onBot(id: string, pull: BotPull | null): void;
   /** Open the Bots sheet: add a bot to this thread, or take one out. */
@@ -5667,7 +5667,7 @@ function ThreadView(props: {
   const asking = (id: string) => props.approvals.some((card) => card.id === id);
   const by = (id: string, live = false, model?: string | null) => {
     const who = person(id);
-    const { title, subtitle } = replyHeading(props.replyNames, who.display_name, props.replyNames === "name" ? null : props.modelName(id, model));
+    const { title, subtitle } = replyHeading(props.replyNames ?? DEFAULT_REPLY_NAMES, who.display_name, props.modelName?.(id, model) ?? null);
     return <div className="ph-by" style={{ "--agent-color": who.look.color } as CSSProperties}><Avatar seed={who.look.seed} color={who.look.color} size="sm" working={live && !asking(id)} /><span>{title}{subtitle && <small>{subtitle}</small>}</span></div>;
   };
   // The line /compact leaves, as on the desktop: tap it to read what the models now see instead.

@@ -1797,9 +1797,12 @@ impl Host {
                 // it never keeps an update or a closing app waiting.
                 let host = host.upgrade()?;
                 host.handle(&room).ok()?;
-                let _maintenance = host.maintenance.enter().ok()?;
-                let plan =
-                    apex_adapters::plan_usage_after_turn(tool, model.as_deref(), &context).await;
+                // An update may only be asking; if it is called off, the plan is still due.
+                let Ok(_maintenance) = host.maintenance.enter() else {
+                    return Some(crate::plan_refresh::FIRST_WAIT);
+                };
+                // The ordinary freshness: an answer someone else got meanwhile will do.
+                let plan = apex_adapters::plan_usage(tool, model.as_deref(), &context).await;
                 if let Some(plan) = plan {
                     host.room_event(&room, RoomEvent::plan_for(&plan, model.clone()));
                 }
