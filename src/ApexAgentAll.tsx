@@ -72,7 +72,7 @@ export type ApexAgentTaskContext = { id: string; project: string; label: string;
 const DAY = 24 * 60 * 60 * 1000;
 const MAX_PHONE_WORK_EVENTS = 8;
 /** The personal assistant's lane in the conversation. No workspace uses this id. */
-const PERSONAL_STATUS: Record<string, string> = { needsYou: 'Needs you', queued: 'Approved', running: 'Running', waiting: 'Waiting', blocked: 'Blocked', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
+const PERSONAL_STATUS: Record<string, string> = { needsYou: 'Waiting for you', queued: 'Approved', running: 'Running', waiting: 'Waiting', blocked: 'Blocked', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
 const everyText = (ms: number) => `every ${Math.round(ms / 60000)} min`;
 const whenText = (ts: number) => new Date(ts).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -691,7 +691,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   ].filter(Boolean).join(' · ');
   const personalWaiting = (assistant?.tasks ?? []).filter((task) => task.deletedAt==null&&task.status === 'needsYou' && task.decision?.status === 'open').length;
   const proposedSchedules = (assistant?.schedules ?? []).filter((schedule) => schedule.status === 'proposed' && schedule.decision?.status === 'open');
-  const personalStatus = !personal || filterWorkspaceId ? '' : personal.offline ? `${personal.name} on ${personal.hostName} · Offline` : assistant ? `${personal.name} on ${personal.hostName}${assistant.paused ? ' · Paused' : ''}${personalWaiting ? ` · ${personalWaiting} need${personalWaiting === 1 ? 's' : ''} you` : ''}` : '';
+  const personalStatus = !personal || filterWorkspaceId ? '' : personal.offline ? `${personal.name} on ${personal.hostName} · Offline` : assistant ? `${personal.name} on ${personal.hostName}${assistant.paused ? ' · Paused' : ''}${personalWaiting ? ` · ${personalWaiting} waiting for you` : ''}` : '';
   const headline = [monitors.length || !personalStatus ? status : '', personalStatus].filter(Boolean).join(' · ');
   const unseenNotices = filterWorkspaceId ? 0 : (assistant?.notices ?? []).filter((notice) => notice.deliveredAt && !notice.seenAt && notice.deliveredAt > noticesSeenThrough).length;
   // Which machine a task runs on: the assistant's own, or another machine it knows by name.
@@ -727,7 +727,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   });
   const taskLinkText = (task: PersonalTask) => {
     const asking = task.status === 'needsYou' && task.decision?.status === 'open';
-    return asking ? `Task · Needs you · ${task.goal} ›` : task.status === 'done' ? `Result ready · ${task.goal} ›` : `Task · ${PERSONAL_STATUS[task.status] ?? task.status} · ${task.goal} ›`;
+    return asking ? `Task · Waiting for you · ${task.goal} ›` : task.status === 'done' ? `Result ready · ${task.goal} ›` : `Task · ${PERSONAL_STATUS[task.status] ?? task.status} · ${task.goal} ›`;
   };
   // Detail page lines: every line of the task, whatever the conversation has cleared.
   const linesOf = (task: PersonalTask) => (assistant?.messages ?? []).filter((line) => line.taskId === task.id).sort((a, b) => a.at - b.at);
@@ -823,7 +823,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     const current = placeFilter && places.includes(placeFilter) ? placeFilter : null;
     // The place filter only changes what is listed; where a message goes is decided by the composer.
     const shown = current ? allRows.filter((row) => row.place === current) : allRows;
-    const groups: [TaskGroup, string][] = [['needsYou', 'Needs you'], ['active', 'Active'], ['finished', 'Finished']];
+    const groups: [TaskGroup, string][] = [['needsYou', 'Waiting for you'], ['active', 'Active'], ['finished', 'Finished']];
     return <div className="apex-agent-tasks-home">
       <div className="apex-agent-place-filter" role="group" aria-label="Show tasks for">
         <span className="apex-agent-muted">View</span>
@@ -874,7 +874,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       <div className="apex-agent-buttons"><button disabled={busy || offlineWorkspaceIds.includes(monitor.workspaceId)} onClick={() => void run(() => onMutate(monitor.workspaceId, 'monitor_check_now', {}))}>Retry</button></div>
     </article>)}
     {projectNeeds.map((row) => <article className="assistant-chat-message assistant apex-agent-needs-you apex-agent-project-task-notice" key={`project-task:${row.key}`}>
-      <small>Needs you · {(names[row.workspaceId] ?? row.place) || 'Project'}{row.worker ? ` · ${row.worker}` : ''}</small><p>{row.title}</p>
+      <small>Waiting for you · {(names[row.workspaceId] ?? row.place) || 'Project'}{row.worker ? ` · ${row.worker}` : ''}</small><p>{row.title}</p>
       <button type="button" className="apex-agent-task-link" data-status="needsYou" onClick={() => openTask(row.key)}>Review in Tasks ›</button>
     </article>)}
     {!filterWorkspaceId && assistant && personal && (assistant.tasks ?? []).filter((task) => task.status === 'needsYou' && task.decision?.status === 'open').map((task) => taskCard(task, linesOf(task)))}
@@ -1001,9 +1001,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {view === 'chat' ? <details ref={dotMenu} className="apex-agent-more alfred-dot-menu" onClick={(event) => {
         if ((event.target as HTMLElement).closest('button:not(:disabled)')) event.currentTarget.open = false;
       }}>
-        <summary aria-label={phoneTaskCount > 0 ? `${conversationName} menu, ${phoneTaskCount} ${phoneTaskCount === 1 ? 'task needs' : 'tasks need'} you` : `${conversationName} menu`}><CompactMenu size={20}/>{phoneTaskCount > 0 && <i className="alfred-dot-menu-dot" aria-hidden="true"/>}</summary>
+        <summary aria-label={phoneTaskCount > 0 ? `${conversationName} menu, ${phoneTaskCount} ${phoneTaskCount === 1 ? 'task' : 'tasks'} waiting for you` : `${conversationName} menu`}><CompactMenu size={20}/>{phoneTaskCount > 0 && <i className="alfred-dot-menu-dot" aria-hidden="true"/>}</summary>
         <div role="menu">
-          <button type="button" role="menuitem" onClick={() => phoneTasks ? phoneTasks.onOpen() : switchView('tasks')}><Plan size={20}/><span>Tasks</span>{phoneTaskCount > 0 && <small className="alfred-dot-menu-count is-attention">{phoneTaskCount} {phoneTaskCount === 1 ? 'needs' : 'need'} you</small>}</button>
+          <button type="button" role="menuitem" onClick={() => phoneTasks ? phoneTasks.onOpen() : switchView('tasks')}><Plan size={20}/><span>Tasks</span>{phoneTaskCount > 0 && <small className="alfred-dot-menu-count is-attention">{phoneTaskCount} waiting for you</small>}</button>
           <button type="button" role="menuitem" onClick={() => switchView('notifications')}><Bell size={20}/><span>Notifications</span>{notificationCount > 0 && <small className="alfred-dot-menu-count">{notificationCount}</small>}</button>
           {assistant && <>
             <hr/>

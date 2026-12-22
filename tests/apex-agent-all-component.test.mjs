@@ -496,13 +496,13 @@ test('an open approval is one link in the conversation; its detail shows the exa
   const h = harness({ workspaces: projects, monitors: [], personal: lane });
   const chat = h.render();
   assert.equal(find(chat, node => node.type === 'button' && textOf(node) === 'Allow once'), null, 'no approval buttons in the conversation');
-  assert.match(textOf(chat), /Task · Needs you · Report free disk space ›/);
+  assert.match(textOf(chat), /Task · Waiting for you · Report free disk space ›/);
   const tree = openFirstTaskLink(h);
   const text = textOf(tree);
   assert.match(text, /df -h \//);
   assert.match(text, /\/root\/apex-assistant-slice/);
   assert.match(text, /apex-terminal/);
-  assert.match(text, /Needs you/);
+  assert.match(text, /Waiting for you/);
   find(tree, node => node.type === 'button' && textOf(node) === 'Allow once').props.onClick();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, [['decide', 'pd-1', 'sha256:abc', true]]);
@@ -660,7 +660,7 @@ test('a personal task renders as one short link in chat; clicking it switches to
   assert.match(textOf(find(tasks, node => node.type === 'article')), /Report free disk space/);
 });
 
-test('Tasks groups rows into Needs you, Active and Finished; the hidden composer keeps its draft', () => {
+test('Tasks groups rows into Waiting for you, Active and Finished; the hidden composer keeps its draft', () => {
   const messages = [pm('pm-1', 'human', 'chat', 1, 'Disk?')];
   const tasks = [personalTask('needsYou'), { ...personalTask('running', 'approved'), id: 'pt-2', goal: 'Watch the queue' }, { ...personalTask('done', 'approved'), id: 'pt-3', goal: 'Check uptime' }];
   const h = harness({ workspaces: projects, monitors: [], personal: personalLane(tasks, messages).lane });
@@ -671,7 +671,7 @@ test('Tasks groups rows into Needs you, Active and Finished; the hidden composer
   find(tree, node => node.type === 'button' && node.props['aria-selected'] === false && /Tasks/.test(textOf(node))).props.onClick();
   tree = h.render();
   const headings = collectAll(tree, node => node.type === 'h2').map(textOf);
-  assert.deepEqual(headings, ['Needs you', 'Active', 'Finished']);
+  assert.deepEqual(headings, ['Waiting for you', 'Active', 'Finished']);
   assert.equal(find(tree, node => node.type === 'form')?.props.hidden, true, 'no composer shown in Tasks');
   assert.equal(find(tree, node => node.type === 'textarea').props.value, 'Keep this draft', 'the hidden composer retains its draft');
   assert.match(textOf(tree), /Tasks · 1/);
@@ -714,7 +714,7 @@ test('a project task component reports rows by store; the same id on two hosts g
 
 test('project approvals appear in Notifications and open their exact row in Tasks', () => {
   const h = harness({ workspaces: projects, monitors: [monitor('mobile')] });
-  const row = { key: 'project:mac:mobile:approval', source: 'project', hostId: 'mac', workspaceId: 'mobile', id: 'approval', title: 'Review database migration', place: 'apex-deck', worker: 'Null', status: 'needsYou', statusLabel: 'Needs you', group: 'needsYou', result: '', updatedAt: 5 };
+  const row = { key: 'project:mac:mobile:approval', source: 'project', hostId: 'mac', workspaceId: 'mobile', id: 'approval', title: 'Review database migration', place: 'apex-deck', worker: 'Null', status: 'needsYou', statusLabel: 'Waiting for you', group: 'needsYou', result: '', updatedAt: 5 };
   const provider = find(h.render(), node => node.type === TaskViewContext.Provider);
   provider.props.value.report('project:mac:mobile', [row]);
   let tree = h.render();

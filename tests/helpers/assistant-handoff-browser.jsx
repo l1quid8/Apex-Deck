@@ -260,7 +260,7 @@ window.runHandoffChecks = async () => {
   check('needs ok has no stop', !stop());
 
   await use('needs_you');
-  check('needs you', text('.assistant-handoff-pill') === 'Hyke · needs you ▾', text('.assistant-handoff-pill'));
+  check('needs you', text('.assistant-handoff-pill') === 'Hyke · waiting for you ▾', text('.assistant-handoff-pill'));
   check('needs you can stop', !!stop());
 
   await use('failed');

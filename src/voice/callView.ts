@@ -28,7 +28,7 @@ export function callLine(state: VoiceState, name: string): CallLine {
       ? line("Reconnecting…", "Reconnecting to the voice helper…", "flat", "warn")
       : line("Starting…", "Starting the call…", "flat");
   if (state.status === "needs-attention") {
-    const text = state.error ?? "Needs you in the thread";
+    const text = state.error ?? "Waiting for you in the thread";
     return line(text, text, "flat", "warn");
   }
   if (state.muted)

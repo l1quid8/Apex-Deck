@@ -138,7 +138,7 @@ async function scenario(url) {
     });
     assert.ok(moreLayout.searchBottom <= moreLayout.gridTop, 'More search bar renders above the tiles');
     assert.ok(Math.abs(moreLayout.searchLeft - moreLayout.gridLeft) <= 1 && Math.abs(moreLayout.searchRight - moreLayout.gridRight) <= 1, 'More search bar aligns horizontally with the tile grid');
-    assert.match(await run(() => document.body.innerText), /2 need you/);
+    assert.match(await run(() => document.body.innerText), /2 waiting for you/);
     await wait(() => document.querySelector('.ph-more-cyan').innerText.includes('2 open terminals'));
     await run(() => document.querySelector('.ph-more-cyan').click());
     assert.deepEqual(await run(() => window.moreOpens), ['code']);

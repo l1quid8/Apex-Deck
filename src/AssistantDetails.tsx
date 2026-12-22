@@ -25,7 +25,7 @@ const WORKING = new Set(['queued', 'running', 'applying']);
 /** One short line for a task row. */
 export function activityLine(status: string): string {
   if (status === 'ready_for_review') return 'Ready to review';
-  if (status === 'needs_you' || status === 'needs_clarification' || status === 'proposed') return 'Waiting on you';
+  if (status === 'needs_you' || status === 'needs_clarification' || status === 'proposed') return 'Waiting for you';
   if (status === 'done') return 'Done';
   if (status === 'failed') return 'Failed';
   if (status === 'cancelled') return 'Cancelled';
@@ -86,7 +86,9 @@ export function statusWord(state: string): string {
   if (state === 'offline') return 'Offline';
   if (state === 'paused') return 'Paused';
   if (state === 'working') return 'Working';
-  if (state === 'needs_you' || state === 'failed') return 'Needs you';
+  if (state === 'needs_you') return 'Waiting for you';
+  // Nothing is waiting on an answer here: the work stopped.
+  if (state === 'failed') return 'Needs you';
   return 'Active now';
 }
 
@@ -262,7 +264,7 @@ export function AssistantDetails({ lane, backend, profiles = [], tasks = [], out
             {needs.length > 0 ? (
               <section className="assistant-details-fold">
                 <button type="button" className="assistant-details-fold-head" aria-expanded={!folded.needs} aria-controls="assistant-needs" onClick={() => toggle('needs')}>
-                  <span className="assistant-details-fold-name">Needs you</span>
+                  <span className="assistant-details-fold-name">Waiting for you</span>
                   <span className="assistant-details-fold-count">{needs.length}</span>
                   <span className="assistant-details-fold-arrow" aria-hidden="true">{folded.needs ? '▸' : '▾'}</span>
                 </button>

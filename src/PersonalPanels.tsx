@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowLeft } from './phone/icons';
-import type { AssistantTask } from './assistantTaskModel.ts';
+import { taskStatusLabel, type AssistantTask } from './assistantTaskModel.ts';
 import type { ProjectRef } from './assistantIdentity.ts';
 import { AssistantPermissions } from './AssistantPermissions.tsx';
 import { PersonalBrowser } from './PersonalBrowser.tsx';
@@ -267,14 +267,14 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
   const activityView = (rec: PersonalAssistantRecord) => {
     const tasks = [...(rec.tasks ?? [])].sort((x, y) => y.updatedAt - x.updatedAt);
     const groups: [string, PersonalTask[]][] = [
-      ['Needs you', tasks.filter((task) => task.status === 'needsYou')],
+      ['Waiting for you', tasks.filter((task) => task.status === 'needsYou')],
       ['In progress', tasks.filter((task) => ACTIVE.includes(task.status))],
       ['Finished', tasks.filter((task) => SETTLED.includes(task.status)).slice(0, 20)],
     ];
     const projectTasks = delegatedTasks.filter(task => task.lineage?.assistant.hostId === rec.hostId && task.lineage.assistant.assistantId === rec.id);
     const delegatedRow = (task: AssistantTask) => {
       const project = task.lineage!.project;
-      const status = task.desiredState === 'paused' ? 'Paused' : task.status.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase());
+      const status = task.desiredState === 'paused' ? 'Paused' : taskStatusLabel(task.status);
       // Native request history can contain kind/text without a timestamp.
       // Keep that evidence visible without inventing a time or calling ISO on
       // an invalid Date, which would unmount the entire renderer.

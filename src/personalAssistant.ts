@@ -232,7 +232,7 @@ export type BrowserInput = { kind: "click"; x: number; y: number } | { kind: "ty
 export type RemoteOp = { taskId: string; opId: string; operation: { tool: string; host: string; cwd: string; argv: string[] } };
 
 export const TASK_STATUS: Record<PersonalTask["status"], string> = {
-  needsYou: "Needs you", queued: "Approved", running: "Running", waiting: "Waiting", blocked: "Blocked", done: "Done", failed: "Failed", cancelled: "Cancelled",
+  needsYou: "Waiting for you", queued: "Approved", running: "Running", waiting: "Waiting", blocked: "Blocked", done: "Done", failed: "Failed", cancelled: "Cancelled",
 };
 export const CLASS_LABEL: Record<ToolClass, string> = { read: "Reading", write: "Changing things", send: "Sending to others", spend: "Spending money" };
 export const MODE_LABEL: Record<ActionMode, string> = { auto: "Do it without asking", onRequest: "Only when I say so", ask: "Ask first", handOff: "Hand it to me" };

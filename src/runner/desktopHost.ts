@@ -59,7 +59,7 @@ export function runnerHeaderPill(
   if (view.hardLimit) {
     label = `${name} · Limit hit`;
   } else if (view.waiting || attention) {
-    label = `${name} · Needs you`;
+    label = `${name} · Waiting for you`;
   } else if (view.paused) {
     label = `${name} · Paused`;
   } else if (view.kind === 'loop') {
@@ -93,13 +93,13 @@ export function runnerPanelMeta(
   }
 
   const subject = view.kind === 'loop' ? 'This loop' : 'This goal';
-  let details = `${subject} needs you`;
+  let details = `${subject} is waiting for you`;
   if (view.hardLimit) {
     details = `${subject} hit a limit: ${view.activityLine}`;
   } else if (view.isCheckIn) {
     details = `${subject} is paused for a check-in`;
   } else if (view.waiting) {
-    details = `${subject} is waiting for your answer`;
+    details = `${subject} is waiting for you`;
   }
 
   return { tabLabel, attention: true, details };

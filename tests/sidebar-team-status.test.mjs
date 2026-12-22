@@ -23,8 +23,8 @@ test('ready row has no subtitle', () => {
 });
 
 test('needs-you row shows words and count', () => {
-  const sub = find(row(status('needs_you', 'Needs you · 1')), n => n.props.className === 'assistant-team-subtitle');
-  assert.equal(text(sub), 'Needs you · 1');
+  const sub = find(row(status('needs_you', 'Waiting for you · 1')), n => n.props.className === 'assistant-team-subtitle');
+  assert.equal(text(sub), 'Waiting for you · 1');
   assert.equal(sub.props['data-state'], 'needs_you');
 });
 

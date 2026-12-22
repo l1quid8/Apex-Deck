@@ -67,7 +67,7 @@ test('real task manager is touch safe and preserves exact deletion scope at narr
  try{await win.loadURL(${JSON.stringify(url)});await until('!!window.fixture && !!document.querySelector(".workspace-tasks")','fixture');
  for(const [width,phone] of [[332,false],[390,true]]){
  win.setContentSize(width,850);await run('fixture.reset('+phone+')');await until('!!document.querySelector("[aria-label=\\\\"Delete Finished alpha\\\\"]")','reset');await frame();
- for(const name of ['Needs you','In progress','Scheduled','Done'])assert.ok(await run('document.body.innerText.includes('+JSON.stringify(name)+')'));
+ for(const name of ['Waiting for you','In progress','Scheduled','Done'])assert.ok(await run('document.body.innerText.includes('+JSON.stringify(name)+')'));
  await overflow();assert.equal(await run('document.querySelector("[aria-label=\\\\"Delete Active task\\\\"]").disabled'),true);
  assert.equal(await run('document.querySelector(".workspace-tasks-group:last-of-type h3 button").getAttribute("aria-expanded")'),'false');
  await click('▸ Done 3');await run('document.querySelector("[aria-label=\\\\"Delete Finished alpha\\\\"]").click()');await dialog();await run('document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))');await frame();assert.equal(await run('!!document.querySelector("[role=alertdialog]")'),false);

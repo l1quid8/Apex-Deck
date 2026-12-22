@@ -102,8 +102,8 @@ test('desktop: a loop is offered, started only by Start, and controlled from the
     await type('keep working until the tests pass');
     assert.equal(await run('document.querySelector(".runner-start")'),null);
     await run('window.setRun("run-0",{phase:"waiting"})');
-    await until(pill+'.textContent==="Loop · Needs you"');
-    await until('!!document.querySelector("[role=tab][aria-label=\\"This loop is waiting for your answer\\"]")','the tab flags the wait');
+    await until(pill+'.textContent==="Loop · Waiting for you"');
+    await until('!!document.querySelector("[role=tab][aria-label=\\"This loop is waiting for you\\"]")','the tab flags the wait');
 
     // Another thread in front shows its own state, not this loop.
     await run('document.querySelector("[data-pane-id=run-1] .pane-head").dispatchEvent(new MouseEvent("mousedown",{bubbles:true,button:0}))');

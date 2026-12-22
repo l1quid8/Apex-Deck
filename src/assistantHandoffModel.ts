@@ -137,7 +137,7 @@ export function deriveHandoffPill(task: AssistantTask, progress?: TaskConversati
   // running -> "Hyke · step 20/40"
   // team -> "Muck + Null · 20/40" and "Muck + Null · Muck leads" preview
   // no_total -> "Hyke · working · ran tools/step.sh 21"
-  // status overrides: "needs your OK", "Hyke · needs you", "Hyke · couldn't start", "Hyke · queued", "Hyke · stopping"
+  // status overrides: "needs your OK", "Hyke · waiting for you", "Hyke · couldn't start", "Hyke · queued", "Hyke · stopping"
   let label = '';
   if (state === 'offline') {
     label = `${firstWorker} · disconnected`;
@@ -146,7 +146,7 @@ export function deriveHandoffPill(task: AssistantTask, progress?: TaskConversati
   } else if (state === 'waiting_to_start') {
     label = `${firstWorker} · queued`;
   } else if (state === 'needs_you') {
-    label = `${firstWorker} · needs you`;
+    label = `${firstWorker} · waiting for you`;
   } else if (state === 'stopping') {
     label = `${firstWorker} · stopping`;
   } else if (state === 'stopped') {

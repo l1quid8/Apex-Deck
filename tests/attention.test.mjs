@@ -116,7 +116,7 @@ test("signals are summarised by count and most urgent kind", () => {
   assert.deepEqual(summarize([{ kind: "done", note: "", at }, { kind: "failed", note: "", at }]), { count: 2, worst: "failed" });
   assert.deepEqual(summarize([{ kind: "failed", note: "", at }, { kind: "needs_input", note: "", at }, { kind: "done", note: "", at }]), { count: 3, worst: "needs_input" });
   assert.ok(urgency("needs_input") < urgency("failed") && urgency("failed") < urgency("done"));
-  assert.deepEqual(["needs_input", "failed", "done"].map(label), ["Needs you", "Failed", "Ready"]);
+  assert.deepEqual(["needs_input", "failed", "done"].map(label), ["Waiting for you", "Failed", "Ready"]);
 });
 
 test("times are given roughly", () => {

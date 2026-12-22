@@ -51,7 +51,7 @@
 .scheduled-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .scheduled-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted, #888); }
 .scheduled-dot.running { background: var(--accent); }
-.scheduled-dot.needs-you { background: var(--warn, #e0a030); }
+.scheduled-dot.waiting-for-you { background: var(--warn, #e0a030); }
 .scheduled-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scheduled-cadence, .scheduled-status { flex: none; color: var(--muted); font-size: 10px; }
 .scheduled-status { opacity: .85; }

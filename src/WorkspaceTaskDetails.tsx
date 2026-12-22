@@ -10,7 +10,7 @@ import { ApexAgentTasks } from './lazyViews';
 import { TaskViewContext, projectTaskKey } from './apexAgentTaskView.ts';
 import { requestId, type PersonalApprovalOptions, type PersonalAssistantRecord } from './personalAssistant.ts';
 import { PersonalWorkspaceTaskDetail } from './PersonalWorkspaceTaskDetail';
-import { workspaceTaskHostMatches, guardWorkspaceTaskBackend, type WorkspaceTaskRow } from './workspaceTasks.ts';
+import { workspaceTaskHostMatches, guardWorkspaceTaskBackend, workspaceTaskStatusWords, type WorkspaceTaskRow } from './workspaceTasks.ts';
 
 /** Both docked and popped-out details resolve the row's saved route and owner. */
 type RevisionCommand = "personal_task_lifecycle" | "personal_todo";
@@ -42,7 +42,7 @@ export function WorkspaceTaskDetails({ row, backend, profiles, panes = [], onOpe
     void load(); const timer = setInterval(() => void load(), 2500);
     return () => { active = false; clearInterval(timer); };
   }, [row.key, row.offline, backend]);
-  if (row.offline || !backend || !workspaceTaskHostMatches(row, backend.host?.connection.get().status)) return <><h3>{row.title}</h3><p>{row.status.replaceAll('_', ' ')}</p><p role="status">Reconnect the owning machine to inspect current task details and actions.</p></>;
+  if (row.offline || !backend || !workspaceTaskHostMatches(row, backend.host?.connection.get().status)) return <><h3>{row.title}</h3><p>{workspaceTaskStatusWords(row)}</p><p role="status">Reconnect the owning machine to inspect current task details and actions.</p></>;
   if (row.source === 'project' && row.owner && !row.assistant) return <TaskViewContext.Provider value={{ display: 'tasks', selectedKey: projectTaskKey(row.owner.hostId, row.owner.workspaceId, row.taskId), openTask: () => {}, report: () => {} }}>
     <ApexAgentTasks backend={ownerBackend!} owner={row.owner} profiles={profiles} panes={panes} projectName={row.projectName} onOpenThread={onOpenThread} />
   </TaskViewContext.Provider>;

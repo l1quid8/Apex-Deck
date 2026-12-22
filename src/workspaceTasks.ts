@@ -87,7 +87,9 @@ export function collectWorkspaceTasks(personalSnapshots: readonly PersonalTaskSo
     for (const task of assistantTasksForOwner(source.snapshot, source.owner)) {
 
       const assistant = lineage(task, source.project);
-      const status = taskDisplayStatus(task).toLowerCase().replaceAll(' ', '_');
+      // A key, not the words on screen: grouping and actions read it. Only pausing and paused come from the label.
+      const shown = taskDisplayStatus(task);
+      const status = shown === 'Pausing' || shown === 'Paused' ? shown.toLowerCase() : task.status;
       const key = workspaceTaskKey('project', { ...task.owner, ...source.project }, task.id);
       rows.set(key, { key, source: 'project', assistant, project: source.project, taskId: task.id, title: task.originalRequest || task.brief, searchText: [task.result, ...task.evidence ?? []].filter(Boolean).join(' '), machineName: source.hostName ?? (source.owner.hostId === 'local' ? LOCAL_HOST_NAME : 'Remote machine'),
         status, updatedAt: task.updatedAtMs, observedAt: source.observedAt, offline: source.offline, group: task.resultData?.dismissedAtMs != null || task.resultData?.deletedAtMs != null || task.resultData?.archivedAtMs != null ? 'done' : group(status),
@@ -117,12 +119,16 @@ export function collectWorkspaceTasks(personalSnapshots: readonly PersonalTaskSo
   }
   return [...rows.values()].sort((a, b) => b.updatedAt - a.updatedAt || a.key.localeCompare(b.key));
 }
+/** The status as a task row shows it, in lower case. */
+export function workspaceTaskStatusWords(row: Pick<WorkspaceTaskRow, 'status'>): string {
+  return row.status === 'needs_you' || row.status === 'needsYou' ? 'waiting for you' : row.status.replaceAll('_', ' ');
+}
 export function filterWorkspaceTasks(rows: readonly WorkspaceTaskRow[], filters: WorkspaceTaskFilters): WorkspaceTaskRow[] {
   const query = filters.query?.trim().toLocaleLowerCase() ?? '';
   return rows.filter(row => (!filters.group || filters.group === 'all' || row.group === filters.group)
     && (!filters.assistant || (filters.assistant === 'unassigned' ? row.assistant === null : row.assistant !== null && assistantIdentityKey(row.assistant) === assistantIdentityKey(filters.assistant)))
     && (!filters.project || row.project !== null && projectIdentityKey(row.project) === projectIdentityKey(filters.project))
-    && (!query || [row.title, row.assistantName, row.projectName, row.status, row.searchText ?? ''].some(value => value.toLocaleLowerCase().includes(query))));
+    && (!query || [row.title, row.assistantName, row.projectName, workspaceTaskStatusWords(row), row.searchText ?? ''].some(value => value.toLocaleLowerCase().includes(query))));
 }
 export function workspaceTaskRoute(row: WorkspaceTaskRow): WorkspaceTaskRoute {
   if (row.source === 'project' && row.owner && row.revision !== null) return { source: 'project', owner: row.owner, taskId: row.taskId, revision: row.revision };

@@ -89,7 +89,7 @@ pub(super) fn append_result(task: &mut AssistantTask, run: &str) {
         TaskStatus::ReadyForReview=>"Result ready for your review",
         TaskStatus::Cancelled=>"Stopped; saved work is kept for review",
         TaskStatus::Failed=>"Couldn't finish the job",
-        TaskStatus::NeedsYou=>"Waiting for your help",
+        TaskStatus::NeedsYou=>"Waiting for you",
         _=>"Run interrupted",
     };
     task.conversation_events.push(TaskConversationEvent {id,task_id:task.id.clone(),run_id:run.into(),worker_id:task.workers.first().cloned().unwrap_or_default(),at_ms:attempt.finished_at_ms.unwrap_or(0),kind:"result".into(),text:text.into()});

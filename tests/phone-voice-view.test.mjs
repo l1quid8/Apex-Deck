@@ -18,7 +18,7 @@ test("status words follow every call state", () => {
     hearing: "Hearing you",
     waiting: "Null is thinking",
     speaking: "Null is speaking",
-    "needs-attention": "Null needs you in the thread",
+    "needs-attention": "Null is waiting for you in the thread",
     error: "The call ended",
   }))
     assert.equal(view(s).status, word);
@@ -64,7 +64,7 @@ test("mic and bar name agent", () => {
   assert.equal(view("listening").mic.label, "Call controls");
   assert.equal(
     view("waiting", { attention: true }).bar,
-    "On call with Null · needs you",
+    "On call with Null · waiting for you",
   );
 });
 test("a Mac's voice is set up in the Mac app, never from the phone", () => {

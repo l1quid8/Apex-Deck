@@ -190,7 +190,7 @@ test('task attention filters orphaned monitor owners and flags needs-you, failur
   });
   assert.equal(assistantTaskAttentionSignal([task('old', 'needs_you', 'old-monitor')], owner), null);
   assert.deepEqual(assistantTaskAttentionSignal([task('ask', 'needs_you')], owner), {
-    kind: 'needs_input', note: '1 assistant task need you', at: 20, blocking: true,
+    kind: 'needs_input', note: '1 assistant task waiting for you', at: 20, blocking: true,
   });
   assert.equal(assistantTaskAttentionSignal([task('bad', 'failed')], owner).kind, 'failed');
   assert.equal(assistantTaskAttentionSignal([task('review', 'ready_for_review')], owner).kind, 'done');
