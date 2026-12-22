@@ -4417,7 +4417,7 @@ async fn explicit_human_grounded_memory_saves_after_historical_reports_while_blo
         proposed_schedule: None,
         delegated_request_ids: vec![],
         handoff_failed: false,
-        read_outside: false, needs_ok: false, dropped_notice: String::new(),
+        read_outside: false, needs_ok: false, waiting_reply: String::new(), dropped_notice: String::new(),
         delegations: vec![],
         screen: false,
         outside: true,
@@ -5742,6 +5742,7 @@ async fn a_command_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
         assert_eq!(f.task().decision.unwrap().status, DecisionStatus::Open);
         assert_eq!(fake.runs(), 0);
         assert!(f.get().messages.iter().any(|m| m.kind == "approval"));
+        assert_eq!(last_chat(&f), "This needs your OK first.\n\nMy original reply:\nRunning it now.", "restarted={restarted}");
     }
     assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 2, "recovery makes no model call");
     let decision = f.task().decision.unwrap();
@@ -5762,6 +5763,7 @@ async fn a_schedule_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
         if restarted { back_to_saved_reply(&mut f, &sent.event_id); f.drain(&fake.tools()).await; }
         let schedule = f.get().schedules.pop().unwrap();
         assert_eq!((schedule.status, schedule.next_at), (ScheduleStatus::Proposed, None), "restarted={restarted}");
+        assert_eq!(last_chat(&f), "This needs your OK first.\n\nMy original reply:\nScheduled.", "restarted={restarted}");
     }
     let decision = f.get().schedules[0].decision.clone().unwrap();
     f.host.personal_decide(&f.id, "ok-schedule", &decision.id, &decision.params_hash, true).unwrap();
@@ -5788,7 +5790,7 @@ async fn a_schedule_after_a_change_and_older_outside_text_waits_for_an_ok() {
 async fn helpers_after_a_lookup_and_older_outside_text_are_dropped_and_said() {
     const NOTICE: &str = "I didn't start the helpers, because outside content is earlier in this conversation. Ask me for just that and I'll do it.";
     // With a command that is kept, and with one Deck refuses.
-    for (argv, rest) in [(serde_json::json!(["df", "-h"]), "My original reply:\nOn it."), (serde_json::json!([]), "I couldn't start that, so nothing is running.")] {
+    for (argv, lead, rest) in [(serde_json::json!(["df", "-h"]), "This needs your OK first. ", "My original reply:\nOn it."), (serde_json::json!([]), "", "I couldn't start that, so nothing is running.")] {
         let f = Fixture::new(); older_outside_text(&f);
         let fake = Fake::new(true);
         alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
@@ -5796,8 +5798,35 @@ async fn helpers_after_a_lookup_and_older_outside_text_are_dropped_and_said() {
         f.host.personal_send(&f.id, "older-helper", "Check my agents").unwrap();
         f.drain(&fake.tools()).await;
         assert!(f.get().tasks.iter().all(|t| t.kind != TaskKind::Helper && t.status == TaskStatus::NeedsYou));
-        assert_eq!(last_reply(&f), format!("{NOTICE}\n\n{rest}"));
+        assert_eq!(last_reply(&f), format!("{lead}{NOTICE}\n\n{rest}"));
     }
+}
+
+/// Alfred's last chat message, past the approval lines Deck adds.
+fn last_chat(f: &Fixture) -> String {
+    f.get().messages.iter().rev().find(|m| m.role == "assistant" && m.kind == "chat").map(|m| m.text.clone()).unwrap_or_default()
+}
+
+/// Typing "OK" is no tap on the card, and must not start an earlier job either.
+#[tokio::test]
+async fn a_typed_ok_starts_nothing_and_leaves_the_right_approval_open() {
+    let f = Fixture::new(); older_outside_text(&f);
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Sure."}"#);
+    f.host.personal_send(&f.id, "older-plan", "create a new thread called Login with opussy. Fix the login").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.get().pending_handoffs[0].missing, crate::personal_handoff::HandoffSlot::Confirm);
+    alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
+    fake.say(DF_NOW);
+    f.host.personal_send(&f.id, "then-command", "Check my agents").unwrap();
+    f.drain(&fake.tools()).await;
+    f.host.personal_send(&f.id, "typed-ok", "OK").unwrap();
+    f.drain(&fake.tools()).await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty() && f.get().pending_handoffs.is_empty());
+    assert_eq!((fake.runs(), f.task().decision.unwrap().status), (0, DecisionStatus::Open));
+    f.decide("tapped-ok", true);
+    f.drain(&fake.tools()).await;
+    assert_eq!((fake.runs(), f.task().status), (1, TaskStatus::Done));
 }
 
 /// What Full access does today without a tool step, or without outside text.

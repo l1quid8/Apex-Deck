@@ -1285,18 +1285,19 @@ impl Host {
             else {text=format!("{text}\nI couldn't prepare one of the jobs: {}",reasons.join(" "));}
         }
         let notice=if dropped.is_empty() {String::new()} else {dropped_notice(&dropped,why)};
-        if !notice.is_empty() {
-            // Alfred wrote his text expecting those actions, so it is marked as his.
-            let label=if host_written || text.is_empty() {""} else {"My original reply:\n"};
-            text=format!("{notice}\n\n{label}{text}").trim_end().to_owned();
-        }
+        // Alfred wrote his text expecting his actions to happen, so it is marked as his.
+        let label=if host_written || text.is_empty() {""} else {"My original reply:\n"};
+        let waiting_reply=if needs_ok && (reply.task.is_some() || reply.schedule.is_some()) {
+            format!("{}\n\n{label}{text}",format!("This needs your OK first. {notice}").trim_end()).trim_end().to_owned()
+        } else {String::new()};
+        if !notice.is_empty() {text=format!("{notice}\n\n{label}{text}").trim_end().to_owned();}
         let step_count = details.steps.filter(|steps| !steps.steps.is_empty())
             .and_then(|steps| self.append_personal_steps(assistant_id, event_id, steps).ok().map(|()| steps.steps.len()));
         let prepared=crate::personal::PreparedPersonalReply {
             reply:text,cost,step_count,next_steps,remember:reply.remember.iter().map(|f|serde_json::to_value(f).unwrap()).collect(),forget:reply.forget,
             helpers:reply.helpers.iter().map(|h|h.assignment.trim().chars().take(2_000).collect::<String>()).filter(|s|!s.is_empty()).take(MAX_HELPERS).collect(),
             proposed_task:reply.task.map(|t|{let mut saved=serde_json::to_value(t).unwrap();if let Some(error)=bulk_error {saved["preparationError"]=serde_json::json!(error);}saved}),proposed_schedule:reply.schedule.map(|t|serde_json::to_value(t).unwrap()),
-            delegated_request_ids:frozen.iter().map(|f|f.request_id.clone()).collect(),delegations:frozen,screen,outside:seen.any(),handoff_failed,read_outside,needs_ok,dropped_notice:notice,
+            delegated_request_ids:frozen.iter().map(|f|f.request_id.clone()).collect(),delegations:frozen,screen,outside:seen.any(),handoff_failed,read_outside,needs_ok,waiting_reply,dropped_notice:notice,
         };
         #[cfg(test)]
         tests::reply_boundary(self, assistant_id, event_id, "before-save");
@@ -1424,8 +1425,15 @@ impl Host {
             }
             let forget=if ["forget","delete","remove","erase"].iter().any(|word|asked.to_lowercase().contains(word)) {prepared.forget.as_slice()} else {&[]};
             apply_memory(a,&allowed_facts,forget,event_id,at);
+            let (tasks_before,schedules_before)=(a.tasks.len(),a.schedules.len());
             if let Some(task)=proposed_task {propose_task(a,tools,&local,event_id,asked,task,room,native,routine,prepared.outside,prepared.needs_ok,at);}
             if let Some(schedule)=proposed_schedule {propose_schedule(a,event_id,schedule,prepared.needs_ok,at);}
+            // Only now is it known whether an OK is being asked for.
+            let asks_ok=a.tasks[tasks_before..].iter().any(|t|t.decision.as_ref().is_some_and(|d|d.kind==DecisionKind::Approve && d.status==DecisionStatus::Open))
+                || a.schedules[schedules_before..].iter().any(|s|s.status==ScheduleStatus::Proposed);
+            if asks_ok && refused.is_none() && !prepared.waiting_reply.is_empty() {
+                if let Some(message)=a.messages.iter_mut().find(|m|m.id==message_id) {message.text.clone_from(&prepared.waiting_reply);}
+            }
             for assignment in &prepared.helpers {
                 let id=a.next_task_id();a.tasks.push(PersonalTask {responsibility_id:None,deleted_at:None,id,goal:format!("Helper: {}",assignment.chars().take(120).collect::<String>()),completion_criteria:vec!["a written report".into()],target_host:a.host_id.clone(),status:TaskStatus::Queued,operation:None,decision:None,receipts:vec![],from_event:event_id.into(),max_attempts:2,created_at:at,updated_at:at,last_update:Some("Waiting to start.".into()),class:ToolClass::Read,kind:TaskKind::Helper,wait:None,runs_done:0,parent:Some(event_id.into()),schedule_id:None,assignment:Some(assignment.clone())});
             }
@@ -1494,7 +1502,7 @@ impl Host {
             return self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())?.map(|(_,task)|task.id).ok_or("The saved handoff could not be admitted.".into());
         }
         let (owner,revision,standing_allowed)=self.capture_personal_handoff(&a,event_id,&project,false,false)?;
-        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,handoff_failed:false,read_outside:false,needs_ok:false,dropped_notice:String::new(),delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed,human_confirmed:true}]};
+        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,handoff_failed:false,read_outside:false,needs_ok:false,waiting_reply:String::new(),dropped_notice:String::new(),delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed,human_confirmed:true}]};
         self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) {return Err("Reply stopped by you.".into());}
             let e=a.events.iter_mut().find(|e|e.id==event_id).ok_or("Original request unavailable.")?;
