@@ -5352,7 +5352,7 @@ function ThreadView(props: {
   /** The bot bar is folded into the title bar; the phone remembers this for every thread. */
   /** What the heading over a reply names, and a model in words: the one a reply recorded, or with none given the agent's current one. */
   replyNames?: ReplyNames; modelName?(id: string, model?: string | null): string | null;
-  crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator | null; onCrew(shut: boolean): void;
+  crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator; onCrew(shut: boolean): void;
   botOpen: string | null; onBot(id: string, pull: BotPull | null): void;
   /** Open the Bots sheet: add a bot to this thread, or take one out. */
   onBots(): void;
@@ -6001,7 +6001,7 @@ function ThreadView(props: {
             <PhoneWorkingTurn key={`w-${id}`} name={name} doing={doing} header={by(id, true)} open={open}
               progressId={`ph-progress-${id}`} onToggle={() => watch(id)} stepCount={stepCount}
               time={elapsed(Math.max(0, now - turn.startedAt))} asking={asking(id)}
-              companion={companion} thinkingIndicator={props.thinkingIndicator ?? null}
+              companion={companion} thinkingIndicator={props.thinkingIndicator}
               workingPhrases={props.workingPhrases} activity={phaseLabel ? null : words}
               runKey={`${props.paneId}:${id}:${turn.startedAt}`}
               onStop={!paused ? () => props.onStop(id) : undefined}>

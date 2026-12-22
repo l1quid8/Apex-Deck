@@ -2,8 +2,14 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { beginThinking, drawShape, fitCanvas, inkAt, suspendThinking, type ThinkingIndicator } from "./thinkingMotion";
 
-export function ThinkingGlyph({ runKey, prefs, shell }: { runKey?: string; prefs: ThinkingIndicator; shell?: RefObject<HTMLElement | null> }) {
+export function ThinkingGlyph({ runKey, prefs, shell, still = false }: {
+  runKey?: string; prefs: ThinkingIndicator; shell?: RefObject<HTMLElement | null>;
+  /** Hold the current frame, as while the turn waits on a person. */
+  still?: boolean;
+}) {
   const canvas = useRef<HTMLCanvasElement | null>(null);
+  /** Seconds already shown, so holding and moving again never jumps. */
+  const shown = useRef(0);
   const { shape, random, hex, cycle } = prefs;
   useEffect(() => {
     const node = canvas.current;
@@ -22,15 +28,17 @@ export function ThinkingGlyph({ runKey, prefs, shell }: { runKey?: string; prefs
     let frame: number | undefined;
     let start = 0;
     const tick = (now: number) => {
-      paint((now - start) / 1000);
+      shown.current = (now - start) / 1000;
+      paint(shown.current);
       frame = requestAnimationFrame(tick);
     };
     const syncMotion = () => {
       if (frame !== undefined) cancelAnimationFrame(frame);
       frame = undefined;
-      start = performance.now();
-      paint(0);
-      if (!motion?.matches) frame = requestAnimationFrame(tick);
+      if (motion?.matches) shown.current = 0;
+      start = performance.now() - shown.current * 1000;
+      paint(shown.current);
+      if (!motion?.matches && !still) frame = requestAnimationFrame(tick);
     };
     let size = node.getBoundingClientRect().width;
     fitCanvas(node, size);
@@ -39,7 +47,7 @@ export function ThinkingGlyph({ runKey, prefs, shell }: { runKey?: string; prefs
       if (!width || width === size) return;
       size = width;
       fitCanvas(node, size);
-      paint(motion?.matches ? 0 : (performance.now() - start) / 1000);
+      paint(shown.current);
     });
     observer.observe(node);
     syncMotion();
@@ -50,7 +58,7 @@ export function ThinkingGlyph({ runKey, prefs, shell }: { runKey?: string; prefs
       if (frame !== undefined) cancelAnimationFrame(frame);
       if (!preview) suspendThinking(runKey);
     };
-  }, [runKey, shape, random, hex, cycle]);
+  }, [runKey, shape, random, hex, cycle, still]);
 
   return <canvas ref={canvas} className={runKey === undefined ? undefined : "thinking-glyph"} aria-hidden="true" />;
 }

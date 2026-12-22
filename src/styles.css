@@ -1141,7 +1141,7 @@ html[data-platform="windows"] .titlebar {
   min-width: min(260px, 100% - 48px);
 }
 .bot-row:has(> .bubble.writing) { min-width: min(308px, 100%); }
-/* Reserve room for rotating companion phrases so changing phrase length never shifts the bubble or footer. */
+/* Reserve room for rotating phrases so changing phrase length never shifts the bubble or footer. */
 .bubble.writing:has(.working-line-companion),
 .bot-row > .bubble.writing:has(.working-line-companion) {
   flex: 1 1 auto;
@@ -1500,16 +1500,12 @@ html[data-platform="windows"] .titlebar {
   box-sizing: content-box;
 }
 
-/* Desktop live activity companion: strict grayscale, no glow, pill, gradient, or shadow.
-   The icon is measured in em against the phrase's own text size (14px at the
-   current 13px wording, down from 18px) so it stays proportionate on every
-   desktop platform, at browser zoom, and on narrow phone-width layouts. */
+/* The particle and its words in a working line. The particle is measured in em
+   against the words' own text size (thinkingGlyph.css), so it stays proportionate
+   on every desktop platform, at browser zoom, and on narrow layouts. */
 .lc {
   --lc-ink: #d4d4d4;
-  --lc-dim: #858585;
   --lc-words: #b8b8b8;
-  --lc-art: 1.08em;
-  --lc-slot: 1.54em;
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
@@ -1519,49 +1515,8 @@ html[data-platform="windows"] .titlebar {
 }
 :root[data-deck-light="true"] .lc {
   --lc-ink: #3a3a3a;
-  --lc-dim: #7a7a7a;
   --lc-words: #595959;
 }
-.lc-slot {
-  flex: none;
-  width: var(--lc-slot);
-  height: var(--lc-slot);
-  display: grid;
-  place-items: center;
-  overflow: visible;
-}
-.lc-mover {
-  position: relative;
-  display: block;
-  width: var(--lc-art);
-  height: var(--lc-art);
-  transform-origin: 50% 100%;
-  will-change: transform;
-}
-.lc-rotor {
-  position: absolute;
-  inset: 0;
-  display: block;
-  width: var(--lc-art);
-  height: var(--lc-art);
-  transform-origin: 50% 50%;
-  will-change: transform;
-}
-.lc-layer {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  pointer-events: none;
-}
-.lc-layer > svg,
-.lc-art {
-  display: block;
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-}
-.lc-art .lc-p { fill: var(--lc-ink); }
-.lc-art .lc-s { fill: var(--lc-dim); }
 /* The words: a soft band of the chosen ink sweeps across them on a continuous
    loop, so the line reads as alive while the shape turns. The band is tinted
    from --lc-ink, which ParticleActivity sets to the saved colour; the rest of
@@ -1614,7 +1569,7 @@ html[data-platform="windows"] .titlebar {
   clip-path: inset(50%);
   white-space: nowrap;
 }
-/* Replace the continuous active-row spinner with a quiet static dot while the companion is shown. */
+/* Replace the continuous active-row spinner with a quiet static dot while the particle is shown. */
 .work-steps-window[data-companion="true"] .work-steps-spinner {
   animation: none;
   width: 5px;
@@ -1626,7 +1581,6 @@ html[data-platform="windows"] .titlebar {
   background: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
-  .lc-mover, .lc-rotor { will-change: auto; }
   /* Freeze the sweep to one flat colour, matching the still shape. */
   .lc-phrase {
     animation: none;

@@ -1,5 +1,4 @@
-import type { CompanionMode } from "../LiveActivityCompanion.tsx";
-import { companionModeFor } from "../liveCompanionState.ts";
+import { companionModeFor, type CompanionMode } from "../liveCompanionState.ts";
 
 export interface PhoneCompanionInput {
   /** Waiting on an approval or question from the person. */
@@ -14,7 +13,7 @@ export interface PhoneCompanionInput {
 }
 
 /**
- * Which live activity companion mode the phone working line shows.
+ * Which mode the phone working line shows beside its particle.
  *
  * Full mode allows rotating phrases. Keep the real label when waiting,
  * writing, planning or showing a step that is not visible elsewhere.
