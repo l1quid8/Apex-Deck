@@ -337,12 +337,12 @@ enum DropReason {
     AlreadyActed,
 }
 
-/// How every notice ends. A saved reply opens with its notices, so this also
-/// finds them again when failed jobs replace the rest of that reply.
+/// How every notice ends. A saved reply opens with its notice, so this also
+/// finds it again when failed jobs replace the rest of that reply.
 const DROPPED_ASK: &str = "Ask me for just that and I'll do it.";
 
-fn dropped_notices(reply: &str) -> impl Iterator<Item = &str> {
-    reply.split("\n\n").take_while(|part| part.starts_with("I didn't ") && part.ends_with(DROPPED_ASK))
+fn saved_notice(reply: &str) -> Option<&str> {
+    reply.split("\n\n").next().filter(|part| part.starts_with("I didn't ") && part.ends_with(DROPPED_ASK))
 }
 
 /// Take out the actions `why` rules out, and return the notice that says so.
@@ -995,14 +995,10 @@ impl Host {
                 );
                 let mut reply = computer::settle_reply(raw, &out, crate::personal::permissions::full_access(&snapshot));
                 // Only a reply that followed a tool step is held back here.
-                let others_text = turn.read_outside || turn_outside;
-                let reasons = [
-                    (others_text || turn.read_titles).then_some(DropReason::ReadOthersText),
-                    (turn.tried_change && !others_text).then_some(DropReason::AlreadyActed),
-                ];
-                let notices = reasons.into_iter().flatten().filter(|_| admin_acted)
-                    .filter_map(|why| drop_unreviewed_actions(&mut reply, why)).collect::<Vec<_>>();
-                let dropped_notice = (!notices.is_empty()).then(|| notices.join("\n\n"));
+                let why = if !admin_acted { None }
+                    else if turn.read_outside || turn_outside { Some(DropReason::ReadOthersText) }
+                    else if turn.tried_change { Some(DropReason::AlreadyActed) } else { None };
+                let dropped_notice = why.and_then(|why| drop_unreviewed_actions(&mut reply, why));
                 if let Some(proposed)=reply.task.as_ref() {
                     if let Some(tool)=proposed.tool.as_deref() {
                         if let Some(prompt)=self.propose_model_handoff_control(&snapshot.id,&event.id,tool,&proposed.argv)? {
@@ -1366,7 +1362,7 @@ impl Host {
             let at=now();
             if recovered_control {a.post("system","update","The worker is still waiting. Use its explicit Stop or Continue control.".into(),None,Some(event_id.into()),at);}
             if prepared.cost.purpose!="handoff" {a.add_cost(prepared.cost.clone());}
-            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {dropped_notices(&prepared.reply).chain([failures.join("\n").as_str()]).collect::<Vec<_>>().join("\n\n")} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
+            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {saved_notice(&prepared.reply).into_iter().chain([failures.join("\n").as_str()]).collect::<Vec<_>>().join("\n\n")} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
             // The publication referenced by gates always has a real message id.
             let text=if text.trim().is_empty() {"The project work is ready.".into()} else {text};
             // The model wrote its reply expecting the task to start. If the app

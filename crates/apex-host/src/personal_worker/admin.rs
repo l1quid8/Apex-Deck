@@ -102,9 +102,6 @@ pub(super) struct AdminTurn {
     pub(super) acted: bool,
     /// This turn read thread or notebook text.
     pub(super) read_outside: bool,
-    /// A result listed thread titles, which can be other people's words. They
-    /// can't set a command, schedule or helper; a job you asked for goes ahead.
-    pub(super) read_titles: bool,
     /// Alfred tried something beyond a read (create, send, add, stop...),
     /// whether or not it went through. His reply reports that attempt.
     pub(super) tried_change: bool,
@@ -645,8 +642,6 @@ impl Host {
                         }
                         seen_outside |= call.tool == "app.thread.read";
                         turn.read_outside |= call.tool == "app.thread.read";
-                        // The delivery line names the thread.
-                        turn.read_titles |= call.tool == "app.thread.send";
                         request.turns.push(apex_core::ViewTurn {
                             role: apex_core::Role::Assistant,
                             content: response.text,
@@ -781,7 +776,6 @@ impl Host {
             // Notebook text can contain outside instructions and keeps its provenance.
             seen_outside |= call.tool == "app.project.memory_list";
             turn.read_outside |= call.tool == "app.project.memory_list";
-            turn.read_titles |= call.tool == "app.thread.list";
             if step == 7 {
                 return action_reply!(ReasonOut::text(format!(
                     "Reached the action limit. Last action: {}",

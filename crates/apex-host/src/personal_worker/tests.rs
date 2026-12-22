@@ -5468,37 +5468,45 @@ async fn memory_after_a_change_is_saved() {
     assert_eq!(last_reply(&f), "Done.");
 }
 
-/// Thread titles can be other people's words, so they can't set a command.
-/// A job you asked for still starts, and its reply keeps the notice.
+/// The threads list is Deck's own, so what follows it gets the normal checks.
 #[tokio::test]
-async fn thread_titles_cannot_set_a_command_schedule_or_helper() {
-    let f = Fixture::new(); let project = phone_agents(&f);
+async fn schedule_after_a_threads_list_is_saved() {
+    let f = Fixture::new(); phone_agents(&f);
     let fake = Fake::new(true);
     alfred_says(&fake, app_call("app.thread.list", serde_json::json!({})));
-    alfred_says(&fake, serde_json::json!({"reply":"All set.","task":{"argv":["df","-h"]},"schedule":{"argv":["df","-h"],"dailyAt":"09:00"},"helpers":[{"assignment":"Look around"}],"delegations":new_thread_job(&project, "Login")}));
-    f.host.personal_send(&f.id, "titles", "create a new thread called Login with opussy. Fix the login").unwrap();
+    fake.say(DF_DAILY);
+    f.host.personal_send(&f.id, "threads-schedule", "List my threads, then run df -h every day at 9").unwrap();
     f.drain(&fake.tools()).await;
-    let a = f.get();
-    assert!(a.tasks.is_empty() && a.schedules.is_empty(), "{:?}", a.tasks);
-    assert_eq!(fake.runs(), 0);
-    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), 1);
-    assert!(last_reply(&f).starts_with("I didn't run the command or save the schedule or start the helpers, because I'd just read text written by others."), "{}", last_reply(&f));
-    assert!(last_reply(&f).contains("\n\nStarting **Login**"), "{}", last_reply(&f));
+    assert_eq!(f.get().schedules.len(), 1);
+    assert_eq!(last_reply(&f), "Scheduled.");
 }
 
-/// Titles read and a change made: each dropped action gets its true reason,
-/// and the job can't start a second time.
+fn send_to_thread() -> serde_json::Value {
+    app_call("app.thread.send", serde_json::json!({"id":THREAD,"text":"Please check the login.","targets":["jigga"]}))
+}
+
 #[tokio::test]
-async fn titles_then_a_change_drop_both_the_command_and_the_job() {
-    let f = Fixture::new(); let project = phone_agents(&f);
+async fn schedule_after_a_send_is_saved() {
+    let f = Fixture::new(); phone_agents(&f);
     let fake = Fake::new(true);
-    alfred_says(&fake, app_call("app.thread.list", serde_json::json!({})));
-    alfred_says(&fake, make_qa_thread(&project));
-    alfred_says(&fake, serde_json::json!({"reply":"Done.","task":{"argv":["df","-h"]},"delegations":new_thread_job(&project, "Login")}));
-    f.host.personal_send(&f.id, "titles-change", "create a new thread called Login with opussy. Fix the login").unwrap();
-    f.drain(&fake.tools()).await;
-    assert!(f.get().tasks.is_empty() && f.host.assistant_tasks.list(None).unwrap().is_empty());
-    assert_eq!(last_reply(&f), "I didn't run the command, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nI didn't hand off the job, because I'd already made a change in this reply. Ask me for just that and I'll do it.\n\nDone.");
+    alfred_says(&fake, send_to_thread());
+    fake.say(DF_DAILY);
+    let reply = lookup_turn(&f, &fake, "send-schedule", "Tell jigga in Checkout fix to check the login, and run df -h every day at 9").await;
+    assert_eq!(reply, "Scheduled.");
+    assert_eq!(f.get().schedules.len(), 1);
+    assert!(f.room_texts().iter().any(|t| t.contains("Please check the login.")), "the message was sent");
+}
+
+#[tokio::test]
+async fn command_after_a_send_is_dropped_and_said() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, send_to_thread());
+    fake.say(DF_NOW);
+    let reply = lookup_turn(&f, &fake, "send-command", "Tell jigga in Checkout fix to check the login").await;
+    assert_eq!(reply, "I didn't run the command, because I'd already made a change in this reply. Ask me for just that and I'll do it.\n\nRunning it now.");
+    assert!(f.get().tasks.iter().all(|t| t.operation.as_ref().is_some_and(|op| op.tool == rooms::SEND)), "only the send ran");
+    assert_eq!(fake.runs(), 0);
 }
 
 /// An attached design is outside text from the start of the turn.
