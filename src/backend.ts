@@ -146,6 +146,8 @@ export interface Backend extends ArtifactUpdateStore {
   financeSync?(itemId?: string | null): Promise<import("./types").FinanceSnapshot>;
   financeItemUnlink?(itemId: string): Promise<import("./types").FinanceSnapshot>;
   onFinanceChanged?(cb: () => void): Promise<Unlisten>;
+  /** The person's skills or the skills preference changed on this machine. */
+  onSkillsChanged?(cb: () => void): Promise<Unlisten>;
   /** Models a coding agent lists for the account it is signed in to. Empty if it keeps no list. */
   agentModels(tool: AgentTool): Promise<ModelChoice[]>;
   /** Have `writer` write a name and persona for a new agent from `idea`. `taken` are names already in use. Nothing is saved. */

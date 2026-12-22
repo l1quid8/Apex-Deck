@@ -32,6 +32,9 @@ pub(crate) fn policy(data: Option<&Path>) -> Arc<Policy> {
     }).clone()
 }
 
+/// A policy that never offers batches, for a bridge that carries only skills.
+pub(crate) fn off() -> Arc<Policy> { Arc::new(Policy::new(false)) }
+
 /// Called only after the host has successfully persisted its global settings.
 pub fn set_code_mode_enabled(data: &Path, enabled: bool) {
     policy(Some(data)).set(enabled);

@@ -220,7 +220,7 @@ impl McpCall {
     }
 
     pub(crate) fn risky(&self) -> bool {
-        self.server.is_empty() || crate::mcp::needs_approval(&self.tool)
+        self.server.is_empty() || crate::mcp::needs_approval_on(&self.server, &self.tool)
     }
 
     /// The card for this call. A hook call's card says when it is denied.

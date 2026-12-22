@@ -87,7 +87,10 @@ import { applyQuestionEvent, formView, questionOnly, restoreQuestions, type Offe
 import { withAttachments } from "../attachments";
 import { loadTldr, saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "../tldr";
 import { appendToolToken } from "../composerMenu";
-import { deckSkillCategory, getDeckSkill, MAX_MESSAGE_SKILLS, searchDeckSkills } from "../deckSkills";
+import { deckSkillCategory, deckSkillTitle, getDeckSkill, MAX_MESSAGE_SKILLS, searchDeckSkills, type DeckSkill } from "../deckSkills";
+import { DeckSkillsSettings } from "../DeckSkillsSettings";
+import { skillStudio } from "../skillStudio";
+import { useMySkills } from "../useMySkills";
 import "../deck-skills.css";
 import { threadHistoryTexts } from "../composerHistory";
 import { useComposerHistory } from "../useComposerHistory";
@@ -247,6 +250,7 @@ type Draft = { text: string; files: ComposerAttachment[]; skills?: string[] };
 type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean };
 type Pending = { id: string; workspaceId: string; agents?: string[] };
 type Ask = { paneId: string; workspaceId: string };
+const NO_PROFILES: ParticipantConfig[] = [];
 type SheetKind = "project" | "where" | "tools";
 /** A bot in the open thread, with the pattern and colour it has on the desktop. */
 type Person = { id: string; display_name: string; look: { seed: string; color: string } };
@@ -741,6 +745,8 @@ export function PhoneApp() {
   const [botChange, setBotChange] = useState<{ roomId: string; botId: string; error: string; pending: boolean } | null>(null);
   const botChangeLock = useRef(false);
   const [sheet, setSheet] = useState<SheetKind | null>(null);
+  /** The machine whose skills are open. */
+  const [skillsOn, setSkillsOn] = useState<string | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const composerDestination = useRef<{ id: string | null; workspaceId: string | null } | null>(null);
   const pickerDraft = useRef<string | null>(null);
@@ -1240,6 +1246,15 @@ export function PhoneApp() {
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
   const openPath = openPane?.executionPath ?? openPane?.mount ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
+  const openSkillsBackend = openHostId ? phoneHost(openHostId)?.backend : undefined;
+  const mySkills = useMySkills(openSkillsBackend, openLink?.status === "online");
+  const skillsReady = openLink?.status === "online" && !!openSkillsBackend && skillStudio(openSkillsBackend).available();
+  const openSkills = (hostId: string, create = false) => {
+    const host = phoneHost(hostId);
+    if (!host) return;
+    if (create) skillStudio(host.backend).show("create");
+    setSkillsOn(hostId);
+  };
   const agentLink = links.find(link => link.id === agentMachine)
     ?? [openLink, selectedMachineId ? linkOf(selectedMachineId) : null].find(link => link && link.status === "online")
     ?? links.find(link => link.id === newestPair?.id && link.status === "online")
@@ -3988,6 +4003,7 @@ export function PhoneApp() {
             onAnswerGoBack={answerGoBack}
             onDraft={(text) => openKey && setDrafts((all) => { const now = all[openKey] ?? emptyDraft(); return { ...all, [openKey]: { ...now, text } }; })}
             onRemoveFile={(id) => openKey && setDrafts((all) => { const now = all[openKey] ?? emptyDraft(); return { ...all, [openKey]: { ...now, files: now.files.filter((file) => file.id !== id) } }; })}
+            mySkills={mySkills}
             onRemoveSkill={(skillId) => openKey && setDrafts((all) => { const now = all[openKey] ?? emptyDraft(); return { ...all, [openKey]: { ...now, skills: (now.skills ?? []).filter((item) => item !== skillId) } }; })}
             onSend={() => { void send(); }}
             onDecide={decide}
@@ -4189,6 +4205,7 @@ export function PhoneApp() {
             ucuStatus={ucu.status}
             ucuStatusError={ucu.statusError}
             onOpenComputerUse={() => setTab("computer")}
+            onOpenSkills={() => openSkills(selectedMachine.id)}
             onEdit={(id, next) => {
               setMachines(editMachine(machines, id, next));
               moveAlfredDraftMachine(id, next.id);
@@ -4457,6 +4474,12 @@ export function PhoneApp() {
             </Sheet>
           );
         })()}
+        {skillsOn && (() => {
+          const owner = rosterFor(skillsOn), host = phoneHost(skillsOn);
+          return host && <Sheet title={`Skills on ${host.machine.name}`} onClose={() => setSkillsOn(null)}>
+            <DeckSkillsSettings phone backend={host.backend} profiles={owner?.profiles ?? NO_PROFILES} disabledProviders={owner?.disabledProviders ?? []} machine={host.machine.name} />
+          </Sheet>;
+        })()}
         {sheet && openWorkspace && openLink && (
           <Sheet title={sheet === "project" ? "Project" : sheet === "where" ? "Where this runs" : "Tools"} onClose={() => setSheet(null)} variant={sheet === "where" ? "location" : undefined}>
             {sheet === "project" && <ProjectSheet rows={pickerRows(workspaces, panes, openWorkspace.id, (id) => linkOf(id)?.status !== "online")} links={links} query={query} machineIcon={machineIcon} onQuery={setQuery} onPick={pickWhere} />}
@@ -4494,7 +4517,7 @@ export function PhoneApp() {
                   return { ...all, [openKey]: { ...now, skills: [] } };
                 });
               };
-              const matchedSkills = searchDeckSkills(toolQuery);
+              const matchedSkills = searchDeckSkills(toolQuery, mySkills);
               return <>
                 <div className="ph-tools-tabs" role="tablist" aria-label="Tools sections">
                   <button type="button" role="tab" aria-selected={toolTab === "skills"} className={`ph-tools-tab${toolTab === "skills" ? " active" : ""}`} onClick={() => { setToolTab("skills"); setToolQuery(""); }}>
@@ -4507,7 +4530,7 @@ export function PhoneApp() {
                 {toolTab === "skills" ? <>
                   <input className="ph-search" type="search" placeholder="Search skills…" value={toolQuery} onChange={(event) => setToolQuery(event.target.value)} aria-label="Search skills" />
                   {matchedSkills.length === 0 && <p className="ph-sheet-text">No skills match “{toolQuery.trim()}”.</p>}
-                  {matchedSkills.map((skill) => {
+                  {matchedSkills.length > 0 && <div role="listbox" aria-label="Deck skills" aria-multiselectable="true">{matchedSkills.map((skill) => {
                     const checked = selectedSkills.includes(skill.id);
                     const blocked = !checked && atCap;
                     return (
@@ -4519,7 +4542,8 @@ export function PhoneApp() {
                         </span>
                       </button>
                     );
-                  })}
+                  })}</div>}
+                  {skillsReady && <button type="button" className="ph-list-add" onClick={() => { setSheet(null); openSkills(openHostId, true); }}>+ Create a skill</button>}
                   <div className="ph-skills-foot">
                     <span>{selectedSkills.length}/{MAX_MESSAGE_SKILLS} selected · clears on send</span>
                     <span>
@@ -5359,7 +5383,7 @@ function ThreadView(props: {
   /** Each bot's context hairline and plan dot, for its pill. */
   meters: Record<string, PillMeter>;
   fork?: Pane["fork"]; approvalStays: boolean; other: LinkView | null; endRef: RefObject<HTMLDivElement | null>;
-  backLabel?: string; onBack(): void; onMenu(): void; onDraft(text: string): void; onRemoveFile(id: string): void; onRemoveSkill(id: string): void; onScrolled(near: boolean): void; onResized(chat: HTMLElement): void;
+  backLabel?: string; onBack(): void; onMenu(): void; onDraft(text: string): void; onRemoveFile(id: string): void; mySkills: DeckSkill[]; onRemoveSkill(id: string): void; onScrolled(near: boolean): void; onResized(chat: HTMLElement): void;
   /** Where you were reading each thread, kept by the app so it outlives this screen. */
   places: Map<string, ReadingPlace>;
   sending: boolean; attaching: boolean; onSend(): void; onDecide(request: string, approve: boolean, always: boolean): Promise<void>; onRetry(): void;
@@ -5914,12 +5938,12 @@ function ThreadView(props: {
               <p>{splitTldr(message.text).text}</p>
               {(message.skills?.length ?? 0) > 0 && <div className="msg-skills" aria-label="Attached skills">
                 {message.skills!.map((skillId) => {
-                  const skill = getDeckSkill(skillId);
-                  return <span key={skillId} className="msg-skill-pill" title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : skillId}>{skill?.title ?? skillId}</span>;
+                  const skill = getDeckSkill(skillId, props.mySkills);
+                  return <span key={skillId} className="msg-skill-pill" title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : skillId}>{deckSkillTitle(skillId, props.mySkills)}</span>;
                 })}
               </div>}
               {(message.droppedSkills?.length ?? 0) > 0 && <div className="msg-skills-dropped" role="status">
-                Skills skipped: {message.droppedSkills!.join(", ")}
+                Skills skipped: {message.droppedSkills!.map((id) => deckSkillTitle(id, props.mySkills)).join(", ")}
               </div>}
               <PhonePictures paths={attachedImages(message.text)} read={readPicture(null)} blocked={props.pictures.blocked} /><PhoneMedia videos={attachedVideos(message.text)} audio={attachedAudio(message.text)} by={null} read={readMedia(null)} blocked={props.pictures.blocked} /><LinkedMedia text={splitTldr(message.text).text} onOpenLink={(url) => { if (/^https?:/i.test(url)) window.open(url, "_blank", "noopener"); }} />
             </div>
@@ -6149,8 +6173,8 @@ function ThreadView(props: {
         {(props.draft.skills?.length ?? 0) > 0 && (
           <div className="ph-skill-chips" role="list" aria-label="Selected skills for this message">
             {props.draft.skills!.map((skillId) => {
-              const skill = getDeckSkill(skillId);
-              const label = skill?.title ?? skillId;
+              const skill = getDeckSkill(skillId, props.mySkills);
+              const label = deckSkillTitle(skillId, props.mySkills);
               return <span key={skillId} className="skill-chip" role="listitem" title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : label}>
                 <span className="skill-chip-name">{label}</span>
                 <button type="button" className="skill-chip-remove" aria-label={`Remove ${label} skill`} onClick={() => props.onRemoveSkill(skillId)}>×</button>

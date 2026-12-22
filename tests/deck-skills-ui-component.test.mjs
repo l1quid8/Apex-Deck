@@ -1,81 +1,31 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { transform } from "sucrase";
 import * as deckSkills from "../src/deckSkills.ts";
 import { postFromPhone } from "../src/phone/phonePost.ts";
 import { giveBack } from "../src/phoneQueue.ts";
 import { ChatDeliveryController } from "../src/chatDelivery.ts";
 import { ParticipantQueues } from "../src/turnQueue.ts";
 
-const source = fs.readFileSync(new URL("../src/DeckSkillsSettings.tsx", import.meta.url), "utf8");
-const compiled = transform(
-  source.replace(/^import .*;\n/gm, "").replace("export function DeckSkillsSettings", "function DeckSkillsSettings"),
-  { transforms: ["typescript", "jsx"], jsxRuntime: "classic" },
-).code;
+test("the phone's skill rows sit in a named multi-select listbox, with search and buttons outside it", () => {
+  const phone = fs.readFileSync(new URL("../src/phone/PhoneApp.tsx", import.meta.url), "utf8");
+  const picker = phone.slice(phone.indexOf('aria-label="Search skills"'), phone.indexOf('className="ph-skills-foot"'));
+  const [before, list] = picker.split('role="listbox" aria-label="Deck skills" aria-multiselectable="true"');
+  assert.ok(list, "the listbox comes after the search field");
+  assert.ok(!before.includes('role="option"'));
+  assert.ok(list.indexOf('role="option"') < list.indexOf("})}</div>}"));
+  assert.ok(list.indexOf("})}</div>}") < list.indexOf("+ Create a skill"));
+});
 
-function harness(loadSkillImpl) {
-  const states = [];
-  let cursor = 0;
-  const React = { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }) };
-  const useState = (initial) => {
-    const i = cursor++;
-    if (!(i in states)) states[i] = typeof initial === "function" ? initial() : initial;
-    return [states[i], (value) => { states[i] = typeof value === "function" ? value(states[i]) : value; }];
-  };
-  const fn = new Function(
-    "React",
-    "useState",
-    "deckSkillCategory",
-    "loadDeckSkill",
-    "searchDeckSkills",
-    `${compiled};return DeckSkillsSettings;`,
-  )(React, useState, deckSkills.deckSkillCategory, loadSkillImpl, deckSkills.searchDeckSkills);
-  return { render: () => { cursor = 0; return fn(); } };
-}
-
-const text = (node) => node == null ? "" : typeof node !== "object" ? String(node) : Array.isArray(node) ? node.map(text).join("") : (node.children ?? []).map(text).join("");
-function find(node, pred) {
-  if (!node || typeof node !== "object") return null;
-  if (Array.isArray(node)) { for (const c of node) { const hit = find(c, pred); if (hit) return hit; } return null; }
-  if (pred(node)) return node;
-  return find(node.children, pred);
-}
-function findAll(node, pred, out = []) {
-  if (!node || typeof node !== "object") return out;
-  if (Array.isArray(node)) { for (const c of node) findAll(c, pred, out); return out; }
-  if (pred(node)) out.push(node);
-  return findAll(node.children, pred, out);
-}
-
-test("DeckSkillsSettings lists all 15 bundled skills, filters, reassures about CLI folders, and loads instructions", async () => {
-  const loaded = [];
-  const h = harness(async (id) => { loaded.push(id); return `# ${id}\nDetailed skill instructions.`; });
-  let tree = h.render();
-
-  assert.match(text(tree), /~\/\.claude\/skills.*~\/\.codex\/skills.*untouched/);
-  assert.equal(findAll(tree, (n) => n.type === "li").length, 15);
-
-  // Filter by category
-  const qualityBtn = find(tree, (n) => n.type === "button" && text(n) === "Quality");
-  qualityBtn.props.onClick();
-  tree = h.render();
-  assert.equal(findAll(tree, (n) => n.type === "li").length, 5);
-
-  // Filter by search query
-  const search = find(tree, (n) => n.type === "input" && n.props?.type === "search");
-  search.props.onChange({ target: { value: "security" } });
-  tree = h.render();
-  assert.equal(findAll(tree, (n) => n.type === "li").length, 1);
-  assert.match(text(tree), /Security Review/);
-
-  // Expand instructions
-  const viewBtn = find(tree, (n) => n.type === "button" && text(n) === "View instructions");
-  viewBtn.props.onClick();
-  await new Promise((r) => setTimeout(r, 0));
-  tree = h.render();
-  assert.deepEqual(loaded, ["security-review"]);
-  assert.match(text(tree), /Detailed skill instructions\./);
+test("the person's own skills are found, titled and kept alongside the bundled ones", () => {
+  const mine = [{ id: "my-ios-like-apple", title: "iOS like Apple", description: "Calm", mine: true }];
+  assert.equal(deckSkills.searchDeckSkills("", mine)[0].id, "my-ios-like-apple");
+  assert.equal(deckSkills.searchDeckSkills("", mine).length, 16);
+  assert.equal(deckSkills.searchDeckSkills("mine", mine).length, 1);
+  assert.equal(deckSkills.deckSkillTitle("my-ios-like-apple", mine), "iOS like Apple");
+  assert.equal(deckSkills.deckSkillTitle("my-gone-skill"), "Gone skill");
+  assert.equal(deckSkills.deckSkillTitle("ui-101"), "UI 101");
+  assert.deepEqual(deckSkills.normalizeDeckSkills(["my-ios-like-apple", "my-gone", "ui-101"], mine), ["my-ios-like-apple", "ui-101"]);
 });
 
 test("postFromPhone forwards skills when selected and preserves existing signature without skills", async () => {

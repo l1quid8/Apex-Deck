@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import type { ToolServer } from "./types";
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { availableMenuItems, boxKeyGoesToMenu, clickCloses, menuItems, type MenuItem, type MenuPerson, type Trigger } from "./composerMenu";
-import { deckSkillCategory, MAX_MESSAGE_SKILLS, searchDeckSkills } from "./deckSkills";
+import { deckSkillCategory, MAX_MESSAGE_SKILLS, searchDeckSkills, type DeckSkill } from "./deckSkills";
 import "./deck-skills.css";
 
 export type ComposerMenuHandle = { key: (event: React.KeyboardEvent) => boolean };
@@ -17,7 +17,10 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   selectedSkills?: readonly string[];
   onToggleSkill?: (id: string) => void;
   onClearSkills?: () => void;
+  /** The person's own skills on this thread's machine. */
+  mySkills?: DeckSkill[];
   onManageSkills?: () => void;
+  onCreateSkill?: () => void;
   threadItems?: Extract<MenuItem, { kind: "thread" }>[];
   threadNotice?: ReactNode;
   /** Commands the running mods registered. */
@@ -39,7 +42,7 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
   disabledCommands?: Record<string, string>;
   disabled?: boolean;
   phone?: boolean;
-}>(({ participants, servers, serverStatus, serverMeta, refreshingServers = false, onRefreshServers, selectedSkills = [], onToggleSkill, onClearSkills, onManageSkills, threadItems, threadNotice, mods = [], trigger, choose, planOn = false, talkOnly = false, canAttach = true, canAttachFolder = true, canUseTools = true, includeAll = true, allMentionDetail, folderUnavailableReason, filesUnavailableReason, disabledCommands = {}, disabled = false, phone = false }, ref) => {
+}>(({ participants, servers, serverStatus, serverMeta, refreshingServers = false, onRefreshServers, selectedSkills = [], onToggleSkill, onClearSkills, mySkills, onManageSkills, onCreateSkill, threadItems, threadNotice, mods = [], trigger, choose, planOn = false, talkOnly = false, canAttach = true, canAttachFolder = true, canUseTools = true, includeAll = true, allMentionDetail, folderUnavailableReason, filesUnavailableReason, disabledCommands = {}, disabled = false, phone = false }, ref) => {
   const [open, setOpen] = useState(false);
   const [toolsView, setToolsView] = useState<"skills" | "servers" | null>(null);
   const [dismissed, setDismissed] = useState<string | null>(null);
@@ -71,7 +74,7 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
     : item
   ).filter(item => !open || `${item.label} ${item.detail}`.toLowerCase().includes(query.toLowerCase()));
 
-  const skillEntries = inTools && toolsView === "skills" ? searchDeckSkills(query) : [];
+  const skillEntries = inTools && toolsView === "skills" ? searchDeckSkills(query, mySkills) : [];
   const serverEntries = inTools && toolsView === "servers"
     ? servers.filter(s => `${s.label} ${s.token} ${s.agent}`.toLowerCase().includes(query.trim().toLowerCase()))
     : [];
@@ -279,6 +282,7 @@ export const ComposerMenu = forwardRef<ComposerMenuHandle, {
           <span className="muted">{selectedSkills.length}/{MAX_MESSAGE_SKILLS} selected</span>
           <span className="skills-picker-foot-actions">
             {selectedSkills.length > 0 && onClearSkills && <button type="button" className="composer-menu-refresh" onPointerDown={e => e.preventDefault()} onClick={() => onClearSkills()}>Clear</button>}
+            {onCreateSkill && <button type="button" className="composer-menu-refresh" onPointerDown={e => e.preventDefault()} onClick={() => { close(); onCreateSkill(); }}>+ Create a skill</button>}
             {onManageSkills && <button type="button" className="composer-menu-refresh" onPointerDown={e => e.preventDefault()} onClick={() => { close(); onManageSkills(); }}>Manage skills</button>}
             <button type="button" className="composer-menu-refresh" onPointerDown={e => e.preventDefault()} onClick={close}>Done</button>
           </span>

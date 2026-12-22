@@ -139,6 +139,10 @@ pub fn command_needs(command: &Command) -> Need {
         StartupFolders {} => Need::Paired,
         RoomCreate { .. } => Need::Paired,
         PersonaDraft { .. } => Need::Paired,
+        // Links make this machine fetch an address, so only its own window sends them.
+        SkillDraft { request, .. } if !request.urls.is_empty() => Need::Never,
+        SkillsList {} | SkillRead { .. } | SkillSave { .. } | SkillDelete { .. } | SkillExport { .. } | SkillDraft { .. } | SkillTest { .. } | SettingsSkillsSet { .. } => Need::Paired,
+        AgentSkill { .. } => Need::Never,
         RoomImport { .. } => Need::Paired,
         RoomFork { .. } => Need::Paired,
         ChatPromote { .. } => Need::Paired,
@@ -200,6 +204,7 @@ pub fn event_needs(event: &HostEvent) -> Need {
         HostEvent::SessionChanged(_) => Need::Paired,
         HostEvent::SettingsChanged(_) => Need::Paired,
         HostEvent::FinanceChanged {} => Need::Paired,
+        HostEvent::SkillsChanged {} => Need::Paired,
         HostEvent::QuitRequested(_) => Need::Never,
     }
 }
@@ -284,6 +289,9 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         SettingsCodeModeSet { .. } => Raises,
         // Whether more agents with the originals' access may start: a user control.
         SettingsAgentCopiesSet { .. } => Raises,
+        // A saved skill is instructions other agents may follow, so a process
+        // that only holds the socket can't write one.
+        SkillSave { .. } | SkillDelete { .. } | SettingsSkillsSet { .. } => Raises,
         // Watch settings carry a provider profile, including its access field.
         MonitorWatchSave { .. } => Raises,
         // Proven NOT to raise (see comments above)
@@ -460,6 +468,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         CopyAttachment { .. } => None,
         GenerateImage { .. } => None,
         PersonaDraft { .. } => None,
+        SkillsList {} | SkillRead { .. } | SkillExport { .. } | SkillDraft { .. } | SkillTest { .. } | AgentSkill { .. } => None,
         ReadAttachment { .. } => None,
         ImportReplyImage { .. } => None,
         LibraryList {} => None,
@@ -821,6 +830,15 @@ pub(crate) mod tests {
             ("settings_load", true, json!({})),
             ("settings_save", true, json!({ "settings": {} })),
             ("settings_code_mode_set", true, json!({ "enabled": false })),
+            ("settings_skills_set", true, json!({ "agentsLoad": false })),
+            ("skills_list", true, json!({})),
+            ("skill_read", true, json!({ "id": "ui-101" })),
+            ("skill_save", true, json!({ "skill": { "title": "T", "description": "D", "instructions": "I" } })),
+            ("skill_delete", true, json!({ "id": "my-t" })),
+            ("skill_export", true, json!({ "id": "ui-101" })),
+            ("skill_draft", true, json!({ "writer": { "id": "w", "display_name": "W", "backend": { "kind": "scripted", "lines": [] } }, "request": { "brief": "x" } })),
+            ("skill_test", true, json!({ "tester": { "id": "w", "display_name": "W", "backend": { "kind": "scripted", "lines": [] } }, "skill": { "title": "T", "description": "D", "instructions": "I" }, "prompt": "x" })),
+            ("agent_skill", false, json!({ "room": "mine", "bot": "a", "tool": "search_skills" })),
             ("settings_reply_suggestions_set", true, json!({ "mode": "off" })),
             ("settings_telemetry_layer_set", true, json!({ "mode": "off" })),
             ("settings_agents_open_pull_requests_set", true, json!({ "enabled": false })),
@@ -929,6 +947,7 @@ pub(crate) mod tests {
             (HostEvent::SessionChanged(json!({})), true),
             (HostEvent::SettingsChanged(json!({})), true),
             (HostEvent::FinanceChanged {}, true),
+            (HostEvent::SkillsChanged {}, true),
             (HostEvent::QuitRequested(1), false),
         ]
     }
@@ -958,6 +977,9 @@ pub(crate) mod tests {
             ("session_save_layout", AccessEffect::None, "store refuses it under the write lock when profiles would change"),
             ("settings_save", AccessEffect::Raises, "settings could carry defaults affecting access"),
             ("settings_code_mode_set", AccessEffect::Raises, "global Code Mode is a user control"),
+            ("skill_save", AccessEffect::Raises, "a skill is instructions other agents may follow"),
+            ("skill_delete", AccessEffect::Raises, "skills belong to the person"),
+            ("settings_skills_set", AccessEffect::Raises, "who may load skills is a user control"),
             ("settings_agent_copies_set", AccessEffect::Raises, "lets more agents with the originals' access start"),
             ("computer_set_enabled", AccessEffect::Raises, "enables desktop computer use for agents"),
             ("computer_set_app_prompts", AccessEffect::Raises, "controls whether Full-access agents skip Mac app prompts"),

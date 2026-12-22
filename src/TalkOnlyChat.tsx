@@ -31,6 +31,7 @@ interface Props {
   onQueueQuote?: (chatId: string, quote: ReplyQuote) => void;
   onOpenWork(source: ChatEntry, id: string, work?: ChatEntry): void;
   onManageSkills?: () => void;
+  onCreateSkill?: () => void;
 }
 
 /** A chat's host chrome only. Transcript, actions, chips and composer are the real thread screen. */
@@ -153,7 +154,7 @@ export function TalkOnlyChat(props: Props) {
     {problem && <p className="chat-problem" role="status">{problem}</p>}
     <div className="pane-body">{backend ? <ChatPane key={key} talkOnly attach onSubThread={offersSubThread ? createSubThread : undefined} subThreadAnchors={subThreadAnchors} subThreadBlocked={isChild ? ONE_LEVEL_MAX : undefined} subThreads={subThreads} incomingQuotes={props.incomingQuotes} onIncomingQuotesTaken={props.onIncomingQuotesTaken}
       pane={{id:row.id,kind:'chat',workspaceId:'',title:row.title}} cwd="" backend={backend}
-      chatDraft={props.draft} onChatDraft={props.onDraft} onChatSend={send} onManageSkills={props.onManageSkills} chatBlocked={blocked} chatReadOnly={!!row.promotedTo || !!ticket || moving} onChatAddBot={online?addBot:undefined} chatDelivery={delivery} onChatParticipants={setBots}
+      chatDraft={props.draft} onChatDraft={props.onDraft} onChatSend={send} onManageSkills={props.onManageSkills} onCreateSkill={props.onCreateSkill} chatBlocked={blocked} chatReadOnly={!!row.promotedTo || !!ticket || moving} onChatAddBot={online?addBot:undefined} chatDelivery={delivery} onChatParticipants={setBots}
       agents={props.agents} profiles={props.profiles} onProfilesChange={props.onProfilesChange} disabledProviders={settings.disabledProviders} focused onActivity={()=>{}} onStatus={(_id,s)=>setStatus(s.text)}
       reveal={props.reveal} onRevealed={props.onRevealed} citationReveal={props.citationReveal} onCitationRevealed={props.onCitationRevealed} onOpenThreadCitation={props.onOpenThreadCitation} onFork={fork} menuRequest={request} onMenuDone={()=>setRequest(undefined)} onCopy={text=>act(deckClipboard.writeText(text))}
       chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} replyNames={settings.replyNames} workingPhrases={row.workingPhrases} confirmSteer={settings.confirmSteer} landingTexture={settings.landingTexture} codeRunButtons={false} /> : <p role="status">The chat's machine is unavailable.</p>}</div>

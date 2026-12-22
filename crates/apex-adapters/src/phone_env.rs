@@ -117,6 +117,15 @@ pub(crate) fn add_command_hint(request: &mut TurnRequest, deck: Option<&DeckEnv>
     ));
 }
 
+/// The `skill` command, for a Full agent that has no skill tools.
+pub(crate) fn skills_hint(deck: Option<&DeckEnv>, config: &ParticipantConfig, plan: bool) -> String {
+    if deck.is_none() || !config.has_deck_cli() || config.access != Access::Full || plan {
+        return String::new();
+    }
+    let shell = if cfg!(windows) { " In PowerShell, invoke the executable with & $env:APEX_DECK_BIN." } else { "" };
+    format!("\nDeck keeps skills: short guides for particular kinds of work, some written by the person. When a task clearly calls for one that isn't already attached, find it with \"$APEX_DECK_BIN\" skill search [words] and read it with \"$APEX_DECK_BIN\" skill load <id>. Load at most a few, say which one you used, and load none for simple questions.{shell}\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

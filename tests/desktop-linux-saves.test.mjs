@@ -68,11 +68,11 @@ test('other errors, other windows and other link generations are not retried', a
 
 test('settings and the other raising saves always carry a receipt', async () => {
   const h = harness();
-  for (const [i, cmd] of ['settings_save', 'folder_accept', 'settings_code_mode_set', 'monitor_watch_save'].entries()) {
+  for (const [i, cmd] of ['settings_save', 'folder_accept', 'settings_code_mode_set', 'monitor_watch_save', 'skill_save', 'skill_delete', 'settings_skills_set'].entries()) {
     assert.equal(h.saves.outgoing(1, 1, { id: i, cmd, args: {} }), true, cmd);
   }
   await h.settle();
-  assert.deepEqual(h.sent.map(([, , f]) => f.cmd), Array(4).fill('provenance_execute'));
+  assert.deepEqual(h.sent.map(([, , f]) => f.cmd), Array(7).fill('provenance_execute'));
   assert.equal(h.saves.outgoing(1, 1, { id: 99, cmd: 'session_load', args: {} }), false, 'everything else is left alone');
 });
 

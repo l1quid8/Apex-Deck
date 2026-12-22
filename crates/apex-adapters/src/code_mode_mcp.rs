@@ -1,5 +1,6 @@
 //! Turn-local MCP transport for the existing, permission-checked batch engine.
 use crate::api_tools::{ToolCall, Turn};
+use apex_core::deck_skills::SKILL_TOOLS;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,8 @@ const TOKEN: &str = "APEX_CODE_MODE_TOKEN";
 const MAX: u64 = 131_072;
 pub(crate) const SERVER: &str = "apex-code-mode";
 pub(crate) const HINT: &str = "\nApex Code Mode is available through the apex-code-mode MCP server's deck_code_mode tool. Use ordinary tools when one search or one file answers the question. Use a compact batch for dependent operations or to reduce large intermediate results before they enter context. Each operation still follows Deck permissions; declined operations must not be retried. This is a bounded JSON plan, not JavaScript.\n";
+
+pub(crate) const SKILLS_HINT: &str = "\nDeck keeps skills: short guides for particular kinds of work, some written by the person. When a task clearly calls for one that isn't already attached, find it with the apex-code-mode MCP server's search_skills tool and read it with load_skill, giving your reason. Load at most a few, and none for simple questions.\n";
 
 #[derive(Default)]
 pub(crate) struct Cancellation {
@@ -137,11 +140,10 @@ async fn dispatch(turn: &mut Turn<'_>, request: Value, prefix: &str, serial: u64
         }
         Some("ping") => json!({}),
         Some("tools/list") => {
-            let definition = turn
-                .definitions()
-                .into_iter()
-                .find(|d| d["function"]["name"] == "deck_code_mode");
-            let tools: Vec<Value> = definition.into_iter().map(|d| {
+            let offered = turn.definitions().into_iter().filter(|d| {
+                d["function"]["name"].as_str().is_some_and(|name| name == "deck_code_mode" || SKILL_TOOLS.contains(&name))
+            });
+            let tools: Vec<Value> = offered.map(|d| {
                 let f = &d["function"];
                 json!({"name":f["name"],"description":f["description"],"inputSchema":f["parameters"]})
             }).collect();
@@ -157,9 +159,18 @@ async fn dispatch(turn: &mut Turn<'_>, request: Value, prefix: &str, serial: u64
             let reply = turn.run(&call).await;
             json!({"content":[{"type":"text","text":reply.text}]})
         }
+        // The CLI's own transcript shows these calls, so no second work step.
+        Some("tools/call") if request["params"]["name"].as_str().is_some_and(|name| SKILL_TOOLS.contains(&name)) => {
+            let params = &request["params"];
+            let (text, failed) = match turn.skill_text(params["name"].as_str().unwrap_or(""), &params["arguments"]) {
+                Ok(text) => (text, false),
+                Err(why) => (why, true),
+            };
+            json!({"content":[{"type":"text","text":text}],"isError":failed})
+        }
         _ => {
             return Some(
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Only deck_code_mode is available"}}),
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Only Deck's own tools are available"}}),
             )
         }
     };
@@ -315,6 +326,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(denied["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn skill_tools_are_offered_read_only_and_follow_the_setting() {
+        let skills = apex_core::deck_skills::AgentSkills::new(Default::default(), true);
+        let mut tools = ToolBox::new(&crate::BuildContext { skills: Some(skills.clone()), ..Default::default() });
+        // A turn whose bridge exists only for skills offers no batches.
+        tools.code_mode_policy = crate::code_mode_policy::off();
+        let steps = std::sync::atomic::AtomicUsize::new(0);
+        let progress = |p: apex_core::Progress<'_>| if matches!(p, apex_core::Progress::Work(_)) { steps.fetch_add(1, Ordering::SeqCst); };
+        let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &NoApprover, &progress);
+        let list = dispatch(&mut turn, json!({"id":1,"method":"tools/list"}), "s", 1).await.unwrap();
+        let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, SKILL_TOOLS);
+        let load = json!({"id":2,"method":"tools/call","params":{"name":"load_skill","arguments":{"id":"ui-101","reason":"a form"}}});
+        let reply = dispatch(&mut turn, load.clone(), "s", 2).await.unwrap();
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("# UI 101"));
+        assert_eq!(reply["result"]["isError"], false);
+        assert_eq!(steps.load(Ordering::SeqCst), 0);
+        skills.set_allowed(false);
+        let list = dispatch(&mut turn, json!({"id":3,"method":"tools/list"}), "s", 3).await.unwrap();
+        assert_eq!(list["result"]["tools"], json!([]));
+        assert_eq!(dispatch(&mut turn, load, "s", 4).await.unwrap()["result"]["isError"], true);
+    }
+
+    #[test]
+    fn only_decks_own_server_loads_skills_unasked() {
+        assert!(!crate::mcp::needs_approval_on("apex-code-mode", "load_skill"));
+        assert!(!crate::mcp::needs_approval_on("apex_code_mode", "load_skill"));
+        assert!(crate::mcp::needs_approval_on("other", "load_skill"));
+        assert!(crate::mcp::needs_approval_on("apex-code-mode", "deck_code_mode"));
     }
 
     struct PendingApproval(tokio::sync::Notify);

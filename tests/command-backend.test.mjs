@@ -347,7 +347,7 @@ test('settings changes reach subscribers without altering their payload', async 
 test('every method is accounted for in this file', () => {
   const backend = commandBackend(recording(), stubShell());
   const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
-    'onAssistantNavigate', 'onAssistantStream', 'onFinanceChanged',
+    'onAssistantNavigate', 'onAssistantStream', 'onFinanceChanged', 'onSkillsChanged',
     'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone', 'roomRunnersList']);
   assert.deepEqual(Object.keys(backend).filter(k => !known.has(k)), []);
 });

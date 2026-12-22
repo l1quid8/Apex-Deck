@@ -40,7 +40,7 @@ type ChatProfilesRaw = {
 
 type BackendRow = { tool: AgentTool; chatOk: boolean };
 
-function parseBackends(raw: unknown): BackendRow[] {
+export function parseBackends(raw: unknown): BackendRow[] {
   if (!raw || typeof raw !== "object") return [];
   const r = raw as ChatProfilesRaw;
   const list = (r as { backends?: unknown }).backends;

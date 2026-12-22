@@ -94,7 +94,7 @@ pub(crate) fn report(steps: Vec<events::Step>, on_progress: apex_core::ProgressS
     }
 }
 
-pub use api_tools::LinkedThreadReader;
+pub use api_tools::{web::fetch_public_page, LinkedThreadReader};
 
 /// Where and how command-line participants run.
 #[derive(Debug, Clone, Default)]
@@ -141,6 +141,8 @@ pub struct BuildContext {
     pub observed_addrs: Vec<std::net::IpAddr>,
     /// Optional host-supplied read-only linked sub-thread query hook.
     pub linked_threads: Option<Arc<dyn LinkedThreadReader>>,
+    /// Skills this room's agents may look up themselves. `None` offers no skill tools.
+    pub skills: Option<apex_core::deck_skills::AgentSkills>,
 }
 
 impl BuildContext {
@@ -397,6 +399,7 @@ fn tool_free_agy(mut config: ParticipantConfig, context: &BuildContext) -> Arc<d
         data_dir: context.data_dir.clone(),
         observed_addrs: context.observed_addrs.clone(),
         linked_threads: None,
+        skills: None,
     };
     Arc::new(CliParticipant::new(config).with_context(&chat_context).with_own_login_agy())
 }
@@ -420,6 +423,7 @@ fn tool_free(mut config: ParticipantConfig, context: &BuildContext, live_session
         data_dir: context.data_dir.clone(),
         observed_addrs: context.observed_addrs.clone(),
         linked_threads: if !own_login { context.linked_threads.clone() } else { None },
+        skills: None,
     };
     match &config.backend {
         Backend::OpenAiCompatible { .. } => {

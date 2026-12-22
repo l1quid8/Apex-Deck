@@ -219,6 +219,7 @@ function appHarness(options = {}) {
     usePaneDrag: () => ({ dragging: false }),
     layoutKey: () => '',
     pickerRows: () => [], workInRows: () => [],
+    skillStudio: () => ({ available: () => false, show() {} }),
   };
   const componentNames = new Set(['HostPane','HostAgents','HostMonitors','SettingsPage','ThreadName','ChatPane','ModOverlays','ModStatuses','SectionNavigation','AgentsSection','ApexAgentSources','ApexAgentAll','ApexAgentTasks','ApexAgentWidget','AssistantWorkspace','AssistantVoiceKeeper','AssistantEditor','LibraryView','DeckIcon','NewMenu','TerminalPane','PreviewPane','ProjectSidebar','ThreadTrash','ConnectionDialog','MenuList','Glyph','ProjectFolder','Dividers','ConfirmDialog','PathPrompt','SidebarHandle','RightPanel','ChatRail','ChatView','NewChatDialog']);
   const globalValues = {

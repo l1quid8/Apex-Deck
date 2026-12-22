@@ -1,4 +1,5 @@
 import { completeCommand } from "./daemon/requests.ts";
+import { skillStudio } from "./skillStudio";
 import { dockTarget } from "./composerTarget";
 import { useMultiDraft } from "./useMultiDraft";
 import { useSendApis, ownerRefusal, leaveRefusal } from './threadSendApi';
@@ -270,6 +271,8 @@ export function App() {
   /** The settings section shown, or null while the deck is. */
   const [settingsOpen, setSettingsOpen] = useState<SettingsSection | null>(null);
   /** Search Deck: the setting to mark, the message to land on, and a counter that focuses the field. */
+  /** The machine whose skills Settings shows. */
+  const [skillsHost, setSkillsHost] = useState("local");
   const [settingsJump, setSettingsJump] = useState<{ id: string; nonce: number } | undefined>();
   const [reveal, setReveal] = useState<{ id: string; hostId: string; room: string; target: MessageTarget } | null>(null);
   const [citationReveal, setCitationReveal] = useState<{ id: string; hostId: string; room: string; messageRef: string | null } | null>(null);
@@ -3132,6 +3135,18 @@ export function App() {
       return { supports: (capability) => route.supports?.(capability) === true, call: (cmd, args) => route.call(...([cmd, args] as unknown as Parameters<typeof route.call>)) };
     } catch { return null; }
   };
+  const skillsBackend = (hostId: string) => { try { return backend ? hostBackend(hostId) : null; } catch { return null; } };
+  const openSkills = (hostId: string) => {
+    setSkillsHost(hostId);
+    setSettingsOpen("extensions");
+    setSettingsJump({ id: "extension-skills", nonce: Date.now() });
+  };
+  /** Undefined where the machine's Deck is too old to keep the person's own skills. */
+  const skillCreator = (hostId: string) => {
+    const on = skillsBackend(hostId);
+    if (!on || !skillStudio(on).available()) return undefined;
+    return () => { skillStudio(on).show("create"); openSkills(hostId); };
+  };
   const openSearchPlace = (place: RecentPlace) => {
     const target = place.target, hostId = place.machineId;
     if (target.type === "setting") {
@@ -3662,7 +3677,7 @@ export function App() {
 
         <main ref={canvasRef} className={`canvas section-${section}`} inert={sidePanelFull && !chatShown ? true : undefined} aria-hidden={sidePanelFull && !chatShown ? true : undefined}>
           {chatShown && (openChatRow
-            ? <TalkOnlyChat onManageSkills={() => setSettingsOpen("extensions")} onOpenChat={id => setOpenChat({hostId:openChat!.hostId,room:id})} incomingQuotes={waitingQuotes[subThreadKey(openChat!.hostId, openChat!.room)]?.[0]} onIncomingQuotesTaken={onIncomingQuotesTaken} onQueueQuote={(id, quote) => queueQuote(openChat!.hostId, id, quote)} settings={settings} agents={agents} profiles={profiles} onProfilesChange={saveAgents} key={chatKey(openChat!)} row={openChatRow} chats={chats} onClose={() => setOpenChat(null)}
+            ? <TalkOnlyChat onManageSkills={() => openSkills(openChat!.hostId)} onCreateSkill={skillCreator(openChat!.hostId)} onOpenChat={id => setOpenChat({hostId:openChat!.hostId,room:id})} incomingQuotes={waitingQuotes[subThreadKey(openChat!.hostId, openChat!.room)]?.[0]} onIncomingQuotesTaken={onIncomingQuotesTaken} onQueueQuote={(id, quote) => queueQuote(openChat!.hostId, id, quote)} settings={settings} agents={agents} profiles={profiles} onProfilesChange={saveAgents} key={chatKey(openChat!)} row={openChatRow} chats={chats} onClose={() => setOpenChat(null)}
                 draft={chatDrafts[chatKey(openChat!)] ?? ""} onDraft={(text) => { const key = chatKey(openChat!); setChatDrafts((all) => ({ ...all, [key]: text })); }}
                 onOpenWork={openWorkThread} reveal={reveal && reveal.room === openChat!.room && reveal.hostId === openChat!.hostId ? reveal : undefined} onRevealed={onRevealed}
                 citationReveal={citationReveal && citationReveal.room === openChat!.room && citationReveal.hostId === openChat!.hostId ? citationReveal : undefined} onCitationRevealed={onCitationRevealed}
@@ -3762,7 +3777,7 @@ export function App() {
                         onOpenInBrowser={openInBrowser}
                       />
                     ) : (
-                      <ChatPane {...subThreadPaneProps(pane, paneBackend)} runnerSlot={runnerSlot} onOpenRunnerControls={() => openRunnerControls(pane.id)} onRunner={onRunner} onManageSkills={() => setSettingsOpen("extensions")} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
+                      <ChatPane {...subThreadPaneProps(pane, paneBackend)} runnerSlot={runnerSlot} onOpenRunnerControls={() => openRunnerControls(pane.id)} onRunner={onRunner} onManageSkills={() => openSkills(hostOfPane(pane).hostId)} onCreateSkill={skillCreator(hostOfPane(pane).hostId)} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
                         const origin = designOrigin(pane, workspace);
                         openDesign(path, { ...origin, cwd: originCwd ?? origin.cwd });
                       }} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={findRoom(chats.catalog, hostOfPane(pane).hostId, pane.id)?.workingPhrases} codeRunButtons={settings.codeRunButtons} replyNames={settings.replyNames} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />
@@ -3980,7 +3995,8 @@ export function App() {
           </aside>
         </>}
         {/* Over the deck, not instead of it: terminals and threads keep running underneath. */}
-        {settingsOpen && <SettingsPage section={settingsOpen} onSection={setSettingsOpen} settings={settings} onChange={setSettings} appearanceStudio={appearanceStudio} agents={agents} profiles={profiles} backend={backend} updates={updates} onRestartToUpdate={restartToUpdate} onClose={closeSettings} jump={settingsJump} />}
+        {settingsOpen && <SettingsPage section={settingsOpen} onSection={setSettingsOpen} settings={settings} onChange={setSettings} appearanceStudio={appearanceStudio} agents={agents} profiles={profiles} backend={backend} updates={updates} onRestartToUpdate={restartToUpdate} onClose={closeSettings} jump={settingsJump}
+          skills={{ machines: chatMachines, host: skillsHost, onHost: setSkillsHost, backend: skillsBackend(skillsHost) }} />}
       </div>
       {question && <ConfirmDialog question={question} onCancel={() => setQuestion(null)} />}
       {connectionDialog && backend.hosts && <ConnectionDialog mode={connectionDialog} hosts={hostList} api={backend.hosts}

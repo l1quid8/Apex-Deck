@@ -136,6 +136,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     financeSync: (itemId = null) => call<import("./types").FinanceSnapshot>("finance_sync", { itemId }),
     financeItemUnlink: (itemId) => call<import("./types").FinanceSnapshot>("finance_item_unlink", { itemId }),
     onFinanceChanged: (cb) => transport.listen("finance-changed", () => cb()),
+    onSkillsChanged: (cb) => transport.listen("skills-changed", () => cb()),
     agentModels: (tool) => call<ModelChoice[]>("agent_models", { tool }),
     personaDraft: (writer, idea, taken) => call<PersonaDraftResult>("persona_draft", { writer, idea, taken }),
     workspaceRead: (target, cwd) => call<string | null>("workspace_read", { target, cwd }),
