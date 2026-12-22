@@ -600,24 +600,7 @@ impl Host {
                     let Some(host) = host_weak.upgrade() else {
                         return Err("host shut down".into());
                     };
-                    let _maintenance = host.maintenance.enter()?;
-                    let handle = host.handle(&thread_id)?;
-                    let error = Mutex::new(None);
-                    let batch = handle
-                        .runtime
-                        .begin_post_with_speaker(
-                            apex_core::Speaker::Bot(apex_core::ParticipantId::new("deck")),
-                            &message_text,
-                            Some(vec![bot_id]),
-                            &host.turn_sink(&thread_id, &handle, &error),
-                        )
-                        .await?;
-                    if let Some(why) = error.into_inner().unwrap() {
-                        return Err(why);
-                    }
-                    host.checkpoint_room(&handle, &thread_id).await?;
-                    host.run_batch_in_background(thread_id, handle, batch);
-                    Ok(())
+                    host.start_reconcile_turn(thread_id, bot_id, message_text).await
                 })
             }));
 
@@ -2967,6 +2950,7 @@ impl Host {
             return serde_json::to_value(crate::runner::service::RunnerMutation::Applied(receipt))
                 .map_err(|e| e.to_string());
         }
+        self.refuse_archived_task_thread(&input.id)?;
         let handle = self.handle(&input.id)?;
         if input
             .expected_room_revision
@@ -6541,6 +6525,7 @@ impl Host {
     /// in place of the messages so far. The transcript itself is kept. Returns
     /// when the summary is saved; its progress arrives as `room-event` events.
     pub async fn room_compact(&self, id: String) -> Result<(), String> {
+        self.refuse_archived_task_thread(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
         self.require_idle(&id)?;
@@ -6618,6 +6603,7 @@ impl Host {
 
     /// Curate between turns with the same verified tool-free builder as talk-only rooms.
     pub async fn room_curate(&self, id: String) -> Result<CurateReply, String> {
+        self.refuse_archived_task_thread(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
         self.require_idle(&id)?;
@@ -7514,6 +7500,34 @@ impl Host {
             let _maintenance = maintenance;
             snapshots.delete(&thread);
         });
+    }
+
+    /// The turn the fold queue asks for when a copy's changes don't apply.
+    pub(crate) async fn start_reconcile_turn(
+        self: &Arc<Self>,
+        thread_id: String,
+        bot_id: ParticipantId,
+        message_text: String,
+    ) -> Result<(), String> {
+        let _maintenance = self.maintenance.enter()?;
+        self.refuse_archived_task_thread(&thread_id)?;
+        let handle = self.handle(&thread_id)?;
+        let error = Mutex::new(None);
+        let batch = handle
+            .runtime
+            .begin_post_with_speaker(
+                apex_core::Speaker::Bot(apex_core::ParticipantId::new("deck")),
+                &message_text,
+                Some(vec![bot_id]),
+                &self.turn_sink(&thread_id, &handle, &error),
+            )
+            .await?;
+        if let Some(why) = error.into_inner().unwrap() {
+            return Err(why);
+        }
+        self.checkpoint_room(&handle, &thread_id).await?;
+        self.run_batch_in_background(thread_id, handle, batch);
+        Ok(())
     }
 
     pub fn room_delete(&self, id: String) -> Result<(), String> {

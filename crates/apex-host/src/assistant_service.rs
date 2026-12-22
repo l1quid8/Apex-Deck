@@ -1259,6 +1259,19 @@ impl Host {
         self.assistant_changed(&owner.workspace_id);
     }
 
+    /// An archived task's chat is for reading. Every way of starting an agent
+    /// in a thread that skips `assistant_continue_thread` asks this first.
+    pub(crate) fn refuse_archived_task_thread(&self, id: &str) -> Result<(), String> {
+        let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let task = self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?;
+        match task.as_ref().and_then(archived_refusal) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
     /// Intercept a human post into an assistant-owned execution thread so a
     /// review continuation becomes a new, durable run and invalidates the old
     /// review snapshot. Questions and approvals must be answered through their
@@ -2615,10 +2628,17 @@ fn verify_read_only_workers(mode: TaskMode, profiles: &[ParticipantConfig]) -> R
     Ok(())
 }
 
+fn archived_refusal(task: &AssistantTask) -> Option<String> {
+    task.result_data
+        .as_ref()
+        .is_some_and(|data| !data["archivedAtMs"].is_null())
+        .then(|| "This task is archived, so it can't run again. You can still read the conversation.".into())
+}
+
 /// Why this task's worker chat can't start another turn, if it can't.
 pub(crate) fn task_continuation_refusal(task: &AssistantTask) -> Option<String> {
-    if task.result_data.as_ref().is_some_and(|data| !data["archivedAtMs"].is_null()) {
-        return Some("This task is archived, so it can't run again. You can still read the conversation.".into());
+    if let Some(refusal) = archived_refusal(task) {
+        return Some(refusal);
     }
     if task.status == TaskStatus::Interrupted && has_pending_integration(task) {
         return Some("Reconcile the interrupted project integration before continuing this task.".into());
@@ -3886,6 +3906,76 @@ mod tests {
         assert!(archived.result_data.as_ref().unwrap()["archivedAtMs"].is_u64());
         assert!(!worktree.exists());
         assert_eq!(f.host.room_state(child).unwrap()["snapshot"]["transcript"], transcript_before);
+    }
+
+    fn loop_start(room: &str, request_id: &str) -> crate::runner::service::RunnerStartInput {
+        crate::runner::service::RunnerStartInput {
+            id: room.into(),
+            request_id: request_id.into(),
+            expected_room_revision: None,
+            runner: crate::runner::service::RunnerStartPayload {
+                schema_version: crate::runner::SCHEMA_VERSION,
+                kind: crate::runner::RunnerKind::Loop,
+                objective: None,
+                prompt: Some("Check the build".into()),
+                interval_seconds: Some(3600),
+                workers: vec!["null".into()],
+                checker: None,
+                limits: crate::runner::RunnerLimits::default_loop_limits(),
+                checks: vec![],
+            },
+        }
+    }
+
+    fn archived_thread(f: &Fixture, request_id: &str) -> String {
+        let task = failed_isolated_task(f, request_id);
+        f.runtime.block_on(f.host.assistant_task_action(archive_action(f, &task))).unwrap();
+        task.execution_thread_id.unwrap()
+    }
+
+    const ARCHIVED: &str = "This task is archived, so it can't run again. You can still read the conversation.";
+
+    #[test]
+    fn archived_task_thread_refuses_goals_and_loops() {
+        let f = fixture();
+        let child = archived_thread(&f, "req-archived-loop");
+
+        let error = f.runtime.block_on(f.host.room_runner_start(loop_start(&child, "archived-closed"))).unwrap_err();
+        assert_eq!(error, ARCHIVED);
+        assert!(f.host.handle(&child).is_err(), "the refusal must not reopen the chat");
+
+        // Reading it opens the chat; a loop is still refused.
+        f.host.room_state(child.clone()).unwrap();
+        let error = f.runtime.block_on(f.host.room_runner_start(loop_start(&child, "archived-open"))).unwrap_err();
+        assert_eq!(error, ARCHIVED);
+        assert!(f.host.runner_service.lock().unwrap().state(&child).unwrap().is_none());
+    }
+
+    #[test]
+    fn archived_task_thread_refuses_every_other_way_to_start_an_agent() {
+        let f = fixture();
+        let child = archived_thread(&f, "req-archived-agents");
+        let null = ParticipantId::new("null");
+        let closed = f.runtime.block_on(f.host.wake_agent(&child, &null, "@null carry on".into()));
+        assert_eq!(closed, Err(ARCHIVED.to_string()));
+        assert!(f.host.handle(&child).is_err(), "the refusal must not reopen the chat");
+
+        let transcript = f.host.room_state(child.clone()).unwrap()["snapshot"]["transcript"].clone();
+        let results = f.runtime.block_on(async {
+            vec![
+                ("wake", f.host.wake_agent(&child, &null, "@null carry on".into()).await),
+                ("fold", f.host.start_reconcile_turn(child.clone(), null.clone(), "Fix the conflict.".into()).await),
+                ("compact", f.host.room_compact(child.clone()).await),
+                ("curate", f.host.room_curate(child.clone()).await.map(|_| ())),
+                ("post", f.host.room_post(child.clone(), "carry on".into()).await),
+                ("post to", f.host.room_post_to(child.clone(), "carry on".into(), vec![null.clone()]).await),
+                ("turn", f.host.room_turn(child.clone(), vec![null.clone()], None).await),
+            ]
+        });
+        for (path, result) in results {
+            assert_eq!(result, Err(ARCHIVED.to_string()), "{path}");
+        }
+        assert_eq!(f.host.room_state(child).unwrap()["snapshot"]["transcript"], transcript);
     }
 
     fn budget_paused_wait_task(f: &Fixture, request_id: &str, wait: RoomEvent, stop_first: bool) -> AssistantTask {

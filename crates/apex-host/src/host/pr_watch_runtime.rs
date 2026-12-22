@@ -263,6 +263,7 @@ impl Host {
         agent: &ParticipantId,
         note: String,
     ) -> Result<(), String> {
+        self.refuse_archived_task_thread(room)?;
         self.refuse_moved_chat(room)?;
         if !self.rooms.lock().unwrap().contains_key(room) {
             self.room_open(room.to_owned(), vec![], RoomOptions::default(), None, true)?;
