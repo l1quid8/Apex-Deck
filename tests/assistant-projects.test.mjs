@@ -29,6 +29,13 @@ test('assignments waiting for review remain active until explicitly completed',(
   assert.equal(activeProjectTask({status:'cancelled',resultData:{leaseHeld:true}}),true);
   assert.equal(activeProjectTask({status:'cancelled',resultData:{leaseHeld:false}}),false);
 });
+test('an archived failed or interrupted task is finished unless it still holds a checkout',()=>{
+  for(const status of ['failed','interrupted']){
+    assert.equal(activeProjectTask({status,resultData:{archivedAtMs:5}}),false);
+    assert.equal(activeProjectTask({status,resultData:{archivedAtMs:null}}),true);
+    assert.equal(activeProjectTask({status,resultData:{archivedAtMs:5,leaseHeld:true}}),true);
+  }
+});
 const source={project,taskId:'task',attempt:1,runId:'run',expectedTaskRevision:7,text:'Verified result',kind:'fact'};
 function client(call) {return createProjectMemoryClient({assistant,route:{supports:()=>true,call},assertAvailable(){},assertBinding(candidate){assert.deepEqual(candidate,project);}});}
 test('scratch is staged separately and explicit promotion sends only inspected provenance',async()=>{

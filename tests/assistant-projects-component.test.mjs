@@ -459,3 +459,13 @@ test('Assign projects lists assignments Deck no longer knows so they can be remo
   find(tree,node=>node.type==='form').props.onSubmit({preventDefault(){}});await tick();
   assert.deepEqual(saved,[{expectedRevision:record.revision,projects:[{project,tools:'ask'}]}]);
 });
+
+for(const status of ['failed','interrupted'])test(`an archived ${status} task offers no Retry, Resume or Cancel, and an unarchived one keeps them`,async()=>{
+  const open=async extra=>{const h=harness({taskScopes:[{project,owner}]},{...baseTask,status,mode:'isolated',executionThreadId:'thread',...extra});let tree=h.render();await tick();tree=h.render();find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-task').props.onClick();return h.render();};
+  let tree=await open({});
+  assert.ok(button(tree,'Retry task'));assert.ok(button(tree,'Cancel task'));
+  assert.ok(button(await open({desiredState:'paused'}),'Resume task'));
+  tree=await open({desiredState:'paused',resultData:{archivedAtMs:5}});
+  for(const label of ['Retry task','Resume task','Cancel task'])assert.equal(button(tree,label),null,label);
+  assert.ok(button(tree,'Open worker thread'));assert.ok(button(tree,'Delete'));
+});

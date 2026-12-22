@@ -1,5 +1,5 @@
 import { createContext } from 'react';
-import type { AssistantTask } from './assistantTaskModel.ts';
+import { isArchivedTask, type AssistantTask } from './assistantTaskModel.ts';
 import type { PersonalTask } from './personalAssistant.ts';
 
 /** Where a task belongs in the Tasks list. */
@@ -32,7 +32,8 @@ export type TaskSummary = {
 export const projectTaskKey = (hostId: string, workspaceId: string, id: string) => `project:${hostId}:${workspaceId}:${id}`;
 export const personalTaskKey = (hostId: string, id: string, assistantId?: string) => assistantId ? JSON.stringify(["personal", hostId, assistantId, id]) : `personal:${hostId}:${id}`;
 
-export function projectTaskGroup(task: Pick<AssistantTask, 'status'>): TaskGroup {
+export function projectTaskGroup(task: Pick<AssistantTask, 'status' | 'resultData'>): TaskGroup {
+  if (isArchivedTask(task)) return 'finished';
   if (['proposed', 'needs_clarification', 'needs_you', 'ready_for_review', 'interrupted'].includes(task.status)) return 'needsYou';
   if (['queued', 'running', 'applying'].includes(task.status)) return 'active';
   return 'finished';

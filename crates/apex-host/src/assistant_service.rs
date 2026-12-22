@@ -4327,7 +4327,8 @@ mod tests {
         assert_eq!(saved_transcript(&f, &child), before);
     }
 
-    fn reviewable_delegation(f: &Fixture) -> (AssistantTask, String, String) {
+    /// A personal assistant with the fixture's project assigned to it.
+    fn assistant_with_project(f: &Fixture) -> (String, crate::personal_workspace::ProjectRef) {
         std::fs::write(f.data.join("host-id"),"owner").unwrap();
         let assistant = f.host.personal_create(crate::personal::CreateInput {
             name:"Ada".into(),style:String::new(),folder:f.owner.cwd.clone(),
@@ -4337,9 +4338,14 @@ mod tests {
         let project = crate::personal_workspace::ProjectRef {host_id:assistant.host_id.clone(),workspace_id:f.owner.workspace_id.clone(),cwd:f.root.canonicalize().unwrap().to_string_lossy().into_owned()};
         f.host.session_save(json!({"version":1,"workspaces":[{"id":project.workspace_id,"hostId":project.host_id,"path":project.cwd}]})).unwrap();
         f.host.change_assistant(&assistant.id, |a| {a.projects=vec![crate::personal_workspace::AssistantProjectBinding {project:project.clone(),tools:crate::personal_workspace::ProjectTools::Ask}];Ok(())}).unwrap();
-        let accepted=f.host.personal_send(&assistant.id,"delegate-source","Please inspect login").unwrap();
-        let current=f.host.personal_get(&assistant.id).unwrap();
-        let input=crate::assistant_delegation::DelegationInput {assistant_id:assistant.id.clone(),project,source_event_id:accepted.event_id,delegation_id:"delegation".into(),brief:"Inspect login".into(),destination:TaskDestination {thread_id:Some("parent".into()),workers:vec!["null".into()],new_thread: false, new_thread_title: None},mode:TaskMode::ReadOnly,review_criteria:vec![],expected_revision:current.revision};
+        (assistant.id, project)
+    }
+
+    fn reviewable_delegation(f: &Fixture) -> (AssistantTask, String, String) {
+        let (assistant_id, project) = assistant_with_project(f);
+        let accepted=f.host.personal_send(&assistant_id,"delegate-source","Please inspect login").unwrap();
+        let current=f.host.personal_get(&assistant_id).unwrap();
+        let input=crate::assistant_delegation::DelegationInput {assistant_id:assistant_id.clone(),project,source_event_id:accepted.event_id,delegation_id:"delegation".into(),brief:"Inspect login".into(),destination:TaskDestination {thread_id:Some("parent".into()),workers:vec!["null".into()],new_thread: false, new_thread_title: None},mode:TaskMode::ReadOnly,review_criteria:vec![],expected_revision:current.revision};
         let receipt=f.host.prepare_personal_delegation(input).unwrap();
         let task=f.host.assistant_tasks.get(receipt["taskId"].as_str().unwrap()).unwrap().unwrap();
         f.runtime.block_on(f.host.assistant_task_action(AssistantActionInput {task_id:task.id.clone(),revision:task.revision,owner:task.owner.clone(),action:"approve".into(),mode:Some(TaskMode::ReadOnly),text:None,destination:task.destination.clone(),new_worker_profiles:vec![],checks:None,spend_limit_micros:None})).unwrap();
@@ -4347,7 +4353,7 @@ mod tests {
         assert_eq!(task.status, TaskStatus::ReadyForReview);
         settled(f, &task);
         let child = task.execution_thread_id.clone().unwrap();
-        (task, child, assistant.id)
+        (task, child, assistant_id)
     }
 
     fn assert_retry_refused(f: &Fixture, child: &str, refusal: &str) {
@@ -4628,6 +4634,36 @@ mod tests {
         assert!(replace_assignment(&f).unwrap_err().starts_with("Finish or cancel"), "it can still be retried");
         f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
         replace_assignment(&f).unwrap();
+    }
+
+    fn unassign_projects(f: &Fixture, assistant: &str) -> Result<(), String> {
+        f.host.workspace_projects(&f.host.personal_get(assistant).unwrap(), vec![]).map(|_| ())
+    }
+
+    #[test]
+    fn an_archived_failed_task_lets_its_project_leave_the_assistant() {
+        let f = fixture();
+        let (assistant, _) = assistant_with_project(&f);
+        let task = failed_isolated_task(&f, "req-archived-unassign");
+        settled(&f, &task);
+        assert!(unassign_projects(&f, &assistant).unwrap_err().starts_with("Finish or cancel"), "it can still be retried");
+        f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
+        unassign_projects(&f, &assistant).unwrap();
+    }
+
+    #[test]
+    fn a_task_holding_the_checkout_keeps_its_project_assigned() {
+        let f = fixture();
+        let (assistant, _) = assistant_with_project(&f);
+        let task = failed_isolated_task(&f, "req-leased-unassign");
+        let save = |held: bool| {
+            let latest = f.host.assistant_tasks.get(&task.id).unwrap().unwrap();
+            f.host.assistant_tasks.set_result_data(&latest.id, latest.revision, &latest.owner, Some(json!({"archivedAtMs": 1, "leaseHeld": held}))).unwrap();
+        };
+        save(true);
+        assert!(unassign_projects(&f, &assistant).unwrap_err().starts_with("Finish or cancel"));
+        save(false);
+        unassign_projects(&f, &assistant).unwrap();
     }
 
     #[test]

@@ -107,7 +107,7 @@ import { SearchDeck } from "./SearchDeck.tsx";
 import type { MessageTarget, RecentPlace, SearchPort } from "./globalSearch.ts";
 import { CATALOG_ENTRIES, CATALOG_SECTIONS, searchSettings } from "./settingsCatalog.ts";
 import { monitorAttentionEntries, reconcileMonitorHost, withMonitorSnapshot, type MonitorAttentionState } from "./monitorAttention.ts";
-import { assistantTaskAttentionSignal } from "./monitorAttention.ts";
+import { assistantTaskAttentionCount, assistantTaskAttentionSignal } from "./monitorAttention.ts";
 import { currentAssistantRegistry as selectCurrentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState } from "./assistantRegistry.ts";
 import { assistantMessageArgs, clearPendingRequest, loadPendingRequest, savePendingRequest, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest, type AssistantTask, type HandoffBatch, handoffPreparationArgs, taskChatRemovalBlock } from "./assistantTaskModel.ts";
 import { assistantStatus, assistantWorkItems, delegatedTasksForAssistant, type WorkItem } from "./assistantStatus";
@@ -2376,7 +2376,7 @@ export function App() {
           if (details.length) next[workspaceId] = details; else delete next[workspaceId];
           return next;
         });
-        setAssistantTaskCounts((all) => ({ ...all, [workspaceId]: snapshot.tasks.filter((task) => ['proposed','needs_clarification','needs_you','ready_for_review','failed','interrupted'].includes(task.status)).length }));
+        setAssistantTaskCounts((all) => ({ ...all, [workspaceId]: assistantTaskAttentionCount(snapshot.tasks) }));
         setAssistantTaskSignals((all) => {
           if (!signal && !(workspaceId in all)) return all;
           if (signal && JSON.stringify(all[workspaceId]) === JSON.stringify(signal)) return all;
