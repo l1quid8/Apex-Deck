@@ -1644,6 +1644,7 @@ impl ConcurrentRoom {
             _ => batch.client_message_id.clone(),
         };
         room.set_reply_client_message(reply_id);
+        room.set_reply_model(Some((ticket.id.clone(), participant.config().backend.model_setting())));
         let before_len = room.transcript().len();
         let approval = unattended.action.into_inner().unwrap();
         let next = if let Some(action) = approval {
@@ -1667,6 +1668,7 @@ impl ConcurrentRoom {
         };
         let produced = room.transcript()[before_len..].iter().map(|m| m.seq).collect();
         room.set_reply_client_message(None);
+        room.set_reply_model(None);
         drop(editor);
         drop(room);
         // Mentions are returned only after this turn's copy has finished

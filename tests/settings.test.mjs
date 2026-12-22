@@ -9,7 +9,7 @@ test("no settings file gives the defaults", () => {
 });
 
 test("saved values are kept", () => {
-  const saved = { version: 1, disabledProviders: ["grok"], newThread: { policy: "round_robin", max_bot_hops: 5, status_emojis: true }, newBotAccess: "ask", userName: "Tyler", userNickname: "Ty", terminal: { fontSize: 15, scrollback: 10000 }, preview: { openExternally: ["github.com"] }, confirmSteer: false, statusEmojis: true, codeRunButtons: false, botChips: { tool: false, effort: true, usage: false }, thinkingIndicator: { shape: "torus", random: true, hex: "#00FF88", cycle: false } };
+  const saved = { version: 1, disabledProviders: ["grok"], newThread: { policy: "round_robin", max_bot_hops: 5, status_emojis: true }, newBotAccess: "ask", userName: "Tyler", userNickname: "Ty", terminal: { fontSize: 15, scrollback: 10000 }, preview: { openExternally: ["github.com"] }, confirmSteer: false, statusEmojis: true, codeRunButtons: false, replyNames: "both", botChips: { tool: false, effort: true, usage: false }, thinkingIndicator: { shape: "torus", random: true, hex: "#00FF88", cycle: false } };
   assert.deepEqual(readSettings(saved), { ...saved, apexCodeMode: "auto" });
 });
 
@@ -65,6 +65,9 @@ test("run buttons on code blocks are on until turned off", () => {
   assert.equal(readSettings({}).codeRunButtons, true, "an older file without the key keeps them on");
   assert.equal(readSettings({ codeRunButtons: false }).codeRunButtons, false);
   assert.equal(readSettings({ codeRunButtons: "no" }).codeRunButtons, true, "only true or false count");
+  assert.equal(readSettings({}).replyNames, "name", "an older file keeps showing agent names");
+  assert.equal(readSettings({ replyNames: "model" }).replyNames, "model");
+  assert.equal(readSettings({ replyNames: "loud" }).replyNames, "name");
 });
 
 test("status emojis are off by default and survive a read", () => {

@@ -136,8 +136,8 @@ fn room_options_shape() {
 #[test]
 fn room_event_shapes() {
     let id = ParticipantId::new("opus");
-    let human = Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 0, speaker: Speaker::Human, text: "hi".into(), at: None };
-    let bot = Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 1, speaker: Speaker::Bot(id.clone()), text: "hello".into(), at: None };
+    let human = Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, model: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 0, speaker: Speaker::Human, text: "hi".into(), at: None };
+    let bot = Message { origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, model: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 1, speaker: Speaker::Bot(id.clone()), text: "hello".into(), at: None };
 
     assert_eq!(
         to_value(RoomEvent::MessageAdded { message: human }).unwrap(),
@@ -147,6 +147,10 @@ fn room_event_shapes() {
         to_value(RoomEvent::MessageAdded { message: bot }).unwrap(),
         json!({ "type": "message_added", "message": { "seq": 1, "speaker": { "kind": "bot", "id": "opus" }, "text": "hello" } })
     );
+    // Replies saved before the model was recorded still load, and say nothing about it.
+    let old: Message = serde_json::from_value(json!({ "seq": 1, "speaker": { "kind": "bot", "id": "opus" }, "text": "hello" })).unwrap();
+    assert_eq!(old.model, None);
+    assert_eq!(to_value(Message { model: Some("claude-opus-5-5".into()), ..old }).unwrap()["model"], "claude-opus-5-5");
     assert_eq!(to_value(RoomEvent::TurnStarted { id: id.clone() }).unwrap(), json!({ "type": "turn_started", "id": "opus" }));
     assert_eq!(
         to_value(RoomEvent::Delta { id: id.clone(), text: "he".into() }).unwrap(),

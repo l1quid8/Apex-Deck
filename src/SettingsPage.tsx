@@ -19,6 +19,7 @@ import { providerEnabled } from "./providers";
 import { CALL_VOICES, DEFAULT_LIVE_MODEL, DEFAULT_META_MODEL, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, LIVE_MODELS, LIVE_SUBSCRIPTION_NOTICE, META_MODELS, REALTIME_MODELS, REALTIME_VOICES, defaultVoiceOf, readVoiceSettings, realtimeVoiceLabel } from "./voice/settings";
 import { VoiceSampleButton } from "./voice/VoiceSampleButton";
 import { CALL_LOOKS, voiceLabel } from "./voice/callView";
+import { REPLY_NAME_CHOICES, readReplyNames } from "./replyNames";
 import { FONT_SIZES, MAX_ROUNDS, SCROLLBACK_CHOICES, keyNamesIn, type AppSettings } from "./settings";
 import { HostsSettings } from "./HostsSettings";
 import { LegacyImportPanel } from "./LegacyImportScreen";
@@ -541,6 +542,11 @@ function General({ settings, onChange, backend: _backend, updates: _updates, onR
       </div>
       <Row id="run-buttons" label="Run buttons on code blocks" note="Shell blocks in an agent's reply get a Run button. Clicking it runs the block in the thread's folder on the thread's host.">
         <input type="checkbox" aria-label="Run buttons on code blocks" checked={settings.codeRunButtons} onChange={e=>onChange({ ...settings, codeRunButtons: e.target.checked })} />
+      </Row>
+      <Row id="reply-names" label="Name on replies" note="What shows above each reply in a conversation. Replies made before this setting existed show only the agent's name.">
+        <select aria-label="Name on replies" value={settings.replyNames} onChange={e=>onChange({ ...settings, replyNames: readReplyNames(e.target.value) })}>
+          {REPLY_NAME_CHOICES.map(choice=><option key={choice.value} value={choice.value}>{choice.value==='both' ? 'Agent name and model' : choice.label}</option>)}
+        </select>
       </Row>
     </div>
     <div className="settings-card">

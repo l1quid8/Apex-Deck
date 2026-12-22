@@ -97,6 +97,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'reply-suggestions', section: 'general', label: 'Suggestions after a reply', keywords: ['decision','card','next','steps','off','merge'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'reply-suggestions' },
   { id: 'telemetry-layer', section: 'general', label: 'Emoji Telemetry & Simplification', keywords: ['emoji','telemetry','simplification','concise','persona','minimal','full','off'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'telemetry-layer' },
   { id: 'run-buttons', section: 'general', label: 'Run buttons on code blocks', keywords: ['run','code','blocks','shell'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'run-buttons' },
+  { id: 'reply-names', section: 'general', label: 'Name on replies', keywords: ['reply','name','model','agent','subtitle','heading','conversation'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'reply-names' },
   // General no longer holds storage, remembered models, import or version: those
   // rows live on Data & storage and About, so the entries point at their real homes.
   { id: 'storage', section: 'data', label: 'Saved work location', keywords: ['saved','folder','location','finder','storage','data','show'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'storage' },

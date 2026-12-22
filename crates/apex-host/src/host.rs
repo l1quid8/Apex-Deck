@@ -222,6 +222,7 @@ pub struct Host {
     pub(crate) review_requests: crate::triage_review_ledger::ReviewLedger,
     pub(crate) thread_git: crate::thread_git::ThreadGit,
     pr_watch: crate::pr_watch::PrWatch,
+    plan_retries: crate::plan_refresh::PlanRetries,
     /// Background commands agents handed Deck with `task run`.
     pub(crate) command_wake: Arc<crate::command_wake::CommandWake>,
     pub(crate) print_grants: crate::print_grants::PrintGrants,
@@ -508,6 +509,7 @@ impl Host {
             review_requests: crate::triage_review_ledger::ReviewLedger::new(&paths.data),
             thread_git: crate::thread_git::ThreadGit::new(&paths.data),
             pr_watch: crate::pr_watch::PrWatch::load(&paths.data),
+            plan_retries: Default::default(),
             command_wake: Arc::new(crate::command_wake::CommandWake::load(&paths.data)),
             print_grants: crate::print_grants::PrintGrants::new(&paths.data),
             task_branches: Arc::new(crate::task_branches::TaskBranches::new(&paths.data)),
@@ -1766,10 +1768,45 @@ impl Host {
                 if let Some(plan) = plan {
                     // The model rides along so a chat with two models of one
                     // provider shows each its own group.
-                    host.room_event(&room, RoomEvent::plan_for(&plan, model));
+                    host.room_event(&room, RoomEvent::plan_for(&plan, model.clone()));
                 }
+                host.retry_plan_later(room, tool, model, context);
             });
         }
+    }
+
+    /// When the provider refused the last read, ask again once it allows it.
+    fn retry_plan_later(
+        self: &Arc<Self>,
+        room: String,
+        tool: AgentTool,
+        model: Option<String>,
+        context: BuildContext,
+    ) {
+        let Some(asked) = apex_adapters::plan_usage_retry_in(tool, model.as_deref()) else {
+            return;
+        };
+        let Some(claim) = self.plan_retries.claim(&room, tool, model.as_deref()) else {
+            return;
+        };
+        let host = Arc::downgrade(self);
+        self.runtime.spawn(async move {
+            let _claim = claim;
+            crate::plan_refresh::until_answered(asked, tokio::time::sleep, || async {
+                // The wait holds neither the host nor the maintenance gate, so
+                // it never keeps an update or a closing app waiting.
+                let host = host.upgrade()?;
+                host.handle(&room).ok()?;
+                let _maintenance = host.maintenance.enter().ok()?;
+                let plan =
+                    apex_adapters::plan_usage_after_turn(tool, model.as_deref(), &context).await;
+                if let Some(plan) = plan {
+                    host.room_event(&room, RoomEvent::plan_for(&plan, model.clone()));
+                }
+                apex_adapters::plan_usage_retry_in(tool, model.as_deref())
+            })
+            .await;
+        });
     }
 
     /// Open group chat `id`, restoring saved data before creating a new room.
@@ -9524,6 +9561,9 @@ fn history_mismatch(saved: &[apex_core::Message], message: &apex_core::Message) 
             if existing.late_reply_from != message.late_reply_from {
                 differs.push("late reply label".into());
             }
+            if existing.model != message.model {
+                differs.push("model".into());
+            }
             if existing.servers != message.servers {
                 differs.push("tool servers".into());
             }
@@ -12339,7 +12379,7 @@ mod tests {
             origin: None,
             client_message_id: None,
             reply_to_client_message_id: None,
-            late_reply_from: None,
+            late_reply_from: None, model: None,
             servers: vec![],
             skills: vec![],
             dropped_skills: vec![],
@@ -18543,7 +18583,7 @@ done
         let other = host.save_attachment("other", "private.png", png).unwrap();
         let mut saved = host.store.room("source").unwrap().unwrap();
         saved.snapshot.transcript.push(apex_core::Message {
-            late_reply_from: None,
+            late_reply_from: None, model: None,
             origin_seq: None,
             origin: None,
             client_message_id: None,
@@ -18602,7 +18642,7 @@ done
             .unwrap();
         let mut saved = host.store.room("source").unwrap().unwrap();
         saved.snapshot.transcript.push(apex_core::Message {
-            late_reply_from: None,
+            late_reply_from: None, model: None,
             origin_seq: None,
             origin: None,
             client_message_id: None,
@@ -20929,7 +20969,7 @@ mod assistant_permission_delivery_tests {
             origin: None,
             origin_seq: None,
             client_message_id: Some("msg-reuse-1".into()),
-            late_reply_from: None,
+            late_reply_from: None, model: None,
             servers: Vec::new(),
             skills: Vec::new(),
             dropped_skills: Vec::new(),

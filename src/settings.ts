@@ -9,6 +9,7 @@ import type { Access, ParticipantConfig, RoomOptions, TurnPolicy } from "./types
 import { isChipStyle, type ChipParts } from "./botChip.ts";
 import { accentHex, readAppearance, themeMode, type AppearanceSettings, type AppearanceValues } from "./themes.ts";
 import { readAppearanceDraft, type AppearanceDraft } from "./appearanceDraft.ts";
+import { DEFAULT_REPLY_NAMES, readReplyNames, type ReplyNames } from "./replyNames.ts";
 import { DEFAULT_THINKING_INDICATOR, readThinkingIndicator, type ThinkingIndicator } from "./thinkingMotion.ts";
 
 /** The glyph field behind empty threads. Saved only after a user changes it; older files omit it. */
@@ -81,6 +82,8 @@ export interface AppSettings {
   statusEmojis: boolean;
   /** Show a Run button on shell code blocks in a bot's reply. */
   codeRunButtons: boolean;
+  /** What the heading over each reply names: the agent, its model, or both. */
+  replyNames: ReplyNames;
   /** What the bot chips under the message box show. */
   botChips: ChipParts;
   /** The shape and colour of the busy indicator beside a working bot. */
@@ -104,6 +107,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   confirmSteer: true,
   statusEmojis: false,
   codeRunButtons: true,
+  replyNames: DEFAULT_REPLY_NAMES,
   botChips: { tool: true, effort: true, usage: true },
   thinkingIndicator: DEFAULT_THINKING_INDICATOR,
 };
@@ -168,6 +172,7 @@ export function readSettings(raw: unknown, legacyDisabled?: unknown): AppSetting
     confirmSteer: typeof saved.confirmSteer === "boolean" ? saved.confirmSteer : d.confirmSteer,
     statusEmojis,
     codeRunButtons: typeof saved.codeRunButtons === "boolean" ? saved.codeRunButtons : d.codeRunButtons,
+    replyNames: readReplyNames(saved.replyNames),
     botChips: readBotChips(saved.botChips),
     thinkingIndicator: readThinkingIndicator(saved.thinkingIndicator),
     ...(appearance ? { appearance } : {}),

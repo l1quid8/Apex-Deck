@@ -423,6 +423,7 @@
 .ph-cut { font-size: 13px; color: var(--muted); border-left: 2px solid var(--line); padding: 4px 0 4px 10px; margin: 0 0 16px !important; }
 .ph-by { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
 .ph-by > span { color: var(--agent-color, var(--accent)); }
+.ph-by small { display: block; margin-top: 1px; font-size: 11px; font-weight: 400; color: var(--muted); overflow-wrap: anywhere; }
 .ph-msg > p { font-size: 15px; line-height: 1.55; white-space: pre-wrap; }
 .ph-msg > .late-reply-label { font-size: 12px; white-space: normal; }
 .ph-msg.human { background: var(--panel-2); padding: 10px 14px; border-radius: 18px 18px 4px 18px; margin-left: auto; width: fit-content; max-width: 85%; }
@@ -641,8 +642,7 @@
   box-sizing: border-box;
   width: min(340px, 100% - var(--pull-l) - var(--pull-r));
   max-height: max(0px, calc(100% - var(--agent-top) - max(10px, env(safe-area-inset-bottom))));
-  border: 1px solid var(--line);
-  border-top-color: var(--agent-color, var(--line));
+  border: 1px solid var(--agent-color, var(--line));
   border-radius: 14px;
   animation: none;
   clip-path: inset(0 0 var(--agent-mask, 0px) 0 round 14px);
