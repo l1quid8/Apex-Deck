@@ -17805,7 +17805,9 @@ done
             "Couldn't ship PR #9005: This pull request is still a draft. Nothing was merged."
         );
         // A tap here only merges, so a pull request that has gone never turns this into "Pull Request".
-        crate::thread_git::fake_readiness(&head, crate::thread_git::Readiness::no_pr());
+        t.host
+            .reply_suggestions
+            .observe("r", &head, crate::thread_git::Readiness::no_pr());
         let gone = offers();
         assert_eq!(
             (gone[0]["card"]["kind"].as_str(), gone[0]["state"].as_str(), gone[0]["card"]["blocked"].as_str()),
