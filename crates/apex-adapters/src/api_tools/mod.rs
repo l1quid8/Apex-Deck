@@ -72,6 +72,8 @@ pub(crate) struct ToolBox {
     pub bot_name: String,
     /// Optional host-supplied read-only linked sub-thread query hook.
     pub linked_threads: Option<std::sync::Arc<dyn LinkedThreadReader>>,
+    /// Skills the bot may look up itself.
+    pub skills: Option<apex_core::deck_skills::AgentSkills>,
 }
 
 impl ToolBox {
@@ -109,6 +111,7 @@ impl ToolBox {
             deck: None,
             bot_name: String::new(),
             linked_threads: context.linked_threads.clone(),
+            skills: context.skills.clone(),
         }
     }
 }
@@ -203,6 +206,17 @@ pub(crate) struct Turn<'a> {
     linked_query_calls: std::sync::atomic::AtomicUsize,
 }
 
+pub(crate) const SKILLS_HINT: &str = "Deck keeps skills: short guides for particular kinds of work, some written by the person. When a task clearly calls for one that isn't already attached, find it with search_skills and read it with load_skill, giving your reason. Load at most a few, and none for simple questions.\n";
+
+fn skill_definitions() -> Vec<Value> {
+    let id = json!({"type": "string", "description": "The skill's ID from search_skills."});
+    vec![
+        tool("search_skills", "List Deck skills by ID, title and what each is for. Leave query out to list them all.", object(json!({"query": {"type": "string", "description": "Words to look for."}}), &[])),
+        tool("load_skill", "Read one Deck skill in full and follow it as guidance for this task.", object(json!({"id": id, "reason": {"type": "string", "description": "Why this skill fits, in a few words. The person sees it."}}), &["id", "reason"])),
+        tool("read_skill_resource", "Read a reference file kept with a Deck skill. load_skill lists their names.", object(json!({"id": id, "name": {"type": "string"}, "offset": {"type": "integer", "description": "Character to start from, for a long file."}}), &["id", "name"])),
+    ]
+}
+
 /// Whether a call may go ahead.
 enum Need {
     Free,
@@ -285,6 +299,13 @@ impl<'a> Turn<'a> {
         self.tools.linked_threads.as_ref().and_then(|r| r.manifest_instructions())
     }
 
+    /// The skills this turn may look up right now. Reviews, print grants and
+    /// the narrow single-purpose turns keep exactly the tools they were given.
+    pub fn skills(&self) -> Option<&apex_core::deck_skills::AgentSkills> {
+        self.tools.skills.as_ref().filter(|skills| skills.allowed() && !self.tools.computer_only && !self.tools.linked_threads_only
+            && !self.approver.read_only_review() && self.approver.print_scope().is_none())
+    }
+
     /// What to add to the bot's instructions, so it knows what it has.
     pub fn instructions(&self) -> String {
         if let Some(scope) = self.approver.print_scope().filter(|s| !s.is_full()) {
@@ -327,6 +348,9 @@ impl<'a> Turn<'a> {
         out.push_str("For multistep work, maintain a checklist with todo_write. Send the whole list before substantive work, mark the current item in_progress, and update completed items as you finish them. Never mark unfinished work completed or invent a plan that you cannot carry out. Simple answers and one-step tasks do not need a checklist. Follow the person's explicit directions about planning and checklists.\n");
         if self.tools.code_mode_policy.enabled() {
             out.push_str("For a multi-file task, deck_code_mode can batch file calls and filter intermediate results before they enter your context. Write one short plan: a single forEach call covers any number of files. It runs up to four independent reads at a time, with ordered writes, per-child permissions and batch-only retention. Metrics are bytes, not tokens.\n");
+        }
+        if self.skills().is_some() {
+            out.push_str(SKILLS_HINT);
         }
         if let Some(manifest) = self.linked_manifest() {
             out.push('\n');
@@ -371,6 +395,9 @@ impl<'a> Turn<'a> {
         }
         if self.linked_manifest().is_some() {
             definitions.push(linked_tool());
+        }
+        if self.skills().is_some() {
+            definitions.extend(skill_definitions());
         }
         definitions
     }
@@ -570,6 +597,12 @@ impl<'a> Turn<'a> {
         }
     }
 
+    /// Answer a skill lookup without a work step, for callers whose own
+    /// transcript already shows the call.
+    pub fn skill_text(&self, name: &str, args: &Value) -> Result<String, String> {
+        self.skills().ok_or("Skills can't be looked up in this turn.")?.call(name, args)
+    }
+
     /// Carry out one call and give back what the model should be told.
     pub async fn run(&mut self, call: &ToolCall) -> ToolReply {
         self.run_checked(call).await.0
@@ -658,6 +691,12 @@ impl<'a> Turn<'a> {
                     Err(_) => Err("Linked-thread lookup timed out.".into()),
                 };
                 return (step, outcome);
+            }
+            name if apex_core::deck_skills::SKILL_TOOLS.contains(&name) => {
+                let label = apex_core::deck_skills::AgentSkills::step_label(name, args).unwrap_or_default();
+                let step = self.step(call, StepKind::Tool, &label, "");
+                let outcome = self.skill_text(name, args);
+                (step, outcome.map(Done::text))
             }
             "deck_code_mode" => {
                 let step = self.step(call, StepKind::Tool, "Run Code Mode batch", "Bounded file-tool plan");

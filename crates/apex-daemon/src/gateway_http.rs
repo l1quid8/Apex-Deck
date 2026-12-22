@@ -1132,6 +1132,7 @@ async fn handle_chat_completions(
         data_dir: Some(state.data_dir.clone()),
         observed_addrs: Vec::new(),
         linked_threads: None,
+        skills: None,
     };
 
     // Ignore legacy allow_mcp fields, including on already-issued keys.

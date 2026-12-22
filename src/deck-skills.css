@@ -304,106 +304,92 @@
   color: var(--muted);
 }
 
-/* Settings → Extensions → Deck Skills library */
-.dsk-library {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
+/* Settings → Extensions → Deck skills, and the phone's Skills sheet */
+.dsk-library { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.dsk-library :is(p, h3, h4) { margin: 0; }
+.dsk-library h3 { font-size: 14px; font-weight: 600; }
+.dsk-library h4 { font-size: 13px; font-weight: 600; }
+.dsk-library .dsk-title { font-size: 18px; overflow-wrap: anywhere; }
+.dsk-library :is(input:not([type="checkbox"], .dsk-file), select, textarea) { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.dsk-library textarea { display: block; resize: vertical; line-height: 1.5; }
+.dsk-lead { max-width: 68ch; line-height: 1.5; }
+.dsk-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.dsk-back { align-self: flex-start; min-height: 28px; padding: 0 4px; border: 0; background: transparent; color: var(--accent); }
 
-.dsk-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
+.dsk-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--text); font-size: 12.5px; cursor: pointer; }
+.dsk-btn:hover:not(:disabled, .disabled) { background: color-mix(in srgb, var(--text) 6%, transparent); }
+.dsk-btn.primary, .dsk-btn.primary:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.dsk-btn.danger { color: var(--danger); border-color: var(--danger); }
+.dsk-btn.disabled { opacity: 0.45; cursor: default; }
+.dsk-btn:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Covers its button, so a click, a tap and the keyboard all reach the real file input. */
+.dsk-file { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 0; cursor: inherit; }
+.dsk-file::file-selector-button { cursor: inherit; }
+.dsk-x { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 16px; }
 
-.dsk-search {
-  flex: 1 1 220px;
-  min-width: 0;
-}
+.dsk-panel { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); overflow: hidden; }
+.dsk-panel-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.dsk-panel-head:last-child { border-bottom: 0; }
+.dsk-panel-head .muted { font-size: 12px; }
+.dsk-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.dsk-pad { padding: 12px 14px; }
+.dsk-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.dsk-library .dsk-search { flex: 1 1 180px; width: auto; }
+.dsk-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.dsk-filter { min-height: 28px; padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--muted); font-size: 12px; }
+.dsk-filter.active { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); font-weight: 500; }
 
-.dsk-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
+.dsk-list, .dsk-refs { margin: 0; padding: 0; list-style: none; }
+.dsk-row { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
+.dsk-row + .dsk-row { border-top: 1px solid var(--line); }
+.dsk-row-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.dsk-row-copy strong { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
+.dsk-row-copy small { font-size: 12px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+.dsk-row input[role="switch"] { flex: none; width: 24px; height: 24px; accent-color: var(--accent); }
+.dsk-pill { flex: none; padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 11px; font-weight: 500; white-space: nowrap; }
+.dsk-pill.mine { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--accent); }
+.dsk-pill.warn { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); color: var(--warn); }
+.dsk-resume { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); border-radius: var(--radius); }
 
-.dsk-filter {
-  min-height: 28px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  cursor: pointer;
-}
+.dsk-form { display: flex; flex-direction: column; gap: 10px; padding: 14px; }
+.dsk-edit { display: flex; flex-direction: column; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.dsk-field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 500; }
+.dsk-field :is(input, select, textarea) { font-weight: 400; }
+.dsk-chips, .dsk-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.dsk-add { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; }
+.dsk-library .dsk-add > :first-child { flex: 1 1 220px; width: auto; }
+.dsk-refs { display: flex; flex-wrap: wrap; gap: 6px; }
+.dsk-refs li { display: inline-flex; align-items: center; max-width: 100%; padding-left: 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; }
+.dsk-refs span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsk-section textarea { border: 0 !important; border-radius: 0 !important; background: transparent; }
+.dsk-section .dsk-panel-head { flex-wrap: nowrap; justify-content: space-between; padding: 6px 8px 6px 14px; min-height: 42px; }
+.dsk-library .dsk-section input.dsk-heading:not(:focus) { border-color: transparent; background: transparent; }
+.dsk-library .dsk-section input.dsk-heading { flex: 1; padding: 4px 6px; margin-left: -7px; font-weight: 600; }
+.dsk-questions { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); border-radius: var(--radius); background: color-mix(in srgb, var(--warn) 9%, transparent); }
+.dsk-questions > strong { color: var(--warn); font-size: 12.5px; }
+.dsk-problem { color: var(--danger); overflow-wrap: anywhere; }
+.dsk-status { overflow-wrap: anywhere; }
+/* Kept in the page while empty, so a screen reader hears what appears in it. */
+.dsk-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+.dsk-note { padding: 8px 12px; border-left: 3px solid var(--warn); overflow-wrap: anywhere; }
+.dsk-skipped, .dsk-resource { font-size: 12.5px; }
+.dsk-resource { padding: 6px 14px; }
+.dsk-resource + .dsk-resource { border-top: 1px solid var(--line); }
+.dsk-resource summary, .dsk-skipped summary { min-height: 28px; line-height: 28px; cursor: pointer; overflow-wrap: anywhere; }
+.dsk-body { max-height: 320px; margin: 4px 0 8px; padding: 10px 12px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--text) 4%, transparent); font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dsk-body.dsk-full { max-height: none; margin: 0; }
 
-.dsk-filter.active {
-  background: color-mix(in srgb, var(--text) 10%, transparent);
-  color: var(--text);
-  font-weight: 500;
-}
+/* Thumb-sized, and 16px so iOS doesn't zoom into a field. */
+.dsk-phone { padding-bottom: 12px; }
+.dsk-phone :is(.dsk-btn, .dsk-back, .dsk-filter, .dsk-resource summary) { min-height: 44px; font-size: 14px; }
+.dsk-phone .dsk-resource summary { line-height: 44px; }
+.dsk-phone .dsk-x { width: 44px; height: 44px; }
+.dsk-phone :is(input:not([type="checkbox"]), select, textarea) { min-height: 44px; font-size: 16px; }
+.dsk-phone :is(.dsk-row-copy strong, .dsk-field) { font-size: 15px; }
+.dsk-phone .dsk-row-copy small { font-size: 13px; }
+.dsk-phone .dsk-actions { margin-left: 0; }
+.dsk-phone .dsk-row input[role="switch"] { min-height: 28px; width: 28px; height: 28px; }
 
-.dsk-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.dsk-card {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.dsk-card-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.dsk-card-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.dsk-card-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.dsk-card-desc {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--muted);
-  line-height: 1.4;
-}
-
-.dsk-body {
-  margin: 4px 0 0;
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--text) 4%, transparent);
-  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 11.5px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 320px;
-  overflow-y: auto;
-}
+.dsk-machine { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 22px 0 10px; }
+.dsk-machine h3 { margin: 0; }
+.dsk-machine select { max-width: 100%; min-height: 30px; }

@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "skills_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -1153,6 +1153,34 @@ export type Shown = {
 export type Signed = {
   payload: string;
   signature: string;
+};
+
+/** What the person gives the writer. */
+export type SkillBrief = {
+  brief: string;
+  /** The draft so far, when this asks for a change to it. */
+  draft?: SkillInput | null;
+  /** Pictures, base64. */
+  images?: Array<string>;
+  /** Answers to the writer's questions, or what to change. */
+  note?: string;
+  /** Text and code files. */
+  references?: Array<SkillResource>;
+  urls?: Array<string>;
+};
+
+/** A skill as the editor holds it: the instructions without the title line. */
+export type SkillInput = {
+  description: string;
+  instructions: string;
+  resources?: Array<SkillResource>;
+  title: string;
+};
+
+/** A text file kept with a skill and read only when it's asked for. */
+export type SkillResource = {
+  name: string;
+  text: string;
 };
 
 /** Who wrote a message. */
@@ -2705,6 +2733,56 @@ export type Command = {
   };
   cmd: "persona_draft";
 } | {
+  args: Record<string, never>;
+  cmd: "skills_list";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "skill_read";
+} | {
+  args: {
+    id?: string | null;
+    skill: SkillInput;
+  };
+  cmd: "skill_save";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "skill_delete";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "skill_export";
+} | {
+  args: {
+    request: SkillBrief;
+    writer: ParticipantConfig;
+  };
+  cmd: "skill_draft";
+} | {
+  args: {
+    prompt: string;
+    skill: SkillInput;
+    tester: ParticipantConfig;
+  };
+  cmd: "skill_test";
+} | {
+  args: {
+    agentsLoad: boolean;
+  };
+  cmd: "settings_skills_set";
+} | {
+  args: {
+    args?: unknown;
+    bot: string;
+    room: string;
+    tool: string;
+  };
+  cmd: "agent_skill";
+} | {
   args: {
     offset?: number | null;
     path: string;
@@ -3697,6 +3775,9 @@ export type HostEvent = {
 } | {
   name: "finance-changed";
   payload: Record<string, never>;
+} | {
+  name: "skills-changed";
+  payload: Record<string, never>;
 };
 
 /**
@@ -4038,6 +4119,12 @@ export interface Commands {
     profileId?: string | null;
     provider: string;
     replace?: boolean;
+  };
+  agent_skill: {
+    args?: unknown;
+    bot: string;
+    room: string;
+    tool: string;
   };
   agents_detect: Record<string, never>;
   answer_save: {
@@ -5473,9 +5560,35 @@ export interface Commands {
   settings_save: {
     settings: unknown;
   };
+  settings_skills_set: {
+    agentsLoad: boolean;
+  };
   settings_telemetry_layer_set: {
     mode: TelemetryLayerMode;
   };
+  skill_delete: {
+    id: string;
+  };
+  skill_draft: {
+    request: SkillBrief;
+    writer: ParticipantConfig;
+  };
+  skill_export: {
+    id: string;
+  };
+  skill_read: {
+    id: string;
+  };
+  skill_save: {
+    id?: string | null;
+    skill: SkillInput;
+  };
+  skill_test: {
+    prompt: string;
+    skill: SkillInput;
+    tester: ParticipantConfig;
+  };
+  skills_list: Record<string, never>;
   startup_folders: Record<string, never>;
   sub_thread_create: {
     /** That reply's `originSeq` (or `seq` when it has none), so a reply that moved is caught. */
@@ -5640,6 +5753,7 @@ export interface HostEvents {
   };
   "session-changed": unknown;
   "settings-changed": unknown;
+  "skills-changed": Record<string, never>;
   "thread-catalog-changed": Record<string, never>;
   "ui-navigate": {
     assistantId?: string | null;

@@ -108,7 +108,11 @@ interface Props {
   onClose: () => void;
   /** A setting to open and mark, from Search Deck. A new `nonce` asks again. */
   jump?: { id: string; nonce: number };
+  /** Skills are kept per machine. `backend` is null while that machine can't be reached. */
+  skills?: SkillsTarget;
 }
+
+interface SkillsTarget { machines: { id: string; name: string }[]; host: string; onHost(id: string): void; backend: Backend | null }
 
 function Row({ id, label, note, children, highlight }: { id?: string; label: string; note?: ReactNode; children?: ReactNode; highlight?: boolean }) {
   return <div className={`settings-row ${highlight ? 'highlight' : ''}`} id={id} tabIndex={-1}>
@@ -129,7 +133,7 @@ function ScopeBadge({ label }: { label: string }) {
   return <span className="settings-scope-badge">{label}</span>;
 }
 
-export function SettingsPage({ section, onSection, settings, onChange, appearanceStudio, agents, profiles, backend, updates = null, onRestartToUpdate, onClose, jump }: Props) {
+export function SettingsPage({ section, onSection, settings, onChange, appearanceStudio, agents, profiles, backend, updates = null, onRestartToUpdate, onClose, jump, skills }: Props) {
   const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
   const settingsShortcut = shortcutList(mac).find(binding => binding.label === 'Settings')!.keys;
   const systemDark = useSystemDark();
@@ -440,7 +444,7 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
               <TerminalSection settings={settings} onChange={onChange} highlightId={highlightId} />
               {backend.host?.id === 'local' && !backend.demo && <PrintGrantSettings backend={backend} highlight={highlightId === 'print-grants'} />}
             </>}
-            {resolvedSection==='extensions' && <ExtensionsSection backend={backend} highlightId={highlightId} />}
+            {resolvedSection==='extensions' && <ExtensionsSection backend={backend} highlightId={highlightId} skills={skills} profiles={profiles} disabledProviders={settings.disabledProviders ?? NO_PROVIDERS} />}
             {resolvedSection==='shortcuts' && <ShortcutsSection highlightId={highlightId} />}
             {resolvedSection==='data' && <DataSection settings={settings} onChange={onChange} backend={backend} onSection={onSection} />}
             {resolvedSection==='about' && <AboutSection backend={backend} updates={updates} onRestartToUpdate={onRestartToUpdate} highlightId={highlightId} />}
@@ -612,10 +616,27 @@ function GatewaySection({ backend, highlightId }: { backend: Backend; highlightI
   return <div className={highlightId?.startsWith('gateway') ? 'search-highlight' : ''} id="gateway-endpoint"><ModelGatewaySettings backend={backend} /></div>;
 }
 
-function ExtensionsSection({ backend, highlightId }: { backend: Backend; highlightId: string | null }) {
+const NO_PROVIDERS: string[] = [];
+const NO_PROFILES: ParticipantConfig[] = [];
+
+function ExtensionsSection({ backend, highlightId, skills, profiles, disabledProviders }: { backend: Backend; highlightId: string | null; skills?: SkillsTarget; profiles: ParticipantConfig[]; disabledProviders: readonly string[] }) {
+  const host = skills?.machines.some(machine => machine.id === skills.host) ? skills.host : "local";
+  const local = host === "local";
+  const name = local ? LOCAL_HOST_REFERENCE : skills!.machines.find(machine => machine.id === host)!.name;
+  const skillsBackend = local ? backend : skills!.backend;
   return <>
     <div className={highlightId==='extension-list' || highlightId==='extension-manage' ? 'search-highlight' : ''} id="extension-list"><ModsSettings backend={backend} /></div>
-    <div className={highlightId==='extension-skills' ? 'search-highlight' : ''} id="extension-skills"><DeckSkillsSettings /></div>
+    <div className={highlightId==='extension-skills' ? 'search-highlight' : ''} id="extension-skills">
+      <div className="dsk-machine">
+        <h3>Deck skills</h3>
+        {skills && skills.machines.length > 1 && <select aria-label="Machine for skills" value={host} onChange={event => skills.onHost(event.target.value)}>
+          {skills.machines.map(machine => <option key={machine.id} value={machine.id}>{machine.name}</option>)}
+        </select>}
+      </div>
+      {skillsBackend
+        ? <DeckSkillsSettings key={host} backend={skillsBackend} profiles={local ? profiles : NO_PROFILES} disabledProviders={disabledProviders} machine={name} links={local} />
+        : <p className="settings-note" role="status">{name} isn't connected.</p>}
+    </div>
     <div className={highlightId==='extension-mcp' ? 'search-highlight' : ''} id="extension-mcp"><ExtensionsToolsSettings backend={backend} /></div>
   </>;
 }

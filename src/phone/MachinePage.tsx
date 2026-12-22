@@ -21,6 +21,7 @@ export function MachinePage({
   ucuStatus,
   ucuStatusError,
   onOpenComputerUse,
+  onOpenSkills,
   onEdit,
   onUnpair,
   onRetry,
@@ -38,6 +39,7 @@ export function MachinePage({
   ucuStatus: PhoneComputerStatus | null;
   ucuStatusError: string;
   onOpenComputerUse(): void;
+  onOpenSkills(): void;
   onEdit(id: string, next: Machine): void;
   onUnpair(id: string): void;
   onRetry(id: string): void;
@@ -150,6 +152,12 @@ export function MachinePage({
             </div>
           )}
 
+          <div className="ph-list">
+            <button type="button" className="ph-srow ph-preference" disabled={!online} onClick={onOpenSkills}>
+              <span className="ph-grow"><strong>Skills</strong><small>Create, import and edit guides your agents can read</small></span>
+              <ChevronRight size={15} />
+            </button>
+          </div>
           <CodeModeSettings host={host} reload={settingsReload} />
           <AgentCopiesSettings host={host} reload={settingsReload} />
           {/* One Refresh for both machine settings above. */}

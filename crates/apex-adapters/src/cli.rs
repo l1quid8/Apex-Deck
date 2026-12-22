@@ -142,11 +142,13 @@ pub struct CliParticipant {
     prefer_agy: bool,
     code_mode: Option<crate::code_mode_mcp::Launch>,
     code_mode_cancel: std::sync::Arc<crate::code_mode_mcp::Cancellation>,
+    /// Skills the agent may look up itself.
+    skills: Option<apex_core::deck_skills::AgentSkills>,
 }
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, find_path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default() }
+        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, find_path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default(), skills: None }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -155,6 +157,7 @@ impl CliParticipant {
         self.tools_disabled = true;
         self.mcp_disabled = true;
         self.config.access = Access::Read;
+        self.skills = None;
         self.deck = None;
         self.codex_hook = None;
         self
@@ -245,6 +248,33 @@ impl CliParticipant {
             && matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })
     }
 
+    /// The program that relays Deck's tools to the agent: Deck itself.
+    fn bridge_helper(&self) -> Option<PathBuf> {
+        self.codex_hook.clone().or_else(|| self.deck.as_ref().map(|deck| deck.bin.clone())).filter(|p| p.is_file())
+    }
+
+    /// The skills this turn may look up, however they reach the agent.
+    fn skills_on(&self) -> bool {
+        !self.tools_disabled && !self.mcp_disabled && self.isolation.is_none() && self.skills.as_ref().is_some_and(|skills| skills.allowed())
+    }
+
+    /// Whether to open the bridge for skills alone, where Code Mode doesn't.
+    /// Claude only: a bridge would cost Codex its retained session each turn.
+    fn skills_bridge_on(&self) -> bool {
+        #[cfg(unix)]
+        if crate::linux_jail::should_jail(self.config.access) { return false; }
+        self.skills_on() && self.bridge_helper().is_some()
+            && matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode, .. })
+    }
+
+    /// How this turn's agent is told to find skills: through the bridge, or
+    /// with Deck's command line where a Full agent has only that.
+    fn skills_hint(&self, bridged: bool) -> String {
+        if !self.skills_on() { return String::new(); }
+        if bridged { return crate::code_mode_mcp::SKILLS_HINT.into(); }
+        phone_env::skills_hint(self.deck.as_ref(), &self.config, self.plan.is_some())
+    }
+
     /// Every review uses a freshly scoped provider. Native Work agy has
     /// per-invocation Read deny rules. Other routes use the talk-only adapter.
     fn for_review(&self, request: &mut TurnRequest) -> Self {
@@ -263,6 +293,7 @@ impl CliParticipant {
         scoped.computer = None;
         scoped.computer_only = false;
         scoped.deck = None;
+        scoped.skills = None;
         scoped.codex_hook = None;
         scoped.code_mode = None;
         scoped.live = None;
@@ -299,6 +330,7 @@ impl CliParticipant {
         self.processes = Registry::new(context.process_registry.clone());
         self.cargo_target_dir = context.cargo_target_dir.clone();
         self.deck = context.deck.clone();
+        self.skills = context.skills.clone();
         self.data_dir = context.data_dir.clone();
         self.observed_addrs = context.observed_addrs.clone();
         self
@@ -634,7 +666,7 @@ fn random_token() -> String {
         // Disable inherited servers first, then install the host-issued replacement.
         // An existing reserved-name entry must not disable this turn's tools.
         if let Some(computer)=self.computer.as_ref().filter(|_|self.computer_on()) {args.extend(crate::computer::codex_flags(computer));}
-        if let (Some(launch), Some(helper)) = (&self.code_mode, &self.codex_hook) {
+        if let (Some(launch), Some(helper)) = (&self.code_mode, &self.bridge_helper()) {
             args.extend(launch.codex_flags(helper));
         }
         // Deck's catch-all MCP approval; see codex_hook.rs. A helper that
@@ -928,7 +960,7 @@ fn random_token() -> String {
         let child = self.processes.spawn_cleared(&mut cmd).map_err(|e| ParticipantError::Failed(e.to_string()))?;
         let prompt = render_prompt(&request.system, &request.turns);
         let finished = claude_session::run_with_computer(child, &prompt, Some(cwd.display().to_string()),
-            progress, approver, None, false, &[], false).await.map_err(|e| ParticipantError::Failed(e.to_string()))?;
+            progress, approver, None, false, &[], false, false).await.map_err(|e| ParticipantError::Failed(e.to_string()))?;
         if let Some(error) = finished.cleanup_error { return Err(ParticipantError::CleanupIncomplete(error)); }
         self.settle("claude", finished.success, &finished.status, &finished.stderr, finished.reader)
     }
@@ -961,7 +993,7 @@ fn random_token() -> String {
         let on_progress: ProgressSink<'_> = &with_host_plugins;
         let launch_args = args;
         let mut args = args.to_vec();
-        if let (Some(launch), Some(helper)) = (&self.code_mode, &self.codex_hook) {
+        if let (Some(launch), Some(helper)) = (&self.code_mode, &self.bridge_helper()) {
             let mut config = launch.claude_config(helper);
             // Preserve the host-issued computer server in the same override;
             // do not depend on the CLI's repeated-option merge semantics.
@@ -976,7 +1008,7 @@ fn random_token() -> String {
         let cwd = self.cwd.as_ref().map(|dir| dir.to_string_lossy().into_owned());
         let one_shot = || async {
             let child = self.start(program, &args)?;
-            claude_session::run_with_computer(child, prompt, cwd.clone(), on_progress, approver, self.plan, self.tools_disabled, images, self.computer_on())
+            claude_session::run_with_computer(child, prompt, cwd.clone(), on_progress, approver, self.plan, self.tools_disabled, images, self.computer_on(), self.code_mode.is_some())
                 .await.map_err(|e| ParticipantError::Failed(format!("talking to `{program}` failed: {e}")))
         };
         let finished = if let Some(live) = live {
@@ -991,7 +1023,7 @@ fn random_token() -> String {
                     claude_session::ClaudeProcess::new(launch.start(program, launch_args)?)
                 }
             };
-            let rebound = if let (Some(launch), Some(helper)) = (&self.code_mode, &self.codex_hook) {
+            let rebound = if let (Some(launch), Some(helper)) = (&self.code_mode, &self.bridge_helper()) {
                 process.set_servers(&launch.claude_dynamic_servers(helper)).await.is_ok()
             } else { true };
             if !rebound {
@@ -1000,6 +1032,7 @@ fn random_token() -> String {
                 process.close().await.map_err(ParticipantError::CleanupIncomplete)?;
                 one_shot().await?
             } else {
+                process.deck_server = self.code_mode.is_some();
                 match process.run_retained(follow_up.unwrap_or(prompt), cwd.clone(), on_progress, approver, self.plan, self.tools_disabled, images, self.computer_on()).await {
                     Ok((finished, process)) => {
                         live.process = process.map(Process::Claude);
@@ -1429,15 +1462,22 @@ impl Participant for CliParticipant {
             on_progress(update);
         };
         let on_progress: ProgressSink<'_> = &heard;
-        let bridge = if self.code_mode_on() {
+        let code_mode = self.code_mode_on();
+        let bridge = if code_mode || self.skills_bridge_on() {
             self.code_mode_cancel.reset();
-            Some(crate::code_mode_mcp::Bridge::bind().await.map_err(|e| ParticipantError::Failed(format!("Code Mode setup failed: {e}")))?)
+            match crate::code_mode_mcp::Bridge::bind().await {
+                Ok(bridge) => Some(bridge),
+                Err(e) if code_mode => return Err(ParticipantError::Failed(format!("Code Mode setup failed: {e}"))),
+                // Skills are extra help. The turn runs without them.
+                Err(e) => { eprintln!("[apex-deck] skill tools are off this turn: {e}"); None }
+            }
         } else { None };
         let mut runner = self.clone();
         if let Some(bridge) = &bridge {
             runner.code_mode = Some(bridge.launch.clone());
-            prompt.push_str(crate::code_mode_mcp::HINT);
         }
+        let tools_hint = format!("{}{}", if code_mode { crate::code_mode_mcp::HINT } else { "" }, self.skills_hint(bridge.is_some()));
+        prompt.push_str(&tools_hint);
 
         // Claude can replace its Code Mode server on the private control stream.
         // Codex turn/start cannot rotate the MCP environment or approval hook
@@ -1464,7 +1504,7 @@ impl Participant for CliParticipant {
         });
         let follow_up = live.as_ref().and_then(|live| live.tail.as_deref()).map(|tail| {
             let mut prompt = apex_core::render_follow_up(tail, &request.notes);
-            if bridge.is_some() { prompt.push_str(crate::code_mode_mcp::HINT); }
+            prompt.push_str(&tools_hint);
             prompt
         });
         // The bridge and silence watchdog both poll this provider future. Keep
@@ -1522,8 +1562,9 @@ impl Participant for CliParticipant {
             if let Some(bridge) = &bridge {
                 let context = BuildContext {cwd:self.cwd.clone(),path:self.path.clone(),temp:self.temp.clone(),
                     cargo_target_dir:self.cargo_target_dir.clone(),attachment_roots:self.attachment_roots.clone(),
-                    data_dir:self.data_dir.clone(),observed_addrs:self.observed_addrs.clone(),..Default::default()};
-                let tools = crate::api_tools::ToolBox::new_with_bot(&context, self.config.id.to_string());
+                    data_dir:self.data_dir.clone(),observed_addrs:self.observed_addrs.clone(),skills:self.skills.clone(),..Default::default()};
+                let mut tools = crate::api_tools::ToolBox::new_with_bot(&context, self.config.id.to_string());
+                if !code_mode { tools.code_mode_policy = crate::code_mode_policy::off(); }
                 let mut batch = crate::api_tools::Turn::new(&tools,self.config.access,self.plan.is_some(),self.plan.unwrap_or(self.config.access),&approver,on_progress);
                 tokio::select! {
                     biased;

@@ -72,7 +72,8 @@ import { Fragment, memo, type CSSProperties, type ReactNode, useCallback, useEff
 
 import { ComposerMenu, type ComposerMenuHandle } from "./ComposerTools";
 import { appendToolToken, findTrigger, insertAt } from "./composerMenu";
-import { deckSkillCategory, getDeckSkill, MAX_MESSAGE_SKILLS } from "./deckSkills";
+import { deckSkillCategory, deckSkillTitle, getDeckSkill, MAX_MESSAGE_SKILLS } from "./deckSkills";
+import { useMySkills } from "./useMySkills";
 
 export const INSERT_COMPOSER_EVENT = "deck:insert-composer";
 import { createPortal } from "react-dom";
@@ -212,6 +213,7 @@ interface Props {
   onChatDraft?: (text: string) => void;
   onChatSend?: (text: string, skills?: string[]) => void;
   onManageSkills?: () => void;
+  onCreateSkill?: () => void;
   chatBlocked?: string | null;
   chatReadOnly?: boolean;
   onChatAddBot?: () => void;
@@ -680,7 +682,7 @@ const MessageStamp = memo(function MessageStamp({ at, today }: { at: number; tod
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
-export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
+export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -943,6 +945,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [editing, setEditing] = useState<string | null>(null);
   const [roomReady, setReady] = useState(profileMode);
   const hostConnection = useHostConnection(backend);
+  const mySkills = useMySkills(backend, visible && hostCanMutate(hostConnection.status));
   const ready = roomReady && (talkOnly || hostCanMutate(hostConnection.status));
   const [loadError, setLoadError] = useState("");
   /** Structured attach-mode waiting state: the owner hasn't opened the room yet. Drives the retry loop. */
@@ -4445,12 +4448,12 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 <RichText text={splitTldr(entry.message.text).text} onOpen={openTarget} />
                 {(entry.message.skills?.length ?? 0) > 0 && <div className="msg-skills" aria-label="Attached skills">
                   {entry.message.skills!.map((skillId) => {
-                    const skill = getDeckSkill(skillId);
-                    return <span key={skillId} className="msg-skill-pill" title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : skillId}>{skill?.title ?? skillId}</span>;
+                    const skill = getDeckSkill(skillId, mySkills);
+                    return <span key={skillId} className="msg-skill-pill" title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : skillId}>{deckSkillTitle(skillId, mySkills)}</span>;
                   })}
                 </div>}
                 {(entry.message.droppedSkills?.length ?? 0) > 0 && <div className="msg-skills-dropped" role="status">
-                  Skills skipped: {entry.message.droppedSkills!.join(", ")}
+                  Skills skipped: {entry.message.droppedSkills!.map((id) => deckSkillTitle(id, mySkills)).join(", ")}
                 </div>}
                 {interruptedReplies[entry.message.seq] && <InterruptedReply
                   key={JSON.stringify([pane.id, backend.host?.id, entry.message.seq, entry.message.text])}
@@ -4803,8 +4806,8 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         )}
         {selectedSkills.length > 0 && <div className="skill-chips" role="list" aria-label="Selected skills for this message">
           {selectedSkills.map((skillId) => {
-            const skill = getDeckSkill(skillId);
-            const label = skill?.title ?? skillId;
+            const skill = getDeckSkill(skillId, mySkills);
+            const label = deckSkillTitle(skillId, mySkills);
             return <span className="skill-chip" role="listitem" key={skillId} title={skill ? `${deckSkillCategory(skillId)} — ${skill.description}` : label}>
               <span className="skill-chip-name">{label}</span>
               <button type="button" className="skill-chip-remove" aria-label={`Remove ${label} skill`} onClick={() => toggleSkill(skillId)}>×</button>
@@ -4813,7 +4816,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
         </div>}
         <ThreadComposerBox stacked={stacked} withTray={!!work && !work.started} adding={quickAdd === "dock" && !dock} ref={field}>
           {quickAdd === "dock" && quickAddMenu}
-          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={mentionPeople} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={[toolsLastChecked, toolsError].filter(Boolean).join(" · ")} refreshingServers={serverRefreshing} onRefreshServers={canRefreshTools ? refreshTools : undefined} selectedSkills={selectedSkills} onToggleSkill={profileMode ? undefined : toggleSkill} onClearSkills={clearSkills} onManageSkills={onManageSkills} trigger={threadTrigger} choose={(item, trigger) => {
+          <ComposerMenu threadItems={threadItems} threadNotice={threadBlock && <div role="status" className="muted">{threadBlock}{multiWaiting && !multiBlocked && <button type="button" onPointerDown={event => event.preventDefault()} onClick={onOpenMulti}>Open it</button>}</div>} talkOnly={talkOnly} disabled={chatReadOnly} ref={composerMenu} planOn={planOn} disabledCommands={runnerUnfinished?{goal:`A ${runner!.kind} is unfinished here. End it first.`,loop:`A ${runner!.kind} is unfinished here. End it first.`}:planOn?{goal:'Turn off Plan first',loop:'Turn off Plan first'}:backend.supports?.('room_runner_v1')===false?{goal:'Update this host to use goals and loops',loop:'Update this host to use goals and loops'}:{}} participants={mentionPeople} mods={modHost.allCommands()} servers={serverTargets.flatMap(agent => (serverLists[agent] ?? []).map(entry => ({agent, ...entry})))} serverStatus={serverTargets.map(id => serverErrors[id] ?? (serverLists[id] ? "" : `Loading ${agentName(id)}’s servers, apps and plugins…`)).filter(Boolean).join(" · ")} serverMeta={[toolsLastChecked, toolsError].filter(Boolean).join(" · ")} refreshingServers={serverRefreshing} onRefreshServers={canRefreshTools ? refreshTools : undefined} selectedSkills={selectedSkills} onToggleSkill={profileMode ? undefined : toggleSkill} onClearSkills={clearSkills} mySkills={mySkills} onManageSkills={onManageSkills} onCreateSkill={onCreateSkill} trigger={threadTrigger} choose={(item, trigger) => {
             if (item.kind === "thread") {
               if (!trigger || threadBlock || item.disabledReason || !onTagThread) return;
               onTagThread(pane.id, { paneId: item.paneId, hostId: item.hostId }, { text, tldr }, trigger.start, trigger.end);
@@ -4873,7 +4876,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           {roundButton.send && <button type="button" className="round-send" aria-label="Send" title={ownSending ? "Sending…" : "Send (↵)"} onClick={() => { if (Date.now() - flippedAt.current > 600) void send(); }} disabled={ownSending || draftImageNotice?.blocked || chatReadOnly || !!chatBlocked || !ready || (!text.trim() && !sendable.length) || saving || participants.length === 0}><SendArrow /></button>}
           {work && !work.started && <WorkBar work={askPicker ? { ...work, pickerRequest: (work.pickerRequest ?? 0) + askPicker } : work} attachedCount={attached.length} files={recent} tools={workTools}
             toolsWhere={`on ${backend.host?.name ?? LOCAL_HOST_NAME}`} toolsLastChecked={toolsLastChecked} toolsError={toolsError} refreshingTools={serverRefreshing} onRefreshTools={canRefreshTools ? refreshTools : undefined}
-            selectedSkills={selectedSkills} onToggleSkill={profileMode ? undefined : toggleSkill} onClearSkills={clearSkills} onManageSkills={onManageSkills}
+            selectedSkills={selectedSkills} onToggleSkill={profileMode ? undefined : toggleSkill} onClearSkills={clearSkills} mySkills={mySkills} onManageSkills={onManageSkills} onCreateSkill={onCreateSkill}
             canCopyFolder={!backend.host || backend.host.id === "local"}
             onAttach={attachPath} onTool={useTool}
             onCopyFolder={() => void backend.pickFolder().then((path) => path && track(`${pathBase(path)}/`, undefined, () => backend.copyAttachment(pane.id, path)))} />}

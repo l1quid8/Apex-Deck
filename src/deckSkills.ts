@@ -4,9 +4,14 @@ export interface DeckSkill {
   id: string;
   title: string;
   description: string;
+  /** Written or imported by the person, and kept on one machine. */
+  mine?: boolean;
 }
 
-export type DeckSkillCategory = "Design" | "Engineering" | "Quality";
+export type DeckSkillCategory = "Mine" | "Design" | "Engineering" | "Quality";
+
+/** Matches apex-core::deck_skills::USER_SKILL_PREFIX. */
+const MINE = "my-";
 
 /** Hard cap matching apex-core::deck_skills::MAX_MESSAGE_SKILLS. */
 export const MAX_MESSAGE_SKILLS = 8;
@@ -30,21 +35,28 @@ const CATEGORIES: Record<string, DeckSkillCategory> = {
 };
 
 export function deckSkillCategory(id: string): DeckSkillCategory {
-  return CATEGORIES[id] ?? "Engineering";
+  return id.startsWith(MINE) ? "Mine" : CATEGORIES[id] ?? "Engineering";
 }
 
-export function getDeckSkill(id: string): DeckSkill | undefined {
-  const found = catalog.find(item => item.id === id);
+/** `mine` is the person's own skills on the machine the thread runs on. */
+export function getDeckSkill(id: string, mine: readonly DeckSkill[] = []): DeckSkill | undefined {
+  const found = catalog.find(item => item.id === id) ?? mine.find(item => item.id === id);
   return found ? { ...found } : undefined;
 }
 
-export function normalizeDeckSkills(ids: readonly string[]): string[] {
+/** A skill's title. One that was deleted, or is on another machine, is named from its ID. */
+export function deckSkillTitle(id: string, mine: readonly DeckSkill[] = []): string {
+  const words = id.replace(MINE, "").replaceAll("-", " ").trim();
+  return getDeckSkill(id, mine)?.title ?? (words ? words[0].toUpperCase() + words.slice(1) : id);
+}
+
+export function normalizeDeckSkills(ids: readonly string[], mine: readonly DeckSkill[] = []): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of ids) {
     const id = raw.trim();
     if (!id || seen.has(id)) continue;
-    if (!catalog.some(item => item.id === id)) continue;
+    if (!getDeckSkill(id, mine)) continue;
     seen.add(id);
     out.push(id);
     if (out.length >= MAX_MESSAGE_SKILLS) break;
@@ -52,9 +64,10 @@ export function normalizeDeckSkills(ids: readonly string[]): string[] {
   return out;
 }
 
-export function searchDeckSkills(query = ""): DeckSkill[] {
+/** The person's own skills come first. */
+export function searchDeckSkills(query = "", mine: readonly DeckSkill[] = []): DeckSkill[] {
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  return catalog.filter(({ id, title, description }) => {
+  return [...mine, ...catalog as DeckSkill[]].filter(({ id, title, description }) => {
     if (words.length === 0) return true;
     const text = [id, title, description, deckSkillCategory(id)].join(" ").toLowerCase();
     return words.every(word => text.includes(word));

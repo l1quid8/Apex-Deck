@@ -255,16 +255,17 @@ pub(crate) async fn run_with_images(
     tools_disabled: bool,
     images: &[crate::attachments::Image],
 ) -> std::io::Result<Finished> {
-    run_with_computer(child,prompt,cwd,on_progress,approver,after_plan,tools_disabled,images,false).await
+    run_with_computer(child,prompt,cwd,on_progress,approver,after_plan,tools_disabled,images,false,false).await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_with_computer(
     child: OwnedChild, prompt: &str, cwd: Option<String>, on_progress: ProgressSink<'_>,
     approver: &dyn Approver, after_plan: Option<Access>, tools_disabled: bool,
-    images: &[crate::attachments::Image], trusted_computer: bool,
+    images: &[crate::attachments::Image], trusted_computer: bool, deck_server: bool,
 ) -> std::io::Result<Finished> {
     let mut process = ClaudeProcess::new(child);
+    process.deck_server = deck_server;
     let (reader, gave_up) = process.drive(prompt, cwd, on_progress, approver, after_plan, tools_disabled, images, trusted_computer).await?;
     process.finish(reader, gave_up).await
 }
@@ -335,6 +336,9 @@ pub(crate) struct ClaudeProcess {
     cache: CacheClock,
     spoiled: bool,
     retained: bool,
+    /// Deck's own MCP server is on this turn. Without it, a server using that
+    /// name is someone else's and gets no exemption.
+    pub(crate) deck_server: bool,
 }
 
 /// A dropped in-flight future must promptly kill the worker and also reap
@@ -375,7 +379,7 @@ impl ClaudeProcess {
                 bytes.extend_from_slice(&chunk[..n]);
             }
         });
-        Self { child, stdin, lines: BufReader::new(stdout).lines(), errors, stderr_tail, previous_cost_micros: Some(0), cache: CacheClock::default(), spoiled: false, retained: false }
+        Self { child, stdin, lines: BufReader::new(stdout).lines(), errors, stderr_tail, previous_cost_micros: Some(0), cache: CacheClock::default(), spoiled: false, retained: false, deck_server: false }
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {
@@ -646,6 +650,7 @@ impl ClaudeProcess {
                             _ if full_print => approver.decide(action).await,
                             Some(("apex-computer", _)) if trusted_computer => Decision::Approve,
                             Some((_, name)) if !crate::mcp::needs_approval(name) => Decision::Approve,
+                            Some((server, name)) if self.deck_server && server == crate::code_mode_mcp::SERVER && crate::mcp::skill_tool(server, name).is_some() => Decision::Approve,
                             _ => {
                                 on_progress(Progress::Activity(&format!(
                                     "Waiting for approval: {}",

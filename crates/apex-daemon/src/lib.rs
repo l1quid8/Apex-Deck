@@ -29,6 +29,7 @@ pub mod shared_store;
 pub mod pairing;
 pub mod phone_cli;
 pub mod task_cli;
+pub mod skill_cli;
 pub mod thread_cli;
 pub mod protocol;
 #[cfg(feature = "remote")]

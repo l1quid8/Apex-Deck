@@ -507,7 +507,7 @@ impl ClientMessageRequest {
             text_sha256: Self::fingerprint(text),
             targets,
             voice,
-            skills: crate::deck_skills::normalize_skills(&skills).valid,
+            skills: crate::deck_skills::requested_skills(&skills),
         }
     }
 
@@ -516,7 +516,7 @@ impl ClientMessageRequest {
     }
 
     pub(crate) fn matches_skills(&self, skills: &[String]) -> bool {
-        self.skills == crate::deck_skills::normalize_skills(skills).valid
+        self.skills == crate::deck_skills::requested_skills(skills)
     }
 }
 
@@ -714,6 +714,8 @@ pub struct Room {
     plan_runs: Arc<Mutex<Vec<crate::PlanRun>>>,
     /// Set once, when a sub-thread is created.
     sub_thread_seed: Option<crate::SubThreadSeed>,
+    /// The skills messages here can use: the bundled ones and this machine's own.
+    skills: crate::deck_skills::SkillCatalog,
     /// Whether bots are told they may end a reply with an interactive answer
     /// card. Always on: every thread starts with it.
     answers: Arc<AtomicBool>,
@@ -737,6 +739,12 @@ impl Room {
         if kind.is_chat() {
             self.plan.store(false, Ordering::SeqCst);
         }
+        self
+    }
+
+    /// Share the host's skills, so a skill saved in Settings works here at once.
+    pub fn with_skills(mut self, skills: crate::deck_skills::SkillCatalog) -> Self {
+        self.skills = skills;
         self
     }
 
@@ -816,6 +824,7 @@ impl Room {
             plan: Arc::new(AtomicBool::new(plan)),
             plan_runs: Arc::new(Mutex::new(snapshot.plan_runs)),
             sub_thread_seed: snapshot.sub_thread_seed,
+            skills: Default::default(),
             // Card guidance is always on.
             answers: Arc::new(AtomicBool::new(true)),
             desk: Arc::new(desk),
@@ -852,6 +861,7 @@ impl Room {
             plan: Arc::new(AtomicBool::new(false)),
             plan_runs: Arc::default(),
             sub_thread_seed: None,
+            skills: Default::default(),
             // Card guidance is always on.
             answers: Arc::new(AtomicBool::new(true)),
             desk: Arc::new(ApprovalDesk::default()),
@@ -1379,7 +1389,7 @@ impl Room {
     pub(crate) fn push_with_skills(&mut self, speaker: Speaker, text: String, skills: Vec<String>, on_event: EventSink<'_>) {
         let servers = if speaker == Speaker::Human { crate::server_request::parse_server_requests(&text) } else { vec![] };
         let (skills, dropped_skills) = if speaker == Speaker::Human {
-            let normalized = crate::deck_skills::normalize_skills(&skills);
+            let normalized = self.skills.normalize(&skills);
             let mut dropped = normalized.dropped_unknown;
             dropped.extend(normalized.truncated);
             (normalized.valid, dropped)
@@ -1769,7 +1779,7 @@ impl Room {
             notes: self.transcript.iter().rev().find(|m| visible(m) && m.speaker == Speaker::Human)
                 .map(|m| {
                     let mut notes = crate::server_request::prompt_section(&m.text);
-                    notes.push_str(&crate::deck_skills::prompt_section(&m.skills));
+                    notes.push_str(&self.skills.prompt_section(&m.skills));
                     notes
                 }).unwrap_or_default(),
             room_reply: true,

@@ -51,7 +51,7 @@ impl HeldRequest {
             text_sha256: format!("{:x}", Sha256::digest(message.text.as_bytes())),
             interactive_answers: message.interactive_answers,
             keep_default: message.keep_default,
-            skills: crate::deck_skills::normalize_skills(&message.skills).valid,
+            skills: crate::deck_skills::requested_skills(&message.skills),
         }
     }
 }

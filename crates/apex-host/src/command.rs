@@ -852,6 +852,40 @@ pub enum Command {
         #[serde(default)]
         taken: Vec<String>,
     },
+    /// `{skills: [{id, title, description, mine}], skipped: [{folder, why}], agentsLoad}`.
+    SkillsList {},
+    /// One skill in full, bundled or the person's own.
+    SkillRead { id: String },
+    /// Save a new skill, or with `id` replace one of the person's own.
+    SkillSave {
+        #[serde(default)]
+        id: Option<String>,
+        skill: crate::skills::SkillInput,
+    },
+    SkillDelete { id: String },
+    /// Copy a skill to this machine's Downloads folder; returns where it went.
+    SkillExport { id: String },
+    /// One of the person's AIs drafts or redrafts a skill. Nothing is saved.
+    SkillDraft {
+        writer: ParticipantConfig,
+        request: crate::skill_draft::SkillBrief,
+    },
+    /// Try an unsaved skill on a prompt; returns the reply. Nothing is saved.
+    SkillTest {
+        tester: ParticipantConfig,
+        skill: crate::skills::SkillInput,
+        prompt: String,
+    },
+    /// Whether agents may look up and load skills themselves.
+    SettingsSkillsSet { agents_load: bool },
+    /// `"$APEX_DECK_BIN" skill`: an agent looks up skills. Only from this machine.
+    AgentSkill {
+        room: String,
+        bot: String,
+        tool: String,
+        #[serde(default)]
+        args: Value,
+    },
     /// Without an offset, returns base64. With one, returns a bounded page { data, total }.
     ReadAttachment {
         path: String,
@@ -1621,6 +1655,15 @@ impl Command {
             AgentProfileList { .. }
             | AgentsDetect { .. }
             | PersonaDraft { .. }
+            | SkillsList { .. }
+            | SkillRead { .. }
+            | SkillSave { .. }
+            | SkillDelete { .. }
+            | SkillExport { .. }
+            | SkillDraft { .. }
+            | SkillTest { .. }
+            | SettingsSkillsSet { .. }
+            | AgentSkill { .. }
             | ModelMetrics { .. }
             | AgentModels { .. }
             | AgentBotModels { .. } => Policy::OPEN,
@@ -1877,6 +1920,9 @@ pub fn attested_on_linux(command: &Command) -> bool {
             | Command::FolderAccept { .. }
             | Command::SettingsCodeModeSet { .. }
             | Command::SettingsAgentCopiesSet { .. }
+            | Command::SkillSave { .. }
+            | Command::SkillDelete { .. }
+            | Command::SettingsSkillsSet { .. }
             | Command::MonitorWatchSave { .. }
     )
 }
@@ -3091,6 +3137,15 @@ impl Host {
                 provider,
                 prompt,
             } => reply(self.generate_image(room, provider, prompt).await?),
+            SkillsList {} => reply(self.skills.list()),
+            SkillRead { id } => reply(self.skills.read(&id)?),
+            SkillSave { id, skill } => reply(self.skill_save(id, skill)?),
+            SkillDelete { id } => reply(self.skill_delete(&id)?),
+            SkillExport { id } => reply(self.skill_export(&id)?),
+            SkillDraft { writer, request } => reply(Box::pin(crate::skill_draft::write(writer, request)).await?),
+            SkillTest { tester, skill, prompt } => reply(Box::pin(crate::skill_draft::test(tester, skill, prompt)).await?),
+            SettingsSkillsSet { agents_load } => reply(self.settings_skills_set(agents_load)?),
+            AgentSkill { room, bot, tool, args } => reply(self.agent_skill(&room, &bot, &tool, &args)?),
             PersonaDraft {
                 writer,
                 idea,
@@ -4285,7 +4340,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 307);
+        assert_eq!(names.len(), 316);
         for name in [
             "folder_create",
             "settings_telemetry_layer_set",
@@ -4850,6 +4905,9 @@ mod linux_attested_saves {
                 "settings_agent_copies_set",
                 json!({"enabled": true, "maxPerAgent": 4}),
             ),
+            ("skill_save", json!({"skill": {"title": "T", "description": "D", "instructions": "I"}})),
+            ("skill_delete", json!({"id": "my-t"})),
+            ("settings_skills_set", json!({"agentsLoad": true})),
         ] {
             let command = cmd(name, args);
             assert!(

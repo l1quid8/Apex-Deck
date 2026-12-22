@@ -184,6 +184,9 @@ pub(crate) fn claude_step(
     if let Some(tool)=crate::mcp::computer_tool(tool) {
         return running(id,parent,StepKind::Tool,&crate::mcp::redacted_step(tool,input).label,"");
     }
+    if let Some(label) = crate::mcp::claude_tool(tool).and_then(|(server, tool)| crate::mcp::skill_tool(server, tool)).and_then(|tool| apex_core::deck_skills::AgentSkills::step_label(tool, input)) {
+        return running(id, parent, StepKind::Tool, &label, "");
+    }
     let field = |key: &str| input[key].as_str().map(str::trim).filter(|s| !s.is_empty());
     let path = field("file_path").or(field("notebook_path")).or(field("path"));
     let named = |verb: &str| match path {
@@ -527,7 +530,9 @@ pub(crate) fn codex_step(
             running(key,parent,StepKind::Tool,&label,"")
         }
         "mcpToolCall" => {
-            let label = format!("{} {}", text("server").unwrap_or(""), text("tool").unwrap_or(""));
+            let skill = crate::mcp::skill_tool(text("server").unwrap_or(""), text("tool").unwrap_or(""))
+                .and_then(|tool| apex_core::deck_skills::AgentSkills::step_label(tool, &item["arguments"]));
+            let label = skill.unwrap_or_else(|| format!("{} {}", text("server").unwrap_or(""), text("tool").unwrap_or("")));
             let label = match label.trim() {
                 "" => "MCP tool",
                 l => l,

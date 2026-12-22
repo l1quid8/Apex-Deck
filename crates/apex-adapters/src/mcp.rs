@@ -60,6 +60,17 @@ pub(crate) fn needs_approval(tool: &str) -> bool {
         .any(|verb| leaf == *verb || leaf.starts_with(&format!("{verb}_")))
 }
 
+/// `needs_approval` for a call on a named server. Deck's own skill lookups
+/// only read text Deck holds, so on Deck's reserved server they never ask.
+pub(crate) fn needs_approval_on(server: &str, tool: &str) -> bool {
+    skill_tool(server, tool).is_none() && needs_approval(tool)
+}
+
+/// The skill tool this call names, when it is on Deck's own server.
+pub(crate) fn skill_tool<'a>(server: &str, tool: &'a str) -> Option<&'a str> {
+    (server.replace('_', "-") == crate::code_mode_mcp::SERVER && apex_core::deck_skills::SKILL_TOOLS.contains(&tool)).then_some(tool)
+}
+
 /// Catalog annotations are transport metadata, never tool arguments or prose.
 /// Missing annotations retain conservative name classification.
 pub(crate) fn catalog_approval(servers: &[Value], server: &str, tool: &str) -> Option<bool> {

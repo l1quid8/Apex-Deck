@@ -4,7 +4,7 @@ import { pickerMatches, type PickerRow, type WorkRow } from "./destinations.ts";
 import { fileKind, findFiles, type RecentFile } from "./recentFiles.ts";
 import { Glyph, ProjectFolder } from "./SidebarIcons";
 import { LOCAL_HOST_NAME } from "./hostFacts.ts";
-import { deckSkillCategory, MAX_MESSAGE_SKILLS, searchDeckSkills } from "./deckSkills";
+import { deckSkillCategory, MAX_MESSAGE_SKILLS, searchDeckSkills, type DeckSkill } from "./deckSkills";
 import "./deck-skills.css";
 
 // Codex's Work bar, on top of the message box: the project, Files, Tools,
@@ -70,7 +70,7 @@ function Searchable<T>({ label, placeholder, items, keyOf, matches, row, onPick,
   </>;
 }
 
-export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLastChecked, toolsError, refreshingTools, onRefreshTools, selectedSkills = [], onToggleSkill, onClearSkills, onManageSkills, canCopyFolder, onAttach, onCopyFolder, onTool }: {
+export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLastChecked, toolsError, refreshingTools, onRefreshTools, selectedSkills = [], onToggleSkill, onClearSkills, mySkills, onManageSkills, onCreateSkill, canCopyFolder, onAttach, onCopyFolder, onTool }: {
   work: WorkContext;
   attachedCount: number;
   files: RecentFile[];
@@ -84,7 +84,10 @@ export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLa
   selectedSkills?: readonly string[];
   onToggleSkill?(id: string): void;
   onClearSkills?(): void;
+  /** The person's own skills on this thread's machine. */
+  mySkills?: DeckSkill[];
   onManageSkills?(): void;
+  onCreateSkill?(): void;
   canCopyFolder: boolean;
   onAttach(path: string): void;
   onCopyFolder(): void;
@@ -208,7 +211,7 @@ export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLa
 
   const toolsPop = () => {
     const showSkills = Boolean(onToggleSkill) && toolsTab === "skills";
-    const allSkills = searchDeckSkills();
+    const allSkills = searchDeckSkills("", mySkills);
     const atCap = selectedSkills.length >= MAX_MESSAGE_SKILLS;
     return (
       <div className="proj-picker tools-pop" role="dialog" aria-label="Tools">
@@ -224,7 +227,7 @@ export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLa
         </div>}
         {showSkills ? (
           <Searchable key="skills" label="Search skills" placeholder="Search skills…" items={allSkills} keyOf={(s) => s.id}
-            matches={(s, q) => searchDeckSkills(q).some(item => item.id === s.id)}
+            matches={(s, q) => searchDeckSkills(q, mySkills).some(item => item.id === s.id)}
             none="No skills match."
             onPick={(s) => { if (selectedSkills.includes(s.id) || !atCap) onToggleSkill?.(s.id); }}
             row={(s, lit) => {
@@ -245,6 +248,7 @@ export function WorkBar({ work, attachedCount, files, tools, toolsWhere, toolsLa
               <span className="muted">{selectedSkills.length}/{MAX_MESSAGE_SKILLS} selected</span>
               <span className="skills-picker-foot-actions">
                 {selectedSkills.length > 0 && onClearSkills && <button type="button" className="ghost small" onClick={() => onClearSkills()}>Clear</button>}
+                {onCreateSkill && <button type="button" className="ghost small" onClick={() => { close(); onCreateSkill(); }}>+ Create a skill</button>}
                 {onManageSkills && <button type="button" className="ghost small" onClick={() => { close(); onManageSkills(); }}>Manage skills</button>}
               </span>
             </div>

@@ -279,6 +279,7 @@ pub struct Host {
     pub(crate) agent_instances: agent_instances::AgentInstances,
     pub(crate) telemetry_layer: telemetry_layer::TelemetryLayer,
     pub(crate) git_settings: git_settings::GitSettings,
+    pub(crate) skills: crate::skills::SkillsSubsystem,
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
     pub(crate) finance: Arc<crate::finance::Finance>,
@@ -468,6 +469,7 @@ impl Host {
         let agent_instances = agent_instances::AgentInstances::new(store.settings().ok().flatten().as_ref());
         let telemetry_layer = telemetry_layer::TelemetryLayer::new(store.settings().ok().flatten().as_ref());
         let git_settings = git_settings::GitSettings::new(store.settings().ok().flatten().as_ref());
+        let skills = crate::skills::SkillsSubsystem::open(&paths.data, store.settings().ok().flatten().as_ref());
         store.interrupt_client_messages()?;
         store.settle_promotes()?;
         let snapshots = Arc::new(checkpoints::Snapshots::new(paths.data.join("snapshots")));
@@ -584,7 +586,7 @@ impl Host {
             steps: Default::default(),
             phone,
             fold_queue,
-            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer, git_settings,
+            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer, git_settings, skills,
             finance,
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
@@ -2263,17 +2265,23 @@ impl Host {
     ) -> Result<crate::parent_read::ParentRead, String> {
         const WORKING: &str = "Only an agent that is working in this thread can read its parent.";
         let pick = crate::parent_read::Pick::from_request(recent, message)?;
-        let handle = self.handle(&room).map_err(|_| WORKING.to_string())?;
-        if !handle.live.lock().unwrap().view.active.contains(bot.as_str()) {
-            return Err(WORKING.into());
+        self.check_full_agent(&room, &bot, WORKING, "Reading the parent thread needs Full access, outside Plan mode.")?;
+        self.parent_page(&room, &pick)
+    }
+
+    /// Only an agent working in `room` right now, at Full access outside Plan
+    /// mode, gets the Deck CLI. `idle` and `limited` say why another is refused.
+    pub(crate) fn check_full_agent(&self, room: &str, bot: &str, idle: &str, limited: &str) -> Result<(), String> {
+        let handle = self.handle(room).map_err(|_| idle.to_string())?;
+        if !handle.live.lock().unwrap().view.active.contains(bot) {
+            return Err(idle.into());
         }
         let access = handle.checkpoint.lock().unwrap().snapshot.participants.iter()
-            .find(|p| p.id.as_str() == bot).map(|p| p.access).ok_or(WORKING)?;
+            .find(|p| p.id.as_str() == bot).map(|p| p.access).ok_or(idle)?;
         if access != Access::Full || handle.plan.load(Ordering::SeqCst) {
-            return Err("Reading the parent thread needs Full access, outside Plan mode.".into());
+            return Err(limited.into());
         }
-        drop(handle);
-        self.parent_page(&room, &pick)
+        Ok(())
     }
 
     /// The parent of `room`, under the same rules as `linked_thread_query`.
@@ -2736,6 +2744,7 @@ impl Host {
                 host: Arc::downgrade(self),
                 source_id: id.clone(),
             })),
+            skills: Some(self.skills.for_agents()),
         };
         let mut seen: Vec<&ParticipantId> = Vec::new();
         for config in &participants {
@@ -2772,7 +2781,7 @@ impl Host {
                 Room::restore(roster, saved.snapshot)
             }
             None => Room::new(roster, options).with_kind(kind).with_sub_thread_seed(seed),
-        };
+        }.with_skills(self.skills.catalog());
         let snapshot = room.snapshot();
         let deleted = Arc::<AtomicBool>::default();
         if let Some(cwd) = context.cwd.clone() {
@@ -7319,7 +7328,7 @@ impl Host {
     pub fn settings_save(&self, mut settings: serde_json::Value) -> Result<(), String> {
         let _write = self.settings_write.lock().unwrap();
         // Machine preferences an older client does not know are kept, not dropped.
-        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING, apex_core::git_settings::SETTING] {
+        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING, apex_core::git_settings::SETTING, crate::skills::SETTING] {
             if settings.is_object() && settings.get(key).is_none() {
                 if let Some(kept) = self.settings_load()?.and_then(|s| s.get(key).cloned()) {
                     settings[key] = kept;
@@ -7380,6 +7389,7 @@ impl Host {
         self.agent_instances.follow_settings(&settings);
         self.telemetry_layer.follow_settings(&settings);
         self.git_settings.follow_settings(&settings);
+        self.skills.follow_settings(&settings);
         apex_adapters::set_code_mode_enabled(&self.paths.data, settings["apexCodeMode"].as_str() != Some("off"));
         apply_user_identity(&settings);
         // Card guidance stays on across settings saves.
@@ -19766,6 +19776,7 @@ done
             data_dir: None,
             observed_addrs: Vec::new(),
             linked_threads: None,
+            skills: None,
         };
         let bot = apex_adapters::participant_for_room(
             apex_core::RoomKind::Work,
