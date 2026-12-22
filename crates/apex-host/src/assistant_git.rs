@@ -1024,11 +1024,13 @@ pub fn reconcile_interrupted_apply(project_data: &Path,
     write_journal(journal_path, &journal)
 }
 
-/// Remove a task's registered worktrees. Snapshot/result refs and task records stay intact.
-pub fn archive_worktree(primary: &Path, task_id: &str, data_dir: &Path) -> Result<(), String> {
+/// The project root and the task worktrees an archive would remove, or why it
+/// must refuse. Changes nothing, so it can be asked before anything is stopped.
+pub fn check_archive_worktree(primary: &Path, task_id: &str, data_dir: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let root = checkout_root(data_dir, primary)?;
+    let mut owned = Vec::new();
     if !data_dir.exists() {
-        return Ok(());
+        return Ok((root, owned));
     }
     let data = std::fs::canonicalize(data_dir).map_err(|e| e.to_string())?;
     if data.starts_with(&root) {
@@ -1047,6 +1049,15 @@ pub fn archive_worktree(primary: &Path, task_id: &str, data_dir: &Path) -> Resul
                 path.display()
             ));
         }
+        owned.push(path);
+    }
+    Ok((root, owned))
+}
+
+/// Remove a task's registered worktrees. Snapshot/result refs and task records stay intact.
+pub fn archive_worktree(primary: &Path, task_id: &str, data_dir: &Path) -> Result<(), String> {
+    let (root, owned) = check_archive_worktree(primary, task_id, data_dir)?;
+    for path in owned {
         remove_worktree(data_dir, &root, &path);
     }
     Ok(())

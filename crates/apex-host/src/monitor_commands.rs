@@ -160,7 +160,7 @@ impl Host {
                     return Ok(monitor.clone());
                 }
             }
-            if !only_if_absent && self.assistant_tasks.list(Some(&workspace_id)).map_err(|e|e.to_string())?.iter().any(|task| !matches!(task.status, crate::assistant_tasks::TaskStatus::Done | crate::assistant_tasks::TaskStatus::Cancelled) || task.result_data.as_ref().is_some_and(|data| data["leaseHeld"] == true)) {
+            if !only_if_absent && self.assistant_tasks.list(Some(&workspace_id)).map_err(|e|e.to_string())?.iter().any(|task| !crate::assistant_service::finished_for_good(task) || task.result_data.as_ref().is_some_and(|data| data["leaseHeld"] == true)) {
                 return Err("Finish or cancel this project's assistant tasks before replacing its responsibility.".into());
             }
             monitors.retain(|m| m.workspace_id != workspace_id);

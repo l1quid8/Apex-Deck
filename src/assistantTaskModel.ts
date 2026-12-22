@@ -177,10 +177,15 @@ export function isSnapshotForOwner(snapshot: AssistantTaskSnapshot, owner: Assis
   try { assistantTasksForOwner(snapshot, owner); return true; } catch { return false; }
 }
 
+/** An archived task can't run again, so a failed or interrupted one is finished too. */
+export function isArchivedTask(task: Pick<AssistantTask, 'resultData'>): boolean {
+  return typeof task.resultData?.archivedAtMs === 'number';
+}
+
 export function archivedTaskIds(snapshot: AssistantTaskSnapshot): Set<string> {
   return new Set([
     ...snapshot.executions.filter((entry) => entry.tombstonedAtMs != null).map((entry) => entry.taskId),
-    ...snapshot.tasks.filter((task) => typeof task.resultData?.archivedAtMs === 'number').map((task) => task.id),
+    ...snapshot.tasks.filter(isArchivedTask).map((task) => task.id),
   ]);
 }
 
@@ -194,8 +199,18 @@ export function isTerminalTask(status: AssistantTaskStatus | string): boolean {
   return status === 'done' || status === 'failed' || status === 'cancelled' || status === 'interrupted';
 }
 
+/** Why a task's worker chat can't be deleted or moved to Trash yet, or null when it can. The machine
+ * cancels an unfinished task to delete its chat, so work that could still continue is finished in Tasks first. */
+export function taskChatRemovalBlock(task: Pick<AssistantTask, 'status' | 'resultData'> | undefined): string | null {
+  if (!task) return "Still loading this task's status.";
+  if (task.status === 'done' || task.status === 'cancelled') return null;
+  if (!isTerminalTask(task.status)) return 'This task is still going. Stop it in Tasks first.';
+  if (isArchivedTask(task)) return null;
+  return typeof task.resultData?.deletedAtMs === 'number' ? 'Restore this deleted task in Tasks first.' : 'This task can still continue. Finish or cancel it in Tasks first.';
+}
+
 export function shouldSuggestArchive(task: Pick<AssistantTask, 'mode' | 'status' | 'updatedAtMs' | 'resultData'>, nowMs = Date.now()): boolean {
-  return task.mode === 'isolated' && isTerminalTask(task.status) && typeof task.resultData?.archivedAtMs !== 'number'
+  return task.mode === 'isolated' && isTerminalTask(task.status) && !isArchivedTask(task)
     && nowMs - task.updatedAtMs >= 14 * 24 * 60 * 60 * 1000;
 }
 

@@ -31,8 +31,10 @@ test('linked terminal isolated tasks retain explicit worktree archiving',async()
   const h=harness({taskScopes:[{project,owner}]},{...baseTask,status:'done',mode:'isolated'});
   let tree=h.render();await tick();tree=h.render();find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-task').props.onClick();tree=h.render();
   assert.ok(button(tree,'Archive isolated worktree'));
-  const previousWindow=globalThis.window;globalThis.window={confirm:()=>true};
+  assert.match(text(tree),/Archiving removes only the isolated worktree\. The worker conversation stays readable\./);
+  const asked=[];const previousWindow=globalThis.window;globalThis.window={confirm:message=>{asked.push(message);return true;}};
   try { button(tree,'Archive isolated worktree').props.onClick();await tick(); } finally { globalThis.window=previousWindow; }
+  assert.deepEqual(asked,['Archive this isolated worktree? The task result, accepted changes and worker conversation stay.']);
   assert.equal(h.calls.find(call=>call.cmd==='assistant_task_action').args.action,'archive');
 });
 for(const [status,label,action] of [['ready_for_review','Request changes','request_changes'],['needs_clarification','Send clarification','clarify'],['running','Send note','note']])test(`linked task details retain ${action} with a written response`,async()=>{
@@ -456,4 +458,14 @@ test('Assign projects lists assignments Deck no longer knows so they can be remo
   assert.equal(checkbox.props.checked,true);assert.equal(checkbox.props.disabled,false);checkbox.props.onChange({target:{checked:false}});tree=h.render();
   find(tree,node=>node.type==='form').props.onSubmit({preventDefault(){}});await tick();
   assert.deepEqual(saved,[{expectedRevision:record.revision,projects:[{project,tools:'ask'}]}]);
+});
+
+for(const status of ['failed','interrupted'])test(`an archived ${status} task offers no Retry, Resume or Cancel, and an unarchived one keeps them`,async()=>{
+  const open=async extra=>{const h=harness({taskScopes:[{project,owner}]},{...baseTask,status,mode:'isolated',executionThreadId:'thread',...extra});let tree=h.render();await tick();tree=h.render();find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-task').props.onClick();return h.render();};
+  let tree=await open({});
+  assert.ok(button(tree,'Retry task'));assert.ok(button(tree,'Cancel task'));
+  assert.ok(button(await open({desiredState:'paused'}),'Resume task'));
+  tree=await open({desiredState:'paused',resultData:{archivedAtMs:5}});
+  for(const label of ['Retry task','Resume task','Cancel task'])assert.equal(button(tree,label),null,label);
+  assert.ok(button(tree,'Open worker thread'));assert.ok(button(tree,'Delete'));
 });

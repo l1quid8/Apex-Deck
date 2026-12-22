@@ -54,7 +54,10 @@ test('delete confirmation captures exact rows, focuses Cancel and keeps Clear fi
  elements(view.render()).find(node=>node.props?.['aria-label']==='Delete Preserve owner').props.onClick();
  const dialog=elements(view.render()).find(node=>node.props?.role==='alertdialog');assert.ok(dialog);
  const cancel=elements(dialog).find(node=>node.type==='button'&&node.props.children==='Cancel');assert.equal(cancel.props.autoFocus,true);let focused=false;cancel.props.ref({focus(){focused=true;}});assert.ok(focused);
- assert.match(renderToStaticMarkup(dialog),/Worker conversations, accepted changes, project notebooks and worktrees are kept/);
+ const words=renderToStaticMarkup(dialog);
+ assert.match(words,/Worker conversations can no longer be opened\./);
+ assert.match(words,/Accepted changes, project notebooks and worktrees are kept\./);
+ assert.doesNotMatch(words,/conversations[^.]*kept/i);
  cancel.props.onClick();
  elements(view.render()).find(node=>node.type==='input'&&node.props.type==='search').props.onChange({target:{value:'Preserve'}});
  assert.ok(!elements(view.render()).some(node=>node.type==='button'&&String(node.props.children).startsWith('Clear finished')));
