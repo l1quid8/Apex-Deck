@@ -8,7 +8,74 @@
  * - Never fabricates a parent or elevates an unresolved dangling child to a counted root.
  */
 
+import type { ReplyQuote } from "./reply";
+import type { Message } from "./types";
+
 export const SUB_THREADS_CAPABILITY = "sub_threads_v1";
+/** The host can start a sub-thread from one agent reply. Older hosts would drop the reply silently. */
+export const SUB_THREADS_ANCHOR_CAPABILITY = "sub_threads_anchor_v1";
+
+/** Label and tooltip of the action under an agent's reply. */
+export const SUB_THREAD_FROM_REPLY = "Start sub-thread from this reply";
+/** Why a sub-thread can't have one of its own. */
+export const ONE_LEVEL_MAX = "1-level max";
+
+/** The agent reply a sub-thread starts from, as `sub_thread_create` takes it: always both or neither. */
+export interface SubThreadAnchor {
+  fromSeq: number;
+  fromOriginSeq: number;
+}
+
+/** What the message row or the highlight menu asks for. */
+export interface SubThreadRequest {
+  /** The agent reply to start from. Absent for your own messages, which can't be an anchor. */
+  anchor?: SubThreadAnchor;
+  /** Highlighted text, put in the sub-thread's message box as a quote. Never sent on its own. */
+  quote?: ReplyQuote;
+  /** Add to this existing sub-thread instead of starting a new one. */
+  into?: string;
+}
+
+/** An existing sub-thread the highlight menu can add to. */
+export interface SubThreadTarget {
+  id: string;
+  title: string;
+  /** When it was last used, which tells unnamed ones apart. */
+  usedAt?: number;
+}
+
+/** First row of the picker. Existing sub-threads are often still called "New sub-thread". */
+export const START_NEW_SUB_THREAD = "Start a new sub-thread";
+
+/** "Used today 11:25 PM" or "Used Dec 21, 11:25 PM"; empty when unknown. */
+export function subThreadUsed(target: SubThreadTarget, now = Date.now()): string {
+  if (!target.usedAt) return "";
+  const when = new Date(target.usedAt);
+  const time = when.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  return when.toDateString() === new Date(now).toDateString() ? `Used today ${time}`
+    : `Used ${when.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${time}`;
+}
+
+/** The anchor for an agent's reply; undefined for any other message. */
+export function subThreadAnchor(message: Pick<Message, "seq" | "originSeq" | "speaker">): SubThreadAnchor | undefined {
+  if (message.speaker.kind !== "bot") return undefined;
+  return { fromSeq: message.seq, fromOriginSeq: message.originSeq ?? message.seq };
+}
+
+/** The live sub-threads of one thread on its own machine, most recently used first. */
+export function subThreadTargets<T extends SubThreadLinkable & { title: string; archived?: boolean; trashedAt?: number | null; activeAt?: number; updatedAt?: number }>(
+  rows: readonly T[], hostId: string | undefined, parentId: string,
+): SubThreadTarget[] {
+  const used = (row: T) => row.activeAt ?? row.updatedAt ?? 0;
+  const seen = new Set<string>();
+  const live = rows.filter((row) => {
+    if ((row.hostId || "local") !== (hostId || "local") || cleanParentId(row.id, row.parentId) !== parentId) return false;
+    if (row.archived || row.trashedAt || seen.has(row.id)) return false;
+    seen.add(row.id);
+    return true;
+  });
+  return live.sort((a, b) => used(b) - used(a)).map((row) => ({ id: row.id, title: row.title, ...(used(row) ? { usedAt: used(row) } : {}) }));
+}
 
 export interface SubThreadLinkable {
   id: string;

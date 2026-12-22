@@ -22,6 +22,19 @@ test("More details waits until a bot can answer", () => {
   assert.match(bubble({ canExplain: false }), /<button type="button">Add to chat<\/button><button type="button" disabled="">More details<\/button>/);
 });
 
+test("Add to sub-thread sits between Add to chat and More details", () => {
+  assert.match(bubble({ onSubThread: noop }), /<button type="button">Add to chat<\/button><button type="button">Add to sub-thread<\/button><button type="button">More details<\/button><\/span>$/);
+});
+
+test("no Add to sub-thread where the thread can't have sub-threads, even with a reason given", () => {
+  assert.doesNotMatch(bubble(), /sub-thread/);
+  assert.doesNotMatch(bubble({ subThreadBlocked: "1-level max" }), /sub-thread/);
+});
+
+test("a blocked Add to sub-thread is off and says why", () => {
+  assert.match(bubble({ onSubThread: noop, subThreadBlocked: "1-level max" }), /<button type="button" disabled="" title="1-level max" aria-label="Add to sub-thread \(1-level max\)">Add to sub-thread<\/button>/);
+});
+
 test("the phone's names its side", () => {
   assert.match(bubble({ side: "below" }), /^<span class="selection-actions below" role="toolbar" aria-label="Selected text"/);
   assert.match(bubble({ side: "above" }), /^<span class="selection-actions above" role="toolbar" aria-label="Selected text"/);

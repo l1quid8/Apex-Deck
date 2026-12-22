@@ -9,6 +9,8 @@ import {
   isThreadCitationUrl,
   parseThreadCitationLink,
   projectSubThreads,
+  subThreadAnchor,
+  subThreadTargets,
   topLevelThreadCount,
 } from "../src/subThreads.ts";
 import { paneMenuItems } from "../src/paneMenu.ts";
@@ -162,7 +164,7 @@ test("phone Work thread menu offers New sub-thread, disabled inside a child", as
   assert.ok(menu.indexOf('label="New sub-thread"') < menu.indexOf('"Unpin" : "Pin"'), "sits above Pin");
   const fn = source.slice(source.indexOf("async function subThreadFrom("), source.indexOf("async function forkFrom("));
   for (const [needle, why] of [
-    ['"sub_thread_create", { parentId: parent.id, id }', "creates on the host"],
+    ['"sub_thread_create", { parentId: parent.id, id, ...', "creates on the host"],
     ["await saveSession(", "Mac-session hosts save the child pane like a new thread"],
     ["parentId: parent.id, activeAt", "the saved pane keeps its parent"],
     ["roomDelete(id)", "rolls back the room when the save fails"],
@@ -179,4 +181,37 @@ test("desktop Pinned and Recents show a sub-thread's ↳ between the dot and the
   const title = source.indexOf("{pane.kind === \"chat\" ? <span className=\"pane-row-clip\">", dot);
   assert.ok(dot > 0 && mark > dot && mark < title, "the inline ↳ renders after the dot and before the title");
   assert.ok(source.slice(mark, title).includes('className="sub-thread-mark inline"'));
+});
+
+test("subThreadAnchor names an agent's reply and nothing else", () => {
+  const bot = { kind: "bot", id: "b" };
+  assert.deepEqual(subThreadAnchor({ seq: 9, originSeq: 4, speaker: bot }), { fromSeq: 9, fromOriginSeq: 4 });
+  assert.deepEqual(subThreadAnchor({ seq: 9, speaker: bot }), { fromSeq: 9, fromOriginSeq: 9 });
+  assert.deepEqual(subThreadAnchor({ seq: 9, originSeq: 0, speaker: bot }), { fromSeq: 9, fromOriginSeq: 0 });
+  assert.equal(subThreadAnchor({ seq: 9, originSeq: 4, speaker: { kind: "human" } }), undefined);
+});
+
+test("subThreadTargets lists a thread's live sub-threads on its own machine, newest first", () => {
+  const row = (id, over = {}) => ({ id, hostId: "mac", parentId: "p", title: id.toUpperCase(), ...over });
+  const rows = [
+    row("old", { updatedAt: 10 }),
+    row("active", { activeAt: 30, updatedAt: 1 }),
+    row("updated", { updatedAt: 20 }),
+    row("never"),
+    row("updated", { updatedAt: 99 }),
+    row("elsewhere", { hostId: "vps" }),
+    row("archived", { archived: true }),
+    row("trashed", { trashedAt: 5 }),
+    row("cousin", { parentId: "q" }),
+    row("p", { parentId: undefined }),
+  ];
+  assert.deepEqual(subThreadTargets(rows, "mac", "p"), [
+    { id: "active", title: "ACTIVE", usedAt: 30 },
+    { id: "updated", title: "UPDATED", usedAt: 20 },
+    { id: "old", title: "OLD", usedAt: 10 },
+    { id: "never", title: "NEVER" },
+  ]);
+  // A missing host id and "local" are the same machine.
+  assert.deepEqual(subThreadTargets([row("a", { hostId: undefined })], "local", "p"), [{ id: "a", title: "A" }]);
+  assert.deepEqual(subThreadTargets([row("a", { hostId: "local" })], undefined, "p"), [{ id: "a", title: "A" }]);
 });

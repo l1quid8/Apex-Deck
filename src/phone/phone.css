@@ -1118,6 +1118,18 @@
   .ph-said .message-time-label { display: none; }
   .ph-said .message-time-compact { display: inline; }
 }
+/* A reply with Start sub-thread has one more icon: narrow its row sooner, so the expanded row stays on one line. */
+@container (max-width: 400px) {
+  .ph-said .message-actions:has(.sub-thread) .msg-action { width: 32px; min-width: 32px; }
+}
+@container (max-width: 375px) {
+  .ph-said .message-actions:has(.sub-thread) .message-time { padding: 0 3px; font-size: 11px; }
+  .ph-said .message-actions:has(.sub-thread) .message-time-label { display: none; }
+  .ph-said .message-actions:has(.sub-thread) .message-time-compact { display: inline; }
+}
+@container (max-width: 348px) {
+  .ph-said .message-actions:has(.sub-thread) .msg-action { width: 28px; min-width: 28px; }
+}
 .ph-said:not(.mine) > .message-actions { margin-left: -9px; }
 .ph-said.mine > .message-actions { margin-right: -9px; }
 .ph-said .msg-action:active:not(:disabled) { background: var(--panel-2); }
@@ -1157,7 +1169,12 @@
 .ph-app .selection-actions:is(.above, .below) { position: absolute; }
 .ph-app .selection-actions.above { transform: translate(-50%, calc(-100% - 14px)); }
 .ph-app .selection-actions.below { transform: translate(-50%, 14px); }
+.ph-app .selection-actions:is(.above, .below) { width: max-content; }
 .ph-app .selection-actions button { min-height: 36px; padding: 0 12px; font-size: 13px; }
+/* With Add to sub-thread there are three: tighter sides keep them on one line on the smallest phones. */
+@container (max-width: 348px) {
+  .ph-app .selection-actions button { padding: 0 7px; }
+}
 .ph-app .selection-actions button:active:not(:disabled) { background: var(--panel-2); }
 
 /* Section headings share project controls, with recovery actions alongside. */
