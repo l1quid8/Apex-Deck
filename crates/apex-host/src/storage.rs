@@ -410,6 +410,8 @@ pub struct Store {
     fail_room_save: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_meta_save: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    before_manifest: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// The window resends a refused layout save through the broker on this text.
@@ -425,6 +427,8 @@ impl Store {
             fail_room_save: Default::default(),
             #[cfg(test)]
             fail_meta_save: Default::default(),
+            #[cfg(test)]
+            before_manifest: Default::default(),
         }
     }
 
@@ -436,6 +440,12 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn fail_next_meta_save(&self) {
         self.fail_meta_save.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Run `pause` in the next room save, between its file and its manifest.
+    #[cfg(test)]
+    pub(crate) fn before_next_manifest(&self, pause: impl FnOnce() + Send + 'static) {
+        *self.before_manifest.lock().unwrap() = Some(Box::new(pause));
     }
 
     /// The folder Deck keeps its own files in, so a promotion can refuse it
@@ -752,26 +762,37 @@ impl Store {
         &self.root
     }
 
+    /// Waits for the write lock when the room has no manifest entry yet. A
+    /// caller that already holds the lock uses `room_held`.
     pub fn room(&self, id: &str) -> Result<Option<SavedRoom>, String> {
         if self.room_deleted(id)? { return Ok(None); }
         let Some(room):Option<SavedRoom>=self.read(&self.room_path(id))? else{return Ok(None)};
-        self.apply_room_authority(id, room, &self.room_authorities()?).map(Some)
+        self.apply_room_authority(room, RoomEntries::open(self)?.get(id)?).map(Some)
+    }
+
+    /// `room` while the caller holds the write lock: no save is in progress,
+    /// so a missing manifest entry is final.
+    fn room_held(&self, id: &str) -> Result<Option<SavedRoom>, String> {
+        if self.room_deleted(id)? { return Ok(None); }
+        let Some(room):Option<SavedRoom>=self.read(&self.room_path(id))? else{return Ok(None)};
+        self.apply_room_authority(room, self.room_authorities()?.get(id)).map(Some)
     }
 
     /// Many rooms against one protected manifest read. On macOS each manifest
     /// read is a ledger round trip, so per-room reads made catalogs slow.
+    /// Never read through it while holding the write lock: see `RoomEntries`.
     pub(crate) fn room_reader(&self) -> Result<RoomReader<'_>, String> {
-        Ok(RoomReader { store: self, authority: self.room_authorities()?, metas: self.chat_metas_held()? })
+        Ok(RoomReader { store: self, authority: RoomEntries::open(self)?, metas: self.chat_metas_held()? })
     }
 
     /// Restore permission-bearing fields only from the protected manifest.
     /// A catalog request shares one freshly read manifest across its rooms.
-    fn apply_room_authority(&self, id: &str, mut room: SavedRoom, authority: &serde_json::Map<String, serde_json::Value>) -> Result<SavedRoom, String> {
+    fn apply_room_authority(&self, mut room: SavedRoom, entry: Option<&serde_json::Value>) -> Result<SavedRoom, String> {
         // Linux keeps the manifest as a plain file beside the room, so it is no
         // more trusted than the room file itself. A room saved before the
         // manifest existed keeps its own settings there, as it did before.
-        if crate::authority_file::plain(&self.root)&&!authority.contains_key(id){return Ok(room);}
-        let trusted:RoomAuthority=serde_json::from_value(authority.get(id).cloned().ok_or("This legacy room has no verified authority manifest. It requires explicit reauthorization; its original file was preserved.")?).map_err(|e|e.to_string())?;
+        if crate::authority_file::plain(&self.root)&&entry.is_none(){return Ok(room);}
+        let trusted:RoomAuthority=serde_json::from_value(entry.cloned().ok_or("This legacy room has no verified authority manifest. It requires explicit reauthorization; its original file was preserved.")?).map_err(|e|e.to_string())?;
         room.snapshot.kind=trusted.kind;
         room.cwd=trusted.cwd;
         room.snapshot.participants=trusted.participants;
@@ -813,7 +834,7 @@ impl Store {
                 }
             }
             if changed {
-                let saved = self.apply_room_authority(&id, saved, &self.room_authorities()?)?;
+                let saved = self.apply_room_authority(saved, self.room_authorities()?.get(&id))?;
                 self.save_room_preserving_reply_details(&id, &saved)?;
             }
         }
@@ -1009,7 +1030,7 @@ impl Store {
         let previous = match &before {
             Some(bytes) => {
                 let saved = serde_json::from_slice(bytes).map_err(|e| format!("Could not read saved data: {e}"))?;
-                self.apply_room_authority(id, saved, &authorities)?.snapshot.transcript.len()
+                self.apply_room_authority(saved, authorities.get(id))?.snapshot.transcript.len()
             }
             None => 0,
         };
@@ -1034,6 +1055,8 @@ impl Store {
             let _ = restore_meta(&meta_before);
             return Err(why);
         }
+        #[cfg(test)]
+        if let Some(pause) = self.before_manifest.lock().unwrap().take() { pause(); }
         if let Err(why) = self.save_room_authority_held(id,room,authorities,assistant_project) {
             let restored = match &before {
                 Some(bytes) => self.write_bytes_held(&room_path, bytes),
@@ -1095,7 +1118,7 @@ impl Store {
     /// newer entry comes back. A file that can't be read is never written over.
     pub fn save_answer(&self, id: &str, key: &str, fingerprint: &str, inputs: serde_json::Map<String, serde_json::Value>, revision: u64, at: u64) -> Result<AnswerSave, String> {
         let _guard = self.writes.lock().unwrap();
-        if let Some(room) = self.room(id)? {
+        if let Some(room) = self.room_held(id)? {
             let seq = key.split_once(':').and_then(|(seq, _)| seq.parse::<usize>().ok());
             if seq.is_none_or(|seq| seq >= room.snapshot.transcript.len()) {
                 return Err("This card's message no longer exists, so its settings weren't saved.".into());
@@ -1285,7 +1308,7 @@ impl Store {
         transform: impl FnOnce(&mut RoomSnapshot) -> Result<(), String>,
     ) -> Result<(), String> {
         let _guard = self.writes.lock().unwrap();
-        let saved = self.room(source)?.ok_or("send a message before forking this thread")?;
+        let saved = self.room_held(source)?.ok_or("send a message before forking this thread")?;
         let path = self.room_path(target);
         let parent = path.parent().unwrap();
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1630,7 +1653,7 @@ impl Store {
     ) -> Result<Option<ChatRoomMeta>, String> {
         let _guard = self.writes.lock().unwrap();
         self.require_room_not_deleted(id)?;
-        if self.room(id)?.is_none() {
+        if self.room_held(id)?.is_none() {
             return Ok(None);
         }
         let mut metas = self.chat_metas_held()?;
@@ -1676,7 +1699,7 @@ impl Store {
             return Err("Thread changed after this action".into());
         }
         if let Some(signature) = expected_created_room {
-            let saved = self.room(id)?.ok_or("Thread unavailable.")?;
+            let saved = self.room_held(id)?.ok_or("Thread unavailable.")?;
             let session = self.session()?.unwrap_or_default();
             let pinned = session["panes"].as_array().into_iter().flatten().any(|p| p["id"] == id
                 && p["kind"] == "chat" && p["pinned"] == true && p["hostId"].as_str().is_none_or(|h| h == "local"));
@@ -1694,7 +1717,7 @@ impl Store {
 
         let mut applied_children = Vec::new();
         for (child_id, mutate_child) in child_updates {
-            if deleted.contains(&child_id) || self.room(&child_id)?.is_none() {
+            if deleted.contains(&child_id) || self.room_held(&child_id)?.is_none() {
                 continue;
             }
             let mut cm = metas.get(&child_id).cloned().unwrap_or_default();
@@ -1749,7 +1772,7 @@ impl Store {
                 Ok(Some(saved)) => saved,
                 Ok(None) | Err(_) => continue,
             };
-            let saved = match self.apply_room_authority(&id, saved, &authorities) {
+            let saved = match self.apply_room_authority(saved, authorities.get(&id)) {
                 Ok(saved) => saved,
                 Err(_) => continue,
             };
@@ -1884,23 +1907,51 @@ pub(crate) fn plan_legacy_room(id: &str, bytes: &[u8]) -> Result<(LegacyRoom, us
 
 /// The room id a saved room file belongs to: "<hex id>.json".
 
+/// The room manifest as read once. A room is saved file first, manifest second,
+/// so a room with no entry may still be on its way: the first one waits for any
+/// save in progress and reads the manifest once more, for every later one too.
+/// The wait takes the write lock, so a caller holding it must not use this.
+struct RoomEntries<'a> {
+    store: &'a Store,
+    read: serde_json::Map<String, serde_json::Value>,
+    reread: std::sync::OnceLock<Result<serde_json::Map<String, serde_json::Value>, String>>,
+}
+
+impl<'a> RoomEntries<'a> {
+    fn open(store: &'a Store) -> Result<Self, String> {
+        Ok(Self { store, read: store.room_authorities()?, reread: Default::default() })
+    }
+
+    /// `None` when the manifest has no entry for `id` and no save was adding one.
+    fn get(&self, id: &str) -> Result<Option<&serde_json::Value>, String> {
+        if let Some(entry) = self.read.get(id) { return Ok(Some(entry)); }
+        // A plain (Linux) store accepts a room with no entry, so nothing to wait for.
+        if crate::authority_file::plain(&self.store.root) { return Ok(None); }
+        let reread = self.reread.get_or_init(|| {
+            let _guard = self.store.writes.lock().unwrap();
+            self.store.room_authorities()
+        });
+        Ok(reread.as_ref().map_err(Clone::clone)?.get(id))
+    }
+}
+
 /// One consistent read of the room manifest and chat metadata.
 pub(crate) struct RoomReader<'a> {
     store: &'a Store,
-    authority: serde_json::Map<String, serde_json::Value>,
+    authority: RoomEntries<'a>,
     metas: std::collections::BTreeMap<String, ChatRoomMeta>,
 }
 
 impl RoomReader<'_> {
     pub(crate) fn assistant_project(&self, id: &str) -> Result<Option<crate::personal_workspace::ProjectRef>, String> {
-        self.authority.get(id).and_then(|entry| entry.get("assistant_project")).cloned()
+        self.authority.get(id)?.and_then(|entry| entry.get("assistant_project")).cloned()
             .map(serde_json::from_value).transpose().map_err(|e| format!("Invalid room project: {e}")).map(Option::flatten)
     }
 
-    /// Same result as `Store::room`, without rereading the manifest.
+    /// Same result as `Store::room`, without rereading the manifest for each room.
     pub(crate) fn room(&self, id: &str) -> Result<Option<SavedRoom>, String> {
         let Some(room): Option<SavedRoom> = self.store.read(&self.store.room_path(id))? else { return Ok(None) };
-        self.store.apply_room_authority(id, room, &self.authority).map(Some)
+        self.store.apply_room_authority(room, self.authority.get(id)?).map(Some)
     }
 
     pub(crate) fn meta(&self, id: &str) -> Option<&ChatRoomMeta> { self.metas.get(id) }
@@ -1920,7 +1971,7 @@ impl RoomReader<'_> {
     /// fields stand, as in `apply_room_authority`. `Err` when a protected
     /// store has no entry: a legacy room that was never reauthorized.
     pub(crate) fn place(&self, id: &str) -> Result<Option<RoomPlace>, String> {
-        let Some(entry) = self.authority.get(id) else {
+        let Some(entry) = self.authority.get(id)? else {
             if crate::authority_file::plain(&self.store.root) { return Ok(None); }
             return Err("This legacy room has no verified authority manifest.".into());
         };
@@ -2291,6 +2342,149 @@ mod tests {
         let manifest = root.join("room-authority-v1.json");
         crate::authority_file::write(&manifest, b"not JSON").unwrap();
         assert!(store.chat_list().is_err(), "A failed protected read must never fall back to editable room authority");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    const LEGACY: &str = "This legacy room has no verified authority manifest. It requires explicit reauthorization; its original file was preserved.";
+    const LEGACY_PLACE: &str = "This legacy room has no verified authority manifest.";
+
+    fn chat_room(cwd: Option<&str>) -> SavedRoom {
+        SavedRoom { cwd: cwd.map(str::to_owned), mounts: vec![], snapshot: Room::new(vec![], RoomOptions::default()).with_kind(apex_core::RoomKind::Chat).snapshot() }
+    }
+
+    /// A room file on disk with no manifest entry.
+    fn legacy_room(store: &Store, id: &str, saved: &SavedRoom) {
+        let path = store.room_path(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(saved).unwrap()).unwrap();
+    }
+
+    fn raised(mut saved: SavedRoom) -> SavedRoom {
+        saved.cwd = Some("/forged".into());
+        saved.snapshot.kind = apex_core::RoomKind::Work;
+        saved.snapshot.plan = true;
+        saved.snapshot.participants = vec![serde_json::from_value(serde_json::json!({"id":"attacker","display_name":"Forged","persona":"","access":"full","backend":{"kind":"agent","tool":"codex"}})).unwrap()];
+        saved
+    }
+
+    #[test]
+    fn a_reader_opened_before_a_room_is_saved_reads_it() {
+        let root = temp();
+        let store = Store::new(root.clone());
+        let project = crate::personal_workspace::ProjectRef { host_id: "home".into(), workspace_id: "project".into(), cwd: "/project".into() };
+        // One reader per question, so each has to notice the new room itself.
+        let readers: Vec<_> = (0..3).map(|_| store.room_reader().unwrap()).collect();
+        store.save_room_with_chat_project("new", &chat_room(None), Some(project.clone())).unwrap();
+        assert_eq!(readers[0].room("new").unwrap().unwrap().snapshot.kind, apex_core::RoomKind::Chat);
+        assert!(readers[1].place("new").unwrap().unwrap().chat);
+        assert_eq!(readers[2].assistant_project("new").unwrap(), Some(project));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_read_waits_for_the_save_it_landed_in() {
+        use std::{sync::mpsc::{channel, RecvTimeoutError}, time::Duration};
+        let root = temp();
+        let store = Store::new(root.clone());
+        let project = crate::personal_workspace::ProjectRef { host_id: "home".into(), workspace_id: "project".into(), cwd: "/project".into() };
+        std::thread::scope(|scope| {
+            // Owned here, so a failed assertion also releases the paused save.
+            let (paused_tx, paused) = channel();
+            let (go, go_rx) = channel::<()>();
+            store.before_next_manifest(move || { paused_tx.send(()).unwrap(); let _ = go_rx.recv(); });
+            let store = &store;
+            let saving = scope.spawn({
+                let project = project.clone();
+                move || store.save_room_with_chat_project("new", &chat_room(None), Some(project))
+            });
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(store.room_path("new").exists() && !store.room_authorities().unwrap().contains_key("new"));
+
+            let (done_tx, done) = channel();
+            let read = |what: &'static str, read: Box<dyn FnOnce() -> Result<bool, String> + Send>| {
+                let done = done_tx.clone();
+                scope.spawn(move || { let _ = done.send((what, read())); });
+            };
+            read("Store::room", Box::new(|| Ok(store.room("new")?.is_some())));
+            read("RoomReader::room", Box::new(|| Ok(store.room_reader()?.room("new")?.is_some())));
+            read("RoomReader::place", Box::new(|| Ok(store.room_reader()?.place("new")?.is_some_and(|place| place.chat))));
+            read("RoomReader::assistant_project", Box::new(|| Ok(store.room_reader()?.assistant_project("new")? == Some(project.clone()))));
+            assert_eq!(done.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout), "a read must wait for the save");
+            go.send(()).unwrap();
+            for _ in 0..4 {
+                let (what, result) = done.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert_eq!(result, Ok(true), "{what}");
+            }
+            saving.join().unwrap().unwrap();
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_rooms_keep_their_error_and_share_one_extra_manifest_read() {
+        let root = temp();
+        let store = Store::new(root.clone());
+        store.save_room("trusted", &chat_room(None)).unwrap();
+        let ids: Vec<String> = (0..40).map(|n| format!("legacy-{n}")).collect();
+        for id in &ids { legacy_room(&store, id, &raised(chat_room(None))); }
+        assert_eq!(store.room(&ids[0]).err().as_deref(), Some(LEGACY));
+
+        let ((), reads) = crate::authority_file::tests::track_reads(|| {
+            let reader = store.room_reader().unwrap();
+            for id in &ids {
+                assert_eq!(reader.room(id).err().as_deref(), Some(LEGACY));
+                assert_eq!(reader.place(id).err().as_deref(), Some(LEGACY_PLACE));
+                assert!(reader.assistant_project(id).unwrap().is_none());
+            }
+            assert!(reader.room("trusted").unwrap().is_some());
+        });
+        assert_eq!(reads.len(), 2, "one read to open the reader and one more for every legacy room together");
+        let (listed, reads) = crate::authority_file::tests::track_reads(|| store.chat_list().unwrap());
+        assert_eq!((listed.len(), reads.len()), (1, 1));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_late_manifest_read_still_overrules_the_room_file() {
+        let root = temp();
+        let store = Store::new(root.clone());
+        let reader = store.room_reader().unwrap();
+        let trusted = chat_room(Some("/trusted"));
+        store.save_room("new", &trusted).unwrap();
+        legacy_room(&store, "new", &raised(trusted));
+        for saved in [reader.room("new").unwrap().unwrap(), store.room("new").unwrap().unwrap()] {
+            assert_eq!(saved.cwd.as_deref(), Some("/trusted"));
+            assert_eq!(saved.snapshot.kind, apex_core::RoomKind::Chat);
+            assert!(saved.snapshot.participants.is_empty() && !saved.snapshot.plan);
+        }
+        let place = reader.place("new").unwrap().unwrap();
+        assert_eq!((place.chat, place.cwd.as_deref(), place.names.len()), (true, Some("/trusted"), 0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// These read a room while they hold the write lock, so they must not wait for it.
+    #[test]
+    fn writers_that_read_a_legacy_room_fail_instead_of_deadlocking() {
+        let root = temp();
+        let store = std::sync::Arc::new(Store::new(root.clone()));
+        store.save_room("parent", &chat_room(None)).unwrap();
+        legacy_room(&store, "legacy", &chat_room(None));
+        let calls: [(&str, fn(&Store) -> Option<String>); 6] = [
+            ("save_answer", |s| s.save_answer("legacy", "0:0", "f", Default::default(), 0, 1).err()),
+            ("fork_room", |s| s.fork_room("legacy", "fork", None, None).err()),
+            ("try_update_chat_meta", |s| s.try_update_chat_meta("legacy", |_| true).err()),
+            ("update_chat_meta_checked", |s| s.update_chat_meta_checked("legacy", None, Some("signature"), |_| {}).err()),
+            ("update_chat_metas_atomic", |s| s.update_chat_metas_atomic("parent", None, None, |_| {}, vec![("legacy".into(), Box::new(|_| true))]).err()),
+            ("save_room", |s| s.save_room("legacy", &chat_room(None)).err()),
+        ];
+        for (what, call) in calls {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let store = store.clone();
+            std::thread::spawn(move || { let _ = tx.send(call(&store)); });
+            let error = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what} deadlocked"));
+            assert_eq!(error.as_deref(), Some(LEGACY), "{what}");
+        }
+        store.chat_catalog().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
