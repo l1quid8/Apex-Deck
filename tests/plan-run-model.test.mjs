@@ -49,7 +49,7 @@ test('running without reporting is called out', () => {
 
 test('each state has its label', () => {
   const label = (s) => planView(run(s), new Set()).label;
-  assert.equal(label('waiting'), 'Needs your decision');
+  assert.equal(label('waiting'), 'Waiting for you');
   assert.equal(label('running'), 'In progress');
   assert.equal(label('revising'), 'Revising');
   assert.equal(label('done'), 'Done');

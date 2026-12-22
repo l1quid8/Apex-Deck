@@ -13,7 +13,7 @@ export interface ThreadState {
 /** What a thread row shows. The strongest state wins; a thread whose machine is down is only Paused. */
 export function threadState(input: { down: boolean; waiting: boolean; working: readonly string[]; unread: boolean }): ThreadState {
   if (input.down) return { dot: "", words: "Paused", tone: "paused" };
-  if (input.waiting) return { dot: "wait", words: "Waiting on you", tone: "wait" };
+  if (input.waiting) return { dot: "wait", words: "Waiting for you", tone: "wait" };
   const [first, second] = input.working;
   if (input.working.length === 1) return { dot: "work", words: `${first} is working`, tone: "work" };
   if (input.working.length === 2) return { dot: "work", words: `${first} and ${second} are working`, tone: "work" };
@@ -29,7 +29,7 @@ export function strongestDot(dots: readonly ThreadDot[]): ThreadDot {
 }
 
 /** Words read out for a dot, since the dot itself is only colour. */
-export const DOT_WORDS: Record<Exclude<ThreadDot, "">, string> = { wait: "Waiting on you", work: "Working", unread: "Unread" };
+export const DOT_WORDS: Record<Exclude<ThreadDot, "">, string> = { wait: "Waiting for you", work: "Working", unread: "Unread" };
 
 export const RECENT_SHOWN = 4;
 

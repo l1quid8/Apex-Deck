@@ -40,11 +40,11 @@ test('phone Alfred ☰ has four items, the shared Tasks count and dot, and phone
         await win.loadURL('http://localhost:${server.httpServer.address().port}/alfred-menu');
         await wait(()=>!!document.querySelector('.alfred-dot-header summary'));
         assert.equal(await run(()=>!!document.querySelector('.alfred-dot-menu-dot')),true,'dot shows before the menu opens');
-        assert.match(await run(()=>document.querySelector('.alfred-dot-header summary').getAttribute('aria-label')),/2 tasks need you/);
+        assert.match(await run(()=>document.querySelector('.alfred-dot-header summary').getAttribute('aria-label')),/2 tasks waiting for you/);
         await run(()=>document.querySelector('.alfred-dot-header summary').click());
         const items=await run(()=>[...document.querySelectorAll('.alfred-dot-header [role="menuitem"]')].map(b=>b.querySelector('span').textContent));
         assert.deepEqual(items,['Tasks','Notifications','Scheduled','Costs']);
-        assert.equal(await run(()=>document.querySelector('.alfred-dot-header [role="menuitem"] small.is-attention').textContent),'2 need you');
+        assert.equal(await run(()=>document.querySelector('.alfred-dot-header [role="menuitem"] small.is-attention').textContent),'2 waiting for you');
         assert.equal(await run(()=>[...document.querySelectorAll('.alfred-dot-header [role="menuitem"]')].find(b=>b.textContent.startsWith('Scheduled')).querySelector('small').textContent),'1');
         await run(()=>document.querySelector('.alfred-dot-header [role="menuitem"]').click());
         await wait(()=>window.fixture.opened===1);

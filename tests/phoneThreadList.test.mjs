@@ -8,7 +8,7 @@ test("a thread shows one dot, strongest state first", () => {
   assert.deepEqual(threadState(calm), { dot: "", words: "", tone: "" });
   assert.deepEqual(threadState({ ...calm, unread: true }), { dot: "unread", words: "", tone: "" });
   assert.deepEqual(threadState({ ...calm, unread: true, working: ["Gronk"] }), { dot: "work", words: "Gronk is working", tone: "work" });
-  assert.deepEqual(threadState({ ...calm, working: ["Gronk"], waiting: true }), { dot: "wait", words: "Waiting on you", tone: "wait" });
+  assert.deepEqual(threadState({ ...calm, working: ["Gronk"], waiting: true }), { dot: "wait", words: "Waiting for you", tone: "wait" });
   assert.deepEqual(threadState({ down: true, waiting: true, working: ["Gronk"], unread: true }), { dot: "", words: "Paused", tone: "paused" });
 });
 

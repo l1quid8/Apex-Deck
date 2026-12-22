@@ -65,7 +65,7 @@ export function assistantTaskAttentionSignal(tasks: AssistantTask[], owner: Assi
   const current = tasks.filter((task) => task.owner.conversationId === owner.conversationId);
   const needsYou = current.filter((task) => task.status === 'needs_you' || task.status === 'needs_clarification' || task.status === 'proposed');
   if (needsYou.length) return {
-    kind: 'needs_input', note: `${needsYou.length} assistant task${needsYou.length === 1 ? '' : 's'} need you`,
+    kind: 'needs_input', note: `${needsYou.length} assistant task${needsYou.length === 1 ? '' : 's'} waiting for you`,
     at: Math.min(...needsYou.map((task) => task.updatedAtMs || task.createdAtMs)), blocking: true,
   };
   const failed = current.filter((task) => !isArchivedTask(task) && (task.status === 'failed' || task.status === 'interrupted'));

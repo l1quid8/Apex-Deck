@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { collectWorkspaceTasks, filterWorkspaceTasks, workspaceTaskRoute, workspaceTaskKey, reconcileWorkspaceTaskSources, personalTaskForRow, workspaceTaskHostMatches, guardWorkspaceTaskBackend } from '../src/workspaceTasks.ts';
+import { collectWorkspaceTasks, filterWorkspaceTasks, workspaceTaskRoute, workspaceTaskKey, reconcileWorkspaceTaskSources, personalTaskForRow, workspaceTaskHostMatches, guardWorkspaceTaskBackend, workspaceTaskStatusWords } from '../src/workspaceTasks.ts';
 
 const assistant = (hostId='h1', assistantId='asst-1') => ({hostId,assistantId});
 const project = (workspaceId='p1', hostId='h1') => ({hostId,workspaceId,cwd:`/projects/${workspaceId}`});
@@ -78,6 +78,15 @@ test('waiting and approval states precede working; queued and silent running rem
   for(const status of ['proposed','needs_you','ready_for_review']) assert.equal(rows.find(row=>row.taskId===status).group,'waiting');
   assert.equal(rows.find(row=>row.taskId==='done').group,'done');
 });
+test('a task waiting for you says so on its row and in search, whichever store it came from', () => {
+  const rows=collectWorkspaceTasks([personal(assistant(),{tasks:[{id:'approval',goal:'Approval',status:'needsYou',decision:{status:'open'},updatedAt:100,receipts:[]}]})],[source(project(),[task('question',project(),{status:'needs_you'}),task('review',project(),{status:'ready_for_review'})])]);
+  const words=Object.fromEntries(rows.map(row=>[row.taskId,workspaceTaskStatusWords(row)]));
+  assert.deepEqual(words,{approval:'waiting for you',question:'waiting for you',review:'ready for review'});
+  // The stored status stays a key, so grouping and actions never depend on the words.
+  assert.equal(rows.find(row=>row.taskId==='question').status,'needs_you');
+  assert.deepEqual(filterWorkspaceTasks(rows,{query:'Waiting for you'}).map(row=>row.taskId).sort(),['approval','question']);
+});
+
 test('personal task detail refuses a same-ID task from another assistant or host', () => {
   const data=personal(), [row]=collectWorkspaceTasks([data],[]);
   const record={id:'asst-1',hostId:'h1',tasks:data.tasks};

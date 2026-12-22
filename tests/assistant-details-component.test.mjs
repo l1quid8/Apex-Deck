@@ -296,5 +296,5 @@ test('the word under the name is the resting status, not a count', () => {
   const paused = mount().render({ lane: { ...lane, assistant: { ...lane.assistant, paused: true } } });
   assert.equal(text(byClass(paused, 'assistant-details-role')[0]), 'Paused');
   const waiting = mount().render({ tasks: [{ id: 't', brief: 'Do it', originalRequest: 'Do it', status: 'needs_you', updatedAtMs: 1, createdAtMs: 1, revision: 1, reviewCriteria: [], attempts: [], workers: [], mode: 'in_place' }] });
-  assert.equal(text(byClass(waiting, 'assistant-details-role')[0]), 'Needs you');
+  assert.equal(text(byClass(waiting, 'assistant-details-role')[0]), 'Waiting for you');
 });

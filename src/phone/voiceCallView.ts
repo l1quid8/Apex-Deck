@@ -23,7 +23,7 @@ export function voiceCallView(input: {
     hearing: "Hearing you",
     waiting: `${agent} is thinking`,
     speaking: `${agent} is speaking`,
-    "needs-attention": state.error ?? `${agent} needs you in the thread`,
+    "needs-attention": state.error ?? `${agent} is waiting for you in the thread`,
     error: state.error ?? "The call ended",
   };
   let status = statuses[state.status];
@@ -40,7 +40,7 @@ export function voiceCallView(input: {
       active,
     },
     bar: active
-      ? `On call with ${agent}${attention ? " · needs you" : ""}`
+      ? `On call with ${agent}${attention ? " · waiting for you" : ""}`
       : null,
     setup:
       setup && !setup.installed && setup.setupInApp

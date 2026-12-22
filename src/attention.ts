@@ -29,7 +29,7 @@ export function urgency(kind: Attention): number {
 
 /** The few words shown beside a pane for each kind of signal. */
 export function label(kind: Attention): string {
-  return kind === "needs_input" ? "Needs you" : kind === "failed" ? "Failed" : "Ready";
+  return kind === "needs_input" ? "Waiting for you" : kind === "failed" ? "Failed" : "Ready";
 }
 
 // --------------------------------------------------------------- terminals

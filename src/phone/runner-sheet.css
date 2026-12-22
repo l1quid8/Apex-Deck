@@ -288,7 +288,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 118px;
+  max-width: 136px;
   min-height: 32px;
   padding: 0 10px;
   border: 1px solid var(--line);

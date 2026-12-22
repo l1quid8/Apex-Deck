@@ -37,7 +37,7 @@ test("reconnecting, problems and mute read differently from a normal call", () =
   const lost = callLine(state({ status: "needs-attention", error: "Choose which agent to call." }), "Null");
   assert.equal(lost.status, "Choose which agent to call.");
   assert.equal(lost.tone, "warn");
-  assert.equal(callLine(state({ status: "needs-attention" }), "Null").status, "Needs you in the thread");
+  assert.equal(callLine(state({ status: "needs-attention" }), "Null").status, "Waiting for you in the thread");
   const muted = callLine(state({ muted: true }), "Null");
   assert.equal(muted.status, "Muted · Null can still talk");
   assert.equal(muted.tone, "muted");

@@ -596,7 +596,7 @@ impl crate::Host {
             .filter(|t| !matches!(t.status, crate::assistant_tasks::TaskStatus::Done | crate::assistant_tasks::TaskStatus::Cancelled | crate::assistant_tasks::TaskStatus::Failed | crate::assistant_tasks::TaskStatus::Interrupted))
             .find_map(|t| self.personal_handoff_question_impl(&assistant.id, &t.id).ok().flatten());
         if let Some(question) = waiting.filter(|_| original.missing == HandoffSlot::Confirm && draft.revision == original.revision) {
-            return Ok(format!("{} is also waiting on you. Tap Start to begin the new job, or answer {} in its question.", question.worker_name, question.worker_name));
+            return Ok(format!("{} is also waiting for you. Tap Start to begin the new job, or answer {} in its question.", question.worker_name, question.worker_name));
         }
         let (Some(project), Some(destination)) = (draft.project.clone(), draft.destination.clone()) else { return Err("That handoff isn't ready yet.".into()) };
         let sentence = Self::handoff_plan(choices, &draft, true);

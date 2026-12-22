@@ -4356,7 +4356,7 @@ export function PhoneApp() {
             const attention = item === "more" && moreAttention;
             return (
               <button key={item} type="button" className={selected ? "on" : undefined} aria-current={selected ? "page" : undefined}
-                aria-label={attention ? `More, ${taskAttention ? "Tasks need you" : reviewAttention ? "Code Review needs you" : "A terminal needs you"}` : label}
+                aria-label={attention ? `More, ${taskAttention ? "Tasks are waiting for you" : reviewAttention ? "Code Review needs you" : "A terminal is waiting for you"}` : label}
                 onClick={() => { if (item === "alfred") { openAlfred(); return; } setQuestionLink(null); setTab(item); if (item === "threads") setOpenId(null); }}>
                 {item === "alfred" && (alfredAvatar || <Avatar seed={alfredFallback.seed} color={alfredFallback.color} size="sm" />)}
                 {item === "threads" && <SectionThread size={24} />}
@@ -4559,7 +4559,7 @@ export function PhoneApp() {
           const sharing = provider ? room.configs.filter((other) => planProvider(other) === provider && planModel(other) === planModel(config)).length : 0;
           return (
             <BotSheet key={`${room.id}:${who.id}`} pull={botPanel.pull} who={who} config={config} reported={reported} apiModels={apiModels}
-              status={asking ? "Waiting on your answer" : turn ? `${toolLine(turnWords(turn, false, room.plan))} · ${elapsed(Math.max(0, Date.now() - turn.startedAt))}` : next ? "Answers your next message" : "Ready"}
+              status={asking ? "Waiting for you" : turn ? `${toolLine(turnWords(turn, false, room.plan))} · ${elapsed(Math.max(0, Date.now() - turn.startedAt))}` : next ? "Answers your next message" : "Ready"}
               statusWarn={asking} working={Boolean(turn)} asking={asking}
               meters={botMeters(provider, room.fill[who.id], planOf(room.plans, provider, planModel(config)), new Date(), gatewayPlan(config) ? null : account?.balance ?? null)}
               shared={provider && sharing > 1 ? `The plan is shared by all ${sharing} ${TOOL_WORDS[provider] ?? provider} agents in this thread.` : ""}
@@ -5755,7 +5755,7 @@ function ThreadView(props: {
   const runnerStatus = runnerStatusPill(props.runner);
   const runnerPill = runnerStatus === null ? null : {
     label: runnerStatus,
-    needs: runnerStatus === 'Needs you',
+    needs: runnerStatus === 'Waiting for you',
     kind: props.runner?.kind === 'loop' ? 'loop' : 'goal',
   };
 
@@ -5823,7 +5823,7 @@ function ThreadView(props: {
               const left = meter?.context ?? null;
               return (
                 <button key={participant.id} type="button" className={`ph-crew-pill${next ? " to" : ""}${asking(participant.id) ? " asking" : ""}`} style={{ "--who": participant.look.color } as CSSProperties}
-                  aria-label={`${participant.display_name}${asking(participant.id) ? ", waiting on you" : live ? ", working" : next ? ", answers your next message" : ""}${left !== null ? `, ${percent(left)}% context left` : ""}${meter?.planLow ? ", plan nearly used up" : ""}. Tap to tag. Hold or pull down for details and settings`}
+                  aria-label={`${participant.display_name}${asking(participant.id) ? ", waiting for you" : live ? ", working" : next ? ", answers your next message" : ""}${left !== null ? `, ${percent(left)}% context left` : ""}${meter?.planLow ? ", plan nearly used up" : ""}. Tap to tag. Hold or pull down for details and settings`}
                   aria-expanded={props.botOpen === participant.id}
                   {...pill.bind(participant.id, (placement) => props.onBot(participant.id, placement), () => tag(participant.id))}>
                   <span className={`ph-crew-chip chip chip-name${next ? " to" : ""}`}>
@@ -5836,7 +5836,7 @@ function ThreadView(props: {
                         {participant.display_name}
                         {left !== null && <i className={`ph-crew-meter${meter.low ? " low" : ""}`} style={{ "--left": `${percent(left)}%` } as CSSProperties} />}
                       </span>
-                      {(props.chipStyle === "ledger" || props.chipStyle === "two-line") && <span className="chip-details"><span className="chip-phase">{asking(participant.id) ? "Waiting on you" : live ? "Working" : "Idle"}</span></span>}
+                      {(props.chipStyle === "ledger" || props.chipStyle === "two-line") && <span className="chip-details"><span className="chip-phase">{asking(participant.id) ? "Waiting for you" : live ? "Working" : "Idle"}</span></span>}
                     </span>
                     <span className="ph-crew-chevron" aria-hidden="true"><ChevronDown size={12} /></span>
                   </span>

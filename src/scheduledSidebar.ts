@@ -3,7 +3,7 @@
 
 import type { RunnerSnapshot } from "./runner/types.ts";
 
-export type ScheduledStatus = "Needs you" | "Running" | "Scheduled" | "Paused";
+export type ScheduledStatus = "Waiting for you" | "Running" | "Scheduled" | "Paused";
 
 export interface ScheduledLoop {
   roomId: string;
@@ -16,7 +16,7 @@ export interface ScheduledLoop {
   nextRunAt: number | null;
 }
 
-const RANK: Record<ScheduledStatus, number> = { "Needs you": 3, Running: 2, Scheduled: 1, Paused: 0 };
+const RANK: Record<ScheduledStatus, number> = { "Waiting for you": 3, Running: 2, Scheduled: 1, Paused: 0 };
 
 /** A cadence the way the panel writes it: 10m, 1h, 45s. Empty when there is no usable interval. */
 export function formatCadence(seconds: number | null | undefined): string {
@@ -32,7 +32,7 @@ export function loopStatus(
   reason?: RunnerSnapshot["reason"],
   limitKind?: RunnerSnapshot["limitKind"],
 ): ScheduledStatus | null {
-  if (phase === "waiting") return "Needs you";
+  if (phase === "waiting") return "Waiting for you";
   if (phase === "paused") {
     const hardLimit = limitKind === "cost" || limitKind === "invocations" || (reason === "limit" && limitKind == null);
     const needsAttention = hardLimit
@@ -42,7 +42,7 @@ export function loopStatus(
       || reason === "provider_error"
       || reason === "provider_usage"
       || reason === "configuration";
-    return needsAttention ? "Needs you" : "Paused";
+    return needsAttention ? "Waiting for you" : "Paused";
   }
   if (phase === "running") return "Running";
   if (phase === "scheduled") return "Scheduled";

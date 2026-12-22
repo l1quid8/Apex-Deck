@@ -11,7 +11,7 @@ export interface PlanView {
 }
 
 const LABELS: Record<PlanRunState, string> = {
-  waiting: "Needs your decision",
+  waiting: "Waiting for you",
   running: "In progress",
   revising: "Revising",
   done: "Done",

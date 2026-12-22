@@ -13,7 +13,7 @@ The widget stays visible, turns green while open, and can collapse the dock.
 In a narrow window the dock takes the available space. Opening a linked worker
 chat closes the dock to show that chat; closing the dock restores your sidebar.
 
-Chat contains the conversation and a compact Needs you queue. Tasks groups work
+Chat contains the conversation and a compact Waiting for you queue. Tasks groups work
 by state and opens a single task for review. Activity keeps recorded attempts,
 notes, and monitor checks. Settings edits the assignment and watched sources;
 Thinking with chooses the assistant's reasoning profile without changing worker
@@ -78,7 +78,7 @@ for safe replay.
 Claude Code uses its documented noninteractive workspace startup with the
 normal selected permission policy and the existing human approval protocol.
 Adapters without a verified isolated startup path, including the current
-Codex adapter, show Needs you. Use in-place execution or a supported isolated
+Codex adapter, show Waiting for you. Use in-place execution or a supported isolated
 worker in that case. Git is required for isolated editing.
 
 Dependencies are installed independently with a root npm lockfile and `npm ci`;

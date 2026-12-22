@@ -33,7 +33,7 @@ export function PhoneAssistantRoster({ collection, hosts, onOpen }: {
         const needed = waiting + unseen;
         return <div className="ph-assistant-row" key={assistantIdentityKey(row.ref)}>
           <button type="button" className="ph-srow" disabled={row.offline} onClick={() => open(row.ref)}>
-            <span className="ph-grow"><strong>{row.name}</strong><small>{row.hostName} · {row.offline ? "Offline" : needed ? `${needed} need${needed === 1 ? "s" : ""} you` : "Open conversation"}</small></span><ChevronRight size={15}/>
+            <span className="ph-grow"><strong>{row.name}</strong><small>{row.hostName} · {row.offline ? "Offline" : needed ? `${needed} waiting for you` : "Open conversation"}</small></span><ChevronRight size={15}/>
           </button>
           {home && <button type="button" className="ph-assistant-settings" aria-label={`${row.name} settings on ${row.hostName}`} disabled={row.offline} onClick={() => setTarget({ routeId: home.routeHostId, hostId: row.ref.hostId, assistant: row.ref })}><Settings size={17}/></button>}
         </div>;

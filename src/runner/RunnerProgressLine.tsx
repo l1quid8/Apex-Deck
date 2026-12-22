@@ -30,7 +30,7 @@ export function RunnerProgressLine({ snapshot, hostNowOffsetMs, onOpenControls, 
   const dot = view.isCheckIn ? 'check' : view.needsYou ? 'needs' : view.paused ? 'paused' : 'running';
   const headline = view.isTerminal
     ? (snapshot.phase === 'completed' ? `${label} completed` : `${label} ended`)
-    : view.isCheckIn ? `${label} check-in` : view.needsYou ? `${label} needs you` : view.activityLine;
+    : view.isCheckIn ? `${label} check-in` : view.needsYou ? `${label} is waiting for you` : view.activityLine;
   const criteria = snapshot.checkpoint?.criteria ?? [];
 
   return <div className={`runner-line${view.needsYou || view.isCheckIn ? ' needs-you' : ''}${view.isTerminal ? ' terminal' : ''}`}>

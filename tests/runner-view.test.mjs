@@ -11,7 +11,7 @@ test('hide only a valid final top-level control report; retain quotes, examples 
 });
 test('attention status overrides progress on narrow displays; paused loop has no ticking next run',()=>{
  const s={id:'r',kind:'loop',phase:'paused',reason:'stuck',limits:{},usage:{},nextRunAt:15000};
- assert.equal(runnerView(s,1000).metric,'Needs you');
+ assert.equal(runnerView(s,1000).metric,'Waiting for you');
  assert.equal(runnerView({...s,reason:'human'},1000).metric,'Paused');
  assert.equal(runnerView({...s,dismissed:true},1000),null);
 });
@@ -64,7 +64,7 @@ test('a soft check-in or stuck pause is resumable and needs you; a limit without
  assert.equal(checkIn.canResume,true);
  assert.equal(checkIn.needsYou,true);
  assert.equal(checkIn.activityLine,'Check-in');
- assert.equal(checkIn.headerPillLabel,'Goal · Needs you');
+ assert.equal(checkIn.headerPillLabel,'Goal · Waiting for you');
  const unknownLimit=runnerView({...base,phase:'paused',reason:'limit'},30000);
  assert.equal(unknownLimit.isCheckIn,false);
  assert.equal(unknownLimit.hardLimit,true);

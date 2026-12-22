@@ -15,7 +15,7 @@ export function runnerIsTerminal(snapshot: RunnerSnapshot | null): boolean {
 export function runnerStatusPill(snapshot: RunnerSnapshot | null): string | null {
   if (!snapshot || snapshot.dismissed || TERMINAL.includes(snapshot.phase)) return null;
   const view = runnerView(snapshot, Date.now());
-  if (snapshot.phase === 'waiting' || view?.isCheckIn || view?.needsYou) return 'Needs you';
+  if (snapshot.phase === 'waiting' || view?.isCheckIn || view?.needsYou) return 'Waiting for you';
   const criteria = snapshot.checkpoint?.criteria ?? [];
   if (criteria.length) return `${criteria.filter((item) => item.status === 'done').length}/${criteria.length}`;
   if (snapshot.kind === 'loop' && snapshot.intervalSeconds) return formatInterval(snapshot.intervalSeconds);
