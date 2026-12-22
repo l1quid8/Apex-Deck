@@ -75,3 +75,11 @@ test("an agent's menu on the phone hides its scrollbar and prevents sideways ove
   assert.match(css, /\.ph-meters\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
   assert.match(css, /\.ph-speed\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
 });
+
+test("an agent's menu on the phone shows a short status instead of raw command text", () => {
+  const start = phone.indexOf("<BotSheet ");
+  const end = phone.indexOf("/>", start);
+  const block = phone.slice(start, end);
+  assert.match(block, /status=\{asking \? "Waiting for you" : turn \? `\$\{room\.plan \? "Planning" : "Working"\} · \$\{elapsed\(/);
+  assert.doesNotMatch(block, /toolLine\(turnWords\(/);
+});
