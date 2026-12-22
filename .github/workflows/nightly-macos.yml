@@ -2,7 +2,7 @@
 # schedule through nightly-linux.yml and apex-deck-nightly-update-linux.json.
 #
 # Runs once a night (or on manual dispatch) and:
-#   1. Picks the latest green `daemon.yml` push commit on `main`.
+#   1. Picks the latest green full `daemon.yml` run on `main`.
 #   2. Skips cleanly when that SHA already matches the rolling `nightly` feed.
 #   3. Builds signed/notarized Apex Deck Nightly (macOS) from that exact
 #      commit with a strictly monotonic buildNumber.

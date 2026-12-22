@@ -90,6 +90,8 @@ test('jobs are checked even for a run GitHub calls a success, newest first', () 
   assert.deepEqual(fetched, [2, 1], 'pull request runs never count, and every candidate run has its jobs read');
   const plan = planWindowsNightly({ runs, jobsByRun, date: DATE });
   assert.equal(plan.commit, SHA_OLD, 'a run missing Windows evidence is passed over');
+  const dispatched = run(4, SHA_NEW, '2026-11-27T01:00:00Z', { event: 'workflow_dispatch' });
+  assert.equal(planWindowsNightly({ runs: [...runs, dispatched], jobsByRun: { ...jobsByRun, 4: greenJobs() }, date: DATE }).commit, SHA_NEW, 'the catch-up run for an auto-merged commit counts');
 });
 
 test('build numbers come only from the Windows feed and only go up', nightlyOnly, () => {

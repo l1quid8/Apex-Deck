@@ -30,6 +30,8 @@ import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_REPO = 'l1quid8/apex-deck';
 export const DEFAULT_WORKFLOW = 'daemon.yml';
+/** Full `main` runs: a push, or the dispatch main-ci-catchup.yml makes for auto-merged commits. */
+export const MAIN_RUN_EVENTS = ['push', 'workflow_dispatch'];
 export const ROLLING_TAG = 'nightly';
 export const LINUX_FEED_NAME = 'apex-deck-nightly-update-linux.json';
 export const ARCHES = ['x86_64', 'arm64'];
@@ -136,7 +138,7 @@ export function linuxJobsGreen(jobs) {
 function candidateRuns(runs, targetSha) {
   const list = (Array.isArray(runs) ? runs : []).filter((run) => run && typeof run === 'object' &&
     run.head_branch === 'main' && run.status === 'completed' && SHA40_RE.test(run.head_sha ?? '') &&
-    (targetSha ? run.head_sha === targetSha : (!run.event || run.event === 'push')));
+    (targetSha ? run.head_sha === targetSha : (!run.event || MAIN_RUN_EVENTS.includes(run.event))));
   return list.sort((a, b) => (Date.parse(b.created_at ?? '') || 0) - (Date.parse(a.created_at ?? '') || 0) ||
     Number(b.id ?? 0) - Number(a.id ?? 0));
 }
@@ -144,7 +146,7 @@ function candidateRuns(runs, targetSha) {
 const runGreenForLinux = (run, jobsByRun) => run.conclusion === 'success' || linuxJobsGreen(jobsByRun?.[run.id]);
 
 /**
- * Pick the newest completed push run on `main` whose Linux jobs are green, or
+ * Pick the newest completed full run on `main` whose Linux jobs are green, or
  * require the exact target SHA to have one. `jobsByRun` maps run id to its jobs
  * and is consulted only for runs whose overall conclusion is not success.
  */
