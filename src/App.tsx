@@ -109,7 +109,7 @@ import { CATALOG_ENTRIES, CATALOG_SECTIONS, searchSettings } from "./settingsCat
 import { monitorAttentionEntries, reconcileMonitorHost, withMonitorSnapshot, type MonitorAttentionState } from "./monitorAttention.ts";
 import { assistantTaskAttentionSignal } from "./monitorAttention.ts";
 import { currentAssistantRegistry as selectCurrentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState } from "./assistantRegistry.ts";
-import { assistantMessageArgs, clearPendingRequest, loadPendingRequest, savePendingRequest, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest, type AssistantTask, type HandoffBatch, handoffPreparationArgs } from "./assistantTaskModel.ts";
+import { assistantMessageArgs, clearPendingRequest, loadPendingRequest, savePendingRequest, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest, type AssistantTask, type HandoffBatch, handoffPreparationArgs, taskChatRemovalBlock } from "./assistantTaskModel.ts";
 import { assistantStatus, assistantWorkItems, delegatedTasksForAssistant, type WorkItem } from "./assistantStatus";
 import { personalTaskKey, projectTaskKey } from "./apexAgentTaskView";
 import { prefillAssistantComposer } from "./assistantComposerDrafts";
@@ -314,8 +314,8 @@ export function App() {
   const [assistantTaskSignals, setAssistantTaskSignals] = useState<Record<string, Signal>>({});
   const [, setAssistantTaskNeedsDetails] = useState<Record<string, string[]>>({});
   const [, setAssistantTaskCounts] = useState<Record<string, number>>({});
-  // Each project task's status, keyed by project and task, so a worker chat's menu knows whether its task is still going.
-  const [assistantTaskStatuses, setAssistantTaskStatuses] = useState<Record<string, string>>({});
+  // Why each project task's worker chat can't be deleted yet (null when it can), keyed by project and task, for its menu.
+  const [taskChatBlocks, setTaskChatBlocks] = useState<Record<string, string | null>>({});
   const [assistantTaskErrors, setAssistantTaskErrors] = useState<Record<string, string>>({});
   const currentAssistantRegistry = useMemo(() => selectCurrentAssistantRegistry(
     assistantRegistry,
@@ -2227,17 +2227,16 @@ export function App() {
   const paneMenuEntries = (pane: Pane, from: "rail" | "head"): MenuEntry[] => {
     const taskId = (pane as Pane & { assistantTaskId?: string }).assistantTaskId;
     if (taskId) {
-      const status = assistantTaskStatuses[`${pane.workspaceId}\u0000${taskId}`];
-      const finished = status === "done" || status === "cancelled";
+      const key = `${pane.workspaceId}\u0000${taskId}`;
+      const blocked = (key in taskChatBlocks ? taskChatBlocks[key] : taskChatRemovalBlock(undefined)) ?? undefined;
       return [
         pane.closed
           ? { key: "open", label: "Reopen", onSelect: () => runPaneMenu(pane, "open", from) }
           : { key: "close", label: "Close", onSelect: () => runPaneMenu(pane, "close", from) },
         { key: "rename", label: "Rename", onSelect: () => runPaneMenu(pane, "rename", from) },
-        { key: "delete", label: "Delete", danger: true, separated: true, disabled: !finished,
-          reason: finished ? undefined : status ? "This task is still going. Stop it in Tasks first, then delete its chat." : "Still loading this task's status.",
+        { key: "delete", label: "Delete", danger: true, separated: true, disabled: !!blocked, reason: blocked,
           onSelect: () => runPaneMenu(pane, "delete", from) },
-        ...threadTrashEntries(pane, finished ? undefined : "Stop this task in Tasks before moving its chat to Trash."),
+        ...threadTrashEntries(pane, blocked),
       ];
     }
     const { workspace, hostId } = hostOfPane(pane);
@@ -2362,9 +2361,9 @@ export function App() {
         const snapshot = await route.call<AssistantTaskSnapshot>("assistant_tasks_list", { owner, includeDiffs: true });
         if (!current()) return;
         setAssistantRegistry((state) => reduceAssistantSnapshot(state, owner, snapshot, Date.now(), authenticatedHostId));
-        setAssistantTaskStatuses((all) => {
+        setTaskChatBlocks((all) => {
           const next = Object.fromEntries(Object.entries(all).filter(([key]) => !key.startsWith(`${workspaceId}\u0000`)));
-          for (const task of snapshot.tasks) next[`${workspaceId}\u0000${task.id}`] = task.status;
+          for (const task of snapshot.tasks) next[`${workspaceId}\u0000${task.id}`] = taskChatRemovalBlock(task);
           return JSON.stringify(next) === JSON.stringify(all) ? all : next;
         });
         const signal = assistantTaskAttentionSignal(snapshot.tasks, owner);

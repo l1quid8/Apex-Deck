@@ -194,6 +194,16 @@ export function isTerminalTask(status: AssistantTaskStatus | string): boolean {
   return status === 'done' || status === 'failed' || status === 'cancelled' || status === 'interrupted';
 }
 
+/** Why a task's worker chat can't be deleted or moved to Trash yet, or null when it can. The machine
+ * cancels an unfinished task to delete its chat, so work that could still continue is finished in Tasks first. */
+export function taskChatRemovalBlock(task: Pick<AssistantTask, 'status' | 'resultData'> | undefined): string | null {
+  if (!task) return "Still loading this task's status.";
+  if (task.status === 'done' || task.status === 'cancelled') return null;
+  if (!isTerminalTask(task.status)) return 'This task is still going. Stop it in Tasks first.';
+  if (typeof task.resultData?.deletedAtMs === 'number') return 'Restore this deleted task in Tasks first.';
+  return typeof task.resultData?.archivedAtMs === 'number' ? null : 'This task can still continue. Finish or cancel it in Tasks first.';
+}
+
 export function shouldSuggestArchive(task: Pick<AssistantTask, 'mode' | 'status' | 'updatedAtMs' | 'resultData'>, nowMs = Date.now()): boolean {
   return task.mode === 'isolated' && isTerminalTask(task.status) && typeof task.resultData?.archivedAtMs !== 'number'
     && nowMs - task.updatedAtMs >= 14 * 24 * 60 * 60 * 1000;
