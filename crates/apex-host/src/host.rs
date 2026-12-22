@@ -16328,6 +16328,14 @@ done
             ))
             .unwrap();
         assert!(wait_for(&seen, |e| matches!(e, RoomEvent::Idle)).is_some());
+        // Idle is announced while the room is still locked, and a locked room has no decision yet.
+        let handle = host.handle("r").unwrap();
+        let settled = (0..500).any(|_| {
+            let free = !handle.busy() && handle.room.try_lock().is_some();
+            if !free { std::thread::sleep(std::time::Duration::from_millis(10)); }
+            free
+        });
+        assert!(settled, "the room is released after its turn");
         let ask = |host: &Arc<Host>| {
             runtime
                 .block_on(host.room_reply_decision("r".into()))
