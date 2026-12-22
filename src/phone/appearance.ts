@@ -1,5 +1,6 @@
 import { applyAppearance, defaultAppearanceSettings, readAppearance, type AppearanceSettings, type AppearanceValues } from '../themes.ts';
 import { isChipStyle, type ChipStyle } from '../botChip.ts';
+import { DEFAULT_REPLY_NAMES, readReplyNames, type ReplyNames } from '../replyNames.ts';
 import { DEFAULT_THINKING_INDICATOR, readThinkingIndicator, type ThinkingIndicator } from '../thinkingMotion.ts';
 
 export const PHONE_CHIP_STYLE_KEY = 'apex-deck.phone.chip-style.v1';
@@ -13,6 +14,18 @@ export function loadPhoneChipStyle(storage: Pick<Storage, 'getItem'>): ChipStyle
 
 export function savePhoneChipStyle(storage: Pick<Storage, 'setItem'>, value: ChipStyle): boolean {
   try { storage.setItem(PHONE_CHIP_STYLE_KEY, value); return true; }
+  catch { return false; }
+}
+
+export const PHONE_REPLY_NAMES_KEY = 'apex-deck.phone.reply-names.v1';
+
+export function loadPhoneReplyNames(storage: Pick<Storage, 'getItem'>): ReplyNames {
+  try { return readReplyNames(storage.getItem(PHONE_REPLY_NAMES_KEY)); }
+  catch { return DEFAULT_REPLY_NAMES; }
+}
+
+export function savePhoneReplyNames(storage: Pick<Storage, 'setItem'>, value: ReplyNames): boolean {
+  try { storage.setItem(PHONE_REPLY_NAMES_KEY, value); return true; }
   catch { return false; }
 }
 

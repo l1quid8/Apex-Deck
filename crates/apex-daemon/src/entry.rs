@@ -38,6 +38,11 @@ pub fn run() {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(crate::task_cli::main(&args));
     }
+    // ...and `apex-daemon thread parent` to read the thread theirs was started from.
+    if std::env::args().nth(1).as_deref() == Some("thread") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(crate::thread_cli::main(&args));
+    }
     crate::log_time::start();
     crate::logging::init();
     #[cfg(windows)]

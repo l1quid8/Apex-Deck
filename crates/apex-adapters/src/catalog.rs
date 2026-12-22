@@ -157,14 +157,23 @@ pub fn agy_models_from_list(text: &str) -> Vec<ModelChoice> {
     found
 }
 
+/// The user's home folder. Windows sets `USERPROFILE` and usually no `HOME`,
+/// so reading `HOME` alone finds no saved login there.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    home_from(|name| std::env::var_os(name))
+}
+
+fn home_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"].into_iter().find_map(|name| env(name).filter(|dir| !dir.is_empty())).map(PathBuf::from)
+}
+
 /// Claude Code's settings file: `.claude.json` in `$CLAUDE_CONFIG_DIR`, or
 /// in the home folder.
 pub(crate) fn claude_config() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join(".claude.json"));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".claude.json"))
+    Some(home_dir()?.join(".claude.json"))
 }
 
 /// Read the extra model options Claude Code saves for the account in
@@ -195,8 +204,7 @@ fn muse_home() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join("muse"));
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".local/share/muse"))
+    Some(home_dir()?.join(".local/share/muse"))
 }
 
 /// The model lists Muse saved, one per provider it has asked.
@@ -262,8 +270,7 @@ fn codex_home() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".codex"))
+    Some(home_dir()?.join(".codex"))
 }
 
 /// Where Grok keeps its settings: `$GROK_HOME`, or `.grok` in the home
@@ -272,8 +279,7 @@ pub(crate) fn grok_home() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("GROK_HOME").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".grok"))
+    Some(home_dir()?.join(".grok"))
 }
 
 /// Read the model list Grok saves after it asks the server what the
@@ -448,6 +454,17 @@ mod tests {
         );
         assert!(grok_models_from_cache("not json").is_empty());
         assert!(grok_models_from_cache(r#"{"models":[]}"#).is_empty());
+    }
+
+    #[test]
+    fn the_home_folder_is_found_on_windows_where_home_is_unset_or_empty() {
+        let windows = |name: &str| (name == "USERPROFILE").then(|| "/Users/me".into());
+        assert_eq!(home_from(windows), Some(PathBuf::from("/Users/me")));
+        let empty = |name: &str| Some(if name == "HOME" { "" } else { "/Users/me" }.into());
+        assert_eq!(home_from(empty), Some(PathBuf::from("/Users/me")));
+        let both = |name: &str| Some(if name == "HOME" { "/home/me" } else { "/Users/me" }.into());
+        assert_eq!(home_from(both), Some(PathBuf::from("/home/me")));
+        assert_eq!(home_from(|_| None), None);
     }
 
     #[test]

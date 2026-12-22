@@ -1,9 +1,10 @@
 // The models and effort levels offered in the group chat form.
 //
 // These lists are suggestions, not limits: every picker also accepts a name
-// you type, and Codex's list is replaced by the one Codex itself reports
-// when it has one (see `agent_models` in the desktop shell). When a tool
-// adds or retires a model, this is the file to update.
+// you type, and the models a tool reports for the signed-in account come
+// first (see `agent_models` in the desktop shell and `modelGroups` below).
+// New models show up that way without a change here. These names are what
+// is offered when a tool reports nothing, such as offline or signed out.
 //
 // Last checked against each tool's own documentation in October 2026.
 
@@ -196,7 +197,7 @@ export function findModel(groups: ModelGroup[], id: string): ModelChoice | undef
  * Reported models come first, because they are what the signed-in account
  * can really use. Built-in names the tool did not report are kept under
  * their own heading rather than dropped, since the tool's list can be stale.
- * A reported model keeps the built-in note, and the built-in effort levels
+ * A reported model keeps the built-in note (a new Fable gets the family's), and the built-in effort levels
  * when the tool did not say which it accepts.
  */
 export function modelGroups(tool: AgentTool, reported: ModelChoice[], toolLabel: string): ModelGroup[] {
@@ -205,7 +206,7 @@ export function modelGroups(tool: AgentTool, reported: ModelChoice[], toolLabel:
   const seen = new Set(reported.map((m) => m.id));
   const merged = reported.map((m) => {
     const known = findModel(builtIn, m.id);
-    return { ...m, label: m.label ?? known?.label, efforts: m.efforts ?? known?.efforts, note: known?.note };
+    return { ...m, label: m.label ?? known?.label, efforts: m.efforts ?? known?.efforts, note: known?.note ?? (tool === "claude_code" && m.id.startsWith("claude-fable-") ? FABLE_NOTE : undefined) };
   });
   const rest = builtIn.flatMap((g) => g.models).filter((m) => !seen.has(m.id));
   const groups: ModelGroup[] = [{ label: `Offered to your ${toolLabel} account`, models: merged }];

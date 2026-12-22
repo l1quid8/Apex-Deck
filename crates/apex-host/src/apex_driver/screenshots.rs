@@ -24,7 +24,7 @@ const HEIGHT: u32 = 800;
 const SQUARE: u32 = 32;
 const MARGIN: u32 = 4;
 /// Every trial must land inside the square.
-const TRIALS: usize = 3;
+pub(super) const TRIALS: usize = 3;
 
 /// Subscribe before the request starts, so a revocation can't slip between the check and the
 /// network wait: it cancels a pending HTTP request even if decisions are turned back on.
@@ -49,6 +49,7 @@ impl Gate {
         let route = match config.route {
             Route::ChatCompletions => "chat_completions",
             Route::Responses => "responses",
+            Route::Subscription => "subscription",
         };
         let Some(origin) = apex_adapters::live_qualify::origin_of(&config.base_url) else { return false };
         let id = profile_id(config.key_name.as_deref().unwrap_or(""), &origin, route, &config.model);
@@ -80,10 +81,11 @@ impl Gate {
         config: &DecisionConfig,
         request: DecisionRequest,
         cancel: watch::Receiver<bool>,
+        login_path: Option<String>,
     ) -> Result<Decision, DecisionError> {
         let revoked = self.revoked.subscribe();
         let image_for = request.allow_image.then_some(config);
-        let work = apex_adapters::live_decision::decide(config, request, cancel);
+        let work = apex_adapters::live_decision::decide_with_path(config, request, cancel, login_path);
         self.authorized(revoked, image_for, work).await
     }
 }
@@ -289,5 +291,134 @@ mod tests {
     async fn an_http_error_is_no_vision_not_a_failure() {
         let (_tx, rx) = watch::channel(false);
         assert_eq!(vision_test(&ChatCompletionsCodec, &Blind, &config(), None, rx).await, Ok(false));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscription_image_reaches_fake_cli_only_when_qualified_with_vision_and_not_revoked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Never read the operator's sign-in or mutate the environment of other
+        // concurrent tests. Run this one case in a fresh, offline test process.
+        const CHILD: &str = "APEX_TEST_SYNTHETIC_CLAUDE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let expires = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_secs() + 3600;
+            let auth = serde_json::json!({
+                "claudeAiOauth": {"accessToken": "offline-test-only", "expiresAt": expires * 1000}
+            });
+            std::fs::write(home.path().join(".credentials.json"), auth.to_string()).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("CLAUDE_CONFIG_DIR", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated screenshot test failed: {output:?}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let script_path = bin_dir.join("claude");
+        // The isolated CLI receives the JPEG inline on stdin. Its private
+        // working directory cannot see the host's scratch file or write a log
+        // beside the executable. Only return a proposal for the exact image.
+        let expected = challenge(10, 10).unwrap().observation.image.unwrap().base64;
+        let script = format!(
+            r#"#!/bin/sh
+IFS= read -r line || exit 1
+case "$line" in *'"type":"image"'*) ;; *) exit 1 ;; esac
+case "$line" in *'"media_type":"image/jpeg"'*) ;; *) exit 1 ;; esac
+case "$line" in *'"data":"{expected}"'*) ;; *) exit 1 ;; esac
+printf '%s\n' '{{"type":"result","is_error":false,"result":"{{\"verb\":\"click\",\"view\":1,\"at\":[10,10]}}"}}'
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let quals = data_dir.join("driver-qualifications.json");
+        assert!(super::super::capabilities::set(&data_dir, "decide", true));
+
+        let sub_config = DecisionConfig {
+            base_url: "subscription://claude_code".into(),
+            route: Route::Subscription,
+            model: "claude-vision-model".into(),
+            key_name: None,
+        };
+        let sub_record = |model: &str, level: &str, vision: bool| QualRecord {
+            provider_id: "".into(),
+            origin: "subscription://claude_code".into(),
+            route: "subscription".into(),
+            model: model.into(),
+            adapter_version: apex_adapters::live_decision::adapter_version_for("subscription"),
+            schema_version: SCHEMA_VERSION,
+            level: level.into(),
+            base_url: "subscription://claude_code".into(),
+            verified_at: 1,
+            vision,
+        };
+
+        let gate = Gate::new(data_dir.clone());
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let login_path = Some(format!("{}:/usr/bin:/bin", bin_dir.display()));
+        let req = || challenge(10, 10).unwrap();
+
+        // 1. Unqualified (no record): zero images sent.
+        assert_eq!(
+            gate.decide(&sub_config, req(), cancel_rx.clone(), login_path.clone()).await.err(),
+            Some(DecisionError::Cancelled)
+        );
+
+        // 2. Qualified without vision: zero images sent.
+        save_record(&quals, sub_record("claude-vision-model", "supervised", false)).unwrap();
+        assert_eq!(
+            gate.decide(&sub_config, req(), cancel_rx.clone(), login_path.clone()).await.err(),
+            Some(DecisionError::Cancelled)
+        );
+
+        // 3. Wrong model has vision: zero images sent for sub_config.
+        save_record(&quals, sub_record("other-model", "supervised", true)).unwrap();
+        assert_eq!(
+            gate.decide(&sub_config, req(), cancel_rx.clone(), login_path.clone()).await.err(),
+            Some(DecisionError::Cancelled)
+        );
+
+        // 4. Decisions turned off (revoked capability): zero images sent even when vision record exists.
+        save_record(&quals, sub_record("claude-vision-model", "supervised", true)).unwrap();
+        assert!(super::super::capabilities::set(&data_dir, "decide", false));
+        assert_eq!(
+            gate.decide(&sub_config, req(), cancel_rx.clone(), login_path.clone()).await.err(),
+            Some(DecisionError::Cancelled)
+        );
+        assert!(super::super::capabilities::set(&data_dir, "decide", true));
+
+        // 5. Revoked in-flight via Gate::revoke: cancelled immediately.
+        let slow_gate = Gate::new(data_dir.clone());
+        let slow_revoked = slow_gate.revoked.subscribe();
+        let revoke_handle = slow_gate.clone();
+        let pending = async move {
+            revoke_handle.revoke();
+            std::future::pending::<Result<Decision, DecisionError>>().await
+        };
+        assert_eq!(
+            slow_gate.authorized(slow_revoked, Some(&sub_config), pending).await.err(),
+            Some(DecisionError::Cancelled)
+        );
+
+        // 6. Qualified subscription profile with vision recorded and active gate:
+        // a real synthetic image reaches the fake CLI.
+        let decision = gate.decide(&sub_config, req(), cancel_rx, login_path).await
+            .expect("qualified subscription CLI must receive the exact JPEG");
+        assert!(matches!(decision.proposal.verb, Verb::ClickAt { at: [10, 10] }));
     }
 }

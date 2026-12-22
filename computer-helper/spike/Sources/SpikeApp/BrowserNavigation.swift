@@ -18,15 +18,17 @@ struct BrowserNavigation {
     self.bundle = bundle; self.team = nil; self.url = nil
   }
 
+  private static let browsers: [String:(bundle:String,team:String?)] = [
+    "Brave": ("com.brave.Browser", "KL8N8XSYF4"),
+    "Safari": ("com.apple.Safari", nil),
+    "Chrome": ("com.google.Chrome", "EQHXZ8M8AV"),
+    "Firefox": ("org.mozilla.firefox", "43AQ936H96"),
+    "Edge": ("com.microsoft.edgemac", "UBF8T346G9"),
+  ]
+
   init?(browser: String, address: String) {
-    switch browser {
-    case "Brave": (bundle, team) = ("com.brave.Browser", "KL8N8XSYF4")
-    case "Safari": (bundle, team) = ("com.apple.Safari", nil)
-    case "Chrome": (bundle, team) = ("com.google.Chrome", "EQHXZ8M8AV")
-    case "Firefox": (bundle, team) = ("org.mozilla.firefox", "43AQ936H96")
-    case "Edge": (bundle, team) = ("com.microsoft.edgemac", "UBF8T346G9")
-    default: return nil
-    }
+    guard let identity = Self.browsers[browser] else { return nil }
+    (bundle,team) = identity
     guard address.utf8.count <= 4096, address.utf8.allSatisfy({ (33...126).contains($0) }),
       !address.contains("\\"), let url = URL(string: address), url.scheme == "https",
       url.user == nil, url.password == nil, url.port == nil, let host = url.host,
@@ -52,6 +54,20 @@ struct BrowserNavigation {
         Bundle(url: app)?.bundleIdentifier?.lowercased() == bundle.lowercased() else { return nil }
       return app
     }
+    return Self.verifiedApplication(app,bundle:bundle,team:team)
+  }
+
+  /// A native tab belongs to this running signed browser. No app launch,
+  /// address handoff or default handler is involved in a tab activation.
+  static func verifiedBrowser(_ app: NSRunningApplication) -> String? {
+    guard !app.isTerminated, let bundle = app.bundleIdentifier, let url = app.bundleURL,
+      let entry = browsers.first(where:{ $0.value.bundle == bundle }),
+      NSRunningApplication.runningApplications(withBundleIdentifier:bundle).map(\.processIdentifier) == [app.processIdentifier],
+      verifiedApplication(url,bundle:bundle,team:entry.value.team) != nil else { return nil }
+    return entry.key
+  }
+
+  private static func verifiedApplication(_ app: URL, bundle: String, team: String?) -> URL? {
     let signer = team.map { "anchor apple generic and certificate leaf[subject.OU] = \"\($0)\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" } ?? "anchor apple"
     let rule = "identifier \"\(bundle)\" and \(signer)"
     var requirement: SecRequirement?

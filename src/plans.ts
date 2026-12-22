@@ -43,6 +43,12 @@ export function planOf<T>(
   return model?.startsWith("gateway:") ? own : own ?? plans?.[planKey(provider)];
 }
 
+/** How often a chat on screen reads its plans again. While a turn runs they move quickly; between
+ *  turns only work outside this chat, or a figure the provider counted late, can change them. */
+export function planRefreshEvery(working: boolean): number {
+  return working ? 60_000 : 5 * 60_000;
+}
+
 let plans: Record<string, Record<PlanKey, PlanState>> = {};
 const EMPTY: Record<PlanKey, PlanState> = {};
 const listeners = new Set<() => void>();

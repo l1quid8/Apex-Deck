@@ -128,6 +128,8 @@ pub struct TurnBatch {
     answers: bool,
     generated_ui: GeneratedUiCapability,
     reply_decisions: bool,
+    telemetry_layer: crate::telemetry_layer::TelemetryLayerMode,
+    agents_open_pull_requests: bool,
     runner_context: Option<(String, bool)>,
     /// A sole human request may get one private follow-up if the reply
     /// explicitly leaves work unfinished. Kept separate from runner context.
@@ -172,6 +174,16 @@ impl TurnBatch {
     }
     pub fn with_reply_decisions(mut self, enabled: bool) -> Self {
         self.reply_decisions = enabled;
+        self
+    }
+    /// The Emoji Telemetry & Simplification layer for this chain. Off adds nothing.
+    pub fn with_telemetry_layer(mut self, mode: crate::telemetry_layer::TelemetryLayerMode) -> Self {
+        self.telemetry_layer = mode;
+        self
+    }
+    /// Whether Full-access agents are told to open pull requests themselves.
+    pub fn with_agents_open_pull_requests(mut self, enabled: bool) -> Self {
+        self.agents_open_pull_requests = enabled;
         self
     }
     /// Private host-supplied continuation context, bound to this batch only.
@@ -893,6 +905,8 @@ impl ConcurrentRoom {
             answers,
             generated_ui: GeneratedUiCapability::Unsupported,
             reply_decisions: false,
+            telemetry_layer: crate::telemetry_layer::TelemetryLayerMode::Off,
+            agents_open_pull_requests: false,
             runner_context: None,
             direct_request: None,
             access_override: None,
@@ -1393,7 +1407,7 @@ impl ConcurrentRoom {
         } else if let Some(grant) = existing_active_copy {
             request.cwd = Some(grant.path.clone());
             let line = match &grant.task_branch {
-                Some(branch) => task_turn_line(&grant.path, branch),
+                Some(branch) => task_turn_line(&grant.path, branch, batch.agents_open_pull_requests),
                 None => copy_turn_line(&grant.path, task_start),
             };
             request.system.push_str("\n\n");
@@ -1508,7 +1522,21 @@ impl ConcurrentRoom {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
             return (Vec::new(), Vec::new());
         }
-        if ticket.origin.as_ref().is_some_and(|(_, _, is_voice)| *is_voice) { request.system.push_str("\nThis is a voice call. Begin with a concise speakable sentence. End with a short plain-language result. Keep code in the thread.\n"); }
+        let is_voice = ticket.origin.as_ref().is_some_and(|(_, _, is_voice)| *is_voice);
+        // Apply the machine's Git pull-request setting to Full-access instructions.
+        crate::view::apply_agents_open_pull_requests(&mut request.system, batch.agents_open_pull_requests);
+        // A native Deck layer: after the persona, once per turn, and never
+        // spoken aloud. Off leaves the instructions exactly as before.
+        if !is_voice {
+            if let Some(layer) = crate::telemetry_layer::get_telemetry_layer_prompt(batch.telemetry_layer) {
+                // The layer asks for emojis; the thread's older "no status emojis" line would forbid them.
+                request.system = request.system.replacen(crate::view::STATUS_EMOJIS_OFF_SYSTEM, "", 1);
+                request.system.push_str("\n\n");
+                request.system.push_str(layer);
+                request.system.push('\n');
+            }
+        }
+        if is_voice { request.system.push_str("\nThis is a voice call. Begin with a concise speakable sentence. End with a short plain-language result. Keep code in the thread.\n"); }
         if batch.reply_decisions && ticket.origin.is_none() && runner_context.is_none() {
             request.system.push('\n');
             request.system.push_str(if effective_access == Access::Full {
@@ -1627,6 +1655,7 @@ impl ConcurrentRoom {
             _ => batch.client_message_id.clone(),
         };
         room.set_reply_client_message(reply_id);
+        room.set_reply_model(Some((ticket.id.clone(), participant.config().backend.model_setting())));
         let before_len = room.transcript().len();
         let approval = unattended.action.into_inner().unwrap();
         let next = if let Some(action) = approval {
@@ -1650,6 +1679,7 @@ impl ConcurrentRoom {
         };
         let produced = room.transcript()[before_len..].iter().map(|m| m.seq).collect();
         room.set_reply_client_message(None);
+        room.set_reply_model(None);
         drop(editor);
         drop(room);
         // Mentions are returned only after this turn's copy has finished
@@ -1676,9 +1706,11 @@ pub fn shared_folder_line(bot: &str, reason: &str) -> String {
     format!("{bot} is working in the thread's folder this turn, not its own copy: Deck couldn't make one ({reason}).")
 }
 
-pub fn task_turn_line(path: &Path, branch: &str) -> String {
+/// `open_pr`: the Git setting lets agents open pull requests themselves.
+pub fn task_turn_line(path: &Path, branch: &str, open_pr: bool) -> String {
+    let publish = if open_pr { "Commit, push and open the pull request from here." } else { "Commit from here; the person opens the pull request, as described above." };
     format!(
-        "You are working on task branch {branch} in {}. Commit, push and open the pull request from here. Deck does not fold this folder into the main folder; it removes it after the pull request merges.",
+        "You are working on task branch {branch} in {}. {publish} Deck does not fold this folder into the main folder; it removes it after the pull request merges.",
         path.display()
     )
 }

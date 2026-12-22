@@ -6,7 +6,7 @@ import { revealInFileManagerLabel } from "./paths.ts";
 import type { PaneKind } from "./types";
 import { threadKeys } from "./shortcuts.ts";
 
-export type PaneMenuAction = "rename" | "pin" | "mark_unread" | "project" | "share_pdf" | "copy" | "start" | "copy_path" | "copy_address" | "popout" | "close" | "fork" | "export" | "archive" | "delete" | "open";
+export type PaneMenuAction = "rename" | "pin" | "mark_unread" | "project" | "share_pdf" | "copy" | "start" | "copy_path" | "copy_address" | "popout" | "close" | "new_sub_thread" | "fork" | "export" | "archive" | "delete" | "open";
 
 export interface PaneMenuItem {
   action: PaneMenuAction;
@@ -20,6 +20,8 @@ export interface PaneMenuItem {
   separated: boolean;
   /** Its shortcut as printed, such as "⌥⌘R". */
   keys?: string;
+  /** Short inline hint when disabled or constrained (e.g. "1-level max"). */
+  hint?: string;
   /** It opens a submenu (Copy ›) instead of acting. */
   submenu?: boolean;
 }
@@ -38,10 +40,12 @@ const item = (action: PaneMenuAction, label: string, extra: Partial<PaneMenuItem
   action, label, disabled: false, reason: "", danger: false, separated: false, ...extra,
 });
 
-export function paneMenuItems(kind: PaneKind, terminal: TerminalMenuState, preview: { address: string } = { address: "" }, options: { pinned?: boolean; unread?: boolean; mac?: boolean } = {}): PaneMenuItem[] {
+export function paneMenuItems(kind: PaneKind, terminal: TerminalMenuState, preview: { address: string } = { address: "" }, options: { pinned?: boolean; unread?: boolean; mac?: boolean; isSubThread?: boolean; subThreadDisabledReason?: string } = {}): PaneMenuItem[] {
   if (kind === "chat") {
-    // Codex's thread menu and shortcuts, with Deck's Share as PDF, Fork, Export and Delete.
+    // Codex's thread menu and shortcuts, with Deck's Share as PDF, New sub-thread, Fork, Export and Delete.
     const keys = threadKeys(options.mac ?? false);
+    const subDisabled = Boolean(options.isSubThread || options.subThreadDisabledReason);
+    const subReason = options.isSubThread ? "1-level max" : (options.subThreadDisabledReason ?? "");
     return [
       item("rename", "Rename", { keys: keys.rename }),
       item("pin", options.pinned ? "Unpin" : "Pin", { keys: keys.pin }),
@@ -49,6 +53,11 @@ export function paneMenuItems(kind: PaneKind, terminal: TerminalMenuState, previ
       item("project", "Project", { submenu: true }),
       item("share_pdf", "Share as PDF", { separated: true }),
       item("copy", "Copy", { submenu: true }),
+      item("new_sub_thread", "New sub-thread", {
+        disabled: subDisabled,
+        reason: subReason,
+        ...(options.isSubThread ? { hint: "1-level max" } : {}),
+      }),
       item("fork", "Fork"),
       item("export", "Export"),
       item("popout", "Open in new window"),

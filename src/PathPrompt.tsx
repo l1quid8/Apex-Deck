@@ -5,7 +5,7 @@ import type { Backend } from "./backend";
 import { useHostConnection } from "./useHostConnection";
 import { hostCanMutate } from "./hostAvailability";
 import type { PathRequest } from "./typedPath";
-import { folderRows, listingUnsupported, pathPrompt } from "./typedPath";
+import { createFolderUnsupported, folderRows, listingUnsupported, pathPrompt } from "./typedPath";
 import type { FolderListing } from "./types";
 
 const FOLDER_ICON = <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6.5a1 1 0 0 0-1-1H8L6.5 3h-4a1 1 0 0 0-1 1.5z" /></svg>;
@@ -30,6 +30,9 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
   const [loading, setLoading] = useState(false);
   /** The host's apex-daemon can't list folders, so the path is typed. */
   const [typeOnly, setTypeOnly] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [createUnsupported, setCreateUnsupported] = useState(false);
   const asked = useRef(0);
   const list = useRef<HTMLUListElement>(null);
 
@@ -66,6 +69,9 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
     setHidden(false);
     setProblem("");
     setTypeOnly(false);
+    setCreating(false);
+    setNewFolderName("");
+    setCreateUnsupported(false);
     const start = pathPrompt.startAt(request.hostId);
     // The last folder may be gone; home is always there.
     void open(start).then((ok) => { if (!ok && start && pathPrompt.get() === request) void open(null); });
@@ -76,6 +82,34 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
   const rows = listing ? folderRows(listing, request.kind, hidden) : [];
   const chosen = typeOnly ? typed.trim() || null : request.kind === "directory" ? listing?.path ?? null : file;
   const cancel = () => pathPrompt.answer(null);
+  const createFolder = async () => {
+    const trimmed = newFolderName.trim();
+    if (!trimmed || loading || !hostCanMutate(status)) return;
+    const ask = ++asked.current;
+    setLoading(true);
+    setProblem("");
+    try {
+      const next = await backend.createFolder(listing?.path ?? null, trimmed);
+      if (ask !== asked.current) return;
+      setListing(next);
+      setTyped(next.path);
+      setFile(null);
+      setCreating(false);
+      setNewFolderName("");
+      list.current?.scrollTo?.({ top: 0 });
+    } catch (error) {
+      if (ask !== asked.current) return;
+      if (createFolderUnsupported(error)) {
+        setCreateUnsupported(true);
+        setCreating(false);
+        setProblem(`The apex-daemon on ${host} is too old to create folders. Update apex-daemon there.`);
+        return;
+      }
+      setProblem(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (ask === asked.current) setLoading(false);
+    }
+  };
   const choose = async () => {
     if (!chosen || loading || !hostCanMutate(status)) return;
     const token = asked.current;
@@ -111,7 +145,26 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
               // Enter on a changed path goes there; on the folder shown, it chooses.
               if (event.key === "Enter" && !typeOnly && typed.trim() !== listing?.path) { event.preventDefault(); void open(typed); }
             }} />
+          {!typeOnly && request.kind === "directory" && !createUnsupported && (
+            <button type="button" disabled={loading || !hostCanMutate(status)}
+              onClick={() => { setCreating((now) => !now); setNewFolderName(""); setProblem(""); }}>
+              {creating ? "Close" : "New folder"}
+            </button>
+          )}
         </div>
+        {creating && !typeOnly && request.kind === "directory" && (
+          <div className="folder-bar" aria-label="Create new folder">
+            <input autoFocus className="mono" value={newFolderName} spellCheck={false} autoCapitalize="off" autoCorrect="off"
+              placeholder="New folder name" aria-label={`New folder name in ${listing?.path ?? "home"}`}
+              onChange={(event) => { setNewFolderName(event.target.value); setProblem(""); }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") { event.preventDefault(); void createFolder(); }
+                else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setCreating(false); setNewFolderName(""); setProblem(""); }
+              }} />
+            <button type="button" disabled={loading || !newFolderName.trim() || !hostCanMutate(status)} onClick={() => void createFolder()}>Create</button>
+            <button type="button" onClick={() => { setCreating(false); setNewFolderName(""); setProblem(""); }}>Cancel</button>
+          </div>
+        )}
         {!typeOnly && <>
           <ul ref={list} className="folder-list" aria-label={listing ? `In ${listing.path}` : "Loading"} aria-busy={loading}>
             {rows.map((row) => (

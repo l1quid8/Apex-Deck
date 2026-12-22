@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -637,6 +637,12 @@ export type Message = {
   droppedSkills?: Array<string>;
   /** Display label for a reply merged after the chat moved to another host. */
   lateReplyFrom?: string | null;
+  /**
+   * The model a bot's reply ran on, as its settings named it. Empty when the
+   * tool used its own default; absent on replies saved before this was
+   * recorded and from bots that have no model to name.
+   */
+  model?: string | null;
   origin?: MessageOrigin | null;
   /** Stable source position, independent of the editable transcript index. */
   originSeq?: number | null;
@@ -932,6 +938,11 @@ export type RoomSnapshot = {
    * without them.
    */
   plan_runs?: Array<PlanRun>;
+  /**
+   * The parent this sub-thread was started from. A fork is not a
+   * sub-thread, so it starts without it.
+   */
+  subThreadSeed?: SubThreadSeed | null;
   transcript: Array<Message>;
   /**
    * The effective untagged responders at the time the snapshot was taken.
@@ -960,6 +971,8 @@ export type RunPlan = {
 
 export type RunnerActionPayload = {
   action: string;
+  /** Only read by `update_interval`: the new loop cadence in seconds. */
+  intervalSeconds?: number | null;
   limits?: RunnerLimits | null;
 };
 
@@ -985,6 +998,12 @@ export type RunnerCriteria = {
 
 export type RunnerKind = "goal" | "loop";
 
+/**
+ * Which guard stopped a run. `check_in` is soft: resume extends the window.
+ * `cost` and `invocations` are walls: the number has to change first.
+ */
+export type RunnerLimitKind = "check_in" | "cost" | "invocations";
+
 export type RunnerLimits = {
   lifetimeMs: number;
   maxCostMicros?: number | null;
@@ -1000,6 +1019,8 @@ export type RunnerReason = "human" | "approval" | "question" | "blocked" | "stuc
 export type RunnerSnapshot = {
   accounted?: Array<string>;
   changedPaths?: Array<string>;
+  /** Automatic check-ins so far, so each thread line reads differently. */
+  checkInCount?: number;
   checkResults?: Array<RunnerCheckResult>;
   checker?: string | null;
   checkpoint?: RunnerCheckpoint | null;
@@ -1012,6 +1033,11 @@ export type RunnerSnapshot = {
   inFlight?: string | null;
   intervalSeconds?: number | null;
   kind: RunnerKind;
+  /**
+   * Which guard the pause was, so a soft check-in and a hard wall read
+   * differently. Cleared on resume.
+   */
+  limitKind?: RunnerLimitKind | null;
   limits: RunnerLimits;
   madeChange?: boolean;
   nextRunAt?: number | null;
@@ -1026,6 +1052,14 @@ export type RunnerSnapshot = {
   schemaVersion: number;
   startedAt: number;
   usage: RunnerUsage;
+  /**
+   * Start of the current check-in window. `usage` stays cumulative while this
+   * moves forward on every soft resume, so a long run keeps its totals and
+   * still gets a fresh window instead of re-pausing on the same numbers.
+   */
+  windowStartedAt?: number;
+  /** Turns or runs spent inside the current window. */
+  windowTurns?: number;
   workerIndex?: number;
   workers?: Array<string>;
 };
@@ -1066,6 +1100,16 @@ export type Scope = {
 export type SearchKind = "project" | "thread" | "agent" | "message" | "task" | "note" | "library" | "file_name" | "file_text" | "step";
 
 export type SearchLane = "content" | "steps" | "files";
+
+export type SeedMessage = {
+  at?: number | null;
+  human: boolean;
+  originSeq: number;
+  /** The speaker's name at creation: it may not be in the sub-thread. */
+  speakerLabel: string;
+  text: string;
+  truncated?: boolean;
+};
 
 export type Selection = {
   assetId: string;
@@ -1150,6 +1194,24 @@ export type StopCondition = {
   outputLacks?: string | null;
 };
 
+/**
+ * The parent as it was when the sub-thread was created. Never updated: a
+ * resumed command-line session continues only while the start of its view
+ * stays the same.
+ */
+export type SubThreadSeed = {
+  /** The reply's `origin_seq`; none for a sub-thread made from the menu. */
+  branchOriginSeq?: number | null;
+  createdAt: number;
+  parentId: string;
+  /** The parent's title at creation, on one line. */
+  parentTitle: string;
+  /** The message the reply answered, when there is one. */
+  prompt?: SeedMessage | null;
+  /** The reply the sub-thread was started from. */
+  reply?: SeedMessage | null;
+};
+
 export type TaskDestination = {
   newThread?: boolean;
   newThreadTitle?: string | null;
@@ -1172,12 +1234,17 @@ export type TaskRef = {
   taskId: string;
 };
 
+export type TelemetryLayerMode = "off" | "minimal" | "full";
+
 export type ThreadGitAction = {
   expected: State;
   kind: "push";
 } | {
   expected: State;
   kind: "request_merge";
+} | {
+  expected: Shown;
+  kind: "open_pull_request";
 } | {
   expected: Shown;
   kind: "merge_ready";
@@ -1465,6 +1532,16 @@ export type Command = {
     mode: Mode;
   };
   cmd: "settings_reply_suggestions_set";
+} | {
+  args: {
+    mode: TelemetryLayerMode;
+  };
+  cmd: "settings_telemetry_layer_set";
+} | {
+  args: {
+    enabled: boolean;
+  };
+  cmd: "settings_agents_open_pull_requests_set";
 } | {
   args: {
     enabled: boolean;
@@ -2406,9 +2483,44 @@ export type Command = {
   cmd: "api_key_remove";
 } | {
   args: {
+    confirmationToken?: string | null;
     id: string;
   };
   cmd: "room_delete";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "room_delete_preview";
+} | {
+  args: {
+    /** That reply's `originSeq` (or `seq` when it has none), so a reply that moved is caught. */
+    fromOriginSeq?: number | null;
+    /**
+     * The agent reply to start from, by transcript index. Sent with
+     * `from_origin_seq` or not at all.
+     */
+    fromSeq?: number | null;
+    id: string;
+    parentId: string;
+    title?: string | null;
+  };
+  cmd: "sub_thread_create";
+} | {
+  args: {
+    bot: string;
+    message?: string | null;
+    recent?: number | null;
+    room: string;
+  };
+  cmd: "thread_parent_read";
+} | {
+  args: {
+    question: string;
+    sourceId: string;
+    targetId: string;
+  };
+  cmd: "linked_thread_query";
 } | {
   args: Record<string, never>;
   cmd: "startup_folders";
@@ -3245,6 +3357,12 @@ export type Command = {
   cmd: "folder_list";
 } | {
   args: {
+    name: string;
+    parent?: string | null;
+  };
+  cmd: "folder_create";
+} | {
+  args: {
     path: string;
     root: string;
   };
@@ -3398,6 +3516,9 @@ export type Command = {
     id: string;
   };
   cmd: "room_runner_state";
+} | {
+  args: Record<string, never>;
+  cmd: "room_runners_list";
 } | {
   args: {
     request: number;
@@ -4273,6 +4394,10 @@ export interface Commands {
     path: string;
     who?: string | null;
   };
+  folder_create: {
+    name: string;
+    parent?: string | null;
+  };
   folder_list: {
     path?: string | null;
   };
@@ -4327,6 +4452,11 @@ export interface Commands {
   library_rename: {
     file: string;
     name: string;
+  };
+  linked_thread_query: {
+    question: string;
+    sourceId: string;
+    targetId: string;
   };
   list_tool_servers: {
     agent: string;
@@ -5093,6 +5223,10 @@ export interface Commands {
     skip?: Array<string> | null;
   };
   room_delete: {
+    confirmationToken?: string | null;
+    id: string;
+  };
+  room_delete_preview: {
     id: string;
   };
   room_diff: {
@@ -5236,6 +5370,7 @@ export interface Commands {
   room_runner_state: {
     id: string;
   };
+  room_runners_list: Record<string, never>;
   room_set_options: {
     id: string;
     options: RoomOptions;
@@ -5325,6 +5460,9 @@ export interface Commands {
     enabled: boolean;
     maxPerAgent: number;
   };
+  settings_agents_open_pull_requests_set: {
+    enabled: boolean;
+  };
   settings_code_mode_set: {
     enabled: boolean;
   };
@@ -5335,7 +5473,22 @@ export interface Commands {
   settings_save: {
     settings: unknown;
   };
+  settings_telemetry_layer_set: {
+    mode: TelemetryLayerMode;
+  };
   startup_folders: Record<string, never>;
+  sub_thread_create: {
+    /** That reply's `originSeq` (or `seq` when it has none), so a reply that moved is caught. */
+    fromOriginSeq?: number | null;
+    /**
+     * The agent reply to start from, by transcript index. Sent with
+     * `from_origin_seq` or not at all.
+     */
+    fromSeq?: number | null;
+    id: string;
+    parentId: string;
+    title?: string | null;
+  };
   task_delegate: {
     assignment: string;
     bot: string;
@@ -5359,6 +5512,12 @@ export interface Commands {
   };
   task_status: {
     bot: string;
+    room: string;
+  };
+  thread_parent_read: {
+    bot: string;
+    message?: string | null;
+    recent?: number | null;
     room: string;
   };
   tool_inventory: {

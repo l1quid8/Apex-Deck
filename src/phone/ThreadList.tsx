@@ -4,6 +4,7 @@
 import { useRef, type ReactNode } from "react";
 import { workspaceHost } from "../hostSession";
 import { ageWords, type ProjectBlock, type SidebarSections } from "../sidebarModel";
+import { projectSubThreads, subThreadKey, topLevelThreadCount } from "../subThreads.ts";
 import type { LinkView } from "../phoneRules";
 import type { Pane, Workspace } from "../types";
 import { ChevronRight, Pin, Plus } from "./icons";
@@ -63,6 +64,15 @@ export function useLongPress() {
   };
 }
 
+/** The muted ↳ that marks a sub-thread. */
+function SubMark({ className }: { className: string }) {
+  return (
+    <svg className={className} aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
+    </svg>
+  );
+}
+
 /** The dot is only colour, so it carries its words for VoiceOver unless the row already says them. */
 function Dot({ state, said }: { state: ThreadState["dot"]; said: boolean }) {
   if (!state) return null;
@@ -87,16 +97,22 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
   };
 
   // Inside its project a row only adds what's happening; in Pinned and Recent it also says where.
-  const threadRow = (pane: Pane, inside: boolean) => {
+  const threadRow = (pane: Pane, inside: boolean, sub?: { isChild?: boolean; childCount?: number; foldKey?: string; folded?: boolean }) => {
     const state = stateOf(pane);
     const workspace = workspaceOf(pane);
     const hostId = workspace ? workspaceHost(workspace) : "local";
     const words = state.words && !(inside && state.tone === "paused") ? state.words : "";
-    return (
-      <button key={pane.id} type="button" className="ph-tl-thread" {...press.bind(() => onThreadMenu(pane.id))} onClick={() => { if (!press.held.current) onOpen(pane.id); }}>
+    // In Pinned and Recent a sub-thread isn't under its parent, so the ↳ sits inline before its title instead.
+    const flatChild = !inside && !sub && Boolean(pane.parentId);
+    // A sub-thread steps in past a muted ↳ that sits where its siblings' titles start; its dot keeps the shared column.
+    const rowBtn = (
+      <button key={pane.id} type="button" className={sub?.isChild ? "ph-tl-thread ph-tl-sub" : "ph-tl-thread"}
+        data-sub-thread={sub?.isChild || flatChild ? "true" : undefined}
+        {...press.bind(() => onThreadMenu(pane.id))} onClick={() => { if (!press.held.current) onOpen(pane.id); }}>
+        {sub?.isChild && <SubMark className="ph-tl-sub-mark" />}
         <Dot state={state.dot} said={Boolean(words)} />
         <span className="ph-tl-l1">
-          <span className={`ph-tl-name${pane.unread ? " unread" : ""}`}>{pane.title}</span>
+          <span className={`ph-tl-name${pane.unread ? " unread" : ""}`}>{flatChild && <SubMark className="ph-tl-sub-inline" />}{pane.title}</span>
           <span className="ph-tl-age">{pane.activeAt ? ageWords(now - pane.activeAt) : "New"}</span>
         </span>
         {inside ? words && <span className="ph-tl-l2"><span className={`ph-tl-${state.tone}`}>{words}</span></span> : (
@@ -108,20 +124,36 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
         )}
       </button>
     );
+    if (!sub?.childCount || !sub.foldKey) return rowBtn;
+    // The disclosure hangs in the margin before the dot, so the parent's title stays in line with its siblings.
+    return (
+      <div key={pane.id} className="ph-tl-parent">
+        <button type="button" className={sub.folded ? "ph-tl-fold" : "ph-tl-fold open"}
+          aria-expanded={!sub.folded}
+          aria-label={`${sub.folded ? "Show" : "Hide"} sub-threads of ${pane.title}`}
+          onClick={() => onToggle(sub.foldKey!)}>
+          <ChevronRight size={13} />
+        </button>
+        {rowBtn}
+      </div>
+    );
   };
 
   const projectBlock = ({ workspace, panes }: ProjectBlock, note: MachineNote) => {
     const threads = panes.filter((pane) => pane.kind === "chat");
+    const hostId = workspaceHost(workspace);
+    const rootCount = topLevelThreadCount(threads.map((p) => ({ ...p, hostId })));
     const closed = foldChoice(folded, `project:${workspace.id}`, Boolean(workspace.collapsed));
     const dot = closed && !note.down ? strongestDot(threads.map((pane) => stateOf(pane).dot)) : "";
     const drafting = draft?.workspaceId === workspace.id ? draft : null;
+    const projected = projectSubThreads(threads.map((p) => ({ ...p, hostId })));
     return (
       <div key={workspace.id} className={`ph-tl-project${closed ? "" : " open"}`}>
         <div className="ph-tl-prow">
           <button type="button" className="ph-tl-p" aria-expanded={!closed} {...press.bind(() => onProjectMenu(workspace.id))} onClick={() => { if (!press.held.current) onToggle(`project:${workspace.id}`); }}>
             <Dot state={dot} said={false} />
             <span className="ph-tl-pname">{workspace.name}{workspace.pinned && <span className="ph-tl-pin" role="img" aria-label="Pinned"><Pin size={13} /></span>}</span>
-            {closed && <span className="ph-tl-count" aria-label={`${threads.length} ${threads.length === 1 ? "thread" : "threads"}`}>{threads.length}</span>}
+            {closed && <span className="ph-tl-count" aria-label={`${rootCount} ${rootCount === 1 ? "thread" : "threads"}`}>{rootCount}</span>}
             <span className="ph-tl-chev"><ChevronRight size={15} /></span>
           </button>
           {/* + sits where the count was, so the chevron never moves. */}
@@ -134,7 +166,17 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
                 <span className="ph-tl-l1"><span className="ph-tl-name">{drafting.text.trim().split("\n")[0].slice(0, 40) || "New thread"}</span><span className="ph-tl-age">Draft</span></span>
               </button>
             )}
-            {threads.map((pane) => threadRow(pane, true))}
+            {projected.groups.map((group) => {
+              const fKey = `sub:${subThreadKey(hostId, group.root.id)}`;
+              const isSubClosed = foldChoice(folded, fKey, false);
+              return (
+                <div key={group.root.id}>
+                  {threadRow(group.root, true, group.children.length > 0 ? { childCount: group.children.length, foldKey: fKey, folded: isSubClosed } : undefined)}
+                  {!isSubClosed && group.children.map((child) => threadRow(child, true, { isChild: true }))}
+                </div>
+              );
+            })}
+            {projected.orphans.map((orphan) => threadRow(orphan, true, { isChild: true }))}
             {threads.length === 0 && !drafting && <p className="ph-tl-none">No threads yet</p>}
           </div>
         )}

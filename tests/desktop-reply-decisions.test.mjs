@@ -26,10 +26,10 @@ const snapshot = {participants:[bot],options:{policy:'mention',max_bot_hops:0},c
 const rows = (required, conflicts) => [{label:'Checks',text:'26 passed',state:'ok'},{label:'Required checks',...required},{label:'Conflicts',...conflicts},{label:'Review',text:'not required',state:'ok'}];
 const passed = {text:'passed',state:'ok'}, clean = {text:'none',state:'ok'};
 const cards = {
-  merge:{question:'Merge into main?',context:'PR #84 · checks passed',primary:'Ship it',pr:84,status:rows(passed,clean)},
-  ship_blocked:{kind:'merge',question:"This can't merge yet.",context:'PR #84 · main has no required checks on GitHub',primary:'Ship it',pr:84,blocked:'main has no required checks on GitHub',status:rows({text:'main has none set on GitHub',state:'bad'},clean)},
-  ship_conflict:{kind:'merge',question:"This can't merge yet.",context:'PR #84 · It conflicts with main',primary:'Ship it',pr:84,blocked:'It conflicts with main',status:rows(passed,{text:'conflicts with main',state:'bad'})},
-  ship_waiting:{kind:'merge',question:'Merge into main once the checks pass?',context:'PR #84 · 3 checks are still running',primary:'Ship when checks pass',pr:84,status:[{label:'Checks',text:'3 still running, 23 passed',state:'wait'},{label:'Required checks',text:'waiting for all-checks-passed',state:'wait'},{label:'Conflicts',...clean},{label:'Review',text:'not required',state:'ok'}]},
+  merge:{question:'Merge into main?',context:'PR #84 · checks passed',primary:'Merge',pr:84,status:rows(passed,clean)},
+  ship_blocked:{kind:'merge',question:"This can't merge yet.",context:'PR #84 · main has no required checks on GitHub',primary:'Merge',pr:84,blocked:'main has no required checks on GitHub',status:rows({text:'main has none set on GitHub',state:'bad'},clean)},
+  ship_conflict:{kind:'merge',question:"This can't merge yet.",context:'PR #84 · It conflicts with main',primary:'Merge',pr:84,blocked:'It conflicts with main',status:rows(passed,{text:'conflicts with main',state:'bad'})},
+  ship_waiting:{kind:'merge',question:'Merge into main once the checks pass?',context:'PR #84 · 3 checks are still running',primary:'Merge when checks pass',pr:84,status:[{label:'Checks',text:'3 still running, 23 passed',state:'wait'},{label:'Required checks',text:'waiting for all-checks-passed',state:'wait'},{label:'Conflicts',...clean},{label:'Review',text:'not required',state:'ok'}]},
   merging:{question:'Merging…',cancellable:true,context:'Waiting for checks on PR #84…'},
   question:{question:'Add a timestamp to the trace?',primary:'Add logging',to:'bot',prompt:'Add logging'},
   fix_checks:{question:'Send the failed check to the builder?',primary:'Ask agent to fix',detail:'Windows failed'}
@@ -228,11 +228,11 @@ test('desktop switches suggestion modes, dispatches once and keeps Cancel access
       assert.equal(await run('document.querySelectorAll(".reply-decision .pull-status li.bad").length'),1);
       const before = await run('window.actions.length');
       await click(card+' .primary');await frame();
-      assert.equal(await run('window.actions.length'),before,'a disabled Ship it sends nothing');
+      assert.equal(await run('window.actions.length'),before,'a disabled Merge sends nothing');
       await shot('desktop-'+scene.replace('_','-'));
     }
     await run('window.scene("ship_waiting")');
-    await until('document.querySelector(".reply-decision .primary")?.textContent==="Ship when checks pass"');
+    await until('document.querySelector(".reply-decision .primary")?.textContent==="Merge when checks pass"');
     assert.equal(await run('document.querySelector(".reply-decision .primary").disabled'),false);
     await shot('desktop-ship-waiting');
     await click(card+' .primary');
@@ -263,7 +263,7 @@ test('the pull request card in the assistant conversation ships, cancels and rep
     const click = selector => run('document.querySelector('+JSON.stringify(selector)+').click()');
     await shot('assistant-ship-cards');
     // Ready: one tap, for the commit the card showed.
-    assert.equal(await text(cardAt(1)+' .primary'),'Ship it');
+    assert.equal(await text(cardAt(1)+' .primary'),'Merge');
     // What the Mac itself says this pull request is, beside the assistant's words.
     assert.equal(await text(cardAt(1)+' .source'),'example/deck · fix/alert · commit aaaaaaaa');
     assert.equal(await run('document.querySelectorAll('+JSON.stringify(cardAt(1)+' .pull-status li')+').length'),4);

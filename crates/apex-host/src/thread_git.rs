@@ -15,6 +15,8 @@ pub enum ThreadGitAction {
     /// From the thread folder's Git panel, which shows that folder's state.
     Push { expected: State },
     RequestMerge { expected: State },
+    /// From the decision card: push the exact commit and open a pull request.
+    OpenPullRequest { expected: Shown },
     /// From the decision card: merge only if the checks still pass right now.
     MergeReady { expected: Shown },
     /// From the decision card: send a check that failed before any merge to the builder.

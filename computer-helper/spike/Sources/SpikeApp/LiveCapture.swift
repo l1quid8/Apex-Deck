@@ -10,6 +10,9 @@ import SpikeCore
 /// no audio, no cursor, no files. Bookkeeping lives in `LiveRevisions` (pure, tested).
 final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   private let windowID: CGWindowID
+  private let expectedOwner: pid_t?
+  private let documentOnly: Bool
+  private let control = DispatchQueue(label:"dev.apexdeck.live-capture.control")
   private let lock = NSLock()
   private let queue = DispatchQueue(label: "dev.apexdeck.live-capture")
   private var revs = LiveRevisions(startedAt: ProcessInfo.processInfo.systemUptime)
@@ -20,23 +23,91 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   private var frame: CGRect = .zero
   private var scale: CGFloat = 1
   private var stopped = false
+  private var watchdog: DispatchSourceTimer?
+  private var geometry: StreamGeometry?
+  private var invalidatedAt = 0.0
   private let ciContext = CIContext(options: [.cacheIntermediates: false])
   /// Recent small greyscale frames on the one-shot thumbnail grid (bounded: `Envelope.maxFrames`).
   private var envelope = ChangeEvidence.Envelope()
   /// Counts material repaints of the bound window. The Host discards a planner answer that was
   /// decided on an older picture, so this is only ever read through the notice below.
   private var frameRevision: UInt64 = 0
+  private var continuityRevision: UInt64 = 0
   /// Which binding this capture is. A new capture restarts `frameRevision` at zero, so the Host
   /// would ignore every low revision of a new window after a high one (review of 805f34df). A
   /// notice therefore carries its generation, and a new binding's capture starts one on.
   private let generation: UInt64
-  private var lastThumbnail: [UInt8]?
+  private var decisionFrames = DecisionFrames()
   /// Called on the capture queue with each new revision. Coalesced: one call per frame that moved.
   var onFrameChange: (@Sendable (UInt64, UInt64) -> Void)?
 
-  init(windowID: CGWindowID, generation: UInt64 = 0) {
+  init(windowID: CGWindowID, generation: UInt64 = 0, expectedOwner: pid_t? = nil, documentOnly: Bool = false) {
     self.windowID = windowID
     self.generation = generation
+    self.expectedOwner = expectedOwner
+    self.documentOnly = documentOnly
+  }
+
+  /// Identical thumbnails can represent different positions or scales, even after a resize.
+  private struct StreamGeometry: Equatable {
+    let width, height: Int
+    let scale, contentScale: Double?
+    var rects: [SCStreamFrameInfo: CGRect] = [:]
+
+    init?(_ pixels: CVPixelBuffer, _ info: [SCStreamFrameInfo: Any]) {
+      width = CVPixelBufferGetWidth(pixels)
+      height = CVPixelBufferGetHeight(pixels)
+      scale = (info[.scaleFactor] as? NSNumber)?.doubleValue
+      contentScale = (info[.contentScale] as? NSNumber)?.doubleValue
+      guard info[.scaleFactor] == nil || scale.map({ (1...4).contains($0) }) == true,
+        info[.contentScale] == nil || contentScale.map({ $0.isFinite && $0 > 0 }) == true else { return nil }
+      var keys: [SCStreamFrameInfo] = [.contentRect]
+      if #available(macOS 13.1, *) { keys.append(.screenRect) }
+      if #available(macOS 14.0, *) { keys.append(.boundingRect) }
+      for key in keys {
+        guard let raw = info[key] else { continue }
+        guard let rect = raw as? CGRect ?? (raw as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
+          rect.origin.x.isFinite, rect.origin.y.isFinite, rect.width.isFinite, rect.height.isFinite else { return nil }
+        rects[key] = rect
+      }
+    }
+  }
+
+  /// Planner invalidation only. The action evidence envelope always receives the raw samples.
+  struct DecisionFrames {
+    private var anchor: [UInt8]?
+    private var lastIgnored: [UInt8]?
+
+    mutating func advance(_ frame: [UInt8]?) -> Bool {
+      guard let frame, !frame.isEmpty else {
+        self = DecisionFrames()
+        return true
+      }
+      // Compare with the last revision to catch gradual drift. Also catch a sudden
+      // jump between opposite sides of the anchor, even if each was close to it.
+      if let anchor, !Self.moved(anchor, frame), lastIgnored.map({ !Self.moved($0, frame) }) ?? true {
+        lastIgnored = frame
+        return false
+      }
+      anchor = frame
+      lastIgnored = nil
+      return true
+    }
+
+    private static func moved(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+      guard a.count == b.count else { return true }
+      if a == b { return false }
+      // A single high-contrast pixel can be a small control. Lower contrasts
+      // count over 0.3% (>4 levels) or 3% (>2 levels) of this thumbnail.
+      var moderate = 0, faint = 0
+      for i in a.indices {
+        let delta = abs(Int(a[i]) - Int(b[i]))
+        if delta > ChangeEvidence.moveThreshold { return true }
+        if delta > 4 { moderate += 1 }
+        if delta > 2 { faint += 1 }
+      }
+      return moderate * 1000 > a.count * ChangeEvidence.areaPermille || faint * 100 > a.count * 3
+    }
   }
 
   var revisions: LiveRevisions.Snapshot {
@@ -44,16 +115,89 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     return revs.snapshot(at: ProcessInfo.processInfo.systemUptime)
   }
 
-  func noteScene(_ reason: LiveRevisions.SceneReason) {
+  /// A material repaint need not change native AX state. A lost, expired
+  /// or resized stream always retires the previous native observation.
+  struct ReadStamp: Equatable {
+    let stream: UUID
+    let generation, revision, continuity: UInt64
+    func sameStream(as next: Self?) -> Bool {
+      guard let next else { return false }
+      return stream == next.stream && generation == next.generation && continuity == next.continuity
+        && revision <= next.revision
+    }
+  }
+  private let streamID = UUID()
+  var currentStamp: ReadStamp? {
     lock.lock(); defer { lock.unlock() }
+    guard !stopped, latest != nil else { return nil }
+    switch revs.snapshot(at: ProcessInfo.processInfo.systemUptime).state {
+    case .live, .idle: return ReadStamp(stream:streamID,generation:generation,
+      revision:frameRevision,continuity:continuityRevision)
+    default: return nil
+    }
+  }
+
+  var continuity: UInt64? { currentStamp?.continuity }
+
+  private func clearEvidenceLocked() {
+    continuityRevision &+= 1
+    latest = nil
+    geometry = nil
+    decisionFrames = DecisionFrames()
+    envelope = ChangeEvidence.Envelope()
+  }
+
+  /// A queued pre-loss sample cannot repopulate a new scene. The capture generation
+  /// and monotonically increasing revision survive until the target is rebound.
+  private func invalidateLocked() -> UInt64 {
+    clearEvidenceLocked()
+    invalidatedAt = ProcessInfo.processInfo.systemUptime
+    frameRevision &+= 1
+    return frameRevision
+  }
+
+  func noteScene(_ reason: LiveRevisions.SceneReason) {
+    lock.lock()
     revs.noteScene(reason)
+    let notice = !stopped && reason == .geometry && latest != nil ? invalidateLocked() : nil
+    lock.unlock()
+    if let notice { onFrameChange?(generation, notice) }
   }
 
   /// The caller owns the AX/CG view of the window; tell us when it moves or hides.
   func noteWindow(frame newFrame: CGRect, visible: Bool) {
-    lock.lock(); defer { lock.unlock() }
+    lock.lock()
+    let wasVisible = revs.snapshot(at: ProcessInfo.processInfo.systemUptime).state != .hidden
+    let changed = wasVisible != visible || (frame != .zero && frame != newFrame)
     frame = newFrame
     revs.setVisible(visible)
+    let notice = !stopped && changed && latest != nil ? invalidateLocked() : nil
+    lock.unlock()
+    if let notice { onFrameChange?(generation, notice) }
+  }
+
+  /// Explicit idle reports keep a static picture current. Silence past the existing
+  /// failure deadline retires it once, even if the delegate never receives an error.
+  func checkSilence(at now: Double) {
+    lock.lock()
+    guard !stopped, latest != nil else { lock.unlock(); return }
+    let notice = revs.snapshot(at: now).state == .failed ? invalidateLocked() : nil
+    // An early timer firing must not lose the deadline.
+    if notice == nil { watchdog?.schedule(deadline: .now() + 0.05) }
+    lock.unlock()
+    if let notice { onFrameChange?(generation, notice) }
+  }
+
+  /// Start and stop issuance share a serial queue. A platform callback
+  /// may still report success after stop, so retire that stream again.
+  static func issueStart(current: @escaping () -> Bool, start: (@escaping (Bool) -> Void) -> Void,
+    retire: @escaping () -> Void, done: @escaping (Bool) -> Void) {
+    guard current() else { done(false); return }
+    start { success in
+      let accepted = success && current()
+      if success && !accepted { retire() }
+      done(accepted)
+    }
   }
 
   /// Always reports `capture_unavailable` on any failure so AX-only observation still works.
@@ -61,6 +205,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     guard CGPreflightScreenCaptureAccess() else { return done(.failure(Refusal("capture_unavailable"))) }
     SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { [self] content, error in
       guard error == nil, let window = content?.windows.first(where: { $0.windowID == windowID }),
+        expectedOwner == nil || window.owningApplication?.processID == expectedOwner,
         window.frame.width >= 1, window.frame.height >= 1 else {
         return done(.failure(Refusal("capture_unavailable")))
       }
@@ -72,33 +217,57 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
       config.capturesAudio = false
       config.queueDepth = 3
       config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
-      if #available(macOS 14.2, *) { config.includeChildWindows = true }
+      if #available(macOS 14.2, *) { config.includeChildWindows = !documentOnly }
       if #available(macOS 14.0, *) { config.ignoreShadowsSingleWindow = true }
       let filter = SCContentFilter(desktopIndependentWindow: window)
       let stream = SCStream(filter: filter, configuration: config, delegate: self)
       lock.lock()
-      if stopped { lock.unlock(); return done(.failure(Refusal("capture_unavailable"))) }
+      if stopped || self.stream != nil { lock.unlock(); return done(.failure(Refusal("capture_unavailable"))) }
       frame = window.frame; scale = pixelScale; self.stream = stream; self.filter = filter
+      let timer = DispatchSource.makeTimerSource(queue: queue)
+      timer.setEventHandler { [weak self] in self?.checkSilence(at: ProcessInfo.processInfo.systemUptime) }
+      timer.activate()
+      watchdog = timer
       lock.unlock()
       do {
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-      } catch { return done(.failure(Refusal("capture_unavailable"))) }
-      stream.startCapture { error in
-        done(error == nil ? .success(()) : .failure(Refusal("capture_unavailable")))
+      } catch { stop(); return done(.failure(Refusal("capture_unavailable"))) }
+      control.async { [self] in
+        Self.issueStart(current:{ [self] in
+          lock.withLock { !stopped && self.stream === stream }
+        },start:{ finish in
+          stream.startCapture { error in finish(error == nil) }
+        },retire:{ stream.stopCapture { _ in } },done:{ [self] accepted in
+          if !accepted { stop() }
+          done(accepted ? .success(()) : .failure(Refusal("capture_unavailable")))
+        })
       }
     }
   }
 
   func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
-    guard type == .screen, buffer.isValid,
+    guard type == .screen else { return }
+    guard buffer.isValid,
       let attachments = (CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false)
         as? [[SCStreamFrameInfo: Any]])?.first,
-      let raw = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: raw) else { return }
+      let raw = attachments[.status] as? Int, let status = SCFrameStatus(rawValue: raw) else {
+        return receive(.blank, attachments: [:], pixels: nil)
+      }
+    receive(status, attachments: attachments, pixels: CMSampleBufferGetImageBuffer(buffer))
+  }
+
+  func receive(_ status: SCFrameStatus, attachments: [SCStreamFrameInfo: Any], pixels: CVPixelBuffer?) {
     let now = ProcessInfo.processInfo.systemUptime
+    // A queued callback can arrive after input for a picture displayed before it. ScreenCaptureKit
+    // reports the WindowServer display instant in mach absolute ticks, on the system uptime clock.
+    let displayed = (attachments[.displayTime] as? UInt64).flatMap { ticks -> Double? in
+      guard ticks > 0, ticks <= mach_absolute_time() else { return nil }
+      return CMClockMakeHostTimeFromSystemUnits(ticks).seconds
+    }
     // The downscale for the change envelope runs before the lock is taken: the lock only ever
     // guards short bookkeeping, never image work. Nothing here retains the full frame.
     var small: [UInt8]?
-    if status == .complete, let pixels = CMSampleBufferGetImageBuffer(buffer) {
+    if status == .complete, displayed != nil, let pixels {
       lock.lock(); let skip = stopped; lock.unlock()
       if skip { return }
       small = thumbnail(of: pixels)
@@ -108,25 +277,50 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var notice: UInt64?
     switch status {
     case .complete:
-      guard let pixels = CMSampleBufferGetImageBuffer(buffer) else { lock.unlock(); return }
-      if let small { envelope.add(small, at: now) }
+      guard let pixels, let displayed else {
+        notice = invalidateLocked()
+        break
+      }
+      let snap = revs.snapshot(at: now)
+      guard snap.state != .hidden, displayed > invalidatedAt, displayed > (snap.lastCompleteFrameAt ?? 0) else { break }
+      guard now - displayed <= LiveRevisions.failureAfter, let small, let sample = StreamGeometry(pixels, attachments) else {
+        notice = invalidateLocked()
+        break
+      }
+      if let geometry, geometry != sample {
+        clearEvidenceLocked()
+        revs.noteScene(.geometry)
+      } else if snap.state == .failed {
+        // A fresh frame that beats a delayed watchdog still starts a new baseline.
+        clearEvidenceLocked()
+      }
+      geometry = sample
+      envelope.add(small, at: displayed)
       let dirty = attachments[.dirtyRects] as? [Any]
       let changed = dirty == nil || !(dirty?.isEmpty ?? true)
-      revs.noteFrame(at: now, changed: changed)
+      revs.noteFrame(at: displayed, changed: changed)
       latest = pixels  // supersedes (and releases) the previous buffer
-      if let s = attachments[.scaleFactor] as? Double, s >= 1 { scale = CGFloat(s) }
-      // Only a frame that actually moved counts: a static window repaints without changing, and
-      // a notice per repaint would restart the planner for nothing. An unknown dirty rect is a
-      // change, because guessing "no" would hide real movement.
-      if changed, let small, small != lastThumbnail {
-        lastThumbnail = small
+      let remaining = displayed + LiveRevisions.failureAfter - ProcessInfo.processInfo.systemUptime
+      watchdog?.schedule(deadline: .now() + max(0, remaining))
+      if let s = sample.scale { scale = CGFloat(s) }
+      // Dirty rectangles are hints. Even a clean report cannot conceal a new geometry.
+      if decisionFrames.advance(small) {
         frameRevision &+= 1
         notice = frameRevision
       }
     case .idle:
+      if latest != nil, revs.snapshot(at: now).state == .failed { notice = invalidateLocked() }
       revs.noteIdleReport(at: now)
+      if latest != nil { watchdog?.schedule(deadline: .now() + LiveRevisions.failureAfter) }
+    case .started where latest == nil:
+      break
+    case .stopped:
+      stopped = true
+      stream = nil; filter = nil
+      watchdog?.cancel(); watchdog = nil
+      notice = invalidateLocked()
     default:
-      break  // blank/suspended/started/stopped carry no usable picture
+      notice = invalidateLocked()  // blank, suspended, restarted or unknown
     }
     lock.unlock()
     // Off the lock: the notice only enqueues a write. Coalescing happens on the Host side, which
@@ -136,9 +330,7 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
-    lock.lock(); defer { lock.unlock() }
-    latest = nil  // a dead stream must not leave a picture that looks current
-    envelope = ChangeEvidence.Envelope()
+    receive(.stopped, attachments: [:], pixels: nil)
   }
 
   /// One stream frame on `ThumbnailGrid` (96 wide, aspect-derived height) and the shared grey
@@ -170,7 +362,9 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   /// The newest small frame captured after `time` (same clock as `systemUptime`), if any.
   func latestFrame(after time: Double) -> ChangeEvidence.Frame? {
     lock.lock(); defer { lock.unlock() }
-    guard !stopped, let frame = envelope.frames.last, frame.time > time else { return nil }
+    let snap = revs.snapshot(at: ProcessInfo.processInfo.systemUptime)
+    guard !stopped, snap.state == .live || snap.state == .idle,
+      let frame = envelope.frames.last, frame.time > time else { return nil }
     return frame
   }
 
@@ -178,16 +372,21 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
   func freeze() -> FrozenSample? { freezeWithPixels()?.sample }
 
   /// `freeze`, plus the full-resolution buffer of the same frame (for text recognition; held briefly).
-  func freezeWithPixels() -> (sample: FrozenSample, pixels: CVPixelBuffer)? {
+  func freezeWithPixels() -> (sample: FrozenSample, pixels: CVPixelBuffer, timing: LiveObservationTiming.Frame?)? {
     lock.lock()
     let snap = revs.snapshot(at: ProcessInfo.processInfo.systemUptime)
     let buffer = latest, window = frame, factor = scale
+    // Stamp the exact frozen buffer under the same lock. A newer frame can
+    // arrive during the downscale or OCR and must not refresh its age.
+    let timing = snap.lastCompleteFrameAt.map {
+      LiveObservationTiming.Frame(generation:generation, continuity:continuityRevision, sample:snap.sample, displayed:$0)
+    }
     lock.unlock()
     guard snap.state == .live || snap.state == .idle, let buffer else { return nil }
     let ci = CIImage(cvPixelBuffer: buffer)
     guard let full = ciContext.createCGImage(ci, from: ci.extent),
       let copy = LiveRevisions.downscaledCopy(full) else { return nil }
-    return (FrozenSample(image: copy, windowFrame: window, scale: factor, sample: snap.sample, scene: snap.scene), buffer)
+    return (FrozenSample(image: copy, windowFrame: window, scale: factor, sample: snap.sample, scene: snap.scene), buffer, timing)
   }
 
   /// Pixel size of a capture of `size` points. Rounded, not truncated: `LiveGeometry` rounds the same product, so a
@@ -252,11 +451,11 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     lock.lock()
     stopped = true
     let s = stream
-    stream = nil; latest = nil; filter = nil
-    envelope = ChangeEvidence.Envelope()
-    lastThumbnail = nil
+    stream = nil; filter = nil
+    watchdog?.cancel(); watchdog = nil
+    clearEvidenceLocked()
     lock.unlock()
-    s?.stopCapture { _ in }
+    if let s { control.async { s.stopCapture { _ in } } }
   }
 }
 #endif

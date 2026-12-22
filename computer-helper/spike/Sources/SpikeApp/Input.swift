@@ -144,7 +144,7 @@ final class ActivityTap {
 enum DeliveryMode: String {
   /// Posted straight to the app's process: the person's pointer, keyboard and front app stay put.
   case background
-  /// Real HID events after bringing the window forward. Only when an agent asks for it.
+  /// Require the foreground window. Shortcuts stay scoped to that app.
   case foreground
 }
 
@@ -266,10 +266,80 @@ final class Input {
     return event
   }
 
+  // A separate, move-only player preview. Both system input layers must
+  // be neutral. This path never brings an app forward or posts a button.
+  static func idlePointer(_ point: CGPoint? = nil,
+    location: () -> CGPoint? = { CGEvent(source:nil)?.location },
+    flags: (CGEventSourceStateID) -> CGEventFlags = CGEventSource.flagsState,
+    down: (CGEventSourceStateID,CGMouseButton) -> Bool = { CGEventSource.buttonState($0,button:$1) }) -> Bool {
+    let modifiers: CGEventFlags = [.maskCommand,.maskControl,.maskAlternate,.maskShift,.maskSecondaryFn]
+    guard [CGEventSourceStateID.combinedSessionState,.hidSystemState].allSatisfy({ source in
+      flags(source).intersection(modifiers).isEmpty &&
+        [CGMouseButton.left,.right,.center].allSatisfy { !down(source,$0) }
+    }) else { return false }
+    guard let point else { return true }
+    guard let actual = location() else { return false }
+    return abs(point.x-actual.x) <= 0.5 && abs(point.y-actual.y) <= 0.5
+  }
+
+  /// Querying the HID and session state may take time. Check the live fence
+  /// again *after* those reads, then mark only the event about to go out.
+  static func commitPointer(idle: () -> Bool, finalCheck: () throws -> Void, willSend: () -> Void) throws {
+    guard idle() else { throw Refusal("target_changed") }
+    try finalCheck()
+    willSend()
+  }
+
+  #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  /// Only the window-local mouse events carry the disposition. Never
+  /// hold a modifier, send a shortcut, move the pointer or post globally.
+  static func activeTabEvents(at point: CGPoint) throws -> (down: CGEvent,up: CGEvent) {
+    guard point.x.isFinite, point.y.isFinite, point != CGPoint(x:-1,y:-1),
+      let source = CGEventSource(stateID:.privateState),
+      let down = CGEvent(mouseEventSource:source,mouseType:.leftMouseDown,mouseCursorPosition:point,mouseButton:.left),
+      let up = CGEvent(mouseEventSource:source,mouseType:.leftMouseUp,mouseCursorPosition:point,mouseButton:.left)
+    else { throw Refusal("event_creation_failed") }
+    down.flags = [.maskCommand,.maskShift]
+    up.flags = down.flags
+    return (down,up)
+  }
+
+  func openActiveTab(at point: CGPoint, target: WindowTarget, id: String,
+    beforeDown: () throws -> Void) throws {
+    try validPoint(point,target)
+    try ax.verify(target)
+    try guardSelfApproval(point)
+    let pair = try Self.activeTabEvents(at:point)
+    let location = SkyLight.stampedWindowLocation(screen:point,windowOrigin:target.frame.origin)
+    try SkyLight.postWindowClick(target.app.processIdentifier,windowID:target.windowID,
+      location:location,down:pair.down,up:pair.up) {
+      guard target.app.isActive, Self.idlePointer(), pair.down.flags == [.maskCommand,.maskShift],
+        pair.up.flags == pair.down.flags else { throw Refusal("target_changed") }
+      try latch.check(id)
+      try beforeDown()
+    }
+  }
+
+  func revealPlayer(at point: CGPoint, target: WindowTarget, id: String,
+    beforePost: () throws -> Void) throws {
+    try validPoint(point,target)
+    try ax.verify(target)
+    try guardSelfApproval(point)
+    guard let event = mouseEvent(.mouseMoved,point,.left), Self.idlePointer() else { throw Refusal("target_changed") }
+    try latch.check(id)
+    try beforePost()
+    try postGlobal(event)
+    trace?.mark(.move)
+    pause(0.02)
+  }
+  #endif
+
   /// `beforePost` (ApexDriver Live) runs after the window is prepared and immediately before the first event, and
   /// with the real pointer again right before every press; it throws to send nothing more.
+  /// `willPress` records the actual down event after the move and all checks, excluding any primer.
   func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode,
-    beforePost: () throws -> Void = {}) throws {
+    keepPointer: Bool = false, keepFocus: Bool = false, finalCheck: () throws -> Void = { throw Refusal("target_changed") },
+    willPress: () -> Void = {}, beforePost: () throws -> Void = {}) throws {
     guard let (down, up, mouse, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int64) = [
       "left": (.leftMouseDown, .leftMouseUp, .left, 0),
       "right": (.rightMouseDown, .rightMouseUp, .right, 1),
@@ -277,7 +347,14 @@ final class Input {
     ][button] else { throw Refusal("invalid_arguments") }
     try InputRequest.click(button: button, count: count)
     try validPoint(point, target)
-    try ActionTrace.span(trace, .inputPrepare) { try prepare(target, id: id, points: [point], mode: mode) }
+    if keepPointer || keepFocus {
+      guard mode == .foreground, count == 1, mouse == .left, Self.idlePointer(keepPointer ? point : nil)
+      else { throw Refusal("target_changed") }
+      try ax.verify(target)
+      try guardSelfApproval(point)
+    } else {
+      try ActionTrace.span(trace, .inputPrepare) { try prepare(target, id: id, points: [point], mode: mode) }
+    }
     CursorOverlayIntegration.show(at: point, pid: target.app.processIdentifier, label: "Click", action: .point)
     latch.beginAction(id)
     defer { latch.endAction(id) }
@@ -301,6 +378,7 @@ final class Input {
         SkyLight.stampMouseEvent(ev, pid: pid, windowID: target.windowID, windowLocation: step.windowLocation,
           gestureID: gestureID, phase: step.phase, clickState: step.clickState,
           buttonNumber: step.buttonNumber, subtype: step.subtype)
+        if case .down = step.kind { willPress() }
         try postBackground(ev, pid: pid, attachAuth: false)
         if let trace {
           // Primer marks stay separate so the real button down isn't read ~116 ms early.
@@ -318,6 +396,10 @@ final class Input {
     }
     try Self.pointerClick(count: count,
       move: {
+        if keepPointer {
+          guard Self.idlePointer(point) else { throw Refusal("target_changed") }
+          return
+        }
         try postGlobal(mouseEvent(.mouseMoved, point, .left))
         trace?.mark(.move)
       },
@@ -326,8 +408,11 @@ final class Input {
         try beforePost()
       },
       press: { i in
-        let d = mouseEvent(down, point, mouse)
-        d?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+        guard let d = mouseEvent(down, point, mouse) else { throw Refusal("event_creation_failed") }
+        d.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+        if keepPointer || keepFocus {
+          try Self.commitPointer(idle:{ Self.idlePointer(point) },finalCheck:finalCheck,willSend:willPress)
+        } else { willPress() }
         try postGlobal(d)
         trace?.mark(.pointerDown, n: i)
       },
@@ -410,9 +495,9 @@ final class Input {
   }
 
   /// `beforePost` (ApexDriver Live) runs immediately before the pointer move and before every wheel event; it throws
-  /// to send nothing more.
+  /// to send nothing more. `willScroll` records only the wheel events.
   func scroll(at point: CGPoint, direction: String, amount: Int, target: WindowTarget, id: String, mode: DeliveryMode,
-    beforePost: () throws -> Void = {}) throws {
+    willScroll: () -> Void = {}, beforePost: () throws -> Void = {}) throws {
     try InputRequest.scroll(direction: direction, amount: amount)
     try validPoint(point, target)
     try prepare(target, id: id, points: [point], mode: mode)
@@ -444,6 +529,7 @@ final class Input {
         }
         ev.flags = []
         SkyLight.stampScrollEvent(ev, pid: pid, windowID: target.windowID, screenPoint: point, windowLocation: stamped)
+        willScroll()
         try postBackground(ev, pid: pid, attachAuth: false)
         pause(0.025)
       }
@@ -454,25 +540,68 @@ final class Input {
     for _ in 0..<amount {
       try latch.check(id)
       try beforePost()
-      try postGlobal(CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
+      let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+      willScroll()
+      try postGlobal(event)
       pause(0.015)
     }
   }
 
-  private func press(code: UInt16, flags: CGEventFlags = [], pid: pid_t, mode: DeliveryMode) throws {
+  static func keyPair(code: UInt16, flags: CGEventFlags, source: CGEventSource?, mode: DeliveryMode) throws -> (CGEvent,CGEvent) {
     guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
     else { throw Refusal("event_creation_failed") }
     down.flags = flags
+    // Some apps latch Command on background release. A foreground
+    // shortcut must release all its own flags, without a modifier event.
+    up.flags = mode == .background ? flags.subtracting(.maskCommand) : []
+    return (down,up)
+  }
+
+  static func keyboardIdle(_ code: UInt16, flags: (CGEventSourceStateID) -> CGEventFlags = CGEventSource.flagsState,
+    down: (CGEventSourceStateID,CGKeyCode) -> Bool = { CGEventSource.keyState($0,key:$1) }) -> Bool {
+    let modifiers: CGEventFlags = [.maskCommand,.maskControl,.maskAlternate,.maskShift,.maskSecondaryFn]
+    return [CGEventSourceStateID.combinedSessionState,.hidSystemState].allSatisfy {
+      flags($0).intersection(modifiers).isEmpty && !down($0,code)
+    }
+  }
+
+  /// Authentication may block. Check the keyboard, responder and the
+  /// delivery fence inside the pair's last pre-down callback. No global
+  /// shortcut or modifier event is posted, even on an unavailable route.
+  static func shortcut(_ pid: pid_t, down: CGEvent, up: CGEvent, idle: () -> Bool,
+    front: () -> Bool, beforePost: () throws -> Void, finalCheck: () throws -> Void,
+    pair: @escaping (pid_t,CGEvent,CGEvent,() throws -> Void) throws -> Void = SkyLight.postKeyPair) throws {
+    try pair(pid,down,up) {
+      guard idle(), front() else { throw Refusal("foreground_keyboard_busy") }
+      // The caller's last check includes the delivery fence and window
+      // ownership after slow reads. Do not introduce a new AX wait after it.
+      try beforePost()
+      guard front(), idle() else { throw Refusal("foreground_keyboard_busy") }
+      try finalCheck()
+    }
+  }
+
+  private func press(code: UInt16, flags: CGEventFlags = [], pid: pid_t, mode: DeliveryMode,
+    beforePost: () throws -> Void = {}, finalCheck: () throws -> Void = {}) throws {
+    let (down,up) = try Self.keyPair(code:code,flags:flags,source:source,mode:mode)
     if mode == .background {
-      // Omit Command on background key-up so Catalyst/AppKit apps don't latch the chord.
-      up.flags = flags.subtracting(.maskCommand)
+      try beforePost()
       try postBackground(down, pid: pid, attachAuth: true)
       pause(0.012)
       try postBackground(up, pid: pid, attachAuth: true)
       return
     }
-    up.flags = flags
+    if !flags.isEmpty {
+      #if APEX_DRIVER_PRACTICE
+      throw Refusal("not_allowed")
+      #else
+      try Self.shortcut(pid,down:down,up:up,idle:{ Self.keyboardIdle(code) },
+        front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },beforePost:beforePost,finalCheck:finalCheck)
+      return
+      #endif
+    }
+    try beforePost()
     try postGlobal(down)
     pause(0.03) // Chromium can drop a key whose up arrives with its down.
     try postGlobal(up)
@@ -533,7 +662,7 @@ final class Input {
         let up = mouseEvent(.leftMouseUp, point, .left) else { throw Refusal("event_creation_failed") }
       guard point != CGPoint(x: -1, y: -1) else { throw Refusal("field_focus_changed") }
       let location = SkyLight.stampedWindowLocation(screen: point, windowOrigin: target.frame.origin)
-      try SkyLight.postFocusClick(owner, windowID: target.windowID, location: location, down: down, up: up) {
+      try SkyLight.postWindowClick(owner, windowID: target.windowID, location: location, down: down, up: up) {
         try check()
         try ax.verify(target)
         _ = try self.mode(for: target, foreground: false)
@@ -643,16 +772,79 @@ final class Input {
     try flush()
   }
 
-  func key(_ name: String, target: WindowTarget, id: String, mode: DeliveryMode, beforePost: () throws -> Void = {}) throws {
+  func key(_ name: String, target: WindowTarget, id: String, mode: DeliveryMode,
+    finalCheck: () throws -> Void = {}, beforePost: () throws -> Void = {}) throws {
     let (code, flags) = try InputRequest.key(name)
+    if mode == .foreground && !Self.keyboardIdle(code) { throw Refusal("foreground_keyboard_busy") }
     try prepare(target, id: id, mode: mode)
     latch.beginAction(id)
     defer { latch.endAction(id) }
-    try beforePost()
-    try press(code: code, flags: CGEventFlags(rawValue: flags), pid: target.app.processIdentifier, mode: mode)
+    try press(code:code,flags:CGEventFlags(rawValue:flags),pid:target.app.processIdentifier,mode:mode,beforePost:beforePost,
+      finalCheck:{ try self.latch.check(id); try finalCheck() })
   }
 
   #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
+  /// The already focused recipient must stay in front on its own. Neither
+  /// prepare() nor a global key may restore focus or replace a failed pair.
+  func focusedReturn(target: WindowTarget, id: String, verify: () throws -> Void,
+    recipient: () -> Bool, commit: () throws -> Void) throws {
+    #if APEX_DRIVER_PRACTICE
+    throw Refusal("not_allowed")
+    #else
+    try latch.check(id)
+    try ax.verify(target)
+    latch.beginAction(id)
+    defer { latch.endAction(id) }
+    let pid = target.app.processIdentifier
+    try Self.sendDocumentReturn(pid,source:source,idle:{ Self.keyboardIdle($0) },
+      front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
+      verify:verify,recipient:recipient,commit:{ try self.latch.check(id); try commit() })
+    #endif
+  }
+
+  static func sendDocumentReturn(_ pid: pid_t, source: CGEventSource?, idle: (UInt16) -> Bool,
+    front: () -> Bool, verify: () throws -> Void, recipient: () -> Bool, commit: () throws -> Void,
+    pair: @escaping (pid_t,CGEvent,CGEvent,() throws -> Void) throws -> Void = SkyLight.postKeyPair) throws {
+    let (code,flags) = try InputRequest.key("Return")
+    guard flags == 0, idle(code), front() else { throw Refusal("foreground_keyboard_busy") }
+    let (down,up) = try keyPair(code:code,flags:[],source:source,mode:.foreground)
+    try shortcut(pid,down:down,up:up,idle:{ idle(code) },front:front,
+      beforePost:verify,finalCheck:{
+        guard recipient() else { throw Refusal("field_focus_changed") }
+        try commit()
+      },pair:pair)
+  }
+
+  // Scoped Unicode input for an already focused, authenticated draft.
+  // Build and authenticate both events before the final recipient check.
+  // After key-down, release the same key in the same process even on Stop.
+  func draftText(_ units: [UInt16], pid: pid_t, verify: () throws -> Void,
+    recipient: () throws -> Void, commit: () throws -> Void) throws {
+    #if APEX_DRIVER_PRACTICE
+    throw Refusal("not_allowed")
+    #else
+    try Self.sendDraftText(units,pid:pid,source:source,idle:{ Self.keyboardIdle(0) },
+      front:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
+      verify:verify,recipient:recipient,commit:commit)
+    #endif
+  }
+
+  static func sendDraftText(_ units: [UInt16], pid: pid_t, source: CGEventSource?,
+    idle: () -> Bool, front: () -> Bool, verify: () throws -> Void,
+    recipient: () throws -> Void, commit: () throws -> Void,
+    pair: @escaping (pid_t,CGEvent,CGEvent,() throws -> Void) throws -> Void = SkyLight.postKeyPair) throws {
+    let value = String(decoding:units,as:UTF16.self)
+    guard pid > 0, value.utf16.elementsEqual(units), value.rangeOfCharacter(from:.controlCharacters.union(.newlines)) == nil,
+      idle(), front() else { throw Refusal("foreground_keyboard_busy") }
+    let (down,up) = try Self.textPair(units,source:source)
+    try shortcut(pid,down:down,up:up,idle:idle,front:front,beforePost:verify,finalCheck:{
+      // A different editor in this same process can take focus while
+      // the frontmost and keyboard state calls are in flight.
+      try recipient()
+      try commit()
+    },pair:pair)
+  }
+
   /// Live replace_field only (foreground). Posts one Unicode key event pair with the real keyboard;
   /// callers keep `units` ≤ 16 UTF-16 units. Additive: no existing signature or behaviour changed.
   func postForegroundText(_ units: [UInt16]) throws {
@@ -664,6 +856,12 @@ final class Input {
   }
   #endif
   private func postTextPair(_ units: [UInt16], post: (CGEvent) throws -> Void) throws {
+    let (down,up) = try Self.textPair(units,source:source)
+    try post(down)
+    try post(up)
+  }
+
+  private static func textPair(_ units: [UInt16], source: CGEventSource?) throws -> (CGEvent,CGEvent) {
     guard !units.isEmpty, units.count <= 16,
       let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
@@ -671,8 +869,7 @@ final class Input {
     down.flags = []; up.flags = []
     down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
     up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-    try post(down)
-    try post(up)
+    return (down,up)
   }
   #endif
 }

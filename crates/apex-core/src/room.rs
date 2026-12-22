@@ -609,6 +609,10 @@ pub struct RoomSnapshot {
     /// without them.
     #[serde(default)]
     pub plan_runs: Vec<crate::PlanRun>,
+    /// The parent this sub-thread was started from. A fork is not a
+    /// sub-thread, so it starts without it.
+    #[serde(default, rename = "subThreadSeed", skip_serializing_if = "Option::is_none")]
+    pub sub_thread_seed: Option<crate::SubThreadSeed>,
 }
 
 impl RoomSnapshot {
@@ -667,6 +671,7 @@ impl RoomSnapshot {
             plan: self.plan,
             checklists: self.checklists.iter().filter(|(_, list)| list.seq < upto).map(|(id, list)| (id.clone(), list.clone())).collect(),
             plan_runs: Vec::new(),
+            sub_thread_seed: None,
         }
     }
 }
@@ -680,6 +685,9 @@ pub struct Room {
     import_skipped: Vec<serde_json::Value>,
     import_profiles: HashMap<String, String>,
     reply_client_message_id: Option<String>,
+    /// The model the turn being settled ran on. Settings can change while a bot
+    /// replies, so the roster may already name the next one.
+    reply_model: Option<(ParticipantId, Option<String>)>,
     kind: RoomKind,
     checklists: Checklists,
     roster: Vec<Arc<dyn Participant>>,
@@ -704,6 +712,8 @@ pub struct Room {
     /// may hold the room.
     plan: Arc<AtomicBool>,
     plan_runs: Arc<Mutex<Vec<crate::PlanRun>>>,
+    /// Set once, when a sub-thread is created.
+    sub_thread_seed: Option<crate::SubThreadSeed>,
     /// Whether bots are told they may end a reply with an interactive answer
     /// card. Always on: every thread starts with it.
     answers: Arc<AtomicBool>,
@@ -727,6 +737,12 @@ impl Room {
         if kind.is_chat() {
             self.plan.store(false, Ordering::SeqCst);
         }
+        self
+    }
+
+    /// The parent a new sub-thread was started from.
+    pub fn with_sub_thread_seed(mut self, seed: Option<crate::SubThreadSeed>) -> Self {
+        self.sub_thread_seed = seed;
         self
     }
 
@@ -756,6 +772,7 @@ impl Room {
             plan: self.plan.load(Ordering::SeqCst),
             checklists: self.checklists.lock().unwrap().clone(),
             plan_runs: self.plan_runs.lock().unwrap().clone(),
+            sub_thread_seed: self.sub_thread_seed.clone(),
         }
     }
 
@@ -774,6 +791,7 @@ impl Room {
             import_skipped: snapshot.import_skipped,
             import_profiles: snapshot.import_profiles,
             reply_client_message_id: None,
+            reply_model: None,
             kind: snapshot.kind,
             agent_copies: {
                 let mut copies = snapshot.agent_copies;
@@ -797,6 +815,7 @@ impl Room {
             stop: Arc::new(AtomicBool::new(false)),
             plan: Arc::new(AtomicBool::new(plan)),
             plan_runs: Arc::new(Mutex::new(snapshot.plan_runs)),
+            sub_thread_seed: snapshot.sub_thread_seed,
             // Card guidance is always on.
             answers: Arc::new(AtomicBool::new(true)),
             desk: Arc::new(desk),
@@ -812,6 +831,7 @@ impl Room {
             import_skipped: Vec::new(),
             import_profiles: HashMap::new(),
             reply_client_message_id: None,
+            reply_model: None,
             kind: RoomKind::Work,
             roster,
             agent_copies: HashMap::new(),
@@ -831,6 +851,7 @@ impl Room {
             stop: Arc::new(AtomicBool::new(false)),
             plan: Arc::new(AtomicBool::new(false)),
             plan_runs: Arc::default(),
+            sub_thread_seed: None,
             // Card guidance is always on.
             answers: Arc::new(AtomicBool::new(true)),
             desk: Arc::new(ApprovalDesk::default()),
@@ -1076,7 +1097,8 @@ impl Room {
         let outsider = ParticipantId::new("");
         let (start, summary) = self.interactive_history();
         let history: Vec<_> = self.transcript[start..].iter().filter(|m| !m.from_print_run()).cloned().collect();
-        let mut turns = render_view_hiding(summary, &history, &self.hidden_ranges(), &outsider, &self.configs());
+        // No parent preface here: summarized, it would come back on top of itself every turn.
+        let mut turns = render_view_hiding(None, summary, &history, &self.hidden_ranges(), &outsider, &self.configs());
         turns.push(ViewTurn { role: Role::User, content: COMPACT_ASK.to_string() });
         let request = TurnRequest { computer: None, effort_override: None, access: Some(crate::Access::Read), system: COMPACT_SYSTEM.to_string(), turns, unseen: Vec::new(), plan: false, cwd: None, ..Default::default() };
 
@@ -1368,7 +1390,7 @@ impl Room {
         let reply_to_client_message_id = self.reply_client_message_id.clone();
         let origin_seq = Some(self.next_origin_seq);
         self.next_origin_seq = self.next_origin_seq.saturating_add(1);
-        let message = Message { origin_seq, origin: None, client_message_id: None, reply_to_client_message_id: reply_to_client_message_id.clone(), late_reply_from: None, servers, skills, dropped_skills, seq: self.transcript.len(), speaker, text, at };
+        let message = Message { origin_seq, origin: None, client_message_id: None, reply_to_client_message_id: reply_to_client_message_id.clone(), late_reply_from: None, model: self.model_for(&speaker), servers, skills, dropped_skills, seq: self.transcript.len(), speaker, text, at };
         if let Some(record) = reply_to_client_message_id.and_then(|id| self.client_messages.get_mut(&id)) { record.reply_seqs.push(message.seq); }
         self.transcript.push(message.clone());
         on_event(RoomEvent::MessageAdded { message });
@@ -1519,6 +1541,17 @@ impl Room {
     }
 
     pub(crate) fn set_reply_client_message(&mut self, id: Option<String>) { self.reply_client_message_id = id; }
+
+    pub(crate) fn set_reply_model(&mut self, ran: Option<(ParticipantId, Option<String>)>) { self.reply_model = ran; }
+
+    /// The model to record on a message from `speaker`.
+    fn model_for(&self, speaker: &Speaker) -> Option<String> {
+        let Speaker::Bot(id) = speaker else { return None };
+        match &self.reply_model {
+            Some((ran, model)) if ran == id => model.clone(),
+            _ => self.roster.iter().find(|p| &p.config().id == id).and_then(|p| p.config().backend.model_setting()),
+        }
+    }
 
     pub fn finish_client_message(&mut self, id: &str) {
         if let Some(record) = self.client_messages.get_mut(id) {
@@ -1721,7 +1754,11 @@ impl Room {
             system_config.access = override_access;
         }
         let visible_view: Vec<Message> = self.transcript[start..].iter().filter(|m| visible(m)).cloned().collect();
-        let turns = render_view_hiding(summary, &visible_view, &hidden, id, &configs);
+        // An API model learns about its own lookup tool from the linked-thread manifest instead.
+        let parent_command = effective_access == crate::Access::Full && participant.config().has_deck_cli()
+            && !matches!(participant.config().backend, crate::Backend::OpenAiCompatible { .. });
+        let preface = self.sub_thread_seed.as_ref().map(|seed| seed.preface(parent_command));
+        let turns = render_view_hiding(preface.as_deref(), summary, &visible_view, &hidden, id, &configs);
         let request = TurnRequest {
             admin:None,
             delegation_turn: None,

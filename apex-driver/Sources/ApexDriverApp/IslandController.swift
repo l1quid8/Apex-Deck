@@ -9,6 +9,7 @@ import Observation
 final class IslandController {
     private(set) var model = IslandModel()
     private(set) var busy = false
+    private(set) var waitingForPanel = false
     private(set) var previewDisabled = false
     private(set) var retryDisable = false
     private(set) var setting: RuntimeSession.Setting?
@@ -16,6 +17,7 @@ final class IslandController {
     private let connections: InstalledRuntime.Connections
     @ObservationIgnored private var runtime: RuntimeSession?
     @ObservationIgnored private var attempt = UUID()
+    @ObservationIgnored private var observedEvents: UInt64 = 0
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var retract: Task<Void, Never>?
     @ObservationIgnored private var lastEscape: ContinuousClock.Instant?
@@ -94,7 +96,7 @@ final class IslandController {
         }
         guard let agent = agents.first(where: { $0.id == id }) else { return }
         guard let pid = agent.profileID else {
-            model.showNotice("\(agent.name) can’t drive (app-based agent).")
+            model.showNotice("Test \(agent.name) in Test a model… first.", kind: .status)
             refresh()
             return
         }
@@ -302,9 +304,11 @@ final class IslandController {
         guard runtime == nil, setting == nil else { return }
         let id = UUID()
         attempt = id
-        runtime = RuntimeSession(connections: connections, onEvent: { [weak self] event in
-            Task { @MainActor in
+        observedEvents = 0
+        runtime = RuntimeSession(connections: connections, onEvent: { [weak self] event, revision in
+            DispatchQueue.main.async {
                 guard let self, self.attempt == id else { return }
+                self.observedEvents = revision
                 self.handle(event)
             }
         }, onLoss: { [weak self] in
@@ -329,6 +333,22 @@ final class IslandController {
         }
         #endif
         let wasTyping = model.canBecomeKey
+        // Only the cleared cue immediately followed by its acting phase
+        // may request a readback. An echo has no approval semantics.
+        switch event {
+        case .confirmCleared(let id, .approved) where model.phase == .reviewing && model.pendingActionID == id:
+            approvedPanelID = id
+        case .phase(.acting) where model.phase == .ready: break
+        case .shelf(let message) where model.phase == .acting && message.panelID == approvedPanelID:
+            break
+        default: approvedPanelID = nil
+        }
+        if waitingForPanel {
+            switch event {
+            case .takeover, .confirm, .ended, .phase: cancelPendingText()
+            default: break
+            }
+        }
         switch event {
         case .phase(let phase): model.driverPhase(phase)
         case .shelf(let message): model.hostShelf(message)
@@ -372,16 +392,38 @@ final class IslandController {
     }
 
     /// Tell the host where the Island is so its own pixels are not "takeover".
-    func updateIslandRects(_ rects: [[Int]]) {
-        guard rects != lastRects else { return }
+    func updateIslandRects(_ rects: [[Int]], presented: Bool = false) {
         // Only what was actually sent counts as sent: rects computed before the session is live
         // (consent) must go out once it is.
         guard runtime != nil, model.isLive else { return }
-        lastRects = rects
-        auxiliary(.islandRects(rects))
+        if rects != lastRects {
+            runtime?.invalidateQueuedText()
+            cancelPendingText()
+            lastRects = rects
+            panelRevision &+= 1
+            auxiliary(.islandRects(rects))
+            panelUpdate = auxiliaryChain
+        }
+        guard presented, !rects.isEmpty, model.phase == .acting,
+              let id = approvedPanelID, model.shelf?.panelID == id else { return }
+        approvedPanelID = nil
+        auxiliary(.islandRects(rects, panelID:id))
     }
 
+    @ObservationIgnored private var approvedPanelID: String?
     @ObservationIgnored private var lastRects: [[Int]] = []
+    @ObservationIgnored private var panelRevision: UInt64 = 0
+    @ObservationIgnored private var panelUpdate: Task<Void, Never>?
+
+    // This task has not sent text. Never cancel an in-flight runtime
+    // command here. Once dispatch begins the ordinary busy gate applies.
+    private func cancelPendingText() {
+        guard waitingForPanel else { return }
+        waitingForPanel = false
+        work?.cancel()
+        work = nil
+        busy = false
+    }
     @ObservationIgnored private var auxiliaryChain: Task<Void, Never>?
     // The audio gate drops future transcripts. Also invalidate speech still
     // waiting behind another command, even if typing has since been dismissed.
@@ -404,15 +446,26 @@ final class IslandController {
         let id = attempt
         let previous = auxiliaryChain
         let generation = speechGeneration
+        let revision = panelRevision
+        let barrier = runtime.textFence(observedEvents: observedEvents)
         auxiliaryChain = Task { [weak self] in
             await previous?.value
+            guard !Task.isCancelled, self?.attempt == id else { return }
             switch command {
+            case .islandRects(_, let id?):
+                guard let self, self.panelRevision == revision, self.model.phase == .acting,
+                      self.model.shelf?.panelID == id else { return }
             case .onset, .goal:
                 guard let self, self.attempt == id, generation == self.speechGeneration,
                       !self.model.muted, !self.model.canBecomeKey else { return }
             default: break
             }
-            do { try await runtime.perform(command) }
+            do {
+                try await runtime.perform(command, textFence:barrier)
+                if case .islandRects = command, let self, self.attempt == id, self.panelRevision == revision {
+                    self.panelUpdate = nil
+                }
+            }
             catch is RuntimeSession.DialRefused {
                 guard let self, self.attempt == id, case let .dial(ref, view, _, _) = command,
                       self.model.phase == .ready, self.shelf?.dials["\(view):\(ref)"] != nil else { return }
@@ -421,6 +474,7 @@ final class IslandController {
             }
             catch {
                 guard let self, self.attempt == id else { return }
+                if case .islandRects = command { self.fail(error); return }
                 if case InstalledRuntime.Failure.invalidInput = error { return }
                 self.fail(error)
             }
@@ -432,6 +486,9 @@ final class IslandController {
     /// The audio gate closes first, at the capture boundary, whatever the host is doing; the host is
     /// told afterwards (and right after any command still in flight). Unmuting waits for the host.
     func toggleMute() {
+        approvedPanelID = nil
+        runtime?.invalidateQueuedText()
+        cancelPendingText()
         let muting = model.isLive && !model.muted
         if muting {
             speechGeneration &+= 1
@@ -445,6 +502,9 @@ final class IslandController {
     }
     @ObservationIgnored private var deferredMute = false
     func togglePause() {
+        approvedPanelID = nil
+        runtime?.invalidateQueuedText()
+        cancelPendingText()
         guard !busy else { return }
         speechGeneration &+= 1
         apply(model.togglePause())
@@ -611,6 +671,9 @@ final class IslandController {
         voice.end()
         auxiliaryChain?.cancel()
         auxiliaryChain = nil
+        approvedPanelID = nil
+        panelUpdate = nil
+        waitingForPanel = false
         lastRects = []
         deferredMute = false
         pendingSwitchNotice = nil
@@ -703,9 +766,22 @@ final class IslandController {
         let id = attempt
         refresh() // Give up key focus before sending a typed command.
         guard attempt == id else { return } // Losing the display can stop synchronously.
+        // Closing the editor may enqueue a smaller panel behind an earlier
+        // update. The host must see that frame before accepting the text.
+        let bounds: Task<Void, Never>?
+        if case .text = effect { bounds = panelUpdate } else { bounds = nil }
+        let revision = panelRevision
+        let textFence = runtime.textFence(observedEvents: observedEvents)
+        waitingForPanel = bounds != nil
         work = Task { [weak self] in
             do {
-                try await runtime.perform(command)
+                if let bounds {
+                    await bounds.value
+                    guard !Task.isCancelled, let self, self.attempt == id, self.waitingForPanel,
+                          self.panelRevision == revision, self.panelUpdate == nil else { return }
+                    self.waitingForPanel = false
+                }
+                try await runtime.perform(command, textFence: textFence)
                 guard let self, self.attempt == id else { return }
                 self.busy = false
                 self.work = nil
@@ -779,6 +855,16 @@ final class IslandController {
                     self.model.acknowledged(effect)
                     self.refresh()
                 }
+                if self.deferredMute {
+                    self.deferredMute = false
+                    if !self.model.muted { self.apply(self.model.toggleMute()) }
+                }
+            } catch is RuntimeSession.TextSuperseded {
+                guard let self, self.attempt == id else { return }
+                self.busy = false
+                self.work = nil
+                // Preserve the unsent draft and the incoming takeover/cue.
+                self.refresh()
                 if self.deferredMute {
                     self.deferredMute = false
                     if !self.model.muted { self.apply(self.model.toggleMute()) }

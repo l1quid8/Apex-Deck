@@ -108,6 +108,8 @@ pub struct CliParticipant {
     live: Option<std::sync::Arc<Slot>>,
     cwd: Option<PathBuf>,
     path: Option<String>,
+    /// Asked at the start of a turn while `path` isn't known.
+    find_path: Option<fn() -> Option<String>>,
     codex_hook: Option<PathBuf>,
     temp: Option<PathBuf>,
     /// While the thread's Plan switch is on: the bot's own access, which a
@@ -144,7 +146,7 @@ pub struct CliParticipant {
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default() }
+        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, find_path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default() }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -155,6 +157,21 @@ impl CliParticipant {
         self.config.access = Access::Read;
         self.deck = None;
         self.codex_hook = None;
+        self
+    }
+
+    /// Reuse a pre-staged, verified `Isolation` sandbox without re-staging
+    /// credentials (avoids TOCTOU between verification and spawn).
+    pub(crate) fn with_isolation(
+        mut self,
+        isolation: std::sync::Arc<crate::gateway_sandbox::Isolation>,
+    ) -> Self {
+        self.cwd = None;
+        self.codex_hook = None;
+        self.temp = None;
+        self.isolation = Some(isolation);
+        self.cargo_target_dir = None;
+        self.deck = None;
         self
     }
 
@@ -276,6 +293,7 @@ impl CliParticipant {
         self.attachment_roots = context.attachment_roots.iter().filter_map(|root| root.canonicalize().ok()).collect();
         self.cwd = context.cwd.clone();
         self.path = context.path.clone();
+        self.find_path = context.find_path;
         self.codex_hook = context.codex_hook.clone();
         self.temp = context.temp.clone();
         self.processes = Registry::new(context.process_registry.clone());
@@ -1215,6 +1233,13 @@ impl Participant for CliParticipant {
         on_progress: ProgressSink<'_>,
         approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
+        if let (None, Some(find)) = (&self.path, self.find_path) {
+            // Reading it can take seconds; keep that off the async worker.
+            if let Ok(Some(path)) = tokio::task::spawn_blocking(find).await {
+                let scoped = Self { path: Some(path), ..self.clone() };
+                return scoped.respond_with_approvals(request, on_progress, approver).await;
+            }
+        }
         if approver.read_only_review() && !self.review_scoped {
             return self.for_review(&mut request).respond_with_approvals(request, on_progress, approver).await;
         }
@@ -1430,7 +1455,7 @@ impl Participant for CliParticipant {
                 return None;
             }
             slot.begin(Key {
-                config: self.config.clone(), cwd: self.cwd.clone(),
+                config: self.config.clone(), cwd: self.cwd.clone(), path: self.path.clone(),
                 system: phone_env::with_hint(&request.system, self.deck.as_ref().filter(|_| !self.tools_disabled), &self.config),
                 plan: self.plan, args: args.clone(),
                 hooked,
@@ -2211,6 +2236,24 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"G
         }
         std::fs::write(&program,script.replace("\"mcp_servers\":[],", "").replace("\"tools\":[]", "\"tools\":[\"Bash\"]")).unwrap();
         assert!(bot.respond(TurnRequest::default(), &|_|{}).await.unwrap_err().to_string().contains("advertised native tools"));
+    }
+    #[tokio::test]
+    async fn a_talk_thread_agent_asks_for_the_path_it_was_opened_without() {
+        use std::os::unix::fs::PermissionsExt;
+        static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let files=crate::attachments::Staged::new().unwrap();
+        let program=files.dir.join("claude");
+        std::fs::write(&program,r#"#!/bin/sh
+IFS= read -r line
+printf '%s\n' '{"type":"system","subtype":"init","mcp_servers":[],"tools":[]}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"found"}'
+"#).unwrap();
+        std::fs::set_permissions(&program,std::fs::Permissions::from_mode(0o700)).unwrap();
+        BIN.set(format!("{}:/usr/bin:/bin",files.dir.display())).unwrap();
+        let config:ParticipantConfig=serde_json::from_value(serde_json::json!({"id":"fixture","display_name":"Fixture","backend":{"kind":"agent","tool":"claude_code"}})).unwrap();
+        let context=BuildContext {find_path:Some(||BIN.get().cloned()),..Default::default()};
+        let bot=crate::participant_for_room(apex_core::RoomKind::Chat,config,&context);
+        assert_eq!(bot.respond(TurnRequest::default(), &|_|{}).await.unwrap().text,"found");
     }
     async fn refuses(tool: AgentTool, script: &str) {
         use std::os::unix::fs::PermissionsExt;

@@ -91,6 +91,9 @@ class FakeSystem:
     def healthy_backup(self, backup):
         self.events.append("healthy_backup")
 
+    def clear_build_cache(self):
+        self.events.append("clear_build_cache")
+
 
 class UpdateTests(unittest.TestCase):
     @classmethod
@@ -164,11 +167,37 @@ class UpdateTests(unittest.TestCase):
 
     def test_success_keeps_backup_and_records_high_water_mark(self):
         self.assertEqual(self.run_update()["status"], "updated")
-        self.assertEqual(self.system.events, ["prepare", "begin", "backup", "stop", "install", "start", "healthy", "cancel"])
+        self.assertEqual(self.system.events, ["prepare", "begin", "backup", "stop", "install", "start", "healthy", "clear_build_cache", "cancel"])
         state = json.loads((self.root / "state.json").read_text())
         self.assertEqual(state["highest_version"], "0.9.4")
         self.assertEqual(state["backup"]["path"], "/backup")
         self.assertFalse((self.root / "transaction.json").exists())
+
+    def test_a_build_cache_that_cannot_be_cleared_never_undoes_the_update(self):
+        def stuck():
+            raise RuntimeError("rm failed")
+        self.system.clear_build_cache = stuck
+        result = self.run_update()
+        self.assertEqual(result["status"], "updated")
+        self.assertEqual(result["build_cache"], "not cleared: rm failed")
+        self.assertNotIn("restore", self.system.events)
+        self.assertFalse((self.root / "transaction.json").exists())
+
+    def test_only_an_installed_update_clears_the_build_cache(self):
+        self.system.busy = True
+        self.assertEqual(self.run_update()["status"], "busy")
+        self.system.busy = False
+        self.system.fail_health = True
+        self.assertEqual(self.run_update()["status"], "rolled_back")
+        self.assertNotIn("clear_build_cache", self.system.events)
+
+    def test_clearing_the_build_cache_runs_as_the_build_user_on_the_target_only(self):
+        system = self.adapter()
+        system.work = Path("/home/test/.cache/apex-deck-update")
+        called = []
+        system.command = lambda argv, **kwargs: called.append((list(map(str, argv)), kwargs.get("user")))
+        system.clear_build_cache()
+        self.assertEqual(called, [(["rm", "-rf", "--", "/home/test/.cache/apex-deck-update/target"], True)])
 
     def test_health_failure_rolls_back_and_quarantines_candidate(self):
         self.system.fail_health = True

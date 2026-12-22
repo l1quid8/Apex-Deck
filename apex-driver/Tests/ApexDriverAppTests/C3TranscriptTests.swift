@@ -35,6 +35,18 @@ import Testing
         #expect(events >= 12 && replies >= 10)
     }
 
+    @Test func onlyManuallyApprovedProgressRequestsAPanelEcho() throws {
+        var messages = [ShelfMessage]()
+        for line in try Self.lines() {
+            guard case .event(.shelf(let message)) = RuntimeEvent.classify(line),
+                  message.progress != nil else { continue }
+            messages.append(message)
+        }
+        #expect(messages.count == 2)
+        #expect(messages.allSatisfy { $0.progress == .working && $0.words == "Switching tabs" })
+        #expect(messages.compactMap { $0.panelID } == [String(repeating: "b", count: 32)])
+    }
+
     /// By Feel: the host's own line for an `inspect` of a slider (a real transcript line, not a hand-written one)
     /// decodes to a draggable word carrying the helper's reading, followed by plain words.
     @Test func theHostsInspectLineDecodesToAnAdjustableWord() throws {
@@ -95,7 +107,7 @@ import Testing
     @Test func theSessionEncoderProducesExactlyTheCommittedLines() async throws {
         let daemon = try Self.pair(), helper = try Self.pair()
         let session = RuntimeSession(connections: .init(service: { daemon.client }, activate: {}, helper: { helper.client }),
-                                     onEvent: { _ in }, onLoss: {})
+                                     onEvent: { _, _ in }, onLoss: {})
         session.setConsentOptions(.init(profile: "profile-1", voice: .local))
         let commands: [(RuntimeSession.Command, String)] = [
             (.reserve, "reserved"), (.consent, "ready"),
@@ -108,6 +120,7 @@ import Testing
             (.islandRects([[10, 20, 300, 40]]), "ready"),
             (.pause, "paused"), (.resume, "ready"), (.mute, "ready"), (.unmute, "ready"), (.text("hello"), "ready"),
             (.voiceToken(.openai), "ready"),
+            (.islandRects([[25, 0, 400, 28]], panelID: String(repeating: "b", count: 32)), "ready"),
         ]
         let sid = Self.sid
         let peer = Task.detached { () -> [String] in

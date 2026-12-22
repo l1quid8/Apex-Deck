@@ -41,6 +41,15 @@ const COMMAND_MAX: Duration = Duration::from_secs(600);
 /// Longest an MCP call may take, unless it asks for less.
 const MCP_DEFAULT: Duration = Duration::from_secs(120);
 
+/// Read-only hook supplied by the host for turn-scoped linked sub-thread lookups.
+/// Defaults to `None` on callers without an authorized linked-thread manifest.
+pub trait LinkedThreadReader: Send + Sync + std::fmt::Debug {
+    /// Delimited, untrusted metadata-only manifest instructions for the current room.
+    fn manifest_instructions(&self) -> Option<String>;
+    /// Execute one bounded, read-only query against a directly linked thread.
+    fn query(&self, target_id: &str, question: &str) -> Result<String, String>;
+}
+
 /// What a bot's tools work with. Lives as long as the bot: its MCP servers
 /// keep running between replies.
 pub(crate) struct ToolBox {
@@ -54,10 +63,15 @@ pub(crate) struct ToolBox {
     /// The host-issued computer server and nothing else: no files, commands,
     /// web fetches or personal MCP servers.
     pub computer_only: bool,
+    /// Talk-only chat room mode: exposes only `query_linked_thread` when
+    /// authorized direct links exist, and zero file/shell/web/MCP tools.
+    pub linked_threads_only: bool,
     /// Deck's command line, for a text bot built with tools. Each command
     /// decides from the turn's live access whether it gets the socket.
     pub deck: Option<crate::DeckEnv>,
     pub bot_name: String,
+    /// Optional host-supplied read-only linked sub-thread query hook.
+    pub linked_threads: Option<std::sync::Arc<dyn LinkedThreadReader>>,
 }
 
 impl ToolBox {
@@ -79,6 +93,7 @@ impl ToolBox {
             env: shell::Env {
                 cwd: context.cwd.clone(),
                 path: context.path.clone(),
+                find_path: context.find_path,
                 temp: context.temp.clone(),
                 cargo_target_dir: context.cargo_target_dir.clone(),
                 access: None,
@@ -90,8 +105,10 @@ impl ToolBox {
             processes: Registry::new(context.process_registry.clone()),
             mcp: mcp_client::Pool::default(),
             computer_only: false,
+            linked_threads_only: false,
             deck: None,
             bot_name: String::new(),
+            linked_threads: context.linked_threads.clone(),
         }
     }
 }
@@ -182,6 +199,8 @@ pub(crate) struct Turn<'a> {
     /// declined or the access level forbids it. Code Mode reads it to tell
     /// a refused child from one that failed.
     refused: std::sync::atomic::AtomicBool,
+    /// Counts `query_linked_thread` invocations during this turn (max 2).
+    linked_query_calls: std::sync::atomic::AtomicUsize,
 }
 
 /// Whether a call may go ahead.
@@ -200,7 +219,7 @@ impl<'a> Turn<'a> {
         // Plan mode can resume the saved access after approval. A scoped Read
         // turn has no such transition and must also use Read for its children.
         let own = if !plan && access == Access::Read { Access::Read } else { own };
-        let servers = if review || tools.computer_only || approver.print_scope().is_some() {
+        let servers = if review || tools.computer_only || tools.linked_threads_only || approver.print_scope().is_some() {
             Vec::new()
         } else {
             tools.mcp.servers(tools.env.cwd.as_deref(), Some(own))
@@ -210,7 +229,7 @@ impl<'a> Turn<'a> {
             progress(Progress::ToolServers(&menu));
         }
         let roots = tools.roots.clone();
-        Self { tools, access, plan, own, can_read_images: false, trusted_computer: false, approver, progress, jobs: shell::Jobs::default(), servers, cwd: None, roots, refused: Default::default() }
+        Self { tools, access, plan, own, can_read_images: false, trusted_computer: false, approver, progress, jobs: shell::Jobs::default(), servers, cwd: None, roots, refused: Default::default(), linked_query_calls: Default::default() }
     }
 
     /// Deck's command line when this turn may use all of it right now: a
@@ -218,7 +237,7 @@ impl<'a> Turn<'a> {
     /// computer-only turn. Checked per command, since leaving Plan mode
     /// raises the access mid-turn.
     pub fn deck_cli(&self) -> Option<&crate::DeckEnv> {
-        self.tools.deck.as_ref().filter(|_| self.access == Access::Full && !self.plan && !self.tools.computer_only
+        self.tools.deck.as_ref().filter(|_| self.access == Access::Full && !self.plan && !self.tools.computer_only && !self.tools.linked_threads_only
             && !self.approver.read_only_review() && self.approver.print_scope().is_none())
     }
 
@@ -259,6 +278,13 @@ impl<'a> Turn<'a> {
         !self.plan && matches!(self.access, Access::Ask | Access::Edits | Access::Full)
     }
 
+    fn linked_manifest(&self) -> Option<String> {
+        if self.tools.computer_only || self.approver.read_only_review() || self.approver.print_scope().is_some() {
+            return None;
+        }
+        self.tools.linked_threads.as_ref().and_then(|r| r.manifest_instructions())
+    }
+
     /// What to add to the bot's instructions, so it knows what it has.
     pub fn instructions(&self) -> String {
         if let Some(scope) = self.approver.print_scope().filter(|s| !s.is_full()) {
@@ -266,6 +292,12 @@ impl<'a> Turn<'a> {
         }
         if self.tools.computer_only {
             return "\nYour only tools are mcp_list_tools and mcp_call on the apex-computer server. Never say you did or saw something unless a tool result in this reply shows it.\n".into();
+        }
+        if self.tools.linked_threads_only {
+            return match self.linked_manifest() {
+                Some(manifest) => format!("\n{manifest}\n"),
+                None => String::new(),
+            };
         }
         let folder = self.roots.workspace.as_ref().map(|w| format!(" ({})", w.display())).unwrap_or_default();
         let mut out = format!(
@@ -296,11 +328,36 @@ impl<'a> Turn<'a> {
         if self.tools.code_mode_policy.enabled() {
             out.push_str("For a multi-file task, deck_code_mode can batch file calls and filter intermediate results before they enter your context. Write one short plan: a single forEach call covers any number of files. It runs up to four independent reads at a time, with ordered writes, per-child permissions and batch-only retention. Metrics are bytes, not tokens.\n");
         }
+        if let Some(manifest) = self.linked_manifest() {
+            out.push('\n');
+            out.push_str(&manifest);
+            out.push('\n');
+        }
         out
     }
 
     /// The tools offered now, as the API's `tools` list.
     pub fn definitions(&self) -> Vec<Value> {
+        let linked_tool = || {
+            tool(
+                "query_linked_thread",
+                "Read-only lookup in a directly linked parent or sub-thread from the authorized manifest. Only call when the user explicitly asks to check that linked thread. Never sends messages or wakes agents.",
+                object(
+                    json!({
+                        "target_id": { "type": "string", "description": "Exact target room id from <linked-threads-manifest>." },
+                        "question": { "type": "string", "description": "Specific question to search for (max 1000 chars)." }
+                    }),
+                    &["target_id", "question"],
+                ),
+            )
+        };
+        if self.tools.linked_threads_only {
+            return if self.linked_manifest().is_some() {
+                vec![linked_tool()]
+            } else {
+                Vec::new()
+            };
+        }
         let mut definitions = self.all_definitions();
         if let Some(scope) = self.approver.print_scope() {
             if !scope.is_full() { return print::definitions(scope, definitions); }
@@ -311,6 +368,9 @@ impl<'a> Turn<'a> {
         }
         if self.tools.computer_only {
             definitions.retain(|t| matches!(t["function"]["name"].as_str(), Some("mcp_list_tools" | "mcp_call")));
+        }
+        if self.linked_manifest().is_some() {
+            definitions.push(linked_tool());
         }
         definitions
     }
@@ -561,8 +621,44 @@ impl<'a> Turn<'a> {
         if self.tools.computer_only && !matches!(call.name.as_str(), "mcp_list_tools" | "mcp_call") {
             return (self.step(call, StepKind::Tool, "Refused tool", ""), Err("Only the computer tools are available in this conversation.".into()));
         }
+        if self.tools.linked_threads_only && call.name != "query_linked_thread" {
+            return (self.step(call, StepKind::Tool, "Refused tool", ""), Err("Only read-only linked-thread lookup is available in this talk-only chat.".into()));
+        }
         let s = |key: &str| args[key].as_str().unwrap_or("").to_string();
         match call.name.as_str() {
+            "query_linked_thread" => {
+                let target_id = s("target_id");
+                let question = s("question");
+                let step = self.step(call, StepKind::Tool, "Check linked thread", &target_id);
+                if self.approver.read_only_review() || self.approver.print_scope().is_some() {
+                    return (step, Err("Linked-thread lookup is unavailable for this turn.".into()));
+                }
+                let Some(reader) = self.tools.linked_threads.clone() else {
+                    return (step, Err("Linked-thread lookup is unavailable for this conversation.".into()));
+                };
+                if question.trim().is_empty() {
+                    return (step, Err("A question is required for query_linked_thread.".into()));
+                }
+                if question.chars().count() > 1_000 {
+                    return (step, Err("Question exceeds the 1,000-character limit.".into()));
+                }
+                let count = self.linked_query_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if count >= 2 {
+                    return (step, Err("Reached the limit of 2 linked-thread lookups per turn.".into()));
+                }
+                (self.progress)(Progress::Work(&step));
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    tokio::task::spawn_blocking(move || reader.query(&target_id, &question)),
+                ).await;
+                let outcome = match result {
+                    Ok(Ok(Ok(text))) => Ok(Done::text(text)),
+                    Ok(Ok(Err(e))) => Err(e),
+                    Ok(Err(e)) => Err(format!("Linked-thread lookup failed: {e}")),
+                    Err(_) => Err("Linked-thread lookup timed out.".into()),
+                };
+                return (step, outcome);
+            }
             "deck_code_mode" => {
                 let step = self.step(call, StepKind::Tool, "Run Code Mode batch", "Bounded file-tool plan");
                 let policy = self.tools.code_mode_policy.clone();
@@ -882,7 +978,7 @@ impl<'a> Turn<'a> {
         };
         (self.progress)(Progress::Work(&step));
         (self.progress)(Progress::Activity(&format!("Starting {name}")));
-        let connection = match self.tools.mcp.connect(&self.tools.bot, &spec, self.tools.env.cwd.as_deref(), self.tools.env.path.as_deref(), Some(self.own), self.tools.env.data_dir.as_deref()).await {
+        let connection = match self.tools.mcp.connect(&self.tools.bot, &spec, self.tools.env.cwd.as_deref(), self.tools.env.current_path().as_deref(), Some(self.own), self.tools.env.data_dir.as_deref()).await {
             Ok(connection) => connection,
             Err(why) => return (step, Err(why)),
         };
@@ -1155,7 +1251,7 @@ done
         let servers = vec![mcp_client::ServerSpec { name: "apex-computer".into(), transport: mcp_client::Transport::Stdio {
             command: "sh".into(), args: vec!["-c".into(), script.into()], env: vec![],
         }}];
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full,
             can_read_images, approver: &NoApprover, progress: &progress, jobs: shell::Jobs::default(), servers, cwd: None, roots: tools.roots.clone() };
         turn.run(&call("mcp_call", json!({"server": "apex-computer", "tool": "get_app_state",
             "arguments": {"app": "com.apple.TextEdit", "window_id": "w-12"}}))).await.text
@@ -1208,7 +1304,7 @@ done
         let servers = vec![mcp_client::ServerSpec { name: server.into(), transport: mcp_client::Transport::Stdio {
             command: "sh".into(), args: vec!["-c".into(), script.into()], env: vec![],
         }}];
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images, approver: &answers,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images, approver: &answers,
             progress: &progress, jobs: shell::Jobs::default(), servers, cwd: None, roots: tools.roots.clone() };
         let result = turn.run(&call("mcp_call", json!({"server": server, "tool": tool,
             "arguments": {"text":"TYPED_SECRET", "app":"APP_SECRET", "snapshot":"SNAPSHOT_SECRET"}}))).await;
@@ -1322,7 +1418,7 @@ done
     async fn screenshot_is_refused_before_connecting_or_capturing() {
         let tools = ToolBox::new(&crate::BuildContext::default());
         let progress = |_: Progress<'_>| {};
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full,
             can_read_images: false, approver: &NoApprover, progress: &progress, jobs: shell::Jobs::default(),
             cwd: None, roots: tools.roots.clone(), servers: vec![mcp_client::ServerSpec {
                 name: "apex-computer".into(), transport: mcp_client::Transport::Unsupported("connection attempted".into())
@@ -1337,7 +1433,7 @@ done
         let tools = ToolBox::new(&crate::BuildContext::default());
         let steps = Mutex::new(Vec::new());
         let progress = |p: Progress<'_>| if let Progress::Work(step) = p { steps.lock().unwrap().push(step.clone()); };
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &NoApprover,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &NoApprover,
             progress: &progress, jobs: shell::Jobs::default(), cwd: None, roots: tools.roots.clone(),
             servers: vec![mcp_client::ServerSpec { name: "apex-computer".into(),
                 transport: mcp_client::Transport::Unsupported("SCREEN_SECRET TOKEN_SECRET".into()) }] };
@@ -1354,7 +1450,7 @@ done
         let tools = ToolBox::new(&crate::BuildContext::default());
         let steps = Mutex::new(Vec::new());
         let progress = |p: Progress<'_>| if let Progress::Work(step) = p { steps.lock().unwrap().push(step.clone()); };
-        let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &NoApprover,
+        let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &NoApprover,
             progress: &progress, jobs: shell::Jobs::default(), servers: vec![], cwd: None, roots: tools.roots.clone() };
         let call = ToolCall { name: "mcp_call".into(), arguments: r#"{"server":"apex-computer","arguments":{"text":"TYPED_SECRET"},"broken":"#.into(), ..Default::default() };
         assert!(call.has_computer_content());
@@ -1377,7 +1473,7 @@ done
                 let steps = Mutex::new(Vec::new());
                 let progress = |p: Progress<'_>| if let Progress::Work(step) = p { steps.lock().unwrap().push(step.clone()); };
                 let answers = approver(Decision::Approve);
-                let mut turn = Turn { refused: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &answers,
+                let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images: false, approver: &answers,
                     progress: &progress, jobs: shell::Jobs::default(), servers: vec![], cwd: None, roots: tools.roots.clone() };
                 let mut args = json!({"tool":"TOOL_SECRET", "arguments":{"text":"TYPED_SECRET", "credential":"TOKEN_SECRET"}});
                 if let Some(server) = &server { args["server"] = server.clone(); }
@@ -1706,6 +1802,71 @@ done
         let second = recorded.iter().find(|s| s.detail == "git status").unwrap();
         assert_eq!(second.label, "Checking git status");
         assert_eq!(activities.lock().unwrap().as_slice(), ["Checking project files", "Checking git status"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn query_linked_thread_dispatches_bounded_calls_and_enforces_linked_threads_only_isolation() {
+        #[derive(Debug)]
+        struct MockReader {
+            manifest: Option<String>,
+        }
+        impl LinkedThreadReader for MockReader {
+            fn manifest_instructions(&self) -> Option<String> {
+                self.manifest.clone()
+            }
+            fn query(&self, target_id: &str, question: &str) -> Result<String, String> {
+                Ok(format!(
+                    "<linked-thread-evidence>\n[m1] User: {question}\n</linked-thread-evidence>\n↳ [Token reuse test](apex-thread://{target_id}#m1) · 1 message referenced"
+                ))
+            }
+        }
+
+        let dir = scratch("linked-only");
+        let quiet = |_: Progress<'_>| {};
+
+        // 1. Standalone talk-only chat (no links) exposes zero tools and empty instructions.
+        let empty_ctx = crate::BuildContext {
+            linked_threads: Some(std::sync::Arc::new(MockReader { manifest: None })),
+            ..Default::default()
+        };
+        let mut empty_box = ToolBox::new(&empty_ctx);
+        empty_box.linked_threads_only = true;
+        let empty_turn = Turn::new(&empty_box, Access::Read, false, Access::Read, &NoApprover, &quiet);
+        assert!(empty_turn.definitions().is_empty());
+        assert!(empty_turn.instructions().is_empty());
+
+        // 2. Linked talk-only chat exposes ONLY query_linked_thread and refuses file/shell tools.
+        let linked_ctx = crate::BuildContext {
+            cwd: Some(dir.clone()),
+            linked_threads: Some(std::sync::Arc::new(MockReader {
+                manifest: Some("<linked-threads-manifest>\n- [child] id=\"child-1\" title=\"Token reuse test\"\n</linked-threads-manifest>".into()),
+            })),
+            ..Default::default()
+        };
+        let mut chat_box = ToolBox::new(&linked_ctx);
+        chat_box.linked_threads_only = true;
+        let mut turn = Turn::new(&chat_box, Access::Read, false, Access::Read, &NoApprover, &quiet);
+        let defs = turn.definitions();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0]["function"]["name"], "query_linked_thread");
+        assert!(turn.instructions().contains("<linked-threads-manifest>"));
+        assert!(!turn.instructions().contains("edit files"));
+
+        let blocked = turn.run(&call("read_file", json!({"path": "secret.txt"}))).await.text;
+        assert!(blocked.contains("Only read-only linked-thread lookup"));
+
+        let long_q = "x".repeat(1_001);
+        let too_long = turn.run(&call("query_linked_thread", json!({"target_id": "child-1", "question": long_q}))).await.text;
+        assert!(too_long.contains("1,000-character limit"));
+
+        let first = turn.run(&call("query_linked_thread", json!({"target_id": "child-1", "question": "token reuse"}))).await.text;
+        assert!(first.contains("apex-thread://child-1#m1"));
+        let second = turn.run(&call("query_linked_thread", json!({"target_id": "child-1", "question": "rotation"}))).await.text;
+        assert!(second.contains("apex-thread://child-1#m1"));
+        let third = turn.run(&call("query_linked_thread", json!({"target_id": "child-1", "question": "third call"}))).await.text;
+        assert!(third.contains("limit of 2 linked-thread lookups"));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

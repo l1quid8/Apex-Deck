@@ -30,7 +30,7 @@ fn worker(seq: usize, id: &str, text: &str, at: u64) -> Message {
         origin: None,
         client_message_id: None,
         reply_to_client_message_id: None,
-        late_reply_from: None,
+        late_reply_from: None, model: None,
         servers: Vec::new(),
         skills: Vec::new(),
         dropped_skills: Vec::new(),

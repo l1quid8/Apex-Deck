@@ -1,7 +1,7 @@
 {
   "name": "apex-deck",
   "private": true,
-  "version": "0.9.23",
+  "version": "0.9.24",
   "type": "module",
   "scripts": {
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
@@ -31,7 +31,11 @@
     "iphone:sync": "node scripts/build-phone.mjs && scripts/build-iroh-mobile.sh && cap sync ios",
     "iphone:open": "npm run iphone:sync && cap open ios",
     "iphone:hmr": "node scripts/iphone-dev-hmr.mjs serve",
-    "iphone:hmr:url": "node scripts/iphone-dev-hmr.mjs url"
+    "iphone:hmr:url": "node scripts/iphone-dev-hmr.mjs url",
+    "android:sync": "node scripts/build-phone.mjs && sh scripts/build-iroh-mobile-android.sh && cap sync android",
+    "android:open": "npm run android:sync && cap open android",
+    "android:run": "npm run android:sync && cap run android"
+
   },
   "dependencies": {
     "@capacitor/app": "^8.1.2",
@@ -53,6 +57,7 @@
     "sucrase": "^3.35.1"
   },
   "devDependencies": {
+    "@capacitor/android": "^8.5.2",
     "@capacitor/cli": "^8.5.2",
     "@capacitor/core": "^8.5.2",
     "@capacitor/ios": "^8.5.2",

@@ -25,6 +25,81 @@ final class DriverRegistryTests: XCTestCase {
     XCTAssertEqual((reply["result"] as? [String: Any])?["reserved"] as? Bool, true)
   }
 
+  private func expectEnd(_ reason: String) throws {
+    let data = try XCTUnwrap(Wire.firstLine(fd: sockets[1], limit: 512, timeout: 1))
+    let note = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertEqual(Set(note.keys), ["jsonrpc", "method", "params"])
+    XCTAssertEqual(note["jsonrpc"] as? String, "2.0")
+    XCTAssertEqual(note["method"] as? String, "driver/ended")
+    XCTAssertEqual(note["params"] as? [String: String], ["session": session, "reason": reason])
+    XCTAssertNil(Wire.firstLine(fd: sockets[1], limit: 512, timeout: 0.1))
+  }
+
+  func testProtocolEndCannotEchoCallerSuppliedDetails() throws {
+    let gate = DriverRegistry()
+    XCTAssertTrue(gate.reserve(session, channel: sockets[0], lease: lease))
+    try expectReservationReply()
+    gate.receive(session, Data(#"{"reason":"sensitive text","method":"driver/unknown"}"#.utf8))
+    gate.stop()
+    try expectEnd("protocol_end")
+    XCTAssertTrue(gate.admitOperation())
+    gate.finishOperation()
+  }
+
+  func testAwayEndsTheReservation() throws {
+    let gate = DriverRegistry()
+    XCTAssertTrue(gate.reserve(session, channel: sockets[0], lease: lease))
+    try expectReservationReply()
+    gate.setAway(true)
+    try expectEnd("screen_lock_or_away")
+  }
+
+  func testScreenLockEndsTheReservation() throws {
+    let server = Server()
+    XCTAssertTrue(server.driver.reserve(session, channel: sockets[0], lease: lease))
+    try expectReservationReply()
+    server.stopIsolatedRun(screenLocked: true)
+    try expectEnd("screen_lock_or_away")
+  }
+
+  func testSessionEndDoesNotAssumeScreenLock() throws {
+    let server = Server()
+    XCTAssertTrue(server.driver.reserve(session, channel: sockets[0], lease: lease))
+    try expectReservationReply()
+    server.stopIsolatedRun()
+    try expectEnd("session_ended")
+  }
+
+  func testAppStopRequiresTheRightOwnerAndKeepsTheFirstReason() throws {
+    let gate = DriverRegistry()
+    XCTAssertTrue(gate.reserve(session, channel: sockets[0], lease: lease))
+    try expectReservationReply()
+    gate.stop(other, reason: .appStop)
+    XCTAssertFalse(gate.admitOperation())
+    gate.stop(session, reason: .appStop)
+    gate.stop(session, reason: .socketClosed)
+    try expectEnd("app_stop")
+  }
+
+  func testTapLossRevokesTheOwnerWithoutARequest() throws {
+    let gate = DriverRegistry()
+    XCTAssertTrue(gate.reserve(session, channel: sockets[0], lease: lease))
+    try expectReservationReply()
+    gate.stop(reason: .tapLoss)
+    try expectEnd("tap_loss")
+    XCTAssertTrue(gate.admitOperation())
+    gate.finishOperation()
+  }
+
+  func testReaderEndWhenPeerCanStillReceive() throws {
+    let gate = DriverRegistry()
+    XCTAssertTrue(gate.reserve(session, channel: sockets[0], lease: lease))
+    try expectReservationReply()
+    shutdown(sockets[1], SHUT_WR)
+    gate.stop(session, reason: .socketClosed)
+    try expectEnd("socket_closed")
+  }
+
   func testIdleGapsRespectTheExistingDesktopLeaseUntilExpiry() throws {
     let gate = DriverRegistry()
     try lease.claim("ucu")
@@ -62,11 +137,10 @@ final class DriverRegistryTests: XCTestCase {
     XCTAssertTrue(gate.admitOperation())
     gate.finishOperation()
     try expectReservationReply()
-    let data = Wire.firstLine(fd: sockets[1], limit: 512, timeout: 1)
-    XCTAssertTrue(data.map { String(decoding: $0, as: UTF8.self).contains("driver/ended") } == true)
+    try expectEnd("unknown")
   }
 
-  func testAwayAndDoubleEscape() {
+  func testAwayAndDoubleEscape() throws {
     let gate = DriverRegistry()
     gate.setAway(true)
     XCTAssertFalse(gate.reserve(session, channel: sockets[0], lease: lease))
@@ -76,6 +150,8 @@ final class DriverRegistryTests: XCTestCase {
     gate.escape(at: 2)
     XCTAssertFalse(gate.admitOperation())
     gate.escape(at: 2.25)
+    try expectReservationReply()
+    try expectEnd("escape")
     XCTAssertTrue(gate.admitOperation())
     gate.finishOperation()
   }
@@ -84,7 +160,7 @@ final class DriverRegistryTests: XCTestCase {
     let gate = DriverRegistry()
     XCTAssertTrue(gate.reserve(session, channel: sockets[0], lease: lease, lifetime: 0.01))
     try expectReservationReply()
-    XCTAssertNotNil(Wire.firstLine(fd: sockets[1], limit: 512, timeout: 1))
+    try expectEnd("deadline")
     XCTAssertTrue(gate.admitOperation())
     gate.finishOperation()
   }

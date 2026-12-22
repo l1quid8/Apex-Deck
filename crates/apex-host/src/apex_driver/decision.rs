@@ -2,12 +2,16 @@
 //! (supervised) cue → approval → one act → receipt → next observation.
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
+mod admission;
+mod direct;
+mod native_action;
+mod playback;
 mod progress;
 
 use super::activity::{code, Activity};
-use super::driver_rpc::{DriverRpc, RpcError};
+use super::driver_rpc::{DriverRpc, NotQueued, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
-use super::session::{random_hex, Cue, Goal, Shared, Submit};
+use super::session::{random_hex, ActCharge, Cue, Goal, Shared, Submit};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,14 +26,16 @@ use super::screenshots;
 const MAX_STEPS: usize = 12;
 /// Autopilot acts without a per-action OK, so a real task needs more room.
 const MAX_STEPS_AUTOPILOT: usize = 60;
-/// Answers discarded because the window repainted under them, before one is used anyway.
+/// Maximum replans before asking the user to try again on a stable window.
 const MAX_STALE_FRAMES: usize = 3;
 
 // The shared types, the adapter and the capability store are the real ones.
 pub(super) use apex_adapters::live_decision::{
-    decide as adapter_decide, Decision, DecisionConfig, DecisionError, DecisionRequest, Route, ADAPTER_VERSION,
-    ProposalError, SCHEMA_VERSION,
+    decide_with_path as adapter_decide_with_path, Decision, DecisionConfig, DecisionError,
+    DecisionRequest, ProposalError, Route,
 };
+#[cfg(test)]
+pub(super) use apex_adapters::live_decision::{ADAPTER_VERSION, SCHEMA_VERSION};
 pub(super) use apex_adapters::live_qualify::{load_records, QualRecord};
 pub(super) use apex_core::computer_live::{
     profile_id, AskReason, Direction, Element, Observation, Proposal, Receipt, ReceiptStatus, StopReason, Target, Verb,
@@ -42,6 +48,34 @@ use super::voice_token::{self, Minted};
 /// stamps the view we asked for; any other view (or shape) is refused.
 pub(super) fn parse_observation(v: Value, view: u64) -> Option<Observation> {
     serde_json::from_value::<Observation>(v).ok().filter(|o| o.view == view)
+}
+
+/// Optional local diagnostics. Strip this field before the strict projection
+/// decoder. Rebuild from typed values so unknown fields, timestamps, sample
+/// identifiers and arbitrary strings cannot be forwarded or logged.
+fn take_visual_timing(raw: &mut Value, view: u64, requested_image: bool) -> Option<Value> {
+    // Native drafts have a distinct closed envelope with no timing field.
+    if raw.get("native_kind").is_some() { return None; }
+    let timing = raw.as_object_mut()?.remove("visual_timing")?;
+    if raw["view"].as_u64()? != view || !raw["withheld"].is_null()
+        || timing.as_object()?.len() != 4 || timing["view"].as_u64()? != view {
+        return None;
+    }
+    let age = |name: &str| timing[name].as_u64().filter(|n| *n <= 600_000);
+    match timing["source"].as_str()? {
+        "one_shot" if requested_image && !raw["image"].is_null() => {
+            let request = age("request_age_ms")?;
+            let completion = age("completion_age_ms")?;
+            (completion <= request).then(|| json!({"source":"one_shot",
+                "request_age_ms":request,"completion_age_ms":completion}))
+        }
+        "stream_ocr" if raw["image"].is_null() => {
+            let displayed = age("display_age_ms")?;
+            let reused = timing["reused"].as_bool()?;
+            Some(json!({"source":"stream_ocr","display_age_ms":displayed,"reused":reused}))
+        }
+        _ => None,
+    }
 }
 
 fn find_element<'a>(o: &'a Observation, target: &str) -> Option<&'a apex_core::computer_live::Element> {
@@ -161,9 +195,9 @@ impl Decider for AdapterDecider {
         cancel: watch::Receiver<bool>,
     ) -> BoxFut<'a, Result<Decision, DecisionError>> {
         match &self.0 {
-            Some(gate) => Box::pin(gate.decide(config, request, cancel)),
+            Some(gate) => Box::pin(gate.decide(config, request, cancel, crate::agents::login_path())),
             None if request.allow_image => Box::pin(async { Err(DecisionError::Cancelled) }),
-            None => Box::pin(adapter_decide(config, request, cancel)),
+            None => Box::pin(adapter_decide_with_path(config, request, cancel, crate::agents::login_path())),
         }
     }
 }
@@ -228,8 +262,7 @@ impl Deps {
 pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<Resolved> {
     // Profile IDs span versions, and older records can precede a fresh qualification.
     let record = records.iter().find(|r| {
-        r.adapter_version == ADAPTER_VERSION
-            && r.schema_version == SCHEMA_VERSION
+        r.current_version()
             && profile_id(&r.provider_id, &r.origin, &r.route, &r.model) == id
     })?;
     // The id covers `origin`; the call goes to `base_url`. They must agree, or editing
@@ -245,6 +278,13 @@ pub(super) fn resolve_profile(records: &[QualRecord], id: &str) -> Option<Resolv
     let route = match record.route.as_str() {
         "chat_completions" => Route::ChatCompletions,
         "responses" => Route::Responses,
+        "subscription" => {
+            let m = record.model.trim();
+            if m.is_empty() || m.eq_ignore_ascii_case("default") {
+                return None;
+            }
+            Route::Subscription
+        }
         _ => return None,
     };
     Some((
@@ -264,8 +304,9 @@ pub(super) fn profiles_from_records(records: &[QualRecord]) -> Vec<Value> {
     records
         .iter()
         .filter(|r| matches!(r.level.as_str(), "preview" | "supervised"))
-        .filter(|r| r.adapter_version == ADAPTER_VERSION && r.schema_version == SCHEMA_VERSION)
+        .filter(|r| r.current_version())
         .filter(|r| !r.model.trim().is_empty())
+        .filter(|r| !(r.route == "subscription" && r.model.trim().eq_ignore_ascii_case("default")))
         .take(32)
         .map(|r| {
             let name: String = r.model.chars().take(80).collect();
@@ -316,10 +357,21 @@ pub(super) async fn mint_token(deps: &Deps, core: &Shared, route: &str) -> Optio
 
 /// Send any pending cue-off to the helper (once). Safe to call repeatedly.
 pub(super) async fn ensure_cue_clear(rpc: &DriverRpc, core: &Shared) {
-    let id = core.lock().unwrap().cue_off.take();
-    if let Some(id) = id {
-        let _ = rpc.cue(&id, false).await;
-    }
+    let id = {
+        let core = core.lock().unwrap();
+        if core.cue.is_some() { return; }
+        let Some(id) = core.cue_off.clone() else { return };
+        id
+    };
+    let slot = rpc.act_slot().await;
+    let reply = {
+        let mut core = core.lock().unwrap();
+        if core.cue.is_some() || core.cue_off.as_ref() != Some(&id) { return; }
+        let Ok(reply) = rpc.cue_off_start(slot, &id) else { return };
+        core.cue_off = None;
+        reply
+    };
+    let _ = DriverRpc::wait(reply).await;
 }
 
 pub(super) struct BackRequest {
@@ -327,12 +379,30 @@ pub(super) struct BackRequest {
     bundle: String,
 }
 
-/// Only a browser search with an ordinal follow-up reads page revisions.
-/// Bind both clicks after approval without retaining an address.
+/// Bind a qualified search to the requested site and original document.
+/// The complete address stays inside the helper.
+#[derive(PartialEq)]
+pub(super) struct SearchOrigin {
+    site: String,
+    bundle: String,
+    revision: u32,
+}
+
+impl SearchOrigin {
+    fn read(page: &Value, site: &str, bundle: Option<String>) -> Option<Self> {
+        let bundle = bundle.filter(|b| super::navigation::browser_bundle(b))?;
+        if page["loaded"] != true || !page_shows(page,site) { return None; }
+        // Pin the actual hostname once the requested domain matches.
+        Some(Self { site:page["host"].as_str()?.into(), bundle, revision:page_revision(page)? })
+    }
+}
+
+/// A search followed by an ordinal selection requires a new results revision.
 pub(super) struct SearchPage {
     app: String,
     bundle: String,
     submit_view: u64,
+    video: Option<usize>,
     baseline: std::sync::OnceLock<u32>,
     results: std::sync::OnceLock<u32>,
 }
@@ -349,6 +419,7 @@ pub(super) struct Run {
     /// Set once for an explicit Back in this generation. An ordinary shortcut
     /// in an editor must never trigger a page read.
     pub back: std::sync::OnceLock<BackRequest>,
+    pub search_origin: std::sync::OnceLock<SearchOrigin>,
     pub search_page: std::sync::OnceLock<SearchPage>,
 }
 
@@ -376,8 +447,10 @@ impl Run {
             // helper's fence for this same generation changes nothing else.
             if core.submit != Submit::None {
                 core.submit = Submit::Spent;
-                let _ = self.rpc.fence_start(false, gen, core.intent_revision, None);
             }
+            // An observation also watches for real input during inference. Disarm
+            // that watch on every terminal response, even when no action ran.
+            drop(self.rpc.fence_start(false, gen, core.intent_revision, None));
         }
         self.deps.activity.log("goal_end", json!({"kind":kind,"code":why}));
         // `ready` first: the app clears the shelf on `ready`, so the final sentence must land after it.
@@ -478,7 +551,7 @@ fn named_fields<'a>(elements: &'a [Element], name: &str) -> Vec<&'a Element> {
 /// it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Request {
-    /// Nothing that sends: no Return or Enter, no clause that is sending or submitting. The model's own plan.
+    /// No delivery clause. Action authority is still required at dispatch.
     Free,
     /// Exactly these steps in this order and nothing else, each once: at most one step before a Return and at most
     /// one after it, or one step that sends and no Return ("click Send"). Each goes only once the one before it was
@@ -544,6 +617,15 @@ fn names_return(w: &str) -> bool {
 
 fn is_neg(w: &str) -> bool {
     subwords(w).any(|w| NEG_WORDS.contains(&w) || w.ends_with("n't"))
+}
+
+/// Inspect the masked syntax before an app switch. The same
+/// prohibitions used for keys and Return apply to every follow-up,
+/// including a bare label or unquoted dictated operand.
+pub(super) fn restricted_handoff(masked: &str) -> bool {
+    fold_keys(masked).split_whitespace().any(|word| {
+        is_neg(word) || subwords(word).any(|part| matches!(part, "must" | "required"))
+    })
 }
 
 /// A word's parts between punctuation, apostrophes kept: "send—wait" is "send" and "wait" (review of c83f2a78).
@@ -1083,6 +1165,28 @@ fn rpc_code(error: &RpcError) -> String {
     }
 }
 
+/// Never log arbitrary helper detail, even if it looks like a harmless token.
+fn verdict_detail<'a>(verb: &Verb, receipt: &'a Receipt) -> Option<&'a str> {
+    match receipt.detail.as_str() {
+        "title_matched" if matches!(verb,Verb::Click { .. }) && receipt.status == ReceiptStatus::NotChecked
+            && receipt.effects == 1 => Some("title_matched"),
+        // A replacement can fail before the first key, while checking focus, selection or the approved draft.
+        known @ ("not_a_text_field" | "field_not_readable" | "field_not_editable" | "field_already_matches"
+            | "field_focus_failed" | "field_focus_changed" | "selection_failed" | "selection_unverified"
+            | "field_changed" | "field_changed_before_dispatch" | "target_changed" | "window_moved_or_closed"
+            | "moved" | "app_would_not_come_forward" | "stale" | "cancelled_or_stopped" | "human_input_during_action"
+            | "human_event_tap_unavailable" | "bad_value" | "bad_proposal" | "not_approved" | "not_allowed"
+            | "cue_pending" | "action_replayed" | "fence_closed")
+            if matches!(verb, Verb::ReplaceField { .. }) && receipt.status == ReceiptStatus::Refused
+                && receipt.effects == 0 => Some(known),
+        known @ ("ax_target_gone" | "ax_element_changed" | "ax_role_changed" | "ax_disabled"
+            | "ax_content_changed" | "ax_moved" | "ax_outside_window" | "ax_island_area"
+            | "ax_occluded" | "ax_protected_field" | "ax_capture_unavailable" | "ax_unknown_ref"
+            | "ax_stale" | "frame_changed" | "view_mismatch" | "binding_mismatch" | "revalidate_failed" | "content_changed") => Some(known),
+        _ => None,
+    }
+}
+
 fn outcome_code(result: &Result<Decision, DecisionError>) -> String {
     match result {
         Ok(_) => "ok".into(),
@@ -1175,6 +1279,37 @@ pub(super) async fn run_goal(run: Run, gen: u64, cancel: watch::Receiver<bool>) 
     }
 }
 
+/// Coalesce a burst after a stale decision. Quiet only schedules a new observation.
+/// It never certifies the old picture, grants approval or extends the retry budget.
+async fn wait_for_repaint(run: &Run, gen: u64, mut cancel: watch::Receiver<bool>) -> Option<bool> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    let mut quiet_since = started;
+    let mut latest = run.rpc.frame();
+    let mut changes = 0;
+    loop {
+        run.alive(gen)?;
+        if *cancel.borrow() { return None; }
+        let current = run.rpc.frame();
+        let now = Instant::now();
+        if current != latest {
+            latest = current;
+            quiet_since = now;
+            changes += 1;
+        }
+        let settled = now.duration_since(quiet_since) >= Duration::from_millis(350) && now < deadline;
+        if settled || now >= deadline {
+            run.deps.activity.log("frame_wait", json!({"ms":now.duration_since(started).as_millis() as u64,
+                "changes":changes,"settled":settled}));
+            return Some(settled);
+        }
+        tokio::select! {
+            _ = cancel.changed() => return None,
+            _ = tokio::time::sleep_until(deadline.min(now + Duration::from_millis(30))) => (),
+        }
+    }
+}
+
 async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()> {
     // After the first query edit, Continue cannot replay the search. Only this
     // still-live generation owns its remaining steps.
@@ -1205,8 +1340,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         core.fold_sent();
     }
-    // Answers thrown away because the window moved while the model was thinking. Bounded, so a
-    // constantly repainting window still gets to act.
+    // A moving window can exhaust this budget, never authorize a stale answer.
     let mut stale_frames = 0;
     for step in 0..MAX_STEPS_AUTOPILOT {
         run.alive(gen)?;
@@ -1255,10 +1389,73 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
         };
         let goal = local_goal.clone().or(goal);
+        let search_request = match goal.as_ref().map(progress::search_request).transpose() {
+            Ok(request) => request.flatten(),
+            Err(()) => return run.end(gen,"steer","search_site_unclear","I couldn't verify the search location"),
+        };
+        let home_video = search_request.as_ref().and_then(|request| request.home_video);
+        let scoped_search = home_video.is_some() || search_request.as_ref().is_some_and(|request| request.source.is_some());
+        let submitted_video = run.search_page.get().and_then(|page| page.video);
+        let result_position = submitted_video.or_else(|| goal.as_ref().and_then(progress::scoped_position));
+        if scoped_search && (!run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle)
+            || (acted || local_goal.is_some() || edited_search.is_some())
+                && !(acted && local_goal.is_some() && edited_search.is_some())) {
+            return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the search results in this browser");
+        }
+        if result_position.is_some() && (acted != submitted_video.is_some() || local_goal.is_some() != submitted_video.is_some()
+            || submitted_video.is_some() && (edited_search.is_some() || run.search_origin.get().is_none())
+            || !run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle)) {
+            return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the original results in a browser");
+        }
+        if let Some(request) = &goal {
+            let source = super::session::WebSource::requested(&request.text);
+            match direct::parse(request) {
+                Ok(Some(operation)) if !acted && local_goal.is_none()
+                    && (!source || matches!(operation,direct::Operation::OpenLink(_,Some(_)) | direct::Operation::Address(..))) => {
+                    return direct::execute(run,gen,rev,level,operation).await;
+                }
+                Ok(None) if source && result_position.is_none() && !scoped_search =>
+                    return run.end(gen,"steer","web_source_unconfirmed","I couldn't verify the starting page for this action"),
+                Ok(None) => {}
+                _ => return run.end(gen,"steer","document_unclear","Give me one exact action"),
+            }
+        }
+        let player = match goal.as_ref().map(playback::Playback::parse).transpose() {
+            Ok(value) => value.flatten(),
+            Err(playback::Refusal::Medium) => return run.end(gen, "steer", "player_medium_unknown",
+                "I couldn't verify that type of media, so I left playback alone"),
+            Err(playback::Refusal::Unclear) => return run.end(gen, "steer", "playback_unclear",
+                "Ask for one playback change that matches the current player"),
+        };
         let scrolling = goal.as_ref().is_some_and(progress::latest_message);
-        let cursor_only = goal.as_ref().is_some_and(Goal::cursor_only);
-        let search_tail = goal.as_ref().and_then(progress::search_tail).map(str::to_owned);
-        let Some(Goal { text: goal_text, handles, field, then }) = goal else {
+        let replaces_selection = goal.as_ref().is_some_and(Goal::selection_only);
+        let cursor_only = replaces_selection || goal.as_ref().is_some_and(Goal::cursor_only);
+        // Only this generation's verified replacement can request a native
+        // submit. Neither a proposed click nor an existing field value can.
+        let submit_read = edited_search.is_some() && local_goal.is_some() && acted
+            && run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
+        let native_request = if let Some(rank) = submitted_video { Some(native_action::Kind::SearchVideo(rank)) }
+        else if let Some(rank) = result_position { Some(native_action::Kind::ResultLink(rank)) }
+        else if submit_read { Some(native_action::Kind::SearchSubmit) }
+        else if home_video.is_some() { Some(native_action::Kind::HomeQuery) }
+        else if scoped_search { Some(native_action::Kind::ResultQuery) } else {
+            goal.as_ref().filter(|_| !acted && local_goal.is_none())
+            .and_then(|goal| match player.map(|p| p.transition) {
+                Some(playback::Transition::PausePlaying) => Some(native_action::Kind::Pause),
+                Some(playback::Transition::ResumePaused) => Some(native_action::Kind::Resume),
+                None => native_action::Kind::for_goal(goal),
+            })
+            .filter(|kind| kind.playback().is_none()
+                || run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle))
+        };
+        let needs_player = player.is_some_and(|p| p.needs_state) && confirmation.is_none();
+        if needs_player && !matches!(native_request, Some(native_action::Kind::Pause | native_action::Kind::Resume)) {
+            return run.end(gen, "steer", "player_missing", "I couldn't check the state of the player in this window");
+        }
+        let search_site = search_request.as_ref().and_then(|request| request.site.as_deref());
+        let search_tail = search_request.as_ref().map(|request| request.tail.clone());
+        let resume = goal.as_ref().filter(|_| native_request == Some(native_action::Kind::Resume)).cloned();
+        let Some(Goal { text: goal_text, handles, field, then, field_state, guarded: None }) = goal else {
             return run.end(gen, "steer", "no_goal", "Try Type “your text” into Field Name");
         };
         // The request read whole (review of 36583478): once it mentions a Return, Enter, sending or submitting, the
@@ -1279,7 +1476,16 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             Request::Free | Request::Steps(_) => {}
         }
         // The only acts this request allows, in order, when its words were read whole.
-        let steps = match request { Request::Steps(s) => Some(s), _ => None };
+        let browser_target = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
+        let intent = admission::Intent::read(&goal_text,&handles,browser_target);
+        let steps = match request {
+            Request::Steps(s) => Some(s),
+            Request::Free if field.is_none() => match &intent {
+                admission::Intent::Ordered(step) => Some(vec![step.clone()]),
+                _ => None,
+            },
+            _ => None,
+        };
         if steps.as_deref().is_some_and(click_then_return) {
             return click_return(run, gen);
         }
@@ -1315,32 +1521,86 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
 
-        let (view, frame_before) = {
+        let (mut view, mut frame_before) = {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen {
                 return None;
             }
             let view = core.next_view;
             core.next_view += 1;
-            (view, (core.frame_generation, core.frame_revision))
+            (view, run.rpc.frame())
         };
         // Only a model that passed the click-by-pixel test at qualification is sent a screenshot.
-        let mut allow_image = vision;
-        let observed = run.rpc.observe(view, allow_image).await;
+        if replaces_selection && native_request != Some(native_action::Kind::Selection) {
+            return run.end(gen, "steer", "selection_missing", "I couldn't confirm one selection to replace");
+        }
+        if let Some(condition) = field_state {
+            if native_request != Some(native_action::Kind::Conditional(condition))
+                || field.is_none() || then.is_some() || submit_read || search_request.is_some() {
+                return run.end(gen, "steer", "field_unbound", "I couldn't check the field before editing");
+            }
+        }
+        let mut allow_image = vision && !replaces_selection && !submit_read && !needs_player
+            && field_state.is_none() && result_position.is_none() && !scoped_search;
+        let observe_started = std::time::Instant::now();
+        let mut observed = run.rpc.observe_for_action(view, allow_image, gen,
+            native_request.map(native_action::Kind::name), !submit_read && field_state.is_none() && result_position.is_none() && !scoped_search,
+            result_position).await;
+        let observed_at = std::time::Instant::now();
         run.alive(gen)?;
+        let timing = observed.as_mut().ok().and_then(|raw| take_visual_timing(raw, view, allow_image));
         let observed_code = match &observed {
             Ok(_) => "ok".to_string(),
             Err(e) => rpc_code(e),
         };
-        let observation = observed.ok().and_then(|v| parse_observation(v, view));
+        let (observation, mut draft) = match observed.ok().and_then(|v| native_action::Draft::read(v, view, native_request)) {
+            Some((o, draft)) => (Some(o), draft),
+            None => (None, None),
+        };
+        if draft.is_some() { allow_image = false; }
         run.deps.activity.log("observe", json!({"view":view,"rpc":observed_code,"parsed":observation.is_some(),
+            "observe_ms":observed_at.duration_since(observe_started).as_millis() as u64,
+            "visual_timing":timing.filter(|_| observation.is_some() && draft.is_none()),
             "elements":observation.as_ref().map(|o| o.elements.len()),
             "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
+        if scoped_search && draft.is_none() {
+            return run.end(gen,"steer","search_unavailable","I couldn't verify the search form on the requested page");
+        }
+        if result_position.is_some() && draft.is_none() {
+            return run.end(gen,"steer","results_unclear","I couldn't confirm the order of the results");
+        }
+        if field_state.is_some() && draft.is_none() {
+            return run.end(gen, "steer", "field_state_unknown", "I couldn't verify the focused field and its contents");
+        }
+        if replaces_selection && draft.is_none() {
+            return run.end(gen, "steer", "selection_missing", "Select text in a local document first");
+        }
+        if needs_player && draft.is_none() {
+            return run.end(gen, "steer", "player_missing", "I couldn't confirm the player was in the requested state");
+        }
+        if edited_search.is_some() && (!submit_read ||
+            !matches!(draft.as_ref().map(|d| d.kind), Some(native_action::Kind::SearchSubmit))) {
+            return run.end(gen, "steer", "search_changed", "I couldn't verify the edited search form");
+        }
         let Some(mut observation) = observation else {
             return run.end(gen, "warn", "observe_failed", "I lost sight of the window");
         };
         if let Some(reason) = observation.withheld {
             return run.end(gen, "warn", withheld_code(reason), withheld_sentence(reason));
+        }
+        let mut revealed_goal = None;
+        if let Some(initial) = draft.as_ref().filter(|d| d.kind == native_action::Kind::Reveal) {
+            // Dispatching the move clears the shared goal. Only this live
+            // generation may continue with the newly exposed control.
+            let goal = resume?;
+            let (fresh,proof,frame) = direct::expose(run,gen,rev,level,frame_before,&observation,initial).await?;
+            run.alive(gen)?;
+            revealed_goal = Some(goal);
+            frame_before = frame;
+            view = fresh.view;
+            observation = fresh;
+            draft = Some(proof);
+            run.emit(phase_event("thinking"));
         }
         if let Some(names) = &then_click {
             let screen: Vec<Vec<String>> = observation.elements.iter().map(|e| label_words(&e.label)).collect();
@@ -1375,17 +1635,38 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             };
         }
         let browser = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(super::navigation::browser_bundle);
-        let selection = if let Some(results) = &mut previous_results {
+        if let Some(site) = search_site {
+            let page = if browser { run.rpc.page().await.ok() } else { None };
+            run.alive(gen)?;
+            let bundle = run.core.lock().unwrap().target_bundle.clone();
+            let origin = page.as_ref().and_then(|page| SearchOrigin::read(page,site,bundle));
+            if !origin.is_some_and(|o| match run.search_origin.get() {
+                Some(bound) => *bound == o,
+                None => run.search_origin.set(o).is_ok(),
+            }) {
+                return run.end(gen,"steer","search_site_changed","I couldn't verify the requested site in this window");
+            }
+        }
+        if submitted_video.is_some() || previous_results.is_some() {
             let request = run.search_page.get()?;
             let page = run.rpc.page().await;
             run.alive(gen)?;
-            let revision = page.ok().filter(|p| p["loaded"] == true).as_ref().and_then(page_revision);
+            let revision = page.ok().filter(|p| p["loaded"] == true
+                && run.search_origin.get().is_none_or(|origin| p["host"] == origin.site)).as_ref().and_then(page_revision);
             if observation.app != request.app || run.core.lock().unwrap().target_bundle.as_ref() != Some(&request.bundle)
                 || !revision.zip(request.baseline.get()).is_some_and(|(r, before)| r > *before
                     && *request.results.get_or_init(|| r) == r)
             {
                 return run.end(gen, "steer", "search_page_changed", "I couldn't verify the new results page");
             }
+        }
+        let selection = if let Some(rank) = result_position {
+            let Some(checked) = draft.as_ref().filter(|d|
+                browser && d.kind.position() == Some(rank) && Some(d.kind) == native_request) else {
+                return run.end(gen,"steer","results_unclear","I couldn't confirm the requested result");
+            };
+            Some(progress::Selection::Ordinal { target:checked.field.clone() })
+        } else if let Some(results) = &mut previous_results {
             match results.observe(&observation) {
                 Ok(None) => {
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1395,8 +1676,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 Ok(Some(target)) => Some(progress::Selection::Ordinal { target }),
                 Err(()) => return run.end(gen, "steer", "results_unclear", "I couldn't confirm the order of the results"),
             }
-        } else if field.is_some() || then.is_some() { None } else {
-            match progress::Selection::resolve(&goal_text, &handles, &observation, browser) {
+        } else if scoped_search || field.is_some() || then.is_some() { None } else {
+            match progress::Selection::resolve(&goal_text, &handles, &observation, browser, player.map(|p| p.transition)) {
                 Ok(step) => step,
                 Err(why) => return run.end(gen, "steer", "selection_missing", why),
             }
@@ -1406,6 +1687,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let no_return = goal_text.ends_with(" without pressing Return");
         let (direct_target, goal_text) = if let Some(name) = &field {
             let found = named_fields(&observation.elements, name);
+            if field_state.is_some() && !matches!(found.as_slice(), [one]
+                if super::session::FieldState::names(name,&one.label)
+                    && draft.as_ref().is_some_and(|d|d.field == one.element_ref)) {
+                return run.end(gen, "steer","field_unbound","I couldn't confirm which field to edit");
+            }
             let element = match found.as_slice() {
                 [] => return run.end(gen, "steer", "field_not_found", &missing_field_sentence(&observation.elements, name)),
                 [one] => *one,
@@ -1463,6 +1749,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             submit
         } else {
             match search_tail.map(|tail| progress::Search::start(tail, &observation)) {
+                Some(Ok(None)) if search_site.is_some() || scoped_search =>
+                    return run.end(gen,"steer","search_missing","I couldn't identify the search field on this site"),
                 Some(Err(())) => return run.end(gen, "steer", "search_ambiguous", "I couldn't identify one search field and button"),
                 Some(Ok(step)) => step,
                 None => None,
@@ -1476,7 +1764,23 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             return run.end(gen, "steer", "query_unverifiable",
                 "Use up to 120 characters with no spaces at either end so I can check the search");
         }
-        let proposal = if let Some(progress::Search::Submit { button, .. }) = &search {
+        let mut proposal = if scoped_search && !submit_read {
+            let Some(progress::Search::Edit { field,.. }) = &search else {
+                return run.end(gen,"steer","search_missing","I couldn't verify the existing query");
+            };
+            if !browser || !draft.as_ref().is_some_and(|d| Some(d.kind) == native_request && &d.field == field) {
+                return run.end(gen,"steer","search_changed","The search field changed, so I stopped");
+            }
+            Proposal { view, verb:Verb::ReplaceField { target:field.clone(), value:"v1".into() }, note:None }
+        } else if result_position.is_some() {
+            // The Host's independently ordered visible links and native
+            // proof agree on exactly one ref. Never let the planner pick
+            // another row, send the search query, or try a pixel fallback.
+            Proposal { view, verb: Verb::Click { target:draft.as_ref()?.field.clone() }, note:None }
+        } else if field_state.is_some() {
+            // Neither the previous draft nor the typed literal goes to the planner.
+            Proposal { view, verb: Verb::ReplaceField { target:direct_target?.clone(), value:"v1".into() }, note:None }
+        } else if let Some(progress::Search::Submit { button, .. }) = &search {
             // The explicit query has been verified. The only permitted action is
             // a click on this fresh ref, subject to the same approval as any click.
             run.deps.activity.log("search_submit", json!({"step":step}));
@@ -1494,7 +1798,21 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             // no longer on screen. That answer is never used, so nothing stale can act. Bounded;
             // once the budget is spent and the window moves again, ask instead of acting on a
             // picture already known to be out of date.
-            let decided = {
+            let current = run.rpc.frame();
+            // A qualified native draft has no screenshot or OCR. A repaint
+            // alone cannot change its input, but it still needs a new bound
+            // view before any approval. A different window always cancels.
+            let invalidated = |now: (u64, u64)| now.0 != frame_before.0
+                || (draft.is_none() && now.1 != frame_before.1);
+            let decided = if invalidated(current) {
+                // An observation can itself straddle a repaint. Do not send that image.
+                run.deps.activity.log("frame_stale", json!({"step":step,"from":frame_before.1,
+                    "to":current.1,"kept":stale_frames,"dropped":true,"before_request":true}));
+                None
+            } else {
+                run.deps.activity.log("model_start", json!({"step":step,"view":view,"screenshot":allow_image,
+                    "since_observe_ms":observed_at.elapsed().as_millis() as u64,
+                    "frame_generation":frame_before.0,"frame_revision":frame_before.1}));
                 let watching = run.deps.decider.decide(
                     &config,
                     DecisionRequest {
@@ -1509,11 +1827,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let repainted = async {
                     loop {
                         tokio::time::sleep(Duration::from_millis(30)).await;
-                        let now = {
-                            let core = run.core.lock().unwrap();
-                            (core.frame_generation, core.frame_revision)
-                        };
-                        if now != frame_before {
+                        let now = run.rpc.frame();
+                        if invalidated(now) {
                             return now;
                         }
                     }
@@ -1522,6 +1837,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     answer = watching => Some(answer),
                     now = repainted => {
                         run.deps.activity.log("frame_stale", json!({"step":step,
+                            "view":view,"abandoned_after_ms":asked.elapsed().as_millis() as u64,
                             "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true}));
                         None
                     }
@@ -1532,13 +1848,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 // stale picture (review of 2f4756d9).
                 match answer {
                     Some(answer) => {
-                        let now = {
-                            let core = run.core.lock().unwrap();
-                            (core.frame_generation, core.frame_revision)
-                        };
-                        if now != frame_before {
+                        let now = run.rpc.frame();
+                        if invalidated(now) {
                             run.deps.activity.log("frame_stale", json!({"step":step,
                                 "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true,
+                                "view":view,"answer_after_ms":asked.elapsed().as_millis() as u64,
                                 "on_arrival":true}));
                             None
                         } else {
@@ -1550,7 +1864,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             };
             run.alive(gen)?;
             let Some(decided) = decided else {
-                if stale_frames < MAX_STALE_FRAMES {
+                if stale_frames < MAX_STALE_FRAMES && wait_for_repaint(run, gen, cancel.clone()).await? {
                     stale_frames += 1;
                     continue;
                 }
@@ -1559,6 +1873,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             };
             stale_frames = 0;
             run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
+                "view":view,"since_observe_ms":observed_at.elapsed().as_millis() as u64,
                 "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
             "outcome":outcome_code(&decided),"status":match &decided { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
             match decided {
@@ -1606,6 +1921,72 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "field_mismatch", "I couldn't confirm the requested field");
             }
         }
+        let mut refreshed = None;
+        if let Some(draft) = draft {
+            if draft.kind == native_action::Kind::SearchSubmit && (!submit_read || !browser
+                || !matches!(&search,Some(progress::Search::Submit { button,.. }) if *button == draft.field)) {
+                return run.end(gen,"steer","search_changed","I couldn't verify the search button");
+            }
+            let playback = draft.kind.playback();
+            if let Some(expected) = playback {
+                if !browser || !matches!(&selection,Some(progress::Selection::Playback{pause,..}) if *pause == expected) {
+                    return run.end(gen,"steer","player_changed","I couldn't verify the same player");
+                }
+            }
+            if !draft.allows(&proposal.verb) {
+                if playback.is_some() { return run.end(gen,"steer","player_changed","I couldn't confirm the playback control"); }
+                return run.end(gen, "steer", "field_mismatch", "I couldn't confirm a single edit in the focused field");
+            }
+            // A document Return needs an uninterrupted read. If a paint
+            // is pending, coalesce it before that one read. Only the fresh
+            // proof and the helper's final checks can authorize the key.
+            let started = Instant::now();
+            let prior = run.rpc.frame();
+            let mut changed = cancel.clone();
+            while let Some(delay) = draft.kind.next_poll(frame_before,prior,run.rpc.frame(),started.elapsed()) {
+                run.alive(gen)?;
+                if *changed.borrow() { return None; }
+                tokio::select! {
+                    _ = changed.changed() => return None,
+                    _ = tokio::time::sleep(delay) => (),
+                }
+            }
+            let slot = run.rpc.act_slot().await;
+            let (fresh,baseline,pending) = {
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen || core.intent_revision != rev || *cancel.borrow() { return None; }
+                let next = core.next_view;
+                core.next_view += 1;
+                let (baseline,pending) = run.rpc.refresh_start(slot,frame_before.0,next,gen,draft.kind.name(),view,draft.kind.position());
+                (next,baseline,pending)
+            };
+            let queued = Instant::now();
+            let response = match pending {
+                Ok(rx) => DriverRpc::wait(rx).await,
+                Err(_) => Err(RpcError::Closed),
+            };
+            run.alive(gen)?;
+            let current = run.rpc.frame();
+            let result = draft.validate_refresh(frame_before.0,baseline,current,response,fresh,&observation);
+            run.deps.activity.log("native_refresh", json!({"view":fresh,"matched":result.is_ok(),
+                "repainted":frame_before.1 != baseline.1,"detail":result.err().unwrap_or("ok"),
+                "ms":queued.duration_since(started).as_millis() as u64}));
+            if result.is_err() {
+                if draft.kind.position().is_some() {
+                    return run.end(gen,"steer","results_changed","The list of results changed, so I stopped");
+                }
+                if playback.is_some() { return run.end(gen,"steer","player_changed","The player changed, so I stopped"); }
+                return run.end(gen, "steer", "field_changed", "I couldn't verify the same field and selection, so I stopped");
+            }
+            // No approval or effect has been issued for the draft. Everything
+            // downstream uses the newly minted view and exact action.
+            let literal = if draft.kind == native_action::Kind::SearchSubmit { None } else { handles.get("v1") };
+            refreshed = native_action::Refreshed::bind(draft, fresh, literal);
+            proposal.view = fresh;
+            observation.view = fresh;
+            view = fresh;
+            frame_before = baseline;
+        }
         // A request read whole allows exactly its steps, in order, each once, and nothing else; whether a step went
         // in is the helper's proof on its receipt (see `step_gate`).
         if let Some(steps) = &steps {
@@ -1650,6 +2031,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                             return None;
                         }
                         core.goal = None;
+                        drop(run.rpc.fence_start(false, gen, core.intent_revision, None));
                     }
                     // `ready` first, or the app's `ready` would wipe the draggable word on arrival.
                     run.emit(phase_event("ready"));
@@ -1681,6 +2063,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             Verb::Finish { .. } if run.core.lock().unwrap().unproven => {
                 return run.end(gen, "warn", "finish_unconfirmed", "I stopped there, but I couldn't confirm every step went in")
+            }
+            Verb::Finish { .. } if intent.action(run.core.lock().unwrap().steps_done).is_some() => {
+                return run.end(gen, "steer", "action_skipped", "I didn't complete every requested action")
             }
             Verb::Finish { .. } => return run.end(gen, "status", "finish", "All done"),
             Verb::Stop { reason } => {
@@ -1718,7 +2103,15 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 let Some(literal) = literal else {
                     return run.end(gen, "steer", "bad_literal", "Put one line of text in double quotes and try again");
                 };
-                let ask = label(&observation, target).map_or("Type into this field?".into(), |l| format!("Type into “{l}”?"));
+                let ask = match (field_state,label(&observation,target)) {
+                    (Some(super::session::FieldState::Empty),Some(l)) => format!("Type into the empty “{l}” field?"),
+                    (Some(super::session::FieldState::Draft),Some(l)) => format!("Replace the draft in “{l}”?"),
+                    (Some(super::session::FieldState::SearchVisible),Some(l)) =>
+                        format!("Type into the empty “{l}” field and leave search unchanged?"),
+                    (Some(_),None) => return run.end(gen,"steer","field_unbound","I couldn't verify the field name"),
+                    (None,Some(l)) => format!("Type into “{l}”?"),
+                    (None,None) => "Type into this field?".into(),
+                };
                 ("Typing into the field".into(), ask, Some(literal.clone()))
             }
             Verb::TypeText { value, .. } => {
@@ -1739,6 +2132,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             Verb::PressKey { keys } => {
                 if let Some(combo) = submits(keys) {
+                    // A previous field edit can arm a destination. It cannot
+                    // authorize a Return the person never requested.
+                    if steps.is_none() {
+                        return run.end(gen,"steer","submit_not_requested","I didn't press Return because you didn't ask me to");
+                    }
                     let armed = run.core.lock().unwrap().submit != Submit::None;
                     // After a named edit in this goal, the model never sends Return or Enter itself: it goes through
                     // the Host's one-use `submit` into that box, and once tried never again, Continue included
@@ -1784,27 +2182,60 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "not_a_text_box", "That isn't somewhere I can type, so I didn't type anything");
             }
         }
-        // This step is a scroll (not `scrolling`, which says the request is a scroll to the latest message).
         let scroll_act = matches!(&proposal.verb, Verb::Scroll { .. } | Verb::ScrollAt { .. });
         if scroll_act && run.core.lock().unwrap().blind_scroll {
             run.deps.activity.log("notice", json!({"code":"scroll_no_progress"}));
             return run.end(gen, "steer", "scroll_no_progress", "I couldn't confirm the last scroll moved anything, so I stopped");
         }
+        use admission::Authority;
+        let source = if let Some(steps) = &steps {
+            Authority::Ordered(steps.get(run.core.lock().unwrap().steps_done)?)
+        } else if let Some(field) = direct_target {
+            Authority::Field(field)
+        } else if let Some(step) = &selection {
+            Authority::Selection(step)
+        } else if let Some(step) = &search {
+            Authority::Search(step)
+        } else if scrolling { Authority::Latest }
+        else if cursor_only { Authority::Cursor }
+        else {
+            let action = {
+                let core = run.core.lock().unwrap();
+                if core.step_tried { None } else { intent.action(core.steps_done) }
+            };
+            let Some(action) = action else {
+                return run.end(gen,"steer","action_unbound","I couldn't match that action to your request, so I stopped");
+            };
+            Authority::General(action)
+        };
+        let ordinary = matches!(source,Authority::General(_));
+        let Some(bound) = admission::Bound::check(&proposal,&observation,source) else {
+            return run.end(gen,"steer","action_unbound","I couldn't match that action to your request, so I stopped");
+        };
         if let Some(progress::Search::Submit { tail, .. }) = &search {
             if !tail.is_empty() {
                 let bundle = run.core.lock().unwrap().target_bundle.clone();
-                let Some((bundle, results)) = bundle.filter(|_| browser).zip(progress::Results::new(&observation, tail)) else {
+                let Some(bundle) = bundle.filter(|_| browser) else {
                     return run.end(gen, "steer", "results_unavailable", "I couldn't verify the browser search");
                 };
+                // A home-page transaction continues only with a one-shot
+                // native proof of that submission's exact results.
+                if home_video.is_none() {
+                    let Some(results) = progress::Results::new(&observation, tail) else {
+                        return run.end(gen, "steer", "results_unavailable", "I couldn't verify the requested position");
+                    };
+                    previous_results = Some(results);
+                }
                 run.search_page.set(SearchPage { app: observation.app.clone(), bundle, submit_view: view,
-                    baseline: Default::default(), results: Default::default() }).ok()?;
-                previous_results = Some(results);
+                    video:home_video, baseline:Default::default(), results:Default::default() }).ok()?;
             }
         }
         if selection.is_some() || matches!(search, Some(progress::Search::Edit { .. })) {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation != gen { return None; }
-            local_goal = core.goal.take();
+            // A verified reveal already took the shared goal. Retain its
+            // local copy only for the final opposing-control observation.
+            local_goal = core.goal.take().or(revealed_goal);
             if matches!(selection, Some(progress::Selection::Back)) {
                 let armed = core.target_bundle.as_ref().is_some_and(|bundle| {
                     super::navigation::browser_bundle(bundle)
@@ -1816,7 +2247,9 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 }
             }
         }
-        if !run.core.lock().unwrap().budget_left_for((run.deps.caps)().autopilot) {
+        let video_submit = run.search_page.get().filter(|p| p.video.is_some()).map(|p| p.submit_view);
+        let required = refreshed.as_ref().map_or(1,|proof| proof.remaining(video_submit));
+        if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot,required) {
             run.alive(gen)?;
             run.deps.activity.log("goal_end", json!({"kind":"status","code":"budget_limit"}));
             run.emit(shelf_event("status", "That's my limit for this session"));
@@ -1846,10 +2279,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             if core.planning_generation != gen {
                 return None;
             }
-            core.pending_step = step_act;
+            core.pending_step = step_act || ordinary;
             core.pending_scroll = scroll_act;
         }
-        let receipt = confirm_and_act(run, gen, view, &proposal, &sentence, &ask, value.as_deref(), None, arm).await;
+        let receipt = confirm_and_act(run, gen, view, Dispatch::Model(bound), &sentence, &ask, value.as_deref(), None, arm, frame_before, refreshed).await;
         {
             let mut core = run.core.lock().unwrap();
             if core.planning_generation == gen {
@@ -1869,6 +2302,21 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
             core.settle_sent(scroll_act, confirmed,
                 receipt.effects >= 1 || matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::Uncertain));
+            if ordinary && confirmed && receipt.effects == 1 {
+                core.steps_done += 1;
+                core.step_tried = false;
+                // Keep the read-only follow-up for a clicked control
+                // (including its adjustable handle), never for typed text.
+                if matches!(proposal.verb,Verb::TypeText{..} | Verb::TypeTextAt{..})
+                    && intent.action(core.steps_done).is_none() {
+                    let unproven = core.unproven;
+                    drop(core);
+                    if unproven {
+                        return run.end(gen,"warn","finish_unconfirmed","I stopped there, but I couldn't confirm every step went in");
+                    }
+                    return run.end(gen,"status","done","All done");
+                }
+            }
         }
         // A step of a request read whole counts only on the helper's verified receipt with an effect: nothing else
         // (not checked, no visible change, uncertain) is success or lets the next step go, and nothing is retried.
@@ -1900,7 +2348,13 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         match receipt.status {
             // The helper re-checked the pixels at the spot right before pressing and they had
             // changed (a page loaded, a list moved): nothing was done. Look again and re-plan.
-            ReceiptStatus::Stale if at_act && receipt.detail == "content_changed" && replans < 2 => {
+            ReceiptStatus::Stale if ordinary && at_act && receipt.effects==0 && receipt.detail == "content_changed" && replans < 2 => {
+                // Only the synchronous, definitive no-input pixel receipt
+                // permits a fresh look. A late reply never rearms a step.
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen { return None; }
+                core.step_tried = false;
+                drop(core);
                 replans += 1;
                 run.deps.activity.log("notice", json!({"code":"content_changed","replan":replans}));
                 last_receipt = Some(receipt);
@@ -1945,6 +2399,12 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                         return run.end(gen, "status", "typed", "Typed without submitting");
                     }
                     if matches!(step, progress::Selection::Ordinal { .. }) {
+                        if result_position.is_some() {
+                            if receipt.detail == "playback_advanced" {
+                                return run.end(gen, "status", "playback_advanced", "The requested video is playing");
+                            }
+                            return run.end(gen, "warn", "playback_unverified", "I couldn't confirm the video started");
+                        }
                         if previous_results.is_some() {
                             return run.end(gen, "status", "result_clicked", "Clicked the result");
                         }
@@ -1956,6 +2416,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     confirmation = Some(progress::Confirmation { selection: step, before: observation });
                 }
             }
+            ReceiptStatus::NotChecked if browser && receipt.effects == 1 && receipt.detail == "title_matched"
+                && matches!(proposal.verb,Verb::Click { .. })
+                && matches!(selection,Some(progress::Selection::Play { .. } | progress::Selection::Ordinal { .. })) =>
+                return run.end(gen,"status","title_matched","A page with the matching title is open. Playback is unverified."),
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if selection.is_some() =>
                 return run.end(gen, "warn", "selection_unverified", "I couldn't verify that action, so I stopped"),
             ReceiptStatus::Verified if search.is_some() && receipt.effects == 1 => {
@@ -1966,18 +2430,22 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     progress::Search::Submit { tail, .. } => {
                         edited_search = None;
                         local_goal = Some(Goal { text: format!("Search was submitted. {tail}. Use only the new result ref."),
-                            handles: Default::default(), field: None, then: None });
+                            handles: Default::default(), field: None, then: None, field_state: None, guarded: None });
                     }
                 }
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if search.is_some() =>
                 return run.end(gen, "warn", "search_unverified", "I couldn't verify the search step, so I stopped"),
             ReceiptStatus::Verified if cursor_only && receipt.effects == 1 => {
-                let message = if no_return { "You said not to press Return, so I didn't" } else { "Typed at the cursor" };
+                let message = if replaces_selection { "Replaced the selection" }
+                    else if no_return { "You said not to press Return, so I didn't" } else { "Typed at the cursor" };
                 return run.end(gen, "status", "typed", message);
             }
             ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange if cursor_only =>
                 return run.end(gen, "warn", "edit_unverified", "I couldn't verify the edit — check the text"),
+            ReceiptStatus::Verified | ReceiptStatus::NotChecked | ReceiptStatus::NoVisibleChange
+                if ordinary && matches!(proposal.verb,Verb::TypeText{..} | Verb::TypeTextAt{..}) =>
+                    return run.end(gen,"warn","finish_unconfirmed","I stopped there, but I couldn't confirm every step went in"),
             ReceiptStatus::Verified | ReceiptStatus::NotChecked => {}
             // A scroll after this one is stopped before it goes (`blind_scroll`).
             ReceiptStatus::NoVisibleChange => {
@@ -2037,7 +2505,8 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
         core.next_view += 1;
         (view, field)
     };
-    let observed = run.rpc.observe(view, false).await;
+    let frame_before = run.rpc.frame();
+    let observed = run.rpc.observe(view, false, gen).await;
     run.alive(gen)?;
     let Some(observation) = observed.ok().and_then(|v| parse_observation(v, view)) else {
         return run.end(gen, "warn", "observe_failed", "Typed, but I lost sight of the window, so I didn't press Return");
@@ -2066,7 +2535,7 @@ async fn submit(run: &Run, gen: u64, keys: &str) -> Option<()> {
     run.deps.activity.log("submit", json!({}));
     let proposal = Proposal { view, verb: Verb::PressKey { keys: keys.into() }, note: None };
     let doing = format!("Pressing {key}");
-    let receipt = confirm_and_act(run, gen, view, &proposal, &doing, &ask, None, Some(&target), false).await?;
+    let receipt = confirm_and_act(run, gen, view, Dispatch::Submit(&proposal), &doing, &ask, None, Some(&target), false, frame_before, None).await?;
     match receipt.status {
         // Said only when the Return was seen to go in (review of 26332ff5: a verified receipt with no effect).
         ReceiptStatus::Verified if receipt.effects >= 1 =>
@@ -2196,27 +2665,16 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
     })
 }
 
-async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: Result<super::navigation::Navigation, ()>) -> Option<()> {
-    let Ok(nav) = request else {
+async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: Result<super::session::PagePlan, ()>) -> Option<()> {
+    let Ok(super::session::PagePlan { nav, rest:rest_goal }) = request else {
         return run.end(gen, "steer", "bad_navigation", "Use one website name or HTTPS address and one browser");
     };
     let Some(domain) = nav.url.domain() else {
         return run.end(gen, "warn", "bad_navigation", "I couldn't verify the website address");
     };
-    // "go to youtube and search for jazz": the rest becomes the goal once the page is open.
-    // Check it before anything is opened, so a request we can't carry out never starts.
-    let rest_goal = match nav.rest.as_deref() {
-        None => None,
-        Some(text) => {
-            if !(run.deps.caps)().decide {
-                return run.end(gen, "warn", "decisions_off", "Model decisions are switched off");
-            }
-            match Goal::parse(text) {
-                Some(goal) => Some(goal),
-                None => return run.end(gen, "steer", "no_goal", &format!("I can open {domain}, but I couldn't tell what to do there")),
-            }
-        }
-    };
+    if rest_goal.is_some() && !(run.deps.caps)().decide {
+        return run.end(gen, "warn", "decisions_off", "Model decisions are switched off");
+    }
     let ask = format!("Open {domain} in {}?", nav.browser);
     let fields = json!({"browser":nav.browser, "url":nav.url.as_str()});
     match handoff(run, gen, fields, &ask, "navigate").await? {
@@ -2287,9 +2745,13 @@ const PAGE_WAIT: Duration = if cfg!(test) { Duration::from_millis(800) } else { 
 /// somewhere else (twitter.com to x.com) stops the goal. A browser that doesn't report loading is taken at
 /// its address.
 fn page_shows(page: &Value, domain: &str) -> bool {
-    let Some(host) = page["host"].as_str().map(str::to_ascii_lowercase) else { return false };
+    page["host"].as_str().is_some_and(|host| same_site(host,domain))
+        && page["loaded"].as_bool() != Some(false)
+}
+
+fn same_site(host: &str, domain: &str) -> bool {
     let site = |name: &str| name.strip_prefix("www.").filter(|rest| rest.contains('.')).unwrap_or(name).to_string();
-    site(&host) == site(&domain.to_ascii_lowercase()) && page["loaded"].as_bool() != Some(false)
+    site(&host.to_ascii_lowercase()) == site(&domain.to_ascii_lowercase())
 }
 
 fn page_revision(page: &Value) -> Option<u32> {
@@ -2312,7 +2774,7 @@ async fn finish_back(run: &Run, gen: u64, request: &BackRequest, baseline: u32) 
         core.next_view += 1;
         view
     };
-    let fresh = run.rpc.observe(view, false).await;
+    let fresh = run.rpc.observe(view, false, gen).await;
     run.alive(gen)?;
     if !fresh.ok().and_then(|v| parse_observation(v, view))
         .is_some_and(|o| o.app == request.app && o.withheld.is_none()) {
@@ -2362,7 +2824,7 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
         Err(RpcError::Refused(c)) if c == "app_ambiguous" => {
             return run.end(gen, "warn", "launch_ambiguous", "More than one app has that name. Say its full name");
         }
-        Err(RpcError::Refused(c)) if c == "app_not_found" => {
+        Err(RpcError::Refused(c)) if c == "app_not_found" && plan.expected_bundle.is_none() => {
             // Not an installed app: the whole request is an ordinary goal in the current app.
             run.core.lock().unwrap().goal = plan.full;
             return drive(run, gen, cancel).await;
@@ -2370,6 +2832,12 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
         // Any other refusal stops: a request meant for another app never runs in this one.
         Err(_) => return run.end(gen, "warn", "launch_unverified", "I couldn't look up that app"),
     };
+    if plan.expected_bundle.is_some_and(|expected| !bundle.eq_ignore_ascii_case(expected)) {
+        return run.end(gen, "steer", "launch_target_mismatch", "I couldn't verify the requested application");
+    }
+    if plan.destination_only {
+        return run.end(gen, "steer", "destination_unclear", "That name also matches an app. Choose the draft destination first");
+    }
     let already = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&bundle))
         && *run.target.borrow() == Some(true);
     if !already {
@@ -2381,7 +2849,7 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
             Handoff::Refused => return run.end(gen, "warn", "launch_refused", &format!("I couldn't open {name}")),
             Handoff::Unverified => return run.end(gen, "warn", "launch_unverified", &format!("I couldn't verify that {name} opened")),
         }
-        if !plan.has_rest {
+        if plan.rest.is_none() {
             return run.end(gen, "status", "launch_sent", &format!("Opened {name}"));
         }
         // Bind the window now in front and check it really is the app just opened.
@@ -2394,12 +2862,10 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
         if !bound || !same {
             return run.end(gen, "warn", "launch_target_mismatch", &format!("Opened {name}, but I couldn't work in its window"));
         }
-    } else if !plan.has_rest {
+    } else if plan.rest.is_none() {
         return run.end(gen, "status", "launch_already", &format!("You're already in {name}"));
     }
-    let Some(rest) = plan.rest else {
-        return run.end(gen, "steer", "no_goal", &format!("{name} is open. Try Type “your text” into Field Name"));
-    };
+    let rest = plan.rest?;
     {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None; }
@@ -2413,87 +2879,84 @@ async fn confirm_action(
     run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool,
 ) -> Option<(String, bool)> {
     let action_id = random_hex(16)?;
-    // Autopilot (owner-enabled): no cue and no ⌘↵ wait; the rest of admission is unchanged.
     let autopilot = (run.deps.caps)().autopilot;
-    if autopilot {
+    if !autopilot || navigation.is_some() {
+        let slot = run.rpc.act_slot().await;
+        let (answer, mut approval) = oneshot::channel();
+        let (queued, deadline) = {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen || core.cue.is_some() || core.cue_off.is_some()
+                || navigation.as_ref().is_some_and(|(_, rev)| *rev != core.intent_revision) {
+                return None;
+            }
+            if !core.budget_left_for(autopilot) {
+                drop(core);
+                run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+                return None;
+            }
+            // No await separates the final check, enqueue and installation.
+            let deadline = Instant::now() + core.cue_window;
+            let queued = run.rpc.cue_start(slot, &action_id, gen, navigation, autopilot);
+            if !autopilot && queued.is_ok() {
+                core.cue = Some(Cue {
+                    action_id: action_id.clone(),
+                    published: false,
+                    deadline: deadline.into_std(),
+                    answer: Some(answer),
+                });
+                core.cue_off = Some(action_id.clone());
+            }
+            (queued, deadline)
+        };
+        let on = match queued {
+            Ok(reply) if autopilot => DriverRpc::wait(reply).await,
+            Ok(reply) => tokio::select! {
+                biased;
+                _ = &mut approval => Err(RpcError::Closed),
+                result = timeout_at(deadline, DriverRpc::wait(reply)) => result.unwrap_or(Err(RpcError::Timeout)),
+            },
+            Err(_) => Err(RpcError::Closed),
+        };
         run.alive(gen)?;
-        if let Some((fields, rev)) = &navigation {
-            let reply = run.rpc.navigation_cue(&action_id, gen, *rev, fields.clone(), true).await;
-            run.alive(gen)?;
-            if !matches!(reply, Ok(v) if v["prepared"] == true && v["pending"] == false) {
+        if autopilot {
+            if !matches!(on, Ok(v) if v["prepared"] == true && v["pending"] == false) {
                 run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare the browser request");
                 return None;
             }
-        }
-        run.deps.activity.log("approval", json!({"outcome":"autopilot"}));
-    } else {
-        let (answer, approval) = oneshot::channel();
-        let window = run.core.lock().unwrap().cue_window;
-        let deadline = Instant::now() + window;
-        {
-            let mut core = run.core.lock().unwrap();
-            if core.planning_generation != gen || core.cue.is_some() {
-                return None;
-            }
-            core.cue = Some(Cue {
-                action_id: action_id.clone(),
-                deadline: deadline.into_std(),
-                answer: Some(answer),
-            });
-            core.cue_off = Some(action_id.clone());
-        }
-        let on = match navigation {
-            Some((fields, rev)) => run.rpc.navigation_cue(&action_id, gen, rev, fields, false).await,
-            None => run.rpc.cue(&action_id, true).await,
-        };
-        if on.is_err() {
-            // The helper may have armed its tap even though the reply failed: switch it off.
-            {
+        } else {
+            let shown = {
                 let mut core = run.core.lock().unwrap();
-                if core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
+                if core.planning_generation != gen { return None; }
+                let shown = if let Some(cue) = core.cue.as_mut().filter(|c| c.action_id == action_id) {
+                    // A takeover already read by the RPC task owns the next
+                    // transition. Preserve the goal for the session loop.
+                    cue.published = run.rpc.publish_cue(&action_id, || {
+                        matches!(&on, Ok(v) if v["pending"] == true)
+                            && std::time::Instant::now() < cue.deadline
+                            && run.out.send(confirm_event(&action_id, ask)).is_ok()
+                    })?;
+                    cue.published
+                } else { false };
+                if !shown && core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
                     core.cue = None;
                 }
-            }
-            ensure_cue_clear(&run.rpc, &run.core).await;
-        }
-        run.alive(gen)?;
-        run.deps.activity.log("cue", json!({"shown":on.is_ok(),"rpc":match &on { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) }}));
-        if on.is_err() {
-            run.end(gen, "warn", "cue_failed", "I couldn't ask for your OK");
-            return None;
-        }
-        run.emit(confirm_event(&action_id, ask));
-
-        let waited = timeout_at(deadline, approval).await;
-        run.deps.activity.log("approval", json!({"outcome":match &waited {
-            Ok(Ok(true)) => "approved", Ok(Ok(false)) => "declined", Ok(Err(_)) => "invalidated", Err(_) => "timeout" }}));
-        match waited {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                run.end(gen, "status", "declined", if typed { "Typed, but I didn't press Return" } else { "Okay, I won't do that" });
+                shown
+            };
+            run.deps.activity.log("cue", json!({"shown":shown,"rpc":match &on {
+                Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) }}));
+            if !shown {
+                // Close immediately even when the ordinary RPC slot is
+                // still awaiting a late or missing helper reply.
+                run.end(gen, "warn", "cue_failed", "I couldn't ask for your OK");
+                let (rpc, core) = (run.rpc.clone(), run.core.clone());
+                tokio::spawn(async move { ensure_cue_clear(&rpc, &core).await });
                 return None;
             }
-            Ok(Err(_)) => return None, // invalidated; whoever took the cue reported it
-            Err(_) => {
-                let expired = {
-                    let mut core = run.core.lock().unwrap();
-                    let ours = core.planning_generation == gen && core.cue.as_ref().is_some_and(|c| c.action_id == action_id);
-                    if ours {
-                        core.cue = None;
-                    }
-                    ours
-                };
-                if expired {
-                    // The helper's ⌘↵/Esc tap must not outlive the cue the person was shown.
-                    ensure_cue_clear(&run.rpc, &run.core).await;
-                    run.emit(super::protocol::confirm_cleared(&action_id, "expired"));
-                    // Only the Return expired: the edit before it was made and verified (review of 69b7809d).
-                    let note = if typed { "Typed, but I didn't press Return" } else { "Nothing was changed — ask again whenever you're ready" };
-                    run.end(gen, "status", "approval_expired", note);
-                }
-                return None;
-            }
+            await_published_cue(run, gen, &action_id, typed, deadline, approval).await?;
         }
+    }
+    if autopilot {
+        run.deps.activity.log("approval", json!({"outcome":"autopilot"}));
     }
     run.alive(gen)?;
     // A capability pulled while the cue was pending voids the approval.
@@ -2513,68 +2976,194 @@ async fn confirm_action(
     Some((action_id, autopilot))
 }
 
+async fn await_published_cue(run: &Run, gen: u64, action_id: &str, typed: bool,
+    deadline: Instant, approval: oneshot::Receiver<bool>) -> Option<()> {
+    let waited = timeout_at(deadline, approval).await;
+    run.deps.activity.log("approval", json!({"outcome":match &waited {
+        Ok(Ok(true)) => "approved", Ok(Ok(false)) => "declined", Ok(Err(_)) => "invalidated", Err(_) => "timeout" }}));
+    match waited {
+        Ok(Ok(true)) => Some(()),
+        Ok(Ok(false)) => run.end(gen, "status", "declined",
+            if typed { "Typed, but I didn't press Return" } else { "Okay, I won't do that" }),
+        Ok(Err(_)) => None, // invalidated; whoever took the cue reported it
+        Err(_) => {
+            {
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen || !core.cue.as_ref().is_some_and(|c| c.action_id == action_id) {
+                    return None;
+                }
+                core.cue = None;
+                run.emit(super::protocol::confirm_cleared(action_id, "expired"));
+            }
+            // Only the Return expired: the edit before it was made and verified.
+            let note = if typed { "Typed, but I didn't press Return" } else { "Nothing was changed — ask again whenever you're ready" };
+            run.end(gen, "status", "approval_expired", note);
+            ensure_cue_clear(&run.rpc, &run.core).await;
+            None
+        }
+    }
+}
+
+enum Dispatch<'a> {
+    Model(admission::Bound<'a>),
+    Submit(&'a Proposal),
+    Direct(&'a direct::Ready),
+}
+
+/// The approval shelf may cover the approved control. A UI echo names
+/// only the current geometry. Require the helper to report it installed
+/// with the same generation still closed before opening the action fence.
+async fn displayed_panel(run: &Run, gen: u64, rev: u64, response: oneshot::Receiver<u64>) -> Option<u64> {
+    let layout = response.await.ok()?;
+    let queued = {
+        let core = run.core.lock().unwrap();
+        if core.planning_generation != gen || core.intent_revision != rev || !core.acting
+            || core.rects.is_empty() || !core.panel.current(layout) { return None; }
+        run.rpc.fence_rects(&core.rects)
+    };
+    let reply = DriverRpc::wait(queued).await.ok()?;
+    (reply["open"] == false && reply["planning_generation"] == gen).then_some(layout)
+}
+
 /// Cue → wait for the helper's key capture → fence open → act → receipt.
 /// `None` ends the goal (declined, expired, interrupted or already reported).
 async fn confirm_and_act(
     run: &Run,
     gen: u64,
     view: u64,
-    proposal: &Proposal,
+    dispatch: Dispatch<'_>,
     doing: &str,
     ask: &str,
     value: Option<&str>,
     submit_into: Option<&str>,
     arm: bool,
+    frame_before: (u64, u64),
+    refreshed: Option<native_action::Refreshed>,
 ) -> Option<Receipt> {
-    let wire = act_json(proposal)?;
+    let local = match &dispatch { Dispatch::Direct(request) => Some(request.kind), _ => None };
+    let (wire, verb) = match dispatch {
+        Dispatch::Model(bound) if submit_into.is_none() => {
+            let (wire,verb) = bound.wire()?;
+            (wire,Some(verb))
+        }
+        Dispatch::Submit(p) if submit_into.is_some() && value.is_none() && !arm && refreshed.is_none() =>
+            (act_json(p)?,Some(&p.verb)),
+        Dispatch::Submit(_) | Dispatch::Model(_) => return None,
+        Dispatch::Direct(d) if value.is_none() && !arm && submit_into.is_none() && refreshed.is_none()
+            && run.search_origin.get().is_none() && run.search_page.get().is_none() && run.back.get().is_none() =>
+                (d.proposal(view)?,None),
+        Dispatch::Direct(_) => return None,
+    };
     // Only the Host's own Return names a field (`into`, outside the model's proposal grammar): the helper sends it
     // only while that field holds focus.
-    if submit_into.is_some() && !matches!(&proposal.verb, Verb::PressKey { keys } if is_return(keys)) {
+    if submit_into.is_some() && !matches!(verb, Some(Verb::PressKey { keys }) if is_return(keys)) {
         return None;
     }
-    if arm && !matches!(&proposal.verb, Verb::ReplaceField { .. } | Verb::TypeText { target: None, .. } | Verb::Click { .. })
-        && !matches!(&proposal.verb, Verb::PressKey { keys } if submits(keys).is_none())
+    if arm && !matches!(verb, Some(Verb::ReplaceField { .. } | Verb::TypeText { target: None, .. } | Verb::Click { .. }))
+        && !matches!(verb, Some(Verb::PressKey { keys }) if submits(keys).is_none())
     {
         return None;
     }
     let (action_id, autopilot) = confirm_action(run, gen, ask, None, submit_into.is_some()).await?;
-    let (rev, session) = {
+    let (rev, session, panel) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen {
             return None;
         }
         // A timeout or takeover after dispatch must not make a single edit
         // replayable via Continue, even if we never get its receipt.
-        if core.goal.as_ref().is_some_and(|goal| goal.field.is_some() || goal.cursor_only()) {
+        if verb.is_none() || core.goal.as_ref().is_some_and(|goal| goal.field.is_some() || goal.cursor_only() || goal.selection_only()) {
             core.goal = None;
         }
         core.acting = true;
-        (core.intent_revision, core.session.clone())
+        let rev = core.intent_revision;
+        let panel = (!autopilot && local.is_some()).then(|| core.panel.begin(&action_id, gen, rev));
+        (rev, core.session.clone(), panel)
     };
+    let panel_deadline = Instant::now() + Duration::from_secs(1);
     run.emit(phase_event("acting"));
-    run.emit(shelf_event("status", doing));
+    // Only the direct operation descriptors are fixed, local progress.
+    // Model-driven actions may name the target and keep their full shelf.
+    // Older shells ignore the optional event and retain the acting phase.
+    run.emit(if local.is_some() {
+        let mut progress = super::protocol::event("progress", json!({"message":super::protocol::shelf_message("status", doing)}));
+        if panel.is_some() { progress["panel_id"] = json!(action_id); }
+        progress
+    } else {
+        shelf_event("status", doing)
+    });
 
-    let opened = if autopilot { run.rpc.fence_autopilot(gen, rev).await } else { run.rpc.fence(true, gen, rev).await };
+    let layout = if let Some(panel) = panel {
+        let layout = timeout_at(panel_deadline, displayed_panel(run, gen, rev, panel)).await.ok().flatten();
+        run.alive(gen)?;
+        if layout.is_none() || Instant::now() >= panel_deadline {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen || core.intent_revision != rev { return None; }
+            core.panel.cancel();
+            core.acting = false;
+            drop(run.rpc.fence_start(false, gen, rev, None));
+            drop(core);
+            run.end(gen, "warn", "panel_unverified", "I couldn't verify the window after approval, so I stopped");
+            return None;
+        }
+        layout
+    } else { None };
+    let opened = if let Some(layout) = layout {
+        let queued = {
+            let core = run.core.lock().unwrap();
+            if core.planning_generation != gen || core.intent_revision != rev { return None; }
+            (core.acting && core.panel.current(layout) && Instant::now() < panel_deadline)
+                .then(|| run.rpc.fence_start(true, gen, rev, None))
+        };
+        match queued {
+            Some(q) => timeout_at(panel_deadline, DriverRpc::wait(q)).await.unwrap_or(Err(RpcError::Timeout)),
+            None => Err(RpcError::Closed),
+        }
+    } else if autopilot { run.rpc.fence_autopilot(gen, rev).await } else { run.rpc.fence(true, gen, rev).await };
     if run.alive(gen).is_none() {
         return None;
     }
     // The helper must say its fence is open for this very generation: an Ok reply that left it closed, or one for
     // another generation, sends nothing (primitive review of c83f2a78).
-    if !matches!(&opened, Ok(v) if v["open"] == true && v["planning_generation"] == gen) {
-        let _ = run.rpc.fence(false, gen, rev).await;
+    if !matches!(&opened, Ok(v) if v["open"] == true && v["planning_generation"] == gen)
+        || (layout.is_some() && Instant::now() >= panel_deadline) {
+        if layout.is_some() {
+            let core = run.core.lock().unwrap();
+            if core.planning_generation != gen || core.intent_revision != rev { return None; }
+            drop(run.rpc.fence_start(false, gen, rev, None));
+        } else { let _ = run.rpc.fence(false, gen, rev).await; }
         run.alive(gen)?;
         run.core.lock().unwrap().acting = false;
         run.end(gen, "warn", "fence_failed", "I couldn't start that");
         return None;
     }
+    if let Some(origin) = run.search_origin.get().filter(|_| run.search_page.get().is_none()) {
+        let page = run.rpc.page().await;
+        run.alive(gen)?;
+        let bundle = run.core.lock().unwrap().target_bundle.clone();
+        let caps = (run.deps.caps)();
+        let verified = matches!(verb, Some(Verb::ReplaceField { .. } | Verb::Click { .. }))
+            && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+            && page.ok().and_then(|p| SearchOrigin::read(&p,&origin.site,bundle)).as_ref() == Some(origin);
+        if !verified {
+            let _ = run.rpc.fence(false,gen,rev).await;
+            run.alive(gen)?;
+            run.core.lock().unwrap().acting = false;
+            run.end(gen,"warn","search_site_changed","The page changed, so I stopped");
+            return None;
+        }
+    }
     if let Some(request) = run.search_page.get() {
         let page = run.rpc.page().await;
         run.alive(gen)?;
         let caps = (run.deps.caps)();
-        let verified = matches!(proposal.verb, Verb::Click { .. })
+        let verified = matches!(verb, Some(Verb::Click { .. }))
             && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
             && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
-            && page.ok().filter(|p| p["loaded"] == true).as_ref().and_then(page_revision).is_some_and(|r| {
+            && page.ok().filter(|p| p["loaded"] == true
+                && run.search_origin.get().is_none_or(|origin| p["host"] == origin.site
+                    && (view != request.submit_view || page_revision(p) == Some(origin.revision))))
+                .as_ref().and_then(page_revision).is_some_and(|r| {
                 if view == request.submit_view { request.baseline.set(r).is_ok() }
                 else { request.results.get() == Some(&r) }
             });
@@ -2593,7 +3182,7 @@ async fn confirm_and_act(
         run.alive(gen)?;
         let caps = (run.deps.caps)();
         let baseline = page.ok().as_ref().and_then(page_revision).filter(|_| {
-            matches!(&proposal.verb, Verb::PressKey { keys } if keys == "cmd+leftbracket")
+            matches!(verb, Some(Verb::PressKey { keys }) if keys == "cmd+leftbracket")
                 && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
                 && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
         });
@@ -2606,6 +3195,8 @@ async fn confirm_and_act(
         };
         Some((request, revision))
     } else { None };
+    let slot = run.rpc.act_slot().await;
+    run.alive(gen)?;
     // A capability pulled while the fence request was outstanding voids the act, read again right before it goes.
     let caps = (run.deps.caps)();
     if !(caps.decide && caps.supervised) || (autopilot && !caps.autopilot) {
@@ -2622,22 +3213,60 @@ async fn confirm_and_act(
     }
     let binding = json!({"owner":{"kind":"driver_session","session":session},
         "planning_generation":gen,"intent_revision":rev,"view":view,"action_id":action_id});
-    {
-        // A one-use step is spent the moment its act goes, never before: a decline, Stop or takeover before this
-        // point sent nothing (review of 7f4ac432).
+    let pending = {
+        // No await or logging between the last generation/frame checks and enqueue.
         let mut core = run.core.lock().unwrap();
-        if core.planning_generation != gen {
+        if core.planning_generation != gen || core.intent_revision != rev { return None; }
+        if layout.is_some_and(|id| !core.panel.current(id) || Instant::now() >= panel_deadline) {
+            core.acting = false;
+            drop(run.rpc.fence_start(false, gen, rev, None));
+            drop(core);
+            run.end(gen, "warn", "panel_changed", "The window changed after approval, so I stopped");
             return None;
         }
-        core.spend_pending();
-    }
-    let verb = verb_name(&proposal.verb);
-    run.deps.activity.log("act_sent", json!({"verb":verb}));
-    let result = run.rpc.act(binding, wire, value, submit_into, arm).await;
+        let video_submit = run.search_page.get().filter(|p| p.video.is_some()).map(|p| p.submit_view);
+        let required = refreshed.as_ref().map_or(1,|proof| proof.remaining(video_submit));
+        if !core.room_for_effects(autopilot,required) {
+            core.acting = false;
+            drop(run.rpc.fence_start(false, gen, rev, None));
+            drop(core);
+            run.end(gen, "warn", "budget_limit", "That's my limit for this session");
+            return None;
+        }
+        let rechecked = match (refreshed,verb) {
+            (None,None) => true, // the two matching observations in direct::Ready
+            (Some(proof),Some(action)) => proof.matches(view,action,value) && !arm && submit_into.is_none(),
+            _ => false,
+        };
+        let frame = if rechecked {
+            let current = run.rpc.frame();
+            if current.0 == frame_before.0 { current } else { frame_before }
+        } else { frame_before };
+        let charge = ActCharge::new(&run.core, &action_id, view);
+        let queued = run.rpc.act_start(slot, frame, binding, wire, value, submit_into, arm, charge);
+        if queued.is_ok() { core.spend_pending(); }
+        queued
+    };
+    let pending = match pending {
+        Ok(receiver) => receiver,
+        Err(reason) => {
+            let _ = run.rpc.fence(false, gen, rev).await;
+            {
+                let mut core = run.core.lock().unwrap();
+                if core.planning_generation != gen { return None; }
+                core.acting = false;
+            }
+            match reason {
+                NotQueued::FrameChanged => run.end(gen, "steer", "frame_changed_before_act", "The window changed before I could act, so I stopped"),
+                NotQueued::Unavailable => run.end(gen, "warn", "act_not_queued", "I couldn't send the action to the helper"),
+            };
+            return None;
+        }
+    };
+    run.deps.activity.log("act_sent", json!({"verb":verb.map(verb_name).or(local)}));
+    let result = DriverRpc::wait(pending).await;
     let receipt = match &result {
-        Ok(v) => serde_json::from_value::<Receipt>(v.clone())
-            .ok()
-            .filter(|r| r.action_id == action_id && r.view == view && r.effects <= 1),
+        Ok(v) => ActCharge::receipt(v, &action_id, view),
         _ => None,
     };
     run.deps.activity.log("act_result", match (&result, &receipt) {
@@ -2646,14 +3275,12 @@ async fn confirm_and_act(
         (Err(e), None) => json!({"code":rpc_code(e)}),
     });
     if let Some(r) = &receipt {
-        run.deps.activity.log("verdict", json!({"status":format!("{:?}",r.status).to_lowercase(),"effects":r.effects}));
+        let detail = verb.and_then(|v| verdict_detail(v,r));
+        run.deps.activity.log("verdict", json!({"status":format!("{:?}",r.status).to_lowercase(),"effects":r.effects,"detail":detail}));
     }
     {
-        // The effect happened even if the person interrupted meanwhile.
+        // The wire reader accounted for delivery before waking this goal.
         let mut core = run.core.lock().unwrap();
-        if let Some(r) = &receipt {
-            core.effects += u32::from(r.effects);
-        }
         if core.planning_generation == gen {
             core.acting = false;
         }
@@ -2683,15 +3310,97 @@ async fn confirm_and_act(
     }
 }
 
+/// A handoff changes the user's foreground app or page. Validate an
+/// independent follow-up before that first effect and carry the exact
+/// parsed goal forward. The destination still has to prove each action.
+fn handoff_goal(tail: &str, bundle: Option<&str>, domain: Option<&str>) -> Option<Goal> {
+    if Goal::qualified_handoff(tail) { return None; }
+    let browser = bundle.is_some_and(super::navigation::browser_bundle);
+    let goal = Goal::parse(tail)?;
+    if goal.guarded.is_some() || goal.field_state.is_some() || goal.then.is_some() {
+        return None;
+    }
+    // A current-surface condition cannot move to the destination.
+    if let Some(search) = progress::search_request(&goal).ok()? {
+        if search.home_video.is_some() || search.source.is_some() || (!search.tail.is_empty() && !browser) { return None; }
+        if let Some(site) = search.site.as_deref() {
+            if !browser || !same_site(site,domain?) { return None; }
+        }
+        return Some(goal);
+    }
+    if let Some(op) = direct::parse(&goal).ok()? {
+        let supported = match op {
+            direct::Operation::Tab(_,None) | direct::Operation::OpenLink(_,None) => browser,
+            direct::Operation::Item(_,_,None) | direct::Operation::OpenDocument { .. } =>
+                bundle == Some("com.apple.finder"),
+            direct::Operation::Focus(_,None) => bundle.is_none(),
+            _ => false,
+        };
+        return supported.then_some(goal);
+    }
+    if goal.field.is_none() && !matches!(read_request(&goal.text,&goal.handles),Request::Free) {
+        return None;
+    }
+    if native_action::Kind::for_goal(&goal).is_some() { return Some(goal); }
+    if goal.field.is_some() { return None; }
+    match admission::Intent::read(&goal.text,&goal.handles,browser) {
+        admission::Intent::Ordered(_) => Some(goal),
+        admission::Intent::Actions(steps) if steps.len() == 1 => {
+            // A launch needs a closed label boundary before a visible
+            // destination exists. Longer phrases can be quoted verbatim.
+            if matches!(steps[0],admission::Action::Activate { .. }) && goal.handles.is_empty() {
+                let lower = goal.text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+                let words: Vec<_> = lower.split_whitespace().collect();
+                let (_, name) = words.strip_prefix(&["please"]).unwrap_or(&words).split_first()?;
+                let name = name.strip_prefix(&["on"]).unwrap_or(name);
+                let introduced = name.first() == Some(&"the");
+                let name = name.strip_prefix(&["the"]).unwrap_or(name);
+                let name = name.strip_suffix(&["button"]).unwrap_or(name);
+                if name.is_empty() || name.len() > if introduced { 2 } else { 1 }
+                    || name.iter().any(|word| !word.chars().all(char::is_alphanumeric)) {
+                    return None;
+                }
+            }
+            Some(goal)
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
-    let navigation = super::navigation::parse(text);
-    let launch = if navigation.is_none() { super::launch::parse(text) } else { None };
+    // An unsupported condition must not first launch an app or change pages.
+    let conditional = super::session::FieldState::requested(text)
+        || super::session::WebSource::requested(text)
+        || super::session::ItemSource::requested(text)
+        || super::session::InventoryCount::requested(text)
+        || super::session::DocumentMenu::unsupported(text);
+    let navigation = if conditional { None } else { super::navigation::parse(text) };
+    // A literal file and its destination cannot be looked up as one
+    // application. Keep the entire request for local item admission.
+    let launch = if !conditional && navigation.is_none() {
+        super::launch::parse(text).filter(|l| !direct::names_document(&l.app))
+    } else { None };
+    // No ordinary planner fallback after a failed follow-up check.
     let goal = if navigation.is_none() && launch.is_none() { Goal::parse(text) } else { None };
-    let launch = launch.map(|l| super::session::LaunchPlan {
-        app: l.app,
-        has_rest: l.rest.is_some(),
-        rest: l.rest.as_deref().and_then(Goal::parse),
-        full: Goal::parse(text),
+    let navigation = navigation.and_then(|result| {
+        let Ok(mut nav) = result else { return Some(Err(())) };
+        let rest = match nav.rest.take() {
+            Some(tail) => Some(handoff_goal(&tail,super::navigation::bundle_id(nav.browser),nav.url.domain())?),
+            None => None,
+        };
+        Some(Ok(super::session::PagePlan { nav, rest }))
+    });
+    let launch = launch.and_then(|l| {
+        let full = Goal::parse(text);
+        let destination_only = l.rest.as_deref().zip(full.as_ref())
+            .is_some_and(|(tail,goal)| progress::destination_only(goal,&l.app,tail));
+        let expected_bundle = super::navigation::named_browser_bundle(&l.app)
+            .or_else(|| (l.app == "finder").then_some("com.apple.finder"));
+        let rest = match l.rest {
+            Some(tail) if !destination_only => Some(handoff_goal(&tail,expected_bundle,None)?),
+            _ => None,
+        };
+        Some(super::session::LaunchPlan { app:l.app, destination_only, expected_bundle, rest, full })
     });
     let mut core = core.lock().unwrap();
     core.goal = goal;
@@ -2713,6 +3422,80 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_up_requires_a_compatible_application_and_named_site() {
+        let browser = Some("com.apple.Safari");
+        let tail = "search for “violin” on example.org";
+        assert!(handoff_goal(tail,browser,Some("www.example.org")).is_some());
+        assert!(handoff_goal(tail,browser,None).is_none());
+        assert!(handoff_goal(tail,browser,Some("news.example.org")).is_none());
+        assert!(handoff_goal("select notes.txt",Some("com.apple.finder"),None).is_some());
+        assert!(handoff_goal("select notes.txt",browser,None).is_none());
+        for label in ["Badge required","the Badge required","the blue adapter a green badge required",
+            "don't continue","never","required reading"] {
+            let click = format!("click “{label}”");
+            assert!(handoff_goal(&click,browser,None).is_some(),"{click}");
+        }
+        for label in ["Badge required","the Badge required","the blue adapter a green badge required"] {
+            let click = format!("click {label}");
+            assert!(handoff_goal(&click,browser,None).is_none(),"{click}");
+        }
+        for statement in ["click blue adapter","click upon approval","click on approval needed"] {
+            assert!(handoff_goal(statement,browser,None).is_none(),"{statement}");
+        }
+        for statement in ["click “blue adapter”","click on the blue adapter button","click “upon approval”",
+            "search for “required reading”", "type “don't continue”"] {
+            assert!(handoff_goal(statement,browser,None).is_some(),"{statement}");
+        }
+    }
+
+    #[test]
+    fn handoff_keeps_the_full_parsed_action_and_quoted_data() {
+        for tail in ["type hello", "click the blue adapter", "search for jazz",
+            "press Escape", "type “Hello” in the Note box", "open a new tab",
+            "search for lofi beats and play the first video"] {
+            assert!(handoff_goal(tail,Some("com.apple.Safari"),None).is_some(),"{tail}");
+        }
+        for verb in ["click","type","search for"] {
+            let literal = "if needed, the green icon must be visible";
+            let tail = format!("{verb} “{literal}”");
+            let goal = handoff_goal(&tail,Some("com.apple.Safari"),None).expect(&tail);
+            assert_eq!(goal.handles["v1"],literal);
+        }
+        for tail in ["open a new tab","the Play button is visible","wait for approval",
+            "if a green icon appears","click Save if available", "type “hi” and press Enter"] {
+            assert!(handoff_goal(tail,None,None).is_none(),"{tail}");
+        }
+    }
+
+    #[test]
+    fn replacement_verdict_logs_only_known_zero_effect_refusals() {
+        let replace = Verb::ReplaceField { target: "e2".into(), value: "v1".into() };
+        let mut r = Receipt {
+            action_id: "action".into(), view: 1, status: ReceiptStatus::Refused, effects: 0,
+            detail: String::new(), next_view: None,
+        };
+        for code in ["field_focus_failed", "field_focus_changed", "field_not_editable", "field_not_readable",
+            "selection_failed", "selection_unverified", "field_changed", "field_changed_before_dispatch",
+            "field_already_matches", "not_a_text_field", "fence_closed", "target_changed", "bad_value"] {
+            r.detail = code.into();
+            assert_eq!(verdict_detail(&replace, &r), Some(code));
+        }
+        for text in ["private_draft", "field_changed:secret", "field_focus_failed; private", "field_changed\n"] {
+            r.detail = text.into();
+            assert_eq!(verdict_detail(&replace, &r), None);
+        }
+        r.detail = "field_focus_changed".into();
+        assert_eq!(verdict_detail(&Verb::Click { target: "e2".into() }, &r), None);
+        r.effects = 1;
+        assert_eq!(verdict_detail(&replace, &r), None);
+        r.effects = 0;
+        r.status = ReceiptStatus::Stale;
+        assert_eq!(verdict_detail(&replace, &r), None);
+        r.detail = "frame_changed".into();
+        assert_eq!(verdict_detail(&replace, &r), Some("frame_changed"));
+    }
 
     fn el(r: &str, role: &str, label: &str) -> Element {
         Element { element_ref: r.into(), role: role.into(), label: label.into(), enabled: true, frame: [0, 0, 1, 1],

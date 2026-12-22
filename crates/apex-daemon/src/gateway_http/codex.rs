@@ -300,7 +300,7 @@ impl Proxy {
                 command.env(name, value);
             }
         }
-        if let Some(path) = &state.login_path {
+        if let Some(path) = state.login_path() {
             command.env("PATH", path);
         }
         command

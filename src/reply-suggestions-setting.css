@@ -6,3 +6,8 @@
 #reply-suggestions:has([role="alert"]) { flex-wrap: wrap; }
 #reply-suggestions [role="alert"] { flex-basis: 100%; }
 .ph-suggestion-setting .suggestion-controls select { width: auto; }
+.telemetry-layer-controls .segmented { flex-wrap: nowrap; }
+.telemetry-layer-controls .seg { white-space: nowrap; }
+#telemetry-layer:has([role="alert"]), .ph-telemetry-setting { flex-wrap: wrap; }
+#telemetry-layer [role="alert"], .ph-telemetry-setting [role="alert"] { flex-basis: 100%; }
+.ph-telemetry-setting .telemetry-layer-controls .seg { min-height: 44px; padding-inline: 12px; }

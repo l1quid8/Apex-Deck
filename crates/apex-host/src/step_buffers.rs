@@ -114,7 +114,7 @@ mod tests {
         let ada = ParticipantId::new("ada");
         let bob = ParticipantId::new("bob");
         // The human's message is at seq 4; the bots' replies would have been 5.
-        buffers.observe("r", &RoomEvent::MessageAdded { message: Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 4, speaker: Speaker::Human, text: "go".into(), at: None } });
+        buffers.observe("r", &RoomEvent::MessageAdded { message: Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 4, speaker: Speaker::Human, text: "go".into(), at: None } });
         buffers.observe("r", &RoomEvent::WorkStep { id: ada.clone(), step: step("ls", StepStatus::Running) });
         buffers.observe("r", &RoomEvent::WorkStep { id: bob.clone(), step: step("cat", StepStatus::Running) });
         buffers.observe("r", &RoomEvent::TurnStarted { id: ParticipantId::new("cy") });
@@ -136,7 +136,7 @@ mod tests {
     }
 
     fn reply(by: &str, seq: usize) -> RoomEvent {
-        RoomEvent::MessageAdded { message: Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq, speaker: Speaker::Bot(ParticipantId::new(by)), text: "reply".into(), at: None } }
+        RoomEvent::MessageAdded { message: Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq, speaker: Speaker::Bot(ParticipantId::new(by)), text: "reply".into(), at: None } }
     }
 
     fn work(by: &str, step: WorkStep) -> RoomEvent {

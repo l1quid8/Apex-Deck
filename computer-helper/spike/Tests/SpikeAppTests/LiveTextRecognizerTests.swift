@@ -81,6 +81,45 @@ func unwrap(_ r: Result<[RecognizedLine], RecognizeError>, file: StaticString = 
 }
 
 final class LiveTextRecognizerTests: XCTestCase {
+  func testOnlyAnUnchangedReadingAtTheSameLocationCanConfirmWeakText() {
+    let box = CGRect(x: 0.1, y: 0.6, width: 0.2, height: 0.1)
+    let weak = RecognizedLine(text: "Q7-19", box: box, confidence: 0.3)
+    let strong = RecognizedLine(text: "Original", box: box.offsetBy(dx: 0, dy: -0.3), confidence: 0.7)
+    let match = RecognizedLine(text: weak.text, box: box.offsetBy(dx: 0.001, dy: 0), confidence: 0.9)
+    func result(_ evidence: [RecognizedLine]) -> [RecognizedLine] {
+      LiveTextRecognizer.confirmed([weak, strong], by: evidence, minConfidence: 0.5)
+    }
+    XCTAssertEqual(result([match]), [RecognizedLine(text: weak.text, box: box, confidence: 0.9), strong])
+    XCTAssertEqual(result([]), [strong])
+    XCTAssertEqual(result([weak]), [strong])
+    XCTAssertEqual(result([RecognizedLine(text: "Q7-I9", box: box, confidence: 1)]), [strong])
+    XCTAssertEqual(result([RecognizedLine(text: "Q7- 19", box: box, confidence: 1)]), [strong])
+    XCTAssertEqual(result([RecognizedLine(text: weak.text, box: box.offsetBy(dx: 0, dy: 0.045), confidence: 1)]), [strong])
+    XCTAssertEqual(result([match, match]), [strong])
+    XCTAssertEqual(result([match, RecognizedLine(text: "Other", box: box, confidence: 1)]), [strong])
+    XCTAssertEqual(result([RecognizedLine(text: "Replacement", box: strong.box, confidence: 1)]), [strong])
+    XCTAssertEqual(LiveTextRecognizer.confirmed([weak, weak], by: [match], minConfidence: 0.5), [])
+  }
+
+  func testConfirmationSharesTheDeadlineAndCannotDiscardStrongReadings() {
+    let box = CGRect(x: 0.2, y: 0.2, width: 0.3, height: 0.1)
+    let strong = RecognizedLine(text: "Primary", box: box, confidence: 0.6)
+    let weak = RecognizedLine(text: "Secondary", box: box.offsetBy(dx: 0, dy: 0.3), confidence: 0.4)
+    var deadlines: [DispatchTime] = []
+    let result = LiveTextRecognizer.read(budget: 0.7, minConfidence: 0.5) { correct, deadline in
+      deadlines.append(deadline)
+      return correct ? .failure(.timedOut) : .success([strong, weak])
+    }
+    XCTAssertEqual(result, .success([strong]))
+    XCTAssertEqual(deadlines.count, 2)
+    XCTAssertEqual(deadlines.first, deadlines.last)
+    let confident = LiveTextRecognizer.read(budget: 0.7, minConfidence: 0.5) { correct, _ in
+      XCTAssertFalse(correct)
+      return .success([strong])
+    }
+    XCTAssertEqual(confident, .success([strong]))
+  }
+
   override class func setUp() {
     // First Vision call loads models (observed 10-20 s cold once). Warm up with a generous budget.
     let t = Date(); _ = LiveTextRecognizer.recognize(render(), budget: 120)

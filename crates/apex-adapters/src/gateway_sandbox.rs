@@ -28,6 +28,53 @@ fn failed(message: &str) -> ParticipantError {
     ParticipantError::Failed(format!("Gateway isolation: {message}"))
 }
 
+fn now_unix() -> Result<u64, ParticipantError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| failed("cannot verify credential lifetime"))
+        .map(|d| d.as_secs())
+}
+
+fn is_fresh_expiry(expiry_unix: Option<u64>, now: u64) -> bool {
+    expiry_unix
+        .and_then(|exp| exp.checked_sub(now))
+        .is_some_and(|remaining| remaining > 120)
+}
+
+fn expiry_unix_ms_aware(value: &serde_json::Value) -> Option<u64> {
+    if let Some(text) = value.as_str() {
+        return crate::claude_usage::unix_seconds(text);
+    }
+    let n = value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64))?;
+    Some(if n >= 1_000_000_000_000 { n / 1000 } else { n })
+}
+
+fn gemini_expiry_unix(value: &serde_json::Value) -> Option<u64> {
+    if let Some(text) = value.as_str() {
+        return crate::claude_usage::unix_seconds(text);
+    }
+    let n = value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64))?;
+    // Gemini's oauth_creds.json stores expiry_date in Unix milliseconds.
+    Some(n / 1000)
+}
+
+fn is_allowed_muse_base_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.port().is_none_or(|port| port == 443)
+        && url.host_str().is_some_and(|host| host.eq_ignore_ascii_case("api.meta.ai"))
+}
+
 pub(crate) const GROK_REQUIREMENTS: &str = "allowed_mcp_servers = []\nallow_managed_mcp_servers_only = true\n";
 pub(crate) const GROK_CONFIG: &str = "[cli]\nuse_leader = false\nauto_update = false\n[compat.claude]\nmcps = false\n[compat.cursor]\nmcps = false\n[managed_mcps]\nenabled = false\ngateway_tools_enabled = false\n";
 
@@ -201,6 +248,172 @@ impl Isolation {
     pub(crate) fn with_computer(mut self, relay: Option<PathBuf>) -> Self {
         self.computer = relay;
         self
+    }
+
+    pub(crate) fn stage_claude_subscription_auth(&self) -> Result<(), ParticipantError> {
+        let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".claude"))
+            })
+            .ok_or_else(|| failed("Claude subscription sign-in directory is unavailable"))?;
+        let source = dir.join(".credentials.json");
+        let bytes = std::fs::read(&source)
+            .map_err(|_| failed("Claude subscription sign-in is missing or unreadable"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| failed("cannot verify Claude credential lifetime"))?
+            .as_secs();
+        let staged = claude_oauth_document(&bytes, now)?;
+        let target = self.root.dir.join("home/.claude/.credentials.json");
+        std::fs::create_dir_all(target.parent().unwrap())
+            .map_err(|_| failed("cannot create private Claude settings"))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&target)
+                .map_err(|_| failed("cannot stage Claude subscription sign-in"))?;
+            file.write_all(&staged)
+                .map_err(|_| failed("cannot write Claude subscription sign-in"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&target, staged)
+                .map_err(|_| failed("cannot stage Claude subscription sign-in"))?;
+        }
+        Ok(())
+    }
+
+    /// Enforce that the staged credential inside this private sandbox is a
+    /// subscription/OAuth login (never API-key mode, missing, or unreadable).
+    /// Used by ApexDriver's subscription-only transport so shared gateway API
+    /// mode stays untouched for other callers.
+    pub(crate) fn verify_subscription_auth(&self, tool: AgentTool) -> Result<(), ParticipantError> {
+        let reject = |msg: &str| Err(failed(msg));
+        let read_json = |relative: &str| -> Result<serde_json::Value, ParticipantError> {
+            let bytes = std::fs::read(self.root.dir.join(relative))
+                .map_err(|_| failed("subscription sign-in is missing or unreadable"))?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| failed("subscription sign-in is invalid JSON"))
+        };
+        match tool {
+            AgentTool::Codex => {
+                let doc = read_json("home/.codex/auth.json")?;
+                let has_api_key = doc["OPENAI_API_KEY"]
+                    .as_str()
+                    .is_some_and(|k| !k.trim().is_empty());
+                let is_chatgpt = doc["auth_mode"].as_str() == Some("chatgpt");
+                let has_access = doc["tokens"]["access_token"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty());
+                if has_api_key || !is_chatgpt || !has_access {
+                    return reject("ApexDriver subscription route requires a ChatGPT subscription login, not API-key mode");
+                }
+                Ok(())
+            }
+            AgentTool::Muse => {
+                let doc = read_json("config/muse/auth.json")?;
+                let meta = &doc["providers"]["meta"];
+                let is_oauth = meta["mechanism"].as_str() == Some("oauth");
+                let has_access = meta["access_token"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty());
+                if !is_oauth || !has_access {
+                    return reject("ApexDriver subscription route requires a Muse OAuth subscription login");
+                }
+                if meta.get("subs_active").and_then(|v| v.as_bool()) != Some(true) {
+                    return reject("ApexDriver subscription route requires an active Muse subscription");
+                }
+                match meta.get("api_base_url") {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::String(url)) if is_allowed_muse_base_url(url) => {}
+                    _ => {
+                        return reject("ApexDriver subscription route rejected unverified Muse api_base_url override");
+                    }
+                }
+                let now = now_unix()?;
+                let fresh = meta
+                    .get("expires_at")
+                    .is_some_and(|exp| !exp.is_null() && is_fresh_expiry(expiry_unix_ms_aware(exp), now));
+                if !fresh {
+                    return reject("ApexDriver subscription route requires a fresh Muse OAuth subscription login");
+                }
+                Ok(())
+            }
+            AgentTool::Gemini => {
+                let now = now_unix()?;
+                if let Ok(doc) = read_json("home/.gemini/antigravity-cli/antigravity-oauth-token") {
+                    let has_access = doc["token"]["access_token"]
+                        .as_str()
+                        .is_some_and(|t| !t.trim().is_empty());
+                    let fresh = is_fresh_expiry(expiry_unix_ms_aware(&doc["token"]["expiry"]), now);
+                    if has_access && fresh {
+                        return Ok(());
+                    }
+                    return reject("ApexDriver subscription route requires a valid Antigravity OAuth login");
+                }
+                let doc = read_json("home/.gemini/oauth_creds.json")?;
+                let has_access = doc["access_token"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty());
+                let fresh = is_fresh_expiry(gemini_expiry_unix(&doc["expiry_date"]), now);
+                if has_access && fresh {
+                    return Ok(());
+                }
+                reject("ApexDriver subscription route requires a fresh Gemini OAuth subscription login")
+            }
+            AgentTool::Grok => {
+                let now = now_unix()?;
+                let doc = read_json("config/grok/auth.json")?;
+                let entries: Vec<&serde_json::Value> =
+                    if doc.get("key").is_some() || doc.get("access_token").is_some() {
+                        vec![&doc]
+                    } else {
+                        doc.as_object()
+                            .map(|map| map.values().filter(|value| value.is_object()).collect())
+                            .unwrap_or_default()
+                    };
+                let valid = entries.into_iter().any(|entry| {
+                    let has_token = ["access_token", "key"].into_iter().any(|k| {
+                        entry
+                            .get(k)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
+                    let fresh = entry
+                        .get("expires_at")
+                        .and_then(expiry_unix_ms_aware)
+                        .is_some_and(|exp| is_fresh_expiry(Some(exp), now));
+                    has_token && fresh
+                });
+                if !valid {
+                    return reject("ApexDriver subscription route requires a fresh Grok OAuth subscription login");
+                }
+                Ok(())
+            }
+            AgentTool::ClaudeCode => {
+                let doc = read_json("home/.claude/.credentials.json")?;
+                let oauth = &doc["claudeAiOauth"];
+                let has_access = oauth["accessToken"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty());
+                let now = now_unix()?;
+                let fresh = is_fresh_expiry(crate::grok_usage::expiry_unix(&oauth["expiresAt"]), now);
+                if !has_access || !fresh {
+                    return reject("ApexDriver subscription route requires a fresh Claude OAuth subscription login");
+                }
+                Ok(())
+            }
+        }
     }
 
     fn write(&self, relative: &str, value: &str) -> Result<(), ParticipantError> {
@@ -428,6 +641,9 @@ impl Isolation {
             .env("TERM", "dumb")
             .env("LANG", "en_US.UTF-8")
             .current_dir(root.join("work"));
+        if self.root.dir.join("home/.claude/.credentials.json").exists() {
+            command.env("CLAUDE_CONFIG_DIR", root.join("home/.claude"));
+        }
         #[cfg(target_os = "macos")]
         {
             // Node launchers must use the system TLS config already inside the boundary.
@@ -569,6 +785,37 @@ pub(crate) fn access_only_oauth_document(input:&[u8],now:u64,provider:&str)->Res
     let require_fresh=provider!="Grok"||document.as_object().is_some_and(|map|map.contains_key("key")||map.contains_key("access_token")||map.len()==1);
     strip(&mut document,now,provider,require_fresh)?;
     serde_json::to_vec(&document).map_err(|_|failed("cannot stage provider access"))
+}
+
+/// A private Claude subscription run requires an affirmative, unexpired OAuth
+/// token and never receives the canonical refresh credential.
+pub(crate) fn claude_oauth_document(input: &[u8], now: u64) -> Result<Vec<u8>, ParticipantError> {
+    let reject = || failed("ApexDriver subscription route requires a fresh Claude OAuth subscription login");
+    let source: serde_json::Value = serde_json::from_slice(input).map_err(|_| reject())?;
+    let oauth = source["claudeAiOauth"].as_object().ok_or_else(reject)?;
+    let access = oauth
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(reject)?;
+    let expires_at = oauth.get("expiresAt").ok_or_else(reject)?;
+    let fresh = crate::grok_usage::expiry_unix(expires_at)
+        .and_then(|exp| exp.checked_sub(now))
+        .is_some_and(|remaining| remaining > 120);
+    if !fresh {
+        return Err(reject());
+    }
+    let mut staged = serde_json::Map::new();
+    staged.insert("accessToken".into(), serde_json::Value::String(access.to_string()));
+    staged.insert("expiresAt".into(), expires_at.clone());
+    for key in ["subscriptionType", "rateLimitTier", "scopes"] {
+        if let Some(val) = oauth.get(key) {
+            staged.insert(key.into(), val.clone());
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({ "claudeAiOauth": staged }))
+        .map_err(|_| failed("cannot stage Claude subscription sign-in"))
 }
 
 /// A disposable Codex process never receives the canonical refresh credential.
@@ -1111,5 +1358,154 @@ printf 'DIRECTORIES_OK_PRIVATE_MCP_AND_KEYCHAIN_BLOCKED'
                 "profile must not allow the other channel's helper socket:\n{profile}"
             );
         }
+    }
+
+    // These tests only read synthetic documents. Keep the verifier covered on
+    // Windows and Linux without bwrap, without ever launching a child or staging
+    // files from the operator's home.
+    fn subscription_auth_fixture() -> Isolation {
+        Isolation {
+            root: Staged::new().unwrap(),
+            computer: None,
+            #[cfg(target_os = "linux")]
+            bwrap: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn process_isolation_requires_supported_platform_and_runtime() {
+        let backend = Backend::Scripted { lines: vec![] };
+        for path in [None, Some("")] {
+            let supported = cfg!(target_os = "macos")
+                || (cfg!(target_os = "linux") && find_bwrap(path).is_some());
+            assert_eq!(isolation_available(path).is_ok(), supported);
+            let result = Isolation::new_with_home(&backend, path, None, false);
+            assert_eq!(result.is_ok(), supported);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        assert!(subscription_auth_fixture().command("unused", &[], None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_subscription_auth_muse_rejects_inactive_and_unverified_base_url() {
+        let write = |iso: &Isolation, doc: serde_json::Value| {
+            let target = iso.root.dir.join("config/muse/auth.json");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+        let iso = subscription_auth_fixture();
+
+        // Active with no override -> ok.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": true } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_ok());
+
+        // Active with verified provider destination -> ok.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": true, "api_base_url": "https://api.meta.ai/v1" } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_ok());
+
+        // Explicitly inactive -> rejected.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": false } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_err());
+
+        // Active with unverified api_base_url override -> rejected.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": true, "api_base_url": "https://example.invalid" } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_err());
+
+        // Both inactive and unverified override -> rejected.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": false, "api_base_url": "https://example.invalid" } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_err());
+
+        // Switch from valid active profile to unknown status / missing expiry -> rejected.
+        write(&iso, serde_json::json!({
+            "schema_version": 2,
+            "providers": { "meta": { "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": true } }
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Muse).is_ok());
+
+        for unknown in [
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok" }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64 }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "expires_at": 4102444800u64, "subs_active": null }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "subs_active": true }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "subs_active": true, "expires_at": null }),
+            serde_json::json!({ "storage": "file", "mechanism": "oauth", "access_token": "tok", "subs_active": true, "expires_at": 1u64 }),
+        ] {
+            write(&iso, serde_json::json!({
+                "schema_version": 2,
+                "providers": { "meta": unknown }
+            }));
+            assert!(iso.verify_subscription_auth(AgentTool::Muse).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_subscription_auth_grok_validates_session_structure_and_expiry() {
+        let write = |iso: &Isolation, doc: serde_json::Value| {
+            let target = iso.root.dir.join("config/grok/auth.json");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+        let iso = subscription_auth_fixture();
+
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"metadata": {"settings": [{"key": "not-a-login"}]}}),
+            serde_json::json!({"access_token": "stale", "expires_at": 1000000000u64}),
+            serde_json::json!({"key": "undated"}),
+            serde_json::json!({"key": "bad-exp", "expires_at": "not-a-date"}),
+        ] {
+            write(&iso, bad.clone());
+            assert!(iso.verify_subscription_auth(AgentTool::Grok).is_err(), "expected reject for {bad}");
+        }
+
+        write(&iso, serde_json::json!({"key": "mock", "expires_at": 4102444800u64}));
+        assert!(iso.verify_subscription_auth(AgentTool::Grok).is_ok());
+
+        // Map with an expired entry and a fresh entry -> ok.
+        write(&iso, serde_json::json!({
+            "old": {"key": "expired", "expires_at": 1000000000u64},
+            "current": {"access_token": "fresh", "expires_at": 4102444800u64}
+        }));
+        assert!(iso.verify_subscription_auth(AgentTool::Grok).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_subscription_auth_gemini_checks_access_lifetime_independently() {
+        let write = |iso: &Isolation, doc: serde_json::Value| {
+            let target = iso.root.dir.join("home/.gemini/oauth_creds.json");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+        let iso = subscription_auth_fixture();
+
+        // Expired at exact 1_000_000_000_000 ms boundary with no refresh token -> rejected.
+        write(&iso, serde_json::json!({"access_token": "offline-test-placeholder", "expiry_date": 1000000000000u64}));
+        assert!(iso.verify_subscription_auth(AgentTool::Gemini).is_err());
+
+        // Missing expiry_date -> rejected.
+        write(&iso, serde_json::json!({"access_token": "offline-test-placeholder"}));
+        assert!(iso.verify_subscription_auth(AgentTool::Gemini).is_err());
+
+        // Future expiry_date -> accepted.
+        write(&iso, serde_json::json!({"access_token": "offline-test-placeholder", "expiry_date": 4102444800000u64}));
+        assert!(iso.verify_subscription_auth(AgentTool::Gemini).is_ok());
     }
 }

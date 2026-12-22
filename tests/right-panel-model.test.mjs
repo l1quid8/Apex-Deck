@@ -190,6 +190,28 @@ test('terminal is a single-instance right sidebar tool that survives saves', () 
   assert.ok(restored.tabs.some((t) => t.kind === 'terminal'), 'terminal survives parsing alongside other tools');
 });
 
+test('runner is a single-instance closable tab that is not in the default panel', () => {
+  assert.deepEqual(kinds(defaultPanel()), ['dashboard', 'tasks', 'details'], 'the default panel is unchanged');
+  const first = openTab(defaultPanel(), 'runner', 100);
+  assert.deepEqual(kinds(first), ['dashboard', 'tasks', 'details', 'runner'], 'it sits beside the fixed tabs');
+  assert.equal(first.active, 'runner');
+  const twice = openTab(first, 'runner', 200);
+  assert.equal(kinds(twice).filter((k) => k === 'runner').length, 1, 'opening it again reuses the one tab');
+  assert.equal(twice.tabs.length, first.tabs.length);
+  const closed = closeTab(first, first.active);
+  assert.equal(kinds(closed).includes('runner'), false, 'its x closes only that tab');
+  assert.deepEqual(kinds(closed), ['dashboard', 'tasks', 'details'], 'the fixed tabs stay');
+  assert.equal(parsePanel(JSON.stringify(first)).tabs.some((t) => t.kind === 'runner'), true, 'a saved panel keeps it');
+});
+
+test('a saved panel from before the runner tab keeps its tabs and selection', () => {
+  const old = openTab(openTab(defaultPanel(), 'files', 1), 'plan', 2);
+  const restored = parsePanel(JSON.stringify(old));
+  assert.deepEqual(kinds(restored), ['dashboard', 'tasks', 'details', 'files', 'plan']);
+  assert.equal(restored.active, 'plan');
+  assert.equal(openTab(restored, 'runner', 3).active, 'runner');
+});
+
 test('the Plan tab is a real tool that survives a reload', () => {
   const s = openTab(defaultPanel(), 'plan', 7);
   assert.equal(s.active, 'plan');

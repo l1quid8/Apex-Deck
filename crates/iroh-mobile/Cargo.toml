@@ -10,7 +10,8 @@ description = "The iPhone's remote-access bridge (ApexRemote): iroh connections 
 
 [lib]
 name = "apex_remote"
-crate-type = ["staticlib", "rlib"]
+# staticlib for iOS, cdylib (libapex_remote.so) for Android, rlib for tests.
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 apex-pairing = { path = "../apex-pairing" }
@@ -25,6 +26,11 @@ zeroize = "1"
 # Match the iroh Swift release: newer libc removes iOS BSD definitions
 # still used by netwatch/netdev. Revisit when those dependencies are updated.
 libc = "=0.2.186"
+
+# The Android JNI bridge (src/android.rs). The same version netdev already
+# pulls in, so no new crate is added to the build.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "=0.21.1", default-features = false }
 
 [dev-dependencies]
 # The real daemon, for loopback pairing tests.

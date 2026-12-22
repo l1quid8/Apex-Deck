@@ -215,7 +215,7 @@ export function SearchDeck({ machines, portOf, settings, onOpen, focusRequest = 
     });
   };
 
-  return <div className="search-deck">
+  return <div className="search-deck" role="search">
     <label className="visually-hidden" htmlFor="search-deck-field">Search Deck</label>
     <input ref={field} id="search-deck-field" className="search-deck-field" type="search" placeholder="Search Deck…" autoComplete="off" spellCheck={false}
       role="combobox" aria-expanded={open} aria-controls="search-deck-panel" aria-autocomplete="list" aria-activedescendant={open && rows.length ? `search-deck-row-${at}` : undefined}

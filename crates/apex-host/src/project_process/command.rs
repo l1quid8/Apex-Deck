@@ -151,7 +151,12 @@ impl ProjectAsyncCommand {
 }
 
 /// Keeps proxy routing attached to the owned child instead of a command builder.
-pub struct ProjectChild { child:OwnedProcessChild, proxy:Option<tokio::task::JoinHandle<()>> }
+pub struct ProjectChild {
+    child:OwnedProcessChild,
+    proxy:Option<tokio::task::JoinHandle<()>>,
+    /// The jailed command's private home, removed once its processes are gone.
+    home:Option<PathBuf>,
+}
 impl std::ops::Deref for ProjectChild {type Target=OwnedProcessChild;fn deref(&self)->&Self::Target{&self.child}}
 impl std::ops::DerefMut for ProjectChild {fn deref_mut(&mut self)->&mut Self::Target{&mut self.child}}
 impl ProjectChild {
@@ -159,6 +164,9 @@ impl ProjectChild {
     pub async fn terminate_tree(&mut self)->Result<(),String>{
         self.child.terminate_tree().await?;
         if let Some(proxy)=self.proxy.take(){proxy.abort();let _=proxy.await;}
+        // Only here, where every process is proven gone. Best effort: the sweep
+        // at the next start takes one that couldn't be removed.
+        if let Some(home)=self.home.take(){let _=tokio::task::spawn_blocking(move||std::fs::remove_dir_all(home)).await;}
         Ok(())
     }
 }
@@ -173,7 +181,7 @@ fn spawn(mut config:SpawnConfig,registry:&OwnedProcessRegistry)->io::Result<Proj
     {
         config.command.stdin(config.stdin).stdout(config.stdout).stderr(config.stderr);
         let mut command=tokio::process::Command::from(config.command);command.kill_on_drop(true);
-        Ok(ProjectChild{child:registry.spawn(&mut command)?,proxy:None})
+        Ok(ProjectChild{child:registry.spawn(&mut command)?,proxy:None,home:None})
     }
 }
 
@@ -193,7 +201,7 @@ fn spawn_jailed(config:SpawnConfig,registry:&OwnedProcessRegistry)->io::Result<P
     let args:Vec<String>=config.command.get_args().map(|arg|arg.to_str().map(str::to_owned).ok_or_else(||io::Error::other("project jail arguments must be valid UTF-8"))).collect::<Result<_,_>>()?;
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
     let id=format!("{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed));
-    let mut spec=linux_jail::build_spec(Path::new(config.command.get_program()),&args,&config.folder,apex_core::Access::Edits,None,&home,&config.data,"project-operations",&id,&path,&[],&config.readable,&config.writable).map_err(|error|io::Error::other(error.to_string()))?;
+    let mut spec=linux_jail::build_spec(Path::new(config.command.get_program()),&args,&config.folder,apex_core::Access::Edits,None,&home,&config.data,super::homes::ROOM,&id,&path,&[],&config.readable,&config.writable).map_err(|error|io::Error::other(error.to_string()))?;
     spec.init=init_path()?;
     spec.provider_env.extend(config.command.get_envs().filter_map(|(key,value)|Some((key.to_str()?.to_owned(),value?.to_os_string()))));
     let mut jailed=linux_jail::launch::jailed_command(&spec,&bwrap).map_err(|error|io::Error::other(error.to_string()))?;
@@ -201,7 +209,16 @@ fn spawn_jailed(config:SpawnConfig,registry:&OwnedProcessRegistry)->io::Result<P
     let (child,control)=jailed.spawn(registry)?;
     let purposes=Arc::new(linux_jail::DaemonPurposes::new(Arc::new(linux_jail::proxy::Internet::default())));
     let proxy=tokio::spawn(linux_jail::channel::serve(control,purposes));
-    Ok(ProjectChild{child,proxy:Some(proxy)})
+    Ok(ProjectChild{child,proxy:Some(proxy),home:Some(spec.private_home)})
+}
+
+/// Run Deck's own `command`, which takes nothing from a project, as an ordinary
+/// host process. Project work goes through `ProjectCommand`.
+pub(crate) async fn host_output(command:Command,timeout:Duration)->io::Result<Output>{
+    let mut command=tokio::process::Command::from(command);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let child=ProjectChild{child:OwnedProcessRegistry::default().spawn(&mut command)?,proxy:None,home:None};
+    collect_child(child,None,Some(timeout),usize::MAX,usize::MAX,Arc::new(AtomicBool::new(false))).await.map(|out|out.output)
 }
 
 async fn drain(mut pipe:impl tokio::io::AsyncRead+Unpin,cap:usize)->io::Result<(Vec<u8>,bool)>{
@@ -268,4 +285,35 @@ pub async fn prepare(data:&Path)->Result<(),String>{
     #[cfg(not(target_os="linux"))]
     let _=data;
     Ok(())
+}
+
+#[cfg(all(test,unix))]
+mod tests {
+    use super::*;
+    use crate::project_process::TestDataDir;
+
+    fn child(data:&Path,script:&str)->(ProjectChild,PathBuf){
+        let home=data.join("jail-homes/project-operations/1-0");
+        std::fs::create_dir_all(home.join(".cache")).unwrap();
+        let mut command=tokio::process::Command::new("/bin/sh");
+        command.args(["-c",script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        (ProjectChild{child:OwnedProcessRegistry::default().spawn(&mut command).unwrap(),proxy:None,home:Some(home.clone())},home)
+    }
+
+    #[tokio::test]
+    async fn a_finished_commands_home_is_removed(){
+        let data=TestDataDir::new();
+        let (child,home)=child(data.path(),"echo done");
+        assert_eq!(child.wait_with_output().await.unwrap().stdout,b"done\n");
+        assert!(!home.exists());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_commands_home_waits_for_the_sweep(){
+        // Dropping only signals the processes; nothing proves they are gone.
+        let data=TestDataDir::new();
+        let (child,home)=child(data.path(),"sleep 30");
+        drop(child);
+        assert!(home.is_dir());
+    }
 }

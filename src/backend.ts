@@ -159,6 +159,8 @@ export interface Backend extends ArtifactUpdateStore {
   pathsExist(targets: string[], cwd: string | null): Promise<boolean[]>;
   /** What is in a folder on the host, for picking one there. Null is the home folder. */
   listFolder(path: string | null): Promise<FolderListing>;
+  /** Create a new folder inside `parent` (null is the home folder) and return its listing. */
+  createFolder(parent: string | null, name: string): Promise<FolderListing>;
   designRead(path: string, cwd: string): Promise<string | null>;
   designSave(path: string, cwd: string, expected: string | null, source: string): Promise<string>;
   fileRead(root: string, path: string): Promise<FilePreview>;
@@ -217,6 +219,9 @@ export interface Backend extends ArtifactUpdateStore {
   roomRewind(id: string, upto: number): Promise<void>;
   onRoomRunnerChanged?(cb: (room: string, snapshot: import("./runner/types.ts").RunnerSnapshot | null) => void): Promise<Unlisten>;
   roomRunnerState?(id: string): Promise<import("./runner/types.ts").RunnerSnapshot | null>;
+  /** Every room's runner, by room id, for the sidebar's Scheduled list. Hosts that
+   *  predate the command answer with an empty map instead of failing. */
+  roomRunnersList?(): Promise<Record<string, import("./runner/types.ts").RunnerSnapshot>>;
   roomRunnerStart?(id: string, runnerId: string, revision: number, requestId: string, payload: import("./runner/types.ts").RunnerStart): Promise<any>;
   roomRunnerAction?(roomId: string, runnerId: string, revision: number, requestId: string, action: any): Promise<any>;
   /** What going back to message `at` would put back. `bot` is set for a Retry on that bot's reply. */
@@ -263,7 +268,7 @@ export interface Backend extends ArtifactUpdateStore {
   /** Restore all eligible hidden messages; report those sealed by /compact. */
   roomCurateUndo(id: string): Promise<CurationUndo>;
   roomClose(id: string): Promise<void>;
-  roomDelete(id: string): Promise<void>;
+  roomDelete(id: string, confirmationToken?: string): Promise<void>;
   onRoomEvent(cb: (room: string, event: RoomEvent) => void): Promise<Unlisten>;
   /** Show on the app's icon how many panes need you or failed (Ready is left out). With `nudge`,
    *  also draw the eye to the icon once, for when the app is in the background. */
@@ -910,6 +915,7 @@ function demoBackend(): Backend {
     designSave: async () => { throw new Error("Design saving requires a connected host"); },
     pathsExist: async (targets) => targets.map(() => false),
     listFolder: async () => { throw new Error("folders cannot be listed in the browser demo"); },
+    createFolder: async () => { throw new Error("folders cannot be created in the browser demo"); },
     fileRead: async () => { throw new Error("Files can't be read in the browser demo"); },
     fileFind: async () => { throw new Error("Find isn't available in the browser demo"); },
     fileSearch: async () => { throw new Error("Search isn't available in the browser demo"); },

@@ -61,6 +61,14 @@ struct IslandModel: Sendable {
         canOpenText || phase == .reserving || phase == .consent || phase == .consenting
     }
     private(set) var shelf: ShelfMessage?
+    func compactProgress(in layout: IslandLayout) -> ShelfMessage.Progress? {
+        guard layout.fitsMenu, !cloudAudio, pendingConfirm == nil, pendingActionID == nil,
+              let progress = shelf?.progress else { return nil }
+        switch (phase, progress) {
+        case (.thinking, .thinking), (.acting, .working): return progress
+        default: return nil
+        }
+    }
     private(set) var pendingConfirm: ShelfMessage?
     private(set) var pendingActionID: String?
     /// Speech onset and takeover can still arrive while the host is paused.
@@ -300,8 +308,8 @@ struct IslandModel: Sendable {
             guard !muted else { return }
             phase = .listening
             shelf = ShelfMessage(.status, "Listening · Actions paused")
-        case .thinking: phase = .thinking; shelf = ShelfMessage(.status, "Thinking…")
-        case .acting: phase = .acting; shelf = ShelfMessage(.status, "Working on it…")
+        case .thinking: phase = .thinking; shelf = ShelfMessage(progress: .thinking)
+        case .acting: phase = .acting; shelf = ShelfMessage(progress: .working)
         case .held:
             // A takeover already set the reason. Otherwise the host sends
             // its delivery warning first, then this phase.
@@ -323,6 +331,9 @@ struct IslandModel: Sendable {
     mutating func hostShelf(_ message: ShelfMessage) {
         guard isLive, !pauseAcknowledged, phase != .typing, phase != .reviewing, message.kind != .confirm, message.isValid,
               !message.hasCodeyText else { return }
+        if message.progress != nil {
+            guard message.progress == .working, phase == .acting, shelf?.progress == .working else { return }
+        }
         shelf = message
     }
 

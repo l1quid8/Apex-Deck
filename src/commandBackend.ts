@@ -141,6 +141,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     workspaceRead: (target, cwd) => call<string | null>("workspace_read", { target, cwd }),
     pathsExist: (targets, cwd) => call<boolean[]>("paths_exist", { targets, cwd }),
     listFolder: (path) => call<FolderListing>("folder_list", { path }),
+    createFolder: (parent, name) => call<FolderListing>("folder_create", { parent, name }),
     designRead: (path, cwd) => call<string | null>("design_read", { path, cwd }),
     designSave: (path, cwd, expected, source) => call<string>("design_save", { path, cwd, expected, source }),
     fileRead: (root, path) => call<FilePreview>("file_read", { root, path }),
@@ -205,9 +206,13 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     roomCurate: (id) => call<CurateReply>("room_curate", { id }),
     roomCurateUndo: (id) => call<CurationUndo>("room_curate_undo", { id }),
     roomClose: (id) => call("room_close", { id }),
-    roomDelete: (id) => call("room_delete", { id }),
+    roomDelete: (id, confirmationToken?: string) => call("room_delete", confirmationToken ? { id, confirmationToken } : { id }),
     onRoomRunnerChanged: (cb) => transport.listen<{room: string; snapshot: import("./runner/types.ts").RunnerSnapshot | null}>("room-runner-changed", p => cb(p.room,p.snapshot)),
     roomRunnerState: (id) => call("room_runner_state", { id }),
+    // Older hosts don't know the command; the sidebar's Scheduled list just stays empty.
+    roomRunnersList: () => (call as <T>(...request: [string, Record<string, never>]) => Promise<T>)<{ runners?: Record<string, import("./runner/types.ts").RunnerSnapshot> } | Record<string, import("./runner/types.ts").RunnerSnapshot>>("room_runners_list", {})
+      .then((res) => (res && typeof res === "object" && "runners" in res && res.runners && typeof res.runners === "object" ? res.runners as Record<string, import("./runner/types.ts").RunnerSnapshot> : {}))
+      .catch(() => ({})),
     roomRunnerStart: (roomId, _runnerId, revision, requestId, payload) => call("room_runner_start", { id: roomId, requestId, expectedRoomRevision:revision, runner: payload }),
     roomRunnerAction: (roomId, runnerId, revision, requestId, action) => call("room_runner_action", { id: roomId, runnerId, expectedRevision: revision, requestId, action }),
     onRoomEvent: (cb) => transport.listen<{ room: string; event: RoomEvent; recovery_seq?: number }>("room-event", (p) => cb(p.room, p.recovery_seq == null ? p.event : { ...p.event, recovery_seq: p.recovery_seq })),

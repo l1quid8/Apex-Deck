@@ -22,32 +22,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      conflicted: ${{ steps.filter.outputs.conflicted }}
       phone: ${{ steps.filter.outputs.phone }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          phone=true
-          if [ "$EVENT" = "pull_request" ] && files=$(git diff --name-only "$BASE...$HEAD") && [ -n "$files" ]; then
-            phone=false
-            while IFS= read -r file; do
-              echo "$file"
-              case "$file" in
-                iphone/*|src/phone/*|crates/iroh-mobile/*|tests/phone-*|tests/fixtures/phone-*|scripts/build-phone.mjs|scripts/build-iroh-mobile.sh|scripts/iphone-*|package.json|package-lock.json) phone=true ;;
-              esac
-            done <<< "$files"
-          fi
-          echo "phone=$phone"
-          echo "phone=$phone" >> "$GITHUB_OUTPUT"
+        run: node scripts/ci-changes.mjs --workflow iphone --github-output "$GITHUB_OUTPUT"
 
   # Wiseup2Riseup's Mac when its runner is online, GitHub's macos-latest otherwise.
   pick-runner:
+    needs: changes
+    if: needs.changes.outputs.phone == 'true'
     uses: ./.github/workflows/pick-mac-runner.yml
     with:
       hosted: macos-latest

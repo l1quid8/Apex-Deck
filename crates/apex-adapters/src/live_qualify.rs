@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use crate::live_decision::{
-    decode_proposal, fetch, DecisionCodec, DecisionConfig, DecisionError, DecisionRequest, Observation, Transport, ADAPTER_VERSION, SCHEMA_VERSION,
+    decode_proposal, fetch, DecisionCodec, DecisionConfig, DecisionError, DecisionRequest, Observation, Transport, adapter_version_for, SCHEMA_VERSION,
 };
 
 /// One qualification record (§3.7 key fields + value).
@@ -36,6 +36,12 @@ pub struct QualRecord {
     pub vision: bool,
 }
 
+impl QualRecord {
+    pub fn current_version(&self) -> bool {
+        self.adapter_version == adapter_version_for(&self.route) && self.schema_version == SCHEMA_VERSION
+    }
+}
+
 /// Missing, unreadable or malformed ⇒ empty (fail closed: nothing is qualified).
 /// A malformed single entry drops only itself.
 pub fn load_records(path: &Path) -> Vec<QualRecord> {
@@ -44,8 +50,12 @@ pub fn load_records(path: &Path) -> Vec<QualRecord> {
     items.into_iter().filter_map(|v| serde_json::from_value::<QualRecord>(v).ok()).collect()
 }
 
-/// `scheme://host[:port]` of a base URL; `None` if it is not plain http(s).
+/// `scheme://host[:port]` of a base URL, or `subscription://<tool>` for a
+/// known subscription-authenticated CLI agent. `None` otherwise.
 pub fn origin_of(base_url: &str) -> Option<String> {
+    if let Some(tool) = crate::live_decision::subscription_tool_from_origin(base_url) {
+        return Some(crate::live_decision::subscription_origin(tool));
+    }
     let (scheme, rest) = base_url.trim().split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -439,7 +449,7 @@ pub fn record_for(config: &DecisionConfig, route: &str, report: &QualificationRe
         origin: origin_of(&config.base_url)?,
         route: route.to_string(),
         model: config.model.clone(),
-        adapter_version: ADAPTER_VERSION,
+        adapter_version: adapter_version_for(route),
         schema_version: SCHEMA_VERSION,
         level: report.level.clone(),
         base_url: clean_base_url(&config.base_url)?,

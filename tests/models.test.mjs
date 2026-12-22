@@ -105,3 +105,13 @@ test('a provider that reports on, off and auto reasoning modes gets a plain thre
   assert.equal(defaultEffortFor(levels), 'adaptive');
   assert.equal(defaultEffortFor(['disabled', 'enabled']), 'enabled');
 });
+
+test('a Claude model Deck has never heard of is offered first, with every effort level', () => {
+  const reported = [{ id: 'claude-opus-99', label: 'Claude Opus 99' }, { id: 'claude-fable-99', label: 'Claude Fable 99' }];
+  const groups = modelGroups('claude_code', reported, 'Claude Code');
+  assert.deepEqual(groups[0].models.map((m) => m.id), ['claude-opus-99', 'claude-fable-99']);
+  assert.equal(groups[0].models[0].label, 'Claude Opus 99');
+  assert.deepEqual(effortsFor(AGENT_EFFORTS.claude_code, groups, 'claude-opus-99'), AGENT_EFFORTS.claude_code);
+  assert.equal(groups[0].models[0].note, undefined);
+  assert.match(groups[0].models[1].note, /usage credits/, 'a new Fable still warns about billing');
+});

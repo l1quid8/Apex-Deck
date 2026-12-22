@@ -179,7 +179,12 @@ public enum ActionCheck {
       // move) can never stand in for it (review of 805f34df).
       if reference != nil { actStamp = try dispatch() ?? now() }
       try act()
-      if reference != nil, let real = dispatched?() { actStamp = max(actStamp, real) }
+      if reference != nil, let dispatched {
+        // A missing stamp or one from preparation cannot prove the input time. In either case
+        // accept only samples displayed after the act returned.
+        if let stamp = dispatched(), stamp >= actStamp { actStamp = stamp }
+        else { actStamp = now() }
+      }
     } catch {
       // A field click can raise the target and the typing then fail: put the front right,
       // then hand back the original error unchanged.

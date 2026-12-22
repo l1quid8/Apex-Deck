@@ -77,7 +77,9 @@ final class Delegate: NSObject, NSApplicationDelegate {
     awayItem.state = AwayMode.shared.enabled ? .on : .off
   }
   func application(_ sender: NSApplication, openFiles filenames: [String]) {}
-  @objc func sessionEnded(_ notification: Notification) { server.stopIsolatedRun() }
+  @objc func sessionEnded(_ notification: Notification) {
+    server.stopIsolatedRun(screenLocked: notification.name == Notification.Name("com.apple.screenIsLocked"))
+  }
   @objc func setup() {
     if setupPanel == nil { setupPanel = SetupPanel(refreshTap: { [weak self] in
       guard let self = self else { return }

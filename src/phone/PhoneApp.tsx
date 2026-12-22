@@ -7,11 +7,13 @@ import { projectTaskKey } from '../apexAgentTaskView.ts';
 import { addTokenUsage } from "../tokenUsage";
 import { gatewayPlan, planProvider, planModel } from "../gatewayTelemetry";
 import { RunnerWork } from "../runner/RunnerWork.tsx";
+import '../runner/runner.css';
 import { useRunner } from '../runner/useRunner.ts';
-import { runnerCommand, runnerAction } from '../runner/client.ts';
-import { RunnerDrawer } from '../runner/RunnerDrawer.tsx';
-import { RunnerSetup } from '../runner/RunnerSetup.tsx';
-import { defaultLimits, type RunnerKind, type RunnerSnapshot, type RunnerActionTag, type RunnerLimits, type RunnerConfig } from '../runner/types.ts';
+import { mutateRunnerDetailed, runnerCommand, runnerAction } from '../runner/client.ts';
+import { RunnerProgressLine } from '../runner/RunnerProgressLine.tsx';
+import { RunnerStartBar } from '../runner/RunnerStartBar.tsx';
+import { RunnerSheet, runnerStatusPill } from './RunnerSheet.tsx';
+import { defaultLimitsForKind, formatInterval, type RunnerKind, type RunnerSnapshot, type RunnerActionTag, type RunnerLimits, type RunnerConfig } from '../runner/types.ts';
 import { parseComposer, postable, type Command as SlashCommand } from '../commands.ts';
 import { CLEAR_BUSY, CLEARED, chatCommandRefusal, commandRefusal, imageLabel, imageMessage, unknownCommand } from "../commandRules";
 import { curateNotice, failedNotice, undoNotice } from "../curationNotes";
@@ -36,7 +38,7 @@ import { MachinePage } from "./MachinePage";
 import { PhoneCodeReview, ReviewAttentionWatch } from "./PhoneCodeReview";
 import { PhoneAppPermissionsScreen, PhoneComputerUseScreen, usePhoneComputerStatus } from "./ComputerUseSettings";
 import { defaultAppearanceSettings, type AppearanceSettings as AppearanceState } from "../themes";
-import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneThinkingIndicator, savePhoneThinkingIndicator } from "./appearance";
+import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneReplyNames, savePhoneReplyNames, loadPhoneThinkingIndicator, savePhoneThinkingIndicator } from "./appearance";
 import type { ThinkingIndicator } from "../thinkingMotion";
 import { ChipStylePicker } from "../ChipStylePicker";
 import { ThinkingIndicatorControls } from "../ThinkingIndicatorControls";
@@ -102,7 +104,7 @@ import { applyProgressEvent, restoreProgress, type TurnProgress } from "../turnP
 import { applyCutEvent, applyTurnEvent, busyAfter, cutLine, cutOff, endedLine, resumeCut, turnWords, workingFrom, type PhoneCuts, type PhoneWorking } from "../phoneWorking";
 import {
   addMachine, editMachine, approvalWhere, botMeters, crewOpen, downLine, draftVisible, forkLine, loadMachines, machinesKey, mentionPicks, newThreadGate,
-  apiModelChoices, apiProviderName, modelChoices, pickMention, pillMeter, pressNewThread, reasoningLevels, refusalLine, removeMachine, saveMachines, settingsLine, tagFromBar, threadCount,
+  apiModelChoices, apiProviderName, botGroups, modelChoices, pickMention, pillMeter, pressNewThread, reasoningLevels, refusalLine, removeMachine, saveMachines, settingsLine, tagFromBar, threadCount,
   pillDrag, pillPullReveal, threadSend, threadTitleFromMessage, tokenWords, toolLine, toolRows, toolSearch, withPhoneChange, phoneSpeed,
   connectionKey, isPaired, withHints, readHostIds, withMacHostIds, savedStatusEmojis,
   type DirectMachine, type Machine, type PairedMachine, type MeterRow, type TurnChange, type LinkStatus, type LinkView, type MachineKind,
@@ -133,6 +135,7 @@ import { MediaPinContext } from "../media/MediaView";
 import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
+import { canNavigateThreadCitation, isThreadCitationUrl, ONE_LEVEL_MAX, parseThreadCitationLink, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadTarget } from "../subThreads";
 import { AgentSheet } from "./AgentSheet";
 import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
@@ -174,6 +177,8 @@ import type { ProjectMonitor } from "../apexAgentModel";
 import { folderCopyText } from "../threadCopy";
 import { ReplyDecisionCard, useReplyOffer } from "../ReplyDecisionCard";
 import { ReplySuggestionsSetting } from "../ReplySuggestionsSetting";
+import { TelemetryLayerSetting } from "../TelemetryLayerSetting";
+import { AgentsOpenPullRequestsSetting } from "../AgentsOpenPullRequestsSetting";
 import { decisionPlace, visibleReply } from "../replyDecision";
 import { PhoneThreadGit } from "./PhoneThreadGit";
 import { WorktreesPane, copyNeedsYou, useWorktrees } from "./WorktreesPane";
@@ -181,8 +186,10 @@ import { newBelow } from "./worktrees";
 import { copyText } from "../copyText";
 import { historyHasAttachments, placeThread, MoveRefused } from "../threadMove";
 import { mergePlan, percent } from "../battery";
-import { planKey, planOf } from "../plans";
+import { planKey, planOf, planRefreshEvery } from "../plans";
+import { DEFAULT_REPLY_NAMES, modelSetting, modelWords, replyHeading, REPLY_NAME_CHOICES, type ReplyNames } from "../replyNames";
 import type { Access, AgentTool, ApiModel, AppSession, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace } from "../types";
+import { createFolderUnsupported } from "../typedPath";
 import { addFolders } from "../workspaces";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, Globe, Laptop, Lock, MessageSquare,
@@ -283,7 +290,7 @@ type Room = {
 type PillMeter = { context: number | null; low: boolean; planLow: boolean };
 /** Long-press or ⋯ on a row, + at the top of Threads, renaming a thread, or checking it for updates. */
 type Menu = { kind: "thread"; id: string } | { kind: "project"; id: string } | { kind: "new" } | { kind: "draft-bots" } | { kind: "rename"; id: string; text: string } | { kind: "bots"; id: string }
-  | { kind: "artifacts"; id: string; artifact?: string } | { kind: "delete"; id: string } | { kind: "archived" } | { kind: "remove"; id: string };
+  | { kind: "artifacts"; id: string; artifact?: string } | { kind: "delete"; id: string; preview?: SubThreadDeletePreview; previewLoading?: boolean; previewError?: string } | { kind: "archived" } | { kind: "remove"; id: string };
 /** What a chat adds to the thread view: its banner and the messages its outbox still holds. */
 interface ChatThreadExtras {
   banner: ReactNode;
@@ -491,6 +498,16 @@ export function PhoneApp() {
     setChipStyle(next);
     try { setChipSaveError(!savePhoneChipStyle(localStorage, next)); }
     catch { setChipSaveError(true); }
+  };
+  // What the heading over a reply names, saved on this phone like the chip style.
+  const [replyNames, setReplyNames] = useState<ReplyNames>(() => {
+    try { return loadPhoneReplyNames(localStorage); } catch { return DEFAULT_REPLY_NAMES; }
+  });
+  const [replyNamesSaveError, setReplyNamesSaveError] = useState(false);
+  const changeReplyNames = (next: ReplyNames) => {
+    setReplyNames(next);
+    try { setReplyNamesSaveError(!savePhoneReplyNames(localStorage, next)); }
+    catch { setReplyNamesSaveError(true); }
   };
   // The busy shape beside a working bot, saved on this phone like the chip style.
   const [thinkingIndicator, setThinkingIndicator] = useState<ThinkingIndicator>(() => {
@@ -763,6 +780,10 @@ export function PhoneApp() {
   const [toolQuery, setToolQuery] = useState("");
   const [toolTab, setToolTab] = useState<"skills" | "servers">("skills");
   const [browse, setBrowse] = useState<Browse | null>(null);
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [createFolderBusy, setCreateFolderBusy] = useState(false);
+  const [createFolderUnsupportedHost, setCreateFolderUnsupportedHost] = useState<string | null>(null);
   const [room, setRoom] = useState<Room | null>(null);
   /** Per thread: who was working when its machine dropped, with what they had written. Kept until each reply lands,
    *  through a reload or leaving the thread. */
@@ -771,6 +792,10 @@ export function PhoneApp() {
   const [quotes, setQuotes] = useState<Record<string, ReplyQuote[]>>({});
   /** The Retry or Revert question open under a message. */
   const [goingBack, setGoingBack] = useState<GoingBack | null>(null);
+  /** Add to sub-thread's choice, when the open thread already has some: where the highlighted quote goes. */
+  const [subThreadPick, setSubThreadPick] = useState<null | { key: string; parent: AssistantVisiblePane; hostId: string; anchor?: SubThreadAnchor; quote: ReplyQuote; targets: SubThreadTarget[] }>(null);
+  /** A sub-thread is being made; a second tap does nothing. */
+  const subThreadBusy = useRef(false);
   /** A pin or unpin is on its way; one at a time, as on the desktop. */
   const { actions: pinActions, pending: pinning } = useThreadPinActions();
   const [approvalStays, setApprovalStays] = useState<Record<string, boolean>>({});
@@ -1250,18 +1275,21 @@ export function PhoneApp() {
   const runnerBackend=phoneHost(openHostId)?.backend;
   const [runner,setRunner,runnerHostOffset]=useRunner(runnerBackend,openPane?.id??null);
   const [runnerMode,setRunnerMode]=useState<RunnerKind|null>(null);
-  const [runnerInterval,setRunnerInterval]=useState('10m');
-  const [runnerLimits,setRunnerLimits]=useState(defaultLimits);
-  const [runnerConfig,setRunnerConfig]=useState<RunnerConfig>({});
-  const [runnerEndRequest,setRunnerEndRequest]=useState(0);
-  const [runnerShowRequest,setRunnerShowRequest]=useState(0);
-  const runnerClear=useRef(false);
+  const [runnerInterval,setRunnerInterval]=useState(600);
+  // Limits and workers are never asked for on this phone: the defaults and the thread's roster stand in.
+  const [runnerConfig]=useState<RunnerConfig>({});
+  // The sheet is the only place a run is managed; the composer never changes shape for it.
+  const [runnerSheet,setRunnerSheet]=useState(false);
+  const runnerClear=useRef<string|null>(null);
   const [runnerDiff,setRunnerDiff]=useState<import('../types.ts').ThreadDiff|null>(null);
-  useEffect(()=>{setRunnerMode(null);setRunnerDiff(null);},[openPane?.id]);
+  useEffect(()=>{runnerClear.current=null;setRunnerMode(null);setRunnerDiff(null);setRunnerSheet(false);},[openPane?.id]);
+  const setRunnerSheetOpen=(open:boolean)=>{if(!open)runnerClear.current=null;setRunnerSheet(open);};
   const runnerUnfinished=!!runner&&!['completed','ended'].includes(runner.phase);
   const onRunnerAction=(action:RunnerActionTag,limits?:RunnerLimits)=>{
     if(!runnerBackend||!openPane||!runner)return;
-    void runnerAction(runnerBackend,openPane.id,runner,action,limits,runnerClear.current).then(next=>{runnerClear.current=false;setRunner(next);}).catch(e=>setNotice(words(e)));
+    const clear=action==='end'&&runnerClear.current===runner.id;
+    runnerClear.current=null;
+    void runnerAction(runnerBackend,openPane.id,runner,action,limits,clear).then(next=>{setRunner(next);if(!next||next.dismissed)setRunnerSheet(false);}).catch(e=>setNotice(words(e)));
   };
   const armRunner=(kind:RunnerKind)=>{
     if(runnerUnfinished){setNotice(`A ${runner!.kind} is unfinished here. End it first.`);return;}
@@ -1271,6 +1299,35 @@ export function PhoneApp() {
   const reviewRunnerChanges=()=>{
     if(!runnerBackend||!openPane)return;
     void runnerBackend.roomDiff(openPane.id).then(diff=>setRunnerDiff({...diff,files:diff.files.filter(file=>runner?.changedPaths?.some(path=>path===file.path||path.endsWith(`/${file.path}`))),note:"Files reported changed during this runner. Patches can include concurrent edits; review before restoring anything."})).catch(e=>setNotice(words(e)));
+  };
+  // A loop's cadence lives in the sheet: changing it edits the same run instead of restarting it.
+  const updateRunnerInterval=(seconds:number)=>{
+    if(!runner||!runnerBackend||!openPane)return;
+    void mutateRunnerDetailed(runnerBackend,openPane.id,runner,'update_interval',undefined,seconds)
+      .then(({applied,conflict})=>{
+        if(conflict){setRunner(conflict);setNotice('Another client updated this loop first. Refreshed.');return;}
+        if(applied)setRunner(applied);
+      })
+      .catch(error=>setNotice(words(error)));
+  };
+  // Starting from the detached bar: the objective is the draft, and nothing about limits is asked.
+  const startRunner=()=>{
+    if(!openPane||!openLink||!runnerMode||!runnerBackend)return;
+    const box=openKey??openPane.id;
+    const text=draftFor(box).text.trim();
+    if(!text){setNotice(runnerMode==='goal'?'Type the outcome first, then start the goal.':'Type the prompt first, then start the loop.');return;}
+    const kind=runnerMode;
+    const arg=kind==='loop'?`${formatInterval(runnerInterval)} ${text}`:`start ${text}`;
+    void runnerBackend.roomTargets(openPane.id,arg)
+      .then(workers=>runnerCommand(runnerBackend,openPane.id,kind,arg,workers,defaultLimitsForKind(kind),runnerConfig))
+      .then(result=>{
+        if(result.snapshot)setRunner(result.snapshot);
+        if(result.confirmEnd){runnerClear.current=result.snapshot?.id??runner?.id??null;}
+        if(result.message)setNotice(result.message);
+        setDraft(box,{...draftFor(box),text:''});
+        setRunnerMode(null);
+      })
+      .catch(error=>setNotice(words(error)));
   };
 
   const assistantWorkspace = workspaces.find((workspace) => workspace.id === assistantWorkspaceId) ?? null;
@@ -2224,7 +2281,7 @@ export function PhoneApp() {
       }
       setCuts((all) => all[key] ? { ...all, [key]: resumeCut(all[key], state.active, state.snapshot.transcript, state.streams, state.progress) } : all);
       const configs = (rosterHeard ?? state.snapshot.participants).map(config => settingsHeard.get(config.id) ?? config);
-      setRoom({
+      setRoom((current) => ({
         id: openPane.id,
         hostId: openHostId,
         cardSession: state.live ? cardSession : undefined,
@@ -2241,13 +2298,13 @@ export function PhoneApp() {
         progress: restoreProgress(state.progress, state.active),
         configs,
         fill: {},
-        plans: {},
-        credits: {},
+        // A reload doesn't carry the plans, so the last ones stay until the machine reports again.
+        ...(current?.id === openPane.id && current.hostId === openHostId ? { plans: current.plans, credits: current.credits } : { plans: {}, credits: {} }),
         used: state.snapshot.usage ?? {},
         pins: state.snapshot.pins ?? [],
         compaction: state.snapshot.compaction ? { by: null, ...state.snapshot.compaction } : null,
         cwd: state.cwd ?? null,
-      });
+      }));
       // Connection log: how long the phone takes to draw the thread once it has it.
       const handed = Date.now();
       requestAnimationFrame(() => requestAnimationFrame(() => phoneTrace().add(`${traceName}: drawn ${Date.now() - handed} ms after loading`)));
@@ -2375,6 +2432,20 @@ export function PhoneApp() {
     // Reloading follows the open thread and that machine's connection, not every keystroke.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openPane?.id, openWorkspace?.id, openLink?.status, openHostId, openPath, cardSession, questionLink]);
+
+  // The thread itself doesn't carry its agents' plans, so ask for them: once it has loaded, on coming
+  // back to the app, and every so often while it is on screen. The answers arrive as plan_usage events.
+  const plansFor = room && !room.stale && openPane?.id === room.id && room.hostId === openHostId ? room.id : null;
+  const plansBusy = Object.keys(room?.working ?? {}).length > 0;
+  useEffect(() => {
+    if (!plansFor || openLink?.status !== "online") return;
+    const refresh = () => { if (!document.hidden) void phoneHost(openHostId)?.backend.roomRefreshPlans(plansFor).catch(() => {}); };
+    refresh();
+    const timer = setInterval(refresh, planRefreshEvery(plansBusy));
+    document.addEventListener("visibilitychange", refresh);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [plansFor, plansBusy, openHostId, openLink?.status]);
 
   // Who the message as typed goes to: its @names, or the bots named last when it has none.
   // Asked again as the draft changes and after each message, since a send can change it.
@@ -2507,12 +2578,12 @@ export function PhoneApp() {
       const sentBox = threadKey(sentPane, host.machine.id);
       if (participants.length === 0) { setNotice("This thread has no agents yet, so nothing would answer. Add one from Agents in the thread’s ⋯ menu."); return; }
       const parsed=parseComposer(draft.text.trim());
-      if ('command' in parsed || runnerMode) {
-        const command='command' in parsed?parsed.command:{name:runnerMode!,arg:runnerMode==='loop'?`${runnerInterval} ${draft.text.trim()}`:`start ${draft.text.trim()}`};
+      if ('command' in parsed) {
+        const command=parsed.command;
         if(command.name==='goal'||command.name==='loop') {
           const workers=await host.backend.roomTargets(sentPane.id,'arg' in command?command.arg:'');
-          const result=await runnerCommand(host.backend,sentPane.id,command.name,command.arg,workers,runnerLimits,runnerConfig);
-          setRunner(result.snapshot??null);if(result.confirmEnd){runnerClear.current=true;setRunnerEndRequest(v=>v+1);}if(result.show)setRunnerShowRequest(v=>v+1);if(result.message)setNotice(result.message);
+          const result=await runnerCommand(host.backend,sentPane.id,command.name,command.arg,workers,defaultLimitsForKind(command.name),runnerConfig);
+          setRunner(result.snapshot??null);if(result.confirmEnd){runnerClear.current=result.snapshot?.id??(runner?.roomId===sentPane.id?runner.id:null);setRunnerSheet(true);}if(result.show)setRunnerSheet(true);if(result.message)setNotice(result.message);
           setDraft(sentBox,{...draft,text:''});setRunnerMode(null);return;
         }
         await runCommand(command, host, sentPane, () => setDraft(sentBox, { ...draft, text: "" }));
@@ -2919,7 +2990,7 @@ export function PhoneApp() {
    * The list is saved first: a machine that then keeps its copy leaves a file on
    * disk, where the other order would leave a row that opens nothing.
    */
-  async function deleteThread(pane: Pane) {
+  async function deleteThread(pane: Pane, preview?: SubThreadDeletePreview) {
     const workspace = workspaces.find((item) => item.id === pane.workspaceId) ?? null;
     const hostId = workspace ? workspaceHost(workspace) : "local";
     const host = phoneHost(hostId);
@@ -2935,16 +3006,24 @@ export function PhoneApp() {
     }
     for (const key of queuedDrafts.current.keys()) if (key.startsWith(`${queueKey(hostId, pane.id)}\u0000`)) queuedDrafts.current.delete(key);
     try {
-      await saveSession((current) => removeThreadFrom(current, pane.id));
+      await saveSession((current) => {
+        let next = removeThreadFrom(current, pane.id);
+        for (const cid of preview?.memberIds ?? []) next = removeThreadFrom(next, cid);
+        return next;
+      });
     } catch (error) {
       setNotice(`Couldn't take “${pane.title}” off the list, so nothing was deleted: ${words(error)}`);
       return;
     }
-    if (openId === pane.id) setOpenId(null);
+    if (openId === pane.id || (preview?.memberIds ?? []).includes(openId ?? "")) setOpenId(null);
     // A deleted thread must leave the open set too, or a swipe would land on a page that opens nothing.
-    setOpenThreads((list) => withoutOpenThread(list, threadKey({ id: pane.id, hostId }, hostId)));
+    setOpenThreads((list) => {
+      let next = withoutOpenThread(list, threadKey({ id: pane.id, hostId }, hostId));
+      for (const cid of preview?.memberIds ?? []) next = withoutOpenThread(next, threadKey({ id: cid, hostId }, hostId));
+      return next;
+    });
     try {
-      await host.backend.roomDelete(pane.id);
+      await host.backend.roomDelete(pane.id, preview?.token);
     } catch (error) {
       setNotice(`“${pane.title}” left the list, but ${host.machine.name} kept its copy: ${words(error)}`);
     }
@@ -3006,6 +3085,82 @@ export function PhoneApp() {
     } catch (error) {
       setNotice(words(error));
     }
+  }
+
+  /** A one-level sub-thread under the given thread, on the same machine and project. A thread in the
+   *  saved list is saved like a new thread: the host catalog on a server, the Mac's saved thread list
+   *  otherwise. A chat, or a Work thread made from one, lives only in its machine's list. A quote waits
+   *  in the new thread's box; nothing is sent. */
+  async function subThreadFrom(parent: AssistantVisiblePane, request: SubThreadRequest = {}) {
+    if (subThreadBusy.current) return;
+    const hId = sessionHost(parent);
+    const saved = panes.some((item) => item.id === parent.id && sessionHost(item) === hId);
+    if (parent.parentId || findRoom(chatView, hId, parent.id)?.parentId) return;
+    const host = hId ? phoneHost(hId) : null;
+    if (!host || toLink(host.connection.get().status) !== "online") { setNotice("Connect to this machine first."); return; }
+    if (host.backend.supports?.(SUB_THREADS_CAPABILITY) !== true) { setNotice("This machine doesn't support sub-threads yet."); return; }
+    const rights = saved ? null : rightsOf(hId);
+    if (rights && !rights.post) { setNotice(rights.postWhy); return; }
+    const serverCatalog = !saved || (host.machine.kind === "server" && host.supports("chat_rooms"));
+    if (!serverCatalog && (!mac || mac.status !== "online")) { setNotice(mac ? downLine(mac) : "Pair this phone with your Mac before saving a thread."); return; }
+    const id = crypto.randomUUID();
+    subThreadBusy.current = true;
+    try {
+      // The anchor is both numbers or neither.
+      await host.backend.call("sub_thread_create", { parentId: parent.id, id, ...(request.anchor ? { fromSeq: request.anchor.fromSeq, fromOriginSeq: request.anchor.fromOriginSeq } : {}) });
+      let childHost = hId;
+      if (!serverCatalog) {
+        const child: Pane = { id, workspaceId: parent.workspaceId, kind: "chat", title: "New sub-thread", parentId: parent.id, activeAt: Date.now(), ...(parent.mount ? { mount: parent.mount } : {}) };
+        childHost = sessionHost(child);
+        try {
+          await saveSession((current) => current.panes.some((item) => item.id === id) ? current : { ...current, panes: [...current.panes, child] });
+        } catch (error) {
+          await host.backend.roomDelete(id).catch(() => {});
+          throw error;
+        }
+      }
+      const listed = await refreshChats(hId).catch(() => null);
+      // The key `openKey` will be for the child once it is open.
+      if (request.quote) addSubThreadQuote(threadKey({ id }, childHost), request.quote);
+      setFolded((all) => ({ ...all, [`sub:${subThreadKey(hId, parent.id)}`]: false }));
+      if (saved) openThread(id);
+      else if (listed?.some((row) => row.id === id)) openChatRow({ hostId: hId, id });
+      else setNotice("The sub-thread was created, but this phone couldn't load it yet. Open it from Threads.");
+    } catch (error) {
+      setNotice(`Could not create sub-thread: ${words(error)}`);
+    } finally {
+      subThreadBusy.current = false;
+    }
+  }
+
+  function addSubThreadQuote(key: string, quote: ReplyQuote) {
+    setQuotes((all) => ({ ...all, [key]: withQuote(all[key] ?? [], quote) }));
+  }
+
+  /** The icon under a reply (no `part`) starts a sub-thread from it. Add to sub-thread quotes the `part`
+   *  into a new one, or asks which when the thread already has some. */
+  function subThreadFromMessage(parent: AssistantVisiblePane, message: Message, part?: string) {
+    if (stillUpdating()) return;
+    const hostId = sessionHost(parent);
+    const anchor = phoneHost(hostId)?.backend.supports?.(SUB_THREADS_ANCHOR_CAPABILITY) === true ? subThreadAnchor(message) : undefined;
+    if (part === undefined) {
+      if (anchor) void subThreadFrom(parent, { anchor });
+      return;
+    }
+    const quote = partQuote(message, part, nameIn);
+    const saved = panes.map((pane) => ({ ...pane, hostId: sessionHost(pane) }));
+    const listed = (chatView.hosts[hostId]?.rooms ?? []).filter((row) => !row.movedTo && !saved.some((pane) => pane.id === row.id && pane.hostId === row.hostId));
+    const targets = subThreadTargets([...saved, ...listed], hostId, parent.id);
+    if (!targets.length) { void subThreadFrom(parent, { anchor, quote }); return; }
+    setSubThreadPick({ key: threadKey(parent, hostId), parent, hostId, anchor, quote, targets });
+  }
+
+  /** Add the quote to an existing sub-thread's box, leaving what was typed there, and open it. */
+  function addToSubThread(hostId: string, id: string, quote: ReplyQuote) {
+    setSubThreadPick(null);
+    addSubThreadQuote(threadKey({ id }, hostId), quote);
+    if (panes.some((pane) => pane.id === id && sessionHost(pane) === hostId)) openThread(id);
+    else openChatRow({ hostId, id });
   }
 
   /** Fork from one message on the same machine and project: the new thread keeps the history up to and including it. */
@@ -3359,6 +3514,11 @@ export function PhoneApp() {
   // finishes, for the amber dot on ⋯; the folder in use comes from the thread already loaded.
   const [worktreesOpen, setWorktreesOpen] = useState(false);
   useEffect(() => { setWorktreesOpen(false); }, [openId, openHostId]);
+  useEffect(() => { setSubThreadPick(null); }, [openKey, tab]);
+  // Sub-threads of the open thread. A task's thread belongs to its assistant, so it gets none.
+  const subThreadBackend = openPane && !openPane.assistantTaskId ? phoneHost(openHostId)?.backend : undefined;
+  const canSubThread = subThreadBackend?.supports?.(SUB_THREADS_CAPABILITY) === true && (!(openChat || openWork) || rightsOf(openHostId).post);
+  const subThreadBlocked = openPane && (openPane.parentId || openChat?.parentId || openWork?.parentId || findRoom(chatView, openHostId, openPane.id)?.parentId) ? ONE_LEVEL_MAX : undefined;
   const suggestionHost = phoneHost(openHostId);
   const supportsSuggestions = suggestionHost?.supports("reply_suggestions_v1");
   const gitHost = openPane && !openChat && !viewingPending && !openPane.assistantTaskId && openPath ? phoneHost(openHostId) : null;
@@ -3410,7 +3570,7 @@ export function PhoneApp() {
     ? linkedQuestionForm(openRoom.asks, openRoom.runId, linkedQuestion) : { kind: "none" as const };
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
   const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
-  const covered = showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen;
+  const covered = showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
   const cardHostId = openRoom && cardHost && cardConnection?.status.kind === "connected"
     && !openChat?.movedTo && !openChat?.promotedTo && !openChat?.trashedAt && !openChat?.archived
     ? JSON.stringify([isPaired(cardHost.machine) ? cardHost.machine.hostEndpointId : cardHost.machine.id, cardConnection.status.hostId]) : undefined;
@@ -3704,6 +3864,13 @@ export function PhoneApp() {
             toIds={openRoom && answerers?.paneId === openRoom.id ? answerers.ids : null}
             crewShut={viewingPending ? false : crewShut}
             chipStyle={chipStyle}
+            replyNames={replyNames}
+            modelName={(id, model) => {
+              const config = openRoom?.configs.find((item) => item.id === id);
+              const backend = config?.backend;
+              const groups = !config || !openLink ? [] : botGroups(config, backend?.kind === "agent" ? offered[`${openLink.id}:${backend.tool}`] ?? [] : [], backend?.kind === "open_ai_compatible" ? apiOffered[apiAccountKey(openLink.id, backend)]?.models ?? [] : []);
+              return modelWords(model === undefined ? modelSetting(config) : model, groups);
+            }}
             workingPhrases={openPane ? findRoom(catalog, openHostId, openPane.id)?.workingPhrases : undefined}
             thinkingIndicator={thinkingIndicator}
             onCrew={foldCrew}
@@ -3812,6 +3979,9 @@ export function PhoneApp() {
                 if (stillUpdating()) return;
                 void forkFrom(openPane, seq);
               },
+              onSubThread: canSubThread ? (message, part) => subThreadFromMessage(openPane, message, part) : undefined,
+              subThreadAnchors: subThreadBackend?.supports?.(SUB_THREADS_ANCHOR_CAPABILITY) === true,
+              subThreadBlocked,
             }}
             goingBack={goingBack}
             onGoingBack={setGoingBack}
@@ -3842,8 +4012,9 @@ export function PhoneApp() {
             tldr={tldrOf(openKey)}
             onTldr={() => openKey && setTldr(openKey, !tldrOf(openKey))}
             onStopPlanning={() => { void stopPlanning(); }}
-            runner={runner} runnerHostOffset={runnerHostOffset} runnerEndRequest={runnerEndRequest} onRunnerAction={onRunnerAction} runnerShowRequest={runnerShowRequest} onRunnerEndCancel={()=>{runnerClear.current=false;}} onRunnerReview={reviewRunnerChanges}
-            runnerSetup={runnerMode&&!runnerUnfinished?<RunnerSetup config={runnerConfig} onConfig={setRunnerConfig} participants={(room?.configs??[]).map(p=>({id:p.id,name:p.display_name}))} kind={runnerMode} interval={runnerInterval} onInterval={setRunnerInterval} limits={runnerLimits} onLimits={setRunnerLimits} onCancel={()=>setRunnerMode(null)}/>:null}
+            runner={runner} runnerHostOffset={runnerHostOffset} onRunnerAction={onRunnerAction} onRunnerReview={reviewRunnerChanges}
+            runnerSheetOpen={runnerSheet} onRunnerSheet={setRunnerSheetOpen} onRunnerInterval={updateRunnerInterval}
+            runnerSetup={runnerMode&&!runnerUnfinished?<RunnerStartBar kind={runnerMode} objective={draftFor(openKey ?? openId).text} intervalSeconds={runnerInterval} onInterval={setRunnerInterval} onCancel={()=>{setRunnerMode(null);}} onStart={startRunner}/>:null}
 
             onRetry={() => phoneHost(openLink.id)?.connection.retryNow()}
             onOpenOther={(hostId) => {
@@ -3857,6 +4028,39 @@ export function PhoneApp() {
             onSheet={openChat ? (kind) => { if (kind === "where") setChatSheet({ kind: "where" }); } : openSheet}
             onOpenComposer={openComposer}
             onPasteFiles={(files) => readAttachments(openKey ?? openId, files)}
+            onOpenLink={(target) => {
+              if (isThreadCitationUrl(target)) {
+                const parsed = parseThreadCitationLink(target);
+                const sourceHost = openHostId || "local";
+                const sourceId = openPane?.id ?? openChat?.id ?? "";
+                if (!parsed || !sourceId) { setNotice("Source unavailable."); return; }
+                const allRows: Array<{ id: string; hostId: string; parentId?: string; trashedAt?: number | null }> = [
+                  ...(chatView.hosts[sourceHost]?.rooms ?? []).map((row) => ({ id: row.id, hostId: row.hostId, parentId: row.parentId, trashedAt: row.trashedAt })),
+                  ...panes.map((pane) => {
+                    const ws = workspaces.find((item) => item.id === pane.workspaceId);
+                    return { id: pane.id, hostId: ws ? workspaceHost(ws) : "local", parentId: pane.parentId, trashedAt: null };
+                  }),
+                ];
+                if (!canNavigateThreadCitation(sourceHost, sourceId, parsed.roomId, allRows)) {
+                  setNotice("Source unavailable.");
+                  return;
+                }
+                const targetChat = findRoom(chatView, sourceHost, parsed.roomId);
+                const targetPane = panes.find((item) => {
+                  const ws = workspaces.find((w) => w.id === item.workspaceId);
+                  return item.id === parsed.roomId && (ws ? workspaceHost(ws) : "local") === sourceHost;
+                });
+                if (targetChat && targetChat.kind === "chat") {
+                  openChatRow(targetChat);
+                } else if (targetPane) {
+                  openThread(targetPane.id);
+                } else {
+                  setNotice("Source unavailable.");
+                }
+                return;
+              }
+              if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener");
+            }}
             chat={chatExtras}
           />
           </MediaPinContext.Provider>
@@ -3931,9 +4135,38 @@ export function PhoneApp() {
                     <ReplySuggestionsSetting backend={host.backend} hostName={link.name} />
                   </div>;
               })}
+              {links.map(link => {
+                const host = phoneHost(link.id);
+                return link.status === "online" && host?.supports("telemetry_layer_v1") &&
+                  <div className="ph-srow ph-preference ph-suggestion-setting ph-telemetry-setting" key={`telemetry-${link.id}`}>
+                    <TelemetryLayerSetting backend={host.backend} hostName={link.name} />
+                  </div>;
+              })}
               <LockRow />
               <button type="button" className="ph-srow ph-preference" onClick={() => setTab("log")}><span className="ph-grow"><strong>Connection log</strong><small>Leaving and coming back, and thread load times</small></span><ChevronRight size={15} /></button>
             </div>
+            {(() => {
+              const gitLinks = links.filter((link) => {
+                const host = phoneHost(link.id);
+                return link.status === "online" && Boolean(host?.supports("git_settings_v1"));
+              });
+              if (gitLinks.length === 0) return null;
+              return (
+                <section aria-labelledby="ph-settings-git">
+                  <div className="ph-section" id="ph-settings-git">Git</div>
+                  <div className="ph-list">
+                    {gitLinks.map((link) => {
+                      const host = phoneHost(link.id)!;
+                      return (
+                        <div className="ph-srow ph-preference ph-suggestion-setting ph-git-setting" key={`git-${link.id}`}>
+                          <AgentsOpenPullRequestsSetting backend={host.backend} hostName={link.name} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })()}
             {(() => {
               const devLine = formatDevServerLine(import.meta.env.DEV, typeof window !== "undefined" ? window.location.href : undefined);
               return (
@@ -4031,6 +4264,14 @@ export function PhoneApp() {
               <p>Choose how agents look in the thread bar. Saved on this phone.</p>
               {chipSaveError && <p className="ph-banner" role="alert">This chip style is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
               <ChipStylePicker value={chipStyle} onChange={changeChipStyle} />
+            </section>
+            <section className="appearance-section" aria-labelledby="phone-reply-names-heading">
+              <h3 id="phone-reply-names-heading">Name on replies</h3>
+              <p>What shows above each reply in a conversation. Older replies show only the agent's name.</p>
+              {replyNamesSaveError && <p className="ph-banner" role="alert">This choice is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
+              <div className="ph-segment" role="radiogroup" aria-label="Name on replies">
+                {REPLY_NAME_CHOICES.map((choice) => <button key={choice.value} type="button" role="radio" aria-checked={replyNames === choice.value} onClick={() => changeReplyNames(choice.value)}>{choice.label}</button>)}
+              </div>
             </section>
             <div className="appearance-settings">
               {thinkingSaveError && <p className="ph-banner" role="alert">This indicator is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
@@ -4380,6 +4621,9 @@ export function PhoneApp() {
                   <ChevronRight size={18} />
                 </button>
               )}
+              {menuPane.kind === "chat" && (
+                <MenuRow label="New sub-thread" detail={menuPane.parentId ? "1-level max" : "Separate thread under this thread"} disabled={Boolean(menuPane.parentId)} onClick={() => { void subThreadFrom(menuPane); }} />
+              )}
               <MenuRow label={menuPane.pinned ? "Unpin" : "Pin"} onClick={() => { patchPane(menuPane, { pinned: !menuPane.pinned }); setMenu(null); }} />
               <MenuRow label="Rename…" onClick={() => setMenu({ kind: "rename", id: menuPane.id, text: menuPane.title })} />
               {!menuPane.unread && <MenuRow label="Mark as unread" onClick={() => { patchPane(menuPane, { unread: true }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />}
@@ -4389,7 +4633,21 @@ export function PhoneApp() {
               )}
               <MenuRow label="Artifacts" detail="Pages, drawings and documents its replies made" onClick={() => setMenu({ kind: "artifacts", id: menuPane.id })} />
               <MenuRow label="Archive" danger onClick={() => { patchPane(menuPane, { archived: true, pinned: false }); setMenu(null); if (openId === menuPane.id) setOpenId(null); }} />
-              <MenuRow label="Delete thread…" danger onClick={() => setMenu({ kind: "delete", id: menuPane.id })} />
+              <MenuRow label="Delete thread…" danger onClick={() => {
+                const target = menuPane;
+                const ws = workspaces.find((item) => item.id === target.workspaceId) ?? null;
+                const hId = ws ? workspaceHost(ws) : "local";
+                const host = phoneHost(hId);
+                const needsPreview = Boolean(host && toLink(host.connection.get().status) === "online" && host.backend.supports?.(SUB_THREADS_CAPABILITY) === true);
+                setMenu({ kind: "delete", id: target.id, previewLoading: needsPreview });
+                if (needsPreview && host) {
+                  host.backend.call<SubThreadDeletePreview>("room_delete_preview", { id: target.id }).then((preview) => {
+                    setMenu((cur) => (cur?.kind === "delete" && cur.id === target.id ? { ...cur, preview, previewLoading: false, previewError: undefined } : cur));
+                  }).catch((error: unknown) => {
+                    setMenu((cur) => (cur?.kind === "delete" && cur.id === target.id ? { ...cur, previewLoading: false, previewError: `Could not check sub-threads: ${words(error)}` } : cur));
+                  });
+                }
+              }} />
             </Sheet>
           );
         })()}
@@ -4492,17 +4750,19 @@ export function PhoneApp() {
           );
         })()}
         {menu?.kind === "delete" && menuPane && (() => {
-          const asked = deleteThreadWords(menuPane.title);
+          const asked = deleteThreadWords(menuPane.title, menu.preview?.count ?? 0);
           const workspace = workspaces.find((item) => item.id === menuPane.workspaceId) ?? null;
           const hostId = workspace ? workspaceHost(workspace) : "local";
           const host = phoneHost(hostId);
           // The host decides, from this phone's level on that machine; the phone only says so before trying.
-          const why = deleteThreadGate({ paired: !!host, online: !!host && toLink(host.connection.get().status) === "online", full: true, machine: host?.machine.name ?? "its machine" });
+          const why = deleteThreadGate({ paired: !!host, online: !!host && toLink(host.connection.get().status) === "online", full: true, machine: host?.machine.name ?? "its machine" })
+            || (menu.previewLoading ? "Checking sub-threads…" : null)
+            || (menu.previewError ?? null);
           return (
             <Sheet title={asked.title} onClose={() => setMenu(null)}>
               <p className="ph-sheet-text">{asked.body}</p>
               {why && <p className="ph-sheet-text ph-quiet">{why}</p>}
-              <button type="button" className="danger ph-wide" disabled={!!why} onClick={() => void deleteThread(menuPane)}>{asked.action}</button>
+              <button type="button" className="danger ph-wide" disabled={!!why} onClick={() => void deleteThread(menuPane, menu.preview)}>{asked.action}</button>
               <button type="button" className="ph-plain ph-wide" onClick={() => setMenu(null)}>Cancel</button>
             </Sheet>
           );
@@ -4518,7 +4778,7 @@ export function PhoneApp() {
         )}
         {menu?.kind === "project" && menuProject && (() => {
           const link = hostOf(menuProject);
-          const count = panes.filter((pane) => pane.workspaceId === menuProject.id && pane.kind === "chat" && !pane.archived).length;
+          const count = panes.filter((pane) => pane.workspaceId === menuProject.id && pane.kind === "chat" && !pane.archived && !pane.parentId).length;
           return (
             <Sheet title={menuProject.name} onClose={() => setMenu(null)}>
               <div className="ph-card">
@@ -4590,6 +4850,14 @@ export function PhoneApp() {
             <MenuRow label="Close chat" detail="Closes its window. Stays in Threads" onClick={() => closeThread(threadKey({ id: sheetChat.id, hostId: sheetChat.hostId }, sheetChat.hostId))} />
             <MenuRow label="Agents" detail={`${sheetChat.bots.length} in this chat`} onClick={() => setChatSheet({ kind: "bots", hostId: sheetChat.hostId, id: sheetChat.id })} />
             {sheetRights?.post ? <>
+              <MenuRow label="New sub-thread" detail={sheetChat.parentId ? "1-level max" : "Separate thread under this chat"} disabled={Boolean(sheetChat.parentId)} onClick={() => {
+                if (sheetChat.parentId) return;
+                const row = sheetChat;
+                const host = hostsRef.current.find((item) => item.machine.id === row.hostId);
+                if (!host) { setNotice("Connect to this machine first."); return; }
+                const id = crypto.randomUUID();
+                host.backend.call("sub_thread_create", { parentId: row.id, id }).then(() => { setChatSheet(null); void refreshChats(row.hostId); }, (error: unknown) => setNotice(words(error)));
+              }} />
               <MenuRow label="Where this chat runs" detail={chatMachine(sheetChat.hostId).name} onClick={() => setChatSheet({ kind: "where", hostId: sheetChat.hostId, id: sheetChat.id })} />
               {!sheetChat.promotedTo && <MenuRow label="Move to a Work thread…" onClick={() => setChatSheet({ kind: "move", hostId: sheetChat.hostId, id: sheetChat.id })} />}
               <MenuRow label="Rename…" onClick={() => setChatSheet({ kind: "rename", hostId: sheetChat.hostId, id: sheetChat.id, text: sheetChat.title })} />
@@ -4609,6 +4877,14 @@ export function PhoneApp() {
             <MenuRow label="Close thread" detail="Closes its window. Stays in Threads" onClick={() => closeThread(threadKey({ id: sheetChat.id, hostId: sheetChat.hostId }, sheetChat.hostId))} />
             {sheetChat.promotedFrom && findRoom(chatView, sheetChat.hostId, sheetChat.promotedFrom) && <MenuRow label="Open the chat it came from" onClick={() => openChatRow({ hostId: sheetChat.hostId, id: sheetChat.promotedFrom! })} />}
             {sheetRights?.post ? <>
+              <MenuRow label="New sub-thread" detail={sheetChat.parentId ? "1-level max" : "Separate thread under this thread"} disabled={Boolean(sheetChat.parentId)} onClick={() => {
+                if (sheetChat.parentId) return;
+                const row = sheetChat;
+                const host = hostsRef.current.find((item) => item.machine.id === row.hostId);
+                if (!host) { setNotice("Connect to this machine first."); return; }
+                const id = crypto.randomUUID();
+                host.backend.call("sub_thread_create", { parentId: row.id, id }).then(() => { setChatSheet(null); void refreshChats(row.hostId); }, (error: unknown) => setNotice(words(error)));
+              }} />
               <MenuRow label="Rename…" onClick={() => setChatSheet({ kind: "rename", hostId: sheetChat.hostId, id: sheetChat.id, text: sheetChat.title })} />
               <MenuRow label={sheetChat.archived ? "Unarchive" : "Archive"} danger={!sheetChat.archived} onClick={() => {
                 const row = sheetChat;
@@ -4645,6 +4921,7 @@ export function PhoneApp() {
               blocked=""
               unconfirmed={promoteTicket(sheetChat) ?? null}
               listFolder={(path) => { const host = phoneHost(sheetChat.hostId); return host ? host.backend.listFolder(path) : Promise.reject(new Error("That machine isn't paired with this phone.")); }}
+              createFolder={(parent, name) => { const host = phoneHost(sheetChat.hostId); return host ? host.backend.createFolder(parent, name) : Promise.reject(new Error("That machine isn't paired with this phone.")); }}
               onMove={(cwd, access) => promoteChat(sheetChat, cwd, access)} onStartOver={() => startPromoteOver(sheetChat)} />
           </Sheet>
         )}
@@ -4654,13 +4931,76 @@ export function PhoneApp() {
               onLater={() => setChatSheet(null)} onDiscard={() => { dropLegacy(); setChatSheet(null); }} />
           </Sheet>
         )}
+        {subThreadPick && (
+          <Sheet title="Add to sub-thread" onClose={() => setSubThreadPick(null)}>
+            <MenuRow label={START_NEW_SUB_THREAD} onClick={() => { const pick = subThreadPick; setSubThreadPick(null); void subThreadFrom(pick.parent, { anchor: pick.anchor, quote: pick.quote }); }} />
+            {subThreadPick.targets.map((target) => (
+              <MenuRow key={target.id} label={`↳ ${target.title}`} detail={subThreadUsed(target)} onClick={() => addToSubThread(subThreadPick.hostId, target.id, subThreadPick.quote)} />
+            ))}
+          </Sheet>
+        )}
         {browse && (
-          <Sheet title="Choose a folder" onClose={() => setBrowse(null)}>
+          <Sheet title="Choose a folder" onClose={() => { setBrowse(null); setCreatingFolder(false); setNewFolderName(""); setCreateFolderBusy(false); }}>
             <p className="ph-sheet-text">{browse.projectName ? `For ${browse.projectName} on ${linkOf(browse.hostId)?.name ?? browse.hostId}.` : `New project on ${linkOf(browse.hostId)?.name ?? browse.hostId}.`}{browse.macCopy ? ` This is a separate copy from ${mac?.name ?? "your Mac"}'s. Nothing is copied over.` : ""}</p>
             {browse.error && <p className="ph-sheet-text ph-red">{browse.error}</p>}
             {!browse.listing && !browse.error && <p className="ph-sheet-text">Opening {linkOf(browse.hostId)?.name ?? "the machine"}…</p>}
             {browse.listing && <>
               <p className="ph-path">{browse.listing.path}</p>
+              {createFolderUnsupportedHost !== browse.hostId && !creatingFolder && (
+                <button type="button" className="ph-srow" disabled={createFolderBusy} onClick={() => { setCreatingFolder(true); setNewFolderName(""); setBrowse((current) => current ? { ...current, error: "" } : current); }}>
+                  <span className="ph-srow-icon"><Plus size={18} /></span><span className="ph-grow"><strong>New folder</strong></span>
+                </button>
+              )}
+              {creatingFolder && (
+                <div className="ph-srow" style={{ gap: 8 }}>
+                  <input type="text" className="ph-grow" autoFocus placeholder="Folder name" aria-label="New folder name"
+                    value={newFolderName} onChange={(event) => { setNewFolderName(event.target.value); setBrowse((current) => current ? { ...current, error: "" } : current); }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        const trimmed = newFolderName.trim();
+                        const host = phoneHost(browse.hostId);
+                        if (!trimmed || !host || createFolderBusy) return;
+                        setCreateFolderBusy(true);
+                        void host.backend.createFolder(browse.listing?.path ?? null, trimmed)
+                          .then((listing) => { setBrowse((current) => current ? { ...current, listing, path: listing.path, error: "" } : current); setCreatingFolder(false); setNewFolderName(""); })
+                          .catch((error) => {
+                            if (createFolderUnsupported(error)) {
+                              setCreateFolderUnsupportedHost(browse.hostId);
+                              setCreatingFolder(false);
+                              setBrowse((current) => current ? { ...current, error: `Update apex-daemon on ${linkOf(browse.hostId)?.name ?? browse.hostId} to create folders.` } : current);
+                            } else {
+                              setBrowse((current) => current ? { ...current, error: words(error) } : current);
+                            }
+                          })
+                          .finally(() => setCreateFolderBusy(false));
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        setCreatingFolder(false);
+                        setNewFolderName("");
+                      }
+                    }} />
+                  <button type="button" className="primary" disabled={createFolderBusy || !newFolderName.trim()} onClick={() => {
+                    const trimmed = newFolderName.trim();
+                    const host = phoneHost(browse.hostId);
+                    if (!trimmed || !host || createFolderBusy) return;
+                    setCreateFolderBusy(true);
+                    void host.backend.createFolder(browse.listing?.path ?? null, trimmed)
+                      .then((listing) => { setBrowse((current) => current ? { ...current, listing, path: listing.path, error: "" } : current); setCreatingFolder(false); setNewFolderName(""); })
+                      .catch((error) => {
+                        if (createFolderUnsupported(error)) {
+                          setCreateFolderUnsupportedHost(browse.hostId);
+                          setCreatingFolder(false);
+                          setBrowse((current) => current ? { ...current, error: `Update apex-daemon on ${linkOf(browse.hostId)?.name ?? browse.hostId} to create folders.` } : current);
+                        } else {
+                          setBrowse((current) => current ? { ...current, error: words(error) } : current);
+                        }
+                      })
+                      .finally(() => setCreateFolderBusy(false));
+                  }}>Create</button>
+                  <button type="button" onClick={() => { setCreatingFolder(false); setNewFolderName(""); }}>Cancel</button>
+                </div>
+              )}
               {browse.listing.parent !== null && <button type="button" className="ph-srow" onClick={() => { void phoneHost(browse.hostId)?.backend.listFolder(browse.listing?.parent ?? null).then((listing) => setBrowse((current) => current ? { ...current, listing, path: listing.path, error: "" } : current)).catch((error) => setNotice(words(error))); }}><span className="ph-srow-icon"><ArrowLeft size={18} /></span><span className="ph-grow"><strong>Up</strong></span></button>}
               {browse.listing.folders.map((name) => (
                 <button key={name} type="button" className="ph-srow" onClick={() => {
@@ -4969,9 +5309,9 @@ const apiModelName = (models: ApiModel[], id: string) => models.find((m) => m.id
 /** One API account on one machine: its address and the name its key is saved under. */
 const apiAccountKey = (hostId: string, backend: { base_url: string; api_key_env: string | null }) => `${hostId}:${backend.base_url.trim().replace(/\/+$/, "")}|${backend.api_key_env ?? ""}`;
 
-function MenuRow({ label, detail, danger, onClick }: { label: string; detail?: string; danger?: boolean; onClick(): void }) {
+function MenuRow({ label, detail, danger, disabled, onClick }: { label: string; detail?: string; danger?: boolean; disabled?: boolean; onClick(): void }) {
   return (
-    <button type="button" className={`ph-srow${danger ? " ph-red" : ""}`} onClick={onClick}>
+    <button type="button" className={`ph-srow${danger ? " ph-red" : ""}`} disabled={disabled} onClick={onClick}>
       <span className="ph-grow"><strong>{label}</strong>{detail && <small>{detail}</small>}</span>
     </button>
   );
@@ -5010,7 +5350,9 @@ function ThreadView(props: {
   toIds: string[] | null;
   workingPhrases?: readonly string[];
   /** The bot bar is folded into the title bar; the phone remembers this for every thread. */
-  crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator | null; onCrew(shut: boolean): void;
+  /** What the heading over a reply names, and a model in words: the one a reply recorded, or with none given the agent's current one. */
+  replyNames?: ReplyNames; modelName?(id: string, model?: string | null): string | null;
+  crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator; onCrew(shut: boolean): void;
   botOpen: string | null; onBot(id: string, pull: BotPull | null): void;
   /** Open the Bots sheet: add a bot to this thread, or take one out. */
   onBots(): void;
@@ -5042,7 +5384,8 @@ function ThreadView(props: {
   /** Swiping between threads: the ones on either side, and where this one sits among the open ones. */
   swipe: { next: SwipeRow | null; previous: SwipeRow | null; place: { at: number; of: number } | null };
   onSwipe(to: "next" | "previous"): void;
-  runner: RunnerSnapshot|null; runnerHostOffset:number; runnerEndRequest:number; runnerShowRequest:number; onRunnerEndCancel():void; onRunnerAction(action:RunnerActionTag,limits?:RunnerLimits):void; onRunnerReview():void; runnerSetup:ReactNode;
+  /** The goal or loop in this thread, if any: one quiet line in the transcript, a pill in the header, everything else in the sheet. */
+  runner: RunnerSnapshot|null; runnerHostOffset:number; onRunnerAction(action:RunnerActionTag,limits?:RunnerLimits):void; onRunnerReview():void; runnerSetup:ReactNode; runnerSheetOpen:boolean; onRunnerSheet(open:boolean):void; onRunnerInterval?(seconds:number):void;
 
   /** TL;DR mode: every bot is asked for a short answer. */
   tldr: boolean; onTldr(): void;
@@ -5061,14 +5404,26 @@ function ThreadView(props: {
     onGoBack(message: Message): void;
     /** Absent where a thread can't be forked. */
     onFork?: (seq: number) => void;
+    /** Start a sub-thread from a reply, or add the picked `part` to one. Absent where a thread can't have them. */
+    onSubThread?: (message: Message, part?: string) => void;
+    /** The machine can anchor a sub-thread to a reply; without it there's no icon under replies. */
+    subThreadAnchors?: boolean;
+    /** Why this thread can't have sub-threads of its own. */
+    subThreadBlocked?: string;
   };
   /** The Retry or Revert question open under a message. */
   goingBack: GoingBack | null; onGoingBack(next: GoingBack | null): void; onAnswerGoBack(always: boolean): void;
   /** Set for a talk-only chat: no folder, no files, and its own outbox that outlives the app. */
   chat?: ChatThreadExtras;
+  /** Open a web link or internal linked-thread citation (`apex-thread://...`). */
+  onOpenLink?: (target: string) => void;
   /** An agent copy in the Worktrees pane (opened from ⋯) needs you: ⋯ wears an amber dot. */
   worktreesNeedYou?: boolean;
 }) {
+  const openMarkdownLink = (target: string) => {
+    if (props.onOpenLink) { props.onOpenLink(target); return; }
+    if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener");
+  };
   const paused = props.link.status !== "online";
   const decisionBackend = props.suggestionHost?.backend ?? null;
   const latest = props.messages.at(-1);
@@ -5180,6 +5535,8 @@ function ThreadView(props: {
         pinned={props.pins.some((pin) => pinSource(pin) === message.seq)} pinning={props.pinning} onPin={() => actions.onPin(message)}
         busy={working.length > 0} onGoBack={() => actions.onGoBack(message)}
         onFork={actions.onFork && (() => actions.onFork?.(message.seq))}
+        onSubThread={actions.onSubThread && actions.subThreadAnchors && message.speaker.kind === "bot" ? () => actions.onSubThread?.(message) : undefined}
+        subThreadBlocked={actions.subThreadBlocked}
         asking={going !== null} />
       {going && <GoBackAsk going={going} who={who || "the agent"} nameOf={(id) => person(id).display_name}
         onScope={(scope) => props.onGoingBack({ ...going, scope })}
@@ -5392,14 +5749,23 @@ function ThreadView(props: {
     </span>
   );
   const among = place ? `, ${place.at + 1} of ${place.of} open` : "";
+  // A quiet pill in the title bar keeps the run reachable once its line has scrolled away, and says
+  // nothing at all once it is over.
+  const runnerStatus = runnerStatusPill(props.runner);
+  const runnerPill = runnerStatus === null ? null : {
+    label: runnerStatus,
+    needs: runnerStatus === 'Needs you',
+    kind: props.runner?.kind === 'loop' ? 'loop' : 'goal',
+  };
 
   const queueCopy = props.queueing && props.to ? phoneQueueCopy(props.to) : null;
   // One round button: the mic while the box is empty, Send once it has something; while live the call pill stays beside Send.
   const round = composerButton({ hasContent: props.draft.text.trim() !== "" || props.draft.files.length > 0, canCall: !!props.call, live: props.callSlot.live, look: "pill" });
   const asking = (id: string) => props.approvals.some((card) => card.id === id);
-  const by = (id: string, live = false) => {
+  const by = (id: string, live = false, model?: string | null) => {
     const who = person(id);
-    return <div className="ph-by" style={{ "--agent-color": who.look.color } as CSSProperties}><Avatar seed={who.look.seed} color={who.look.color} size="sm" working={live && !asking(id)} /><span>{who.display_name}</span></div>;
+    const { title, subtitle } = replyHeading(props.replyNames ?? DEFAULT_REPLY_NAMES, who.display_name, props.modelName?.(id, model) ?? null);
+    return <div className="ph-by" style={{ "--agent-color": who.look.color } as CSSProperties}><Avatar seed={who.look.seed} color={who.look.color} size="sm" working={live && !asking(id)} /><span>{title}{subtitle && <small>{subtitle}</small>}</span></div>;
   };
   // The line /compact leaves, as on the desktop: tap it to read what the models now see instead.
   const compactedLine = (cut: NonNullable<Room["compaction"]>) => (
@@ -5429,6 +5795,11 @@ function ThreadView(props: {
               <Avatar key={participant.id} seed={participant.look.seed} color={participant.look.color} size="sm" working={participant.id in props.working && !asking(participant.id)} />
             ))}
             {props.participants.length > 3 && <b>+{props.participants.length - 3}</b>}
+          </button>
+        )}
+        {runnerPill && (
+          <button type="button" className={`rs-pill${runnerPill.needs ? " needs" : ""}`} aria-label={`${runnerPill.label}. Open ${runnerPill.kind} details`} aria-expanded={props.runnerSheetOpen} onClick={() => props.onRunnerSheet(true)}>
+            <span aria-hidden="true">◎</span><span className="rs-pill-text">{runnerPill.label}</span>
           </button>
         )}
         {props.draftThread
@@ -5559,10 +5930,10 @@ function ThreadView(props: {
         ) : (
           <section key={message.seq} className="ph-said" data-seq={message.seq}>
             <div className="ph-msg">
-              {by(message.speaker.id)}
+              {by(message.speaker.id, false, message.model ?? null)}
               {message.lateReplyFrom && <p className="late-reply-label">Late reply from {message.lateReplyFrom}</p>}
               {(() => {
-                const renderText = (text: string, final = false) => <div className="ph-md"><Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} fence={(code) => (code.language === CARD_LANGUAGE
+                const renderText = (text: string, final = false) => <div className="ph-md"><Markdown text={text} onOpen={openMarkdownLink} fence={(code) => (code.language === CARD_LANGUAGE
                 ? <ThreadCard threadId={props.paneId} hostId={props.link.id} source={code.text} seq={message.seq} author={message.speaker.kind === "bot" ? person(message.speaker.id).display_name : "Human"} versions={versions} answers={null} readOnly autoStartKey={generatedCandidate?.key}
                   renderGenerated={final && generatedCandidate?.source === code.text && nativeCards && props.cardHostId && !props.load?.failed && (props.cardSessionFresh || props.stale || props.load) ? (card, version) =>
                     <PhoneGeneratedCard key={JSON.stringify([props.link.id, props.paneId, message.seq, code.text, props.cardEpoch])}
@@ -5572,7 +5943,7 @@ function ThreadView(props: {
                         const author = message.speaker.kind === "bot" ? person(message.speaker.id).display_name : "";
                         props.onDraft(discussDraft(props.draft.text, `From ${author}'s interface "${card.title}" (v${version}):\n${snapshot}`));
                         inputRef.current?.focus();
-                      }} /> : undefined} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />
+                      }} /> : undefined} onOpen={openMarkdownLink} />
                 : undefined)} /></div>;
                 const saved = savedEntry(props.stepsIndex, message.seq);
                 return saved ? <SavedSteps key={`${props.link.id}:${props.paneId}:${message.seq}`} count={saved.count} todoCount={saved.todo_count} todoCompleted={saved.todo_completed} cached={props.loadedSteps.get(message.seq) ?? null} load={() => props.loadSteps(message.seq)} finalText={visibleReply(message.text)} renderText={renderText} renderFinalText={generatedCandidate?.seq === message.seq ? text => renderText(text, true) : undefined} /> : renderText(visibleReply(message.text), true);
@@ -5610,7 +5981,7 @@ function ThreadView(props: {
         {Object.entries(props.progress ?? {}).filter(([, turn]) => turn.outcome).map(([id, turn]) => {
           // A longer local partial survives host truncation; show its text once, above these retained tool details.
           const displayed = props.cut[id]?.text ? { ...turn, timeline: turn.timeline?.filter((entry) => entry.kind !== "text") } : turn;
-          return <InterruptedSteps key={`ended-${id}`} name={person(id).display_name} turn={displayed} renderText={(text) => <Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />} />;
+          return <InterruptedSteps key={`ended-${id}`} name={person(id).display_name} turn={displayed} renderText={(text) => <Markdown text={text} onOpen={openMarkdownLink} />} />;
         })}
         {/* Each bot's turn: one line with what it is doing and a Stop. Its chevron opens the steps and the reply so far. */}
         {working.map(([id, turn]) => {
@@ -5630,17 +6001,17 @@ function ThreadView(props: {
             <PhoneWorkingTurn key={`w-${id}`} name={name} doing={doing} header={by(id, true)} open={open}
               progressId={`ph-progress-${id}`} onToggle={() => watch(id)} stepCount={stepCount}
               time={elapsed(Math.max(0, now - turn.startedAt))} asking={asking(id)}
-              companion={companion} thinkingIndicator={props.thinkingIndicator ?? null}
+              companion={companion} thinkingIndicator={props.thinkingIndicator}
               workingPhrases={props.workingPhrases} activity={phaseLabel ? null : words}
               runKey={`${props.paneId}:${id}:${turn.startedAt}`}
               onStop={!paused ? () => props.onStop(id) : undefined}>
-              {structured && <div className="ph-progress"><WorkSteps turn={turn.work} live maxShown={MAX_STEPS_SHOWN} renderText={(text) => <Markdown text={text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} />} /></div>}
+              {structured && <div className="ph-progress"><WorkSteps turn={turn.work} live maxShown={MAX_STEPS_SHOWN} renderText={(text) => <Markdown text={text} onOpen={openMarkdownLink} />} /></div>}
               {open && (
                 <div id={`ph-progress-${id}`} className="ph-progress">
 
                   {!turn.work.structured && turn.steps.length > 0 && <PhoneActivitySteps name={name} steps={turn.steps} active={turn.phase === "tool"} />}
                   {turn.text && !(structured && turn.work.timeline?.length)
-                    ? <div className="ph-md ph-draft"><Markdown text={turn.text} onOpen={(target) => { if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener"); }} fence={(code) => (code.language === CARD_LANGUAGE ? <PreparingCard author={name} /> : undefined)} /></div>
+                    ? <div className="ph-md ph-draft"><Markdown text={turn.text} onOpen={openMarkdownLink} fence={(code) => (code.language === CARD_LANGUAGE ? <PreparingCard author={name} /> : undefined)} /></div>
                     : turn.steps.length === 0 && !turn.work.structured && <p className="ph-progress-none">Nothing to show yet. Steps and the reply appear here as {name} works.</p>}
                 </div>
               )}
@@ -5699,6 +6070,11 @@ function ThreadView(props: {
             </div>
           </section>
         ))}
+        {/* One quiet line for the goal or loop: no buttons and no reply box of its own. */}
+        {props.runner && !props.runner.dismissed && (
+          <RunnerProgressLine snapshot={props.runner} hostNowOffsetMs={props.runnerHostOffset}
+            nameOf={(id) => person(id).display_name} onOpenControls={() => props.onRunnerSheet(true)} />
+        )}
         <div ref={props.endRef} />
       </main>
         {far && dragX === 0 && (
@@ -5725,10 +6101,17 @@ function ThreadView(props: {
           props.actions?.onQuote(message, text);
           inputRef.current?.focus();
         }}
+        onSubThread={props.actions.onSubThread && ((seq, text) => {
+          const message = props.messages.find((m) => m.seq === seq);
+          if (message) props.actions?.onSubThread?.(message, text);
+        })}
+        subThreadBlocked={props.actions.subThreadBlocked}
         onExplain={(seq, text) => {
           const message = props.messages.find((m) => m.seq === seq);
           if (message) props.actions?.onExplain(message, text);
         }} />}
+      {/* The start bar stands on its own, above the pill: the composer keeps its shape throughout. */}
+      {props.runnerSetup}
       <form className={`ph-composer${props.plan ? " plan" : ""}${props.tldr ? " tldr" : ""}`} inert={props.covered} onSubmit={(event) => {
         event.preventDefault();
         if (props.tldr && props.gate.enabled && !props.sending && !props.attaching) wiggle(inputRef.current?.parentElement ?? null);
@@ -5782,8 +6165,6 @@ function ThreadView(props: {
           </div>
         )}
         {props.form}
-        <RunnerDrawer snapshot={props.runner} nameOf={(id) => person(id).display_name} hostNowOffsetMs={props.runnerHostOffset} composerRef={inputRef} platform="phone" endRequest={props.runnerEndRequest} showRequest={props.runnerShowRequest} onEndCancel={props.onRunnerEndCancel} onAction={props.onRunnerAction} onReviewChanges={props.onRunnerReview}/>
-        {props.runnerSetup}
         {props.plan && <button type="button" className="plan-chip ph-plan" aria-label="Plan is on. Turn it off" onClick={props.onStopPlanning}><span aria-hidden="true">◇</span><span className="plan-chip-label">Plan</span><span className="plan-chip-x" aria-hidden="true">✕</span></button>}
         {picking && picking.picks.length > 0 && (
           <div className="ph-mentions composer-bots" data-chip-style={props.chipStyle ?? "classic"} role="listbox" aria-label="Mention an agent">
@@ -5845,6 +6226,11 @@ function ThreadView(props: {
         {props.imageNotice && <p role="status" className="ph-caption warn">{props.imageNotice}</p>}
         {paused && <p className="ph-caption warn">{props.gate.reason}</p>}
       </form>
+      {props.runner && !props.runner.dismissed && props.runnerSheetOpen && (
+        <RunnerSheet snapshot={props.runner} hostNowOffsetMs={props.runnerHostOffset} nameOf={(id) => person(id).display_name}
+          onAction={props.onRunnerAction} onReviewChanges={props.onRunnerReview} onClose={() => props.onRunnerSheet(false)}
+          onUpdateInterval={props.onRunnerInterval} />
+      )}
     </>
   );
 }

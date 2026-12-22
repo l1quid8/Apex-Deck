@@ -57,6 +57,7 @@ mod tests {
                     plan: false,
                     checklists: Default::default(),
                     plan_runs: Default::default(),
+                    sub_thread_seed: None,
                 },
             }],
             evidence: vec![ConversationEvidence {
@@ -531,7 +532,7 @@ mod tests {
         duplicate_request.threads[0]
             .snapshot
             .transcript
-            .push(apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
+            .push(apex_core::Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
                 speaker: apex_core::Speaker::Human,
                 text: "Later unrelated response".into(),
                 seq: 0,
@@ -702,7 +703,7 @@ mod tests {
                 transcript: messages
                     .into_iter()
                     .enumerate()
-                    .map(|(seq, (speaker, text, at))| apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
+                    .map(|(seq, (speaker, text, at))| apex_core::Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None,
                         servers: vec![],
             skills: vec![],
             dropped_skills: vec![],
@@ -726,6 +727,7 @@ mod tests {
                 plan: false,
                 checklists: Default::default(),
                 plan_runs: Default::default(),
+                sub_thread_seed: None,
             },
         }
     }

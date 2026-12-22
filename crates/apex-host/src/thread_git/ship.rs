@@ -1,15 +1,22 @@
 //! `Deck ship <sha>`: when an agent's ship line may merge. Only the person's
 //! own words count (D1): read here from the thread, never from the agent.
 
+use crate::deck_notes::{self, BUSY, DONE, FAILED, KEPT, MERGED, NEXT, STOPPED, WAITING, WARN};
 use apex_core::{Access, Compaction, Message, Speaker};
 
-/// Deck's note after a merge, a cancel, and a pull request closed on GitHub.
-/// Each one ends the "ship it" before it.
-pub(crate) const MERGED_NOTE: &str = "Merged PR #";
-pub(crate) const CANCEL_NOTE: &str = "You cancelled the merge";
+/// Whether a Deck note reports a merge, a cancel, or a pull request closed on
+/// GitHub. Each one ends the "ship it" before it. Threads keep their old notes,
+/// so the wording from before ("Merged PR #42 into main…") still counts.
+pub(crate) fn ends_ship_it(note: &str) -> bool {
+    let headline = deck_notes::headline(note);
+    headline.starts_with("Merged PR #")
+        || headline.ends_with(" is merged.")
+        || headline.starts_with("You cancelled the merge")
+        || is_closed_note(&headline)
+}
 
-pub(crate) fn is_closed_note(text: &str) -> bool {
-    text.starts_with("PR #") && text.contains(" was closed without merging.")
+fn is_closed_note(headline: &str) -> bool {
+    headline.starts_with("PR #") && headline.contains(" was closed without merging.")
 }
 
 // A separator inside an identifier is not a request to merge.
@@ -40,8 +47,7 @@ pub(crate) fn ship_armed(transcript: &[Message], compaction: Option<&Compaction>
     for message in transcript[since..].iter().rev() {
         match &message.speaker {
             Speaker::Bot(id) if id.as_str() == "deck" => {
-                let text = message.text.as_str();
-                if text.starts_with(MERGED_NOTE) || text.starts_with(CANCEL_NOTE) || is_closed_note(text) {
+                if ends_ship_it(&message.text) {
                     return false;
                 }
             }
@@ -57,28 +63,85 @@ pub(crate) fn ship_armed(transcript: &[Message], compaction: Option<&Compaction>
     false
 }
 
-/// Deck's note once GitHub has merged: the merge commit, whether the Mac's
-/// main folder now has it, and what became of the person's own edits there.
-pub(crate) fn merged_note(pr: &str, merge_commit: Option<&str>, deferred: Option<&super::Deferral>, kept_edits: usize) -> String {
-    let at = merge_commit.map(|sha| format!(" into main at {}", sha.get(..8).unwrap_or(sha))).unwrap_or_default();
-    match deferred {
-        None if kept_edits == 0 => format!("Merged {pr}{at}. Your Mac's main is updated. Awaiting your test."),
+/// How many file names a note lists before it only counts the rest.
+const FILES_SHOWN: usize = 3;
+
+/// Deck's note once GitHub has merged: whether the Mac's main folder now has
+/// it, what became of the person's own edits there, the builder's task folder
+/// when it was kept (its path and why), and the merge commit.
+pub(crate) fn merged_note(pr: &str, merge_commit: Option<&str>, deferred: Option<&super::Deferral>, kept_edits: usize, kept_folder: Option<(&str, &str)>) -> String {
+    use super::Deferral;
+    let mut details: Vec<String> = merge_commit.map(|sha| format!("Merge commit {}", sha.get(..8).unwrap_or(sha))).into_iter().collect();
+    let body = match deferred {
         None => {
-            let kept = if kept_edits == 1 { "your 1 local change there was kept".to_owned() } else { format!("your {kept_edits} local changes there were kept") };
-            format!("Merged {pr}{at}. Your Mac's main is updated and {kept}. Awaiting your test.")
+            let kept = match kept_edits {
+                0 => String::new(),
+                1 => ", and your 1 local change there was kept".into(),
+                n => format!(", and your {n} local changes there were kept"),
+            };
+            format!("The project folder on your Mac is up to date{kept}. It's ready for you to test.")
         }
-        Some(why) => format!("Merged {pr}{at}. Your Mac's main wasn't updated: {why}. Its files are as you left them."),
-    }
+        Some(Deferral::Files(files)) => {
+            let mut shown = files.iter().take(FILES_SHOWN).map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+            if files.len() > FILES_SHOWN {
+                shown.push_str(&format!(" and {} more", files.len() - FILES_SHOWN));
+            }
+            details.push(format!("Files: {shown}"));
+            let count = if files.len() == 1 { "1 file".to_owned() } else { format!("{} files", files.len()) };
+            format!(
+                "{WARN} I didn't update the project folder on your Mac. It has local changes in {count} that this merge also touches, so I left your files as they are.\n\n\
+                 {NEXT} Ask an agent here to combine your local changes with the new main."
+            )
+        }
+        Some(why) => format!("{WARN} I didn't update the project folder on your Mac: {why}. Your files there are as you left them."),
+    };
+    let folder = kept_folder.map(|(path, why)| format!("\n\n{KEPT} I kept the task folder {path}: {why}.")).unwrap_or_default();
+    let details = if details.is_empty() { String::new() } else { format!("\n\n{}", details.join(" · ")) };
+    format!("{MERGED} **{pr} is merged.**\n\n{body}{folder}{details}")
+}
+
+/// Deck's note when a merge that was under way stopped.
+pub(crate) fn blocked_note(what: &str, why: &str) -> String {
+    format!("{FAILED} **I couldn't merge {what}.**\n\n{why}")
 }
 
 /// Deck's note when the person cancels a merge.
 pub(crate) fn cancel_note(pr: Option<u64>) -> String {
     let what = pr.map(|pr| format!("the merge of PR #{pr}")).unwrap_or_else(|| "the merge".into());
-    format!("You cancelled {what}. Agents won't merge in this thread until you say \"ship it\" again.")
+    format!("{STOPPED} **You cancelled {what}.**\n\nAgents won't merge in this thread until you say \"ship it\" again.")
 }
 
 /// Deck's note when a ship line came without the person's words.
-pub(crate) const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Ship it once the checks pass.";
+pub(crate) fn not_said() -> String {
+    format!("{WAITING} **This one needs your go-ahead.**\n\nYou haven't said \"ship it\" in this thread since the last merge, so I won't merge it on my own.\n\n{NEXT} Tap Merge once the checks pass.")
+}
+
+/// Deck's note when `name`'s receipt line for a commit was not taken.
+pub(crate) fn not_accepted(name: &str, short: &str, why: &str, next: &str) -> String {
+    let why = why.trim().trim_end_matches('.');
+    let next = if next.is_empty() { String::new() } else { format!("\n\n{NEXT} {next}") };
+    format!("{WARN} **I couldn't accept {name}'s receipt for commit {short}.**\n\nHere's why: {why}. Nothing changed.{next}")
+}
+
+/// Deck's note when `name`'s review line did not count.
+pub(crate) fn review_not_counted(name: &str, short: &str, why: &str) -> String {
+    format!("{WARN} **{name}'s review of commit {short} wasn't counted.**\n\nHere's why: {why}.")
+}
+
+/// Deck's note when a review is kept for a later ship line.
+pub(crate) fn review_noted(name: &str, short: &str) -> String {
+    format!("{DONE} **{name}'s review of commit {short} is noted.**\n\nI'll check it when someone ships that commit.")
+}
+
+/// Deck's note when a new commit ends the go-ahead given for `old`.
+pub(crate) fn go_ahead_ended(what: &str, old: &str) -> String {
+    format!("{WARN} **{what} has a new commit, so your go-ahead for {old} no longer applies.**\n\nNothing was merged.")
+}
+
+/// Deck's note when `other`'s merge has to land before `name`'s.
+pub(crate) fn one_at_a_time(other: &str, name: &str) -> String {
+    format!("{BUSY} **{other}'s merge is still in progress.**\n\nI merge one pull request per thread at a time.\n\n{NEXT} {name}, end a reply with your Deck ship or Deck built line again after it lands.")
+}
 
 /// The speaker's standing for any merge: Full access with Plan off, both when
 /// the turn began and now. A ship line that fails it is never silent.
@@ -125,11 +188,11 @@ pub(crate) fn name_the_full_id() -> String {
 /// this, so a ship line is never a dead end.
 pub(crate) fn no_merge(short: &str, why: &str, next: &str) -> String {
     let why = why.trim().trim_end_matches('.');
-    let next = next.trim();
-    match next.is_empty() {
-        true => format!("Deck didn't merge commit {short}: {why}. Nothing was merged."),
-        false => format!("Deck didn't merge commit {short}: {why}. Nothing was merged. {next}"),
-    }
+    let next = match next.trim() {
+        "" => String::new(),
+        next => format!("\n\n{NEXT} {next}"),
+    };
+    format!("{FAILED} **I didn't merge commit {short}.**\n\nHere's why: {why}. Nothing was merged.{next}")
 }
 
 /// Why no open pull request was adopted: none of `repos` has this commit as the
@@ -263,6 +326,10 @@ mod tests {
     fn ship_words_end_at_a_merge_cancel_closed_pr_or_compaction() {
         let ended_by = [
             "Merged PR #41. Your Mac is updated. Awaiting your test.",
+            "🎉 **PR #41 is merged.**\n\nThe project folder on your Mac is up to date.",
+            "**PR #41 is merged.**\n\nThe project folder on your Mac is up to date.",
+            "🛑 **You cancelled the merge of PR #41.**\n\nAgents won't merge in this thread until you say \"ship it\" again.",
+            "🗃️ **PR #41 was closed without merging.**\n\nIts task folder stays at /p.",
             "You cancelled the merge of PR #41. Agents won't merge in this thread until you say \"ship it\" again.",
             "You cancelled the merge. Agents won't merge in this thread until you say \"ship it\" again.",
             "PR #41 was closed without merging. Its task folder stays at /p.",
@@ -365,52 +432,68 @@ mod tests {
     fn every_refused_ship_line_says_why_and_what_to_do_next() {
         assert_eq!(
             no_merge("01234567", &no_open_pull(&["test/api".into(), "test/web".into()]), &open_a_pull_request("0123456789012345678901234567890123456789")),
-            "Deck didn't merge commit 01234567: no open pull request into main in test/api, test/web has that commit as its head. Nothing was merged. Push the branch and open a pull request into main on GitHub for commit 0123456789012345678901234567890123456789, or end a reply with Deck ship <commit> once it exists."
+            "🔴 **I didn't merge commit 01234567.**\n\nHere's why: no open pull request into main in test/api, test/web has that commit as its head. Nothing was merged.\n\n👉 Push the branch and open a pull request into main on GitHub for commit 0123456789012345678901234567890123456789, or end a reply with Deck ship <commit> once it exists."
         );
         assert_eq!(
             no_merge("01234567", &several_open_pulls(&["test/api#4".into(), "test/web#9".into()]), close_the_extra_pull()),
-            "Deck didn't merge commit 01234567: more than one open pull request into main has that commit as its head (test/api#4, test/web#9), so Deck can't tell which to merge. Nothing was merged. Close the extra pull request, then end a reply with Deck ship <commit> again."
+            "🔴 **I didn't merge commit 01234567.**\n\nHere's why: more than one open pull request into main has that commit as its head (test/api#4, test/web#9), so Deck can't tell which to merge. Nothing was merged.\n\n👉 Close the extra pull request, then end a reply with Deck ship <commit> again."
         );
         assert_eq!(
             no_merge("01234567", "the only review of it in this thread is your own, or your copy's", &ask_for_review(HEAD)),
-            "Deck didn't merge commit 01234567: the only review of it in this thread is your own, or your copy's. Nothing was merged. Ask another agent to end a reply with Deck review passed 0123456789012345678901234567890123456789, then end a reply with Deck ship <commit> again."
+            "🔴 **I didn't merge commit 01234567.**\n\nHere's why: the only review of it in this thread is your own, or your copy's. Nothing was merged.\n\n👉 Ask another agent to end a reply with Deck review passed 0123456789012345678901234567890123456789, then end a reply with Deck ship <commit> again."
         );
         assert_eq!(
             no_merge("01234567", "GitHub couldn't be read", ""),
-            "Deck didn't merge commit 01234567: GitHub couldn't be read. Nothing was merged."
+            "🔴 **I didn't merge commit 01234567.**\n\nHere's why: GitHub couldn't be read. Nothing was merged."
         );
         // Never a bare "nothing happened": each one names the commit.
         for note in [
             no_merge("01234567", &needs_full("Jigga"), ""),
             no_merge("01234567", crate::task_branches::NOT_GITHUB, ""),
         ] {
-            assert!(note.starts_with("Deck didn't merge commit 01234567: ") && note.ends_with(" Nothing was merged."), "{note}");
+            assert!(note.starts_with("🔴 **I didn't merge commit 01234567.**") && note.ends_with(" Nothing was merged."), "{note}");
         }
-        assert_eq!(no_merge("01234567", &needs_full("Jigga"), ""), "Deck didn't merge commit 01234567: Jigga needs Full access with Plan mode off, both when its turn began and now. Nothing was merged.");
+        assert_eq!(no_merge("01234567", &needs_full("Jigga"), ""), "🔴 **I didn't merge commit 01234567.**\n\nHere's why: Jigga needs Full access with Plan mode off, both when its turn began and now. Nothing was merged.");
     }
 
     #[test]
-    fn the_merge_note_gives_the_commit_and_what_happened_on_the_mac() {
-        let commit = "1a2b3c4d5e6f".repeat(4);
-        assert_eq!(merged_note("PR #84", Some(&commit[..40]), None, 0), "Merged PR #84 into main at 1a2b3c4d. Your Mac's main is updated. Awaiting your test.");
-        assert_eq!(merged_note("PR #84", Some(&commit[..40]), None, 1), "Merged PR #84 into main at 1a2b3c4d. Your Mac's main is updated and your 1 local change there was kept. Awaiting your test.");
-        assert_eq!(merged_note("PR #84", Some(&commit[..40]), None, 3), "Merged PR #84 into main at 1a2b3c4d. Your Mac's main is updated and your 3 local changes there were kept. Awaiting your test.");
-        let deferred = crate::thread_git::Deferral::Files(vec!["README.md".into()]);
-        assert_eq!(merged_note("PR #84", Some(&commit[..40]), Some(&deferred), 0), "Merged PR #84 into main at 1a2b3c4d. Your Mac's main wasn't updated: these files on your Mac have changes the merge also touches: README.md. Its files are as you left them.");
-        assert_eq!(merged_note("fix/x", None, None, 0), "Merged fix/x. Your Mac's main is updated. Awaiting your test.");
-        // Every form still ends the "ship it" before it.
-        for kept in [0, 2] {
-            assert!(merged_note("PR #84", Some(&commit[..40]), None, kept).starts_with(MERGED_NOTE));
+    fn the_merge_note_leads_with_the_merge_and_says_what_happened_on_the_mac() {
+        let commit = &"1a2b3c4d5e6f".repeat(4)[..40];
+        let done = |kept| merged_note("PR #84", Some(commit), None, kept, None);
+        assert_eq!(done(0), "🎉 **PR #84 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit 1a2b3c4d");
+        assert!(done(1).contains("is up to date, and your 1 local change there was kept. It's ready"));
+        assert!(done(3).contains("is up to date, and your 3 local changes there were kept. It's ready"));
+        assert_eq!(merged_note("fix/x", None, None, 0, None), "🎉 **fix/x is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.");
+        let why = crate::thread_git::Deferral::Reason("its main has commits that aren't on GitHub.".into());
+        assert_eq!(
+            merged_note("PR #84", Some(commit), Some(&why), 0, Some(("/p", "it has unsaved changes"))),
+            "🎉 **PR #84 is merged.**\n\n⚠️ I didn't update the project folder on your Mac: its main has commits that aren't on GitHub. Your files there are as you left them.\n\n📌 I kept the task folder /p: it has unsaved changes.\n\nMerge commit 1a2b3c4d"
+        );
+    }
+
+    #[test]
+    fn a_long_list_of_files_is_counted_not_dumped() {
+        let files = |n: usize| crate::thread_git::Deferral::Files((1..=n).map(|i| format!("src/{i}.ts")).collect());
+        let note = merged_note("PR #369", Some("5b7e07d1aa"), Some(&files(35)), 0, None);
+        assert_eq!(
+            note,
+            "🎉 **PR #369 is merged.**\n\n⚠️ I didn't update the project folder on your Mac. It has local changes in 35 files that this merge also touches, so I left your files as they are.\n\n👉 Ask an agent here to combine your local changes with the new main.\n\nMerge commit 5b7e07d1 · Files: `src/1.ts`, `src/2.ts`, `src/3.ts` and 32 more"
+        );
+        let one = merged_note("PR #369", None, Some(&files(1)), 0, None);
+        assert!(one.contains("local changes in 1 file that") && one.ends_with("Files: `src/1.ts`"), "{one}");
+        for note in [note, one] {
+            assert!(ends_ship_it(&note) && ends_ship_it(&crate::deck_notes::plain(&note)), "{note}");
         }
-        assert!(merged_note("PR #84", None, Some(&deferred), 0).starts_with(MERGED_NOTE));
     }
 
     #[test]
     fn the_cancel_note_names_the_pull_request_when_there_is_one() {
-        assert_eq!(cancel_note(Some(42)), "You cancelled the merge of PR #42. Agents won't merge in this thread until you say \"ship it\" again.");
-        assert_eq!(cancel_note(None), "You cancelled the merge. Agents won't merge in this thread until you say \"ship it\" again.");
-        assert!(cancel_note(Some(42)).starts_with(CANCEL_NOTE) && cancel_note(None).starts_with(CANCEL_NOTE));
-        assert!(is_closed_note("PR #41 was closed without merging. Its task folder stays at /p."));
-        assert!(!is_closed_note("The PR #41 was closed without merging."));
+        assert_eq!(cancel_note(Some(42)), "🛑 **You cancelled the merge of PR #42.**\n\nAgents won't merge in this thread until you say \"ship it\" again.");
+        assert!(cancel_note(None).starts_with("🛑 **You cancelled the merge.**"));
+        assert!(ends_ship_it(&cancel_note(Some(42))) && ends_ship_it(&cancel_note(None)));
+        assert!(!ends_ship_it("The PR #41 was closed without merging."));
+        for other in [blocked_note("PR #42", "Merge stopped."), not_said(), no_merge("01234567", "why", ""), go_ahead_ended("PR #42", "01234567")] {
+            assert!(!ends_ship_it(&other), "{other}");
+        }
     }
 }

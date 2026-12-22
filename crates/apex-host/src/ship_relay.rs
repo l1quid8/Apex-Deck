@@ -340,7 +340,8 @@ impl Host {
     /// How a merge asked for from an assistant's conversation ended, said there too.
     pub(crate) fn ship_report(&self, w: &Workflow, text: &str) {
         if let Some(assistant) = &w.relayed_by {
-            self.ship_post(assistant, None, text.to_owned());
+            // It can go out as a text message, where bold would show as asterisks.
+            self.ship_post(assistant, None, crate::deck_notes::plain(text).replace("**", ""));
         }
     }
 
@@ -352,10 +353,10 @@ impl Host {
         let assistant = self.personal_get(assistant_id)?;
         if by_words {
             if assistant.paused || assistant.archived_at.is_some() {
-                return Err(format!("{} is paused. Use the Ship it button in the pull request's thread.", assistant.name));
+                return Err(format!("{} is paused. Use the Merge button in the pull request's thread.", assistant.name));
             }
             if !crate::personal::permissions::full_access(&assistant) {
-                return Err(format!("{} doesn't have saved Full access, so Deck won't merge on words said here. Tap Ship it on the card instead.", assistant.name));
+                return Err(format!("{} doesn't have saved Full access, so Deck won't merge on words said here. Tap Merge on the card instead.", assistant.name));
             }
         }
         self.ship_relay.finds.lock().unwrap().retain(|(owner, number, _), _| !(owner == assistant_id && *number == pr));
@@ -389,9 +390,9 @@ impl Host {
         let key = WorkflowKey::of(&workflow);
         self.thread_git_action_for(room.clone(), ThreadGitAction::MergeReady { expected: Shown::Key(key) }, Some((pr, assistant_id, by_words))).await?;
         self.ship_relay.finds.lock().unwrap().retain(|(owner, number, _), _| !(owner == assistant_id && *number == pr));
-        let how = if by_words { format!("You told {} to ship", assistant.name) } else { format!("In {}'s conversation you tapped Ship it for", assistant.name) };
+        let how = if by_words { format!("You told {} to ship", assistant.name) } else { format!("In {}'s conversation you tapped Merge for", assistant.name) };
         let commit = short(&workflow.head);
-        if let Err(why) = self.deck_note(&room, format!("{how} PR #{pr}. Deck is merging commit {commit}; a newer commit would need your go-ahead again.")).await {
+        if let Err(why) = self.deck_note(&room, format!("{} **{how} PR #{pr}, so I'm on it.**\n\nI'm merging commit {commit}. A newer commit would need your go-ahead again.", crate::deck_notes::STARTED)).await {
             eprintln!("[apex-deck] could not post the ship note in {room}: {why}");
         }
         let waiting = self.reply_suggestions.recent_checks(&room, &workflow.head).filter(|ready| ready.waiting).and_then(|ready| ready.blocker);
@@ -463,14 +464,16 @@ impl Host {
                 card.kind = crate::reply_suggestions::Kind::Merge;
                 card.cancellable = false;
                 card.question = "This can't merge yet.".into();
-                card.primary = Some("Ship it".into());
+                card.primary = Some("Merge".into());
                 card.blocked = Some("A check failed after the merge was asked for".into());
                 card.detail = Some(workflow.detail.clone());
                 ("blocked", Some(card))
             } else {
                 let ready = self.readiness_of(&room, &workflow).await;
-                let card = crate::reply_suggestions::ship_card(&room, 0, &workflow, &ready).or_else(|| {
-                    // GitHub couldn't be read just now; say so rather than show nothing.
+                let card = crate::reply_suggestions::ship_card(&room, 0, &workflow, &ready).filter(|card| card.kind == crate::reply_suggestions::Kind::Merge).or_else(|| {
+                    // GitHub couldn't be read just now, or the pull request is gone; say so
+                    // rather than show nothing. A tap here only ever merges, so a card
+                    // that opens a pull request never belongs in it.
                     let mut card = crate::reply_suggestions::ship_card(&room, 0, &workflow, &crate::thread_git::Readiness { pr: Some(pr), ..ready.clone() })?;
                     card.blocked = Some(ready.blocker.clone().unwrap_or_else(|| "GitHub couldn't be reached".into()));
                     Some(card)

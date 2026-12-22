@@ -6,6 +6,7 @@ import type { ChipParts } from "./botChip";
 import type { DashboardDestination, DashRow } from "./dashboardModel";
 import type { ServerChoice } from "./PreviewPane";
 import type { LandingTextureSettings } from "./settings";
+import type { ReplyNames } from "./replyNames";
 import type { ThinkingIndicator } from "./thinkingMotion";
 import type { AppearanceValues, AppearanceSettings } from "./themes";
 import type { Access, AgentInfo, Pane, ParticipantConfig, RoomOptions } from "./types";
@@ -48,6 +49,8 @@ export interface ChatBundle {
   workingPhrases?: readonly string[];
   /** Settings → General "Run buttons on code blocks". */
   codeRunButtons: boolean;
+  /** Settings → General "Name on replies". */
+  replyNames: ReplyNames;
   /** Call look, pause and voices, so a popped thread's call matches the owner's. */
   voice?: VoiceSettings;
 }

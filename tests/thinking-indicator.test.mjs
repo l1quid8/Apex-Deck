@@ -309,13 +309,23 @@ test("offline phone turns keep dots even with a saved indicator", () => {
   }
 });
 
-test("requests, writing, planning and named steps keep their real labels", () => {
-  for (const doing of ["Waiting for you", "Writing", "Planning", "Running tests"]) {
-    const asking = doing === "Waiting for you";
-    const html = workingTurn({ doing, asking, companion: asking ? "waiting" : "gentle", thinkingIndicator: DEFAULT_THINKING_INDICATOR });
-    assert.ok(html.includes(`class="lc-phrase">${doing}</span>`));
-    assert.doesNotMatch(html, /thinking-glyph|working-dots/);
+test("requests, writing, planning and named steps keep the particle and their real labels", () => {
+  const prefs = DEFAULT_THINKING_INDICATOR;
+  for (const label of ["Waiting for you", "Writing", "Planning", "Running tests"]) {
+    const asking = label === "Waiting for you";
+    const mode = asking ? "waiting" : "gentle";
+    const desktop = renderToStaticMarkup(React.createElement(ParticleActivity, { prefs, runKey: "desktop", mode, status: label }));
+    const phone = workingTurn({ doing: label, asking, companion: mode, thinkingIndicator: prefs });
+    for (const html of [desktop, phone]) {
+      assert.ok(html.includes(`class="lc-phrase" aria-hidden="true">${label}</span>`), html);
+      assert.ok(html.includes(`role="status">${label}</span>`), html);
+      assert.ok(html.includes(`data-mode="${mode}"`), html);
+      assert.equal(html.match(/class="thinking-glyph"/g)?.length, 1);
+      assert.equal(html.match(/role="status"/g)?.length, 1, "announced once");
+      assert.doesNotMatch(html, /working-dots|lc-mover/);
+    }
   }
+  clearThinking();
 });
 
 // ---- The phone's own copy ----
@@ -365,7 +375,7 @@ test("the glyph publishes each frame's ink so the words follow the shape", () =>
   assert.match(glyph, /drawShape\(node, selected, seconds, ink, preview\);/);
   assert.match(glyph, /setProperty\("--lc-ink", ink\)/);
   const line = readFileSync(new URL("../src/ParticleActivity.tsx", import.meta.url), "utf8");
-  assert.match(line, /<ThinkingGlyph runKey=\{runKey\} prefs=\{prefs\} shell=\{shell\} \/>/);
+  assert.match(line, /<ThinkingGlyph runKey=\{runKey\} prefs=\{prefs\} shell=\{shell\} still=\{mode === "waiting"\} \/>/);
   assert.match(line, /ref=\{shell\}/);
 });
 

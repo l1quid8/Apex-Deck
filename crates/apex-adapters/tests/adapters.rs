@@ -849,6 +849,22 @@ fn context_in(dir: &std::path::Path) -> BuildContext {
     BuildContext { cwd: Some(dir.to_path_buf()), path: Some(format!("{}:/usr/bin:/bin", dir.to_string_lossy())), attachment_roots: vec![dir.to_path_buf()], ..Default::default() }
 }
 
+/// A thread can be opened while the machine is too busy to read the terminal's PATH.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_made_before_the_path_was_known_finds_its_tool_once_it_is() {
+    static KNOWN: Mutex<Option<String>> = Mutex::new(None);
+    let dir = fake_tool("late-path", "apex-late-tool", "#!/bin/sh\nprintf found");
+    let context = BuildContext { path: None, find_path: Some(|| KNOWN.lock().unwrap().clone()), ..context_in(&dir) };
+    let bot = build(config("late", Backend::Cli { program: "apex-late-tool".into(), args: vec![] }), &context);
+    let (before, _) = ask(&*bot, "hi").await;
+    assert!(matches!(before, Err(ParticipantError::NotConfigured(_))), "{before:?}");
+    *KNOWN.lock().unwrap() = context_in(&dir).path;
+    let (after, _) = ask(&*bot, "hi").await;
+    assert_eq!(after.unwrap().text, "found");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Run one turn the way the room does and collect text and activity.
 async fn work(
     participant: &dyn Participant,
@@ -2921,7 +2937,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         computer: None,
         system: "sys".into(),
         turns: vec![ViewTurn { role: Role::User, content: "[User]: bare first turn".into() }],
-        unseen: vec![apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 0, speaker: Speaker::Human, text: "bare first turn".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }],
+        unseen: vec![apex_core::Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 0, speaker: Speaker::Human, text: "bare first turn".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }],
         access: None,
         effort_override: None,
         plan: false,
@@ -2961,7 +2977,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         ViewTurn { role: Role::Assistant, content: "ok".into() },
         ViewTurn { role: Role::User, content: "[User]: second message".into() },
     ];
-    req2.unseen = vec![apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 1, speaker: Speaker::Human, text: "second message".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }];
+    req2.unseen = vec![apex_core::Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 1, speaker: Speaker::Human, text: "second message".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }];
     let res2 = bot.respond(req2, &|_| {}).await;
     assert_eq!(res2.unwrap().text, "ok");
     let args2 = std::fs::read_to_string(log_dir.join("args_3.txt")).unwrap();
@@ -2981,7 +2997,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"ok"}}'
         ViewTurn { role: Role::Assistant, content: "ok".into() },
         ViewTurn { role: Role::User, content: "[User]: third message".into() },
     ];
-    req3.unseen = vec![apex_core::Message { late_reply_from: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 2, speaker: Speaker::Human, text: "third message".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }];
+    req3.unseen = vec![apex_core::Message { late_reply_from: None, model: None, origin_seq: None, origin: None, client_message_id: None, reply_to_client_message_id: None, seq: 2, speaker: Speaker::Human, text: "third message".into(), servers: vec![], skills: vec![], dropped_skills: vec![], at: None }];
     let res3 = bot.respond(req3, &|_| {}).await;
     assert_eq!(res3.unwrap().text, "ok");
     let args3 = std::fs::read_to_string(log_dir.join("args_4.txt")).unwrap();

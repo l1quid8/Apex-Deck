@@ -1,4 +1,4 @@
-// The desktop's Add to chat / More details over text picked inside one message (ChatPane's
+// The desktop's Add to chat / Add to sub-thread / More details over text picked inside one message (ChatPane's
 // pickSelection). iPhone has no mouse-up, so this follows the selection as it changes, sits on the
 // side of the text that iPhone's own Copy menu leaves free, and hides while the chat scrolls.
 
@@ -20,6 +20,10 @@ export function PickedText(props: {
   canExplain: boolean;
   onAdd(seq: number, text: string): void;
   onExplain(seq: number, text: string): void;
+  /** Add to sub-thread. Absent where this thread can't have sub-threads. */
+  onSubThread?(seq: number, text: string): void;
+  /** Why Add to sub-thread is off. */
+  subThreadBlocked?: string;
 }) {
   const [picked, setPicked] = useState<Picked | null>(null);
   const bubble = useRef<HTMLSpanElement>(null);
@@ -99,6 +103,8 @@ export function PickedText(props: {
   };
 
   if (!picked || props.covered) return null;
+  const subThread = props.onSubThread;
   return <SelectionActions ref={bubble} x={picked.x} y={picked.y} side={picked.side} canExplain={props.canExplain}
-    onAdd={() => act(props.onAdd)} onExplain={() => act(props.onExplain)} />;
+    onAdd={() => act(props.onAdd)} onExplain={() => act(props.onExplain)}
+    onSubThread={subThread && (() => act(subThread))} subThreadBlocked={props.subThreadBlocked} />;
 }

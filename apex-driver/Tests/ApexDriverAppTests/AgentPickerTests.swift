@@ -459,11 +459,17 @@ struct AgentSelectionPolicyTests {
     }
 
     @Test func menuStateClassifiesEveryAgentKind() {
-        #expect(AgentSelectionPolicy.menuState(for: cliFull) == .appBased)
+        #expect(AgentSelectionPolicy.menuState(for: cliFull) == .missingKey)
         #expect(AgentSelectionPolicy.menuState(for: missingKeyApi) == .missingKey)
         #expect(AgentSelectionPolicy.menuState(for: untestedApiFull) == .needsTest)
         #expect(AgentSelectionPolicy.menuState(for: standardQualified) == .drivable)
         #expect(AgentSelectionPolicy.menuState(for: fullQualified) == .drivable)
+        let unpinnedSubscription = DriverAgent(
+            id: "sub-unpinned", name: "Codex", model: "Codex",
+            seed: "c", color: "#2dd4bf", fullAccess: true,
+            profileID: nil, level: "none", qualifiable: false, route: "subscription"
+        )
+        #expect(AgentSelectionPolicy.menuState(for: unpinnedSubscription) == .needsModel)
     }
 }
 
@@ -822,14 +828,14 @@ struct AgentPickerControllerTests {
         ui.readDriverSettings = { settings }
         ui.onNeedsConsent = { prompts.withLock { $0 += 1 } }
 
-        // Selecting a CLI-backed agent must be refused without altering the active driver.
+        // Selecting an unprofiled/unqualified agent must be refused without altering the active driver.
         ui.loadProfiles()
         try await waitUntil { ui.agents.count == 2 }
         #expect(ui.activeAgent?.id == "venice")
         ui.chooseAgent("negron")
         #expect(ui.activeAgent?.id == "venice")
         #expect(ui.selectedProfile == "profile-venice")
-        #expect(ui.shelf?.words == "Negron can’t drive (app-based agent).")
+        #expect(ui.shelf?.words == "Test Negron in Test a model… first.")
 
         // Even with stale driverAgent = "negron", reveal must present consent rather than auto-consenting.
         ui.reveal()

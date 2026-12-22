@@ -91,7 +91,24 @@ fn inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-fn validate_name(name: &str) -> Result<(), String> {
+/// Whether Windows would refuse `name`, or take it to mean something else.
+/// `C:x` replaces the folder it is joined to, and since canonical parents are
+/// verbatim paths, `NUL` or `x.` would be created but then not open normally.
+fn unusable_on_windows(name: &str) -> bool {
+    if name.ends_with(['.', ' ']) || name.contains(|c: char| c < ' ' || r#"<>:"|?*"#.contains(c)) {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    stem.strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|port| matches!(port, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
+
+/// Check one new file or folder name, which must stay in the folder it is joined to.
+pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -101,6 +118,9 @@ fn validate_name(name: &str) -> Result<(), String> {
         || name.contains('\0')
     {
         return Err("Use a name without path separators.".into());
+    }
+    if cfg!(windows) && unusable_on_windows(name) {
+        return Err("Windows can't use that name. Try one without : * ? \" < > | or a dot at the end.".into());
     }
     Ok(())
 }
@@ -934,6 +954,29 @@ mod tests {
         assert!(duplicate(&temp.0, Path::new("folder")).is_err());
         assert!(create(&temp.0, Path::new("."), ".git", true).is_err());
         assert!(rename(&temp.0, Path::new("."), "renamed").is_err());
+    }
+
+    #[test]
+    fn names_windows_cannot_use_are_told_apart() {
+        for bad in ["D:escape", "D:", "a:b", "what?", "a*b", "a\tb", "dots...", "space ", "NUL", "con", "nul.txt", "Com1", "LPT9.log", "aux .md"] {
+            assert!(unusable_on_windows(bad), "expected {bad:?} to be refused");
+        }
+        for good in ["new-app", ".env", "notes.txt", "my project", "console", "com", "com10", "null", "日本"] {
+            assert!(!unusable_on_windows(good), "expected {good:?} to be allowed");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_prefix_or_device_name_cannot_leave_the_project() {
+        let temp = Temp::new();
+        fs::write(temp.0.join("notes.txt"), "sample").unwrap();
+        for bad in ["C:apex-escape", "NUL", "dots..."] {
+            assert!(create(&temp.0, Path::new("."), bad, true).is_err(), "folder {bad:?}");
+            assert!(create(&temp.0, Path::new("."), bad, false).is_err(), "file {bad:?}");
+            assert!(rename(&temp.0, Path::new("notes.txt"), bad).is_err(), "rename {bad:?}");
+        }
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

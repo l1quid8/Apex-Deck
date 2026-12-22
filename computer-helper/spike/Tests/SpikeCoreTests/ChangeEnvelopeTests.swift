@@ -397,6 +397,37 @@ final class ActionCheckEnvelopeTests: XCTestCase {
     XCTAssertEqual(ActionCheck.changed(r.before, r.after), false)
   }
 
+  func testMissingOrPrematureDispatchStampNeverFallsBackToBeforeTheHover() throws {
+    let changed = paint(4000..<4100, 220)
+    for stamp in [nil, 0.05] {
+      var t = 0.1, polls = 0
+      let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+        observe: { self.view(self.flat) }, act: { t = 0.6 }, dispatched: { stamp },
+        wait: { t += $0 }, now: { t }, envelope: { self.flipEnvelope(phase: 0.03) },
+        streamAfter: { _ in
+          polls += 1
+          return ChangeEvidence.Frame(time: polls == 1 ? 0.2 : 0.4, pixels: changed)
+        })
+      XCTAssertEqual(r.after.pixelsConfirmed, false)
+    }
+  }
+
+  func testRealDispatchSeparatesHoverFramesFromInputFrames() throws {
+    let changed = paint(4000..<4100, 220)
+    for (first, second, expected) in [(0.2, 0.4, false), (0.4, 0.7, false), (0.7, 0.9, true)] {
+      var t = 0.0, polls = 0
+      let r = try ActionCheck.run(targetPID: 7, validate: {}, focus: {}, prepare: {},
+        observe: { self.view(self.flat) }, act: { t = 1.0 }, dispatched: { 0.5 },
+        wait: { t += $0 }, now: { t }, envelope: { self.flipEnvelope(phase: 0.03) },
+        streamAfter: { cutoff in
+          XCTAssertEqual(cutoff, 0.5)
+          polls += 1
+          return ChangeEvidence.Frame(time: polls == 1 ? first : second, pixels: changed)
+        })
+      XCTAssertEqual(r.after.pixelsConfirmed, expected)
+    }
+  }
+
   func testAccessibilityChangeStillWinsAndWaitsNoMore() throws {
     let o = try run(envelope: flipEnvelope(phase: 0.03), stream: { self.flip($0, phase: 0.03) }, value: { $0 > 0 ? 2 : 1 })
     XCTAssertEqual(o.changed, true)

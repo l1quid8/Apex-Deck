@@ -21,9 +21,7 @@ pub struct Folder {
     pub truncated: bool,
 }
 
-/// List the folder at `path`, or at `home` when there is none. A leading `~`
-/// is `home` too.
-pub fn list(path: Option<&str>, home: Option<PathBuf>) -> Result<Folder, String> {
+fn resolve_dir(path: Option<&str>, home: Option<PathBuf>) -> Result<(String, PathBuf), String> {
     let typed = path.map(str::trim).unwrap_or_default();
     let home = || home.clone().unwrap_or_else(|| PathBuf::from("/"));
     let wanted = if typed.is_empty() || typed == "~" {
@@ -43,9 +41,42 @@ pub fn list(path: Option<&str>, home: Option<PathBuf>) -> Result<Folder, String>
     if !dir.is_dir() {
         return Err(format!("{shown} is a file, not a folder."));
     }
+    Ok((shown, dir))
+}
+
+/// List the folder at `path`, or at `home` when there is none. A leading `~`
+/// is `home` too.
+pub fn list(path: Option<&str>, home: Option<PathBuf>) -> Result<Folder, String> {
+    let (shown, dir) = resolve_dir(path, home)?;
+    list_dir(&shown, &dir)
+}
+
+/// Create one new folder named `name` inside `parent` (or `home` when there is
+/// none), and return the listing of the new folder.
+pub fn create(parent: Option<&str>, name: &str, home: Option<PathBuf>) -> Result<Folder, String> {
+    let name = name.trim();
+    crate::project_files::validate_name(name)?;
+    let (_, parent_dir) = resolve_dir(parent, home)?;
+    let target = parent_dir.join(name);
+    let shown = target.to_string_lossy().into_owned();
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err("A file or folder with that name already exists.".into());
+    }
+    std::fs::create_dir(&target).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => "A file or folder with that name already exists.".into(),
+        std::io::ErrorKind::PermissionDenied => format!("You don't have permission to create {shown}."),
+        std::io::ErrorKind::NotFound => format!("Nothing is at {}.", parent_dir.to_string_lossy()),
+        _ => format!("Could not create {shown}: {e}"),
+    })?;
+    let dir = std::fs::canonicalize(crate::assistant_git::external_path(&target))
+        .map_err(|e| unreadable(&shown, e))?;
+    list_dir(&shown, &dir)
+}
+
+fn list_dir(shown: &str, dir: &Path) -> Result<Folder, String> {
     let mut folders = Vec::new();
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| unreadable(&shown, e))?.flatten() {
+    for entry in std::fs::read_dir(dir).map_err(|e| unreadable(shown, e))?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         // A link counts as what it points at.
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()));
@@ -156,6 +187,62 @@ mod tests {
         let folder = list(Some(&text(&dir)), None).unwrap();
         assert_eq!(folder.files.len(), MAX_ENTRIES);
         assert!(folder.truncated);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn creates_a_new_folder_and_returns_its_listing() {
+        let dir = fixture("create");
+        let created = create(Some(&text(&dir)), "  new-project  ", None).unwrap();
+        assert_eq!(created.path, text(&dir.join("new-project")));
+        assert_eq!(created.parent, Some(text(&dir)));
+        assert!(created.folders.is_empty());
+        assert!(created.files.is_empty());
+        assert!(dir.join("new-project").is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn creates_a_folder_under_home_or_tilde() {
+        let dir = fixture("create-home");
+        let created = create(None, "from-home", Some(dir.clone())).unwrap();
+        assert_eq!(created.path, text(&dir.join("from-home")));
+        let created_sub = create(Some("~/b-src"), "nested", Some(dir.clone())).unwrap();
+        assert_eq!(created_sub.path, text(&dir.join("b-src").join("nested")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn create_rejects_bad_names_and_existing_entries() {
+        let dir = fixture("create-errors");
+        for bad in ["", "   ", ".", "..", ".git", "a/b", "a\\b", "a\0b"] {
+            assert!(create(Some(&text(&dir)), bad, None).is_err(), "expected error for {bad:?}");
+        }
+        assert_eq!(
+            create(Some(&text(&dir)), "b-src", None).unwrap_err(),
+            "A file or folder with that name already exists."
+        );
+        assert_eq!(
+            create(Some(&text(&dir)), "readme.md", None).unwrap_err(),
+            "A file or folder with that name already exists."
+        );
+        #[cfg(windows)]
+        for bad in ["C:apex-escape", "NUL", "dots..."] {
+            assert!(create(Some(&text(&dir)), bad, None).is_err(), "expected error for {bad:?}");
+        }
+        let missing = text(&dir.join("nope"));
+        assert_eq!(
+            create(Some(&missing), "child", None).unwrap_err(),
+            format!("Nothing is at {missing}.")
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("b-src"), dir.join("linked")).unwrap();
+            assert_eq!(
+                create(Some(&text(&dir)), "linked", None).unwrap_err(),
+                "A file or folder with that name already exists."
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

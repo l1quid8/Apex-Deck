@@ -281,6 +281,20 @@
 .ph-tl-in .ph-tl-thread.ph-tl-thread { padding: 7px 18px 7px calc(var(--tl-edge) + 18px); }
 .ph-tl-in .ph-tl-dot { left: 24px; top: 15px; }
 .ph-tl-in .ph-tl-name { font-size: 16px; }
+/* Sub-threads: the parent's disclosure hangs in the margin before its dot, so its title stays in line with
+   its siblings. A child steps its title and second line in past a muted ↳ that sits where sibling titles
+   start; its dot keeps the shared column. One line each, no rails. */
+.ph-tl-parent { position: relative; }
+.ph-tl-fold.ph-tl-fold { position: absolute; z-index: 1; left: 0; top: 0; width: 24px; height: 37px; min-height: 0; padding: 0 0 0 6px; display: flex; align-items: center; border: 0; border-radius: 0; background: transparent; color: var(--tl-faint); }
+.ph-tl-fold svg { transition: transform 180ms ease; }
+.ph-tl-fold.open svg { transform: rotate(90deg); }
+.ph-tl-fold:active { opacity: .6; }
+.ph-tl-thread.ph-tl-thread.ph-tl-sub { padding-left: calc(var(--tl-edge) + 17px); }
+.ph-tl-sub-mark { position: absolute; left: var(--tl-edge); top: 14px; color: var(--muted); opacity: .72; }
+.ph-tl-in .ph-tl-thread.ph-tl-thread.ph-tl-sub { padding-left: calc(var(--tl-edge) + 35px); }
+.ph-tl-in .ph-tl-sub-mark { left: calc(var(--tl-edge) + 18px); top: 13px; }
+/* Pinned and Recent: the ↳ rides inline at the start of the title. */
+.ph-tl-sub-inline { display: inline-block; vertical-align: -1px; margin-right: 6px; color: var(--muted); opacity: .72; }
 .ph-tl-draft .ph-tl-name { color: var(--muted); font-style: italic; }
 .ph-tl .ph-tl-none { margin: 2px 0 8px calc(var(--tl-edge) + 18px); color: var(--tl-faint); font-size: 14px; }
 .ph-tl-machine.down .ph-tl-project { opacity: 0.5; }
@@ -290,7 +304,7 @@
 .ph-tl-empty strong { display: block; font-size: 21px; letter-spacing: -0.4px; margin: 0 0 6px; }
 .ph-tl .ph-tl-empty p { color: var(--muted); margin: 0 0 14px; }
 .ph-tl-empty + .ph-tl-machine { margin-top: 28px; }
-@media (prefers-reduced-motion: reduce) { .ph-tl-dot.work { animation: none; } .ph-tl-chev { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .ph-tl-dot.work { animation: none; } .ph-tl-chev, .ph-tl-fold svg { transition: none; } }
 
 /* Agents, Code and Settings list the Threads way: plain rows with no box or lines, reaching both sides of the
    screen, with text on the header's 20px edge. Boxed rows read as big buttons. */
@@ -312,7 +326,7 @@
 /* iOS keeps :hover on the last button touched, and the Mac themes fill a hovered button, so a tapped tab, row or
    heading stayed grey. Touch has no hover, so these keep their own background (a press still shows). */
 @media (hover: none) {
-  .ph-app :is(.ph-list > button, .ph-assistant-row > button, .ph-group > .ph-srow, .ph-tl-thread, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
+  .ph-app :is(.ph-list > button, .ph-assistant-row > button, .ph-group > .ph-srow, .ph-tl-thread, .ph-tl-fold, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
 }
 
 .ph-empty { padding: 44px 10px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 4px; }
@@ -379,18 +393,17 @@
 .ph-working { display: flex; align-items: center; gap: 8px; min-height: 36px; font-size: 13px; color: var(--muted); }
 .ph-working.asking { color: var(--amber); }
 .ph-working.asking .working-dots i { background: var(--amber); animation: none; opacity: .9; }
-/* The live activity companion in the phone working line. It inherits the shared
-   em-based sizing from styles.css (about a 14px icon beside 13px words) so the
-   icon stays proportionate at every phone width and on desktop. */
+/* The particle and its words in the phone working line. The particle is sized in
+   em (thinkingGlyph.css), so it stays proportionate to the 13px words. */
 .ph-working .lc { flex: 1 1 auto; min-width: 0; font-size: 13px; }
-.ph-working .lc-slot { flex: none; }
 .ph-working.asking .lc[data-mode="waiting"] .lc-phrase,
 .ph-working .lc[data-mode="waiting"] .lc-phrase { --lc-shine-base: var(--amber); }
 /* The working line is one tap target that opens the bot's progress; Stop sits beside it. */
 .ph-working-toggle.ph-working-toggle { flex: 1; min-width: 0; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 0; background: transparent; border: 0; color: inherit; font: inherit; text-align: left; }
 .ph-working-toggle:active { opacity: .6; }
-.ph-working-chevron { flex: none; display: flex; color: var(--muted); transition: transform .2s ease; }
-.ph-live.open .ph-working-chevron { transform: rotate(180deg); }
+/* The work opens above the line, so the arrow points up to it, and down to fold it away. */
+.ph-working-chevron { flex: none; display: flex; color: var(--muted); transform: rotate(180deg); transition: transform .2s ease; }
+.ph-live.open .ph-working-chevron { transform: none; }
 .ph-progress { margin: 2px 0 0 11px; padding-left: 12px; border-left: 2px solid var(--line); }
 .ph-steps { list-style: none; margin: 4px 0 8px; padding: 0; font-size: 13px; color: var(--muted); }
 .ph-step { position: relative; padding: 3px 0 3px 14px; overflow-wrap: anywhere; }
@@ -409,6 +422,7 @@
 .ph-cut { font-size: 13px; color: var(--muted); border-left: 2px solid var(--line); padding: 4px 0 4px 10px; margin: 0 0 16px !important; }
 .ph-by { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
 .ph-by > span { color: var(--agent-color, var(--accent)); }
+.ph-by small { display: block; margin-top: 1px; font-size: 11px; font-weight: 400; color: var(--muted); overflow-wrap: anywhere; }
 .ph-msg > p { font-size: 15px; line-height: 1.55; white-space: pre-wrap; }
 .ph-msg > .late-reply-label { font-size: 12px; white-space: normal; }
 .ph-msg.human { background: var(--panel-2); padding: 10px 14px; border-radius: 18px 18px 4px 18px; margin-left: auto; width: fit-content; max-width: 85%; }
@@ -627,8 +641,7 @@
   box-sizing: border-box;
   width: min(340px, 100% - var(--pull-l) - var(--pull-r));
   max-height: max(0px, calc(100% - var(--agent-top) - max(10px, env(safe-area-inset-bottom))));
-  border: 1px solid var(--line);
-  border-top-color: var(--agent-color, var(--line));
+  border: 1px solid var(--agent-color, var(--line));
   border-radius: 14px;
   animation: none;
   clip-path: inset(0 0 var(--agent-mask, 0px) 0 round 14px);
@@ -1106,6 +1119,18 @@
   .ph-said .message-time-label { display: none; }
   .ph-said .message-time-compact { display: inline; }
 }
+/* A reply with Start sub-thread has one more icon: narrow its row sooner, so the expanded row stays on one line. */
+@container (max-width: 400px) {
+  .ph-said .message-actions:has(.sub-thread) .msg-action { width: 32px; min-width: 32px; }
+}
+@container (max-width: 375px) {
+  .ph-said .message-actions:has(.sub-thread) .message-time { padding: 0 3px; font-size: 11px; }
+  .ph-said .message-actions:has(.sub-thread) .message-time-label { display: none; }
+  .ph-said .message-actions:has(.sub-thread) .message-time-compact { display: inline; }
+}
+@container (max-width: 348px) {
+  .ph-said .message-actions:has(.sub-thread) .msg-action { width: 28px; min-width: 28px; }
+}
 .ph-said:not(.mine) > .message-actions { margin-left: -9px; }
 .ph-said.mine > .message-actions { margin-right: -9px; }
 .ph-said .msg-action:active:not(:disabled) { background: var(--panel-2); }
@@ -1145,7 +1170,12 @@
 .ph-app .selection-actions:is(.above, .below) { position: absolute; }
 .ph-app .selection-actions.above { transform: translate(-50%, calc(-100% - 14px)); }
 .ph-app .selection-actions.below { transform: translate(-50%, 14px); }
+.ph-app .selection-actions:is(.above, .below) { width: max-content; }
 .ph-app .selection-actions button { min-height: 36px; padding: 0 12px; font-size: 13px; }
+/* With Add to sub-thread there are three: tighter sides keep them on one line on the smallest phones. */
+@container (max-width: 348px) {
+  .ph-app .selection-actions button { padding: 0 7px; }
+}
 .ph-app .selection-actions button:active:not(:disabled) { background: var(--panel-2); }
 
 /* Section headings share project controls, with recovery actions alongside. */

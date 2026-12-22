@@ -1,10 +1,535 @@
 #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
 import AppKit
+import CoreMedia
+import os
+import ScreenCaptureKit
 import XCTest
 import SpikeCore
 @testable import SpikeApp
 
 final class LiveHelperBackendTests: XCTestCase {
+  func testPixelActionRequiresTheOriginalRecipientNotJustTheSameRectangle() {
+    let box = CGRect(x:10,y:30,width:90,height:18)
+    let point = CGPoint(x:50,y:37)
+    func state(_ label:String = "Draft", enabled:Bool = true) -> LiveExact {
+      LiveExact(role:"AXButton",subrole:"",label:label,value:nil,enabled:enabled,title:label,description:nil)
+    }
+    let original = LiveEntry(handle:3,role:"AXButton",frame:box,signature:"approved",exact:state())
+    func matches(_ hit:Int?, point now:CGPoint? = nil, frame:CGRect? = nil, role:String = "AXButton",
+      signature:String = "approved", exact:LiveExact? = nil) -> Bool {
+      LiveHelperBackend.pixelRecipient(original,point:now ?? point,hit:hit,frame:frame ?? box,
+        role:role,signature:signature,exact:exact ?? state(),same:==)
+    }
+    XCTAssertTrue(matches(3))
+    XCTAssertFalse(matches(nil))
+    XCTAssertFalse(matches(4), "A new AX child must not receive the approved click")
+    XCTAssertFalse(matches(3,point:CGPoint(x:box.maxX,y:box.midY)))
+    XCTAssertFalse(matches(3,frame:box.offsetBy(dx:1,dy:0)))
+    XCTAssertFalse(matches(3,role:"AXStaticText"))
+    XCTAssertFalse(matches(3,signature:"other"))
+    XCTAssertFalse(matches(3,exact:state("Send")))
+    XCTAssertFalse(matches(3,exact:state(enabled:false)))
+    XCTAssertFalse(LiveHelperBackend.pixelRecipient(original,point:point,hit:3,frame:box,
+      role:"AXButton",signature:"approved",exact:nil,same:==))
+  }
+
+  func testANestedWheelOwnerUnderAnApprovedPixelCannotInheritTheOuterList() {
+    let frame = CGRect(x:10,y:10,width:100,height:80)
+    let exact = LiveExact(role:"AXList",subrole:"",label:"Items",value:nil,enabled:true,title:"Items",description:nil)
+    let captured = LiveEntry(handle:1,role:"AXList",frame:frame,signature:"Items",exact:exact)
+    for hit in [1,2] {
+      XCTAssertEqual(LiveHelperBackend.pixelRecipient(captured,point:CGPoint(x:60,y:60),hit:hit,
+        frame:frame,role:"AXList",signature:"Items",exact:exact,same:==), hit==1)
+      XCTAssertEqual(LiveHelperBackend.wheelOwnerHolds(owner:1,ownerRole:"AXList",container:true,hit:hit,
+        role:{_ in "AXList"},parent:{$0 == 2 ? 1 : nil},same:==),hit==1)
+    }
+  }
+
+  func testARejectedCaptureCannotLendItsGenerationToANewBinding() throws {
+    let slot = LiveCaptureSlot()
+    let initial = try XCTUnwrap(slot.reserveGeneration())
+    let old = LiveCapture(windowID:10,generation:initial)
+    XCTAssertTrue(slot.install(old,onFrame:nil))
+    let attempt = try XCTUnwrap(slot.reserveGeneration())
+    let pending = LiveCapture(windowID:11,generation:attempt)
+    XCTAssertTrue(slot.stage(pending,replacing:old))
+    XCTAssertFalse(slot.promote(pending,replacing:old,continuity:0))
+    slot.retire()
+    let rebound = try XCTUnwrap(slot.reserveGeneration())
+    XCTAssertGreaterThan(attempt,initial)
+    XCTAssertGreaterThan(rebound,attempt)
+    slot.shutdown()
+    XCTAssertNil(slot.reserveGeneration())
+  }
+
+  func testNestedProjectionRespectsTheOuterTimeLimit() {
+    XCTAssertEqual(LiveProjector.deadline(now:11,budget:0.32,outer:11.03),11.03)
+    XCTAssertEqual(LiveProjector.deadline(now:11,budget:0.32,outer:10.9),10.9)
+    XCTAssertEqual(LiveProjector.deadline(now:11,budget:0.32,outer:13),11.32)
+    XCTAssertEqual(LiveProjector.deadline(now:11,budget:0.32,outer:nil),11.32)
+  }
+
+  func testLinkReadsRequireExactOwnershipOnBothSidesOfValidation() {
+    typealias Hit = LiveHelperBackend.LinkHit
+    let cases: [([Hit], Bool, Int)] = [
+      ([.exact, .exact], true, 0),
+      ([.backdrop, .exact, .exact], true, 1),
+      ([.backdrop, .backdrop], false, 1),
+      ([.backdrop, .blocked], false, 1),
+      ([.blocked], false, 0),
+      ([.exact, .backdrop], false, 0),
+      ([.backdrop, .exact, .blocked], false, 1),
+    ]
+    for (sequence, allowed, waits) in cases {
+      var hits = sequence, settled = 0, validated = 0
+      let accepted: Void? = try? LiveHelperBackend.confirmLink(
+        read: { hits.isEmpty ? .blocked : hits.removeFirst() },
+        settle: { settled += 1 },
+        validate: { validated += 1 })
+      XCTAssertEqual(accepted != nil, allowed)
+      XCTAssertEqual(settled, waits)
+      XCTAssertEqual(validated, sequence.count - waits - 1)
+      XCTAssertTrue(hits.isEmpty)
+    }
+    var hits: [Hit] = [.backdrop, .exact, .exact]
+    XCTAssertThrowsError(try LiveHelperBackend.confirmLink(read: { hits.removeFirst() },
+      settle: {}, validate: { throw Refusal("moved") }))
+    XCTAssertEqual(hits, [.exact])
+  }
+
+  func testLinkLabelMayNotHideAnotherActionOrUnknownRole() {
+    func classify(_ role: String?, _ actions: [String]?) -> LiveHelperBackend.LinkHit {
+      LiveHelperBackend.linkHit(3, hit: 1, passiveRole: {
+        $0 == 1 ? "AXStaticText" : LiveHelperBackend.passiveLinkPart(role: role, actions: actions)
+      }, parent: { $0 + 1 }, same: ==)
+    }
+    XCTAssertEqual(classify("AXGroup", ["AXShowMenu", "AXScrollToVisible"]), .exact)
+    XCTAssertEqual(classify("AXGroup", ["AXPress"]), .blocked)
+    XCTAssertEqual(classify("AXGroup", nil), .blocked)
+    XCTAssertEqual(classify(nil, []), .blocked)
+    XCTAssertEqual(classify("AXButton", []), .blocked)
+    XCTAssertEqual(classify("AXSecureTextField", []), .blocked)
+    XCTAssertEqual(LiveHelperBackend.linkHit(3, hit: 1, passiveRole: { _ in "AXGroup" },
+      parent: { _ in 2 }, same: ==), .backdrop)
+    XCTAssertEqual(LiveHelperBackend.linkHit(3, hit: 1, passiveRole: { _ in "AXStaticText" },
+      parent: { _ in 1 }, same: ==), .blocked)
+  }
+
+  func testReplacementWaitsForConfirmedSelectionBeforeSamplingTheBaseline() throws {
+    var time = 0.0, selections = 0
+    try LiveHelperBackend.prepareReplacement(stillOpen: {}, focus: { time < 0.02 ? .absent : .matched },
+      unchanged: { true }, select: {
+        XCTAssertGreaterThanOrEqual(time, 0.02)
+        selections += 1
+      }, selected: { time >= 0.06 }, now: { time }, sleep: { time += $0 })
+    XCTAssertEqual(selections, 1)
+    XCTAssertGreaterThanOrEqual(time, 0.06)
+    var before = ActionView(windowID: 7, focusedElement: 2, selection: time >= 0.06 ? [0, 6] : [6, 0])
+    before.focusedText = "agenda"
+    var after = before
+    after.focusedText = "plan"
+    XCTAssertTrue(ActionCheck.typedExactly(before, after, typed: "plan"))
+  }
+
+  func testReplacementNeverWaitsThroughWrongFocusOrAChangedDraft() {
+    for failure in ["other", "changed", "stop", "stopWhileWaiting", "timeout", "lost", "changedOnSelect"] {
+      var time = 0.0, selected = false, stopped = false
+      XCTAssertThrowsError(try LiveHelperBackend.prepareReplacement(stillOpen: {
+        if stopped { throw LiveNotDelivered(code: "fence_closed") }
+      }, focus: {
+        if failure == "stop" { stopped = true }
+        if failure == "stopWhileWaiting" { stopped = true; return .absent }
+        if failure == "timeout" || (failure == "lost" && selected) { return .absent }
+        return failure == "other" && time == 0 ? .other : .matched
+      }, unchanged: { failure != "changed" && !(failure == "changedOnSelect" && selected) },
+      select: { selected = true }, selected: { failure == "changedOnSelect" },
+      now: { time }, sleep: { time += $0 }))
+      XCTAssertEqual(selected, failure == "lost" || failure == "changedOnSelect", failure)
+      XCTAssertLessThanOrEqual(time, failure == "timeout" ? 0.3 : 0, failure)
+    }
+  }
+
+  func testReplacementRefusesSelectionOrTextChangedDuringPreflight() {
+    for changeSelection in [true, false] {
+      var ready = false, posted = 0
+      XCTAssertThrowsError(try LiveHelperBackend.replaceBatches("new", original: "old", approved: Array("old".utf16),
+        inspect: {
+          .init(value: ready && !changeSelection ? "upd" : "old",
+            selection: NSRange(location: 0, length: ready && changeSelection ? 0 : 3))
+        }, preflight: { ready = true }, post: { _ in posted += 1 })) { error in
+          XCTAssertEqual((error as? LiveNotDelivered)?.code, "field_changed_before_dispatch")
+        }
+      XCTAssertEqual(posted, 0)
+    }
+  }
+
+  func testReplacementPostsEachConfirmedBatchOnce() throws {
+    let original = "agenda", replacement = String(repeating: "x", count: 17)
+    var value = original, caret = NSRange(location: 0, length: original.utf16.count)
+    var events = [String]()
+    try LiveHelperBackend.replaceBatches(replacement, original: original, approved: Array(original.utf16),
+      inspect: { .init(value: value, selection: caret) },
+      preflight: { events.append("checked") }, post: { units in
+        events.append("posted \(units.count)")
+        value = (value as NSString).replacingCharacters(in: caret, with: String(decoding: units, as: UTF16.self))
+        caret = NSRange(location: value.utf16.count, length: 0)
+      })
+    XCTAssertEqual(value, replacement)
+    XCTAssertEqual(events, ["checked", "posted 16", "checked", "posted 1"])
+  }
+
+  func testReplacementRefusesBeforeTheFirstKeyAndNeverDowngradesAnAttempt() {
+    for failure in ["original", "selection", "focus", "post", "second", "readback"] {
+      var posted = 0, reads = 0
+      let original = "old"
+      let replacement = String(repeating: "x", count: 17)
+      XCTAssertThrowsError(try LiveHelperBackend.replaceBatches(replacement,
+        original: failure == "original" ? "changed" : original, approved: Array(original.utf16),
+        inspect: {
+          reads += 1
+          if posted > 0 {
+            if failure == "readback" { throw Refusal("field_not_readable") }
+            return .init(value: String(replacement.prefix(16)), selection: NSRange(location: 16, length: 0))
+          }
+          return .init(value: original, selection: NSRange(location: 0, length: failure == "selection" && reads > 1 ? 1 : 3))
+        }, preflight: {
+          if failure == "focus" || (failure == "second" && posted != 0) { throw Refusal("field_focus_changed") }
+        }, post: { _ in
+          posted += 1
+          if failure == "post" { throw Refusal("dispatch_failed") }
+        })) { error in
+          let expected = ["original": "field_changed", "selection": "field_changed_before_dispatch", "focus": "field_focus_changed"]
+          if let code = expected[failure] {
+            XCTAssertEqual(posted, 0)
+            XCTAssertEqual((error as? LiveNotDelivered)?.code, code)
+          } else {
+            XCTAssertEqual(posted, 1)
+            XCTAssertTrue((error as? Refusal)?.code.contains("delivery_uncertain") == true)
+          }
+        }
+    }
+  }
+
+  private func samplePixels(width: Int = 96, height: Int = 64) throws -> CVPixelBuffer {
+    var buffer: CVPixelBuffer?
+    XCTAssertEqual(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+    return try XCTUnwrap(buffer)
+  }
+
+  private func thumbnailSample(patch: Int, grey: UInt8, width: Int = 96, height: Int = 64) throws -> CVPixelBuffer {
+    let buffer = try samplePixels(width: width, height: height)
+    XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+    defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+    let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer))
+    for y in 0..<height {
+      let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer)).assumingMemoryBound(to: UInt8.self)
+      for x in 0..<width {
+        let shade: UInt8 = y * width + x < patch ? grey : 128
+        row[4 * x] = shade; row[4 * x + 1] = shade; row[4 * x + 2] = shade; row[4 * x + 3] = 255
+      }
+    }
+    return buffer
+  }
+
+  func testMinorCaptureJitterKeepsDecisionButRefreshesActionEvidence() throws {
+    let capture = LiveCapture(windowID: 0)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let shimmer = try thumbnailSample(patch: 48, grey: 130)
+    for pixels in [quiet, shimmer, quiet, shimmer, quiet] {
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time(),
+        .dirtyRects: [CGRect(x: 0, y: 0, width: 48, height: 1)]], pixels: pixels)
+    }
+    XCTAssertEqual(revisions.withLock { $0 }, [1], "Only the initial picture invalidates a decision")
+    XCTAssertEqual(capture.revisions.sample, 5)
+    let frames = try XCTUnwrap(capture.envelopeSnapshot()).frames
+    XCTAssertEqual(frames.count, 5)
+    XCTAssertNotEqual(frames.first?.pixels, frames.dropFirst().first?.pixels, "The raw thumbnails really changed")
+    XCTAssertEqual(frames.first?.pixels, frames.last?.pixels)
+  }
+
+  func testPlannerNoticesOneStrongPixelAndItsReturnEvenWithoutDirtyMetadata() throws {
+    let capture = LiveCapture(windowID: 0)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let control = try thumbnailSample(patch: 1, grey: 255)
+    for pixels in [quiet, control, control, quiet] {
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: pixels)
+    }
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2, 3])
+    capture.receive(.complete, attachments: [:], pixels: quiet)
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: nil)
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2, 3, 4, 5, 6])
+  }
+
+  func testPlannerKeepsAnchorAcrossGradualDriftAndChecksSuddenReversals() {
+    var decisions = LiveCapture.DecisionFrames()
+    var frame = [UInt8](repeating: 128, count: 96 * 64)
+    XCTAssertTrue(decisions.advance(frame))
+    for delta in 1...12 {
+      frame[0] = 128 + UInt8(delta)
+      XCTAssertFalse(decisions.advance(frame))
+    }
+    frame[0] = 141
+    XCTAssertTrue(decisions.advance(frame), "Gradual drift crossed the original anchor")
+    frame[0] = 133
+    XCTAssertFalse(decisions.advance(frame))
+    frame[0] = 149
+    XCTAssertTrue(decisions.advance(frame), "Jumped by 16 levels from the previous picture")
+  }
+
+  func testPlannerRejectsAmbiguousEvidenceAndBroadLowContrastChanges() {
+    let quiet = [UInt8](repeating: 128, count: 96 * 64)
+    var decisions = LiveCapture.DecisionFrames()
+    XCTAssertTrue(decisions.advance(quiet))
+    XCTAssertFalse(decisions.advance(quiet))
+    XCTAssertTrue(decisions.advance(nil))
+    XCTAssertTrue(decisions.advance(nil))
+    XCTAssertTrue(decisions.advance(quiet))
+    XCTAssertTrue(decisions.advance([]))
+    XCTAssertTrue(decisions.advance(quiet))
+    XCTAssertTrue(decisions.advance(Array(quiet.dropLast(96))))
+    for (count, delta) in [(19, 5), (185, 3), (922, 13)] {
+      var animated = quiet
+      for i in 0..<count { animated[i] += UInt8(delta) }
+      XCTAssertTrue(decisions.advance(quiet))
+      XCTAssertTrue(decisions.advance(animated))
+    }
+  }
+
+  func testCancelledStreamStartCannotPublishOrKeepAnUnownedCapture() {
+    for mode in ["early","late","failed","ok"] {
+      var running = mode != "early", requests = 0, stops = 0
+      var reply: ((Bool) -> Void)?
+      var outcomes = [Bool]()
+      LiveCapture.issueStart(current:{ running },start:{ finish in
+        requests += 1
+        reply = finish
+      },retire:{ stops += 1 },done:{ outcomes.append($0) })
+      if mode == "late" { running = false }
+      reply?(mode != "failed")
+      XCTAssertEqual(outcomes,[mode=="ok"],mode)
+      XCTAssertEqual(requests,mode=="early" ? 0:1,mode)
+      XCTAssertEqual(stops,mode=="late" ? 1:0,mode)
+    }
+  }
+
+  func testDocumentStreamPromotionNeedsTwoUnbrokenStreamsAndOnlyPublishesTheActiveOne() throws {
+    for mode in ["ok","closed","cancelled","oldGap","newGap","late","changed"] {
+      let slot = LiveCaptureSlot()
+      let seen = OSAllocatedUnfairLock(initialState:[UInt64]())
+      let old = LiveCapture(windowID:0,generation:4), next = LiveCapture(windowID:0,generation:5)
+      func frame(_ stream:LiveCapture) throws {
+        let sample = try thumbnailSample(patch:0,grey:128)
+        stream.receive(.complete,attachments:[.displayTime:mach_absolute_time(),.scaleFactor:1.0,.contentScale:1.0,
+          .contentRect:CGRect(x:0,y:0,width:96,height:64).dictionaryRepresentation],pixels:sample)
+      }
+      XCTAssertTrue(slot.install(old) { g,_ in seen.withLock { $0.append(g) } })
+      try frame(old)
+      let continuity = try XCTUnwrap(old.continuity)
+      XCTAssertTrue(slot.stage(next,replacing:old))
+      if mode == "late" { slot.shutdown() }
+      try frame(next)
+      XCTAssertEqual(seen.withLock { $0 },[4])
+      if mode == "oldGap" { old.receive(.blank,attachments:[:],pixels:nil);try frame(old) }
+      if mode == "newGap" { next.receive(.blank,attachments:[:],pixels:nil);try frame(next) }
+      if mode == "closed" { slot.shutdown() }
+      if mode == "cancelled" { slot.discard(next) }
+      let source = mode == "changed" ? LiveCapture(windowID:0,generation:7) : old
+      XCTAssertEqual(slot.promote(next,replacing:source,continuity:continuity),mode == "ok",mode)
+      XCTAssertEqual(seen.withLock { $0.contains(5) },mode == "ok",mode)
+      if mode == "ok" {
+        XCTAssertTrue(slot.current === next)
+        XCTAssertNil(old.continuity)
+        old.onFrameChange?(4,45)
+        XCTAssertEqual(seen.withLock { $0 },[4,5])
+      }
+      slot.shutdown()
+      XCTAssertNil(slot.current)
+      XCTAssertNil(next.continuity)
+      XCTAssertNil(old.continuity)
+      XCTAssertFalse(slot.install(LiveCapture(windowID:0)) { _,_ in XCTFail() })
+    }
+  }
+
+  func testStreamGeometryInvalidatesEvenWhenNoPixelsAreDirty() throws {
+    let capture = LiveCapture(windowID: 0, generation: 9)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { generation, revision in
+      XCTAssertEqual(generation, 9)
+      revisions.withLock { $0.append(revision) }
+    }
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let large = try thumbnailSample(patch: 0, grey: 128, width: 192, height: 128)
+    var info: [SCStreamFrameInfo: Any] = [.scaleFactor: 1.0, .contentScale: 1.0,
+      .contentRect: CGRect(x: 0, y: 0, width: 96, height: 64).dictionaryRepresentation]
+    func send(_ pixels: CVPixelBuffer, _ revision: UInt64) {
+      info[.displayTime] = mach_absolute_time()
+      capture.receive(.complete, attachments: info, pixels: pixels)
+      XCTAssertEqual(revisions.withLock { $0.last }, revision)
+      XCTAssertEqual(capture.envelopeSnapshot()?.frameCount, 1)
+      info[.dirtyRects] = []
+    }
+    send(quiet, 1)
+    let original = try XCTUnwrap(capture.continuity)
+    send(large, 2)  // Same aspect ratio and thumbnail grid.
+    XCTAssertNotEqual(capture.continuity, original)
+    info[.scaleFactor] = 2.0
+    send(large, 3)
+    info[.contentScale] = 0.75
+    send(large, 4)
+    info[.contentRect] = CGRect(x: 0, y: 0, width: 80, height: 64)
+    send(large, 5)
+    info[.contentRect] = CGRect(x: 8, y: 0, width: 80, height: 64)
+    send(large, 6)
+    if #available(macOS 13.1, *) {
+      info[.screenRect] = CGRect(x: 8, y: 0, width: 80, height: 64)
+      send(large, 7)
+      info[.screenRect] = CGRect(x: 18, y: 0, width: 80, height: 64)
+      send(large, 8)
+    }
+  }
+
+  func testStreamLossRetiresThePictureAndInvalidatesTheDecision() throws {
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    for status in [SCFrameStatus.blank, .suspended, .started, .stopped] {
+      let capture = LiveCapture(windowID: 0)
+      let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+      capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+      let ticks = mach_absolute_time()
+      capture.receive(.complete, attachments: [.displayTime: ticks], pixels: quiet)
+      let beforeLoss = try XCTUnwrap(capture.continuity)
+      capture.receive(.idle, attachments: [:], pixels: nil)
+      XCTAssertEqual(beforeLoss, capture.continuity)
+      XCTAssertEqual(revisions.withLock { $0 }, [1])
+      capture.receive(status, attachments: [:], pixels: nil)
+      XCTAssertNil(capture.continuity)
+      XCTAssertEqual(revisions.withLock { $0 }, [1, 2])
+      capture.receive(.complete, attachments: [.displayTime: ticks], pixels: quiet)
+      XCTAssertNil(capture.freeze()?.sample)
+      XCTAssertNil(capture.envelopeSnapshot()?.newestTime)
+      XCTAssertNil(capture.latestFrame(after: 0)?.time)
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+      XCTAssertEqual(revisions.withLock { $0 }, status == .stopped ? [1, 2] : [1, 2, 3])
+      XCTAssertEqual(capture.envelopeSnapshot()?.frameCount, status == .stopped ? nil : 1)
+      XCTAssertNotEqual(beforeLoss, capture.continuity)
+    }
+  }
+
+  func testNativeContinuitySurvivesRepaintButExpiresWithTheCapture() throws {
+    let capture = LiveCapture(windowID: 0)
+    XCTAssertNil(capture.continuity)
+    let dark = try thumbnailSample(patch: 0, grey: 40)
+    let light = try thumbnailSample(patch: 0, grey: 210)
+    capture.receive(.complete, attachments: [.displayTime:mach_absolute_time()], pixels: dark)
+    let prior = try XCTUnwrap(capture.continuity)
+    capture.receive(.complete, attachments: [.displayTime:mach_absolute_time()], pixels: light)
+    XCTAssertEqual(capture.continuity, prior)
+    capture.checkSilence(at: ProcessInfo.processInfo.systemUptime + LiveRevisions.failureAfter + 1)
+    XCTAssertNil(capture.continuity)
+    capture.receive(.complete, attachments: [.displayTime:mach_absolute_time()], pixels: light)
+    XCTAssertNotEqual(try XCTUnwrap(capture.continuity), prior)
+    capture.stop()
+    XCTAssertNil(capture.continuity)
+  }
+
+  func testSilentStreamExpiresOnceUnlessAnIdleReportKeepsItCurrent() throws {
+    let capture = LiveCapture(windowID: 0)
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+    let displayed = ProcessInfo.processInfo.systemUptime - 1
+    let ticks = CMClockConvertHostTimeToSystemUnits(CMTime(seconds: displayed, preferredTimescale: 1_000_000_000))
+    capture.receive(.complete, attachments: [.displayTime: ticks], pixels: quiet)
+    capture.receive(.idle, attachments: [:], pixels: nil)
+    capture.checkSilence(at: displayed + LiveRevisions.failureAfter + 0.1)
+    XCTAssertEqual(revisions.withLock { $0 }, [1])
+    let expired = ProcessInfo.processInfo.systemUptime + LiveRevisions.failureAfter + 0.1
+    capture.checkSilence(at: expired)
+    capture.checkSilence(at: expired + 1)
+    let queued = CMClockConvertHostTimeToSystemUnits(CMTime(seconds: displayed + 0.5, preferredTimescale: 1_000_000_000))
+    capture.receive(.complete, attachments: [.displayTime: queued], pixels: quiet)
+    XCTAssertNil(capture.freeze()?.sample)
+    XCTAssertNil(capture.envelopeSnapshot()?.newestTime)
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2])
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2, 3])
+  }
+
+  func testMalformedGeometryOrLateFrameCannotRepopulateTheEnvelope() throws {
+    let capture = LiveCapture(windowID: 0)
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let old = ProcessInfo.processInfo.systemUptime - LiveRevisions.failureAfter - 0.5
+    let late = CMClockConvertHostTimeToSystemUnits(CMTime(seconds: old, preferredTimescale: 1_000_000_000))
+    capture.receive(.complete, attachments: [.displayTime: late], pixels: quiet)
+    XCTAssertNil(capture.latestFrame(after: 0)?.time)
+    for var info: [SCStreamFrameInfo: Any] in [[.scaleFactor: Double.nan], [.contentScale: 0], [.contentRect: "bad"]] {
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+      XCTAssertNotNil(capture.latestFrame(after: 0)?.time)
+      info[.displayTime] = mach_absolute_time()
+      capture.receive(.complete, attachments: info, pixels: quiet)
+      XCTAssertNil(capture.freeze()?.sample)
+      XCTAssertNil(capture.latestFrame(after: 0)?.time)
+    }
+  }
+
+  func testWindowMovementAndHidingCannotReuseTheOldGeometry() throws {
+    let capture = LiveCapture(windowID: 0)
+    let quiet = try thumbnailSample(patch: 0, grey: 128)
+    let revisions = OSAllocatedUnfairLock(initialState: [UInt64]())
+    capture.onFrameChange = { _, revision in revisions.withLock { $0.append(revision) } }
+    let frame = CGRect(x: 10, y: 20, width: 96, height: 64)
+    capture.noteWindow(frame: frame, visible: true)
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+    capture.noteWindow(frame: frame, visible: true)
+    XCTAssertEqual(revisions.withLock { $0 }, [1])
+    let moved = frame.offsetBy(dx: 5, dy: 0)
+    capture.noteWindow(frame: moved, visible: true)
+    XCTAssertNil(capture.freeze())
+    XCTAssertNil(capture.envelopeSnapshot())
+    capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: quiet)
+    capture.noteWindow(frame: moved, visible: false)
+    XCTAssertNil(capture.latestFrame(after: 0))
+    XCTAssertEqual(revisions.withLock { $0 }, [1, 2, 3, 4])
+  }
+
+  func testDelayedCaptureCallbackCannotTurnAHoverIntoAPostPressFrame() throws {
+    let capture = LiveCapture(windowID: 0)
+    let displayed = ProcessInfo.processInfo.systemUptime - 0.2
+    let ticks = CMClockConvertHostTimeToSystemUnits(CMTime(seconds: displayed, preferredTimescale: 1_000_000_000))
+    capture.receive(.complete, attachments: [.displayTime: NSNumber(value: ticks)], pixels: try samplePixels())
+    XCTAssertNil(capture.latestFrame(after: displayed + 0.1)?.time)
+    XCTAssertEqual(try XCTUnwrap(capture.latestFrame(after: displayed - 0.1)?.time), displayed, accuracy: 0.000001)
+    XCTAssertEqual(try XCTUnwrap(capture.revisions.lastCompleteFrameAt), displayed, accuracy: 0.000001)
+  }
+
+  func testUnusableDisplayTimeInvalidatesCachedEvidence() throws {
+    let capture = LiveCapture(windowID: 0)
+    let pixels = try samplePixels()
+    for invalid in [nil, UInt64(0), UInt64.max] {
+      capture.receive(.complete, attachments: [.displayTime: mach_absolute_time()], pixels: pixels)
+      XCTAssertNotNil(capture.latestFrame(after: 0)?.time)
+      capture.receive(.complete, attachments: invalid.map { [.displayTime: $0] } ?? [:], pixels: pixels)
+      XCTAssertNil(capture.latestFrame(after: 0)?.time)
+      XCTAssertNil(capture.envelopeSnapshot()?.newestTime)
+      XCTAssertNil(capture.freeze()?.sample)
+    }
+  }
+
+  func testRepeatedAndOlderDisplayTimesCannotRefreshEvidence() throws {
+    let capture = LiveCapture(windowID: 0)
+    let pixels = try samplePixels()
+    let now = mach_absolute_time()
+    for ticks in [now, now, now - 1_000] {
+      capture.receive(.complete, attachments: [.displayTime: ticks], pixels: pixels)
+    }
+    XCTAssertEqual(capture.revisions.sample, 1)
+    XCTAssertEqual(capture.envelopeSnapshot()?.frameCount, 1)
+  }
+
   func testScreenshotScanRefusesSecureOrIncompleteTreesBeforeTheElementCap() {
     for (role, subrole) in [("AXTextField", "AXSecureTextField"), ("AXSecureTextField", ""),
       ("AXGroup", "AXPassword"), ("", "")] {
@@ -125,6 +650,25 @@ final class LiveHelperBackendTests: XCTestCase {
   }
   private func choose(_ rows: [LiveTargetChoice.Row], _ bundles: [Int32: String]) -> LiveTargetChoice.Row? {
     LiveTargetChoice.choose(rows: rows, ownPID: 1, bundle: { bundles[$0] })
+  }
+
+  func testPreservationOnlyProbesTheSameForegroundWindow() {
+    let pinned = row(2)
+    let sibling = LiveTargetChoice.Row(pid: 2, windowID: 99, layer: 0, alpha: 1, frame: pinned.frame)
+    var probes: [UInt32] = []
+    func keep(_ rows: [LiveTargetChoice.Row], readable: Bool = true) -> LiveTargetChoice.Row? {
+      LiveTargetChoice.preserved(rows: rows, ownPID: 1, pid: 2, windowID: pinned.windowID,
+        bundle: { [2: "com.apple.TextEdit", 3: "com.apple.Safari", 4: "com.apple.SecurityAgent"][$0] },
+        usable: { probes.append($0.windowID); return readable })
+    }
+    XCTAssertNil(keep([row(3), pinned]))
+    XCTAssertNil(keep([sibling, pinned]))
+    XCTAssertNil(keep([row(4), pinned]))
+    XCTAssertNil(keep([row(3)]))
+    XCTAssertTrue(probes.isEmpty)
+    XCTAssertNil(keep([pinned, sibling], readable: false))
+    XCTAssertEqual(keep([row(1), row(2, frame: CGRect(x: 0, y: 0, width: 66, height: 20)), pinned]), pinned)
+    XCTAssertEqual(probes, [pinned.windowID, pinned.windowID])
   }
 
   func testChoosesTheFrontMostAllowedWindow() {
@@ -331,7 +875,7 @@ final class LiveHelperBackendTests: XCTestCase {
     let backend = LiveHelperBackend(activity: nil)
     XCTAssertThrowsError(try backend.observe(view: 1, detail: "ax", crop: nil, exempt: []))
     XCTAssertThrowsError(try backend.dial(view: 1, ref: "e1", op: "begin", value: nil))
-    XCTAssertThrowsError(try backend.deliver(.click(ref: "e1"), view: 1, id: String(repeating: "1", count: 32), guardOpen: {}))
+    XCTAssertThrowsError(try backend.deliver(.click(ref: "e1"), view: 1, id: String(repeating: "1", count: 32), checkDelivery: { _ in }))
     backend.abortDial(); backend.close(); backend.close()
   }
 
@@ -872,6 +1416,66 @@ final class LiveHelperBackendTests: XCTestCase {
     stopped = true
     XCTAssertThrowsError(try LiveHelperBackend.lastCheck(.background, stillOpen: open, targetInFront: { true })) {
       XCTAssertEqual(code($0), "fence_closed")
+    }
+  }
+
+  func testPassivePreparationOnlyChargesAnAttemptedDispatch() {
+    for cause in ["foreground_keyboard_busy","background_keyboard_auth_unavailable","field_focus_changed","fence_closed"] {
+      XCTAssertTrue(LiveHelperBackend.settled(Refusal(cause),sent:false,acting:true,passive:true) is LiveNotDelivered)
+      XCTAssertTrue(LiveHelperBackend.settled(Refusal(cause),sent:true,acting:true,passive:true) is Refusal)
+      XCTAssertTrue(LiveHelperBackend.settled(Refusal(cause),sent:false,acting:true) is Refusal)
+    }
+  }
+
+  func testExposedPlayerNeverRestoresFocusOrChargesAnInterruptedPointerEvent() throws {
+    var focusWrites = 0, reads = 0, sent = 0, stopped = false
+    func focus(_ exposed: Bool, _ holds: Bool) throws {
+      try LiveHelperBackend.focusForAction(passive:exposed,
+        holds:{ reads += 1; return holds },focus:{ focusWrites += 1 })
+    }
+    XCTAssertThrowsError(try focus(true,false))
+    try focus(true,true)
+    XCTAssertEqual(focusWrites,0)
+    XCTAssertEqual(reads,2)
+    try focus(false,false)
+    XCTAssertEqual(focusWrites,1)
+    XCTAssertEqual(reads,2)
+    func pointer(_ idle: Bool, stopDuringSample: Bool) throws {
+      try Input.commitPointer(idle:{ stopped = stopDuringSample; return idle },
+        finalCheck:{ if stopped { throw LiveNotDelivered(code:"fence_closed") } },
+        willSend:{ sent += 1 })
+    }
+    XCTAssertThrowsError(try pointer(false,stopDuringSample:false))
+    XCTAssertThrowsError(try pointer(true,stopDuringSample:true))
+    XCTAssertEqual(sent,0)
+    try pointer(true,stopDuringSample:false)
+    XCTAssertEqual(sent,1)
+    // The reveal was delivered but neither a clean refusal on the first check
+    // nor a Stop during the final read can spend the second effect.
+    XCTAssertThrowsError(try pointer(false,stopDuringSample:false))
+    XCTAssertThrowsError(try pointer(true,stopDuringSample:true))
+    XCTAssertEqual(sent,1)
+    try pointer(true,stopDuringSample:false)
+    XCTAssertEqual(sent,2)
+  }
+
+  func testStationaryPlayerPressNeedsTheExposedPointAndBothInputLayersIdle() {
+    let point = CGPoint(x:45.5,y:50)
+    func ready(_ sample:CGPoint?, flags: (CGEventSourceStateID) -> CGEventFlags = { _ in [] },
+      down:(CGEventSourceStateID,CGMouseButton)->Bool = { _,_ in false }) -> Bool {
+      Input.idlePointer(point,location:{ sample },flags:flags,down:down)
+    }
+    XCTAssertTrue(ready(point))
+    XCTAssertTrue(ready(CGPoint(x:46,y:50)))
+    XCTAssertFalse(ready(CGPoint(x:46.1,y:50)))
+    XCTAssertFalse(ready(nil))
+    for source in [CGEventSourceStateID.hidSystemState,.combinedSessionState] {
+      for key in [CGEventFlags.maskCommand,.maskControl,.maskShift,.maskAlternate,.maskSecondaryFn] {
+        XCTAssertFalse(ready(point,flags:{ $0 == source ? key : [] }))
+      }
+      for button in [CGMouseButton.left,.right,.center] {
+        XCTAssertFalse(ready(point,down:{ $0 == source && $1 == button }))
+      }
     }
   }
 

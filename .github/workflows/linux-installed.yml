@@ -10,6 +10,18 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths:
+      - .github/workflows/linux-installed.yml
+      - scripts/linux-installer/**
+      - scripts/linux-installed/**
+      - scripts/package-linux*.mjs
+      - scripts/seal-linux-installer.mjs
+      - tests/seal-linux-installer.test.mjs
+      - tests/linux-nightly-fetch.py
+      - desktop/linuxService.mjs
+      - desktop/trustedInstall.mjs
+      - crates/apex-provenance/**
+      - electron-builder.yml
   pull_request:
     paths:
       - .github/workflows/linux-installed.yml
@@ -28,8 +40,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-installed-${{ github.ref }}
-  cancel-in-progress: true
+  group: linux-installed-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   installed:

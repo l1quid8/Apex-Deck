@@ -3,6 +3,7 @@
 //! request is in flight (a gate that the *reply* releases, even if the caller
 //! was cancelled); `driver/fence` and `driver/stop` bypass the gate. Responses
 //! are read with an explicit 4 MiB bound, separate from `helper_channel::rpc`.
+use super::session::ActCharge;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -31,19 +32,33 @@ pub(super) enum Note {
     /// increasing count within it: a new binding counts from one again, so the generation decides whether a
     /// notice is even about the window on screen, and out-of-order revisions can't move the count backwards.
     Frame { generation: u64, revision: u64 },
-    Ended,
+    Ended(String),
 }
 
 type Reply = Result<Value, RpcError>;
+
+#[derive(Debug, PartialEq)]
+pub(super) enum NotQueued { FrameChanged, Unavailable }
+
 struct Pending {
     tx: oneshot::Sender<Reply>,
+    charge: Option<ActCharge>,
     // Dropped (releasing the gate) only when the helper has answered.
     _gate: Option<OwnedMutexGuard<()>>,
+}
+struct UnpublishedCue {
+    id: String,
+    interrupted: bool,
 }
 struct State {
     next_id: u64,
     pending: HashMap<u64, Pending>,
+    // A confirmation read before the app event is queued consumes this
+    // one-shot listener even if the session loop sees the note much later.
+    unpublished_cue: Option<UnpublishedCue>,
     closed: bool,
+    // Ordered by binding first, then by revision within that binding.
+    frame: (u64, u64),
 }
 
 pub(super) struct DriverRpc {
@@ -70,7 +85,9 @@ impl DriverRpc {
         let state = Arc::new(Mutex::new(State {
             next_id: 2,
             pending: HashMap::new(),
+            unpublished_cue: None,
             closed: false,
+            frame: (0, 0),
         }));
         let writer = tokio::spawn(async move {
             while let Some(line) = lines.recv().await {
@@ -107,29 +124,33 @@ impl DriverRpc {
 
     /// Write one request synchronously (no await before the bytes are queued,
     /// so a fence is on the wire before anything the caller does next).
-    fn send(&self, method: &str, mut params: Value, gate: Option<OwnedMutexGuard<()>>) -> oneshot::Receiver<Reply> {
-        let (tx, rx) = oneshot::channel();
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
+    fn send(&self, method: &str, params: Value, gate: Option<OwnedMutexGuard<()>>) -> oneshot::Receiver<Reply> {
+        self.enqueue(&mut self.state.lock().unwrap(), method, params, gate, None).unwrap_or_else(|_| {
+            let (tx, rx) = oneshot::channel();
             let _ = tx.send(Err(RpcError::Closed));
-            return rx;
-        }
+            rx
+        })
+    }
+
+    fn enqueue(&self, state: &mut State, method: &str, mut params: Value, gate: Option<OwnedMutexGuard<()>>,
+        charge: Option<ActCharge>) -> Result<oneshot::Receiver<Reply>, NotQueued> {
+        if state.closed { return Err(NotQueued::Unavailable); }
         params["session"] = json!(self.session);
         let id = state.next_id;
-        state.next_id += 1;
         let line = format!(
             "{}\n",
             json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
         );
         if line.len() > 64 * 1024 || self.out.send(line.into_bytes()).is_err() {
-            let _ = tx.send(Err(RpcError::Closed));
-            return rx;
+            return Err(NotQueued::Unavailable);
         }
-        state.pending.insert(id, Pending { tx, _gate: gate });
-        rx
+        state.next_id += 1;
+        let (tx, rx) = oneshot::channel();
+        state.pending.insert(id, Pending { tx, charge, _gate: gate });
+        Ok(rx)
     }
 
-    async fn wait(rx: oneshot::Receiver<Reply>) -> Reply {
+    pub(super) async fn wait(rx: oneshot::Receiver<Reply>) -> Reply {
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
             Err(_) => Err(RpcError::Timeout),
             Ok(Err(_)) => Err(RpcError::Closed),
@@ -142,9 +163,11 @@ impl DriverRpc {
         Self::wait(self.send(method, params, Some(gate))).await
     }
 
-    /// Binds the app the person was in (`hint`), or the front-most window when there is none.
-    pub(super) async fn target(&self, hint: Option<&super::session::TargetHint>) -> Reply {
+    /// A correction without a new invocation must pin the same native window.
+    /// A helper that ignored this parameter cannot supply the acknowledgement.
+    pub(super) async fn target(&self, hint: Option<&super::session::TargetHint>, preserve: bool) -> Reply {
         let params = match hint {
+            Some(_) if preserve => return Err(RpcError::Refused("target_unavailable".into())),
             Some(h) => {
                 let mut p = json!({"pid":h.pid,"bundle_id":h.bundle});
                 if let Some(w) = h.window {
@@ -152,27 +175,99 @@ impl DriverRpc {
                 }
                 p
             }
+            None if preserve => json!({"preserve_window":true}),
             None => json!({}),
         };
-        self.call("driver/target", params).await
+        let result = self.call("driver/target", params).await?;
+        if preserve && (result["preserved"] != true || result["bound"] != true) {
+            return Err(RpcError::Refused("target_unavailable".into()));
+        }
+        Ok(result)
     }
 
-    pub(super) async fn observe(&self, view: u64, image: bool) -> Reply {
+    pub(super) async fn observe(&self, view: u64, image: bool, planning_generation: u64) -> Reply {
+        self.observe_for_action(view, image, planning_generation, None, false, None).await
+    }
+
+    /// The helper may opt into a strictly native, single-field projection. A
+    /// second read names the draft view it must match and cannot use a picture.
+    pub(super) async fn observe_for_action(&self, view: u64, image: bool, planning_generation: u64,
+        kind: Option<&str>, timing: bool, result_position: Option<usize>) -> Reply {
         // A previous signed helper accepted ax+image without the two secure
         // tree checks. Its strict parser rejects this new detail instead.
         let detail = if image { "ax+safe-image-v1" } else { "ax" };
-        self.call("driver/observe", json!({"view":view,"detail":detail})).await
+        let mut params = json!({"view":view,"detail":detail,"planning_generation":planning_generation});
+        if timing { params["visual_timing"] = json!(true); }
+        if let Some(kind) = kind { params["native_action"] = json!(kind); }
+        if let Some(position) = result_position { params["result_position"] = json!(position); }
+        self.call("driver/observe", params).await
     }
 
-    pub(super) async fn cue(&self, action_id: &str, pending: bool) -> Reply {
+    /// A repaint while waiting for the ordinary RPC slot precedes the fresh
+    /// proof. Once the read is queued, no newer revision can replace its
+    /// baseline. A different capture never receives this refresh.
+    pub(super) fn refresh_start(&self, slot: OwnedMutexGuard<()>, capture: u64, view: u64,
+        gen: u64, kind: &str, from: u64, result_position: Option<usize>) -> ((u64,u64), Result<oneshot::Receiver<Reply>, NotQueued>) {
+        let mut state = self.state.lock().unwrap();
+        let baseline = state.frame;
+        if baseline.0 != capture { return (baseline,Err(NotQueued::FrameChanged)); }
+        let mut params = json!({"view":view,"detail":"ax","planning_generation":gen,
+            "native_action":kind,"native_from":from});
+        if let Some(position) = result_position { params["result_position"] = json!(position); }
+        (baseline,self.enqueue(&mut state,"driver/observe",params,Some(slot),None))
+    }
+
+    /// Direct operations keep the document and other tab titles in the helper.
+    pub(super) async fn observe_direct(&self, view: u64, gen: u64, kind: &'static str, operation: &Value, from: Option<u64>) -> Reply {
+        let mut params = json!({"view":view,"detail":"ax","planning_generation":gen,
+            "native_action":kind,(kind):operation});
+        if let Some(from) = from { params["native_from"] = json!(from); }
+        self.call("driver/observe",params).await
+    }
+
+    #[cfg(test)]
+    async fn cue(&self, action_id: &str, pending: bool) -> Reply {
         self.call("driver/cue", json!({"action_id":action_id,"pending":pending})).await
     }
 
-    /// `fields` is `{browser, url}` or `{app_bundle}`; the helper re-validates either.
-    pub(super) async fn navigation_cue(&self, id: &str, gen: u64, rev: u64, mut fields: Value, autopilot: bool) -> Reply {
-        fields["planning_generation"] = json!(gen);
-        fields["intent_revision"] = json!(rev);
-        self.call("driver/cue", json!({"action_id":id, "pending":true, "autopilot":autopilot, "navigation":fields})).await
+    /// Caller holds the generation lock. A later interruption will queue
+    /// its fence strictly after this request, never before it.
+    pub(super) fn cue_start(&self, slot: OwnedMutexGuard<()>, id: &str, gen: u64,
+        navigation: Option<(Value, u64)>, autopilot: bool,
+    ) -> Result<oneshot::Receiver<Reply>, NotQueued> {
+        let params = if let Some((mut fields, rev)) = navigation {
+            fields["planning_generation"] = json!(gen);
+            fields["intent_revision"] = json!(rev);
+            json!({"action_id":id,"pending":true,"autopilot":autopilot,"navigation":fields})
+        } else {
+            if autopilot { return Err(NotQueued::Unavailable); }
+            json!({"action_id":id,"pending":true,"planning_generation":gen})
+        };
+        let mut state = self.state.lock().unwrap();
+        let reply = self.enqueue(&mut state, "driver/cue", params, Some(slot), None)?;
+        if !autopilot {
+            state.unpublished_cue = Some(UnpublishedCue { id: id.to_owned(), interrupted: false });
+        }
+        Ok(reply)
+    }
+
+    pub(super) fn cue_off_start(&self, slot: OwnedMutexGuard<()>, id: &str)
+        -> Result<oneshot::Receiver<Reply>, NotQueued> {
+        let mut state = self.state.lock().unwrap();
+        if state.unpublished_cue.as_ref().is_some_and(|c| c.id == id) { state.unpublished_cue = None; }
+        self.enqueue(&mut state, "driver/cue", json!({"action_id":id,"pending":false}), Some(slot), None)
+    }
+
+    /// Serialize queuing the app event with reading the helper's notification.
+    /// The callback only sends to the in-memory channel and never waits.
+    /// None means a takeover or revocation already owns the transition.
+    pub(super) fn publish_cue(&self, id: &str, publish: impl FnOnce() -> bool) -> Option<bool> {
+        let mut state = self.state.lock().unwrap();
+        let Some(cue) = state.unpublished_cue.as_ref().filter(|c| c.id == id) else { return Some(false) };
+        let interrupted = cue.interrupted;
+        state.unpublished_cue = None;
+        if interrupted { return None; }
+        Some(!state.closed && publish())
     }
 
     /// Read-only: which installed app a spoken name means. Refused `app_not_found` / `target_refused`.
@@ -190,7 +285,21 @@ impl DriverRpc {
         self.call("driver/navigate", json!({"action_id":id,"planning_generation":gen,"intent_revision":rev})).await
     }
 
-    pub(super) async fn act(&self, binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>, arm: bool) -> Reply {
+    pub(super) fn frame(&self) -> (u64, u64) {
+        self.state.lock().unwrap().frame
+    }
+
+    pub(super) async fn act_slot(&self) -> OwnedMutexGuard<()> {
+        self.gate.clone().lock_owned().await
+    }
+
+    /// After acquiring the ordinary request slot, check and enqueue synchronously
+    /// under the same lock used to record repaint notices from the helper.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn act_start(&self, slot: OwnedMutexGuard<()>, frame: (u64, u64),
+        binding: Value, proposal: Value, value: Option<&str>, into: Option<&str>, arm: bool,
+        charge: ActCharge,
+    ) -> Result<oneshot::Receiver<Reply>, NotQueued> {
         let mut params = json!({"binding":binding,"proposal":proposal});
         if arm {
             params["arm"] = json!(true);
@@ -201,7 +310,9 @@ impl DriverRpc {
         if let Some(into) = into {
             params["into"] = json!(into);
         }
-        self.call("driver/act", params).await
+        let mut state = self.state.lock().unwrap();
+        if frame != state.frame { return Err(NotQueued::FrameChanged); }
+        self.enqueue(&mut state, "driver/act", params, Some(slot), Some(charge))
     }
 
     pub(super) async fn dial(&self, view: u64, target: &str, op: &str, value: Option<f64>) -> Reply {
@@ -285,7 +396,10 @@ async fn read_loop<R: AsyncRead + Unpin>(
         }
         let Ok(message) = serde_json::from_slice::<Value>(&line) else { break };
         if let Some(id) = message["id"].as_u64() {
-            let Some(pending) = state.lock().unwrap().pending.remove(&id) else { break };
+            // Admission locks the session before the RPC table. Release the
+            // table before acquiring the session lock to settle a receipt.
+            let entry = { state.lock().unwrap().pending.remove(&id) };
+            let Some(pending) = entry else { break };
             let reply = match message.get("error") {
                 Some(error) if !error.is_null() => Err(RpcError::Refused(code_of(error))),
                 _ => message
@@ -294,6 +408,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     .map(Ok)
                     .unwrap_or(Err(RpcError::Closed)),
             };
+            if let (Some(charge), Ok(value)) = (pending.charge, &reply) {
+                charge.settle(value);
+            }
             let _ = pending.tx.send(reply);
             continue;
         }
@@ -302,7 +419,12 @@ async fn read_loop<R: AsyncRead + Unpin>(
             break;
         }
         let note = match message["method"].as_str() {
-            Some("driver/ended") => Note::Ended,
+            // Revocation is unconditional. Only known diagnostics may reach the activity log.
+            Some("driver/ended") => Note::Ended(match params["reason"].as_str() {
+                Some(reason @ ("tap_loss" | "screen_lock_or_away" | "session_ended" | "app_stop"
+                    | "escape" | "deadline" | "socket_closed" | "protocol_end")) => reason,
+                _ => "unknown",
+            }.into()),
             Some("driver/takeover") => match params["reason"].as_str() {
                 Some(r @ ("pointer" | "keyboard" | "escape" | "tap_lost" | "locked")) => {
                     Note::Takeover(r.into())
@@ -310,17 +432,34 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 _ => break,
             },
             Some("driver/confirmed") => match (params["action_id"].as_str(), params["approved"].as_bool()) {
-                (Some(id), Some(approved)) => Note::Confirmed { action_id: id.into(), approved },
+                (Some(id), Some(approved)) => {
+                    let mut state = state.lock().unwrap();
+                    if state.unpublished_cue.as_ref().is_some_and(|c| c.id == id && !c.interrupted) {
+                        state.unpublished_cue = None;
+                    }
+                    Note::Confirmed { action_id: id.into(), approved }
+                }
                 _ => break,
             },
             // Additive: a helper that never sends it still works, and one that does must count up. A
             // helper that sends no generation is generation 1, so an older build's notices still count.
             Some("driver/frame") => match params["revision"].as_u64() {
-                Some(revision) => Note::Frame { generation: params["generation"].as_u64().unwrap_or(1), revision },
+                Some(revision) => {
+                    // Record a repaint before waking any subsequent fence waiter.
+                    // Waiting for the session loop would race the next RPC reply.
+                    let generation = params["generation"].as_u64().unwrap_or(1);
+                    let mut state = state.lock().unwrap();
+                    if (generation, revision) <= state.frame { continue; }
+                    state.frame = (generation, revision);
+                    Note::Frame { generation, revision }
+                }
                 None => break,
             },
             _ => break,
         };
+        if matches!(note, Note::Ended(_) | Note::Takeover(_)) {
+            if let Some(cue) = state.lock().unwrap().unpublished_cue.as_mut() { cue.interrupted = true; }
+        }
         if notes.send(note).is_err() {
             break;
         }
@@ -355,12 +494,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_notification_already_read_prevents_publication_even_before_the_session_loop_runs() {
+        for (method, params, allow) in [
+            ("driver/takeover", json!({"session":"s","reason":"pointer"}), false),
+            ("driver/ended", json!({"session":"s","reason":"app_stop"}), false),
+            ("driver/confirmed", json!({"session":"s","action_id":"a","approved":true}), false),
+            ("driver/confirmed", json!({"session":"s","action_id":"old","approved":true}), true),
+        ] {
+            let (host, helper) = UnixStream::pair().unwrap();
+            let mut helper = BufReader::new(helper);
+            let (rpc, mut notes) = DriverRpc::start(host, "s");
+            let rx = rpc.cue_start(rpc.act_slot().await, "a", 7, None, false).unwrap();
+            let q = line(&mut helper).await;
+            send(&mut helper, json!({"jsonrpc":"2.0","method":method,"params":params})).await;
+            send(&mut helper, json!({"jsonrpc":"2.0","id":q["id"],"result":{"pending":true}})).await;
+            assert!(DriverRpc::wait(rx).await.is_ok());
+            let publication = rpc.publish_cue("a", || true);
+            assert_eq!(publication == Some(true), allow, "{method}");
+            assert_eq!(publication.is_none(), method != "driver/confirmed");
+            assert_eq!(rpc.publish_cue("a", || true), Some(false));
+            assert!(notes.recv().await.is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn ids_increase_from_two_and_fence_bypasses_the_gate() {
         let (host, helper) = UnixStream::pair().unwrap();
         let mut helper = BufReader::new(helper);
         let (rpc, _notes) = DriverRpc::start(host, "s");
         let rpc = Arc::new(rpc);
-        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false).await } });
+        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false, 1).await } });
         let first = line(&mut helper).await;
         assert_eq!((first["id"].clone(), first["method"].clone()), (json!(2), json!("driver/observe")));
         assert_eq!(first["params"]["session"], "s");
@@ -386,17 +549,53 @@ mod tests {
         let mut helper = BufReader::new(helper);
         let (rpc, _notes) = DriverRpc::start(host, "s");
         let rpc = Arc::new(rpc);
-        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false).await } });
+        let a = tokio::spawn({ let r = rpc.clone(); async move { r.observe(1, false, 1).await } });
         let first = line(&mut helper).await;
         a.abort();
         let _ = a.await;
-        let b = tokio::spawn({ let r = rpc.clone(); async move { r.observe(2, false).await } });
+        let b = tokio::spawn({ let r = rpc.clone(); async move { r.observe(2, false, 1).await } });
         assert!(tokio::time::timeout(Duration::from_millis(150), line(&mut helper)).await.is_err());
         send(&mut helper, json!({"jsonrpc":"2.0","id":first["id"],"result":{}})).await;
         let next = line(&mut helper).await;
         assert_eq!(next["params"]["view"], 2);
         send(&mut helper, json!({"jsonrpc":"2.0","id":next["id"],"result":{"view":2}})).await;
         assert!(b.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn native_refresh_pins_the_frame_at_enqueue_even_when_the_slot_was_busy() {
+        let (host, helper) = UnixStream::pair().unwrap();
+        let mut helper = BufReader::new(helper);
+        let (rpc, mut notes) = DriverRpc::start(host, "s");
+        let frame = |g,r| json!({"jsonrpc":"2.0","method":"driver/frame",
+            "params":{"session":"s","generation":g,"revision":r}});
+        let busy = rpc.act_slot().await;
+        let slot = rpc.act_slot();
+        tokio::pin!(slot);
+        assert!(tokio::time::timeout(Duration::from_millis(10),&mut slot).await.is_err());
+        send(&mut helper,frame(7,2)).await;
+        assert_eq!(notes.recv().await,Some(Note::Frame { generation:7,revision:2 }));
+        drop(busy);
+        let (baseline,pending) = rpc.refresh_start(slot.await,7,5,12,"newline",4,None);
+        assert_eq!(baseline,(7,2));
+        let request = line(&mut helper).await;
+        assert_eq!(request["method"],"driver/observe");
+        assert_eq!(request["params"],json!({"session":"s","native_action":"newline",
+            "detail":"ax","native_from":4,"view":5,"planning_generation":12}));
+        send(&mut helper,frame(7,3)).await;
+        send(&mut helper,json!({"jsonrpc":"2.0","id":request["id"],"result":{}})).await;
+        assert!(DriverRpc::wait(pending.unwrap()).await.is_ok());
+        assert_eq!(baseline,(7,2));
+        assert_eq!(rpc.frame(),(7,3));
+        send(&mut helper,frame(8,1)).await;
+        assert_eq!(notes.recv().await,Some(Note::Frame { generation:7,revision:3 }));
+        assert_eq!(notes.recv().await,Some(Note::Frame { generation:8,revision:1 }));
+        let (_,pending) = rpc.refresh_start(rpc.act_slot().await,7,6,12,"newline",4,None);
+        assert_eq!(pending.unwrap_err(),NotQueued::FrameChanged);
+        let _fence = rpc.fence_start(false,13,2,None);
+        let next = line(&mut helper).await;
+        assert_eq!(next["method"],"driver/fence");
+        assert_eq!(next["id"],3);
     }
 
     #[tokio::test]
@@ -408,11 +607,38 @@ mod tests {
         send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":"s","action_id":"ab","approved":true}})).await;
         assert_eq!(notes.recv().await, Some(Note::Takeover("pointer".into())));
         assert_eq!(notes.recv().await, Some(Note::Confirmed { action_id: "ab".into(), approved: true }));
-        let pending = tokio::spawn(async move { rpc.observe(1, false).await });
+        let pending = tokio::spawn(async move { rpc.observe(1, false, 1).await });
         let _ = line(&mut helper).await;
         send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":"other","reason":"pointer"}})).await;
         assert_eq!(notes.recv().await, None);
         assert_eq!(pending.await.unwrap(), Err(RpcError::Closed));
+    }
+
+    #[tokio::test]
+    async fn a_failed_act_enqueue_is_not_a_sent_action_and_does_not_skip_a_wire_id() {
+        let (host, helper) = UnixStream::pair().unwrap();
+        let mut helper = BufReader::new(helper);
+        let (rpc, _notes) = DriverRpc::start(host, "s");
+        let too_large = "x".repeat(65536);
+        let owner = Arc::new(Mutex::new(crate::apex_driver::session::Core::new("s".into())));
+        assert_eq!(rpc.act_start(rpc.act_slot().await, rpc.frame(), json!({}), json!({}),
+            Some(&too_large), None, false, ActCharge::new(&owner, "a", 1)).unwrap_err(), NotQueued::Unavailable);
+        let _pending = rpc.fence_start(false, 1, 1, None);
+        assert_eq!(line(&mut helper).await["id"], 2);
+        rpc.shutdown();
+        assert_eq!(rpc.act_start(rpc.act_slot().await, rpc.frame(), json!({}), json!({}),
+            None, None, false, ActCharge::new(&owner, "b", 2)).unwrap_err(), NotQueued::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn helper_end_accepts_only_fixed_diagnostic_codes() {
+        for (reason, expected) in [(json!("tap_loss"), "tap_loss"), (json!("window name"), "unknown"), (Value::Null, "unknown")] {
+            let (host, helper) = UnixStream::pair().unwrap();
+            let mut helper = BufReader::new(helper);
+            let (_rpc, mut notes) = DriverRpc::start(host, "s");
+            send(&mut helper, json!({"jsonrpc":"2.0","method":"driver/ended","params":{"session":"s","reason":reason}})).await;
+            assert_eq!(notes.recv().await, Some(Note::Ended(expected.into())));
+        }
     }
 
     #[tokio::test]

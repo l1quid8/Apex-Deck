@@ -108,6 +108,6 @@ export function readFolds(raw: string | null): Record<string, boolean> {
   try {
     const value: unknown = JSON.parse(raw ?? "{}");
     if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-    return Object.fromEntries(Object.entries(value).filter(([key, choice]) => /^(section:(pinned|recent)|machine:.+|project:.+)$/.test(key) && typeof choice === "boolean"));
+    return Object.fromEntries(Object.entries(value).filter(([key, choice]) => /^(section:(pinned|recent)|machine:.+|project:.+|sub:.+)$/.test(key) && typeof choice === "boolean"));
   } catch { return {}; }
 }

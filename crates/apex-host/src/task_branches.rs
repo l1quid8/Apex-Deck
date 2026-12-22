@@ -175,7 +175,7 @@ pub(crate) fn multi_repo_refusal(repos: &[NamedRepo]) -> String {
 
 /// `feat|fix|chore|docs|ci|refactor|test|perf`, a slash, then 1 to 48
 /// lowercase letters, digits and dashes, not starting with a dash.
-fn valid_branch(name: &str) -> bool {
+pub(crate) fn valid_branch(name: &str) -> bool {
     let Some((kind, rest)) = name.split_once('/') else { return false };
     KINDS.contains(&kind)
         && (1..=48).contains(&rest.len())
@@ -205,19 +205,22 @@ fn git(data: &Path, cwd: &Path, writable: &[&Path], envs: &[(&str, &OsStr)], arg
 /// Remove `folder/target`, Cargo's build output, when it is a real folder
 /// that Git ignores and holds nothing tracked. The next build remakes it.
 /// Best effort: a failure is logged and the folder is otherwise untouched.
-fn drop_build_output(data: &Path, folder: &Path) {
+/// True when it was removed.
+pub(crate) fn drop_build_output(data: &Path, folder: &Path) -> bool {
     let target = folder.join("target");
     if !std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
-        return;
+        return false;
     }
     let ignored = git(data, folder, &[], &[], &["check-ignore", "-q", "--", "target/"]).is_ok();
     let tracked = git(data, folder, &[], &[], &["ls-files", "--", "target"]).map_or(true, |out| !out.is_empty());
     if !ignored || tracked {
-        return;
+        return false;
     }
     if let Err(e) = std::fs::remove_dir_all(&target) {
         eprintln!("[apex-deck] could not remove the build output in {}: {e}", folder.display());
+        return false;
     }
+    true
 }
 
 /// Git that talks to GitHub: the person's own config, so their credential

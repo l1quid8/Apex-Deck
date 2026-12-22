@@ -20,7 +20,7 @@ const entry = `
   window.renderCard("host");
 `;
 const bridge = `
-  export const Capacitor = {getPlatform: () => "ios", isPluginAvailable: () => true};
+  export const Capacitor = {getPlatform: () => "ios", isNativePlatform: () => true, isPluginAvailable: () => true};
   window.mounts = [];
   window.disposals = [];
   window.layouts = [];

@@ -62,7 +62,7 @@ impl Host {
             ship::ship_armed(&saved.snapshot.transcript, saved.snapshot.compaction.as_ref())
         };
         if !armed {
-            self.deck_note_later(room, ship::NOT_SAID.into());
+            self.deck_note_later(room, ship::not_said());
             return;
         }
         let Some(host) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
@@ -238,7 +238,7 @@ mod tests {
     fn a_ship_line_naming_a_short_commit_id_is_refused_and_says_what_to_do() {
         assert_eq!(
             crate::thread_git::ship::no_merge("0123456", crate::thread_git::ship::need_full_id(), &crate::thread_git::ship::name_the_full_id()),
-            "Deck didn't merge commit 0123456: that is a short commit id, and taking on a pull request Deck didn't build needs the full 40-character id. Nothing was merged. Copy the whole commit id from the pull request on GitHub, then end a reply with Deck ship <full commit id>."
+            "🔴 **I didn't merge commit 0123456.**\n\nHere's why: that is a short commit id, and taking on a pull request Deck didn't build needs the full 40-character id. Nothing was merged.\n\n👉 Copy the whole commit id from the pull request on GitHub, then end a reply with Deck ship <full commit id>."
         );
         assert!(crate::thread_git::ship::full_id(&"a".repeat(40)));
         assert!(!crate::thread_git::ship::full_id(&"a".repeat(39)));

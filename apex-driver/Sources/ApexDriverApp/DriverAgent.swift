@@ -10,6 +10,7 @@ struct DriverAgent: Equatable, Sendable, Identifiable {
     let profileID: String?
     let level: String        // "supervised" | "preview" | "none"
     let qualifiable: Bool
+    let route: String?       // "api" | "subscription" | nil
 
     init(
         id: String,
@@ -20,7 +21,8 @@ struct DriverAgent: Equatable, Sendable, Identifiable {
         fullAccess: Bool,
         profileID: String? = nil,
         level: String,
-        qualifiable: Bool
+        qualifiable: Bool,
+        route: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -31,10 +33,11 @@ struct DriverAgent: Equatable, Sendable, Identifiable {
         self.profileID = profileID
         self.level = level
         self.qualifiable = qualifiable
+        self.route = route
     }
 
     var isQualified: Bool { level == "supervised" || level == "preview" }
-    /// True only when this agent has an API profile that passed qualification.
+    /// True only when this agent has a driving profile (API or subscription) that passed qualification.
     var canDrive: Bool { profileID != nil && isQualified }
 
     var badgeText: String {
@@ -63,19 +66,22 @@ struct QualifyTarget: Equatable, Sendable, Identifiable {
     let model: String
     let agentID: String?
     let qualified: String    // "none" | "preview" | "supervised"
+    let route: String?       // "api" | "subscription" | nil
 
     init(
         id: String,
         name: String,
         model: String,
         agentID: String? = nil,
-        qualified: String
+        qualified: String,
+        route: String? = nil
     ) {
         self.id = id
         self.name = name
         self.model = model
         self.agentID = agentID
         self.qualified = qualified
+        self.route = route
     }
 }
 
@@ -117,10 +123,10 @@ enum DriverWireParser {
         "version", "state", "profiles", "capabilities", "agents", "qualify_targets"
     ]
     fileprivate static let agentKeys: Set<String> = [
-        "id", "name", "model", "seed", "color", "full_access", "profile_id", "level", "qualifiable"
+        "id", "name", "model", "seed", "color", "full_access", "profile_id", "level", "qualifiable", "route"
     ]
     fileprivate static let targetKeys: Set<String> = [
-        "id", "name", "model", "agent_id", "qualified"
+        "id", "name", "model", "agent_id", "qualified", "route"
     ]
     fileprivate static let outcomeKeys: Set<String> = [
         "version", "state", "ok", "profile_id", "level", "cases", "scores", "error"
@@ -191,21 +197,21 @@ enum DriverWireParser {
 
 enum AgentSelectionPolicy {
     enum MenuEntryState: Equatable, Sendable {
-        case appBased
         case missingKey
+        case needsModel
         case needsTest
         case drivable
     }
 
     static func menuState(for agent: DriverAgent) -> MenuEntryState {
-        guard agent.profileID != nil else { return .appBased }
-        if agent.isQualified { return .drivable }
-        return agent.qualifiable ? .needsTest : .missingKey
+        if agent.profileID != nil && agent.isQualified { return .drivable }
+        if agent.qualifiable { return .needsTest }
+        return agent.route == "subscription" ? .needsModel : .missingKey
     }
 
     /// Returns the active drivable agent for the menu bar face. Never falls back
-    /// to an unqualified or app-based agent, and never shows a mismatched face
-    /// when a standalone model profile is selected.
+    /// to an unqualified agent, and never shows a mismatched face when a
+    /// standalone model profile is selected.
     static func activeAgent(
         in agents: [DriverAgent],
         selectedID: String?,
@@ -348,6 +354,7 @@ private struct WireAgent: Decodable {
         let rawProfileID = try c.decodeOptionalNullable(String.self, forKey: DriverKey(name: "profile_id"))
         let rawLevel = try c.decode(String.self, forKey: DriverKey(name: "level"))
         let qualifiable = try c.decode(Bool.self, forKey: DriverKey(name: "qualifiable"))
+        let rawRoute = try c.decodeOptionalNullable(String.self, forKey: DriverKey(name: "route"))
 
         guard let id = DriverWireParser.cleanString(rawID, maxChars: DriverWireParser.maxIDChars),
               let name = DriverWireParser.cleanString(rawName, maxChars: DriverWireParser.maxLabelChars),
@@ -357,6 +364,16 @@ private struct WireAgent: Decodable {
               let level = DriverWireParser.validLevel(rawLevel)
         else {
             throw InstalledRuntime.Failure.invalidReply
+        }
+
+        let route: String?
+        if let rawRoute {
+            guard rawRoute == "api" || rawRoute == "subscription" else {
+                throw InstalledRuntime.Failure.invalidReply
+            }
+            route = rawRoute
+        } else {
+            route = nil
         }
 
         let profileID: String?
@@ -378,7 +395,8 @@ private struct WireAgent: Decodable {
             fullAccess: fullAccess,
             profileID: profileID,
             level: level,
-            qualifiable: qualifiable
+            qualifiable: qualifiable,
+            route: route
         )
     }
 }
@@ -393,6 +411,7 @@ private struct WireQualifyTarget: Decodable {
         let rawModel = try c.decode(String.self, forKey: DriverKey(name: "model"))
         let rawAgentID = try c.decodeOptionalNullable(String.self, forKey: DriverKey(name: "agent_id"))
         let rawQualified = try c.decode(String.self, forKey: DriverKey(name: "qualified"))
+        let rawRoute = try c.decodeOptionalNullable(String.self, forKey: DriverKey(name: "route"))
 
         guard let id = DriverWireParser.cleanString(rawID, maxChars: DriverWireParser.maxIDChars),
               let name = DriverWireParser.cleanString(rawName, maxChars: DriverWireParser.maxLabelChars),
@@ -400,6 +419,16 @@ private struct WireQualifyTarget: Decodable {
               let qualified = DriverWireParser.validLevel(rawQualified)
         else {
             throw InstalledRuntime.Failure.invalidReply
+        }
+
+        let route: String?
+        if let rawRoute {
+            guard rawRoute == "api" || rawRoute == "subscription" else {
+                throw InstalledRuntime.Failure.invalidReply
+            }
+            route = rawRoute
+        } else {
+            route = nil
         }
 
         let agentID: String?
@@ -417,7 +446,8 @@ private struct WireQualifyTarget: Decodable {
             name: name,
             model: model,
             agentID: agentID,
-            qualified: qualified
+            qualified: qualified,
+            route: route
         )
     }
 }

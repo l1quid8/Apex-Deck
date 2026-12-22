@@ -83,6 +83,8 @@ pub fn command_needs(command: &Command) -> Need {
         | FinanceSync { .. } | FinanceItemUnlink { .. } => Need::Paired,
 
         ChatCreate { .. } => Need::Paired,
+        SubThreadCreate { .. } => Need::Paired,
+        LinkedThreadQuery { .. } => Need::Paired,
         ChatImport { .. } => Need::Paired,
         ChatUpdateMeta { .. } => Need::Paired,
         ChatAddParticipant { .. } => Need::Paired,
@@ -109,6 +111,7 @@ pub fn command_needs(command: &Command) -> Need {
 
         RoomMount { .. } => Need::Paired,
         RoomDelete { .. } => Need::Paired,
+        RoomDeletePreview { .. } => Need::Paired,
         RoomSetTrashed { .. } => Need::Paired,
         RoomUpdateParticipant { .. } => Need::Paired,
         RoomApplyAccess { .. } => Need::Paired,
@@ -130,7 +133,7 @@ pub fn command_needs(command: &Command) -> Need {
         GenerateImage { .. } => Need::Paired,
 
         PtySpawn { .. } | PtyList { .. } | PtyRename { .. } | PtyAttach { .. } | PtyWrite { .. } | PtyResize { .. } | PtyKill { .. } => Need::Paired,
-        FolderList { .. } | FileRead { .. } | FileFind { .. } | FileSearch { .. } | FileCreate { .. } | FileWrite { .. } | DesignRead { .. } | DesignSave { .. } | FileRename { .. } | FileDuplicate { .. } | FileTrash { .. } | BotCopiesSetCheck { .. } | WorktreeList { .. } | WorktreeAdd { .. } | WorktreeRemove { .. } | WorktreeForget { .. } | WorktreePrune { .. } => Need::Paired,
+        FolderList { .. } | FolderCreate { .. } | FileRead { .. } | FileFind { .. } | FileSearch { .. } | FileCreate { .. } | FileWrite { .. } | DesignRead { .. } | DesignSave { .. } | FileRename { .. } | FileDuplicate { .. } | FileTrash { .. } | BotCopiesSetCheck { .. } | WorktreeList { .. } | WorktreeAdd { .. } | WorktreeRemove { .. } | WorktreeForget { .. } | WorktreePrune { .. } => Need::Paired,
         WorkspaceRead { .. } => Need::Paired,
         PathsExist { .. } => Need::Paired,
         StartupFolders {} => Need::Paired,
@@ -144,7 +147,7 @@ pub fn command_needs(command: &Command) -> Need {
         MonitorProfileUpdate { .. } | MonitorAssign { .. } | MonitorConnect { .. } | MonitorWatchSave { .. } | MonitorWatchStop { .. } | MonitorSourcesUpdate { .. } | MonitorSuggestSources { .. } | MonitorMessage { .. } | MonitorReact { .. } | MonitorPause { .. } | MonitorCheckNow { .. } | MonitorResolve { .. } => Need::Paired,
         SettingsLoad {} => Need::Paired,
         SettingsSave { .. } => Need::Paired,
-        SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsAgentCopiesSet { .. } => Need::Paired,
+        SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsTelemetryLayerSet { .. } | SettingsAgentsOpenPullRequestsSet { .. } | SettingsAgentCopiesSet { .. } => Need::Paired,
         ReadAttachment { .. } => Need::Paired,
         CopyAttachment { .. } => Need::Paired,
         ImportReplyImage { .. } => Need::Paired,
@@ -170,7 +173,7 @@ pub fn command_needs(command: &Command) -> Need {
         // The phone is this Mac's simulator; paired devices can't drive it.
         PhoneDevices {} | PhoneControl { .. } | PhoneStatus {} | PhoneStart {} | PhoneStop {} | PhoneView { .. } | PhoneHuman { .. } | PhoneGiveBack {} | PhoneBot { .. } | PhoneChatQueued { .. } => Need::Never,
         // An agent's own command line on this machine; a paired device has no turn.
-        TaskStart { .. } | TaskStatus { .. } | TaskDelegate { .. } | TaskRun { .. } => Need::Never,
+        TaskStart { .. } | TaskStatus { .. } | TaskDelegate { .. } | TaskRun { .. } | ThreadParentRead { .. } => Need::Never,
         ModRead { .. } | ModInstall { .. } | ModProcessRun { .. } | ModHttpFetch { .. } | ModFsWrite { .. } | ModFsStat { .. } | ModEnvGet { .. } => Need::Never,
         // Legacy migration reads every old ledger and transcript on this Mac, and
         // its apply is a UI-attested intent issued only for this Mac.
@@ -178,6 +181,7 @@ pub fn command_needs(command: &Command) -> Need {
         RoomRunnerStart { .. } => Need::Paired,
         RoomRunnerAction { .. } => Need::Paired,
         RoomRunnerState { .. } => Need::Paired,
+        RoomRunnersList { .. } => Need::Paired,
         FolderAccept { .. } => Need::Paired,
         FolderWithdraw { .. } => Need::Paired,
         TrustStatus {} => Need::Paired,
@@ -284,6 +288,9 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         MonitorWatchSave { .. } => Raises,
         // Proven NOT to raise (see comments above)
         ChatCreate { .. } => None,
+        SubThreadCreate { .. } => None,
+        LinkedThreadQuery { .. } => None,
+        RoomDeletePreview { .. } => None,
         ChatAddParticipant { .. } => None,
         ChatUpdateParticipant { .. } => None,
         ChatImport { .. } => None,
@@ -406,7 +413,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PhoneBot { .. } => None,
         PhoneChatQueued { .. } => None,
         TaskStart { .. } => None,
-        TaskStatus { .. } | TaskDelegate { .. } | TaskRun { .. } => None,
+        TaskStatus { .. } | TaskDelegate { .. } | TaskRun { .. } | ThreadParentRead { .. } => None,
         MonitorAssign { .. } => None,
         // Connecting/stopping a coordinator does not create or change a bot.
         MonitorConnect { .. } => None,
@@ -440,6 +447,10 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         RoomGitStatus { .. } => None,
         // Which suggestion follows a reply, and putting one off: neither touches access.
         RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } | SettingsReplySuggestionsSet { .. } => None,
+        // How replies are styled: instructions only, never an access level.
+        SettingsTelemetryLayerSet { .. } => None,
+        // Whether Full-access agents are told to open pull requests: instructions only, never an access level.
+        SettingsAgentsOpenPullRequestsSet { .. } => None,
         RoomThreadGitAction { .. } | RoomGitAction { .. } => None,
         // A pull request's card in an assistant's conversation and its Ship it tap: a merge, never an access level.
         PersonalAdminTrustSet { .. } | PersonalAdminExecute { .. } | PersonalAdminUndo { .. } => Raises,
@@ -512,7 +523,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         OpenTarget { .. } => None,
         WorkspaceRead { .. } => None,
         PathsExist { .. } => None,
-        FolderList { .. } => None,
+        FolderList { .. } | FolderCreate { .. } => None,
         FileRead { .. } => None,
         FileFind { .. } => None,
         FileSearch { .. } => None,
@@ -532,6 +543,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         WorktreePrune { .. } => None,
         RoomRunnerAction { .. } => None,
         RoomRunnerState { .. } => None,
+        RoomRunnersList { .. } => None,
         QuitHeard { .. } => None,
         QuitApp {} => None,
         ModRead { .. } => None,
@@ -717,6 +729,8 @@ pub(crate) mod tests {
             ("backend_stop", true, json!({"bootId":"b"})),
             ("chat_list", true, json!({})),
             ("chat_create", true, json!({ "id": "mine", "participants": [], "options": options })),
+            ("sub_thread_create", true, json!({ "parentId": "parent", "id": "child" })),
+            ("linked_thread_query", true, json!({ "sourceId": "parent", "targetId": "child", "question": "What did we decide?" })),
             ("chat_import", true, json!({ "id": "mine", "moveId": "move-1", "participants": [], "entries": [], "options": options })),
             ("chat_update_meta", true, json!({ "id": "mine", "title": "Hi" })),
             ("chat_add_participant", true, json!({ "id": "mine", "participant": { "profile": "null" } })),
@@ -746,6 +760,7 @@ pub(crate) mod tests {
             ("save_attachment", true, json!({ "room": "mine", "name": "a", "data": "" })),
             ("room_mount", true, json!({ "id": "mine", "cwd": "/repo" })),
             ("room_delete", true, json!({ "id": "mine" })),
+            ("room_delete_preview", true, json!({ "id": "mine" })),
             ("room_update_participant", true, json!({ "id": "mine", "participant": participant })),
             ("room_add_participant", true, json!({ "id": "mine", "participant": participant })),
             ("room_remove_participant", true, json!({ "id": "mine", "participant": "null" })),
@@ -774,6 +789,7 @@ pub(crate) mod tests {
             ("pty_resize", true, json!({ "id": "p", "cols": 80, "rows": 24 })),
             ("pty_kill", true, json!({ "id": "p" })),
             ("folder_list", true, json!({})),
+            ("folder_create", true, json!({ "parent": "/project", "name": "new-app" })),
             ("file_read", true, json!({ "root": "/project", "path": "/project/README.md" })),
             ("file_find", true, json!({ "root": "/project", "query": "readme" })),
             ("file_search", true, json!({ "root": "/project", "query": "TODO", "caseSensitive": false, "folder": null })),
@@ -806,6 +822,8 @@ pub(crate) mod tests {
             ("settings_save", true, json!({ "settings": {} })),
             ("settings_code_mode_set", true, json!({ "enabled": false })),
             ("settings_reply_suggestions_set", true, json!({ "mode": "off" })),
+            ("settings_telemetry_layer_set", true, json!({ "mode": "off" })),
+            ("settings_agents_open_pull_requests_set", true, json!({ "enabled": false })),
             ("settings_agent_copies_set", true, json!({ "enabled": false, "maxPerAgent": 2 })),
             ("read_attachment", true, json!({ "path": "/etc/passwd" })),
             ("copy_attachment", true, json!({ "room": "mine", "path": "/etc/passwd" })),
@@ -858,6 +876,7 @@ pub(crate) mod tests {
             ("phone_bot", false, json!({ "room": "mine", "bot": "a", "name": "A", "request": { "kind": "look" } })),
             ("phone_chat_queued", false, json!({ "room": "mine" })),
             ("task_start", false, json!({ "room": "mine", "bot": "a", "branch": "fix/paste-images" })),
+            ("thread_parent_read", false, json!({ "room": "mine", "bot": "a", "recent": 5 })),
             ("task_status", false, json!({ "room": "mine", "bot": "a" })),
             ("task_delegate", false, json!({ "room": "mine", "bot": "a", "turn": "t", "target": "@b", "assignment": "Check the test" })),
             ("task_run", false, json!({ "room": "mine", "bot": "a", "turn": "t", "cwd": "/tmp/p", "argv": ["npm", "test"] })),
@@ -867,6 +886,7 @@ pub(crate) mod tests {
             ("room_runner_start", true, json!({ "id": "mine", "requestId": "r1", "runner": { "schemaVersion": 1, "kind": "goal", "objective": "obj", "workers": ["w1"], "limits": { "schemaVersion": 1, "lifetimeMs": 7200000 } } })),
             ("room_runner_action", true, json!({ "id": "mine", "runnerId": "r1", "expectedRevision": 1, "requestId": "r2", "action": { "action": "pause" } })),
             ("room_runner_state", true, json!({ "id": "mine" })),
+            ("room_runners_list", true, json!({})),
             ("folder_accept", true, json!({ "path": "/tmp/p", "who": "user" })),
             ("folder_withdraw", true, json!({ "path": "/tmp/p" })),
             ("trust_status", true, json!({})),
@@ -944,6 +964,9 @@ pub(crate) mod tests {
             ("monitor_watch_save", AccessEffect::Raises, "watch settings persist a provider profile with an access field"),
             // Proven NOT to raise:
             ("chat_create", AccessEffect::None, "chat enforces Read-only: ChatBotPatch refuses access field, host forces Read (host.rs:1082,5435)"),
+            ("sub_thread_create", AccessEffect::None, "sub_thread_create forces all participants to Access::Read and strips media for Chat rooms; never raises access"),
+            ("linked_thread_query", AccessEffect::None, "read-only parent <-> child transcript lookup; cannot mutate rooms or access"),
+            ("room_delete_preview", AccessEffect::None, "read-only family deletion preview and confirmation token computation"),
             ("chat_add_participant", AccessEffect::None, "chat clamps to Read, strips media (host.rs:5474)"),
             ("chat_update_participant", AccessEffect::None, "chat clamps to Read (host.rs:5485)"),
             ("chat_import", AccessEffect::None, "chat import also forces Read via room_open_with_kind"),

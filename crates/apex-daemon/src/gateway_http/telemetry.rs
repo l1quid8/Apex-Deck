@@ -116,7 +116,7 @@ pub(super) async fn subscription(
     };
     // Telemetry is read-only, bounded and uses only gateway-owned provider logins.
     let context = BuildContext {
-        path: state.login_path.clone(),
+        path: state.login_path(),
         data_dir: Some(state.data_dir.clone()),
         ..Default::default()
     };

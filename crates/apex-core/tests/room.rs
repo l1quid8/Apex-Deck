@@ -425,7 +425,7 @@ fn activity_and_token_use_are_reported_alongside_the_reply() {
             },
             &RoomEvent::Usage { id: id.clone(), input_tokens: Some(120), output_tokens: Some(7), cost_micros: None, cost_estimated: false, cached_input_tokens: None },
             &RoomEvent::MessageAdded {
-                message: apex_core::Message { origin_seq: Some(1), origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 1, speaker: Speaker::Bot(id.clone()), text: "Done.".into(), at: None }
+                message: apex_core::Message { origin_seq: Some(1), origin: None, client_message_id: None, reply_to_client_message_id: None, late_reply_from: None, model: None, servers: vec![], skills: vec![], dropped_skills: vec![], seq: 1, speaker: Speaker::Bot(id.clone()), text: "Done.".into(), at: None }
             },
         ]
     );
@@ -882,4 +882,65 @@ fn response_pins_keep_their_text_after_clear_without_reusing_the_source() {
 fn full_response_pins_accept_more_than_the_old_fact_limit() {
     let mut r = room(&[], TurnPolicy::Mention, 0);
     assert!(r.pin(&format!("[Pinned response #1]\n{}", "x".repeat(2000))).is_ok());
+}
+
+const SEED_LINE: &str = "[Sub-thread started from \"Auth refactor\" (room parent) · reply seq:1]";
+const PARENT_COMMAND: &str = "\"$APEX_DECK_BIN\" thread parent";
+
+fn seed() -> apex_core::SubThreadSeed {
+    let mut parent = room(&[&bot("opus", &["Use origin_seq."])], TurnPolicy::Everyone, 0);
+    say(&mut parent, "seq or origin_seq?");
+    let saved = parent.snapshot();
+    apex_core::SubThreadSeed::new("parent".into(), "Auth refactor".into(), 7, &saved.transcript, &saved.participants, Some(1))
+}
+
+#[test]
+fn a_sub_thread_opens_every_turn_with_its_parent_through_reload_and_compact() {
+    let opus = bot("opus", &["one", "two", "three"]);
+    let started_from = seed();
+    let child = room(&[&opus], TurnPolicy::Everyone, 0).with_sub_thread_seed(Some(started_from.clone()));
+    let json = serde_json::to_string(&child.snapshot()).unwrap();
+    let mut child = Room::restore(vec![opus.clone()], serde_json::from_str(&json).unwrap());
+    assert_eq!(child.snapshot().sub_thread_seed, Some(started_from), "the seed survives a save and a load");
+
+    say(&mut child, "first");
+    say(&mut child, "second");
+    let opening = |turn: usize| opus.requests()[turn].turns[0].content.clone();
+    assert!(opening(0).starts_with(SEED_LINE) && opening(0).contains("User: seq or origin_seq?\nopus: Use origin_seq."), "{}", opening(0));
+    assert_eq!(opening(0), opening(1), "the start of the view never changes, or live sessions restart");
+
+    let writer = ScriptedParticipant::new("opus", &["They said hello."]);
+    compact(&mut child, &writer).0.unwrap();
+    assert!(writer.requests()[0].turns.iter().all(|t| !t.content.contains("Sub-thread started from")), "never summarized");
+    say(&mut child, "third");
+    let after = opening(2);
+    assert_eq!(after.matches(SEED_LINE).count(), 1);
+    assert!(after.find(SEED_LINE).unwrap() < after.find("They said hello.").unwrap(), "{after}");
+    assert!(opus.requests()[2].turns.windows(2).all(|pair| pair[0].role != pair[1].role), "one opening turn");
+
+    let (_, next) = child.next_steps_request(&ParticipantId::new("opus")).unwrap();
+    assert!(next.turns[0].content.starts_with(SEED_LINE), "suggestions know where the thread came from");
+    assert_eq!(child.snapshot().fork(usize::MAX).sub_thread_seed, None, "a fork is not a sub-thread");
+}
+
+#[test]
+fn only_a_full_agent_with_decks_command_line_is_told_about_thread_parent() {
+    let told = |backend: serde_json::Value, access: Access, plan: bool| {
+        let mut config = ParticipantConfig { access, ..ScriptedParticipant::new("a", &[]).config().clone() };
+        config.backend = serde_json::from_value(backend).unwrap();
+        let child = Room::new(vec![Arc::new(ScriptedParticipant::from_config(config)) as Arc<dyn Participant>], RoomOptions::default())
+            .with_sub_thread_seed(Some(seed()));
+        child.plan_handle().store(plan, Ordering::SeqCst);
+        let mut child = child;
+        block_on(child.post_human("hi", &|_| {}));
+        let snapshot = child.snapshot();
+        assert!(snapshot.sub_thread_seed.is_some());
+        let (_, request) = child.next_steps_request(&ParticipantId::new("a")).unwrap();
+        request.turns[0].content.contains(PARENT_COMMAND)
+    };
+    let agent = serde_json::json!({ "kind": "agent", "tool": "codex" });
+    assert!(told(agent.clone(), Access::Full, false));
+    assert!(!told(agent.clone(), Access::Edits, false));
+    assert!(!told(agent, Access::Full, true), "a planning turn is read-only");
+    assert!(!told(serde_json::json!({ "kind": "scripted", "lines": [] }), Access::Full, false));
 }
