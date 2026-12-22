@@ -2713,6 +2713,16 @@ fn archived_refusal(task: &AssistantTask) -> Option<String> {
         .then(archived_message)
 }
 
+/// Nothing is left to cancel: the task is over, or failed and archived, so it
+/// can't run again. Cancelling it anyway would replace its saved result.
+pub(crate) fn finished_for_good(task: &AssistantTask) -> bool {
+    match task.status {
+        TaskStatus::Done | TaskStatus::Cancelled => true,
+        TaskStatus::Failed | TaskStatus::Interrupted => archived_refusal(task).is_some(),
+        _ => false,
+    }
+}
+
 fn nothing_removed(reason: String) -> String {
     format!("Nothing was removed. {reason}")
 }
@@ -4558,6 +4568,77 @@ mod tests {
         f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
         assert!(crate::bot_copies::load_copies(&f.data).is_empty());
         assert!(!copy.work.exists() && !worktree.exists());
+    }
+
+    #[test]
+    fn deleting_an_archived_tasks_chat_keeps_its_status_and_result() {
+        for (status, checked) in [(TaskStatus::Failed, false), (TaskStatus::Interrupted, true)] {
+            let f = fixture();
+            let task = isolated_task(&f, "req-delete-archived");
+            let (_, run_id) = f.host.assistant_tasks.begin_attempt(&task.id, task.revision, &task.owner).unwrap();
+            let task = f.host.assistant_tasks.finish_attempt(&task.id, &run_id, TaskOutcome {
+                status, result: Some("What went wrong.".into()), result_data: task.result_data.clone(), usage: None,
+            }).unwrap();
+            let child = task.execution_thread_id.clone().unwrap();
+            settled(&f, &task);
+            let archived = f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
+
+            if checked {
+                f.runtime.block_on(f.host.room_delete_owned_checked(child.clone(), &|| Ok(None))).unwrap();
+            } else {
+                f.runtime.block_on(f.host.room_delete_owned(child.clone())).unwrap();
+            }
+
+            assert!(f.host.store().room(&child).unwrap().is_none());
+            assert!(f.host.assistant_tasks.execution(&child).unwrap().unwrap().is_tombstoned());
+            assert_eq!(f.host.assistant_tasks.get(&task.id).unwrap().unwrap(), archived, "{status:?}");
+            assert_eq!(archived.result.as_deref(), Some("What went wrong."));
+
+            // Nothing later needs it to be done or cancelled.
+            let listed = f.host.assistant_tasks_list(f.owner.clone(), false).unwrap();
+            assert_eq!(listed["tasks"][0]["result"], "What went wrong.");
+            assert!(listed["executions"][0]["pane"].is_null());
+            assert!(f.host.room_state(child.clone()).is_err(), "the chat can't be reopened");
+            let mut retry = archive_action(&f, &task);
+            retry.action = "retry".into();
+            assert_eq!(f.runtime.block_on(f.host.assistant_task_action(retry)).unwrap_err(), "An archived task cannot be retried or continued.");
+            let restarted = Host::try_new(HostPaths { data: f.data.clone(), downloads: None }, f.runtime.handle().clone()).unwrap();
+            assert_eq!(restarted.assistant_tasks.get(&task.id).unwrap().unwrap(), archived, "startup recovery leaves it alone");
+            assert!(restarted.store().room(&child).unwrap().is_none());
+
+            replace_assignment(&f).unwrap();
+            f.host.assistant_tasks.purge_exact(&[(archived.id.clone(), archived.revision, archived.owner.clone())], None).unwrap();
+            assert!(f.host.assistant_tasks.get(&task.id).unwrap().is_none());
+        }
+    }
+
+    fn replace_assignment(f: &Fixture) -> Result<crate::monitor::ProjectMonitor, String> {
+        f.host.monitor_assign(crate::monitor_commands::Assignment {
+            workspace_id: f.owner.workspace_id.clone(), cwd: f.owner.cwd.clone(), host_id: f.owner.host_id.clone(),
+            text: "Watch the new release".into(), files: vec![], threads: vec![],
+            profile: profile("reasoner", Backend::OpenAiCompatible { base_url: "http://127.0.0.1:9/v1".into(), model: "fixture".into(), api_key_env: None }, Access::Read),
+        })
+    }
+
+    #[test]
+    fn an_archived_failed_task_does_not_hold_the_projects_assignment() {
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-archived-assignment");
+        settled(&f, &task);
+        assert!(replace_assignment(&f).unwrap_err().starts_with("Finish or cancel"), "it can still be retried");
+        f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
+        replace_assignment(&f).unwrap();
+    }
+
+    #[test]
+    fn deleting_an_unarchived_failed_tasks_chat_still_cancels_it() {
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-delete-unarchived");
+        let child = task.execution_thread_id.clone().unwrap();
+        settled(&f, &task);
+        f.runtime.block_on(f.host.room_delete_owned(child.clone())).unwrap();
+        assert_eq!(f.host.assistant_tasks.get(&task.id).unwrap().unwrap().status, TaskStatus::Cancelled);
+        assert!(f.host.store().room(&child).unwrap().is_none());
     }
 
     #[test]

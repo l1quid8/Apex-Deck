@@ -7770,7 +7770,7 @@ impl Host {
         for rid in &all_ids {
             if let Some(entry) = self.assistant_tasks.execution(rid).map_err(|e| e.to_string())? {
                 let task = self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?.ok_or("Owning task not found")?;
-                if !matches!(task.status, crate::assistant_tasks::TaskStatus::Done | crate::assistant_tasks::TaskStatus::Cancelled) {
+                if !crate::assistant_service::finished_for_good(&task) {
                     self.assistant_task_action(crate::assistant_service::AssistantActionInput { task_id: task.id.clone(), revision: task.revision, owner: task.owner.clone(), action: "cancel".into(), text: None, destination: None, new_worker_profiles: vec![], checks: None, mode: None, spend_limit_micros: None }).await?;
                 }
                 self.assistant_changed(&entry.workspace_id);
@@ -7855,11 +7855,7 @@ impl Host {
                 .get(&entry.task_id)
                 .map_err(|e| e.to_string())?
                 .ok_or("Owning task not found")?;
-            if !matches!(
-                task.status,
-                crate::assistant_tasks::TaskStatus::Done
-                    | crate::assistant_tasks::TaskStatus::Cancelled
-            ) {
+            if !crate::assistant_service::finished_for_good(&task) {
                 self.assistant_task_action(crate::assistant_service::AssistantActionInput {
                     task_id: task.id.clone(),
                     revision: task.revision,

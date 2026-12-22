@@ -142,8 +142,9 @@ test('a worker chat can be deleted once its task is finished, or archived so it 
   for (const status of ['failed', 'interrupted']) {
     assert.equal(block(status, { archivedAtMs: 1 }), null, `archived ${status}`);
     assert.equal(block(status), 'This task can still continue. Finish or cancel it in Tasks first.', status);
-    // The host refuses to touch a deleted task until it is restored.
-    assert.equal(block(status, { archivedAtMs: 1, deletedAtMs: 2 }), 'Restore this deleted task in Tasks first.');
+    assert.equal(block(status, { archivedAtMs: 1, deletedAtMs: 2 }), null, `archived and deleted ${status}`);
+    // The host has to cancel this one first, and refuses to until it is restored.
+    assert.equal(block(status, { deletedAtMs: 2 }), 'Restore this deleted task in Tasks first.');
   }
   for (const status of ['proposed', 'needs_clarification', 'queued', 'running', 'needs_you', 'ready_for_review', 'applying'])
     assert.equal(block(status), 'This task is still going. Stop it in Tasks first.', status);

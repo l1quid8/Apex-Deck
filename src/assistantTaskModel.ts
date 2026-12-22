@@ -200,8 +200,8 @@ export function taskChatRemovalBlock(task: Pick<AssistantTask, 'status' | 'resul
   if (!task) return "Still loading this task's status.";
   if (task.status === 'done' || task.status === 'cancelled') return null;
   if (!isTerminalTask(task.status)) return 'This task is still going. Stop it in Tasks first.';
-  if (typeof task.resultData?.deletedAtMs === 'number') return 'Restore this deleted task in Tasks first.';
-  return typeof task.resultData?.archivedAtMs === 'number' ? null : 'This task can still continue. Finish or cancel it in Tasks first.';
+  if (typeof task.resultData?.archivedAtMs === 'number') return null;
+  return typeof task.resultData?.deletedAtMs === 'number' ? 'Restore this deleted task in Tasks first.' : 'This task can still continue. Finish or cancel it in Tasks first.';
 }
 
 export function shouldSuggestArchive(task: Pick<AssistantTask, 'mode' | 'status' | 'updatedAtMs' | 'resultData'>, nowMs = Date.now()): boolean {
