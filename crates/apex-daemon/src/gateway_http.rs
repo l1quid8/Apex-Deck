@@ -187,17 +187,24 @@ pub fn parse_agent_prefix(prefix: &str) -> Option<AgentTool> {
 pub struct GatewayHttpState {
     pub data_dir: PathBuf,
     pub keys: Arc<GatewayKeys>,
-    pub login_path: Option<String>,
+    /// Asked for each use, not kept: it can be unknown when the gateway starts.
+    login_path: Box<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
 impl GatewayHttpState {
     pub fn new(data_dir: PathBuf, keys: Arc<GatewayKeys>) -> Arc<Self> {
-        let login_path = apex_host::agents::login_path();
-        Arc::new(Self {
-            data_dir,
-            keys,
-            login_path,
-        })
+        // Read now, so the first request doesn't wait for the login shell.
+        let _ = apex_host::agents::login_path();
+        Arc::new(Self::with_login_path(data_dir, keys, apex_host::agents::login_path))
+    }
+
+    fn with_login_path(data_dir: PathBuf, keys: Arc<GatewayKeys>, login_path: impl Fn() -> Option<String> + Send + Sync + 'static) -> Self {
+        Self { data_dir, keys, login_path: Box::new(login_path) }
+    }
+
+    /// The terminal's PATH, or `None` while it can't be read.
+    fn login_path(&self) -> Option<String> {
+        (self.login_path)()
     }
 }
 
@@ -662,10 +669,10 @@ pub async fn build_models_catalog(state: &GatewayHttpState, key: &GatewayKey) ->
             // Gemini gateway requests use the standalone Google CLI, never
             // Antigravity's already-running service with its own MCP config.
             if tool == AgentTool::Gemini {
-                let path = state.login_path.clone().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+                let path = state.login_path().unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
                 if !gemini_installed(&Backend::Agent { tool, model: None }, &path) { continue; }
             }
-            let reported = reported_models(tool, state.login_path.as_deref()).await;
+            let reported = reported_models(tool, state.login_path().as_deref()).await;
             if is_found(detect_key) || !reported.is_empty() {
                 let owner = tool_prefix(tool);
                 for id in merged_agent_model_ids(tool, &reported) {
@@ -1114,7 +1121,8 @@ async fn handle_chat_completions(
         watchdog_managed: false,
         codex_hook: None,
         cwd: Some(scratch.path().to_path_buf()),
-        path: state.login_path.clone(),
+        path: state.login_path(),
+        find_path: None,
         temp: Some(scratch.path().to_path_buf()),
         process_registry: None,
         cargo_target_dir: None,
@@ -1545,10 +1553,8 @@ done
         std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = Arc::new(GatewayHttpState {
-            data_dir: dir.clone(), keys: Arc::clone(&keys),
-            login_path: Some(format!("{}:/usr/bin:/bin", dir.display())),
-        });
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let state = Arc::new(GatewayHttpState::with_login_path(dir.clone(), Arc::clone(&keys), move || Some(path.clone())));
         let server = tokio::spawn(serve(listener, state));
         for private_server in ["x_mcp", "hl_mcp"] {
             let body = json!({"model":"codex/default", "messages":[{
@@ -1620,9 +1626,9 @@ esac
         let keys = Arc::new(GatewayKeys::load(&dir).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::new(GatewayHttpState {
-            data_dir:dir.clone(), keys:Arc::clone(&keys), login_path:Some("/usr/bin:/bin".into()),
-        })));
+        let server = tokio::spawn(serve(listener, Arc::new(GatewayHttpState::with_login_path(
+            dir.clone(), Arc::clone(&keys), || Some("/usr/bin:/bin".into()),
+        ))));
         let (status, catalog) = raw_http(addr, "GET", "/v1/models", Some(&issued.token), None).await;
         assert_eq!(status, 200);
         assert!(catalog.contains("cli/sandbox-test"));
@@ -1655,9 +1661,9 @@ esac
         let keys = Arc::new(GatewayKeys::load(&dir).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::new(GatewayHttpState {
-            data_dir:dir.clone(), keys:Arc::clone(&keys), login_path:None,
-        })));
+        let server = tokio::spawn(serve(listener, Arc::new(GatewayHttpState::with_login_path(
+            dir.clone(), Arc::clone(&keys), || None,
+        ))));
         let body = json!({"model":"grok/default", "messages":[{"role":"user","content":"Without using tools, reply exactly: GATEWAY_OK 42"}]}).to_string();
         let result = tokio::time::timeout(Duration::from_secs(90), raw_http(addr, "POST", "/v1/chat/completions", Some(&issued.token), Some(&body))).await;
         server.abort(); let _ = server.await;
@@ -2033,7 +2039,7 @@ esac
         assert_eq!(issued.key.api_providers, vec!["venice-sidecar".to_string()]);
 
         let key = keys.authenticate(&issued.token).unwrap();
-        let state = GatewayHttpState { data_dir: dir.clone(), keys: Arc::clone(&keys), login_path: Some("/nonexistent".into()) };
+        let state = GatewayHttpState::with_login_path(dir.clone(), Arc::clone(&keys), || Some("/nonexistent".into()));
         let ids: Vec<String> = build_models_catalog(&state, &key).await.into_iter().map(|m| m.id).collect();
         assert!(ids.contains(&"venice-sidecar/m1".to_string()), "{ids:?}");
         assert!(!ids.iter().any(|id| id.starts_with("other-api/")), "{ids:?}");

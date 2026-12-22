@@ -675,11 +675,10 @@ fi
     );
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let state = Arc::new(GatewayHttpState {
-        data_dir: dir.clone(),
-        keys: keys.clone(),
-        login_path: Some(dir.to_string_lossy().into_owned()),
-    });
+    let state = Arc::new(GatewayHttpState::with_login_path(dir.clone(), keys.clone(), {
+        let path = dir.to_string_lossy().into_owned();
+        move || Some(path.clone())
+    }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(serve(listener, state));
@@ -810,11 +809,10 @@ async fn ask_fake_claude(script: &str, login: Option<&str>) -> (PathBuf, u16, St
     let program = dir.join("claude");
     std::fs::write(&program, format!("#!/bin/sh\n{}\n", script.replace("{dir}", &dir.to_string_lossy()))).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let state = Arc::new(GatewayHttpState {
-        data_dir: dir.clone(),
-        keys,
-        login_path: Some(format!("{}:/usr/bin:/bin", dir.display())),
-    });
+    let state = Arc::new(GatewayHttpState::with_login_path(dir.clone(), keys, {
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        move || Some(path.clone())
+    }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(serve(listener, state));
@@ -1089,11 +1087,10 @@ async fn codex_http_tool_loop_uses_guarded_model_transport() {
         std::fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    let state = Arc::new(GatewayHttpState {
-        data_dir: dir.clone(),
-        keys: keys.clone(),
-        login_path: Some(program.to_string_lossy().into_owned()),
-    });
+    let state = Arc::new(GatewayHttpState::with_login_path(dir.clone(), keys.clone(), {
+        let path = program.to_string_lossy().into_owned();
+        move || Some(path.clone())
+    }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve(listener, state));

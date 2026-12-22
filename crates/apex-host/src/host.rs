@@ -1394,11 +1394,25 @@ impl Host {
     }
 
     fn room_context(&self, id: &str) -> Result<BuildContext, String> {
-        self.rooms
+        let mut context = self
+            .rooms
             .lock()
             .unwrap()
             .get(id)
             .map(|handle| handle.context.clone())
+            .ok_or_else(|| format!("no group chat with id {id}"))?;
+        // Outside the lock: reading the PATH can take seconds.
+        context.path = context.current_path();
+        Ok(context)
+    }
+
+    /// The folder a room works in, without `room_context`'s wait for the PATH.
+    fn room_cwd(&self, id: &str) -> Result<Option<PathBuf>, String> {
+        self.rooms
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|handle| handle.context.cwd.clone())
             .ok_or_else(|| format!("no group chat with id {id}"))
     }
 
@@ -1482,7 +1496,7 @@ impl Host {
             .cwd
             .clone()
             .map(|p| p.to_string_lossy().into_owned());
-        let path = handle.context.path.clone();
+        let path = handle.context.current_path();
         let discovered = match tool {
             AgentTool::Codex => apex_adapters::codex_passive_tool_servers(cwd, path).await,
             AgentTool::ClaudeCode => apex_adapters::claude_passive_tool_servers(cwd, path).await,
@@ -1540,7 +1554,7 @@ impl Host {
             .cwd
             .clone()
             .map(|p| p.to_string_lossy().into_owned());
-        let path = handle.context.path.clone();
+        let path = handle.context.current_path();
         let (provider_key, names) = match target.config().backend {
             apex_core::Backend::Agent {
                 tool: AgentTool::Codex,
@@ -2062,6 +2076,8 @@ impl Host {
         anchor: Option<crate::sub_threads::SubThreadAnchor>,
     ) -> Result<RoomSnapshot, String> {
         let digest = crate::sub_threads::create_request_digest(&parent_id, &id, title.as_deref(), anchor);
+        // A retry can take seconds, so it happens here and not under the lock.
+        let _ = agents::login_path();
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         let parent_deleted = self.store.deleted_threads()?.contains(&parent_id);
         let parent_saved = self.store.room(&parent_id)?;
@@ -2573,6 +2589,8 @@ impl Host {
                 "A chat project can only be assigned when creating a talk-only thread.".into(),
             );
         }
+        // A retry can take seconds, so it happens here and not under the lock.
+        let _ = agents::login_path();
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         self.room_open_with_kind_locked(id, default_kind, participants, options, cwd, saved_only, create_only, chat_project, None)
     }
@@ -2692,6 +2710,7 @@ impl Host {
 
             cwd: cwd.filter(|c| !c.is_empty()).map(PathBuf::from),
             path: agents::login_path(),
+            find_path: Some(agents::login_path),
             temp: thread_temp_dir(&id).ok(),
             media_dir: if kind.is_chat() {
                 None
@@ -4823,6 +4842,8 @@ impl Host {
         if move_id.is_empty() || move_id.len() > 256 {
             return Err("invalid move ID".into());
         }
+        // A retry can take seconds, so it happens here and not under the lock.
+        let path = agents::login_path();
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         if let Some((existing_id, saved)) = self.store.imported_chat(&move_id)? {
             let meta = self.store.update_chat_meta(&existing_id, |meta| {
@@ -4865,7 +4886,6 @@ impl Host {
         if self.rooms.lock().unwrap().contains_key(&id) {
             return Err("a thread with that id already exists".into());
         }
-        let path = agents::login_path();
         let mut accepted = vec![];
         let mut skipped = vec![];
         let saved_profiles = self.chat_saved_profiles()?;
@@ -6391,7 +6411,7 @@ impl Host {
             self.require_idle(&id)?;
             room.clear();
         }
-        let (snapshots, cwd) = (Arc::clone(&self.snapshots), self.room_context(&id)?.cwd);
+        let (snapshots, cwd) = (Arc::clone(&self.snapshots), self.room_cwd(&id)?);
         let thread = id.clone();
         let _ = tokio::task::spawn_blocking(move || snapshots.clear(&thread, cwd.as_deref())).await;
         self.save_room(&id).await?;
@@ -6429,7 +6449,7 @@ impl Host {
         at: usize,
         bot: Option<ParticipantId>,
     ) -> Result<checkpoints::RevertPlan, String> {
-        let Some(cwd) = self.room_context(&id)?.cwd else {
+        let Some(cwd) = self.room_cwd(&id)? else {
             return Ok(checkpoints::RevertPlan {
                 available: false,
                 note: Some(
@@ -6464,7 +6484,7 @@ impl Host {
             .observation_revision
             .fetch_add(1, Ordering::SeqCst);
         self.require_idle(&id)?;
-        let cwd = self.room_context(&id)?.cwd;
+        let cwd = self.room_cwd(&id)?;
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         self.require_idle(&id)?;
@@ -8350,8 +8370,7 @@ impl Host {
 
     pub async fn room_git_status(&self, id: String) -> Result<crate::git_changes::State, String> {
         let cwd = self
-            .room_context(&id)?
-            .cwd
+            .room_cwd(&id)?
             .ok_or("This thread has no workspace folder.")?;
         let data = self.paths.data.clone();
         let mut state =
@@ -8754,8 +8773,7 @@ impl Host {
     /// Reads the saved copy, so it answers while models are still working.
     pub async fn room_diff(&self, id: String) -> Result<changes::ThreadDiff, String> {
         let cwd = self
-            .room_context(&id)?
-            .cwd
+            .room_cwd(&id)?
             .ok_or("this thread has no workspace folder")?;
         let saved = self
             .store
@@ -8800,8 +8818,7 @@ impl Host {
     ) -> Result<(), String> {
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         let cwd = self
-            .room_context(&source)?
-            .cwd
+            .room_cwd(&source)?
             .map(|p| p.to_string_lossy().into_owned());
         let source_root = self
             .attachment_dir(&source)?
@@ -12771,6 +12788,52 @@ mod tests {
             vec![true, true, false, false]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A thread can be opened while the machine is too busy to read the
+    /// terminal's PATH. It stays open until the daemon restarts, so it has to
+    /// pick the PATH up by itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_opened_before_the_path_was_known_gets_it_later() {
+        use apex_core::Participant;
+        use std::os::unix::fs::PermissionsExt;
+        static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let (mut handle, _, root) = checkpoint_fixture("late-path");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let codex = bin.join("codex");
+        std::fs::write(&codex, "#!/bin/sh\n[ \"$1 $2\" = 'mcp list' ] || exit 9\necho '[{\"name\":\"late-mcp\",\"enabled\":true}]'\n").unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        BIN.set(format!("{}:/usr/bin:/bin", bin.display())).unwrap();
+        handle.context.cwd = Some(root.clone());
+        handle.context.find_path = Some(|| BIN.get().cloned());
+        let mut config = apex_core::testing::ScriptedParticipant::new("codex", &[]).config().clone();
+        config.backend = apex_core::Backend::Agent { tool: AgentTool::Codex, model: None };
+        handle.checkpoint.lock().unwrap().snapshot.participants = vec![config.clone()];
+        handle.runtime = ConcurrentRoom::new(Room::new(vec![apex_adapters::build(config, &handle.context)], RoomOptions::default()));
+        handle.room = handle.runtime.room();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let host = Host::new(HostPaths { data: root.join("data"), downloads: None }, runtime.handle().clone());
+        host.rooms.lock().unwrap().insert("late".into(), handle);
+
+        assert_eq!(host.room_context("late").unwrap().path.as_ref(), BIN.get());
+        let tools = runtime.block_on(host.tool_inventory("late".into(), "codex".into())).unwrap();
+        assert!(tools.servers.iter().any(|server| server.token == "late-mcp"));
+
+        // Every thread is opened with a way to ask again.
+        host.room_open("opened".into(), vec![], RoomOptions::default(), None, false).unwrap();
+        assert!(host.rooms.lock().unwrap()["opened"].context.find_path.is_some());
+
+        // Forking holds a lock every open and delete waits for, and needs only the folder.
+        {
+            let mut rooms = host.rooms.lock().unwrap();
+            let context = &mut rooms.get_mut("opened").unwrap().context;
+            context.path = None;
+            context.find_path = Some(|| panic!("read the PATH under the lock"));
+        }
+        host.room_fork("opened".into(), "forked".into(), None).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn checkpoint_fixture(name: &str) -> (RoomHandle, Store, std::path::PathBuf) {
@@ -19667,6 +19730,7 @@ done
             watchdog_managed: false,
             cwd: saved.cwd.as_ref().map(PathBuf::from),
             path: Some(format!("{}:/usr/bin:/bin", bin.display())),
+            find_path: None,
             codex_hook: None,
             temp: None,
             process_registry: None,

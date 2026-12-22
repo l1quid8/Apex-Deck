@@ -849,6 +849,22 @@ fn context_in(dir: &std::path::Path) -> BuildContext {
     BuildContext { cwd: Some(dir.to_path_buf()), path: Some(format!("{}:/usr/bin:/bin", dir.to_string_lossy())), attachment_roots: vec![dir.to_path_buf()], ..Default::default() }
 }
 
+/// A thread can be opened while the machine is too busy to read the terminal's PATH.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_made_before_the_path_was_known_finds_its_tool_once_it_is() {
+    static KNOWN: Mutex<Option<String>> = Mutex::new(None);
+    let dir = fake_tool("late-path", "apex-late-tool", "#!/bin/sh\nprintf found");
+    let context = BuildContext { path: None, find_path: Some(|| KNOWN.lock().unwrap().clone()), ..context_in(&dir) };
+    let bot = build(config("late", Backend::Cli { program: "apex-late-tool".into(), args: vec![] }), &context);
+    let (before, _) = ask(&*bot, "hi").await;
+    assert!(matches!(before, Err(ParticipantError::NotConfigured(_))), "{before:?}");
+    *KNOWN.lock().unwrap() = context_in(&dir).path;
+    let (after, _) = ask(&*bot, "hi").await;
+    assert_eq!(after.unwrap().text, "found");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Run one turn the way the room does and collect text and activity.
 async fn work(
     participant: &dyn Participant,
