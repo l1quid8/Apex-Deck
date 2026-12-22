@@ -11,7 +11,7 @@ use super::*;
 use std::collections::HashSet;
 
 /// Copies existing at once on this machine, across every open thread.
-pub(crate) const MAX_COPIES_PER_MACHINE: usize = 8;
+pub(crate) const MAX_COPIES_PER_MACHINE: usize = 20;
 
 /// The settings key for this machine's copy preference (src/AgentCopiesControl.tsx).
 pub(crate) const SETTING: &str = "agentCopies";
@@ -27,7 +27,7 @@ pub(crate) struct CopyPolicy {
 }
 
 impl Default for CopyPolicy {
-    fn default() -> Self { Self { enabled: true, max_per_agent: apex_core::agent_copies::MAX_COPIES_PER_AGENT } }
+    fn default() -> Self { Self { enabled: true, max_per_agent: apex_core::agent_copies::DEFAULT_COPIES_PER_AGENT } }
 }
 
 impl CopyPolicy {
@@ -92,7 +92,7 @@ impl Drop for NewCopies {
 }
 
 impl Host {
-    /// Turn new copies on or off and set the per-agent limit (1 to 4), without
+    /// Turn new copies on or off and set the per-agent limit (1 to 20), without
     /// overwriting other clients' settings.
     pub fn settings_agent_copies_set(&self, enabled: bool, max_per_agent: usize) -> Result<serde_json::Value, String> {
         if !(1..=apex_core::agent_copies::MAX_COPIES_PER_AGENT).contains(&max_per_agent) {
@@ -377,20 +377,24 @@ mod tests {
     }
 
     #[test]
-    fn the_machine_runs_at_most_eight_copies() {
+    fn the_machine_runs_at_most_twenty_copies() {
         let (host, runtime, data) = host("machine-cap");
-        for room in ["a", "b", "c"] {
+        for room in ["a", "b"] {
             host.room_create(room.into(), vec![scripted("jigga", &[]), scripted("null", &[])], RoomOptions::default(), None).unwrap();
         }
         let add = |room: &str, text: &str| runtime.block_on(host.add_requested_copies(room, &host.handle(room).unwrap(), text));
-        add("a", "@jigga-2 @jigga-3 @jigga-4 @jigga-5").unwrap();
-        add("b", "@null-2 @null-3 @null-4 @null-5").unwrap();
-        let err = add("c", "@jigga-2").unwrap_err();
-        assert!(err.contains("already runs 8 agent copies"), "{err}");
-        assert_eq!(roster(&host, "c"), vec!["jigga", "null"]);
-        // Per agent, per thread: four.
-        let err = add("a", "@jigga-6").unwrap_err();
+        let copies = |name: &str, numbers: std::ops::RangeInclusive<usize>| numbers.map(|n| format!("@{name}-{n}")).collect::<Vec<_>>().join(" ");
+        // A machine that never changed the setting still gives four per agent.
+        let err = add("a", &copies("jigga", 2..=6)).unwrap_err();
         assert!(err.contains("already has 4 copies"), "{err}");
+        assert_eq!(roster(&host, "a"), vec!["jigga", "null"]);
+        host.settings_agent_copies_set(true, 20).unwrap();
+        assert_eq!(add("a", &copies("jigga", 2..=21)).unwrap().ids.len(), 20);
+        let err = add("b", "@null-2").unwrap_err();
+        assert!(err.contains("already runs 20 agent copies"), "{err}");
+        assert_eq!(roster(&host, "b"), vec!["jigga", "null"]);
+        let err = add("a", "@jigga-22").unwrap_err();
+        assert!(err.contains("already has 20 copies"), "{err}");
         host.shutdown(); drop(host); drop(runtime);
         let _ = std::fs::remove_dir_all(data);
     }
@@ -402,7 +406,8 @@ mod tests {
         let handle = host.handle("r").unwrap();
         assert_eq!(host.agent_instances.policy(), CopyPolicy::default());
         assert!(host.settings_agent_copies_set(true, 0).is_err());
-        assert!(host.settings_agent_copies_set(true, 5).is_err());
+        assert!(host.settings_agent_copies_set(true, 21).is_err());
+        assert_eq!(host.settings_agent_copies_set(true, 20).unwrap(), serde_json::json!({"enabled": true, "maxPerAgent": 20}));
         assert_eq!(host.settings_agent_copies_set(true, 1).unwrap(), serde_json::json!({"enabled": true, "maxPerAgent": 1}));
         runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-2")).unwrap();
         let err = runtime.block_on(host.add_requested_copies("r", &handle, "@jigga-3")).unwrap_err();
