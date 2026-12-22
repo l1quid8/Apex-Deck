@@ -758,6 +758,14 @@ impl Host {
         run: Arc<AssistantRun>,
     ) -> Result<(), String> {
         task = self.fresh_queued_task(&task.id)?;
+        // It may start now, so an earlier "can't start" no longer holds.
+        let mut data = task.result_data.clone();
+        if data.as_mut().and_then(Value::as_object_mut).and_then(|data| data.remove("startProblem")).is_some() {
+            task = self
+                .assistant_tasks
+                .set_result_data(&task.id, task.revision, owner, data)
+                .map_err(|e| e.to_string())?;
+        }
         let is_new_thread = task
             .destination
             .as_ref()
@@ -1087,21 +1095,24 @@ impl Host {
                 data["checks"] = json!(input.checks);
                 data["executionPath"] = json!(owner.cwd);
                 data["leaseHeld"] = json!(false);
-                task = self
-                    .assistant_tasks
-                    .set_result_data(&task.id, task.revision, owner, Some(data))
-                    .map_err(|e| e.to_string())?;
-                task = self
-                    .assistant_tasks
-                    .transition(
-                        &task.id,
-                        task.revision,
-                        owner,
-                        TaskStatus::NeedsYou,
-                        Some(needs_you.message.clone()),
-                    )
-                    .map_err(|e| e.to_string())?;
-                let _ = task;
+                let data = crate::personal_worker::delegation_reports::with_start_problem(Some(data), &needs_you.message);
+                // Both saves under the personal lock: a report pass must not
+                // read the reason while the job still looks queued.
+                self.change_personal(|_| {
+                    let marked = self
+                        .assistant_tasks
+                        .set_result_data(&task.id, task.revision, owner, Some(data))
+                        .map_err(|e| e.to_string())?;
+                    self.assistant_tasks
+                        .transition(
+                            &marked.id,
+                            marked.revision,
+                            owner,
+                            TaskStatus::NeedsYou,
+                            Some(needs_you.message.clone()),
+                        )
+                        .map_err(|e| e.to_string())
+                })?;
                 self.assistant_runs.lock().unwrap().remove(&task.id);
                 run.finished.store(true, Ordering::SeqCst);
                 run.done.notify_waiters();
@@ -1229,13 +1240,18 @@ impl Host {
     /// Call once at startup, before any new request arrives.
     pub(crate) fn redispatch_recovered_queued(self: &Arc<Self>) -> Result<(), String> {
         self.reconcile_delegation_results()?;
+        let mut saved = false;
         for task in self.assistant_tasks.list(None).map_err(|e| e.to_string())? {
             if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
                 continue;
             }
             if let Err(reason) = self.dispatch_queued(&task) {
-                self.cancel_invalid_standing_queue(&task, &reason)?;
+                saved |= self.cancel_invalid_standing_queue(&task, &reason)?
+                    || self.save_start_refusal(&task.id, &reason)?;
             }
+        }
+        if saved {
+            self.reconcile_delegation_results()?;
         }
         Ok(())
     }
@@ -1294,13 +1310,20 @@ impl Host {
         });
         if let Some(task) = current.as_ref().filter(|_| started_elsewhere.is_none()) {
             if task.status == TaskStatus::Queued && self.ensure_delegated_start(&task).is_ok() {
-                let _ = self.assistant_tasks.transition(
-                    &task.id,
-                    task.revision,
-                    owner,
-                    TaskStatus::Failed,
-                    Some(error.clone()),
-                );
+                // Both saves under the personal lock, as for a blocked setup.
+                let _ = self.change_personal(|_| {
+                    let mut task = task.clone();
+                    if task.attempts.is_empty() {
+                        let marked = crate::personal_worker::delegation_reports::with_start_problem(task.result_data.clone(), &error);
+                        task = self
+                            .assistant_tasks
+                            .set_result_data(&task.id, task.revision, owner, Some(marked))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    self.assistant_tasks
+                        .transition(&task.id, task.revision, owner, TaskStatus::Failed, Some(error.clone()))
+                        .map_err(|e| e.to_string())
+                });
             } else if task.status == TaskStatus::Running {
                 if let Some(attempt) = task.attempts.last() {
                     let _ = self.assistant_tasks.finish_attempt(

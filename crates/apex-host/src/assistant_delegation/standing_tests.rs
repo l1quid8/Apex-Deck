@@ -349,3 +349,171 @@ fn proposal_command_refuses_reusing_executable_standing_receipt() {
     assert!(f.host.prepare_personal_delegation_internal(f.input.clone(),None,true,None).unwrap_err().contains("executable"));
     let queued=task(&f,&receipt);assert_eq!(queued.status,TaskStatus::Queued);assert!(queued.attempts.is_empty());
 }
+
+/// The chat messages about one job.
+fn reports(f: &Fixture, id: &str) -> Vec<String> {
+    f.host.personal_get(&f.input.assistant_id).unwrap().messages.iter()
+        .filter(|message| message.task_id.as_deref() == Some(id))
+        .map(|message| message.text.clone()).collect()
+}
+
+fn commit_files(f: &Fixture, files: &[(&str, &str)]) {
+    let root = std::path::Path::new(&f.input.project.cwd);
+    for (name, text) in files { std::fs::write(root.join(name), text).unwrap(); }
+    for args in [vec!["add", "."], vec!["commit", "-qm", "more"]] {
+        assert!(crate::project_process::fixture_git_command().current_dir(root).args(args).status().unwrap().success());
+    }
+}
+
+fn start_full_job(f: &Fixture) -> AssistantTask {
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let queued = task(f, &receipt);
+    f.host.redispatch_recovered_queued().unwrap();
+    wait_for(f, &queued.id)
+}
+
+fn failed_to_start(f: &Fixture) -> AssistantTask {
+    std::fs::remove_dir_all(std::path::Path::new(&f.input.project.cwd).join(".git")).unwrap();
+    let failed = start_full_job(f);
+    assert_eq!(failed.status, TaskStatus::Failed, "{:?}", failed.result);
+    assert!(failed.attempts.is_empty());
+    failed
+}
+
+#[test]
+fn job_that_fails_before_starting_is_reported_once() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let failed = failed_to_start(&f);
+    f.host.reconcile_delegation_results().unwrap();
+    f.host.reconcile_delegation_results().unwrap();
+    let restarted = Host::try_new(HostPaths {data: f.base.join("data"), downloads: None}, f._runtime.handle().clone()).unwrap();
+    restarted.reconcile_delegation_results().unwrap();
+    let said = reports(&f, &failed.id);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("I couldn't start **Please fix login in this project**. "), "{said:?}");
+    assert!(said[0].contains("Delegated editing requires a Git checkout"), "{said:?}");
+}
+
+#[test]
+fn job_that_needs_setup_is_reported() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    commit_files(&f, &[("package.json", r#"{"name":"held","version":"1.0.0"}"#), ("yarn.lock", "")]);
+    let held = start_full_job(&f);
+    assert_eq!(held.status, TaskStatus::NeedsYou, "{:?}", held.result);
+    f.host.reconcile_delegation_results().unwrap();
+    let said = reports(&f, &held.id);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("needs you before it can start. "), "{said:?}");
+    assert!(said[0].ends_with(" Open the task to continue."), "{said:?}");
+}
+
+#[test]
+fn second_failed_start_is_reported_again() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let failed = failed_to_start(&f);
+    f.host.reconcile_delegation_results().unwrap();
+    let mut data = failed.result_data.clone().unwrap();
+    data["startProblem"] = json!({"atMs": data["startProblem"]["atMs"].as_u64().unwrap_or(0) + 1000, "reason": "Again."});
+    f.host.assistant_tasks.set_result_data(&failed.id, failed.revision, &failed.owner, Some(data)).unwrap();
+    f.host.reconcile_delegation_results().unwrap();
+    assert_eq!(reports(&f, &failed.id).len(), 2);
+}
+
+#[test]
+fn a_job_cancelled_before_launch_is_reported() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let id = task(&f, &receipt).id;
+    f.host.change_assistant(&f.input.assistant_id, |a| { a.profile.as_mut().unwrap().access = Access::Ask; Ok(()) }).unwrap();
+    f.host.redispatch_recovered_queued().unwrap();
+    f.host.redispatch_recovered_queued().unwrap();
+    assert_eq!(f.host.assistant_tasks.get(&id).unwrap().unwrap().status, TaskStatus::Cancelled);
+    let said = reports(&f, &id);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("I didn't start **Please fix login in this project**. "), "{said:?}");
+}
+
+/// An approved Ask job whose dispatch is still waiting for the checkout when
+/// the project's tools are turned off.
+fn approved_then_refused(f: &Fixture) -> AssistantTask {
+    let gate = f.host.checkout_gate(std::path::Path::new(&f.input.project.cwd));
+    let blocker = f._runtime.block_on(gate.acquire("test-blocker", Default::default())).unwrap();
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let proposed = task(f, &receipt);
+    f._runtime.block_on(f.host.assistant_task_action(crate::assistant_service::AssistantActionInput {
+        task_id: proposed.id.clone(), revision: proposed.revision, owner: proposed.owner.clone(),
+        action: "approve".into(), mode: None, text: None, destination: proposed.destination.clone(),
+        new_worker_profiles: vec![], checks: None, spend_limit_micros: None,
+    })).unwrap();
+    set_tools(f, ProjectTools::Off);
+    drop(blocker);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while f.host.assistant_runs.lock().unwrap().contains_key(&proposed.id) {
+        assert!(Instant::now() < deadline, "the dispatch never gave up");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    f.host.assistant_tasks.get(&proposed.id).unwrap().unwrap()
+}
+
+fn set_tools(f: &Fixture, tools: ProjectTools) {
+    f.host.change_assistant(&f.input.assistant_id, |a| { a.projects[0].tools = tools; Ok(()) }).unwrap();
+}
+
+#[test]
+fn approved_job_that_cannot_start_is_reported_once() {
+    let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
+    let queued = approved_then_refused(&f);
+    assert_eq!(queued.status, TaskStatus::Queued, "{:?}", queued.result);
+    f.host.redispatch_recovered_queued().unwrap();
+    let marked = f.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+    f.host.redispatch_recovered_queued().unwrap();
+    f.host.redispatch_recovered_queued().unwrap();
+    let said = reports(&f, &queued.id);
+    assert_eq!(said, vec!["**Please fix login in this project** can't start yet. Project delegation is no longer enabled.".to_owned()]);
+    assert_eq!(f.host.assistant_tasks.get(&queued.id).unwrap().unwrap(), marked, "an unchanged problem is not saved again");
+}
+
+#[test]
+fn a_reported_job_that_later_starts_says_nothing_stale() {
+    let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
+    let queued = approved_then_refused(&f);
+    f.host.redispatch_recovered_queued().unwrap();
+    set_tools(&f, ProjectTools::Full);
+    f.host.redispatch_recovered_queued().unwrap();
+    let finished = wait_for(&f, &queued.id);
+    assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert!(finished.result_data.as_ref().unwrap().get("startProblem").is_none());
+    assert_eq!(reports(&f, &queued.id).iter().filter(|text| text.contains("can't start")).count(), 1);
+}
+
+#[test]
+fn a_held_paused_or_cancelled_job_is_not_reported_as_unable_to_start() {
+    for change in ["assistant", "pause", "cancel", "announcement"] {
+        let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
+        let queued = approved_then_refused(&f);
+        if change == "assistant" {
+            f.host.change_assistant(&f.input.assistant_id, |a| { a.paused = true; Ok(()) }).unwrap();
+        } else if change == "announcement" {
+            f.host.assistant_tasks.set_announcement_gate(&queued.id, crate::assistant_tasks::AnnouncementGate {
+                announcement_id: "held".into(), assistant_id: f.input.assistant_id.clone(),
+                source_event_id: f.input.source_event_id.clone(), message_id: None, released_at_ms: None,
+            }).unwrap();
+        } else {
+            let desired = if change == "pause" { DesiredState::Paused } else { DesiredState::Cancelled };
+            f.host.assistant_tasks.control(&queued.id, queued.revision, &queued.owner, desired, None).unwrap();
+        }
+        f.host.redispatch_recovered_queued().unwrap();
+        assert!(reports(&f, &queued.id).is_empty(), "{change}");
+        assert!(f.host.assistant_tasks.get(&queued.id).unwrap().unwrap().result_data.unwrap().get("startProblem").is_none(), "{change}");
+    }
+}
+
+#[test]
+fn old_start_failures_stay_quiet() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let queued = task(&f, &receipt);
+    f.host.assistant_tasks.transition(&queued.id, queued.revision, &queued.owner, TaskStatus::Failed, Some("Old failure.".into())).unwrap();
+    f.host.redispatch_recovered_queued().unwrap();
+    assert!(reports(&f, &queued.id).is_empty());
+}
