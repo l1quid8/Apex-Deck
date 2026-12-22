@@ -581,7 +581,7 @@ pub struct PreparedPersonalReply {
     /// its command or schedule needs the person's OK, even with Full access.
     #[serde(default)]
     pub needs_ok: bool,
-    /// The reply to post instead when that OK is really being asked for.
+    /// The reply to post after the line that asks for that OK, if it is asked for.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub waiting_reply: String,
     /// What Deck left out of this reply, for when a host line replaces it.

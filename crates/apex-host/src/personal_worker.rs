@@ -1288,7 +1288,7 @@ impl Host {
         // Alfred wrote his text expecting his actions to happen, so it is marked as his.
         let label=if host_written || text.is_empty() {""} else {"My original reply:\n"};
         let waiting_reply=if needs_ok && (reply.task.is_some() || reply.schedule.is_some()) {
-            format!("{}\n\n{label}{text}",format!("This needs your OK first. {notice}").trim_end()).trim_end().to_owned()
+            format!("{label}{text}")
         } else {String::new()};
         if !notice.is_empty() {text=format!("{notice}\n\n{label}{text}").trim_end().to_owned();}
         let step_count = details.steps.filter(|steps| !steps.steps.is_empty())
@@ -1429,10 +1429,19 @@ impl Host {
             if let Some(task)=proposed_task {propose_task(a,tools,&local,event_id,asked,task,room,native,routine,prepared.outside,prepared.needs_ok,at);}
             if let Some(schedule)=proposed_schedule {propose_schedule(a,event_id,schedule,prepared.needs_ok,at);}
             // Only now is it known whether an OK is being asked for.
-            let asks_ok=a.tasks[tasks_before..].iter().any(|t|t.decision.as_ref().is_some_and(|d|d.kind==DecisionKind::Approve && d.status==DecisionStatus::Open))
-                || a.schedules[schedules_before..].iter().any(|s|s.status==ScheduleStatus::Proposed);
-            if asks_ok && refused.is_none() && !prepared.waiting_reply.is_empty() {
-                if let Some(message)=a.messages.iter_mut().find(|m|m.id==message_id) {message.text.clone_from(&prepared.waiting_reply);}
+            let command_asks=a.tasks[tasks_before..].iter().any(|t|t.decision.as_ref().is_some_and(|d|d.kind==DecisionKind::Approve && d.status==DecisionStatus::Open));
+            let schedule_asks=a.schedules[schedules_before..].iter().any(|s|s.status==ScheduleStatus::Proposed);
+            if prepared.needs_ok && (command_asks || schedule_asks) {
+                let lead=match (command_asks,schedule_asks) {
+                    (true,true)=>"These need your OK first, in the requests below. The schedule is also under Notifications.",
+                    (true,false)=>"This needs your OK first, in the request below.",
+                    _=>"This needs your OK first, in the request below or under Notifications.",
+                };
+                if let Some(message)=a.messages.iter_mut().find(|m|m.id==message_id) {
+                    // A refused command keeps its line; the schedule beside it still waits.
+                    if refused.is_some() {message.text.push_str(" The schedule needs your OK first, in the request below or under Notifications.");}
+                    else {message.text=format!("{}\n\n{}",format!("{lead} {}",prepared.dropped_notice).trim_end(),prepared.waiting_reply).trim_end().to_owned();}
+                }
             }
             for assignment in &prepared.helpers {
                 let id=a.next_task_id();a.tasks.push(PersonalTask {responsibility_id:None,deleted_at:None,id,goal:format!("Helper: {}",assignment.chars().take(120).collect::<String>()),completion_criteria:vec!["a written report".into()],target_host:a.host_id.clone(),status:TaskStatus::Queued,operation:None,decision:None,receipts:vec![],from_event:event_id.into(),max_attempts:2,created_at:at,updated_at:at,last_update:Some("Waiting to start.".into()),class:ToolClass::Read,kind:TaskKind::Helper,wait:None,runs_done:0,parent:Some(event_id.into()),schedule_id:None,assignment:Some(assignment.clone())});

@@ -5742,7 +5742,7 @@ async fn a_command_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
         assert_eq!(f.task().decision.unwrap().status, DecisionStatus::Open);
         assert_eq!(fake.runs(), 0);
         assert!(f.get().messages.iter().any(|m| m.kind == "approval"));
-        assert_eq!(last_chat(&f), "This needs your OK first.\n\nMy original reply:\nRunning it now.", "restarted={restarted}");
+        assert_eq!(last_chat(&f), "This needs your OK first, in the request below.\n\nMy original reply:\nRunning it now.", "restarted={restarted}");
     }
     assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 2, "recovery makes no model call");
     let decision = f.task().decision.unwrap();
@@ -5763,7 +5763,7 @@ async fn a_schedule_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
         if restarted { back_to_saved_reply(&mut f, &sent.event_id); f.drain(&fake.tools()).await; }
         let schedule = f.get().schedules.pop().unwrap();
         assert_eq!((schedule.status, schedule.next_at), (ScheduleStatus::Proposed, None), "restarted={restarted}");
-        assert_eq!(last_chat(&f), "This needs your OK first.\n\nMy original reply:\nScheduled.", "restarted={restarted}");
+        assert_eq!(last_chat(&f), "This needs your OK first, in the request below or under Notifications.\n\nMy original reply:\nScheduled.", "restarted={restarted}");
     }
     let decision = f.get().schedules[0].decision.clone().unwrap();
     f.host.personal_decide(&f.id, "ok-schedule", &decision.id, &decision.params_hash, true).unwrap();
@@ -5790,7 +5790,7 @@ async fn a_schedule_after_a_change_and_older_outside_text_waits_for_an_ok() {
 async fn helpers_after_a_lookup_and_older_outside_text_are_dropped_and_said() {
     const NOTICE: &str = "I didn't start the helpers, because outside content is earlier in this conversation. Ask me for just that and I'll do it.";
     // With a command that is kept, and with one Deck refuses.
-    for (argv, lead, rest) in [(serde_json::json!(["df", "-h"]), "This needs your OK first. ", "My original reply:\nOn it."), (serde_json::json!([]), "", "I couldn't start that, so nothing is running.")] {
+    for (argv, lead, rest) in [(serde_json::json!(["df", "-h"]), "This needs your OK first, in the request below. ", "My original reply:\nOn it."), (serde_json::json!([]), "", "I couldn't start that, so nothing is running.")] {
         let f = Fixture::new(); older_outside_text(&f);
         let fake = Fake::new(true);
         alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
@@ -5799,6 +5799,30 @@ async fn helpers_after_a_lookup_and_older_outside_text_are_dropped_and_said() {
         f.drain(&fake.tools()).await;
         assert!(f.get().tasks.iter().all(|t| t.kind != TaskKind::Helper && t.status == TaskStatus::NeedsYou));
         assert_eq!(last_reply(&f), format!("{lead}{NOTICE}\n\n{rest}"));
+    }
+}
+
+/// A command and a schedule in one reply, with the command kept or refused.
+#[tokio::test]
+async fn a_reply_with_a_command_and_a_schedule_says_what_needs_an_ok() {
+    for (argv, tasks, said) in [
+        (serde_json::json!(["df", "-h"]), 1, "These need your OK first, in the requests below. The schedule is also under Notifications.\n\nMy original reply:\nAll set."),
+        (serde_json::json!([]), 0, "I couldn't start that, so nothing is running. The schedule needs your OK first, in the request below or under Notifications."),
+    ] {
+        let mut f = Fixture::new(); older_outside_text(&f);
+        let fake = Fake::new(true);
+        alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
+        alfred_says(&fake, serde_json::json!({"reply":"All set.","task":{"argv":argv},"schedule":{"argv":["df","-h"],"dailyAt":"09:00"}}));
+        let sent = f.host.personal_send(&f.id, "older-both", "Check my agents").unwrap();
+        f.drain(&fake.tools()).await;
+        for restarted in [false, true] {
+            if restarted { back_to_saved_reply(&mut f, &sent.event_id); f.drain(&fake.tools()).await; }
+            let a = f.get();
+            assert_eq!((a.tasks.len(), a.schedules.len(), fake.runs()), (tasks, 1, 0), "restarted={restarted}");
+            assert_eq!(a.schedules[0].status, ScheduleStatus::Proposed);
+            let reply = a.messages.iter().find(|m| m.role == "assistant" && m.event_id.as_ref() == Some(&sent.event_id)).unwrap();
+            assert_eq!(reply.text, said, "restarted={restarted}");
+        }
     }
 }
 
