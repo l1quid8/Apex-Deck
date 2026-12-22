@@ -2074,7 +2074,10 @@ fn a_turn_in_a_task_folder_folds_nothing_back() {
         let req = &b.requests()[0];
         assert_eq!(req.cwd, Some(provider.folder.clone()));
         assert_eq!(req.access, Some(apex_core::Access::Full));
-        assert!(req.system.contains(&apex_core::task_turn_line(&provider.folder, "fix/paste-images")), "{}", req.system);
+        // The Git setting is off by default, so nothing here says to open a pull request.
+        assert!(req.system.contains(&apex_core::task_turn_line(&provider.folder, "fix/paste-images", false)), "{}", req.system);
+        assert!(!req.system.contains("push and open the pull request"), "{}", req.system);
+        assert!(apex_core::task_turn_line(&provider.folder, "fix/paste-images", true).contains("Commit, push and open the pull request from here."));
         assert!(!req.system.contains("Deck folds your file changes back"), "a task folder is not a copy: {}", req.system);
         // A still works in a copy that folds back; B's turn is never sent to the fold.
         assert_eq!(a.requests()[0].cwd, Some(provider.copy.clone()));

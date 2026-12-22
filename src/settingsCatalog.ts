@@ -4,7 +4,7 @@ import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from './hostFacts.ts';
 export type SettingsScope = 'app' | 'host' | 'new-thread' | 'all';
 export type Platform = 'mac' | 'windows' | 'linux';
 export type SettingsSectionId = 
-  | 'general' | 'appearance' | 'calls' | 'threads' | 'terminal'
+  | 'general' | 'appearance' | 'calls' | 'threads' | 'git' | 'terminal'
   | 'models' | 'computers' | 'phones' | 'computer' | 'extensions' | 'gateway' | 'data' | 'about' | 'shortcuts';
 
 export interface CatalogSection {
@@ -36,6 +36,7 @@ export const CATALOG_SECTIONS: CatalogSection[] = [
   { id: 'appearance', label: 'Appearance', group: 'everyday', purpose: 'Look and feel, Light/Dark/System', scope: 'all', scopeLabel: 'All chats' },
   { id: 'calls', label: 'Calls', group: 'everyday', purpose: 'Voice and call behavior', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
   { id: 'threads', label: 'New threads', group: 'work', purpose: 'Creation defaults and work preferences', scope: 'new-thread', scopeLabel: 'New threads only' },
+  { id: 'git', label: 'Git', group: 'work', purpose: 'Branch and pull request defaults', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
   { id: 'terminal', label: 'Terminal', group: 'work', purpose: 'Make the terminal comfortable', scope: 'all', scopeLabel: 'All terminals' },
   { id: 'shortcuts', label: 'Shortcuts', group: 'work', purpose: 'Keep the things you use close at hand', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
   { id: 'models', label: 'Models & providers', aliases: ['providers'], group: 'connections', purpose: 'Provider configuration and connected models', scope: 'host', scopeLabel: LOCAL_HOST_NAME },
@@ -96,6 +97,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'artifacts', section: 'general', label: 'New artifacts Open pane / Just notify', keywords: ['artifacts','files','pane','open','notify','new'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'artifacts' },
   { id: 'reply-suggestions', section: 'general', label: 'Suggestions after a reply', keywords: ['decision','card','next','steps','off','merge'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'reply-suggestions' },
   { id: 'telemetry-layer', section: 'general', label: 'Emoji Telemetry & Simplification', keywords: ['emoji','telemetry','simplification','concise','persona','minimal','full','off'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'telemetry-layer' },
+  { id: 'agents-open-pull-requests', section: 'git', label: 'Let Full-access agents open pull requests', keywords: ['git','pr','pull','request','merge','branch','push','agents','full'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'agents-open-pull-requests' },
   { id: 'run-buttons', section: 'general', label: 'Run buttons on code blocks', keywords: ['run','code','blocks','shell'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'run-buttons' },
   { id: 'reply-names', section: 'general', label: 'Name on replies', keywords: ['reply','name','model','agent','subtitle','heading','conversation'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'reply-names' },
   // General no longer holds storage, remembered models, import or version: those

@@ -129,6 +129,7 @@ pub struct TurnBatch {
     generated_ui: GeneratedUiCapability,
     reply_decisions: bool,
     telemetry_layer: crate::telemetry_layer::TelemetryLayerMode,
+    agents_open_pull_requests: bool,
     runner_context: Option<(String, bool)>,
     /// A sole human request may get one private follow-up if the reply
     /// explicitly leaves work unfinished. Kept separate from runner context.
@@ -178,6 +179,11 @@ impl TurnBatch {
     /// The Emoji Telemetry & Simplification layer for this chain. Off adds nothing.
     pub fn with_telemetry_layer(mut self, mode: crate::telemetry_layer::TelemetryLayerMode) -> Self {
         self.telemetry_layer = mode;
+        self
+    }
+    /// Whether Full-access agents are told to open pull requests themselves.
+    pub fn with_agents_open_pull_requests(mut self, enabled: bool) -> Self {
+        self.agents_open_pull_requests = enabled;
         self
     }
     /// Private host-supplied continuation context, bound to this batch only.
@@ -900,6 +906,7 @@ impl ConcurrentRoom {
             generated_ui: GeneratedUiCapability::Unsupported,
             reply_decisions: false,
             telemetry_layer: crate::telemetry_layer::TelemetryLayerMode::Off,
+            agents_open_pull_requests: false,
             runner_context: None,
             direct_request: None,
             access_override: None,
@@ -1400,7 +1407,7 @@ impl ConcurrentRoom {
         } else if let Some(grant) = existing_active_copy {
             request.cwd = Some(grant.path.clone());
             let line = match &grant.task_branch {
-                Some(branch) => task_turn_line(&grant.path, branch),
+                Some(branch) => task_turn_line(&grant.path, branch, batch.agents_open_pull_requests),
                 None => copy_turn_line(&grant.path, task_start),
             };
             request.system.push_str("\n\n");
@@ -1516,6 +1523,8 @@ impl ConcurrentRoom {
             return (Vec::new(), Vec::new());
         }
         let is_voice = ticket.origin.as_ref().is_some_and(|(_, _, is_voice)| *is_voice);
+        // Apply the machine's Git pull-request setting to Full-access instructions.
+        crate::view::apply_agents_open_pull_requests(&mut request.system, batch.agents_open_pull_requests);
         // A native Deck layer: after the persona, once per turn, and never
         // spoken aloud. Off leaves the instructions exactly as before.
         if !is_voice {
@@ -1695,9 +1704,11 @@ pub fn shared_folder_line(bot: &str, reason: &str) -> String {
     format!("{bot} is working in the thread's folder this turn, not its own copy: Deck couldn't make one ({reason}).")
 }
 
-pub fn task_turn_line(path: &Path, branch: &str) -> String {
+/// `open_pr`: the Git setting lets agents open pull requests themselves.
+pub fn task_turn_line(path: &Path, branch: &str, open_pr: bool) -> String {
+    let publish = if open_pr { "Commit, push and open the pull request from here." } else { "Commit from here; the person opens the pull request, as described above." };
     format!(
-        "You are working on task branch {branch} in {}. Commit, push and open the pull request from here. Deck does not fold this folder into the main folder; it removes it after the pull request merges.",
+        "You are working on task branch {branch} in {}. {publish} Deck does not fold this folder into the main folder; it removes it after the pull request merges.",
         path.display()
     )
 }

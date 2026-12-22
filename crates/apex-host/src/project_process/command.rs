@@ -214,7 +214,7 @@ fn spawn_jailed(config:SpawnConfig,registry:&OwnedProcessRegistry)->io::Result<P
 
 /// Run Deck's own `command`, which takes nothing from a project, as an ordinary
 /// host process. Project work goes through `ProjectCommand`.
-pub(super) async fn host_output(command:Command,timeout:Duration)->io::Result<Output>{
+pub(crate) async fn host_output(command:Command,timeout:Duration)->io::Result<Output>{
     let mut command=tokio::process::Command::from(command);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let child=ProjectChild{child:OwnedProcessRegistry::default().spawn(&mut command)?,proxy:None,home:None};
