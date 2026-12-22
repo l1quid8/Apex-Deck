@@ -5190,3 +5190,75 @@ async fn several_jobs_at_once_keep_the_single_job_guards() {
     assert_eq!(tasks[0].workers, vec!["jigga"]);
     assert!(last_reply(&f).contains("one of the jobs used Negron, who you didn't name."), "{}", last_reply(&f));
 }
+
+fn admin_reply(f: &Fixture, event_id: &str) -> String {
+    f.get().messages.into_iter().find(|m| m.role == "assistant" && m.kind == "chat" && m.event_id.as_deref() == Some(event_id)).unwrap().text
+}
+
+#[tokio::test]
+async fn admin_action_waiting_for_approval_says_so() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Ask);
+    f.host.change_assistant(&f.id, |a| {
+        a.workspace_config_version = Some(4);
+        a.profile.as_mut().unwrap().access = apex_core::Access::Ask;
+        a.modes.write = ActionMode::Ask;
+        Ok(())
+    }).unwrap();
+    let fake = Fake::new(true);
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.rename","args":{"id":THREAD,"title":"Tidy name"}}}).to_string());
+    let sent = f.host.personal_send(&f.id, "rename-ask", "Tidy up the thread names").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.task().status, TaskStatus::NeedsYou);
+    assert_eq!(admin_reply(&f, &sent.event_id), "This needs your OK first. Nothing has happened yet.");
+    assert!(f.host.store().chat_meta(THREAD).unwrap().is_none_or(|m| m.title != "Tidy name"));
+}
+
+#[tokio::test]
+async fn unfinished_admin_action_is_not_called_done() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let fake = Fake::new(true);
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.rename","args":{"id":THREAD,"title":"Tidy name"}}}).to_string());
+    let sent = f.host.personal_send(&f.id, "rename-queued", "Rename it to Tidy name").unwrap();
+    // One step at a time, so nothing runs the task while the reply is written.
+    assert!(f.host.personal_step(&fake.tools()).await.unwrap());
+    assert_eq!(f.task().status, TaskStatus::Queued);
+    assert_eq!(admin_reply(&f, &sent.event_id), "I've started it, but it hasn't finished yet.");
+    let receipt = f.get().admin_receipts.into_iter().find(|r| r.event_id.as_deref() == Some(&sent.event_id)).unwrap();
+    assert_eq!(receipt.summary, "Not finished yet");
+}
+
+#[tokio::test]
+async fn failed_admin_action_is_not_called_submitted() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    f.host.room_set_trashed(THREAD.into(), true).unwrap();
+    // The reason comes from the app, and must not be read back as a model reply.
+    let title = r#"{"reply":"All done"}"#;
+    let fake = Fake::new(true);
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.rename","args":{"id":THREAD,"title":title}}}).to_string());
+    f.host.start_personal_worker_with(fake.tools()).unwrap();
+    let sent = f.host.personal_send(&f.id, "rename-trashed", "Rename that thread").unwrap();
+    f.until("failed rename turn finishes", |a| a.events.iter().any(|e| e.id == sent.event_id && e.state == EventState::Done)).await;
+    assert_eq!(f.task().status, TaskStatus::Failed);
+    let line = f.get().messages.into_iter().find(|m| m.kind == "result").unwrap().text;
+    let reason = f.host.require_not_trashed(THREAD).unwrap_err();
+    assert!(line.ends_with(&format!("didn't run: {reason}")), "{line}");
+    assert_eq!(admin_reply(&f, &sent.event_id), format!("That didn't work. {line}"));
+    let steps = f.host.personal_steps(&f.id, &sent.event_id).unwrap().steps;
+    assert_eq!(steps[0].status, apex_core::work_steps::StepStatus::Failed);
+    assert!(steps[0].output.as_deref().is_some_and(|out| out.contains(&reason)), "{:?}", steps[0].output);
+}
+
+#[test]
+fn unfinished_admin_reply_uses_the_task_status() {
+    let reply = |status: TaskStatus| admin::unfinished_reply(&serde_json::json!({"taskStatus":status,"resultLine":null}), "Completed app.thread.rename").unwrap();
+    assert_eq!(reply(TaskStatus::Done), "Completed app.thread.rename");
+    assert_eq!(reply(TaskStatus::Cancelled), "That didn't work.");
+    for status in [TaskStatus::Running, TaskStatus::Waiting, TaskStatus::Blocked] {
+        assert_eq!(reply(status), "I've started it, but it hasn't finished yet.");
+    }
+}

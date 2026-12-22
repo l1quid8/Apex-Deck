@@ -43,6 +43,20 @@ fn step_output_value(value: &Value) -> Option<String> {
     }
 }
 
+/// What to say about a task that had not completed when the reply was written.
+pub(super) fn unfinished_reply(value: &Value, summary: &str) -> Result<String, String> {
+    let status = serde_json::from_value(value["taskStatus"].clone()).map_err(|e| e.to_string())?;
+    Ok(match status {
+        TaskStatus::NeedsYou => "This needs your OK first. Nothing has happened yet.".into(),
+        TaskStatus::Failed | TaskStatus::Cancelled => match value["resultLine"].as_str() {
+            Some(line) => format!("That didn't work. {line}"),
+            None => "That didn't work.".into(),
+        },
+        TaskStatus::Done => summary.into(),
+        _ => "I've started it, but it hasn't finished yet.".into(),
+    })
+}
+
 fn report_admin_step(
     listener: Option<&apex_core::AdminTurn>,
     step: usize,
@@ -295,7 +309,7 @@ impl Host {
                 summary: if waiting {
                     "Waiting for approval"
                 } else {
-                    "Submitted to the Host"
+                    "Not finished yet"
                 }
                 .into(),
                 ok: false,
@@ -449,11 +463,27 @@ impl Host {
         let summary = saved_receipt
             .map(|saved| saved.summary.clone())
             .unwrap_or_else(|| receipt.summary.clone());
-        let failed = current
+        // Read now, not when it was proposed: it may have finished or failed since.
+        let status = current
             .tasks
             .iter()
             .find(|t| t.id == task_id)
-            .is_some_and(|t| matches!(t.status, TaskStatus::Failed | TaskStatus::Cancelled));
+            .ok_or("Task was removed")?
+            .status;
+        let failed = matches!(status, TaskStatus::Failed | TaskStatus::Cancelled);
+        // The line the task already shows the person. The "Running ..." notice
+        // belongs to this conversation event; how the task ended does not.
+        let result_line = current
+            .messages
+            .iter()
+            .rev()
+            .find(|m| {
+                m.task_id.as_deref() == Some(task_id.as_str())
+                    && m.event_id.as_deref() != Some(event_id)
+                    && matches!(m.kind.as_str(), "result" | "update")
+            })
+            .filter(|_| failed)
+            .map(|m| m.text.clone());
         if let Some(updated) = saved_receipt
             .filter(|saved| saved.summary != receipt.summary || saved.ok != receipt.ok)
             .map(crate::personal_admin::AdminReceipt::for_client)
@@ -467,7 +497,7 @@ impl Host {
             });
         }
         Ok((
-            json!({"state":"submitted","taskId":task_id}),
+            json!({"state":"submitted","taskId":task_id,"taskStatus":status,"resultLine":result_line}),
             summary,
             if failed {
                 StepStatus::Failed
@@ -611,19 +641,15 @@ impl Host {
                         continue;
                     }
                     Ok((value, summary, status)) => {
-                        let reply_text = if let Some(task) = value["taskId"].as_str() {
-                            format!("Submitted {task} to the Host. Its activity will appear here.")
+                        let reply_text = if value["state"] == "submitted" {
+                            unfinished_reply(&value, &summary)?
                         } else {
                             value["message"]
                                 .as_str()
                                 .unwrap_or("Waiting for your decision.")
                                 .into()
                         };
-                        let out = if status == StepStatus::Failed {
-                            step_output(&summary)
-                        } else {
-                            step_output(&reply_text)
-                        };
+                        let out = step_output(&reply_text);
                         report_admin_step(
                             request.admin.as_ref(),
                             step,
@@ -633,7 +659,8 @@ impl Host {
                             status,
                             elapsed_ms,
                         );
-                        return action_reply!(ReasonOut::text(reply_text));
+                        // Wrapped so a command's output is never read as a model reply.
+                        return action_reply!(ReasonOut::text(json!({"reply":reply_text}).to_string()));
                     }
                     Err(error) if error == crate::personal_admin::ASSIGN_PROJECT => {
                         self.admin_assignment_offer(owner, event_id, &call.tool)?;
