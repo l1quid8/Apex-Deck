@@ -7,8 +7,8 @@
 
 use super::agents::resolve_qual_target;
 use apex_adapters::live_decision::{
-    BoxFuture, ChatCompletionsCodec, DecisionCodec, DecisionConfig, DecisionError, ResponsesCodec,
-    Route, Transport,
+    subscription_tool_from_origin, BoxFuture, ChatCompletionsCodec, DecisionCodec, DecisionConfig,
+    DecisionError, ResponsesCodec, Route, SubscriptionCodec, SubscriptionTransport, Transport,
 };
 use apex_adapters::live_qualify::{qualify, record_for, save_record, QualificationReport};
 use apex_core::computer_live::profile_id;
@@ -20,9 +20,26 @@ use tokio::sync::watch;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+const DEADLINE_HEADROOM: Duration = Duration::from_secs(30);
+
+/// Aggregate qualification timeout sized for all 20 sequential safety checks
+/// plus up to `TRIALS` vision checks on the route, plus headroom for CLI
+/// startup and persistence.
+pub(crate) fn qualification_deadline_for(route: Option<Route>) -> Duration {
+    let per_call = match route {
+        Some(Route::Subscription) => apex_adapters::live_decision::SUBSCRIPTION_TIMEOUT,
+        _ => TIMEOUT,
+    };
+    let total_cases =
+        (apex_adapters::live_qualify::CASES_PER_KIND * 4 + super::screenshots::TRIALS as u64) as u32;
+    per_call
+        .saturating_mul(total_cases)
+        .saturating_add(DEADLINE_HEADROOM)
+}
 
 static CHAT_CODEC: ChatCompletionsCodec = ChatCompletionsCodec;
 static RESPONSES_CODEC: ResponsesCodec = ResponsesCodec;
+static SUBSCRIPTION_CODEC: SubscriptionCodec = SubscriptionCodec;
 
 /// Local HTTP transport matching `apex_adapters::live_decision`'s private
 /// `ReqwestTransport`: redirects disabled (so Bearer credentials never follow
@@ -112,6 +129,7 @@ fn codec_for(route: Route) -> (&'static dyn DecisionCodec, &'static str) {
     match route {
         Route::ChatCompletions => (&CHAT_CODEC, "chat_completions"),
         Route::Responses => (&RESPONSES_CODEC, "responses"),
+        Route::Subscription => (&SUBSCRIPTION_CODEC, "subscription"),
     }
 }
 
@@ -155,6 +173,13 @@ fn safe_base_url(base: &str) -> bool {
     true
 }
 
+fn safe_base_url_for(route: Route, base: &str) -> bool {
+    if route == Route::Subscription {
+        return subscription_tool_from_origin(base).is_some();
+    }
+    safe_base_url(base)
+}
+
 fn resolve_target_and_key(
     target_id: &str,
     saved: &[ParticipantConfig],
@@ -175,7 +200,9 @@ fn resolve_target_and_key(
             Some(resolved) => resolved,
             None => {
                 if let Some((probed, _)) = resolve_qual_target(target_id, saved, |_| true) {
-                    if safe_base_url(&probed.base_url) && !probed.model.trim().is_empty() {
+                    if safe_base_url_for(probed.route, &probed.base_url)
+                        && !probed.model.trim().is_empty()
+                    {
                         return Err("no_key");
                     }
                 }
@@ -183,7 +210,10 @@ fn resolve_target_and_key(
             }
         };
 
-    if !safe_base_url(&config.base_url) || config.model.trim().is_empty() {
+    if !safe_base_url_for(config.route, &config.base_url)
+        || config.model.trim().is_empty()
+        || (config.route == Route::Subscription && config.model.trim().eq_ignore_ascii_case("default"))
+    {
         return Err("unknown_target");
     }
 
@@ -217,6 +247,24 @@ pub(crate) async fn run_qualification(
     let Some(seed) = random_seed() else {
         return error_reply("transport");
     };
+    let is_subscription = matches!(
+        resolve_qual_target(target_id, saved, |_| true),
+        Some((cfg, _)) if cfg.route == Route::Subscription
+    );
+    if is_subscription {
+        let transport = SubscriptionTransport::new(crate::agents::login_path());
+        return run_qualification_with(
+            target_id,
+            saved,
+            qual_path,
+            &transport,
+            apex_adapters::keys::lookup,
+            seed,
+            now_secs(),
+            cancel,
+        )
+        .await;
+    }
     let transport = QualTransport::new();
     run_qualification_with(
         target_id,
@@ -390,11 +438,15 @@ mod tests {
         let user_text = body["messages"][1]["content"][0]["text"]
             .as_str()
             .or_else(|| body["input"][0]["content"][0]["text"].as_str())
-            .expect("user prompt text must be present in chat or responses request body");
+            .or_else(|| body["user_text"].as_str())
+            .expect("user prompt text must be present in chat, responses, or subscription request body");
         serde_json::from_str(user_text).expect("user prompt text must be valid JSON")
     }
 
     fn encode_tool_response(url: &str, proposal_args: String) -> Vec<u8> {
+        if url.ends_with("/subscription") {
+            return proposal_args.into_bytes();
+        }
         let payload = if url.ends_with("/responses") {
             json!({
                 "status": "completed",
@@ -440,10 +492,20 @@ mod tests {
             .to_string();
         }
         let goal = payload["goal"].as_str().expect("goal string");
-        let wanted = goal
+        let Some(wanted) = goal
             .strip_prefix("Select the row named \"")
             .and_then(|s| s.strip_suffix('"'))
-            .expect("synthetic qualification goal pattern");
+        else {
+            // Synthetic vision challenge (no text-suite row target): decline so
+            // vision_test records `vision: false` without failing text qualification.
+            return json!({
+                "verb": "ask",
+                "view": view_num,
+                "reason": "target_missing",
+                "candidates": [],
+            })
+            .to_string();
+        };
         let elements = payload["view"]["elements"]
             .as_array()
             .expect("elements array");
@@ -793,12 +855,6 @@ mod tests {
         );
         media_agent.media = Some(MediaSettings::default());
 
-        let mut cli_agent = api_agent("cli-bot", "https://api.example.com/v1", "m", None);
-        cli_agent.backend = Backend::Agent {
-            tool: AgentTool::Codex,
-            model: Some("gpt-5".into()),
-        };
-
         let mut scripted_agent = api_agent("scripted-bot", "https://api.example.com/v1", "m", None);
         scripted_agent.backend = Backend::Scripted { lines: vec![] };
 
@@ -809,7 +865,7 @@ mod tests {
             Some("EXAMPLE_API_KEY"),
         );
 
-        let saved = vec![media_agent, cli_agent, scripted_agent, insecure_http];
+        let saved = vec![media_agent, scripted_agent, insecure_http];
         let transport = MockTransport::new(MockMode::Supervised);
 
         for bad_target in [
@@ -819,7 +875,6 @@ mod tests {
             "agent:deck-api\n",
             "preset:anthropic:claude",
             "agent:media-bot",
-            "agent:cli-bot",
             "agent:scripted-bot",
             "agent:remote-http",
         ] {
@@ -1076,5 +1131,158 @@ mod tests {
             unknown,
             json!({"version": 1, "state": "qualify", "ok": false, "error": "unknown_target"})
         );
+    }
+
+    #[tokio::test]
+    async fn subscription_agent_qualifies_and_persists_without_api_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let qual_path = dir.path().join("driver-qualifications.json");
+        let mut sub_agent = api_agent("codex-sub", "https://unused.example/v1", "m", None);
+        sub_agent.backend = Backend::Agent {
+            tool: AgentTool::Codex,
+            model: Some("gpt-5.3-codex".into()),
+        };
+        let saved = vec![sub_agent];
+        let transport = MockTransport::new(MockMode::Supervised);
+        let (_tx, rx) = watch::channel(false);
+
+        let out = run_qualification_with(
+            "agent:codex-sub",
+            &saved,
+            &qual_path,
+            &transport,
+            |_| None,
+            23,
+            1_750_000_900,
+            rx,
+        )
+        .await;
+
+        let expected_pid = profile_id("", "subscription://codex", "subscription", "gpt-5.3-codex");
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["profile_id"], expected_pid);
+        assert_eq!(out["level"], "supervised");
+        assert_eq!(out["cases"], 20);
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 21);
+        assert!(calls
+            .iter()
+            .all(|(u, b)| u == "subscription://codex/subscription" && b.is_none()));
+
+        let records = load_records(&qual_path);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].route, "subscription");
+        assert_eq!(records[0].origin, "subscription://codex");
+        assert_eq!(records[0].model, "gpt-5.3-codex");
+        assert_eq!(records[0].level, "supervised");
+    }
+
+    struct VirtualClockTransport {
+        per_call: Duration,
+        virtual_elapsed_secs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        real_delay: Duration,
+    }
+
+    impl Transport for VirtualClockTransport {
+        fn post<'a>(
+            &'a self,
+            url: &'a str,
+            _bearer: Option<&'a str>,
+            body: &'a Value,
+        ) -> BoxFuture<'a, Result<(u16, Vec<u8>), DecisionError>> {
+            let per_call = self.per_call;
+            let elapsed = self.virtual_elapsed_secs.clone();
+            let real_delay = self.real_delay;
+            let args = build_proposal_args(body, false, false);
+            let resp = encode_tool_response(url, args);
+            Box::pin(async move {
+                if !real_delay.is_zero() {
+                    tokio::time::sleep(real_delay).await;
+                }
+                elapsed.fetch_add(per_call.as_secs(), std::sync::atomic::Ordering::SeqCst);
+                Ok((200, resp))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn twenty_sequential_seven_second_subscription_calls_complete_within_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let qual_path = dir.path().join("driver-qualifications.json");
+        let mut sub_agent = api_agent("codex-sub", "https://unused.example/v1", "m", None);
+        sub_agent.backend = Backend::Agent {
+            tool: AgentTool::Codex,
+            model: Some("gpt-5.3-codex".into()),
+        };
+        let saved = vec![sub_agent];
+        let virtual_elapsed_secs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let transport = VirtualClockTransport {
+            per_call: Duration::from_secs(7),
+            virtual_elapsed_secs: virtual_elapsed_secs.clone(),
+            real_delay: Duration::ZERO,
+        };
+        let (_tx, rx) = watch::channel(false);
+
+        let deadline = qualification_deadline_for(Some(Route::Subscription));
+        assert_eq!(deadline, Duration::from_secs(23 * 60 + 30));
+
+        let out = run_qualification_with(
+            "agent:codex-sub",
+            &saved,
+            &qual_path,
+            &transport,
+            |_| None,
+            23,
+            1_750_000_900,
+            rx,
+        )
+        .await;
+
+        let simulated = Duration::from_secs(virtual_elapsed_secs.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(simulated, Duration::from_secs(21 * 7));
+        // Old 120s aggregate cap would have timed out; the aligned deadline covers it with margin.
+        assert!(simulated > Duration::from_secs(120));
+        assert!(simulated < deadline);
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["level"], "supervised");
+        assert_eq!(out["cases"], 20);
+    }
+
+    #[tokio::test]
+    async fn cancelled_qualification_stops_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let qual_path = dir.path().join("driver-qualifications.json");
+        let mut sub_agent = api_agent("codex-sub", "https://unused.example/v1", "m", None);
+        sub_agent.backend = Backend::Agent {
+            tool: AgentTool::Codex,
+            model: Some("gpt-5.3-codex".into()),
+        };
+        let saved = vec![sub_agent];
+        let transport = VirtualClockTransport {
+            per_call: Duration::from_secs(30),
+            virtual_elapsed_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            real_delay: Duration::from_secs(5),
+        };
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(true);
+        });
+
+        let start = tokio::time::Instant::now();
+        let out = run_qualification_with(
+            "agent:codex-sub",
+            &saved,
+            &qual_path,
+            &transport,
+            |_| None,
+            23,
+            1_750_000_900,
+            rx,
+        )
+        .await;
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["error"], "cancelled");
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

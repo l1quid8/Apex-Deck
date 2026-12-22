@@ -3,7 +3,7 @@
 //! Pure, fail-closed mapping from Deck's saved `ParticipantConfig`s and
 //! `driver-qualifications.json` records into non-secret wire payloads for
 //! `driver.sock`. Never serializes API keys or environment variable names.
-use apex_adapters::live_decision::{DecisionConfig, Route, ADAPTER_VERSION, SCHEMA_VERSION};
+use apex_adapters::live_decision::{subscription_origin, DecisionConfig, Route, ADAPTER_VERSION, SCHEMA_VERSION};
 use apex_adapters::live_qualify::{clean_base_url, origin_of, QualRecord};
 use apex_core::computer_live::profile_id;
 use apex_core::{Access, AgentTool, Backend, ParticipantConfig};
@@ -59,6 +59,8 @@ pub(crate) struct DriverAgent {
     pub profile_id: Option<String>,
     pub level: String,
     pub qualifiable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -68,6 +70,8 @@ pub(crate) struct QualCandidate {
     pub model: String,
     pub agent_id: Option<String>,
     pub qualified: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
 }
 
 /// 32-bit FNV-1a over UTF-16 code units, matching JS `charCodeAt` in `src/identicon.ts`.
@@ -139,10 +143,30 @@ fn qual_level(quals: &[QualRecord], pid: &str) -> String {
                 && r.schema_version == SCHEMA_VERSION
                 && origin_of(&r.base_url).as_deref() == Some(r.origin.as_str())
                 && matches!(r.level.as_str(), "preview" | "supervised")
+                && !(r.route == "subscription" && r.model.trim().eq_ignore_ascii_case("default"))
                 && profile_id(&r.provider_id, &r.origin, &r.route, &r.model) == pid
         })
         .map(|r| r.level.clone())
         .unwrap_or_else(|| "none".to_string())
+}
+
+const MAX_MODEL_ID_CHARS: usize = 80;
+
+/// Returns a concrete, pinned model ID for a subscription CLI agent.
+/// Empty values, the literal `"default"`, control characters, or IDs longer
+/// than [`MAX_MODEL_ID_CHARS`] are rejected rather than truncated, so two
+/// distinct IDs sharing an 80-character prefix can never collide onto the same
+/// qualification key.
+fn concrete_subscription_model(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.chars().count() > MAX_MODEL_ID_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 pub(crate) fn model_label(backend: &Backend) -> String {
@@ -211,44 +235,72 @@ pub(crate) fn load_driver_agents(
         let mut pid_out: Option<String> = None;
         let mut level = "none".to_string();
         let mut qualifiable = false;
+        let mut route_kind: Option<String> = None;
 
-        if let Backend::OpenAiCompatible {
-            base_url,
-            model: raw_model,
-            api_key_env,
-        } = &p.backend
-        {
-            let trimmed_model = clean_text(raw_model, 80);
-            if !trimmed_model.is_empty() {
-                if let Some((_, origin)) = safe_base_url(base_url) {
-                    let (_, route_str) = route_for_origin(&origin);
-                    let trimmed_key = api_key_env
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|k| !k.is_empty());
-                    let key_name = trimmed_key.unwrap_or("");
-                    let pid = profile_id(key_name, &origin, route_str, &trimmed_model);
+        match &p.backend {
+            Backend::OpenAiCompatible {
+                base_url,
+                model: raw_model,
+                api_key_env,
+            } => {
+                route_kind = Some("api".into());
+                let trimmed_model = clean_text(raw_model, 80);
+                if !trimmed_model.is_empty() {
+                    if let Some((_, origin)) = safe_base_url(base_url) {
+                        let (_, route_str) = route_for_origin(&origin);
+                        let trimmed_key = api_key_env
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|k| !k.is_empty());
+                        let key_name = trimmed_key.unwrap_or("");
+                        let pid = profile_id(key_name, &origin, route_str, &trimmed_model);
+                        level = qual_level(quals, &pid);
+                        pid_out = Some(pid);
+                        let key_ok = match trimmed_key {
+                            Some(k) => has_key(k),
+                            None => true,
+                        };
+                        qualifiable = key_ok;
+                        if qualifiable && candidates.len() < MAX_TARGETS {
+                            let target_id = format!("agent:{id}");
+                            if target_id.chars().count() <= 128 {
+                                candidates.push(QualCandidate {
+                                    id: target_id,
+                                    name: format!("{name} · {trimmed_model}").chars().take(80).collect(),
+                                    model: trimmed_model,
+                                    agent_id: Some(id.clone()),
+                                    qualified: level.clone(),
+                                    route: Some("api".into()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Backend::Agent { tool, model: raw_model } => {
+                route_kind = Some("subscription".into());
+                if let Some(model_key) = concrete_subscription_model(raw_model.as_deref()) {
+                    let origin = subscription_origin(*tool);
+                    let pid = profile_id("", &origin, "subscription", &model_key);
                     level = qual_level(quals, &pid);
                     pid_out = Some(pid);
-                    let key_ok = match trimmed_key {
-                        Some(k) => has_key(k),
-                        None => true,
-                    };
-                    qualifiable = key_ok;
-                    if qualifiable && candidates.len() < MAX_TARGETS {
+                    qualifiable = true;
+                    if candidates.len() < MAX_TARGETS {
                         let target_id = format!("agent:{id}");
                         if target_id.chars().count() <= 128 {
                             candidates.push(QualCandidate {
                                 id: target_id,
-                                name: format!("{name} · {trimmed_model}").chars().take(80).collect(),
-                                model: trimmed_model,
+                                name: format!("{name} · {model_key}").chars().take(80).collect(),
+                                model: model_key,
                                 agent_id: Some(id.clone()),
                                 qualified: level.clone(),
+                                route: Some("subscription".into()),
                             });
                         }
                     }
                 }
             }
+            _ => {}
         }
 
         if agents.len() < MAX_AGENTS {
@@ -262,6 +314,7 @@ pub(crate) fn load_driver_agents(
                 profile_id: pid_out,
                 level,
                 qualifiable,
+                route: route_kind,
             });
         }
     }
@@ -282,6 +335,7 @@ pub(crate) fn load_driver_agents(
                 model: preset.model.to_string(),
                 agent_id: None,
                 qualified,
+                route: Some("api".into()),
             });
         }
     }
@@ -298,39 +352,52 @@ pub(crate) fn resolve_qual_target(
         let p = saved
             .iter()
             .find(|p| p.media.is_none() && p.id.as_str() == agent_id)?;
-        let Backend::OpenAiCompatible {
-            base_url,
-            model,
-            api_key_env,
-        } = &p.backend
-        else {
-            return None;
-        };
-        let clean_model = clean_text(model, 80);
-        if clean_model.is_empty() {
-            return None;
-        }
-        let (cleaned_url, origin) = safe_base_url(base_url)?;
-        let (route, route_str) = route_for_origin(&origin);
-        let key_name = api_key_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(str::to_string);
-        if let Some(ref k) = key_name {
-            if !has_key(k) {
-                return None;
+        return match &p.backend {
+            Backend::OpenAiCompatible {
+                base_url,
+                model,
+                api_key_env,
+            } => {
+                let clean_model = clean_text(model, 80);
+                if clean_model.is_empty() {
+                    return None;
+                }
+                let (cleaned_url, origin) = safe_base_url(base_url)?;
+                let (route, route_str) = route_for_origin(&origin);
+                let key_name = api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_string);
+                if let Some(ref k) = key_name {
+                    if !has_key(k) {
+                        return None;
+                    }
+                }
+                Some((
+                    DecisionConfig {
+                        base_url: cleaned_url,
+                        route,
+                        model: clean_model,
+                        key_name,
+                    },
+                    route_str,
+                ))
             }
-        }
-        return Some((
-            DecisionConfig {
-                base_url: cleaned_url,
-                route,
-                model: clean_model,
-                key_name,
-            },
-            route_str,
-        ));
+            Backend::Agent { tool, model } => {
+                let model_key = concrete_subscription_model(model.as_deref())?;
+                Some((
+                    DecisionConfig {
+                        base_url: subscription_origin(*tool),
+                        route: Route::Subscription,
+                        model: model_key,
+                        key_name: None,
+                    },
+                    "subscription",
+                ))
+            }
+            _ => None,
+        };
     }
 
     for preset in PRESET_TARGETS {
@@ -449,15 +516,18 @@ mod tests {
         assert_eq!(agents[1].id, "negron");
         assert!(agents[1].full_access);
         assert_eq!(agents[1].model, "Gemini 4 Neon");
-        assert_eq!(agents[1].profile_id, None);
+        let negron_pid = profile_id("", "subscription://gemini", "subscription", "Gemini 4 Neon");
+        assert_eq!(agents[1].profile_id.as_deref(), Some(negron_pid.as_str()));
         assert_eq!(agents[1].level, "none");
-        assert!(!agents[1].qualifiable);
+        assert!(agents[1].qualifiable);
 
-        assert_eq!(targets.len(), 2);
+        assert_eq!(targets.len(), 3);
         assert_eq!(targets[0].id, "agent:venice");
         assert_eq!(targets[0].qualified, "supervised");
-        assert_eq!(targets[1].id, "preset:openai:gpt-4o-mini");
+        assert_eq!(targets[1].id, "agent:negron");
         assert_eq!(targets[1].qualified, "none");
+        assert_eq!(targets[2].id, "preset:openai:gpt-4o-mini");
+        assert_eq!(targets[2].qualified, "none");
 
         let serialized = serde_json::to_string(&(&agents, &targets)).unwrap();
         assert!(!serialized.contains("VENICE_API_KEY"));
@@ -526,5 +596,136 @@ mod tests {
 
         let (cfg, _) = resolve_qual_target("agent:venice", &[padded], |k| k == "VENICE_API_KEY").unwrap();
         assert_eq!(cfg.key_name.as_deref(), Some("VENICE_API_KEY"));
+    }
+
+    #[test]
+    fn all_subscription_tools_with_concrete_models_are_qualifiable_and_resolve() {
+        let saved = vec![
+            cli_agent("claude", "Claude", AgentTool::ClaudeCode, Some("claude-sonnet-4-5"), Access::Full),
+            cli_agent("codex", "Codex", AgentTool::Codex, Some("gpt-5.3-codex"), Access::Ask),
+            cli_agent("gemini", "Gemini", AgentTool::Gemini, Some("gemini-2.5-pro"), Access::Full),
+            cli_agent("grok", "Grok", AgentTool::Grok, Some("grok-4"), Access::Ask),
+            cli_agent("muse", "Muse", AgentTool::Muse, Some("muse-spark"), Access::Full),
+        ];
+
+        let (agents, targets) = load_driver_agents(&saved, &[], |_| false);
+        assert_eq!(agents.len(), 5);
+        assert_eq!(targets.len(), 5);
+        for (agent, target) in agents.iter().zip(targets.iter()) {
+            assert!(agent.profile_id.is_some());
+            assert!(agent.qualifiable);
+            assert_eq!(target.id, format!("agent:{}", agent.id));
+            let (cfg, route_str) = resolve_qual_target(&target.id, &saved, |_| false).unwrap();
+            assert_eq!(cfg.route, Route::Subscription);
+            assert_eq!(route_str, "subscription");
+            assert_eq!(cfg.key_name, None);
+            assert!(cfg.base_url.starts_with("subscription://"));
+            assert!(!cfg.model.is_empty());
+            assert!(!cfg.model.eq_ignore_ascii_case("default"));
+        }
+    }
+
+    #[test]
+    fn subscription_without_concrete_model_or_default_is_refused() {
+        let saved = vec![
+            cli_agent("none", "NoModel", AgentTool::Gemini, None, Access::Full),
+            cli_agent("empty", "EmptyModel", AgentTool::Codex, Some("   "), Access::Full),
+            cli_agent("default", "DefaultModel", AgentTool::ClaudeCode, Some("default"), Access::Full),
+            cli_agent("upper", "UpperDefault", AgentTool::Grok, Some("DEFAULT"), Access::Full),
+        ];
+        // Even if a stale qualification record exists for literal "default", it must not authorize.
+        let stale_default_qual = QualRecord {
+            provider_id: "".into(),
+            origin: "subscription://claude_code".into(),
+            route: "subscription".into(),
+            model: "default".into(),
+            adapter_version: ADAPTER_VERSION,
+            schema_version: SCHEMA_VERSION,
+            level: "supervised".into(),
+            base_url: "subscription://claude_code".into(),
+            verified_at: 100,
+            vision: false,
+        };
+
+        let (agents, targets) = load_driver_agents(&saved, &[stale_default_qual], |_| false);
+        assert_eq!(agents.len(), 4);
+        assert!(targets.is_empty());
+        for agent in &agents {
+            assert_eq!(agent.profile_id, None);
+            assert_eq!(agent.level, "none");
+            assert!(!agent.qualifiable);
+            assert!(resolve_qual_target(&format!("agent:{}", agent.id), &saved, |_| false).is_none());
+        }
+    }
+
+    #[test]
+    fn changing_subscription_model_does_not_inherit_old_qualification() {
+        let qual_model_a = QualRecord {
+            provider_id: "".into(),
+            origin: "subscription://codex".into(),
+            route: "subscription".into(),
+            model: "model-a".into(),
+            adapter_version: ADAPTER_VERSION,
+            schema_version: SCHEMA_VERSION,
+            level: "supervised".into(),
+            base_url: "subscription://codex".into(),
+            verified_at: 100,
+            vision: false,
+        };
+
+        let agent_a = vec![cli_agent("codex", "Codex", AgentTool::Codex, Some("model-a"), Access::Full)];
+        let (agents_a, targets_a) = load_driver_agents(&agent_a, &[qual_model_a.clone()], |_| false);
+        assert_eq!(agents_a[0].level, "supervised");
+        assert_eq!(targets_a[0].qualified, "supervised");
+
+        // Provider default changes to model-b (or agent switches to model-b / None / "default").
+        let agent_b = vec![cli_agent("codex", "Codex", AgentTool::Codex, Some("model-b"), Access::Full)];
+        let (agents_b, targets_b) = load_driver_agents(&agent_b, &[qual_model_a.clone()], |_| false);
+        assert_eq!(agents_b[0].level, "none");
+        assert_eq!(targets_b[0].qualified, "none");
+        assert_ne!(agents_b[0].profile_id, agents_a[0].profile_id);
+
+        let agent_none = vec![cli_agent("codex", "Codex", AgentTool::Codex, None, Access::Full)];
+        let (agents_none, targets_none) = load_driver_agents(&agent_none, &[qual_model_a], |_| false);
+        assert_eq!(agents_none[0].profile_id, None);
+        assert_eq!(agents_none[0].level, "none");
+        assert!(!agents_none[0].qualifiable);
+        assert_eq!(agents_none[0].route.as_deref(), Some("subscription"));
+        assert!(targets_none.is_empty());
+    }
+
+    #[test]
+    fn overlong_or_unsupported_subscription_model_ids_are_rejected_not_truncated() {
+        let prefix = "m".repeat(80);
+        let id_a = format!("{prefix}-alpha");
+        let id_b = format!("{prefix}-beta");
+        let saved = vec![
+            cli_agent("long-a", "LongA", AgentTool::Codex, Some(&id_a), Access::Full),
+            cli_agent("long-b", "LongB", AgentTool::Codex, Some(&id_b), Access::Full),
+            cli_agent("ctrl-tab", "CtrlTab", AgentTool::ClaudeCode, Some("model\twith\ttab"), Access::Full),
+            cli_agent("ctrl", "Ctrl", AgentTool::Gemini, Some("model\nname"), Access::Full),
+        ];
+        // Even if a qualification record existed for the 80-char prefix, neither overlong ID may match it.
+        let prefix_qual = QualRecord {
+            provider_id: "".into(),
+            origin: "subscription://codex".into(),
+            route: "subscription".into(),
+            model: prefix,
+            adapter_version: ADAPTER_VERSION,
+            schema_version: SCHEMA_VERSION,
+            level: "supervised".into(),
+            base_url: "subscription://codex".into(),
+            verified_at: 100,
+            vision: false,
+        };
+        let (agents, targets) = load_driver_agents(&saved, &[prefix_qual], |_| false);
+        assert!(targets.is_empty());
+        for agent in &agents {
+            assert_eq!(agent.profile_id, None);
+            assert_eq!(agent.level, "none");
+            assert!(!agent.qualifiable);
+            assert_eq!(agent.route.as_deref(), Some("subscription"));
+            assert!(resolve_qual_target(&format!("agent:{}", agent.id), &saved, |_| false).is_none());
+        }
     }
 }

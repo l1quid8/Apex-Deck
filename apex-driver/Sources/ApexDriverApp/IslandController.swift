@@ -94,7 +94,7 @@ final class IslandController {
         }
         guard let agent = agents.first(where: { $0.id == id }) else { return }
         guard let pid = agent.profileID else {
-            model.showNotice("\(agent.name) can’t drive (app-based agent).")
+            model.showNotice("Test \(agent.name) in Test a model… first.", kind: .status)
             refresh()
             return
         }

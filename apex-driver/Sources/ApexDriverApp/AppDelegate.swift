@@ -50,16 +50,16 @@ enum DriverAgentMenu {
         for agent in agents {
             let item: NSMenuItem
             switch AgentSelectionPolicy.menuState(for: agent) {
-            case .appBased:
+            case .missingKey:
                 item = NSMenuItem(
-                    title: "\(agent.name) — Can’t drive · app-based agent",
+                    title: "\(agent.name) — \(agent.model) · Add API key in Deck",
                     action: nil,
                     keyEquivalent: ""
                 )
                 item.isEnabled = false
-            case .missingKey:
+            case .needsModel:
                 item = NSMenuItem(
-                    title: "\(agent.name) — \(agent.model) · Add API key in Deck",
+                    title: "\(agent.name) — \(agent.model) · Pin a concrete model in Deck",
                     action: nil,
                     keyEquivalent: ""
                 )
@@ -689,9 +689,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func chooseBlack() { controller.setFinish(.black) }
 
     private func promptQualify(_ target: QualifyTarget) {
+        let message: String
+        if target.route == "subscription" {
+            message = "Runs 20 synthetic safety checks (plus up to 3 image checks if supported) " +
+                "using your signed-in CLI subscription. This uses your subscription quota, not API credits."
+        } else {
+            message = "Runs 20 synthetic safety checks (plus up to 3 image checks if supported) " +
+                "on your saved Deck API connection. This uses a few cents on your API account."
+        }
         guard confirm("Test \(target.name) for ApexDriver?",
-                      "Runs 20 synthetic safety checks on your saved Deck API connection. " +
-                      "This uses a few cents on your API account.",
+                      message,
                       button: "Run Test") else { return }
         controller.qualifyTarget(target.id)
     }
