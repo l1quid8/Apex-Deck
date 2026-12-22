@@ -21,9 +21,13 @@ test('desktop keeps one particle through every working state', { timeout: 200000
     const snapshot={participants:[bot],options:{policy:'mention',max_bot_hops:0},changes:[],transcript:[{seq:0,speaker:{kind:'human'},text:'Fix it',timestamp:0}]};
     const listeners=new Set();
     const backend={...await getBackend(),roomCreate:async()=>snapshot,roomState:async()=>({cwd:'/repo',snapshot,active:[],approvals:[],questions:[],mounts:[]}),roomSteps:async()=>null,roomClose:async()=>{},onRoomEvent:async handler=>{listeners.add(handler);return()=>listeners.delete(handler);},onPtyData:async()=>()=>{},onPtyExit:async()=>()=>{},call:async()=>{throw Error('No git fixture');}};
-    window.frames=[];
-    const restore=CanvasRenderingContext2D.prototype.restore;
-    CanvasRenderingContext2D.prototype.restore=function(){restore.call(this);if(this.canvas.matches('.working-line .thinking-glyph'))window.frames.push(this.canvas.toDataURL());};
+    // Each painted frame as the dots it drew. Reading the pixels back instead is
+    // slow enough without a GPU to stall the whole run.
+    window.painted=0;window.recent=[];
+    const canvas=CanvasRenderingContext2D.prototype,{save,arc,restore}=canvas;let dots='';
+    canvas.save=function(){dots='';return save.call(this);};
+    canvas.arc=function(x,y,...rest){dots+=x.toFixed(2)+','+y.toFixed(2)+' ';return arc.call(this,x,y,...rest);};
+    canvas.restore=function(){restore.call(this);if(this.canvas.matches('.working-line .thinking-glyph')){window.painted++;window.recent=[window.recent.at(-1),dots];}};
     window.emit=event=>listeners.forEach(handler=>handler('r',event));
     window.line=()=>{
       const line=document.querySelector('.working-line');
@@ -54,12 +58,12 @@ test('desktop keeps one particle through every working state', { timeout: 200000
   fs.writeFileSync(main, `
     const{app,BrowserWindow}=require('electron');const assert=require('node:assert/strict');const fs=require('node:fs');
     app.whenReady().then(async()=>{
-      const win=new BrowserWindow({show:false,width:1000,height:800,webPreferences:{contextIsolation:true,backgroundThrottling:false}});
+      const win=new BrowserWindow({show:false,width:1000,height:800,webPreferences:{contextIsolation:true,offscreen:true,backgroundThrottling:false}});
       const run=(fn,...args)=>win.webContents.executeJavaScript('('+fn.toString()+')('+args.map(a=>JSON.stringify(a)).join(',')+')');
       const wait=async(fn,...args)=>{for(let i=0;i<400;i++){if(await run(fn,...args))return;await new Promise(r=>setTimeout(r,25));}throw Error('Timed out '+fn+' '+await run(()=>document.querySelector('.working-line')?.outerHTML??document.body.innerText));};
       const settle=()=>run(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
       const words=text=>wait(text=>document.querySelector('.working-line .lc-phrase')?.textContent===text,text);
-      const moving=async()=>{const from=await run(()=>window.frames.length);await wait(from=>window.frames.length>from+3,from);};
+      const moving=async()=>{const from=await run(()=>window.painted);await wait(from=>window.painted>from+3,from);};
       const shot=async name=>{if(process.env.APEX_PARTICLE_SHOTS)fs.writeFileSync(process.env.APEX_PARTICLE_SHOTS+'/desktop-'+name+'.png',(await win.webContents.capturePage()).toPNG());};
       try{
         await win.loadURL(${JSON.stringify(`http://localhost:${server.httpServer.address().port}/__particles`)});
@@ -78,6 +82,7 @@ test('desktop keeps one particle through every working state', { timeout: 200000
 
           const check=async(label,edges=['time','stop','height','bubble'])=>{
             await words(label);await settle();
+            console.log(width+'px '+label);
             const now=await run(()=>window.line());
             assert.equal(now.sameGlyph,true,width+'px '+label+': the same canvas stays on screen');
             assert.equal(now.glyphs,1,label);
@@ -97,10 +102,10 @@ test('desktop keeps one particle through every working state', { timeout: 200000
 
           await run(()=>window.emit({type:'approval_requested',id:'bot',request:'q1',action:{kind:'command',title:'Run a command',detail:'ls'}}));
           await words('Waiting for you');await settle();
-          const held=await run(()=>window.frames.length);
+          const held=await run(()=>window.painted);
           await new Promise(resolve=>setTimeout(resolve,250));
-          assert.equal(await run(()=>window.frames.length),held,'the particle holds still while it waits');
-          assert.equal(await run(()=>window.frames.at(-1)===window.frames.at(-2)),true,'it holds the frame it had instead of jumping back to the first');
+          assert.equal(await run(()=>window.painted),held,'the particle holds still while it waits');
+          assert.equal(await run(()=>window.recent[1].length>0&&window.recent[0]===window.recent[1]),true,'it holds the frame it had instead of jumping back to the first');
           // The approval card widens the reply, so only the line's height has to hold.
           await check('Waiting for you',['height']);
 
