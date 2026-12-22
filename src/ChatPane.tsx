@@ -4367,7 +4367,7 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       <div className="transcript" ref={scroller} onScroll={() => { setPicked(null); onTranscriptScroll(); }}
         onMouseUp={() => requestAnimationFrame(pickSelection)} onKeyUp={(e) => e.shiftKey && pickSelection()}
         onMouseDown={(e) => { if (!(e.target as Element).closest(".selection-actions")) setPicked(null); }}>
-        {picked && <SelectionActions x={picked.x} y={picked.y} canExplain={ready && participants.length > 0} onAdd={addPicked} onExplain={explainPicked} onSubThread={onSubThread ? subThreadPicked : undefined} subThreadBlocked={subThreadBlocked} />}
+        {picked && <SelectionActions x={picked.x} y={picked.y} canExplain={ready && participants.length > 0} onAdd={addPicked} onExplain={explainPicked} onSubThread={onSubThread && !chatReadOnly ? subThreadPicked : undefined} subThreadBlocked={subThreadBlocked} />}
         {subThreadPick && onSubThread && visible && createPortal(<MenuList id={`sub-thread:${pane.id}`} label="Add to sub-thread" anchor={{ x: subThreadPick.x, y: subThreadPick.y }} onClose={() => setSubThreadPick(null)} entries={[
           { key: "new", label: START_NEW_SUB_THREAD, onSelect: () => void askSubThread({ anchor: subThreadPick.anchor, quote: subThreadPick.quote }) },
           ...(subThreads ?? []).map((target, index) => ({ key: `into:${target.id}`, label: `↳ ${target.title}`, side: subThreadUsed(target) || undefined, separated: index === 0, onSelect: () => void askSubThread({ quote: subThreadPick.quote, into: target.id }) })),
