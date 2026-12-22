@@ -262,7 +262,7 @@ struct IslandEventModelTests {
     }
 
     @Test func takeoverReasonSurvivesHeldAndCancellingText() {
-        for (reason, hint) in [(TakeoverReason.pointer, "Pointer"), (.keyboard, "Keyboard"),
+        for (reason, hint) in [(TakeoverReason.pointer, "Paused"), (.keyboard, "Paused"),
                                (.escape, "Esc"), (.tapLost, "monitoring"), (.locked, "locked")] {
             var m = live()
             m.confirmRequested(actionID: action, message: .confirm("Press it"))
@@ -282,7 +282,7 @@ struct IslandEventModelTests {
         m.confirmRequested(actionID: action, message: .confirm("Press it"))
         m.tookOver(.pointer)
         #expect(m.phase == .held && m.pendingConfirm == nil && !m.capturesConfirmKeys)
-        #expect(m.shelf?.words == "Pointer input · Type to continue")
+        #expect(m.shelf?.words == "Paused while you work · Type to continue")
         #expect(m.continueDriving() == [.continueDriving])
         #expect(!m.canAdjust)
         // Text can be opened from held and returns there.

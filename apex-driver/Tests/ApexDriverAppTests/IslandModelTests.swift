@@ -50,6 +50,77 @@ struct IslandModelTests {
         #expect(model.compactProgress(in:menu) == nil)
     }
 
+    @Test func takeoverWordsSayPausedAndEscapePromisesNothing() {
+        for reason in [TakeoverReason.pointer, .keyboard] {
+            var model = live()
+            model.tookOver(reason)
+            #expect(model.shelf?.words == "Paused while you work · Type to continue")
+        }
+        var model = live()
+        model.tookOver(.escape)
+        #expect(model.shelf?.words == "Esc pressed · Type to continue")
+    }
+
+    @Test func hostResumesFromHeldWithoutContinue() {
+        for (next, phase) in [(DriverPhase.thinking, IslandPhase.thinking), (.acting, .acting)] {
+            var model = live()
+            model.tookOver(.pointer)
+            model.driverPhase(.held)
+            model.driverPhase(next)
+            #expect(model.phase == phase && model.shelf?.progress != nil)
+        }
+    }
+
+    @Test func unsentWordsSurviveAResumeAndOnlyReturnSendsThem() {
+        for closedFirst in [false, true] {
+            var model = live()
+            model.tookOver(.keyboard)
+            _ = model.openText()
+            model.updateDraft("use the other one")
+            if closedFirst { _ = model.dismissText() }
+            model.driverPhase(.thinking)
+            #expect(model.phase == .thinking && !model.canBecomeKey && model.draft == "use the other one")
+            #expect(model.shelf?.words == IslandModel.unsentHint)
+            model.driverPhase(.acting)
+            #expect(model.shelf?.words == IslandModel.unsentHint && model.canOpenText)
+            #expect(model.submitDraft().isEmpty)
+            _ = model.openText()
+            #expect(model.canBecomeKey && model.draft == "use the other one")
+            #expect(model.submitDraft() == [.text("use the other one")])
+            #expect(model.phase == .acting && model.shelf == nil)
+        }
+    }
+
+    @Test func aQuestionStaysUntilAnsweredOrNewWorkStarts() {
+        let question = ShelfMessage(.steer, "Which report should I open: the draft or the final one?")
+        var model = live()
+        model.driverPhase(.thinking)
+        model.hostShelf(question)
+        #expect(model.canOpenText)
+        model.driverPhase(.ready)
+        #expect(model.shelf == question)
+        _ = model.escape()
+        model.tookOver(.pointer)
+        #expect(model.shelf == question && model.canOpenText)
+        _ = model.openText()
+        _ = model.dismissText()
+        #expect(model.shelf == question)
+        _ = model.openText()
+        model.updateDraft("the final one")
+        #expect(model.submitDraft() == [.text("the final one")])
+        #expect(model.question == nil)
+        model.hostShelf(question)
+        model.driverPhase(.thinking)
+        #expect(model.question == nil && model.shelf?.progress == .thinking)
+    }
+
+    @Test func aFullLengthQuestionIsAccepted() {
+        let words = String(repeating: "word ", count: 27) + "which"
+        var model = live()
+        model.hostShelf(ShelfMessage(.steer, words))
+        #expect(words.count == 140 && model.question?.words == words)
+    }
+
     @Test func idleDrawsNothing() {
         var model = IslandModel()
         #expect(!model.isVisible)

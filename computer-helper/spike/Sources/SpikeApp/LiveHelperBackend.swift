@@ -20,6 +20,13 @@ enum LiveTargetChoice {
     "com.apple.keychainaccess", "com.apple.passwords", "com.apple.usernotificationcenter",
   ]
 
+  /// Makers whose apps hold passwords: never a target, never listed, never in a picture.
+  static let passwordMakers = [
+    "com.1password.", "com.agilebits.", "com.bitwarden.", "com.lastpass.", "com.dashlane.", "org.keepassxc.",
+    "com.callpod.", "com.nordpass.", "com.nordsec.nordpass", "me.proton.pass", "in.sinew.enpass", "com.markmcguill.strongbox",
+    "com.outercorner.secrets", "com.roboform.", "com.siber.roboform", "com.keepersecurity.",
+  ]
+
   /// The Driver's own surfaces (consent window, Island, this helper). They are skipped, not refused:
   /// the person's app sits behind them.
   static func isOwnSurface(_ bundle: String?, pid: Int32, ownPID: Int32) -> Bool {
@@ -39,7 +46,8 @@ enum LiveTargetChoice {
   /// the Driver's own apps, a security surface, or a missing or malformed bundle ID.
   static func allowed(_ bundle: String?) -> Bool {
     guard let bundle, Policy.target(bundle) else { return false }
-    return !isOwnBundle(bundle) && !securityBundles.contains(bundle.lowercased())
+    let id = bundle.lowercased()
+    return !isOwnBundle(bundle) && !securityBundles.contains(id) && !passwordMakers.contains { id.hasPrefix($0) }
   }
 
   /// Smaller than this is a strip, not a window a person works in: full-screen Chromium keeps 40 px
@@ -78,6 +86,10 @@ enum LiveTargetChoice {
     guard let live = bundle(hint.pid), live.lowercased() == hint.bundle.lowercased() else { return .failure(Refusal("target_gone")) }
     guard allowed(live) else { return .failure(Refusal("target_refused")) }
     let windows = rows.filter { $0.pid == hint.pid && visible($0) && roomy($0) }
+    if hint.exact {
+      guard let exact = windows.first(where: { $0.windowID == hint.windowID }), usable(exact) else { return .failure(Refusal("target_gone")) }
+      return .success(exact)
+    }
     if let id = hint.windowID, let exact = windows.first(where: { $0.windowID == id }), usable(exact) { return .success(exact) }
     guard let front = windows.first(where: { $0.windowID != hint.windowID && usable($0) }) else { return .failure(Refusal("target_gone")) }
     return .success(front)
@@ -288,6 +300,23 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
 
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal> { AppDirectory.resolve(name) }
 
+  func desktop(image: Bool) -> [String: Any] {
+    let desktop = LiveDesktop.list(boundPID: target?.app.processIdentifier, boundWindow: target?.windowID)
+    var out = LiveDesktop.json(desktop)
+    out["image"] = NSNull()
+    // Only the listed windows are ever drawn, and a minimized one has nothing to draw.
+    if image, let display = desktop.display,
+      let jpeg = LiveDesktopPicture.jpeg(display: display, windows: desktop.windows.filter { !$0.minimized }.map(\.window)) {
+      out["image"] = ["format": "jpeg", "base64": jpeg.base64EncodedString()]
+    }
+    return out
+  }
+
+  var boundIsFront: Bool {
+    guard let t = target, !t.app.isTerminated else { return false }
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+  }
+
   /// The bound window's first web area (breadth-first, so the page before any frame inside it): its address's
   /// host and the browser's own "finished loading" flag. Bounded like `ElectronAccess.webAreaPresent`.
   func page() throws -> LivePage {
@@ -433,7 +462,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           pid: previous.app.processIdentifier, windowID: previous.windowID, bundle: bundleOf, usable: usable)
       else { throw Refusal("target_gone") }
       chosen = selected
-    } else if let hint, !LiveTargetChoice.isOwnSurface(hint.bundle, pid: hint.pid, ownPID: ownPID) {
+    } else if let hint, hint.exact || !LiveTargetChoice.isOwnSurface(hint.bundle, pid: hint.pid, ownPID: ownPID) {
       switch LiveTargetChoice.chooseHinted(rows: rows, hint: hint, bundle: bundleOf, usable: usable) {
       case .success(let row): chosen = row
       case .failure(let refusal): throw refusal
@@ -475,7 +504,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     _ = started.wait(timeout: .now() + 3)
     captureStarted = ok
     guard current() else { releaseTarget(); throw Refusal("target_gone") }
-    return LiveTargetInfo(app: appName, windowTitle: LiveText.clean(title), bundleID: app.bundleIdentifier, pid: row.pid)
+    return LiveTargetInfo(app: appName, windowTitle: LiveText.clean(title), bundleID: app.bundleIdentifier, pid: row.pid,
+      windowID: row.windowID)
   }
 
   // MARK: observe
@@ -1506,10 +1536,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     guard ax.browser(t.app) else {
       return try revalidate(view:view,ref:ref,exempt:exempt)
     }
+    // The browser's own box has no document to be held to. Everything else a box in any other app is held to applies.
+    if browserOwn(entry.handle,in:t) {
+      try check()
+      try revalidate(view:view,ref:ref,exempt:exempt,uncovered:!ownFocus(entry.handle,in:t))
+      guard browserOwn(entry.handle,in:t) else { throw Refusal("element_changed") }
+      return try check()
+    }
     // A missing document, ambiguous field or mismatch must not downgrade
     // a browser edit to the generic replacement path.
-    guard let web = webView, let binding = web.fields[entry.handle], CFEqual(binding.field,entry.handle),
-      web.view == view, entry.recognized == nil, belongs(binding.responder,to:t.window),
+    // Not a window that changed: trying the same box again can't help.
+    guard entry.recognized == nil, let web = webView, let binding = web.fields[entry.handle] else { throw Refusal("field_not_readable") }
+    guard CFEqual(binding.field,entry.handle), web.view == view, belongs(binding.responder,to:t.window),
       !protectedElement(binding.responder),
       entry.frame == binding.frame, entry.exact?.value != nil else { throw Refusal("stale") }
     func open() throws {
@@ -1528,7 +1566,45 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       })
   }
 
+  /// A text box of the browser itself, such as its address bar, never one in a page: every parent reads, up to exactly
+  /// this window, and none is a web area. A failed read is never that proof.
+  static func outsidePage<E>(_ box: E, window: E, role: (E) -> String?, parent: (E) -> E?, same: (E, E) -> Bool) -> Bool {
+    guard let own = role(box), ActionCheck.textRoles.contains(own) else { return false }
+    var node = box
+    for _ in 0..<64 {
+      guard let up = parent(node) else { return false }
+      if same(up, window) { return true }
+      guard let kind = role(up), !kind.isEmpty, kind != "AXWebArea" else { return false }
+      node = up
+    }
+    return false
+  }
+
+  private func browserOwn(_ box: AXUIElement, in t: WindowTarget) -> Bool {
+    Self.outsidePage(box, window: t.window, role: { string($0, kAXRoleAttribute) },
+      parent: { element($0, kAXParentAttribute) }, same: { CFEqual($0, $1) })
+  }
+
+  /// A box of the browser itself that holds focus. Its own list of suggestions then lies over it, which matters to a
+  /// click and to nothing else: text and keys go by focus, checked again right before each of them.
+  private func ownFocus(_ box: AXUIElement, in t: WindowTarget) -> Bool {
+    ax.browser(t.app) && same(focusedElement(t), box) && browserOwn(box, in: t)
+  }
+
+  func revalidateReturn(view: UInt64, ref: String, exempt: [CGRect]) throws {
+    let entry = try table.resolve(ref: ref, view: view)
+    var uncovered = true
+    if let t = target, case .record(let edit) = lastEdit, edit.windowID == t.windowID, CFEqual(edit.field, entry.handle) {
+      uncovered = !ownFocus(entry.handle, in: t)
+    }
+    try revalidate(view: view, ref: ref, exempt: exempt, uncovered: uncovered)
+  }
+
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws {
+    try revalidate(view:view,ref:ref,exempt:exempt,uncovered:true)
+  }
+
+  private func revalidate(view: UInt64, ref: String, exempt: [CGRect], uncovered: Bool) throws {
     guard let t = target, !t.app.isTerminated, windowNumber(t.window) == t.windowID, let windowFrame = rect(t.window)
     else { throw Refusal("target_gone") }
     guard Self.near(windowFrame, observedWindowFrame) else { throw Refusal("moved") }
@@ -1545,7 +1621,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // candidate: a draft's end or line break changed, or its enabled state stopped reading, and it still passed).
       guard live.readable, Self.exactHolds(entry.exact, live.exact) else { throw Refusal("content_changed") }
       // Hit-test: the point we would click must still land on this element, not on something over it.
-      guard hit(ok.point, is: entry.handle, pid: t.app.processIdentifier) else { throw Refusal("occluded") }
+      guard !uncovered || hit(ok.point, is: entry.handle, pid: t.app.processIdentifier) else { throw Refusal("occluded") }
       if let rec = entry.recognized { try recheck(rec, windowFrame: windowFrame) }
       resolved = (view, ref, ok.point, nil)
     }
@@ -1727,7 +1803,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         pin.matches(try queryTree(t,view:view,home:pin.source.tab != nil,refreshed:true,exempt:pin.exempt).pin)
       else { throw LiveNotDelivered(code:"search_changed") }
     }
-    if case .replace = act, ax.browser(t.app), webField == nil {
+    let ownBox: Bool = {
+      guard case .replace = act, let entry, webField == nil, entry.recognized == nil, ax.browser(t.app) else { return false }
+      return browserOwn(entry.handle,in:t)
+    }()
+    if case .replace = act, ax.browser(t.app), webField == nil, !ownBox {
       throw LiveNotDelivered(code:"target_changed")
     }
     var replacementPin: LiveWebField.Layout?
@@ -2357,6 +2437,11 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
             }
           case .replace(_, let text):
             guard let entry, let approved = entry.exact else { throw LiveNotDelivered(code: "stale") }
+            if ownBox {
+              try self.fillOwn(text, field: entry.handle, approved: approved, window: t, id: id, input: input,
+                stillOpen: stillOpen, goingOut: { try goingOut(delivery) })
+              break
+            }
             try self.replace(text, field: entry.handle, approved: approved, window: t, id: id, input: input,
               guardOpen:guardOpen, webField:webField != nil, verifyField:{ try verifyField(false) },
               goingOut:{ try goingOut(delivery) })
@@ -3379,6 +3464,67 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         try input.postForegroundText(units)
         #endif
       })
+  }
+
+  /// What a box of the browser itself shows after our words were put in it.
+  enum Filled: Equatable {
+    case exact
+    /// Our words, then a selected rest the browser added.
+    case completed
+    case other
+    static func read(_ state: ApexDriver.State, _ text: String) -> Filled {
+      let units = Array(text.utf16), now = Array(state.value.utf16), typed = NSRange(location: units.count, length: 0)
+      if now == units { return state.selection == typed ? .exact : .other }
+      let rest = NSRange(location: units.count, length: now.count - units.count)
+      return now.count > units.count && now.starts(with: units) && state.selection == rest ? .completed : .other
+    }
+  }
+
+  /// Fills a box of the browser itself with one write. Typed keys can't be checked there: an address bar completes them
+  /// from the person's history, and Return would go to the completed address, not to their words. Whatever it still
+  /// completes is deleted as a person would, with one key, while this box holds focus and only that rest is selected.
+  private func fillOwn(_ text: String, field: AXUIElement, approved: LiveExact, window t: WindowTarget, id: String,
+    input: Input, stillOpen: () throws -> Void, goingOut: () throws -> Void) throws {
+    guard (try? ApexDriver(["snapshot":"live","element":1,"text":text])) != nil else { throw LiveNotDelivered(code: "bad_value") }
+    let root = AXUIElementCreateApplication(t.app.processIdentifier)
+    func inspect() throws -> ApexDriver.State {
+      guard same(element(root, kAXFocusedWindowAttribute), t.window), same(element(root, kAXFocusedUIElementAttribute), field),
+        fieldHolds(field, approved, value: false), browserOwn(field, in: t),
+        let value = string(field, kAXValueAttribute), let caret = selectedRange(field)
+      else { throw Refusal("field_focus_changed") }
+      return ApexDriver.State(value: value, selection: NSRange(location: caret.location, length: caret.length))
+    }
+    /// The same reading twice, a moment apart: a completion can follow the write.
+    func settled() throws -> Filled {
+      let deadline = ProcessInfo.processInfo.systemUptime + 0.6
+      var last: ApexDriver.State?
+      while true {
+        try stillOpen()
+        let now = try inspect()
+        let kind = Filled.read(now, text)
+        if kind != .other, let last, last.value.utf16.elementsEqual(now.value.utf16), last.selection == now.selection { return kind }
+        guard ProcessInfo.processInfo.systemUptime < deadline else { return .other }
+        last = now
+        Thread.sleep(forTimeInterval: 0.08)
+      }
+    }
+    do {
+      let before = try inspect()
+      guard let original = approved.value, before.value.utf16.elementsEqual(original),
+        before.selection == NSRange(location: 0, length: original.count) else { throw Refusal("field_changed") }
+    } catch let e as Refusal { throw LiveNotDelivered(code: Self.shortCode(e)) }
+    try goingOut()
+    guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString) == .success
+    else { throw Refusal("write_failed") }
+    var shown = try settled()
+    if shown == .completed {
+      try pressKey("forwarddelete", window: t, id: id, input: input, mode: .foreground, finalCheck: stillOpen, goingOut: {
+        guard Filled.read(try inspect(), text) == .completed else { throw Refusal("field_changed") }
+        try goingOut()
+      })
+      shown = try settled()
+    }
+    guard shown == .exact else { throw Refusal("field_changed") }
   }
 
   static func replaceBatches(_ text: String, original: String?, approved: [UInt16]?,

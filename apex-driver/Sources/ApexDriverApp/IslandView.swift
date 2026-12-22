@@ -149,7 +149,9 @@ struct ShelfRow: View {
             Text(message.words)
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.white.opacity(0.92))
-                .lineLimit(1)
+                // A question names its choices: two lines, a little smaller when it needs them.
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
                 .truncationMode(.tail)
                 .accessibilityLabel(message.spoken)
         }

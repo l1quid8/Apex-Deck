@@ -3,18 +3,22 @@
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
 mod admission;
+mod carry;
+mod desk;
 mod direct;
+mod explain;
 mod native_action;
 mod planned;
 pub(super) use planned::Plan;
 mod playback;
 mod progress;
+mod question;
 mod risk;
 
 use super::activity::{code, Activity};
 use super::driver_rpc::{DriverRpc, NotQueued, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
-use super::session::{random_hex, ActCharge, Cue, Goal, Shared, Submit};
+use super::session::{random_hex, ActCharge, Cue, Goal, Shared, Submit, TargetHint};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
@@ -423,6 +427,8 @@ pub(super) struct Run {
     pub target: watch::Receiver<Option<bool>>,
     /// Re-binds the front-most window (after an app was opened); publishes through `target`.
     pub rebind: Arc<dyn Fn() + Send + Sync>,
+    /// Bind one exact window, never another of the app.
+    pub(super) rebind_to: Arc<dyn Fn(super::session::TargetHint) + Send + Sync>,
     /// Set once for an explicit Back in this generation. An ordinary shortcut
     /// in an editor must never trigger a page read.
     pub back: std::sync::OnceLock<BackRequest>,
@@ -463,6 +469,7 @@ impl Run {
                 return None;
             }
             core.goal = None;
+            core.plan.close();
             // An edit's pending Return ends with the request (declined, expired, refused or finished): the helper
             // stops listening for it, so moving the mouse afterwards is not a takeover (review of e3d9064b).
             // Spent too (review of ca416569): `submit` spends the Return before it observes or asks, so a declined,
@@ -1236,6 +1243,9 @@ fn verb_name(verb: &Verb) -> &'static str {
         Verb::PressKey { .. } => "press_key",
         Verb::TypeWords { .. } => "type_words",
         Verb::OpenApp { .. } => "open_app",
+        Verb::SwitchWindow { .. } => "switch_window",
+        Verb::AskPerson { .. } => "ask_person",
+        Verb::NotFound { .. } => "not_found",
         Verb::Wait { .. } => "wait",
         Verb::Ask { .. } => "ask",
         Verb::Finish { .. } => "finish",
@@ -1260,6 +1270,9 @@ fn verb_facts(verb: &Verb, o: &Observation) -> (&'static str, Option<String>, Op
         Verb::PressKey { .. } => ("press_key", None),
         Verb::TypeWords { target, .. } => ("type_words", target.as_ref()),
         Verb::OpenApp { .. } => ("open_app", None),
+        Verb::SwitchWindow { .. } => ("switch_window", None),
+        Verb::AskPerson { .. } => ("ask_person", None),
+        Verb::NotFound { .. } => ("not_found", None),
         Verb::Wait { .. } => ("wait", None),
         Verb::Ask { .. } => ("ask", None),
         Verb::Finish { .. } => ("finish", None),
@@ -1292,11 +1305,18 @@ fn withheld_sentence(reason: Withheld) -> &'static str {
 /// Runs one goal to its end. Returns when the goal is finished, stopped,
 /// interrupted or failed; shelf/phase events are emitted on the way.
 pub(super) async fn run_goal(mut run: Run, gen: u64, cancel: watch::Receiver<bool>) {
-    let (navigation, launch, planned) = {
+    let (navigation, launch, planned, halted) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return; }
-        (core.navigation.take(), core.launch.take(), core.plan.planned())
+        // `new_goal` leaves nothing at all behind a bare halt: not even the words.
+        let halted = core.goal.is_none() && core.navigation.is_none() && core.launch.is_none()
+            && !core.plan.planned() && core.plan.goal().text.is_empty();
+        (core.navigation.take(), core.launch.take(), core.plan.planned() || core.plan.unfinished(), halted)
     };
+    if halted {
+        run.end(gen, "status", "stop", stop_sentence(StopReason::UserRequested));
+        return;
+    }
     // Continue on a planned task goes on planning; its exact reading is over.
     if planned {
         let _ = planned::drive(&run, gen, cancel).await;
@@ -1370,6 +1390,8 @@ async fn ready(run: &Run, gen: u64, step: usize) -> Option<(DecisionConfig, Leve
     run.alive(gen)?;
     run.deps.activity.log("target_wait", json!({"bound":bound,"step":step}));
     if !bound {
+        // The planner may still find a window for it in the list.
+        if run.hand_over(gen, "no_window") { return None }
         let why = run.core.lock().unwrap().target_failure.clone();
         match why.as_deref() {
             Some("target_refused") => run.end(gen, "warn", "no_target", "I can't work in that app"),
@@ -1379,8 +1401,12 @@ async fn ready(run: &Run, gen: u64, step: usize) -> Option<(DecisionConfig, Leve
         return None;
     }
     ensure_cue_clear(&run.rpc, &run.core).await;
-    run.alive(gen)?;
+    model_ready(run, gen)
+}
 
+/// The rest of `ready`, which needs no window.
+fn model_ready(run: &Run, gen: u64) -> Option<(DecisionConfig, Level, bool, Option<String>)> {
+    run.alive(gen)?;
     let caps = (run.deps.caps)();
     if !caps.decide {
         { run.end(gen, "warn", "decisions_off", "Model decisions are switched off"); return None; }
@@ -1508,6 +1534,7 @@ async fn inspect(run: &Run, gen: u64, view: u64, observation: &Observation, targ
             return None;
         }
         core.goal = None;
+        core.plan.close();
         drop(run.rpc.fence_start(false, gen, core.intent_revision, None));
     }
     // `ready` first, or the app's `ready` would wipe the draggable word on arrival.
@@ -1999,6 +2026,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 observation: observation.clone(),
                 allow_image,
                 planned: None,
+                desktop: None,
+                desktop_image: None,
             }, Asked { step, view, allow_image, frame_before, observed_at, native: draft.is_some(), kept: stale_frames },
                 cancel.clone()).await?;
             let Some(decided) = decided else {
@@ -2164,7 +2193,8 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "ask", ask_sentence(*reason));
             }
             // Never decoded for an exact command (`decode_proposal`).
-            Verb::TypeWords { .. } | Verb::OpenApp { .. } =>
+            Verb::TypeWords { .. } | Verb::OpenApp { .. } | Verb::SwitchWindow { .. }
+                | Verb::AskPerson { .. } | Verb::NotFound { .. } =>
                 return run.end(gen, "steer", "action_unbound", "I couldn't match that action to your request, so I stopped"),
             Verb::Finish { .. } if run.core.lock().unwrap().unproven => {
                 return run.end(gen, "warn", "finish_unconfirmed", "I stopped there, but I couldn't confirm every step went in")
@@ -2692,7 +2722,8 @@ enum Handoff {
 /// One native open: supervised access, budget, ⌘↵ (or Autopilot), the helper's prepared request,
 /// then `driver/navigate`. It neither needs a bound window nor authorizes a keystroke, and never
 /// exposes the request or any window to a model. `None` means the goal already ended.
-async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> Option<Handoff> {
+/// `must_ask`: waits for ⌘↵ even under Autopilot.
+async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str, must_ask: bool) -> Option<Handoff> {
     let initial_caps = (run.deps.caps)();
     let (profile, rev, budget) = {
         let core = run.core.lock().unwrap();
@@ -2721,7 +2752,7 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
         run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare that request");
         return None;
     }
-    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false, false).await?;
+    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false, must_ask).await?;
     if !allowed() || (autopilot && !(run.deps.caps)().autopilot) {
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "access_changed", "Access changed, so I stopped");
@@ -2774,7 +2805,7 @@ async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: R
     }
     let ask = format!("Open {domain} in {}?", nav.browser);
     let fields = json!({"browser":nav.browser, "url":nav.url.as_str()});
-    match handoff(run, gen, fields, &ask, "navigate").await? {
+    match handoff(run, gen, fields, &ask, "navigate", false).await? {
         Handoff::Front => {}
         Handoff::Behind => return run.end(gen, "warn", "navigate_background", &format!("Opened in {}, but it's behind other windows", nav.browser)),
         Handoff::FocusUnknown => return run.end(gen, "warn", "navigate_focus_unknown", &format!("I couldn't verify that {} came forward", nav.browser)),
@@ -2899,7 +2930,7 @@ async fn finish_back(run: &Run, gen: u64, request: &BackRequest, baseline: u32) 
 /// Bring an installed app forward (⌘↵, or Autopilot). Ends the goal and returns `None` unless it came to the front.
 async fn forward_app(run: &Run, gen: u64, bundle: &str, name: &str) -> Option<()> {
     let fields = json!({"app_bundle":bundle});
-    match handoff(run, gen, fields, &format!("Open {name}?"), "launch").await? {
+    match handoff(run, gen, fields, &format!("Open {name}?"), "launch", false).await? {
         Handoff::Front => {}
         Handoff::Behind => return run.end(gen, "warn", "launch_background", &format!("Opened {name}, but it's behind other windows")),
         Handoff::FocusUnknown => return run.end(gen, "warn", "launch_focus_unknown", &format!("I couldn't verify that {name} came forward")),
@@ -2907,6 +2938,26 @@ async fn forward_app(run: &Run, gen: u64, bundle: &str, name: &str) -> Option<()
         Handoff::Unverified => return run.end(gen, "warn", "launch_unverified", &format!("I couldn't verify that {name} opened")),
     }
     Some(())
+}
+
+/// Bring exactly one listed window forward. `Some(false)`: it was refused, is behind, or can't be told, and the
+/// planner looks again. `None`: the goal already ended (access, budget, a declined ⌘↵).
+async fn forward_window(run: &Run, gen: u64, bundle: &str, name: &str, pid: u32, window: u32, ask: bool) -> Option<bool> {
+    let fields = json!({"app_bundle":bundle,"pid":pid,"window":window});
+    let done = handoff(run, gen, fields, &format!("Switch to {name}?"), "launch", ask).await?;
+    Some(matches!(done, Handoff::Front))
+}
+
+/// Bind the hinted window and check the helper bound that app and window. A mismatch never ends the goal.
+async fn bind_window(run: &Run, gen: u64, hint: TargetHint) -> Option<bool> {
+    (run.rebind_to)(hint.clone());
+    let mut target = run.target.clone();
+    let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
+        .await.ok().and_then(|r| r.ok().map(|v| *v == Some(true))).unwrap_or(false);
+    run.alive(gen)?;
+    let core = run.core.lock().unwrap();
+    Some(bound && core.target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&hint.bundle))
+        && hint.window.is_none_or(|w| core.target_window == Some(w)))
 }
 
 /// Bind the window now in front and check it really is the app just opened.
@@ -3380,6 +3431,10 @@ async fn confirm_and_act(
                 core.acting = false;
             }
             match reason {
+                // A repaint never ends a planned task: nothing went, so it looks again.
+                NotQueued::FrameChanged if planned => return Some(Receipt {
+                    action_id, view, status: ReceiptStatus::Stale, effects: 0, detail: "frame_changed".into(), next_view: None,
+                }),
                 NotQueued::FrameChanged => run.end(gen, "steer", "frame_changed_before_act", "The window changed before I could act, so I stopped"),
                 NotQueued::Unavailable => run.end(gen, "warn", "act_not_queued", "I couldn't send the action to the helper"),
             };
@@ -3491,6 +3546,26 @@ fn handoff_goal(tail: &str, bundle: Option<&str>, domain: Option<&str>) -> Optio
 }
 
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
+    {
+        // Words said while a planned task is unfinished belong to it; the exact parser never reads them.
+        let mut core = core.lock().unwrap();
+        if core.plan.unfinished() {
+            core.fold_sent();
+            if question::halts(text) {
+                core.plan = Plan::default();
+                core.goal = None;
+            } else {
+                core.plan.follow_up(text);
+                core.goal = Some(core.plan.goal());
+            }
+            core.submit = Submit::None;
+            core.pending_step = false;
+            core.navigation = None;
+            core.launch = None;
+            core.intent_revision += 1;
+            return (core.planning_generation, watch::channel(false).0);
+        }
+    }
     // An unsupported condition must not first launch an app or change pages.
     let conditional = super::session::FieldState::requested(text)
         || super::session::WebSource::requested(text)

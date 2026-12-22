@@ -843,6 +843,14 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertTrue(backend.delivered.isEmpty); XCTAssertFalse(live.isFenceOpen)
   }
 
+  /// A box that can't be proven isn't a window that changed: "stale" had the same step tried twelve times (2026-12-21).
+  func testABoxThatCantBeReadIsRefusedOnce() {
+    ready(); backend.revalidateError = Refusal("field_not_readable")
+    let r = act(["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"], value: "hello")
+    XCTAssertEqual(r["status"] as? String, "refused"); XCTAssertEqual(r["detail"] as? String, "field_not_readable")
+    XCTAssertEqual(r["effects"] as? Int, 0); XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
   // MARK: screenshot pixels bound to a projected recipient
   func testPixelWithoutHostRefCannotDispatch() {
     ready()

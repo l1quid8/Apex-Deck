@@ -638,7 +638,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if controller.capabilities["supervised"] == true {
             controller.setCapability("supervised", on: false)
         } else if confirm("Allow supervised clicks?",
-                          "ApexDriver may click, scroll and fill one field at a time in the app you are using. " +
+                          "ApexDriver may click, scroll, fill one field at a time, switch apps and restore minimized windows. " +
                           "Each action waits for you to press ⌘↵. Esc declines.", button: "Allow") {
             controller.setCapability("supervised", on: true)
         }
@@ -648,8 +648,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if controller.capabilities["autopilot"] == true {
             controller.setCapability("autopilot", on: false)
         } else if confirm("Turn on Autopilot?",
-                          "ApexDriver will click, scroll and fill fields in the app you are using without waiting for ⌘↵. " +
-                          "When it works out the steps itself, it still asks before anything that looks like sending, deleting or paying. " +
+                          "ApexDriver will click, scroll, fill fields, switch apps and restore minimized windows without waiting for ⌘↵. " +
+                          "When it works out the steps itself, it still waits for ⌘↵ before \(ConsentCopy.alwaysAsks). " +
+                          "It never types passwords, codes or payment details. " +
                           "Moving the mouse, typing, Esc or Stop takes control back at once.", button: "Turn on") {
             controller.setCapability("autopilot", on: true)
         }
@@ -816,7 +817,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func askConsent() {
         guard consent == nil else { return }
         rememberFocus()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 230),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 425),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.collectionBehavior.insert(.moveToActiveSpace)
@@ -834,7 +835,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         window.title = "Start an ApexDriver preview?"
         let body = NSTextField(wrappingLabelWithString: controller.consentText())
         #endif
-        body.frame = NSRect(x: 20, y: 65, width: 360, height: 145)
+        body.frame = NSRect(x: 20, y: 65, width: 360, height: 340)
         let start = NSButton(title: "Start Preview", target: self, action: #selector(consentGiven))
         #if APEX_DRIVER_PRACTICE
         start.title = "Start Practice"

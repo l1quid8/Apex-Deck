@@ -8,22 +8,45 @@ struct ConsentCopyTests {
             let text = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true,
                                         supervised: true, screenshots: on)
             let details = ConsentCopy.summary(voice: .off, modelName: "Flash", decide: true, supervised: true, screenshots: on)
-            #expect(text.contains("sends a screenshot of that window to Flash. It may contain private information.") == on)
-            #expect(details.contains("Window screenshots to Flash") == on)
+            #expect(text.contains("sends Flash pictures of that window and of the other windows on that display. They may contain private information.") == on)
+            #expect(details.contains("Window pictures to Flash") == on)
         }
     }
 
     @Test func autopilotIsNeverDescribedAsPerActionApproval() {
         let on = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: true)
-        #expect(on.contains("without asking") && !on.contains("⌘↵ for each action"))
-        #expect(on.contains("still asks before anything that looks like sending, deleting or paying"))
+        #expect(on.contains("without asking") && !on.contains("before each action"))
+        #expect(on.contains("still waits for ⌘↵ before \(ConsentCopy.alwaysAsks)"))
         #expect(ConsentCopy.summary(voice: .off, modelName: "Flash", decide: true, supervised: true, autopilot: true)
             .contains("Autopilot: acts without asking"))
         let off = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: false)
-        #expect(off.contains("⌘↵ for each action") && !off.contains("without asking"))
+        #expect(off.contains("You press ⌘↵ before each action") && !off.contains("without asking"))
         // Autopilot can't act where clicking isn't allowed at all.
         #expect(ConsentCopy.text(voice: .off, provider: .openai, modelName: nil, decide: false, supervised: false, autopilot: true)
             .contains("only point"))
+    }
+
+    @Test func theWholeDisplayAndWhatIsLeftOutAreSaidPlainly() {
+        let t = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true)
+        #expect(t.contains("names of your open apps and the names and titles of the windows on that display are sent to Flash"))
+        #expect(t.contains("Password managers, security windows and ApexDriver itself are left out"))
+        #expect(t.contains("switch apps and restore minimized windows"))
+        for word in ["sending", "deleting", "paying", "installing", "signing in or out", "granting access", "pasting", "anything unclear"] {
+            #expect(t.contains(word))
+        }
+        #expect(t.contains("never types passwords, codes or payment details"))
+        // Pointing only: no claim that it switches or types anything.
+        let points = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: false)
+        #expect(!points.contains("switch apps") && points.contains("only point"))
+    }
+
+    @Test func pausingAndStoppingAreNotConfused() {
+        for autopilot in [true, false] {
+            let t = ConsentCopy.text(voice: .off, provider: .openai, modelName: "Flash", decide: true, supervised: true, autopilot: autopilot)
+            #expect(t.contains("mouse or keyboard pauses it, and it may carry on"))
+            #expect(t.contains("Escape holds it") && t.contains("Stop ends it"))
+            #expect(!t.contains("Move the mouse or press Stop to end it"))
+        }
     }
 
     @Test func offMeansNoMicNoModelAndOnlyPointing() {
@@ -36,7 +59,7 @@ struct ConsentCopyTests {
         let t = ConsentCopy.text(voice: .cloud, provider: .gemini, modelName: "Qwen", decide: true, supervised: true)
         #expect(t.contains("leaves this Mac for Google Gemini"))
         #expect(t.contains("sent to Qwen"))
-        #expect(t.contains("only after you press ⌘↵"))
+        #expect(t.contains("You press ⌘↵ before each action"))
         #expect(!t.contains("stays off"))
     }
 

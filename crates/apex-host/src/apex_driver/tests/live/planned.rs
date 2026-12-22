@@ -226,13 +226,10 @@ async fn continue_goes_on_planning_and_never_repeats_an_interrupted_consequentia
 }
 
 #[tokio::test]
-async fn a_named_app_opens_in_the_middle_of_a_task_and_no_other() {
+async fn a_named_app_opens_in_the_middle_of_a_task() {
+    // An app nobody named waits for ⌘↵: `planned_safety` has that one.
     let mut r = planned(|n, r| match n {
-        0 => Verb::OpenApp { name: "Terminal".into() },
-        1 => {
-            assert!(r.planned.as_ref().unwrap()[0].contains("doesn't name that app"));
-            Verb::OpenApp { name: "textedit".into() }
-        }
+        0 => Verb::OpenApp { name: "textedit".into() },
         _ => { assert_eq!(r.planned.as_ref().unwrap().last().unwrap(), "Opened TextEdit."); done() }
     }, launch_reply(json!({"app":"TextEdit","bundle_id":"com.apple.TextEdit"}), "com.apple.TextEdit"), true).await;
     goal(&mut r.app, "look at the total here, then I want to be in TextEdit").await;

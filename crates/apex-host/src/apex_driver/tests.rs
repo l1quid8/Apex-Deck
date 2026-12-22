@@ -316,6 +316,8 @@ async fn disabled_never_starts_helper_and_cutoff_drops_stalled_session_before_sa
 // ───────────────────────── session loop: fake app + fake helper ─────────────
 mod live {
     mod planned;
+    mod planned_desktop;
+    mod planned_safety;
     use super::*;
     use crate::apex_driver::decision::{
         BoxFut, Capabilities, Decider, Decision, DecisionConfig, DecisionError, DecisionRequest,
@@ -478,7 +480,7 @@ mod live {
                     self.cancelled.store(true, Ordering::SeqCst);
                     return Err(DecisionError::Cancelled);
                 }
-                (self.script)(n, &request).map(|proposal| Decision { proposal, usage: Default::default() })
+                (self.script)(n, &request).map(|proposal| Decision { proposal, more: Vec::new(), usage: Default::default() })
             })
         }
     }

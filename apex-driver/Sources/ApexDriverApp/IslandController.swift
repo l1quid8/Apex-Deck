@@ -542,6 +542,7 @@ final class IslandController {
     private func beginTyping() {
         speechGeneration &+= 1
         voice.textBegan()
+        if [.held, .thinking, .acting].contains(model.phase) { auxiliary(.typing) }
         apply(model.openText())
     }
     #if DEBUG
@@ -736,7 +737,8 @@ final class IslandController {
         guard let shelf, model.phase == .ready || model.phase == .ended || model.phase == .paused else { return }
         // A draggable word stays until Esc, a new goal, takeover, pause or Stop clears it.
         // Auto-hiding it would also revert a drag in progress (the word's onDisappear cancels).
-        guard shelf.dials.isEmpty else { return }
+        // A question waits for its answer.
+        guard shelf.dials.isEmpty, shelf != model.question else { return }
         retract = Task { [weak self] in
             try? await Task.sleep(for: .seconds(shelf.kind == .warn ? 7 : 3))
             guard !Task.isCancelled, let self, self.model.shelf == shelf else { return }

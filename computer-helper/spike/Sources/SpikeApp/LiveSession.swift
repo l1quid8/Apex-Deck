@@ -8,6 +8,8 @@ import SpikeCore
 struct LiveTargetInfo {
   let app: String; let windowTitle: String
   var bundleID: String? = nil, pid: Int32? = nil
+  /// The CGWindowID actually bound, so the Host can tell it got the window it asked for.
+  var windowID: UInt32? = nil
 }
 
 /// The page in the bound window, for the Host's own check after a browser handoff: its address's host name and
@@ -26,6 +28,8 @@ struct LiveTargetHint: Equatable {
   let bundle: String
   /// The CGWindowID of that app's front window at the moment of the press, when known.
   let windowID: UInt32?
+  /// `windowID` or nothing: never another window of the app.
+  var exact: Bool = false
 }
 
 /// One effect the helper may deliver. Refs are scoped to a view.
@@ -93,6 +97,10 @@ protocol LiveBackend: AnyObject {
   func resolveApp(_ name: String) -> Result<AppDirectory.App, Refusal>
   /// Read-only: the bound window's page (`LivePage`).
   func page() throws -> LivePage
+  /// Read-only: the windows and apps on one display, and optionally its picture. Never touches the binding.
+  func desktop(image: Bool) -> [String: Any]
+  /// Read-only: the bound app is still the frontmost one.
+  var boundIsFront: Bool { get }
   /// §3.2 projection as a JSON object.
   /// `exempt`: the Island's rects (global top-left points); nothing under them is published.
   func observe(view: UInt64, detail: String, crop: [Int]?, exempt: [CGRect]) throws -> [String: Any]
@@ -111,6 +119,8 @@ protocol LiveBackend: AnyObject {
   /// in the same place, and clear of the Island (`exempt`, global top-left points).
   func revalidate(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws
+  /// For a Return into the field the act before it filled.
+  func revalidateReturn(view: UInt64, ref: String, exempt: [CGRect]) throws
   func revalidateQuery(view: UInt64, ref: String, exempt: [CGRect], check: () throws -> Void) throws
   func revalidateResult(view: UInt64, ref: String, position: UInt64, exempt: [CGRect]) throws
   func revalidateSearch(view: UInt64, ref: String, exempt: [CGRect]) throws
@@ -139,6 +149,8 @@ protocol LiveBackend: AnyObject {
 }
 
 extension LiveBackend {
+  func desktop(image: Bool) -> [String: Any] { ["windows": [Any](), "apps": [Any](), "image": NSNull()] }
+  var boundIsFront: Bool { false }
   var playerNeedsReveal: Bool { false }
   func observationTiming(for view: UInt64) -> [String: Any]? { nil }
   func observeTab(_ title: LiveTabTitle, view: UInt64, from: UInt64?, exempt: [CGRect]) -> String? { nil }
@@ -155,6 +167,9 @@ extension LiveBackend {
   func observeResult(view: UInt64, position: UInt64, submittedFrom: UInt64?, from: UInt64?, exempt: [CGRect]) throws -> (String,[String:Any])? { nil }
   func observeNative(view: UInt64, kind: String, from: UInt64?, exempt: [CGRect]) throws -> (String, [String: Any])? { nil }
   func revalidateClick(view: UInt64, ref: String, exempt: [CGRect]) throws {
+    try revalidate(view: view, ref: ref, exempt: exempt)
+  }
+  func revalidateReturn(view: UInt64, ref: String, exempt: [CGRect]) throws {
     try revalidate(view: view, ref: ref, exempt: exempt)
   }
   func revalidateWindow(view: UInt64, exempt: [CGRect]) throws { throw Refusal("stale") }
@@ -240,6 +255,14 @@ final class LiveSession: @unchecked Sendable {
       !CGEventSource.keyState(.combinedSessionState, key: 55) && !CGEventSource.keyState(.combinedSessionState, key: 54)
         && !CGEventSource.keyState(.combinedSessionState, key: 36) && !CGEventSource.keyState(.combinedSessionState, key: 76)
     }
+    /// The person is holding something down: a mouse button, a modifier or any ordinary key. They are not idle,
+    /// however long ago the event was. Caps Lock (57) is a latch, not a hold.
+    var held: @Sendable () -> Bool = {
+      let state = CGEventSourceStateID.combinedSessionState
+      return [CGMouseButton.left, .right, .center].contains { CGEventSource.buttonState(state, button: $0) }
+        || !CGEventSource.flagsState(state).isDisjoint(with: [.maskShift, .maskControl, .maskAlternate, .maskCommand])
+        || (0..<128).contains { $0 != 57 && CGEventSource.keyState(state, key: CGKeyCode($0)) }
+    }
     var uptime: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var sleep: @Sendable (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     /// The helper's own limit on a pending cue (the host's is 30 s): a lost or late host message
@@ -279,6 +302,8 @@ final class LiveSession: @unchecked Sendable {
   private var islandRevision: UInt64 = 0
   private var executing = false
   private var takeoverLatched = false
+  /// Escape was pressed since the last takeover.
+  private var escapedWhileHeld = false
   // The model may still be working with the observed screen while no input
   // fence is open. A refresh for that plan cannot undo a person's takeover.
   private var watchingPlan: UInt64?
@@ -393,6 +418,8 @@ final class LiveSession: @unchecked Sendable {
   private var navigation: NavigationCue?
   private var browserCue = false
   private var stopping = false
+  /// When this session last saw a physical event, for `driver/idle`.
+  private var lastHumanAt: TimeInterval?
 
   init(session: String, backend: LiveBackend, capture: LiveCueCapturing, config: Config = Config(),
     actionQueue: DispatchQueue = DispatchQueue(label: "live-session.actions"),
@@ -420,7 +447,7 @@ final class LiveSession: @unchecked Sendable {
 
   // MARK: Wire
 
-  static let ids = Set(["driver/target", "driver/observe", "driver/fence", "driver/cue", "driver/act", "driver/dial", "driver/navigate", "driver/resolve_app", "driver/page", "driver/stop"])
+  static let ids = Set(["driver/target", "driver/observe", "driver/fence", "driver/cue", "driver/act", "driver/dial", "driver/navigate", "driver/resolve_app", "driver/page", "driver/desktop", "driver/idle", "driver/stop"])
   private static func isHex(_ s: String, _ n: Int) -> Bool {
     s.utf8.count == n && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
   }
@@ -515,6 +542,8 @@ final class LiveSession: @unchecked Sendable {
     case "driver/page": return page()
     case "driver/act": return act(p)
     case "driver/dial": return dial(p)
+    case "driver/desktop": return desktop(p)
+    case "driver/idle": return idle(p)
     default: return .end
     }
   }
@@ -530,6 +559,12 @@ final class LiveSession: @unchecked Sendable {
       guard let value = p["preserve_window"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
         value.boolValue, p["pid"] == nil, p["bundle_id"] == nil, p["window"] == nil else { return .end }
     }
+    var exact = false
+    if let raw = p["exact"] {
+      guard let value = raw as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(), value.boolValue,
+        p["window"] != nil else { return .end }
+      exact = true
+    }
     if p["pid"] != nil || p["bundle_id"] != nil || p["window"] != nil {
       guard let pid = Self.uint(p["pid"]), pid >= 1, pid <= UInt64(Int32.max), let bundle = p["bundle_id"] as? String,
         !bundle.isEmpty, bundle.utf8.count <= 255 else { return .end }
@@ -538,7 +573,7 @@ final class LiveSession: @unchecked Sendable {
         guard let w = Self.uint(raw), w <= UInt64(UInt32.max) else { return .end }
         window = UInt32(w)
       }
-      hint = LiveTargetHint(pid: Int32(pid), bundle: bundle, windowID: window)
+      hint = LiveTargetHint(pid: Int32(pid), bundle: bundle, windowID: window, exact: exact)
     }
     lock.lock()
     let previouslyBound = bound
@@ -563,6 +598,7 @@ final class LiveSession: @unchecked Sendable {
       if preserve { out["preserved"] = true }
       if let id = info.bundleID { out["bundle_id"] = id }
       if let pid = info.pid { out["pid"] = Int(pid) }
+      if let window = info.windowID { out["window"] = Int(window) }
       return .ok(out)
     } catch let e as Refusal { return .fail(e.code) } catch { return .fail("target_unavailable") }
   }
@@ -1204,6 +1240,7 @@ final class LiveSession: @unchecked Sendable {
         guard case .pressKey("return") = act else { return fail("refused","bad_proposal") }
         try backend.revalidateDocumentReturn(view:view,exempt:exempt)
       }
+      else if case .pressKeyIn(let ref, _) = act { try backend.revalidateReturn(view: view, ref: ref, exempt: exempt) }
       else if let ref = act.ref { try backend.revalidate(view: view, ref: ref, exempt: exempt) }
       else if let at = act.at {
         guard let ref = atRef else { return fail("refused","bad_proposal") }
@@ -1211,6 +1248,7 @@ final class LiveSession: @unchecked Sendable {
       }
       else { try backend.revalidateWindow(view: view, exempt: exempt) }
     } catch {
+      if case .replace = act, (error as? Refusal)?.code == "field_not_readable" { return fail("refused", "field_not_readable") }
       if act.ref != nil { return fail("stale", Self.refRevalidationDetail(error)) }
       guard act.at != nil else { return fail("stale", "revalidate_failed") }
       // A pixel act: the pixels changing is stale (the host re-plans); any other refusal ends the goal.
@@ -1419,6 +1457,37 @@ final class LiveSession: @unchecked Sendable {
     return s
   }
 
+  // MARK: driver/desktop, idle
+
+  /// Looking only: bound or not, and the binding, fence, latest view and takeover latch are left as they are.
+  private func desktop(_ p: [String: Any]) -> Reply {
+    guard p.count == 2, let image = p["image"] as? NSNumber, CFGetTypeID(image) == CFBooleanGetTypeID() else { return .end }
+    lock.lock()
+    let refused = stopping || executing || cueAction != nil
+    lock.unlock()
+    guard !refused else { return .fail("not_allowed") }
+    let desktop = backend.desktop(image: image.boolValue)
+    guard let data = try? JSONSerialization.data(withJSONObject: desktop), data.count < Self.maxResponseLine - 512
+    else { return .fail("too_large") }
+    return .ok(desktop)
+  }
+
+  /// How long the person has left the mouse and keyboard alone. Never clears the takeover latch: resuming is the
+  /// Host's decision, through the fence.
+  private func idle(_ p: [String: Any]) -> Reply {
+    guard p.count == 1 else { return .end }
+    lock.lock()
+    let last = lastHumanAt
+    let isBound = bound
+    let escaped = escapedWhileHeld
+    lock.unlock()
+    let ms: Int
+    if config.held() { ms = 0 }
+    else if let last { ms = Int(min(max(config.uptime() - last, 0), 86_400) * 1000) }
+    else { ms = 86_400_000 }
+    return .ok(["idle_ms": ms, "front": isBound && backend.boundIsFront, "escaped": escaped])
+  }
+
   // MARK: driver/navigate
 
   private func navigate(_ p: [String: Any]) -> Reply {
@@ -1447,11 +1516,15 @@ final class LiveSession: @unchecked Sendable {
 
   // MARK: driver/cue
 
-  /// `{browser, url}` for a website, or `{app_bundle}` to bring an installed app forward.
+  /// `{browser, url}` for a website, `{app_bundle}` to bring an installed app forward, or `{app_bundle, window,
+  /// pid}` to raise exactly that window of it.
   static func openRequest(_ fields: [String: Any]) -> BrowserNavigation? {
     if let bundle = fields["app_bundle"] as? String {
       guard fields["browser"] == nil, fields["url"] == nil else { return nil }
-      return BrowserNavigation(launch: bundle)
+      if fields["window"] == nil, fields["pid"] == nil { return BrowserNavigation(launch: bundle) }
+      guard let window = uint(fields["window"]), window >= 1, window <= UInt64(UInt32.max),
+        let pid = uint(fields["pid"]), pid >= 1, pid <= UInt64(Int32.max) else { return nil }
+      return BrowserNavigation(launch: bundle, window: UInt32(window), pid: Int32(pid))
     }
     guard let browser = fields["browser"] as? String, let address = fields["url"] as? String else { return nil }
     return BrowserNavigation(browser: browser, address: address)
@@ -1600,6 +1673,10 @@ final class LiveSession: @unchecked Sendable {
   /// synchronously (flag flip under a short lock); the notification is sent off-thread.
   func human(_ e: LiveHumanEvent) {
     lock.lock()
+    // Before every guard: `driver/idle` counts each physical event, whatever the session is doing.
+    lastHumanAt = config.uptime()
+    // Escape while a task is held closes no fence, but it means "don't go on by yourself": `driver/idle` says so.
+    if takeoverLatched, e.kind == .key, e.keyCode == 53, !e.isKeyUp { escapedWhileHeld = true }
     // An approved action not yet spent is live: real input between ⌘↵ and the act takes over and voids it
     // (primitive review of c83f2a78: a click, key or wheel there let the approved act deliver).
     let active = fenceOpen || executing || cueAction != nil || navigation != nil || approvedAction != nil || watchingPlan != nil
@@ -1620,6 +1697,7 @@ final class LiveSession: @unchecked Sendable {
     }
     retireCueLocked()
     fenceOpen = false; takeoverLatched = true
+    escapedWhileHeld = reason == "escape"
     lock.unlock()
     backend.abortDial()
     notify("driver/takeover", ["reason": reason])

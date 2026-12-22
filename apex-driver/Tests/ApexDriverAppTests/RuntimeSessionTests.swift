@@ -1086,6 +1086,24 @@ struct IslandControllerTests {
         #expect(ui.isLive && ui.paused)
     }
 
+    /// A held task can go on by itself once the Mac is quiet, but never under a correction being written.
+    @Test func openingTheTextFieldOverAHeldTaskTellsTheHost() async throws {
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("off"))
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request(); try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        ui.handle(.takeover(.keyboard))
+        #expect(ui.model.phase == .held)
+        ui.openText()
+        #expect(ui.canBecomeKey)
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "typing")
+        try daemon.answer("ready")
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(ui.isLive && ui.canBecomeKey)
+    }
+
     /// Review finding (Negron #3): a sentence finished while paused must not reach the host (which ends
     /// the session for a paused goal). It is dropped with a hint and the session stays live and paused.
     @Test func speechGoalWhilePausedKeepsTheSession() async throws {
@@ -1114,7 +1132,7 @@ struct IslandControllerTests {
         let on = RuntimeSession.Capabilities(decide: true, supervised: true, voiceLocal: false, voiceCloud: false)
         let (ui, _, _) = try await reserve(defaults: voiceDefaults("local"), settings: on)
         let text = ui.consentText()
-        #expect(text.contains("only after you press ⌘↵"))
+        #expect(text.contains("You press ⌘↵ before each action"))
         // Local voice chosen in the menu, but its switch is off: the sheet must say the mic stays off.
         #expect(text.contains("The microphone stays off."))
         ui.changeSetting(.disable)

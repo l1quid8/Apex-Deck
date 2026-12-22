@@ -54,6 +54,8 @@ pub(super) enum Effect {
     Interrupt,
     Resume,
     Continue,
+    /// The text field opened over a task.
+    Typing,
     Dial { view: u64, target: String, op: String, value: Option<f64> },
     Rects(Vec<[i64; 4]>),
     PanelReadback { id: String, rects: Vec<[i64; 4]> },
@@ -66,6 +68,8 @@ pub(super) struct TargetHint {
     pub pid: u32,
     pub bundle: String,
     pub window: Option<u32>,
+    /// With `window`: bind exactly that window or refuse, never another window of the app.
+    pub exact: bool,
 }
 
 pub(super) struct Cue {
@@ -861,6 +865,11 @@ pub(super) struct Core {
     pub launch: Option<LaunchPlan>,
     /// Bundle ID of the app the helper last bound (only from the newest bind).
     pub target_bundle: Option<String>,
+    /// Window number and process of that same bind.
+    pub target_window: Option<u32>,
+    pub target_pid: Option<u32>,
+    /// Automatic resumes after a takeover since the last confirmed act or the person's last go-ahead.
+    pub resumes: u32,
     pub rects: Vec<[i64; 4]>,
     pub panel: super::panel::Panel,
     pub profile: Option<String>,
@@ -905,6 +914,9 @@ impl Core {
         self.plan.spend();
     }
 
+    /// Something was seen to go in, or the person said to go on: automatic resume starts counting again.
+    pub(super) fn resumes_reset(&mut self) { self.resumes = 0; }
+
     /// Every act this session sent, settled or not.
     pub(super) fn acts_sent(&self) -> u32 { self.effects.saturating_add(self.unresolved_effects) }
 
@@ -936,6 +948,9 @@ impl Core {
     /// scroll short of one blocks every later scroll in the goal.
     pub(super) fn settle_sent(&mut self, scroll: bool, confirmed: bool, delivered: bool) {
         self.sent = None;
+        if confirmed {
+            self.resumes_reset();
+        }
         if !confirmed && delivered {
             self.unproven = true;
         }
@@ -975,6 +990,9 @@ impl Core {
             navigation: None,
             launch: None,
             target_bundle: None,
+            target_window: None,
+            target_pid: None,
+            resumes: 0,
             rects: Vec::new(),
             panel: Default::default(),
             profile: None,
@@ -1120,6 +1138,7 @@ impl Preview {
                         pid: u32::try_from(pid).ok()?,
                         bundle,
                         window: request.app_window.map(|w| u32::try_from(w).ok()).unwrap_or(None),
+                        exact: false,
                     }),
                     _ => None,
                 };
@@ -1127,6 +1146,8 @@ impl Preview {
             }
             (Paused | Ready, "onset") => effect = Some(Effect::Onset),
             (Ready, "continue") => effect = Some(Effect::Continue),
+            // The person opened the text field over a task: it stays held until they send something.
+            (Ready, "typing") => effect = Some(Effect::Typing),
             (Ready, "dial") => {
                 effect = Some(Effect::Dial {
                     view: request.view?,
@@ -1582,6 +1603,16 @@ mod tests {
         assert_eq!(core.interrupt(), Some("a".into()));
         assert!(core.cue.is_none());
         assert_eq!(core.cue_off, Some("a".into()));
+    }
+
+    #[test]
+    fn only_a_confirmed_act_restarts_the_resume_count() {
+        let mut core = Core::new(String::new());
+        core.resumes = 3;
+        core.settle_sent(false, false, true);
+        assert_eq!(core.resumes, 3);
+        core.settle_sent(false, true, true);
+        assert_eq!(core.resumes, 0);
     }
 
     #[test]

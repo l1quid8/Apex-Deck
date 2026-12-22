@@ -13,6 +13,8 @@ use std::fmt;
 /// Maximum proposal document size.
 pub const MAX_PROPOSAL_BYTES: usize = 4096;
 const MAX_DEPTH: usize = 3;
+/// Most steps one planned reply may carry.
+const MAX_STEPS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProposalError {
@@ -117,6 +119,12 @@ pub enum Verb {
     TypeWords { target: Option<String>, words: String, replace: bool },
     /// Planned tasks only: bring forward an app the person named. The host opens it, never the helper's act path.
     OpenApp { name: String },
+    /// Planned tasks only: bring forward one listed window (`w3`). The host resolves the id against the list it showed.
+    SwitchWindow { window: String },
+    /// Planned tasks only: a short question for the person, in the model's words. Untrusted; the host screens it.
+    AskPerson { question: String },
+    /// Planned tasks only: a thing the person named is not there.
+    NotFound { what: String },
     Wait { predicate: WaitPredicate, target: Option<String>, seconds: u8 },
     Ask { reason: AskReason, candidates: Vec<String> },
     Finish { refs: Vec<String> },
@@ -229,6 +237,57 @@ pub fn decode_planned(bytes: &[u8]) -> Result<Proposal, ProposalError> {
 }
 
 fn decode(bytes: &[u8], planned: bool) -> Result<Proposal, ProposalError> {
+    let tree = parse(bytes)?;
+    if tree.depth() > MAX_DEPTH {
+        return Err(ProposalError::BadValue);
+    }
+    let Strict::Obj(fields) = tree else { return Err(ProposalError::BadValue) };
+    build(fields, planned)
+}
+
+/// A planned reply: one proposal, or `{"view":n,"steps":[..]}` with 1 to 3 steps that share the view. Only simple
+/// acts on listed elements may be chained, since nothing else can be checked again between steps.
+pub fn decode_planned_steps(bytes: &[u8]) -> Result<Vec<Proposal>, ProposalError> {
+    use ProposalError as E;
+    let tree = parse(bytes)?;
+    let depth = tree.depth();
+    let Strict::Obj(mut fields) = tree else { return Err(E::BadValue) };
+    if !fields.iter().any(|(k, _)| k == "steps") {
+        if depth > MAX_DEPTH {
+            return Err(E::BadValue);
+        }
+        return Ok(vec![build(fields, true)?]);
+    }
+    // The list adds one level around a step.
+    if depth > MAX_DEPTH + 1 {
+        return Err(E::BadValue);
+    }
+    check_keys(&fields, &["view", "steps"])?;
+    let view = uint(need(&mut fields, "view")?, 1, u64::MAX)?;
+    let note = take(&mut fields, "note").map(screen_note).transpose()?.flatten();
+    let Strict::Arr(items) = need(&mut fields, "steps")? else { return Err(E::BadValue) };
+    if items.is_empty() || items.len() > MAX_STEPS {
+        return Err(E::BadValue);
+    }
+    let chained = items.len() > 1;
+    items.into_iter().map(|item| {
+        let Strict::Obj(mut step) = item else { return Err(E::BadValue) };
+        if step.iter().any(|(k, _)| k == "view") {
+            return Err(E::UnknownKey);
+        }
+        step.push(("view".into(), Strict::Num(Num::Uint(view))));
+        let mut proposal = build(step, true)?;
+        if chained && !matches!(proposal.verb, Verb::Click { .. } | Verb::Scroll { .. } | Verb::ReplaceField { .. }
+            | Verb::TypeText { .. } | Verb::TypeWords { .. } | Verb::PressKey { .. }) {
+            return Err(E::BadValue);
+        }
+        proposal.note = proposal.note.or_else(|| note.clone());
+        Ok(proposal)
+    }).collect()
+}
+
+/// The size, encoding, duplicate-key and single-document checks every reply passes.
+fn parse(bytes: &[u8]) -> Result<Strict, ProposalError> {
     use ProposalError as E;
     if bytes.len() > MAX_PROPOSAL_BYTES {
         return Err(E::TooLarge);
@@ -259,11 +318,7 @@ fn decode(bytes: &[u8], planned: bool) -> Result<Proposal, ProposalError> {
     if !rest.is_empty() {
         return Err(if rest[0] == b'{' { E::MultipleProposals } else { E::MalformedJson });
     }
-    if tree.depth() > MAX_DEPTH {
-        return Err(E::BadValue);
-    }
-    let Strict::Obj(fields) = tree else { return Err(E::BadValue) };
-    build(fields, planned)
+    Ok(tree)
 }
 
 type Fields = Vec<(String, Strict)>;
@@ -301,6 +356,10 @@ fn text(v: Strict) -> Result<String, ProposalError> {
 /// `^e[1-9][0-9]{0,3}$`
 pub fn is_element_ref(s: &str) -> bool {
     id_like(s, b'e', 4)
+}
+/// `^w[1-9][0-9]{0,2}$`
+pub fn is_window_ref(s: &str) -> bool {
+    id_like(s, b'w', 3)
 }
 /// `^v[1-9][0-9]{0,2}$`
 pub fn is_value_handle(s: &str) -> bool {
@@ -406,6 +465,8 @@ pub const TYPE_TEXT_MAX_UNITS: usize = 4000;
 /// A request is at most 1,024 characters.
 pub const PLANNED_WORDS_MAX: usize = 1024;
 const APP_NAME_MAX: usize = 64;
+const QUESTION_MAX: usize = 160;
+const NOT_FOUND_MAX: usize = 120;
 
 /// Plain words: not blank, no control characters, within `max` characters.
 fn plain_words(v: Strict, max: usize) -> Result<String, ProposalError> {
@@ -421,7 +482,13 @@ fn build(mut f: Fields, planned: bool) -> Result<Proposal, ProposalError> {
         Strict::Str(s) => s,
         _ => return Err(E::BadValue),
     };
-    if !PROPOSAL_VERBS.contains(&verb_name.as_str()) && !(planned && verb_name == "open_app") {
+    let planned_only = matches!(verb_name.as_str(), "open_app" | "switch_window" | "not_found");
+    if !PROPOSAL_VERBS.contains(&verb_name.as_str()) && !(planned && planned_only) {
+        return Err(E::UnknownVerb);
+    }
+    // `ask` with a `question` is the planned-only form.
+    let question = verb_name == "ask" && f.iter().any(|(k, _)| k == "question");
+    if question && !planned {
         return Err(E::UnknownVerb);
     }
     // `words` stands in for `value`, never beside it.
@@ -440,7 +507,10 @@ fn build(mut f: Fields, planned: bool) -> Result<Proposal, ProposalError> {
         "type_text" => &["view", "ref", "at", "value"],
         "press_key" => &["view", "keys"],
         "open_app" => &["view", "name"],
+        "switch_window" => &["view", "window"],
+        "not_found" => &["view", "what"],
         "wait" => &["view", "predicate", "ref", "seconds"],
+        "ask" if question => &["view", "question"],
         "ask" => &["view", "reason", "candidates"],
         "finish" => &["view", "refs"],
         _ => &["view", "reason"],
@@ -482,6 +552,15 @@ fn build(mut f: Fields, planned: bool) -> Result<Proposal, ProposalError> {
             }
         }
         "open_app" => Verb::OpenApp { name: plain_words(need(&mut f, "name")?, APP_NAME_MAX)? },
+        "switch_window" => {
+            let window = text(need(&mut f, "window")?)?;
+            if !is_window_ref(&window) {
+                return Err(E::BadValue);
+            }
+            Verb::SwitchWindow { window }
+        }
+        "not_found" => Verb::NotFound { what: plain_words(need(&mut f, "what")?, NOT_FOUND_MAX)? },
+        "ask" if question => Verb::AskPerson { question: plain_words(need(&mut f, "question")?, QUESTION_MAX)? },
         "replace_field" if words.is_some() => Verb::TypeWords {
             target: Some(element_ref(need(&mut f, "ref")?)?),
             words: words.unwrap_or_default(),
@@ -837,6 +916,51 @@ mod tests {
         }
         assert_eq!(decode_planned(br#"{"verb":"click","view":21,"ref":"e12"}"#),
             decode_proposal(br#"{"verb":"click","view":21,"ref":"e12"}"#));
+    }
+
+    #[test]
+    fn window_and_question_verbs_exist_only_in_a_planned_task() {
+        for (doc, verb) in [
+            (r#"{"verb":"switch_window","view":4,"window":"w3"}"#, Verb::SwitchWindow { window: "w3".into() }),
+            (r#"{"verb":"ask","view":4,"question":"Which report: A or B?"}"#,
+                Verb::AskPerson { question: "Which report: A or B?".into() }),
+            (r#"{"verb":"not_found","view":4,"what":"Budget 2027.pdf"}"#, Verb::NotFound { what: "Budget 2027.pdf".into() }),
+        ] {
+            assert_eq!(decode_planned(doc.as_bytes()).unwrap().verb, verb, "{doc}");
+            assert_eq!(decode_planned_steps(doc.as_bytes()).unwrap()[0].verb, verb, "{doc}");
+            assert_eq!(decode_proposal(doc.as_bytes()), Err(ProposalError::UnknownVerb), "{doc}");
+        }
+        assert!(matches!(decode_planned(br#"{"verb":"ask","view":4,"reason":"other","candidates":[]}"#).unwrap().verb,
+            Verb::Ask { .. }));
+        let long_question = format!(r#"{{"verb":"ask","view":4,"question":"{}"}}"#, "a".repeat(161));
+        let long_what = format!(r#"{{"verb":"not_found","view":4,"what":"{}"}}"#, "a".repeat(121));
+        for bad in [long_question.as_str(), long_what.as_str(), r#"{"verb":"ask","view":4,"question":"a\nb"}"#,
+            r#"{"verb":"not_found","view":4,"what":"a\u0007"}"#, r#"{"verb":"switch_window","view":4,"window":"w0"}"#] {
+            assert_eq!(decode_planned(bad.as_bytes()), Err(ProposalError::BadValue), "{bad}");
+        }
+        assert!(is_window_ref("w999") && !is_window_ref("w1000") && !is_window_ref("e1"));
+    }
+
+    #[test]
+    fn planned_step_lists_are_short_and_simple() {
+        let click = r#"{"verb":"click","ref":"e1"}"#;
+        let list = |steps: &[&str]| decode_planned_steps(format!(r#"{{"view":1,"steps":[{}]}}"#, steps.join(",")).as_bytes());
+        for n in 1..=3 {
+            let got = list(&vec![click; n]).unwrap();
+            assert_eq!(got.len(), n);
+            assert!(got.iter().all(|p| p.view == 1 && p.verb == Verb::Click { target: "e1".into() }));
+        }
+        assert_eq!(list(&[]), Err(ProposalError::BadValue));
+        assert_eq!(list(&[click; 4]), Err(ProposalError::BadValue));
+        // One step may be anything planned; a chain may not.
+        for alone in [r#"{"verb":"click","at":[3,4]}"#, r#"{"verb":"finish","refs":[]}"#,
+            r#"{"verb":"ask","question":"Which?"}"#, r#"{"verb":"open_app","name":"Notes"}"#] {
+            assert!(list(&[alone]).is_ok(), "{alone}");
+            assert_eq!(list(&[click, alone]), Err(ProposalError::BadValue), "{alone}");
+        }
+        assert_eq!(list(&[r#"{"verb":"click","view":1,"ref":"e1"}"#]), Err(ProposalError::UnknownKey));
+        assert_eq!(list(&[r#"{"verb":"click","ref":"e1","ref":"e2"}"#]), Err(ProposalError::DuplicateKey));
+        assert_eq!(decode_proposal(br#"{"view":1,"steps":[{"verb":"click","ref":"e1"}]}"#), Err(ProposalError::MissingKey));
     }
 
     #[test]
