@@ -785,7 +785,7 @@ impl Host {
         Ok(host)
     }
 
-    pub(crate) fn recover_task_operations(&self, task_id: &str) -> Result<(), String> {
+    pub(crate) fn require_task_operation_stopped(&self, task_id: &str) -> Result<(), String> {
         let active = self.assistant_runs.lock().unwrap().get(task_id).cloned();
         if active.is_some_and(|run| !run.finished.load(Ordering::SeqCst)) {
             return Err(
@@ -793,6 +793,11 @@ impl Host {
                     .into(),
             );
         }
+        Ok(())
+    }
+
+    pub(crate) fn recover_task_operations(&self, task_id: &str) -> Result<(), String> {
+        self.require_task_operation_stopped(task_id)?;
         let safe = export::safe_file_name(task_id)?;
         apex_adapters::recover_owned_processes(
             &self.paths.data.join("operation-processes").join(safe),
@@ -6438,8 +6443,8 @@ impl Host {
         at: usize,
         bot: Option<ParticipantId>,
     ) -> Result<checkpoints::RevertPlan, String> {
-        match bot {
-            Some(_) => self.require_task_retry(&id)?,
+        match &bot {
+            Some(bot) => self.require_task_retry(&id, bot)?,
             None => self.require_task_history_change(&id)?,
         }
         let Some(cwd) = self.room_context(&id)?.cwd else {
@@ -6470,8 +6475,8 @@ impl Host {
         chat: bool,
         files: Vec<String>,
     ) -> Result<Vec<String>, String> {
-        match bot {
-            Some(_) => self.require_task_retry(&id)?,
+        match &bot {
+            Some(bot) => self.require_task_retry(&id, bot)?,
             None => self.require_task_history_change(&id)?,
         }
         self.invalidate_room_runner(&id)?;
@@ -17287,6 +17292,23 @@ done
             mode: TaskMode::ReadOnly, review_criteria: vec![], lineage: None, context: None,
         }).unwrap();
         t.host.assistant_tasks.bind_execution(&task.id, task.revision, &owner, "r".into(), TaskMode::ReadOnly, data).unwrap()
+    }
+
+    #[test]
+    fn a_finished_task_thread_refuses_a_files_only_revert() {
+        let t = ship_thread("files-only-revert", &["a"], &[("a", apex_core::Access::Full, &["On it."])]);
+        let task = bind_task_thread(&t, None);
+        t.host.assistant_tasks.transition(&task.id, task.revision, &task.owner, crate::assistant_tasks::TaskStatus::Cancelled, None).unwrap();
+        let cwd = t.host.room_context("r").unwrap().cwd.unwrap();
+        let file = cwd.join("work.txt");
+        std::fs::write(&file, "before").unwrap();
+        t.host.snapshots.take("r", &cwd, 0, checkpoints::Kind::Restore, None).unwrap();
+        std::fs::write(&file, "after").unwrap();
+
+        let revert = t.runtime.block_on(t.host.room_revert("r".into(), 0, None, false, vec!["work.txt".into()]));
+        assert!(revert.as_ref().is_err_and(|e| e.starts_with("Nothing was removed. ")), "{revert:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+        t.finish();
     }
 
     #[cfg(unix)]

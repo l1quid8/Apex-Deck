@@ -1316,10 +1316,11 @@ impl Host {
         }
     }
 
-    /// The same for a Retry, which also starts a new attempt: what would refuse
-    /// that attempt has to refuse here. Takes the personal lock, so never call
-    /// this while a room lock is held.
-    pub(crate) fn require_task_retry(&self, id: &str) -> Result<(), String> {
+    /// The same for a Retry of `bot`'s reply, which also starts a new attempt:
+    /// what `assistant_continue_thread` would refuse has to refuse here, short
+    /// of its slow or state-changing setup. Takes the personal lock, so never
+    /// call this while a room lock is held.
+    pub(crate) fn require_task_retry(&self, id: &str, bot: &ParticipantId) -> Result<(), String> {
         self.require_task_history_change(id)?;
         let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? else {
             return Ok(());
@@ -1329,8 +1330,18 @@ impl Host {
             .get(&entry.task_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| nothing_removed("The task behind this thread is gone.".into()))?;
-        self.require_current_assignment(&task)
+        let live_wait = self.handle(id).is_ok_and(|handle| handle.has_pending_human_waits());
+        require_current_execution_thread(&task, id)
+            .and_then(|()| self.require_current_assignment(&task))
+            .and_then(|()| require_no_open_wait(&task, live_wait))
+            .and_then(|()| require_task_workers(&task, std::slice::from_ref(bot)))
+            .and_then(|()| self.require_task_operation_stopped(&task.id))
             .and_then(|()| self.validate_delegated_attempt(&task))
+            // `begin_attempt` refuses these after the delegation checks.
+            .and_then(|()| match task.control.desired_state {
+                crate::assistant_tasks::DesiredState::Running => Ok(()),
+                _ => Err("Resume this task before starting work.".into()),
+            })
             .map_err(nothing_removed)
     }
 
@@ -1427,11 +1438,7 @@ impl Host {
         if expected_revision.is_some_and(|revision| revision != task.revision) {
             return Err("Task ownership or revision is stale.".into());
         }
-        if task.execution_thread_id.as_deref() != Some(id) {
-            return Err(
-                "This chat is not the current execution thread for its assistant task.".into(),
-            );
-        }
+        require_current_execution_thread(&task, id)?;
         if let Some(refusal) = task_continuation_refusal(&task) {
             return Err(refusal);
         }
@@ -1453,22 +1460,8 @@ impl Host {
             );
         }
         let current = self.assistant_tasks.get(&task.id).map_err(|e| e.to_string())?.ok_or("The assistant task for this chat is missing.")?;
-        let has_live_wait = handle.has_pending_human_waits();
-        let has_persisted_wait = current.result_data.as_ref().is_some_and(|data| {
-            data["pendingApprovals"].as_array().is_some_and(|waits| !waits.is_empty())
-                || data["pendingQuestions"].as_array().is_some_and(|waits| !waits.is_empty())
-        });
-        if has_live_wait || has_persisted_wait {
-            return Err("Answer the worker's open question or approval first, or cancel the current attempt.".into());
-        }
-        let allowed: std::collections::HashSet<_> =
-            task.workers.iter().map(|id| id.as_str()).collect();
-        if targets
-            .iter()
-            .any(|target| !allowed.contains(target.as_str()))
-        {
-            return Err("A continuation can only target workers selected for this task.".into());
-        }
+        require_no_open_wait(&current, handle.has_pending_human_waits())?;
+        require_task_workers(&task, &targets)?;
         let selected = if targets.is_empty() {
             task.workers
                 .iter()
@@ -2727,6 +2720,32 @@ impl Drop for ArchivingMark<'_> {
     fn drop(&mut self) {
         self.host.archiving.lock().unwrap().remove(&self.thread);
     }
+}
+
+fn require_current_execution_thread(task: &AssistantTask, id: &str) -> Result<(), String> {
+    if task.execution_thread_id.as_deref() != Some(id) {
+        return Err("This chat is not the current execution thread for its assistant task.".into());
+    }
+    Ok(())
+}
+
+/// `live` is whether the open chat is waiting on the person right now.
+fn require_no_open_wait(task: &AssistantTask, live: bool) -> Result<(), String> {
+    let saved = task.result_data.as_ref().is_some_and(|data| {
+        data["pendingApprovals"].as_array().is_some_and(|waits| !waits.is_empty())
+            || data["pendingQuestions"].as_array().is_some_and(|waits| !waits.is_empty())
+    });
+    if live || saved {
+        return Err("Answer the worker's open question or approval first, or cancel the current attempt.".into());
+    }
+    Ok(())
+}
+
+fn require_task_workers(task: &AssistantTask, targets: &[ParticipantId]) -> Result<(), String> {
+    if targets.iter().any(|target| !task.workers.iter().any(|worker| worker == target.as_str())) {
+        return Err("A continuation can only target workers selected for this task.".into());
+    }
+    Ok(())
 }
 
 /// Why this task's worker chat can't start another turn, if it can't.
@@ -4298,8 +4317,12 @@ mod tests {
     }
 
     fn assert_retry_refused(f: &Fixture, child: &str, refusal: &str) {
+        assert_retry_of_refused(f, child, "null", refusal);
+    }
+
+    fn assert_retry_of_refused(f: &Fixture, child: &str, bot: &str, refusal: &str) {
         let before = saved_transcript(f, child);
-        let worker = Some(ParticipantId::new("null"));
+        let worker = Some(ParticipantId::new(bot));
         let plan = f.runtime.block_on(f.host.room_revert_plan(child.into(), 1, worker.clone())).map(|_| ());
         let revert = f.runtime.block_on(f.host.room_revert(child.into(), 1, worker, true, vec![])).map(|_| ());
         assert_eq!(plan, Err(refusal.to_string()));
@@ -4324,6 +4347,85 @@ mod tests {
         let (_, child) = reviewable_task(&f, "req-history-reassigned");
         f.host.change_monitors(|monitors| { monitors[0].conversation_id = "another".into(); Ok(()) }).unwrap();
         assert_retry_refused(&f, &child, "Nothing was removed. This task belongs to a previous ApexAgent assignment.");
+    }
+
+    const PAUSED: &str = "Nothing was removed. Resume this task before starting work.";
+
+    fn task_control(f: &Fixture, id: &str, action: &str) -> AssistantTask {
+        let task = f.host.assistant_tasks.get(id).unwrap().unwrap();
+        f.runtime.block_on(f.host.assistant_task_action(AssistantActionInput {
+            task_id: task.id, revision: task.revision, owner: task.owner, action: action.into(), mode: None,
+            text: None, destination: None, new_worker_profiles: vec![], checks: None, spend_limit_micros: None,
+        })).unwrap()
+    }
+
+    #[test]
+    fn retry_on_a_paused_task_keeps_the_reply_until_resumed() {
+        let f = fixture();
+        let (task, child) = reviewable_task(&f, "req-history-paused");
+        // A pause stops the run, which then settles as interrupted.
+        let (_, run_id) = f.host.assistant_tasks.begin_attempt(&task.id, task.revision, &task.owner).unwrap();
+        task_control(&f, &task.id, "pause");
+        let paused = f.host.assistant_tasks.finish_attempt(&task.id, &run_id, TaskOutcome {
+            status: TaskStatus::Interrupted, result: None, result_data: task.result_data.clone(), usage: None,
+        }).unwrap();
+        assert_eq!(paused.control.desired_state, crate::assistant_tasks::DesiredState::Paused);
+        assert_retry_refused(&f, &child, PAUSED);
+        // Plain Revert puts the message back in the box, so it stays allowed.
+        f.runtime.block_on(f.host.room_revert_plan(child.clone(), 1, None)).unwrap();
+
+        task_control(&f, &task.id, "resume");
+        let worker = ParticipantId::new("null");
+        f.runtime.block_on(f.host.room_revert_plan(child.clone(), 1, Some(worker.clone()))).unwrap();
+        f.runtime.block_on(f.host.room_revert(child.clone(), 1, Some(worker.clone()), true, vec![])).unwrap();
+        f.runtime.block_on(f.host.room_turn(child.clone(), vec![worker], None)).unwrap();
+        let retried = wait_for(&f, &task.id);
+        assert_eq!(retried.status, TaskStatus::ReadyForReview);
+        settled(&f, &retried);
+        assert!(saved_transcript(&f, &child).as_array().unwrap().len() > 1);
+    }
+
+    #[test]
+    fn retry_on_a_paused_delegated_task_keeps_the_reply() {
+        let f = fixture();
+        let (task, child, _) = reviewable_delegation(&f);
+        task_control(&f, &task.id, "pause");
+        assert_retry_refused(&f, &child, PAUSED);
+    }
+
+    #[test]
+    fn retry_of_an_agent_outside_the_task_keeps_the_reply() {
+        let f = fixture();
+        let (_, child) = reviewable_task(&f, "req-history-outsider");
+        assert_retry_of_refused(&f, &child, "someone", "Nothing was removed. A continuation can only target workers selected for this task.");
+    }
+
+    #[test]
+    fn retry_with_an_open_approval_or_question_keeps_the_reply() {
+        for waits in ["pendingApprovals", "pendingQuestions"] {
+            let f = fixture();
+            let (task, child) = reviewable_task(&f, "req-history-waiting");
+            let mut data = task.result_data.clone().unwrap();
+            data[waits] = json!([{"request":"q"}]);
+            f.host.assistant_tasks.set_result_data(&task.id, task.revision, &task.owner, Some(data)).unwrap();
+            assert_retry_refused(&f, &child, "Nothing was removed. Answer the worker's open question or approval first, or cancel the current attempt.");
+        }
+    }
+
+    #[test]
+    fn retry_in_a_thread_the_task_has_left_keeps_the_reply() {
+        let f = fixture();
+        let (task, child) = reviewable_task(&f, "req-history-left");
+        f.host.assistant_tasks.bind_execution(&task.id, task.revision, &task.owner, "another-thread".into(), task.mode, task.result_data.clone()).unwrap();
+        assert_retry_refused(&f, &child, "Nothing was removed. This chat is not the current execution thread for its assistant task.");
+    }
+
+    #[test]
+    fn retry_while_a_task_operation_is_still_stopping_keeps_the_reply() {
+        let f = fixture();
+        let (task, child) = reviewable_task(&f, "req-history-stopping");
+        f.host.assistant_runs.lock().unwrap().insert(task.id.clone(), Arc::new(AssistantRun::new()));
+        assert_retry_refused(&f, &child, "Nothing was removed. Wait for the active task operation to stop before recovering its processes.");
     }
 
     #[test]
