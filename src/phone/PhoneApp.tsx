@@ -4052,16 +4052,31 @@ export function PhoneApp() {
                     <TelemetryLayerSetting backend={host.backend} hostName={link.name} />
                   </div>;
               })}
-              {links.map(link => {
-                const host = phoneHost(link.id);
-                return link.status === "online" && host?.supports("git_settings_v1") &&
-                  <div className="ph-srow ph-preference ph-suggestion-setting ph-git-setting" key={`git-${link.id}`}>
-                    <AgentsOpenPullRequestsSetting backend={host.backend} hostName={link.name} />
-                  </div>;
-              })}
               <LockRow />
               <button type="button" className="ph-srow ph-preference" onClick={() => setTab("log")}><span className="ph-grow"><strong>Connection log</strong><small>Leaving and coming back, and thread load times</small></span><ChevronRight size={15} /></button>
             </div>
+            {(() => {
+              const gitLinks = links.filter((link) => {
+                const host = phoneHost(link.id);
+                return link.status === "online" && Boolean(host?.supports("git_settings_v1"));
+              });
+              if (gitLinks.length === 0) return null;
+              return (
+                <section aria-labelledby="ph-settings-git">
+                  <div className="ph-section" id="ph-settings-git">Git</div>
+                  <div className="ph-list">
+                    {gitLinks.map((link) => {
+                      const host = phoneHost(link.id)!;
+                      return (
+                        <div className="ph-srow ph-preference ph-suggestion-setting ph-git-setting" key={`git-${link.id}`}>
+                          <AgentsOpenPullRequestsSetting backend={host.backend} hostName={link.name} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })()}
             {(() => {
               const devLine = formatDevServerLine(import.meta.env.DEV, typeof window !== "undefined" ? window.location.href : undefined);
               return (
