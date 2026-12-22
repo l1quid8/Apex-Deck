@@ -1344,21 +1344,8 @@ impl Host {
                 "This chat is not the current execution thread for its assistant task.".into(),
             );
         }
-        if task.status == TaskStatus::Interrupted && has_pending_integration(&task) {
-            return Err(
-                "Reconcile the interrupted project integration before continuing this task.".into(),
-            );
-        }
-        match task.status {
-            TaskStatus::ReadyForReview | TaskStatus::Failed | TaskStatus::Interrupted => {}
-            TaskStatus::NeedsYou if task.result_data.as_ref().is_some_and(|data| data["budgetPaused"] == true || data["restartedWhileWaiting"] == true)
-                && task.attempts.last().is_some_and(|attempt| attempt.finished_at_ms.is_some()) => {},
-            TaskStatus::NeedsYou => return Err("Answer the worker's open question or approval first, or cancel the current attempt.".into()),
-            TaskStatus::Running | TaskStatus::Applying => return Err("This assistant task is still running.".into()),
-            _ => return Err("This assistant task cannot be continued in its current state.".into()),
-        }
-        if budget_exceeded(&task) {
-            return Err("Raise or remove this task's spend limit, or resume it from its pause to accept an unreported cost, before resuming.".into());
+        if let Some(refusal) = task_continuation_refusal(&task) {
+            return Err(refusal);
         }
         let monitor = self
             .monitor_get(&task.owner.workspace_id)?
@@ -1801,6 +1788,10 @@ impl Host {
                 {
                     return Err("The task's project reservation could not be released; archive was stopped.".into());
                 }
+                // The conversation stays; only what is running for it goes.
+                if let Some(child) = &task.execution_thread_id {
+                    self.retire_room_runtime(child)?;
+                }
                 let disk_bytes = (task.mode == TaskMode::Isolated)
                     .then(|| {
                         assistant_git::task_dir(self.assistant_data_dir(), &task.id)
@@ -1835,12 +1826,6 @@ impl Host {
                     .assistant_tasks
                     .set_result_data(&latest.id, latest.revision, &input.owner, Some(data))
                     .map_err(|e| e.to_string())?;
-                self.assistant_tasks
-                    .tombstone_task_executions(&task.id)
-                    .map_err(|e| e.to_string())?;
-                if let Some(child) = &task.execution_thread_id {
-                    self.room_delete(child.clone())?;
-                }
                 self.assistant_changed(&input.owner.workspace_id);
                 self.assistant_tasks
                     .get(&task.id)
@@ -2628,6 +2613,25 @@ fn verify_read_only_workers(mode: TaskMode, profiles: &[ParticipantConfig]) -> R
         return Err("Custom CLI workers cannot enforce read-only access. Choose Claude Code, Codex or an HTTP worker, or explicitly select an editing mode.".into());
     }
     Ok(())
+}
+
+/// Why this task's worker chat can't start another turn, if it can't.
+pub(crate) fn task_continuation_refusal(task: &AssistantTask) -> Option<String> {
+    if task.result_data.as_ref().is_some_and(|data| !data["archivedAtMs"].is_null()) {
+        return Some("This task is archived, so it can't run again. You can still read the conversation.".into());
+    }
+    if task.status == TaskStatus::Interrupted && has_pending_integration(task) {
+        return Some("Reconcile the interrupted project integration before continuing this task.".into());
+    }
+    match task.status {
+        TaskStatus::ReadyForReview | TaskStatus::Failed | TaskStatus::Interrupted => {}
+        TaskStatus::NeedsYou if task.result_data.as_ref().is_some_and(|data| data["budgetPaused"] == true || data["restartedWhileWaiting"] == true)
+            && task.attempts.last().is_some_and(|attempt| attempt.finished_at_ms.is_some()) => {},
+        TaskStatus::NeedsYou => return Some("Answer the worker's open question or approval first, or cancel the current attempt.".into()),
+        TaskStatus::Running | TaskStatus::Applying => return Some("This assistant task is still running.".into()),
+        _ => return Some("This assistant task cannot be continued in its current state.".into()),
+    }
+    budget_exceeded(task).then(|| "Raise or remove this task's spend limit, or resume it from its pause to accept an unreported cost, before resuming.".into())
 }
 
 fn budget_exceeded(task: &AssistantTask) -> bool {
@@ -3757,6 +3761,133 @@ mod tests {
         wait_for(f, &receipt.id)
     }
 
+    fn failed_isolated_task(f: &Fixture, request_id: &str) -> AssistantTask {
+        let task = isolated_task(f, request_id);
+        let (_, run_id) = f.host.assistant_tasks.begin_attempt(&task.id, task.revision, &task.owner).unwrap();
+        f.host.assistant_tasks.finish_attempt(&task.id, &run_id, TaskOutcome {
+            status: TaskStatus::Failed,
+            result: Some("The worker failed.".into()),
+            result_data: task.result_data.clone(),
+            usage: None,
+        }).unwrap()
+    }
+
+    fn archive_action(f: &Fixture, task: &AssistantTask) -> AssistantActionInput {
+        let task = f.host.assistant_tasks.get(&task.id).unwrap().unwrap();
+        AssistantActionInput {
+            task_id: task.id,
+            revision: task.revision,
+            owner: f.owner.clone(),
+            action: "archive".into(),
+            mode: None,
+            text: None,
+            destination: None,
+            new_worker_profiles: vec![],
+            checks: None,
+            spend_limit_micros: None,
+        }
+    }
+
+    #[test]
+    fn archived_task_thread_opens_but_refuses_replies() {
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-archived-thread");
+        let child = task.execution_thread_id.clone().unwrap();
+        let transcript_before = f.host.room_state(child.clone()).unwrap()["snapshot"]["transcript"].clone();
+        assert!(!transcript_before.as_array().unwrap().is_empty());
+        assert!(f.host.handle(&child).is_ok());
+        {
+            let _runtime = f.runtime.enter();
+            f.host.runner_service.lock().unwrap().start(crate::runner::service::RunnerStartInput {
+                id: child.clone(),
+                request_id: "archived-runner".into(),
+                expected_room_revision: None,
+                runner: crate::runner::service::RunnerStartPayload {
+                    schema_version: crate::runner::SCHEMA_VERSION,
+                    kind: crate::runner::RunnerKind::Loop,
+                    objective: None,
+                    prompt: Some("Check the build".into()),
+                    interval_seconds: Some(3600),
+                    workers: vec!["null".into()],
+                    checker: None,
+                    limits: crate::runner::RunnerLimits::default_loop_limits(),
+                    checks: vec![],
+                },
+            }, 1).unwrap();
+            f.host.command_wake.start(crate::command_wake::Request {
+                room: child.clone(),
+                bot: "null".into(),
+                argv: vec!["git".into(), "cat-file".into(), "--batch".into()],
+                cwd: f.root.clone(),
+                env: vec![],
+            }, |_| {}).unwrap();
+        }
+        assert!(f.host.runner_service.lock().unwrap().state(&child).unwrap().is_some());
+        assert!(f.host.command_wake.has_for(&child, "null"));
+
+        f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
+
+        assert!(f.host.handle(&child).is_err());
+        assert!(f.host.runner_service.lock().unwrap().state(&child).unwrap().is_none());
+        assert!(!f.host.command_wake.has_for(&child, "null"));
+        let state = f.host.room_state(child.clone()).unwrap();
+        assert_eq!(state["snapshot"]["transcript"], transcript_before);
+        let error = f
+            .runtime
+            .block_on(f.host.assistant_continue_thread(
+                &child,
+                Some("carry on".into()),
+                vec![ParticipantId::new("null")],
+                None,
+                None,
+                apex_core::GeneratedUiCapability::Unsupported,
+            ))
+            .unwrap_err();
+        assert_eq!(error, "This task is archived, so it can't run again. You can still read the conversation.");
+
+        let restarted = Host::try_new(
+            HostPaths { data: f.data.clone(), downloads: None },
+            f.runtime.handle().clone(),
+        )
+        .unwrap();
+        let state = restarted.room_state(child.clone()).unwrap();
+        assert_eq!(state["snapshot"]["transcript"], transcript_before);
+
+        // Deleting is still the person's way to remove the conversation.
+        f.runtime.block_on(f.host.room_delete_owned(child.clone())).unwrap();
+        assert!(f.host.store().room(&child).unwrap().is_none());
+        assert!(f.host.assistant_tasks.execution(&child).unwrap().unwrap().is_tombstoned());
+    }
+
+    #[test]
+    fn archive_can_be_retried_after_the_worktree_removal_fails() {
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-archive-retry");
+        let child = task.execution_thread_id.clone().unwrap();
+        let transcript_before = f.host.room_state(child.clone()).unwrap()["snapshot"]["transcript"].clone();
+        let worktree = PathBuf::from(task.result_data.as_ref().unwrap()["executionPath"].as_str().unwrap());
+        {
+            let handle = f.host.handle(&child).unwrap();
+            let _working = f.runtime.block_on(handle.lock_checkout()).unwrap();
+            assert!(f.host.retire_room_runtime(&child).is_err());
+            assert!(f.host.handle(&child).is_ok(), "a busy worker is left alone");
+        }
+        // Without its Git link the folder is no longer a checkout Deck will remove.
+        std::fs::rename(worktree.join(".git"), worktree.join("git-link")).unwrap();
+
+        assert!(f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).is_err());
+
+        assert!(f.host.handle(&child).is_err(), "the runtime is torn down before the worktree");
+        let state = f.host.room_state(child.clone()).unwrap();
+        assert_eq!(state["snapshot"]["transcript"], transcript_before);
+
+        std::fs::rename(worktree.join("git-link"), worktree.join(".git")).unwrap();
+        let archived = f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
+        assert!(archived.result_data.as_ref().unwrap()["archivedAtMs"].is_u64());
+        assert!(!worktree.exists());
+        assert_eq!(f.host.room_state(child).unwrap()["snapshot"]["transcript"], transcript_before);
+    }
+
     fn budget_paused_wait_task(f: &Fixture, request_id: &str, wait: RoomEvent, stop_first: bool) -> AssistantTask {
         let mut request = input(f, request_id);
         request.mode = TaskMode::ReadOnly;
@@ -4277,13 +4408,9 @@ mod tests {
         assert!(archived.result_data.as_ref().unwrap()["archivedAtMs"]
             .as_u64()
             .is_some());
-        assert!(f
-            .host
-            .assistant_tasks
-            .execution(archived.execution_thread_id.as_deref().unwrap())
-            .unwrap()
-            .unwrap()
-            .is_tombstoned());
+        let child = archived.execution_thread_id.clone().unwrap();
+        assert!(!f.host.assistant_tasks.execution(&child).unwrap().unwrap().is_tombstoned());
+        assert!(f.host.store().room(&child).unwrap().is_some());
         assert!(!Path::new(execution_path).exists());
 
         let second = isolated_task(&f, "req-isolated-second");

@@ -7521,9 +7521,7 @@ impl Host {
             let _lifecycle = self.room_lifecycle.lock().unwrap();
             self.ensure_no_sub_threads_locked(&id)?;
         }
-        self.computer.revoke(Some(&id),None);
-        self.invalidate_room_runner(&id)?;
-        self.runner_service.lock().unwrap().remove(&id)?;
+        self.retire_room_access(&id)?;
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         self.ensure_no_sub_threads_locked(&id)?;
         let (result, execution) = self.room_delete_body_locked(&id)?;
@@ -7536,6 +7534,58 @@ impl Host {
             });
         }
         result
+    }
+
+    /// Stop everything a thread has running and forget what only a live thread
+    /// needs. The saved chat, its attachments journal and any execution entry
+    /// stay, so it can still be read. Refuses while the thread is busy. Takes
+    /// `room_lifecycle`.
+    pub(crate) fn retire_room_runtime(&self, id: &str) -> Result<(), String> {
+        let refuse_busy = || {
+            if self.handle(id).is_ok_and(|handle| handle.busy()) {
+                return Err("Stop this task and wait for its worker cleanup before archiving it.".to_string());
+            }
+            Ok(())
+        };
+        {
+            let _lifecycle = self.room_lifecycle.lock().unwrap();
+            refuse_busy()?;
+        }
+        self.retire_room_access(id)?;
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        refuse_busy()?;
+        self.retire_room_live_locked(id, self.handle(id).ok().as_ref());
+        Ok(())
+    }
+
+    /// Computer access and the runner. Call without `room_lifecycle`.
+    fn retire_room_access(&self, id: &str) -> Result<(), String> {
+        self.computer.revoke(Some(id), None);
+        self.invalidate_room_runner(id)?;
+        self.runner_service.lock().unwrap().remove(id)
+    }
+
+    /// The rest of a thread's runtime. Call with `room_lifecycle` held, once
+    /// nothing can refuse any more.
+    fn retire_room_live_locked(&self, id: &str, handle: Option<&RoomHandle>) {
+        self.command_wake.forget_room(id);
+        self.forget_snapshots(id);
+        if let Some(handle) = handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
+        self.rooms.lock().unwrap().remove(id);
+        if let Ok(name) = export::safe_file_name(id) {
+            let _ = std::fs::remove_dir_all(thread_temp_root().join(name));
+        }
+        for copy in crate::bot_copies::load_copies(&self.paths.data) {
+            if copy.thread == id
+                && !matches!(
+                    copy.state,
+                    crate::bot_copies::CopyState::NeedsYou { .. }
+                        | crate::bot_copies::CopyState::Folding
+                )
+            {
+                let _ = crate::bot_copies::remove_copy(&self.paths.data, &copy);
+            }
+        }
     }
 
     fn ensure_no_sub_threads_locked(&self, id: &str) -> Result<(), String> {
@@ -7572,24 +7622,7 @@ impl Host {
             self.assistant_tasks.tombstone_execution(id).map_err(|e|e.to_string())?;
         }
         // Only once deletion can no longer be refused.
-        self.command_wake.forget_room(id);
-        self.forget_snapshots(id);
-        if let Some(handle) = &handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
-        self.rooms.lock().unwrap().remove(id);
-        if let Ok(name) = export::safe_file_name(id) {
-            let _ = std::fs::remove_dir_all(thread_temp_root().join(name));
-        }
-        for copy in crate::bot_copies::load_copies(&self.paths.data) {
-            if copy.thread == id
-                && !matches!(
-                    copy.state,
-                    crate::bot_copies::CopyState::NeedsYou { .. }
-                        | crate::bot_copies::CopyState::Folding
-                )
-            {
-                let _ = crate::bot_copies::remove_copy(&self.paths.data, &copy);
-            }
-        }
+        self.retire_room_live_locked(id, handle.as_ref());
         let result = match handle {
             Some(handle) => delete_checkpoint(&handle, &self.store, id),
             None => self.store.delete_room(id),

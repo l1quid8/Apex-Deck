@@ -31,8 +31,10 @@ test('linked terminal isolated tasks retain explicit worktree archiving',async()
   const h=harness({taskScopes:[{project,owner}]},{...baseTask,status:'done',mode:'isolated'});
   let tree=h.render();await tick();tree=h.render();find(tree,node=>node.type==='button'&&node.props.className==='assistant-project-task').props.onClick();tree=h.render();
   assert.ok(button(tree,'Archive isolated worktree'));
-  const previousWindow=globalThis.window;globalThis.window={confirm:()=>true};
+  assert.match(text(tree),/Archiving removes only the isolated worktree\. The worker conversation stays readable\./);
+  const asked=[];const previousWindow=globalThis.window;globalThis.window={confirm:message=>{asked.push(message);return true;}};
   try { button(tree,'Archive isolated worktree').props.onClick();await tick(); } finally { globalThis.window=previousWindow; }
+  assert.deepEqual(asked,['Archive this isolated worktree? The task result, accepted changes and worker conversation stay.']);
   assert.equal(h.calls.find(call=>call.cmd==='assistant_task_action').args.action,'archive');
 });
 for(const [status,label,action] of [['ready_for_review','Request changes','request_changes'],['needs_clarification','Send clarification','clarify'],['running','Send note','note']])test(`linked task details retain ${action} with a written response`,async()=>{

@@ -1366,25 +1366,6 @@ impl AssistantTasks {
             .collect()
     }
 
-    pub fn tombstone_task_executions(&self, task_id: &str) -> Result<(), TaskError> {
-        let mut document = self.inner.document.lock().unwrap();
-        let before = document.clone();
-        if !document.tasks.contains_key(task_id) {
-            return Err(TaskError::new(TaskErrorKind::NotFound, "Task not found."));
-        }
-        let now = now_ms();
-        for entry in document
-            .executions
-            .values_mut()
-            .filter(|entry| entry.task_id == task_id)
-        {
-            if entry.tombstoned_at_ms.is_none() {
-                entry.tombstoned_at_ms = Some(now);
-            }
-        }
-        save_mutation(&self.inner, &mut document, before)
-    }
-
     pub fn recover_interrupted(&self) -> Result<(), TaskError> {
         let mut document = self.inner.document.lock().unwrap();
         let before = document.clone();
