@@ -11,21 +11,6 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-/// `owner/name` in GitHub's own characters, neither starting with a dash.
-pub(crate) fn valid_repo(repo: &str) -> bool {
-    let part = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('-')
-            && part != "."
-            && part != ".."
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    repo.split_once('/')
-        .is_some_and(|(owner, name)| part(owner) && part(name))
-}
-
 /// Safe branch name check for `git push` and `gh pr list/create`.
 pub(crate) fn valid_branch(branch: &str) -> bool {
     if branch.is_empty() || branch.len() > 255 || branch.starts_with('-') || branch.starts_with('/') {
@@ -49,7 +34,7 @@ pub(crate) fn valid_sha(sha: &str) -> bool {
 }
 
 pub(crate) fn validate_target(repo: &str, branch: &str, target: &str, head: &str) -> Result<(), String> {
-    if !valid_repo(repo) {
+    if !crate::merged_task_folders::valid_repo(repo) {
         return Err("Invalid repository name.".into());
     }
     if !valid_branch(branch) {
@@ -197,6 +182,19 @@ async fn push_from_empty_bare(
     Ok(())
 }
 
+fn default_branch_args(repo: &str) -> Vec<String> {
+    ["repo", "view", &format!("github.com/{repo}"), "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
+        .map(String::from)
+        .to_vec()
+}
+fn refuse_default_branch(branch: &str, default: &str) -> Result<(), String> {
+    match default.trim() {
+        "" => Err("Could not read the repository's default branch from GitHub.".into()),
+        name if name == branch => Err(format!("{name} is this repository's default branch. Switch to a task branch before opening a pull request.")),
+        _ => Ok(()),
+    }
+}
+
 /// Result of checking GitHub for an existing pull request on `(branch, target)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExistingPr {
@@ -299,6 +297,10 @@ pub(crate) async fn open_pull_request(
     // Verify GitHub CLI login outside the sandbox before pushing any commit.
     crate::project_process::signed_in_gh(data, &["auth".into(), "status".into()]).await?;
 
+    // `main` and `master` are refused by name; this refuses any other default branch.
+    let default = crate::project_process::signed_in_gh(data, &default_branch_args(repo)).await?;
+    refuse_default_branch(branch, &default)?;
+
     // Check for an existing open PR or a finished (merged/closed) PR for this exact commit
     // before pushing anything.
     let list_args = list_pr_args(repo, branch, target);
@@ -342,6 +344,14 @@ mod tests {
         assert!(validate_target("owner/repo", "feat..bad", "main", &sha).is_err());
         assert!(validate_target("owner/repo", "feat/a", "-base", &sha).is_err());
         assert!(validate_target("owner/repo", "feat/a", "main", "short").is_err());
+    }
+
+    #[test]
+    fn a_default_branch_of_any_name_is_never_pushed_to() {
+        assert!(refuse_default_branch("trunk", "trunk\n").is_err());
+        assert!(refuse_default_branch("feat/a", "").is_err(), "an unread default is not a safe one");
+        assert!(refuse_default_branch("feat/a", "trunk").is_ok());
+        assert_eq!(default_branch_args("owner/repo")[..3], ["repo", "view", "github.com/owner/repo"]);
     }
 
     #[test]

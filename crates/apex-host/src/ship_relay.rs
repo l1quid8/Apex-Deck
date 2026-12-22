@@ -469,8 +469,10 @@ impl Host {
                 ("blocked", Some(card))
             } else {
                 let ready = self.readiness_of(&room, &workflow).await;
-                let card = crate::reply_suggestions::ship_card(&room, 0, &workflow, &ready).or_else(|| {
-                    // GitHub couldn't be read just now; say so rather than show nothing.
+                let card = crate::reply_suggestions::ship_card(&room, 0, &workflow, &ready).filter(|card| card.kind == crate::reply_suggestions::Kind::Merge).or_else(|| {
+                    // GitHub couldn't be read just now, or the pull request is gone; say so
+                    // rather than show nothing. A tap here only ever merges, so a card
+                    // that opens a pull request never belongs in it.
                     let mut card = crate::reply_suggestions::ship_card(&room, 0, &workflow, &crate::thread_git::Readiness { pr: Some(pr), ..ready.clone() })?;
                     card.blocked = Some(ready.blocker.clone().unwrap_or_else(|| "GitHub couldn't be reached".into()));
                     Some(card)

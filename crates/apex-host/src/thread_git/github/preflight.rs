@@ -2,7 +2,7 @@
 //! person is asked to approve anything. Read-only: it pushes nothing, opens
 //! nothing and changes no saved state.
 
-use super::{check_state_passed, reconcile, required, Decision, Pull, Required, Shell, FAILED_CHECK_STATES, PULL_FIELDS};
+use super::{check_state_passed, find_pr_with, reconcile, required, Decision, Pull, Required, Shell, FAILED_CHECK_STATES, PULL_FIELDS};
 use crate::thread_git::{Checks, Phase, Workflow};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -92,49 +92,18 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct ListedPr {
-    number: u64,
-    state: String,
-    head_ref_oid: String,
-    is_cross_repository: bool,
-}
-
-pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Result<Readiness, String> {
+/// `lookup` only finds the pull request's number, so it may hold the GitHub
+/// login; `shell` reads the rest where the merge worker runs. A lookup that
+/// fails is an error, never "no pull request".
+pub(crate) async fn read(lookup: &impl Shell, shell: &impl Shell, w: &Workflow, data: &Path) -> Result<Readiness, String> {
     let root = Path::new(&w.root);
     let gh_repo = format!("github.com/{}", w.repo);
     let number = match w.pr {
         Some(number) => number,
-        None => {
-            let list = shell
-                .run(
-                    data,
-                    root,
-                    "gh",
-                    &[
-                        "pr", "list", "--repo", &gh_repo, "--base", "main", "--head", &w.branch, "--state", "all",
-                        "--json", "number,state,headRefOid,isCrossRepository",
-                    ],
-                )
-                .await?;
-            let items: Vec<ListedPr> = match serde_json::from_str(list.trim()) {
-                Ok(items) => items,
-                Err(_) => return Ok(Readiness::unknown("Could not read pull request number from GitHub.")),
-            };
-            let ours = items.iter().filter(|pr| !pr.is_cross_repository);
-            if let Some(open) = ours.clone().find(|pr| pr.state.eq_ignore_ascii_case("OPEN")) {
-                open.number
-            } else if let Some(done) = ours
-                .filter(|pr| !pr.state.eq_ignore_ascii_case("OPEN"))
-                .find(|pr| pr.head_ref_oid == w.head)
-            {
-                let verb = done.state.to_ascii_lowercase();
-                return Ok(Readiness::unknown(format!("PR #{} is already {verb}.", done.number)));
-            } else {
-                return Ok(Readiness::no_pr());
-            }
-        }
+        None => match find_pr_with(lookup, data, w).await? {
+            Some(number) => number,
+            None => return Ok(Readiness::no_pr()),
+        },
     };
     let fields = format!("{PULL_FIELDS},mergeable,reviewDecision,isDraft");
     let raw = shell.run(data, root, "gh", &["pr", "view", &number.to_string(), "--repo", &gh_repo, "--json", &fields]).await?;
@@ -281,7 +250,7 @@ mod tests {
             listed_json: json!([{"number": 84, "state": "OPEN", "headRefOid": HEAD, "isCrossRepository": false}]),
             asked: Default::default(),
         };
-        read(&github, &workflow(), Path::new("/data")).await.unwrap()
+        read(&github, &github, &workflow(), Path::new("/data")).await.unwrap()
     }
     async fn reading(pull: serde_json::Value, required: &[&'static str]) -> Readiness {
         reading_with_policy(pull, branch_protection(required)).await
@@ -380,23 +349,55 @@ mod tests {
     #[tokio::test]
     async fn a_branch_without_a_pull_request_or_with_a_newer_commit_has_no_card() {
         let none = Github { pull: pull(|_| {}), policy: branch_protection(&["test"]), listed_json: json!([]), asked: Default::default() };
-        let ready = read(&none, &workflow(), Path::new("/data")).await.unwrap();
+        let ready = read(&none, &none, &workflow(), Path::new("/data")).await.unwrap();
         assert_eq!((ready.pr, ready.blocker.as_deref(), ready.no_pr), (None, Some("This branch has no open pull request."), true));
         assert_eq!(*none.asked.lock().unwrap(), vec!["pr list"], "nothing else is asked");
 
-        // A merged PR for this exact commit must not offer the Pull Request button.
-        let merged = Github {
-            pull: pull(|_| {}),
-            policy: branch_protection(&["test"]),
-            listed_json: json!([{"number": 84, "state": "MERGED", "headRefOid": HEAD, "isCrossRepository": false}]),
-            asked: Default::default(),
-        };
-        let ready_merged = read(&merged, &workflow(), Path::new("/data")).await.unwrap();
-        assert_eq!((ready_merged.pr, ready_merged.no_pr, ready_merged.blocker.as_deref()), (None, false, Some("PR #84 is already merged.")));
+        // Finished work must not offer the Pull Request button again.
+        for (state, why) in [("MERGED", "Merged PR #84 into main at "), ("CLOSED", "This pull request is closed.")] {
+            let done = Github {
+                pull: pull(|pull| {
+                    pull["state"] = json!(state);
+                    if state == "MERGED" { pull["mergeCommit"] = json!({"oid": "c".repeat(40)}); }
+                }),
+                policy: branch_protection(&["test"]),
+                listed_json: json!([{"number": 84, "state": state, "headRefOid": HEAD, "isCrossRepository": false}]),
+                asked: Default::default(),
+            };
+            let ready = read(&done, &done, &workflow(), Path::new("/data")).await.unwrap();
+            assert_eq!((ready.pr, ready.no_pr), (None, false), "{state}");
+            assert!(ready.blocker.as_deref().is_some_and(|text| text.starts_with(why)), "{state}: {:?}", ready.blocker);
+        }
 
         let moved = reading(pull(|pull| pull["headRefOid"] = json!("b".repeat(40))), &["test"]).await;
         assert_eq!(moved.checks, Checks::Unknown("The pull request changed. Review the new commit.".into()));
         assert!(!moved.ready() && !moved.waiting);
+    }
+
+    /// A project sandbox on Linux: `gh` there has no login.
+    struct NoLogin;
+    impl Shell for NoLogin {
+        async fn run(&self, _data: &Path, _cwd: &Path, _program: &str, _args: &[&str]) -> Result<String, String> {
+            Err("To get started with GitHub CLI, please run: gh auth login".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_signed_in_lookup_can_say_there_is_no_pull_request() {
+        let github = |listed_json| Github { pull: pull(|_| {}), policy: branch_protection(&["test"]), listed_json, asked: Default::default() };
+        let data = Path::new("/data");
+        // A server: the lookup is signed in and the project sandbox is not.
+        let ready = read(&github(json!([])), &NoLogin, &workflow(), data).await.unwrap();
+        assert!(ready.no_pr, "the button shows without a login in the sandbox");
+        // A lookup that fails says nothing, whatever the sandbox could answer.
+        let sandbox = github(json!([]));
+        assert!(read(&NoLogin, &sandbox, &workflow(), data).await.is_err());
+        assert!(sandbox.asked.lock().unwrap().is_empty(), "the sandbox is not asked instead");
+        assert!(read(&github(json!({"message": "Bad credentials"})), &NoLogin, &workflow(), data).await.is_err());
+        // An open pull request the sandbox can't read is an error too, not "none".
+        let open = github(json!([{"number": 84, "state": "OPEN", "headRefOid": HEAD, "isCrossRepository": false}]));
+        assert!(read(&open, &NoLogin, &workflow(), data).await.is_err());
+        assert!(!Readiness::unknown("lookup failed").no_pr);
     }
 
     fn ruleset(enforcement: &str, checks: &[&str]) -> serde_json::Value {

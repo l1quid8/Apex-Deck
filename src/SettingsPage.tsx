@@ -429,9 +429,11 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
             {resolvedSection==='calls' && <CallsSection settings={settings} onChange={onChange} backend={backend} highlightId={highlightId} />}
             {resolvedSection==='threads' && <ThreadsSection settings={settings} onChange={onChange} highlightId={highlightId} />}
             {resolvedSection==='git' && <div className="settings-card">
-              <div className="settings-row" id="agents-open-pull-requests" tabIndex={-1}>
-                <AgentsOpenPullRequestsSetting backend={backend} />
-              </div>
+              {backend.supports && !backend.supports("git_settings_v1")
+                ? <div className="settings-empty"><strong>Update this machine to use Git settings</strong><span>It runs an older version of Deck.</span></div>
+                : <div className="settings-row" id="agents-open-pull-requests" tabIndex={-1}>
+                  <AgentsOpenPullRequestsSetting backend={backend} />
+                </div>}
             </div>}
             {resolvedSection==='terminal' && <>
               <TerminalSection settings={settings} onChange={onChange} highlightId={highlightId} />

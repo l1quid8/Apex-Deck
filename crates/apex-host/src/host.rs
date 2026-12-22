@@ -8173,7 +8173,12 @@ impl Host {
         } else {
             format!("Task branch {branch} is ready in {path}, made from origin/main. You had no changes in a copy of your own, so nothing was moved.")
         };
-        text.push_str(&format!(" Commit, push and open the pull request from that folder. For the rest of this turn use full paths there (git -C {path}); your next turn starts in it."));
+        let publish = if self.git_settings.agents_open_pull_requests() {
+            "Commit, push and open the pull request from that folder."
+        } else {
+            "Commit in that folder; the person opens the pull request unless they asked you to."
+        };
+        text.push_str(&format!(" {publish} For the rest of this turn use full paths there (git -C {path}); your next turn starts in it."));
         if !started.conflicts.is_empty() {
             text.push_str(&format!(
                 " Fix the conflicts in these files first: {}.",
@@ -8494,6 +8499,10 @@ impl Host {
                         if w.pending() || w.phase == crate::thread_git::Phase::Merged {
                             return Err("This branch already has a merge in progress or is already merged.".into());
                         }
+                        // The commit is checked and only that commit is pushed, so a
+                        // slow GitHub need not hold up agents in this checkout.
+                        drop(_lease);
+                        drop(_action);
                         let out = open_pr::open_pull_request(
                             data,
                             &root,
@@ -17795,6 +17804,13 @@ done
             refused,
             "Couldn't ship PR #9005: This pull request is still a draft. Nothing was merged."
         );
+        // A tap here only merges, so a pull request that has gone never turns this into "Pull Request".
+        crate::thread_git::fake_readiness(&head, crate::thread_git::Readiness::no_pr());
+        let gone = offers();
+        assert_eq!(
+            (gone[0]["card"]["kind"].as_str(), gone[0]["state"].as_str(), gone[0]["card"]["blocked"].as_str()),
+            (Some("merge"), Some("blocked"), Some("This branch has no open pull request."))
+        );
         // Once nothing is in the way, the tap is the go-ahead: no saved Full access needed.
         crate::thread_git::fake_checks(&head, Checks::Passed { pr: 9005 });
         t.host.reply_suggestions.observe(
@@ -18482,7 +18498,7 @@ done
         let folder = crate::assistant_git::external_path(&repo.parent().join("fix-alert-timer"))
             .into_owned();
         assert!(!text.contains(r"\\?\"), "{text}");
-        assert_eq!(text, format!("Task branch fix/alert-timer is ready in {0}, made from origin/main. You had no changes in a copy of your own, so nothing was moved. Commit, push and open the pull request from that folder. For the rest of this turn use full paths there (git -C {0}); your next turn starts in it.", folder.display()));
+        assert_eq!(text, format!("Task branch fix/alert-timer is ready in {0}, made from origin/main. You had no changes in a copy of your own, so nothing was moved. Commit in that folder; the person opens the pull request unless they asked you to. For the rest of this turn use full paths there (git -C {0}); your next turn starts in it.", folder.display()));
         assert_eq!(
             host.task_status("r".into(), "a".into()).unwrap(),
             format!("fix/alert-timer in {} · PR #42", folder.display())
