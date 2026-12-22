@@ -86,7 +86,7 @@ impl ReadGate {
 // The installed broker can be waiting for this daemon's hello while a document
 // operation waits for the broker. Let Tokio schedule that hello on another
 // worker, including while this caller waits for a concurrent reader or writer.
-fn blocking_document_io<T>(operation: impl FnOnce() -> T) -> T {
+pub(crate) fn blocking_document_io<T>(operation: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     if Handle::try_current().is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread) {
         tokio::task::block_in_place(operation)

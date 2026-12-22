@@ -114,6 +114,9 @@ pub struct BuildContext {
     /// Desktop apps often start with a shorter PATH than the user's
     /// terminal, so the shell passes in the terminal's.
     pub path: Option<String>,
+    /// Asks for `path` again when it's `None`. A thread can be opened while
+    /// the machine is too busy to read the terminal's PATH, and stays open.
+    pub find_path: Option<fn() -> Option<String>>,
     /// The thread's own temp folder, given to tools as `TMPDIR` so their
     /// scratch files go away when the thread is deleted. `None` keeps the
     /// system's.
@@ -141,6 +144,11 @@ pub struct BuildContext {
 }
 
 impl BuildContext {
+    /// `path`, or what `find_path` answers now while it isn't known.
+    pub fn current_path(&self) -> Option<String> {
+        self.path.clone().or_else(|| self.find_path.and_then(|find| find()))
+    }
+
     /// Discard idle workers for this room, and prevent an in-flight turn
     /// from putting a discarded worker back into the cache.
     pub fn retire_sessions(&self, bot: Option<&apex_core::ParticipantId>) {
@@ -286,7 +294,8 @@ pub fn summarizer_attempts(
             let tool = *tool;
             #[cfg(unix)]
             if linux_jail::should_jail(Access::Read) {
-                let path = context.path.as_deref();
+                let path = context.current_path();
+                let path = path.as_deref();
                 if chat_room {
                     return if curator_profile_ok(&config, path).is_ok() {
                         vec![tool_free(config, context, false, true)]
@@ -378,6 +387,7 @@ fn tool_free_agy(mut config: ParticipantConfig, context: &BuildContext) -> Arc<d
         codex_hook: None,
         cwd: None,
         path: context.path.clone(),
+        find_path: context.find_path,
         temp: context.temp.clone(),
         process_registry: context.process_registry.clone(),
         cargo_target_dir: None,
@@ -400,6 +410,7 @@ fn tool_free(mut config: ParticipantConfig, context: &BuildContext, live_session
         codex_hook: None,
         cwd: None,
         path: context.path.clone(),
+        find_path: context.find_path,
         temp: context.temp.clone(),
         process_registry: context.process_registry.clone(),
         cargo_target_dir: None,
@@ -457,7 +468,7 @@ pub async fn gateway_plan_usage(tool: AgentTool, model: Option<&str>, context: &
                 result.map_err(|why|plan_cache::Failure::new(why, plan_cache::Failure::SHORT))
             },
             AgentTool::Grok => grok_usage::read_plan().await,
-            AgentTool::Gemini => gemini_usage::read_plan(context.path.as_deref(), model).await,
+            AgentTool::Gemini => gemini_usage::read_plan(context.current_path().as_deref(), model).await,
             AgentTool::Muse => unreachable!(),
         }
     };
@@ -517,7 +528,7 @@ async fn plan_usage_within(tool: AgentTool, model: Option<&str>, context: &Build
             AgentTool::ClaudeCode => claude_usage::read_plan().await,
             AgentTool::Codex => read_codex_plan(context).await.map_err(|why| plan_cache::Failure::new(why, plan_cache::Failure::SHORT)),
             AgentTool::Grok => grok_usage::read_plan().await,
-            AgentTool::Gemini => gemini_usage::read_plan(context.path.as_deref(), model).await,
+            AgentTool::Gemini => gemini_usage::read_plan(context.current_path().as_deref(), model).await,
             AgentTool::Muse => unreachable!("answered from the last turn above"),
         }
     };
@@ -619,10 +630,11 @@ fn start_codex_server(context: &BuildContext) -> Result<owned_process::OwnedChil
 }
 
 fn start_codex_server_with_home(context: &BuildContext, home: Option<&std::path::Path>) -> Result<owned_process::OwnedChild, String> {
-    let mut command = tokio::process::Command::new(executable::program("codex", context.path.as_deref()));
+    let path = context.current_path();
+    let mut command = tokio::process::Command::new(executable::program("codex", path.as_deref()));
     command.args(codex_server::ARGS).env("NO_COLOR", "1").env("TERM", "dumb");
     if let Some(home) = home { command.env("CODEX_HOME", home); }
-    if let Some(path) = &context.path {
+    if let Some(path) = path {
         command.env("PATH", path);
     }
     if let Some(cwd) = context.cwd.as_ref().filter(|dir| dir.is_dir()) {

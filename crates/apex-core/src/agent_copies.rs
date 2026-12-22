@@ -5,8 +5,10 @@
 //! id, name and number and enforces the per-agent limit.
 use crate::{mention_for, ParticipantConfig, ParticipantId, Room};
 
-/// Copies one agent may have in one thread at once.
-pub const MAX_COPIES_PER_AGENT: usize = 4;
+/// The most copies a machine can be set to allow one agent in one thread.
+pub const MAX_COPIES_PER_AGENT: usize = 20;
+/// The per-agent limit on a machine whose setting was never changed.
+pub const DEFAULT_COPIES_PER_AGENT: usize = 4;
 
 /// The roster entry for a new copy of `original`, numbered `number` or the
 /// next free number. The settings are frozen from the original as they are now.
@@ -14,7 +16,7 @@ pub fn plan_copy(room: &Room, original: &ParticipantId, number: Option<usize>) -
     plan_copy_limited(room, original, number, MAX_COPIES_PER_AGENT)
 }
 
-/// `plan_copy` with the machine's own per-agent limit (Settings, 1 to 4).
+/// `plan_copy` with the machine's own per-agent limit (Settings, 1 to 20).
 pub fn plan_copy_limited(room: &Room, original: &ParticipantId, number: Option<usize>, max_per_agent: usize) -> Result<ParticipantConfig, String> {
     let max = max_per_agent.clamp(1, MAX_COPIES_PER_AGENT);
     if !room.kind().is_work() {
@@ -195,19 +197,25 @@ mod tests {
             add(&mut r, c, "thadious");
         }
         let err = plan_copy(&r, &ParticipantId::new("thadious"), None).unwrap_err();
-        assert!(err.contains("already has 4 copies"), "{err}");
+        assert!(err.contains("already has 20 copies"), "{err}");
+        // Two-digit numbers are their own handles, not "-2" with more on the end.
+        let names: Vec<String> = r.configs().iter().map(mention_for).collect();
+        assert_eq!(names.last().map(String::as_str), Some("thadious-21"));
+        let second = r.configs().iter().find(|c| mention_for(c) == "thadious-2").unwrap().id.clone();
+        assert_eq!(r.resolve_targets("@thadious-2 look"), vec![second]);
+        assert!(plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 99).is_err(), "an out-of-range limit is clamped to 20");
         assert!(plan_copy(&r, &first.unwrap(), None).unwrap_err().contains("can't have copies"));
     }
 
     #[test]
-    fn the_machine_limit_caps_copies_below_four() {
+    fn the_machine_limit_caps_copies_below_the_maximum() {
         let mut r = room(&["thadious"]);
         let c = plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 1).unwrap();
         add(&mut r, c, "thadious");
         let err = plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 1).unwrap_err();
         assert!(err.contains("already has 1 copy in"), "{err}");
         assert!(plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 2).is_ok());
-        // Out-of-range limits are clamped, never zero or above four.
+        // Out-of-range limits are clamped, never zero or above the maximum.
         assert!(plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 0).is_err());
         assert!(plan_copy_limited(&r, &ParticipantId::new("thadious"), None, 99).is_ok());
     }

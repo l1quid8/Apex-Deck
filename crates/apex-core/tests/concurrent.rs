@@ -610,6 +610,7 @@ fn telemetry_layer_follows_the_persona_once_and_off_changes_nothing() {
         let layer_at = system.find(layer).expect("verbatim layer");
         assert!(system.find("PERSONA-END").unwrap() < layer_at, "{mode:?} must follow the persona");
         assert!(system.contains(&persona), "the persona is kept whole");
+        assert!(!system.contains("Do not add emojis to status updates"), "{mode:?} must not be told both to use and to avoid emojis");
     }
 }
 

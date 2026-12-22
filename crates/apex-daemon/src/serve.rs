@@ -89,15 +89,7 @@ async fn serve(paths: HostPaths, socket: PathBuf, options: ServeOptions, _lock: 
     let _claude = StopOnDrop(tokio::spawn({
         let data = paths.data.clone();
         let maintenance = daemon.host.maintenance.clone();
-        let path_permit = maintenance.enter()?;
-        async move {
-            // Reading the login shell's PATH can take a moment; startup doesn't wait for it.
-            let path = tokio::task::spawn_blocking(move || {
-                let _permit = path_permit;
-                apex_host::agents::login_path()
-            }).await.unwrap_or_default();
-            keep_claude_signed_in(maintenance, data, path, std::time::Duration::from_secs(5 * 60)).await
-        }
+        keep_claude_signed_in(maintenance, data, apex_host::agents::login_path, std::time::Duration::from_secs(5 * 60))
     }));
 
     let listener = if options.local_only { None } else { Some(TcpListener::bind((options.bind, options.port)).await.map_err(|e| format!("could not listen on {}:{}: {e}", options.bind, options.port))?) };
@@ -274,15 +266,19 @@ async fn serve_local(daemon: Arc<Daemon>, stream: ipc::Stream) {
 /// jailed bot or gateway request finds it stale. The log says when it renews,
 /// and once per reason when it can't.
 #[cfg(any(target_os = "linux", all(unix, test)))]
-async fn keep_claude_signed_in(maintenance: std::sync::Arc<apex_host::maintenance::MaintenanceGate>, data: PathBuf, path: Option<String>, every: std::time::Duration) {
-    let search = path.as_deref().map(std::ffi::OsString::from).unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
-    let program = apex_adapters::executable_program("claude", path.as_deref());
+async fn keep_claude_signed_in(maintenance: std::sync::Arc<apex_host::maintenance::MaintenanceGate>, data: PathBuf, login_path: impl Fn() -> Option<String> + Clone + Send + 'static, every: std::time::Duration) {
     let registry = apex_adapters::OwnedProcessRegistry::default();
     let mut said = None;
     let mut ticks = tokio::time::interval(every);
     loop {
         ticks.tick().await;
-        let Ok(_permit) = maintenance.enter() else { continue; };
+        let Ok(permit) = maintenance.enter() else { continue; };
+        // Asked every time, because a busy machine can fail to answer once. It
+        // can take a moment, so it runs aside, holding the permit until it ends.
+        let read = login_path.clone();
+        let Ok((_permit, path)) = tokio::task::spawn_blocking(move || (permit, read())).await else { continue; };
+        let program = apex_adapters::executable_program("claude", path.as_deref());
+        let search = path.map(std::ffi::OsString::from).unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
         match apex_adapters::linux_jail::refresh::keep_fresh(&registry, &data, &program, &search).await {
             Ok(renewed) => {
                 if renewed { tracing::info!(provider = "claude", "[apex-deck] Renewed Deck's Claude sign-in."); }
@@ -328,37 +324,85 @@ mod tests {
         assert_eq!(SOCKET, apex_adapters::DAEMON_SOCKET);
     }
 
+    /// A folder with Deck's Claude login, close to expiring, and a `bin/claude` that renews it.
+    #[cfg(unix)]
+    struct ExpiringLogin { root: PathBuf, login: PathBuf }
+
+    #[cfg(unix)]
+    impl ExpiringLogin {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("apex-serve-claude-{}", identity::random_hex(8)));
+            let login = root.join("data/logins/claude/.claude/.credentials.json");
+            std::fs::create_dir_all(login.parent().unwrap()).unwrap();
+            let soon = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 50 * 60) * 1000;
+            std::fs::write(&login, json!({"claudeAiOauth":{"accessToken":"deck","refreshToken":"r-deck","expiresAt":soon}}).to_string()).unwrap();
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("claude"), concat!("#!/bin/sh\n",
+                "printf '{\"claudeAiOauth\":{\"accessToken\":\"renewed\",\"refreshToken\":\"r-renewed\",\"expiresAt\":%s}}' ",
+                "$(( ($(date +%s) + 28800) * 1000 )) > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n")).unwrap();
+            std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self { root, login }
+        }
+
+        fn path(&self) -> String { format!("{}:/usr/bin:/bin", self.root.join("bin").display()) }
+
+        fn renewed(&self) -> bool { std::fs::read_to_string(&self.login).unwrap().contains("r-renewed") }
+
+        async fn is_renewed_soon(&self) -> bool {
+            let renewed = async {
+                while !self.renewed() { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), renewed).await.is_ok()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ExpiringLogin {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+    }
+
     /// No jailed bot or gateway request has to ask for it first.
     #[cfg(unix)]
     #[tokio::test]
     async fn maintenance_defers_background_oauth_renewal_until_released() {
         use std::time::Duration;
-        let root = std::env::temp_dir().join(format!("apex-serve-claude-{}", identity::random_hex(8)));
-        let login = root.join("data/logins/claude/.claude/.credentials.json");
-        std::fs::create_dir_all(login.parent().unwrap()).unwrap();
-        let soon = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 50 * 60) * 1000;
-        std::fs::write(&login, json!({"claudeAiOauth":{"accessToken":"deck","refreshToken":"r-deck","expiresAt":soon}}).to_string()).unwrap();
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("claude"), concat!("#!/bin/sh\n",
-            "printf '{\"claudeAiOauth\":{\"accessToken\":\"renewed\",\"refreshToken\":\"r-renewed\",\"expiresAt\":%s}}' ",
-            "$(( ($(date +%s) + 28800) * 1000 )) > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n")).unwrap();
-        std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let deck = ExpiringLogin::new();
         let gate = std::sync::Arc::new(apex_host::maintenance::MaintenanceGate::default());
         let stamp = apex_host::maintenance::now_ms();
         gate.try_begin("hold".into(), stamp + 60_000, stamp, || Ok(())).unwrap();
-        let renewer = tokio::spawn(keep_claude_signed_in(gate.clone(), root.join("data"), Some(format!("{}:/usr/bin:/bin", bin.display())), Duration::from_millis(50)));
+        let path = deck.path();
+        let renewer = tokio::spawn(keep_claude_signed_in(gate.clone(), deck.root.join("data"), move || Some(path.clone()), Duration::from_millis(50)));
         tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(!std::fs::read_to_string(&login).unwrap().contains("r-renewed"));
+        assert!(!deck.renewed());
         gate.cancel("hold").unwrap();
-        let renewed = async {
-            while !std::fs::read_to_string(&login).unwrap().contains("r-renewed") {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        let done = tokio::time::timeout(Duration::from_secs(10), renewed).await;
+        let done = deck.is_renewed_soon().await;
         renewer.abort();
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(done.is_ok(), "the daemon didn't renew the login");
+        assert!(done, "the daemon didn't renew the login");
+    }
+
+    /// The daemon can start while the machine is too busy to read the terminal's PATH.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn renewal_finds_claude_once_the_terminal_path_can_be_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let deck = ExpiringLogin::new();
+        // Signed in later: a renewal that failed isn't tried again for minutes.
+        let later = deck.login.with_extension("later");
+        std::fs::rename(&deck.login, &later).unwrap();
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let (path, count) = (deck.path(), asked.clone());
+        // Not `None` at first: that would search this process's own PATH and could run the real `claude`.
+        let login_path = move || Some(if count.fetch_add(1, Ordering::SeqCst) == 0 { "/no-claude-here".to_owned() } else { path.clone() });
+        let renewer = tokio::spawn(keep_claude_signed_in(Default::default(), deck.root.join("data"), login_path, Duration::from_millis(50)));
+        let asked_again = async {
+            while asked.load(Ordering::SeqCst) < 2 { tokio::time::sleep(Duration::from_millis(20)).await; }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), asked_again).await;
+        std::fs::rename(&later, &deck.login).unwrap();
+        let done = deck.is_renewed_soon().await;
+        renewer.abort();
+        assert!(done, "the PATH from the start was kept");
     }
 }

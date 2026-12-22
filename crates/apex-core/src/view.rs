@@ -143,7 +143,7 @@ const STATUS_FORMAT_SYSTEM: &str = "Status updates (check results, failures, mer
 const STATUS_EMOJIS_ON_SYSTEM: &str = "Status emojis are on in this thread. In status updates only, use at most one emoji per line, always at the front of the line (for example 🔴 failed, ✅ passed, 👉 link, 🛠️ action). Never put emojis in the small print or in ordinary replies.\n";
 
 /// Added only when status emojis are off, so both states are explicit.
-const STATUS_EMOJIS_OFF_SYSTEM: &str = "Do not add emojis to status updates in this thread.\n";
+pub(crate) const STATUS_EMOJIS_OFF_SYSTEM: &str = "Do not add emojis to status updates in this thread.\n";
 
 pub fn system_prompt(me: &ParticipantConfig, roster: &[ParticipantConfig]) -> String {
     system_prompt_with_status(me, roster, false)

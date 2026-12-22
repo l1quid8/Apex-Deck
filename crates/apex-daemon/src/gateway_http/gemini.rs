@@ -16,9 +16,10 @@ pub(super) fn command(
     target: &ResolvedTarget,
     body: &Value,
 ) -> Result<(apex_adapters::GatewayIsolation, tokio::process::Command), String> {
+    let path = state.login_path();
     let isolation = apex_adapters::GatewayIsolation::new_with_path(
         &target.config.backend,
-        state.login_path.as_deref(),
+        path.as_deref(),
     )
     .map_err(|e| e.to_string())?;
     // Strict headless mode refuses every native action, including reads. Deny
@@ -37,7 +38,7 @@ pub(super) fn command(
         args.extend(["--effort".into(), effort.clone()]);
     }
     let command = isolation
-        .command("agy", &args, state.login_path.as_deref())
+        .command("agy", &args, path.as_deref())
         .map_err(|e| e.to_string())?;
     Ok((isolation, command))
 }

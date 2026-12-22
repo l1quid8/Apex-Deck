@@ -121,7 +121,7 @@ impl Host {
                 .iter()
                 .any(|m| m.seq > seq && m.speaker == Speaker::Human)
         });
-        let act = pr_watch::next(w, &seen, now, owner, person_wrote, snapshot.options.status_emojis);
+        let act = pr_watch::next(w, &seen, now, owner, person_wrote, self.deck_emojis(&snapshot.options));
         match &act {
             Act::Nothing => return Ok(()),
             Act::Wake { note, .. } => {
@@ -180,13 +180,13 @@ impl Host {
                 && same_folder(Path::new(&w.root), &folder.path)
         });
         let context = format!("{} · https://github.com/{}/pull/{pr}", w.branch, w.repo);
-        let closed = format!("PR #{pr} was closed without merging.");
+        let closed = format!("{} **PR #{pr} was closed without merging.**", crate::deck_notes::CLOSED);
         let path = crate::assistant_git::external_path(Path::new(&w.root));
         let task_note = format!(
-            "{closed} Its task folder stays at {}.\n{context}",
+            "{closed}\n\nIts task folder stays at {}.\n\n{context}",
             path.display()
         );
-        let plain_note = format!("{closed}\n{context}");
+        let plain_note = format!("{closed}\n\n{context}");
         let deck = Speaker::Bot(ParticipantId::new("deck"));
         let first_seq = match w.close_since {
             Some(seq) => seq,
@@ -208,7 +208,7 @@ impl Host {
             .any(|m| {
                 m.origin_seq.unwrap_or(m.seq) >= first_seq
                     && m.speaker == deck
-                    && (m.text == task_note || m.text == plain_note)
+                    && [&task_note, &plain_note].iter().any(|note| crate::deck_notes::plain(&m.text) == crate::deck_notes::plain(note))
             });
         if !already_posted {
             let note = if folder.is_some() {
@@ -216,6 +216,7 @@ impl Host {
             } else {
                 &plain_note
             };
+            let note = &self.deck_voice(&handle, note.clone());
             // Commit the note before announcing it. A storage error rolls
             // back the append, leaving the next pass free to retry it.
             drop(
@@ -278,6 +279,7 @@ impl Host {
         }
         let handle = self.handle(room)?;
         let _checkout = handle.lock_checkout().await?;
+        let note = self.deck_voice(&handle, note);
         let batch = handle
             .runtime
             .begin_post_with_commit_keeping_default(

@@ -31,7 +31,7 @@ interface Props {
   live: boolean;
   /** Grow to maxShown rows on desktop, then glide older steps up as new steps arrive. */
   liveWindow?: boolean;
-  /** Desktop companion is visible below, so replace the active-row spinner with a quiet dot. */
+  /** The particle is visible below, so replace the active-row spinner with a quiet dot. */
   companion?: boolean;
   /** Start with every row shown. Defaults to folded while live. */
   initiallyOpen?: boolean;

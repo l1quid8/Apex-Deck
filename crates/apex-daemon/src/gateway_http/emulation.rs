@@ -249,7 +249,7 @@ async fn run_text(
 ) -> Result<(Value, Value), String> {
     use apex_core::Participant;
     let participant = CliParticipant::new(target.config.clone()).with_context(&BuildContext {
-        path: state.login_path.clone(),
+        path: state.login_path(),
         data_dir: Some(state.data_dir.clone()),
         ..Default::default()
     }).with_tools_disabled();
@@ -291,9 +291,9 @@ async fn run_text(
 #[cfg(target_os = "linux")]
 async fn deck_claude_login(state: &GatewayHttpState, scratch: &Path) -> Result<Option<PathBuf>, String> {
     use apex_adapters::linux_jail::{home, refresh};
-    let path = state.login_path.as_deref();
+    let path = state.login_path();
+    let program = apex_adapters::executable_program("claude", path.as_deref());
     let search = path.map(std::ffi::OsString::from).unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
-    let program = apex_adapters::executable_program("claude", path);
     refresh::ensure(&apex_adapters::OwnedProcessRegistry::default(), &state.data_dir, AgentTool::ClaudeCode, &program, &search)
         .await
         .map_err(|error| error.to_string())?;
@@ -359,7 +359,7 @@ fn command(
             command.env(name, value);
         }
     }
-    if let Some(path) = &state.login_path {
+    if let Some(path) = state.login_path() {
         command.env("PATH", path);
     }
     if let Some(folder) = login {
@@ -742,5 +742,34 @@ mod argument_retry_tests {
         let args: Value = serde_json::from_str(message["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["path"], r#"C:\Users\a"#);
         assert_ne!(reason(r#"{"other":"C:\Users\a"}"#, json!({})), INVALID_ARGUMENT_JSON);
+    }
+}
+
+#[cfg(test)]
+mod login_path_tests {
+    use super::*;
+
+    /// The gateway can start while the Mac is too busy to read the terminal's PATH.
+    #[test]
+    fn a_path_unknown_when_the_gateway_started_is_used_once_it_is_known() {
+        let dir = std::env::temp_dir().join(format!("gateway-late-path-{}", crate::identity::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let known = Arc::new(std::sync::Mutex::new(None));
+        let source = Arc::clone(&known);
+        let state = GatewayHttpState::with_login_path(
+            dir.clone(),
+            Arc::new(crate::gateway_keys::GatewayKeys::load(&dir).unwrap()),
+            move || source.lock().unwrap().clone(),
+        );
+        let target = super::super::resolve_model_target(&dir, "claude/default", None).unwrap();
+        let path = || {
+            let command = command(&state, &dir, &json!({}), &target, None, None).unwrap();
+            let path = command.as_std().get_envs().find(|(name, _)| *name == "PATH").and_then(|(_, value)| value);
+            path.map(|value| value.to_string_lossy().into_owned())
+        };
+        assert_ne!(path().as_deref(), Some("/late/bin:/usr/bin"));
+        *known.lock().unwrap() = Some("/late/bin:/usr/bin".to_owned());
+        assert_eq!(path().as_deref(), Some("/late/bin:/usr/bin"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

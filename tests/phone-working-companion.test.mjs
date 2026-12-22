@@ -47,31 +47,56 @@ test("phoneCompanionMode picks full, gentle, waiting and the offline fallback", 
   assert.equal(phoneCompanionMode({ asking: false, planning: false, phase: "thinking", offline: true }), null);
 });
 
-test("the working line shows the companion instead of the three dots", () => {
+test("the working line shows one particle instead of the three dots", () => {
   const html = turn();
   assert.match(html, /class="lc"/);
   assert.match(html, /data-mode="full"/);
+  assert.equal(html.match(/class="thinking-glyph"/g)?.length, 1);
   assert.doesNotMatch(html, /working-dots/);
-  assert.match(html, /<span class="lc-phrase"[^>]*role="status">Null is thinking…<\/span>/);
+  assert.match(html, /role="status">Null is thinking…<\/span>/);
   assert.match(html, /aria-label="Null: Null is thinking\. Show progress, 2 steps"/);
   assert.match(html, /class="ph-time">4s</);
   assert.match(html, /aria-label="Stop Null"/);
   assert.match(html, /ph-working-chevron/);
 });
 
-test("asking keeps the amber waiting line and its wording", () => {
+test("asking keeps the particle, the amber waiting line and its wording", () => {
   const html = turn({ doing: "Null is waiting for you…", asking: true, companion: "waiting" });
   assert.match(html, /class="ph-working asking"/);
   assert.match(html, /data-mode="waiting"/);
-  assert.match(html, /Null is waiting for you…/);
+  assert.match(html, /class="thinking-glyph"/);
+  assert.match(html, /class="lc-phrase" aria-hidden="true">Null is waiting for you…</);
   assert.doesNotMatch(html, /working-dots/);
 });
 
-test("gentle mode shows the truthful wording beside the companion", () => {
+test("writing keeps the particle beside the truthful wording", () => {
   const html = turn({ doing: "Null is writing…", companion: "gentle" });
   assert.match(html, /data-mode="gentle"/);
-  assert.match(html, /Null is writing…/);
+  assert.match(html, /class="thinking-glyph"/);
+  assert.match(html, /class="lc-phrase" aria-hidden="true">Null is writing…</);
   assert.doesNotMatch(html, /working-dots/);
+});
+
+test("work builds up above the working line, as on desktop, and what is queued stays below it", () => {
+  const html = turn({
+    open: true,
+    children: React.createElement("div", { id: "ph-progress-null" }, "Read a file"),
+    footer: React.createElement("p", null, "1 queued"),
+  });
+  const at = (text) => {
+    const index = html.indexOf(text);
+    assert.ok(index >= 0, `${text} is on the page`);
+    return index;
+  };
+  assert.ok(at("<span>Null</span>") < at("Read a file"), "the name comes first");
+  assert.ok(at("Read a file") < at('class="ph-working"'), "then the work, with the working line under it");
+  assert.ok(at('class="ph-working"') < at("1 queued"), "then what comes next");
+});
+
+test("the arrow points up to where the work opens, and down to fold it away", () => {
+  const phone = readFileSync(new URL("../src/phone/phone.css", import.meta.url), "utf8");
+  assert.match(phone, /\n\.ph-working-chevron \{[^}]*transform: rotate\(180deg\)/);
+  assert.match(phone, /\n\.ph-live\.open \.ph-working-chevron \{ transform: none; \}/);
 });
 
 test("a turn without a companion keeps the original three-dot fallback", () => {
@@ -83,23 +108,14 @@ test("a turn without a companion keeps the original three-dot fallback", () => {
   }
 });
 
-test("the icon stays tied to the wording size on phone as on desktop", () => {
+test("the particle stays tied to the wording size on phone as on desktop", () => {
   const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const glyph = readFileSync(new URL("../src/thinkingGlyph.css", import.meta.url), "utf8");
   const phone = readFileSync(new URL("../src/phone/phone.css", import.meta.url), "utf8");
 
-  const lc = styles.match(/\.lc\s*\{[^}]*\}/s)?.[0] ?? "";
-  assert.match(lc, /--lc-art:\s*1\.08em/);
-  assert.match(lc, /--lc-slot:\s*1\.54em/);
-  assert.match(lc, /font-size:\s*13px/);
-
-  // Phone rules must not replace the em sizing with an oversized fixed-pixel icon.
-  const rules = [...phone.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
-  for (const [, selector, body] of rules) {
-    if (!/\.lc(?:-art|-slot|-mover|-rotor)?\b/.test(selector)) continue;
-    for (const [, value] of body.matchAll(/(?:width|height)\s*:\s*([\d.]+)px/g)) {
-      assert.ok(Number(value) <= 16, `${selector.trim()} sets a ${value}px companion box; keep it em-based`);
-    }
-  }
+  assert.match(styles.match(/\n\.lc\s*\{[^}]*\}/s)?.[0] ?? "", /font-size:\s*13px/);
+  assert.match(glyph, /\.thinking-glyph \{[^}]*width: 1\.7em;\s*height: 1\.7em;/);
+  assert.doesNotMatch(phone, /\.thinking-glyph/, "the phone must not resize the particle on its own");
 
   // The phone working line takes the free space and lets the words ellipsize.
   assert.match(phone, /\.ph-working\s+\.lc\s*\{[^}]*flex:\s*1 1 auto/);
