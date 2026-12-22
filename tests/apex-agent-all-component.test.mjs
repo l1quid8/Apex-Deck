@@ -31,7 +31,7 @@ const source = fs.readFileSync(new URL('../src/ApexAgentAll.tsx', import.meta.ur
 const compiled = transform(source.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''), { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
 const { React, ThreadComposerBox, ComposerModeControls } = sharedComposerSurface();
 const textOf = node => node?.type === LegacyBadgeStub ? 'Imported · unverified' : typeof node === 'string' || typeof node === 'number' ? String(node) : node?.type === MarkdownStub ? node.props.text : node?.children?.map(textOf).join('') ?? '';
-const find = (node, predicate) => !node || typeof node !== 'object' ? null : predicate(node) ? node : node.children?.map(child => find(child, predicate)).find(Boolean) ?? null;
+const find = (node, predicate) => !node || typeof node !== 'object' ? null : predicate(node) ? node : (node.type === ApexAgentComposerToolsStub && node.props?.render && !node.props.phone ? [node.props.render(null, null)] : (node.children ?? [])).map(child => find(child, predicate)).find(Boolean) ?? null;
 const evidence = { sourceId: 'file:test-report.md', label: 'test-report.md', observedAt: 1, excerpt: 'Login tests failed.' };
 const message = (id, role, at) => ({ id, role, at, text: `Message ${id}`, evidence: [evidence] });
 const monitor = (workspaceId, messages = [], extras = {}) => ({ workspaceId, messages, findings: [], paused: false, ...extras });
@@ -1434,6 +1434,18 @@ test('same-value external assistant draft writes end history browsing', () => {
   const field = historyInput('Message mobile'); field.selectionStart = field.selectionEnd = field.value.length;
   input.props.onKeyDown(historyEvent(field, 'ArrowDown'));
   assert.equal(find(h.render(), n => n.type === 'textarea').props.value, 'Message mobile');
+});
+
+test('desktop composer renders attachment previews above ThreadComposerBox, not inside it', () => {
+  const { lane } = personalLane([], []);
+  const h = harness({ embedded: true, personal: lane, workspaces: [], monitors: [] });
+  const tree = h.render();
+  const stub = find(tree, n => n.type === ApexAgentComposerToolsStub);
+  const rendered = stub.props.render('TOOLS', 'TRAY');
+  const [trayNode, boxNode] = rendered.children;
+  assert.equal(trayNode, 'TRAY');
+  assert.equal(boxNode.props.className, 'composer-box');
+  assert.equal(boxNode.children[0], 'TOOLS');
 });
 test('attachment ownership takes priority over a different mentioned project during recall', () => {
   const h = harness({ workspaces: projects, monitors: [monitor('mobile', [message('mobile', 'human', 20)]), monitor('billing', [message('billing', 'human', 10)])] }, { effects: true });

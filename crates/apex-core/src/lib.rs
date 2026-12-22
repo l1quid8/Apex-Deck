@@ -13,6 +13,7 @@ mod approval;
 pub mod agent_copies;
 mod print_scope;
 pub use print_scope::PrintScope;
+pub mod auto_compact;
 pub mod computer_live;
 pub mod concurrent;
 pub mod git_settings;
@@ -33,7 +34,7 @@ pub mod work_steps;
 pub mod plan_steps;
 pub use plan_steps::{plan_steps, PlanRun, PlanRunState, PlanRunStep, PlanStep, PlanStepState};
 
-pub use concurrent::{copy_turn_line, read_only_line, shared_folder_line, task_turn_line, ConcurrentRoom, CopyGrant, CopyProvider, MakeCopy, TurnBatch, TurnStartHook, TurnLifecycleHook};
+pub use concurrent::{copy_turn_line, read_only_line, shared_folder_line, task_turn_line, AutoCompactHook, ConcurrentRoom, CopyGrant, CopyProvider, MakeCopy, TurnBatch, TurnStartHook, TurnLifecycleHook};
 pub use approval::{ActionKind, AllowedRule, ApprovalDesk, Approver, Decision, FileChange, NoApprover, PlanAnswer, ProposedAction};
 pub use mention::{mention_clash, mention_for, mentioned_words, mentions_handle, names, parse_mentions, MentionTarget};
 pub use participant::{
@@ -44,7 +45,7 @@ pub use sub_thread_seed::{quote, SeedMessage, SubThreadSeed, MAX_SEED_CHARS};
 pub use room::{decide_room_action, ChangeRecord, ClientMessageRecord, ClientMessageRequest, ClientMessageState, Compaction, Room, RoomEvent, RoomKind, RoomOptions, RoomSnapshot, TurnPolicy};
 pub use write_gate::{CheckoutWriteGate, WriteLease, WriteWaitError};
 pub use types::{
-    Access, AgentAppearance, AgentTool, Backend, ContextUse, MediaSettings, Message, MessageOrigin, ModelChoice, ParticipantConfig, ParticipantId, PlanUsage, Speed,
+    Access, AgentAppearance, AgentTool, Backend, ContextUse, FormerParticipant, MediaSettings, Message, MessageOrigin, ModelChoice, ParticipantConfig, ParticipantId, PlanUsage, Speed,
     PlanWindow, ResetCredit, ResetCredits, Speaker, TokenTotals,
 };
 pub use view::{render_conversation, render_follow_up, render_prompt, render_view, render_view_after, set_user_identity, system_prompt, user_identity, Role, ViewTurn, ANTIGRAVITY_PROGRESS_INSTRUCTIONS, PASS_TOKEN};

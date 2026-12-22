@@ -14,8 +14,8 @@ use crate::approval::{ApprovalDesk, Approver, Decision, FileChange, ProposedActi
 use crate::mention::{parse_mentions, MentionTarget};
 use crate::participant::{Participant, ParticipantError, Progress, ProgressSink, Reply, TurnRequest};
 use crate::participant_holds::{HeldMessage, ParticipantHolds};
-use crate::types::{AgentTool, Message, ParticipantConfig, ParticipantId, PlanWindow, Speaker, TokenTotals};
-use crate::view::{answers_system_for_capability, GeneratedUiCapability, pinned_section, render_view_hiding, system_prompt_with_status, Role, ViewTurn, COMPACT_ASK, COMPACT_SYSTEM, MAX_PIN_CHARS, PASS_TOKEN};
+use crate::types::{AgentTool, FormerParticipant, Message, ParticipantConfig, ParticipantId, PlanWindow, Speaker, TokenTotals};
+use crate::view::{answers_system_for_capability, GeneratedUiCapability, pinned_section, render_view_with_former, system_prompt_with_former, Role, ViewTurn, COMPACT_ASK, COMPACT_SYSTEM, MAX_PIN_CHARS, PASS_TOKEN};
 
 /// Who answers a human message that does not @mention anyone.
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -566,6 +566,9 @@ pub struct RoomSnapshot {
     #[serde(default, skip_serializing_if = "RoomKind::is_work")]
     pub kind: RoomKind,
     pub participants: Vec<ParticipantConfig>,
+    /// Participants removed from this room, kept so remaining agents do not `@mention` them.
+    #[serde(default, rename = "formerParticipants", skip_serializing_if = "Vec::is_empty")]
+    pub former_participants: Vec<FormerParticipant>,
     /// Temporary agent copies in this thread: copy id to the original's id.
     /// Older builds ignore it and show a copy as an ordinary agent.
     #[serde(default, rename = "agentCopies", skip_serializing_if = "HashMap::is_empty")]
@@ -655,6 +658,7 @@ impl RoomSnapshot {
             kind: self.kind,
             // Copies belong to the source thread's turns, folders and branches.
             participants: self.participants.iter().filter(|p| !self.agent_copies.contains_key(&p.id)).cloned().collect(),
+            former_participants: self.former_participants.clone(),
             agent_copies: HashMap::new(),
             transcript: self.transcript[..upto].to_vec(),
             options: self.options,
@@ -691,6 +695,7 @@ pub struct Room {
     kind: RoomKind,
     checklists: Checklists,
     roster: Vec<Arc<dyn Participant>>,
+    former_participants: Vec<FormerParticipant>,
     /// Copy id to original id; see `crate::agent_copies`.
     agent_copies: HashMap<ParticipantId, ParticipantId>,
     transcript: Vec<Message>,
@@ -764,6 +769,7 @@ impl Room {
             import_profiles: self.import_profiles.clone(),
             kind: self.kind,
             participants: self.configs(),
+            former_participants: self.former_participants.clone(),
             agent_copies: self.agent_copies.clone(),
             transcript: self.transcript.clone(),
             options: self.options,
@@ -807,6 +813,7 @@ impl Room {
                 copies
             },
             roster,
+            former_participants: snapshot.former_participants,
             curations: curation::keep_valid(snapshot.curations, snapshot.transcript.len()),
             curate_from: 0,
             journal_path: Arc::default(),
@@ -843,6 +850,7 @@ impl Room {
             reply_model: None,
             kind: RoomKind::Work,
             roster,
+            former_participants: Vec::new(),
             agent_copies: HashMap::new(),
             transcript: Vec::new(),
             checklists: Arc::new(Mutex::new(HashMap::new())),
@@ -923,6 +931,7 @@ impl Room {
         if self.has(&participant.config().id) {
             return false;
         }
+        self.former_participants.retain(|f| f.id != participant.config().id);
         self.roster.push(participant);
         true
     }
@@ -964,6 +973,7 @@ impl Room {
         let id = participant.config().id.clone();
         match self.roster.iter_mut().find(|p| p.config().id == id) {
             Some(slot) => {
+                self.former_participants.retain(|f| f.id != id);
                 *slot = participant;
                 true
             }
@@ -985,6 +995,17 @@ impl Room {
     /// Remove a participant. Its past messages stay in the transcript.
     pub fn remove_participant(&mut self, id: &ParticipantId) -> bool {
         let before = self.roster.len();
+        if !self.agent_copies.contains_key(id) {
+            if let Some(config) = self.roster.iter().find(|p| &p.config().id == id).map(|p| p.config()) {
+                let entry = FormerParticipant {
+                    id: config.id.clone(),
+                    display_name: config.display_name.clone(),
+                    mention: crate::mention::mention_for(config),
+                };
+                self.former_participants.retain(|f| &f.id != id);
+                self.former_participants.push(entry);
+            }
+        }
         self.roster.retain(|p| &p.config().id != id);
         self.import_profiles.remove(id.as_str());
         self.agent_copies.remove(id);
@@ -1001,6 +1022,7 @@ impl Room {
         for record in self.client_messages.values_mut() { record.human_seq = None; record.reply_seqs.clear(); }
         self.pins = self.pins.iter().map(|pin| response_pin_parts(pin).map_or_else(|| pin.clone(), |(_, text)| text.to_string())).collect();
         self.transcript.clear();
+        self.former_participants.clear();
         self.checklists.lock().unwrap().clear();
         self.plan_runs.lock().unwrap().clear();
         self.cursors.clear();
@@ -1108,7 +1130,7 @@ impl Room {
         let (start, summary) = self.interactive_history();
         let history: Vec<_> = self.transcript[start..].iter().filter(|m| !m.from_print_run()).cloned().collect();
         // No parent preface here: summarized, it would come back on top of itself every turn.
-        let mut turns = render_view_hiding(None, summary, &history, &self.hidden_ranges(), &outsider, &self.configs());
+        let mut turns = render_view_with_former(None, summary, &history, &self.hidden_ranges(), &outsider, &self.configs(), &self.former_participants);
         turns.push(ViewTurn { role: Role::User, content: COMPACT_ASK.to_string() });
         let request = TurnRequest { computer: None, effort_override: None, access: Some(crate::Access::Read), system: COMPACT_SYSTEM.to_string(), turns, unseen: Vec::new(), plan: false, cwd: None, ..Default::default() };
 
@@ -1712,7 +1734,15 @@ impl Room {
     }
 
     pub(crate) fn turn_system(&self, config: &ParticipantConfig, answers: bool, capability: GeneratedUiCapability, plan: bool) -> String {
-        let mut system = system_prompt_with_status(config, &self.configs(), self.options.status_emojis) + &pinned_section(&self.pins)
+        let configs = self.configs();
+        let has_unknown_former = self.transcript.iter().any(|m| {
+            matches!(&m.speaker, Speaker::Bot(id) if id.as_str() != "deck"
+                && !configs.iter().any(|c| &c.id == id)
+                && !self.former_participants.iter().any(|f| &f.id == id)
+                && crate::agent_copies::original_in_copy_id(id.as_str()).is_none())
+        });
+        let mut system = system_prompt_with_former(config, &configs, self.options.status_emojis, &self.former_participants, has_unknown_former)
+            + &pinned_section(&self.pins)
             + &if curation::stands(&self.curations) { curation::journal_section(self.journal_path.lock().unwrap().as_deref()) } else { String::new() }
             + &self.checklist_section(&config.id)
             // Before Plan mode's text: next_steps_request cuts that off the end.
@@ -1768,7 +1798,7 @@ impl Room {
         let parent_command = effective_access == crate::Access::Full && participant.config().has_deck_cli()
             && !matches!(participant.config().backend, crate::Backend::OpenAiCompatible { .. });
         let preface = self.sub_thread_seed.as_ref().map(|seed| seed.preface(parent_command));
-        let turns = render_view_hiding(preface.as_deref(), summary, &visible_view, &hidden, id, &configs);
+        let turns = render_view_with_former(preface.as_deref(), summary, &visible_view, &hidden, id, &configs, &self.former_participants);
         let request = TurnRequest {
             admin:None,
             delegation_turn: None,
@@ -1788,6 +1818,7 @@ impl Room {
             unseen,
             plan,
             cwd: None,
+            auto_compact: false,
         };
         Some((participant, request, shown))
     }
@@ -2792,5 +2823,32 @@ mod approver_tests {
         assert_eq!(drained.dropped_skills, vec!["missing-skill"]);
         let (_, req) = room.request_for(&a).unwrap();
         assert!(req.notes.contains("Deck Skill: Security Review (security-review)"));
+    }
+
+    #[test]
+    fn removed_participants_stay_in_context_until_readded_or_cleared() {
+        let helius = Arc::new(crate::testing::ScriptedParticipant::new("helius", &["hi"]));
+        let null = Arc::new(crate::testing::ScriptedParticipant::new("null", &["bye"]));
+        let mut room = Room::new(vec![helius.clone(), null.clone()], RoomOptions::default());
+        futures::executor::block_on(room.post_human("@null hello", &|_| {}));
+        assert!(room.remove_participant(&ParticipantId::new("null")));
+        let snap = room.snapshot();
+        assert_eq!(snap.former_participants.len(), 1);
+        assert_eq!(snap.former_participants[0].id.as_str(), "null");
+
+        let restored = Room::restore(vec![helius.clone()], snap);
+        let (_, req) = restored.request_for(&ParticipantId::new("helius")).unwrap();
+        assert!(req.system.contains("No longer in the room (do not @mention them):"), "{}", req.system);
+        assert!(req.system.contains("null"), "{}", req.system);
+
+        // Re-adding removes from former_participants.
+        let mut readded = restored;
+        assert!(readded.add_participant(null.clone()));
+        assert!(readded.snapshot().former_participants.is_empty());
+
+        // Clearing after removal forgets former participants too.
+        assert!(readded.remove_participant(&ParticipantId::new("null")));
+        readded.clear();
+        assert!(readded.snapshot().former_participants.is_empty());
     }
 }

@@ -486,6 +486,7 @@ impl Participant for OpenAiCompatParticipant {
         // Set once the server has said it takes no pictures: this reply goes
         // on without them, and is never asked a second time.
         let mut images_off = false;
+        let mut auto_compact_tries = 0usize;
         let mut rounds: Vec<Usage> = Vec::new();
         let mut last_context_reported = false;
         let mut stopped_early = false;
@@ -589,6 +590,17 @@ impl Participant for OpenAiCompatParticipant {
                     images_off = true;
                     computer_images.clear();
                     turn = turn.map(|turn| turn.with_can_read_images(false));
+                    continue;
+                }
+                if request.auto_compact
+                    && auto_compact_tries < 2
+                    && matches!(status.as_u16(), 400 | 413 | 422)
+                    && apex_core::auto_compact::is_context_overflow(&lower)
+                    && compact_messages_for_context(&mut messages)
+                {
+                    auto_compact_tries += 1;
+                    computer_images.clear();
+                    on_progress(Progress::Activity("Context limit reached — trimming older context and retrying…"));
                     continue;
                 }
                 let snippet = provider_text(&text, 300, computer_content);
@@ -1030,6 +1042,95 @@ fn strip_reasoning(messages: &mut [Value]) {
             fields.remove("reasoning_content");
         }
     }
+}
+
+/// Shrink `messages` in-place after a context-window overflow error so an
+/// OpenAI-compatible turn (including a mid-tool-loop round) can retry without
+/// repeating completed tool calls. Never splits an assistant tool_calls message
+/// from its tool responses.
+fn compact_messages_for_context(messages: &mut Vec<Value>) -> bool {
+    const MARKER: &str = "[Auto-compact: earlier context was trimmed automatically to fit the model's context window.]";
+    const TOOL_KEEP_HEAD: usize = 800;
+    const TOOL_KEEP_TAIL: usize = 200;
+    const TRUNCATED: &str = "\n...[truncated automatically to fit context window]...\n";
+
+    if messages.is_empty() {
+        return false;
+    }
+
+    // Find the start of the trailing tool exchange (or latest user turn) so we preserve it.
+    let mut keep_from = messages.len().saturating_sub(1);
+    while keep_from > 1 && messages[keep_from]["role"] == "tool" {
+        keep_from -= 1;
+    }
+    if keep_from > 1 && messages[keep_from]["role"] == "assistant" && messages[keep_from].get("tool_calls").is_some() {
+        // Preserve this assistant tool_calls message and all its following tool replies.
+    } else if keep_from > 1 {
+        keep_from = messages.len().saturating_sub(1);
+    }
+
+    // Pass 1: shorten oversized older tool outputs before dropping whole messages.
+    let mut changed = false;
+    for msg in messages.iter_mut().take(keep_from) {
+        if msg["role"] != "tool" {
+            continue;
+        }
+        if let Some(text) = msg["content"].as_str() {
+            let total = text.chars().count();
+            if total > TOOL_KEEP_HEAD + TOOL_KEEP_TAIL + TRUNCATED.len() + 200 {
+                let head: String = text.chars().take(TOOL_KEEP_HEAD).collect();
+                let tail: String = text.chars().skip(total - TOOL_KEEP_TAIL).collect();
+                msg["content"] = json!(format!("{head}{TRUNCATED}{tail}"));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        return true;
+    }
+
+    // Pass 2: drop the oldest chunk of messages between system (0) and `keep_from`,
+    // advancing the cut past any orphaned `tool` messages.
+    let start = if messages[0]["role"] == "system" { 1 } else { 0 };
+    if keep_from > start {
+        let already_marked = messages.get(start).and_then(|m| m["content"].as_str()) == Some(MARKER);
+        let effective_start = start + usize::from(already_marked);
+        if keep_from > effective_start {
+            let removable = keep_from - effective_start;
+            let mut drop_end = effective_start + (removable / 2).max(1);
+            drop_end = drop_end.min(keep_from);
+            while drop_end < keep_from && messages[drop_end]["role"] == "tool" {
+                drop_end += 1;
+            }
+            if drop_end > effective_start {
+                messages.drain(start..drop_end);
+                messages.insert(start, json!({ "role": "user", "content": MARKER }));
+                return true;
+            }
+        }
+    }
+
+    // Pass 3: shrink the middle of the largest remaining user text message if nothing else can drop.
+    let largest = messages
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter(|(_, m)| m["role"] == "user" || m["role"] == "tool")
+        .filter_map(|(i, m)| m["content"].as_str().map(|s| (i, s.chars().count())))
+        .max_by_key(|(_, len)| *len);
+    if let Some((index, total)) = largest {
+        if total > 4_000 {
+            let keep = total / 2;
+            let head_len = keep * 3 / 4;
+            let tail_len = keep - head_len;
+            let text = messages[index]["content"].as_str().unwrap_or("");
+            let head: String = text.chars().take(head_len).collect();
+            let tail: String = text.chars().skip(total - tail_len).collect();
+            messages[index]["content"] = json!(format!("{head}{TRUNCATED}{tail}"));
+            return true;
+        }
+    }
+    false
 }
 
 impl OpenAiCompatParticipant {
@@ -2116,6 +2217,40 @@ done
         }})).unwrap() };
         assert_eq!(OpenAiCompatParticipant::new(config()).tool_rounds_max, 300);
         assert_eq!(OpenAiCompatParticipant::new(config()).with_tool_rounds_max(0).tool_rounds_max, 1);
+    }
+
+    #[test]
+    fn auto_compact_trims_old_tool_outputs_without_splitting_latest_round() {
+        let huge = "x".repeat(5_000);
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "do task"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": huge}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "latest-result"}),
+        ];
+        assert!(super::compact_messages_for_context(&mut messages));
+        assert!(messages[3]["content"].as_str().unwrap().contains("truncated automatically"));
+        assert_eq!(messages[5]["content"], "latest-result");
+        // Second pass drops the oldest message; third pass drops the older assistant+tool pair together.
+        assert!(super::compact_messages_for_context(&mut messages));
+        assert!(super::compact_messages_for_context(&mut messages));
+        assert!(messages.iter().any(|m| m["content"] == "latest-result"));
+        assert!(messages.iter().all(|m| m["tool_call_id"] != "c1"));
+        assert!(messages.iter().any(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "c2"));
+    }
+
+    #[test]
+    fn auto_compact_shrinks_oversized_single_user_message() {
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "a".repeat(10_000)}),
+        ];
+        assert!(super::compact_messages_for_context(&mut messages));
+        let shrunk = messages[1]["content"].as_str().unwrap();
+        assert!(shrunk.len() < 10_000);
+        assert!(shrunk.contains("truncated automatically"));
     }
 }
 

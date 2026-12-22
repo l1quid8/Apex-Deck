@@ -181,6 +181,7 @@ import { folderCopyText } from "../threadCopy";
 import { ReplyDecisionCard, useReplyOffer } from "../ReplyDecisionCard";
 import { ReplySuggestionsSetting } from "../ReplySuggestionsSetting";
 import { TelemetryLayerSetting } from "../TelemetryLayerSetting";
+import { AutoCompactSetting } from "../AutoCompactSetting";
 import { AgentsOpenPullRequestsSetting } from "../AgentsOpenPullRequestsSetting";
 import { decisionPlace, visibleReply } from "../replyDecision";
 import { PhoneThreadGit } from "./PhoneThreadGit";
@@ -4156,6 +4157,13 @@ export function PhoneApp() {
                 return link.status === "online" && host?.supports("telemetry_layer_v1") &&
                   <div className="ph-srow ph-preference ph-suggestion-setting ph-telemetry-setting" key={`telemetry-${link.id}`}>
                     <TelemetryLayerSetting backend={host.backend} hostName={link.name} />
+                  </div>;
+              })}
+              {links.map(link => {
+                const host = phoneHost(link.id);
+                return link.status === "online" && host?.supports("auto_compact_v1") &&
+                  <div className="ph-srow ph-preference ph-suggestion-setting ph-auto-compact-setting" key={`auto-compact-${link.id}`}>
+                    <AutoCompactSetting backend={host.backend} hostName={link.name} />
                   </div>;
               })}
               <LockRow />
