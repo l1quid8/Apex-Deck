@@ -401,16 +401,99 @@ fn note_saved_during_worktree_setup_survives() {
     assert_eq!(finished.result_data.as_ref().unwrap()["queuedNotes"], json!(["Keep the old login page."]));
 }
 
+fn saved_baseline_commit(task: &AssistantTask) -> Value {
+    task.result_data.as_ref().unwrap()["baselineSnapshot"]["commit"].clone()
+}
+
+/// A baseline is a commit dated to the second, so a later capture differs.
+fn let_the_clock_pass_a_second() {
+    std::thread::sleep(Duration::from_millis(1100));
+}
+
+/// The held job stayed queued, and its worktree is at the saved baseline.
+fn assert_held_with_its_worktree(f: &Fixture, held: &AssistantTask) {
+    assert_eq!(held.status, TaskStatus::Queued, "{:?}", held.result);
+    assert!(held.attempts.is_empty());
+    let worktree = f.host.assistant_data_dir().join("apex-agent/tasks").join(&held.id).join("worktree");
+    assert!(worktree.join("tracked.txt").is_file());
+}
+
+fn assert_restarted_on_the_same_baseline(f: &Fixture, held: &AssistantTask) {
+    let finished = wait_for(f, &held.id);
+    assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_eq!(finished.attempts.len(), 1);
+    assert_eq!(saved_baseline_commit(&finished), saved_baseline_commit(held));
+}
+
 #[test]
 fn job_held_back_during_worktree_setup_still_records_the_worktree() {
     let f = fixture(Access::Full, ProjectTools::Full, Some(4));
     let (queued, release) = dispatch_and_hold_worktree_setup(&f);
-    f.host.change_assistant(&f.input.assistant_id, |assistant| { assistant.paused = true; Ok(()) }).unwrap();
+    let pause_assistant = |paused| f.host.change_assistant(&f.input.assistant_id, |assistant| { assistant.paused = paused; Ok(()) }).unwrap();
+    pause_assistant(true);
     std::fs::write(release, "").unwrap();
     let held = dispatch_settled(&f, &queued.id);
-    assert_eq!(held.status, TaskStatus::Queued, "{:?}", held.result);
-    assert!(held.attempts.is_empty());
-    let data = held.result_data.unwrap();
+    assert_held_with_its_worktree(&f, &held);
+    let data = held.result_data.as_ref().unwrap();
     assert_ne!(data["executionPath"], json!(f.input.project.cwd));
     assert!(std::path::Path::new(data["executionPath"].as_str().unwrap()).join("tracked.txt").is_file());
+    let_the_clock_pass_a_second();
+    pause_assistant(false);
+    f.host.redispatch_recovered_queued().unwrap();
+    assert_restarted_on_the_same_baseline(&f, &held);
+}
+
+#[test]
+fn job_paused_during_worktree_setup_restarts_when_resumed() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let (queued, release) = dispatch_and_hold_worktree_setup(&f);
+    owner_action(&f, &queued.id, "pause", None);
+    let held = dispatch_settled(&f, &queued.id);
+    assert_held_with_its_worktree(&f, &held);
+    std::fs::write(release, "").unwrap();
+    let_the_clock_pass_a_second();
+    owner_action(&f, &queued.id, "resume", None);
+    assert_restarted_on_the_same_baseline(&f, &held);
+}
+
+/// Saves a note while the dispatch is inside the baseline capture, held there
+/// by a Git filter on a changed file.
+#[cfg(unix)]
+fn note_saved_during_capture(mode: TaskMode) {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let mut queued = task(&f, &receipt);
+    if mode == TaskMode::InPlace {
+        let mut data = queued.result_data.clone().unwrap();
+        data["mode"] = json!(mode);
+        queued = f.host.assistant_tasks.set_result_data(&queued.id, queued.revision, &queued.owner, Some(data)).unwrap();
+    }
+    let root = std::path::Path::new(&f.input.project.cwd);
+    let (script, entered, release) = (f.base.join("hold.sh"), f.base.join("capture-entered"), f.base.join("capture-release"));
+    std::fs::write(&script, format!(
+        "touch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done\ncat\n",
+        entered.display(), release.display(),
+    )).unwrap();
+    assert!(crate::project_process::fixture_git_command().current_dir(root).args(["config", "filter.hold.clean", &format!("sh '{}'", script.display())]).status().unwrap().success());
+    std::fs::write(root.join(".git/info/attributes"), "tracked.txt filter=hold\n").unwrap();
+    std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+    f.host.dispatch_queued(&queued).unwrap();
+    eventually("the capture to start", || entered.exists());
+    owner_action(&f, &queued.id, "note", Some("Keep the old login page."));
+    std::fs::write(release, "").unwrap();
+    let finished = wait_for(&f, &queued.id);
+    assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_eq!(finished.result_data.as_ref().unwrap()["queuedNotes"], json!(["Keep the old login page."]));
+}
+
+#[cfg(unix)]
+#[test]
+fn note_saved_during_the_isolated_capture_survives() {
+    note_saved_during_capture(TaskMode::Isolated);
+}
+
+#[cfg(unix)]
+#[test]
+fn note_saved_during_the_in_place_capture_survives() {
+    note_saved_during_capture(TaskMode::InPlace);
 }

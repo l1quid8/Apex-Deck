@@ -512,12 +512,13 @@ fn task_base(root: &Path, data_dir: &Path, task_id: &str) -> Result<PathBuf, Str
     task_dir(&data, task_id)
 }
 
-/// Create or reopen the task's detached worker checkout at its captured baseline.
-pub fn prepare_worktree(
+/// Check that a baseline is still usable and name the checkout and the folder
+/// that holds this task's worktree.
+fn worktree_home(
     snapshot: &GitSnapshot,
     task_id: &str,
     data_dir: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, PathBuf), String> {
     let root = checkout_root(data_dir, &snapshot.root)?;
     if root != snapshot.root || !safe_component(task_id) {
         return Err("Invalid task checkout or id.".into());
@@ -533,16 +534,41 @@ pub fn prepare_worktree(
         return Err("The task baseline commit is unavailable.".into());
     }
     let worker_parent = task_base(&root, data_dir, task_id)?;
-    std::fs::create_dir_all(&worker_parent).map_err(|e| e.to_string())?;
-    let path = std::fs::canonicalize(&worker_parent)
+    Ok((root, worker_parent))
+}
+
+fn worktree_path(worker_parent: &Path) -> Result<PathBuf, String> {
+    Ok(std::fs::canonicalize(worker_parent)
         .map_err(|e| e.to_string())?
-        .join("worktree");
+        .join("worktree"))
+}
+
+/// Whether the folder is its own checkout with this commit at HEAD.
+fn worktree_is_at(data_dir: &Path, path: &Path, commit: &str) -> Result<bool, String> {
+    let existing = checkout_root(data_dir, path)?;
+    let head = git(data_dir, &existing, &["rev-parse", "HEAD"])?;
+    Ok(std::fs::canonicalize(path).ok().as_ref() == Some(&existing) && head.trim() == commit)
+}
+
+/// Whether this task already has its worktree at this baseline, so a later
+/// start must keep the baseline to use it.
+pub(crate) fn has_task_worktree(snapshot: &GitSnapshot, task_id: &str, data_dir: &Path) -> bool {
+    worktree_home(snapshot, task_id, data_dir)
+        .and_then(|(_, parent)| worktree_path(&parent))
+        .is_ok_and(|path| path.exists() && worktree_is_at(data_dir, &path, &snapshot.commit).unwrap_or(false))
+}
+
+/// Create or reopen the task's detached worker checkout at its captured baseline.
+pub fn prepare_worktree(
+    snapshot: &GitSnapshot,
+    task_id: &str,
+    data_dir: &Path,
+) -> Result<PathBuf, String> {
+    let (root, worker_parent) = worktree_home(snapshot, task_id, data_dir)?;
+    std::fs::create_dir_all(&worker_parent).map_err(|e| e.to_string())?;
+    let path = worktree_path(&worker_parent)?;
     if path.exists() {
-        let existing = checkout_root(data_dir, &path)?;
-        let head = git(data_dir, &existing, &["rev-parse", "HEAD"])?;
-        if std::fs::canonicalize(&path).ok().as_ref() == Some(&existing)
-            && head.trim() == snapshot.commit
-        {
+        if worktree_is_at(data_dir, &path, &snapshot.commit)? {
             return Ok(path);
         }
         return Err("The task worktree path already belongs to another checkout.".into());

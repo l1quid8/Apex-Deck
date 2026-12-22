@@ -811,11 +811,16 @@ impl Host {
             .await
             .map_err(|e| format!("Could not reserve checkout: {e:?}"))?) };
         task = self.fresh_queued_task(&task.id)?;
+        let baseline = if input.mode == TaskMode::ReadOnly { None } else {
+            let baseline = assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?;
+            // The capture runs many Git commands; keep what was saved meanwhile.
+            task = self.fresh_queued_task(&task.id)?;
+            Some(baseline)
+        };
         let mut baseline_data = task.result_data.clone().unwrap_or_else(|| initial_task_data(input, &profiles));
         baseline_data["leaseHeld"] = json!(input.mode != TaskMode::ReadOnly);
         baseline_data["executionPath"] = json!(owner.cwd);
-        if input.mode != TaskMode::ReadOnly {
-            let baseline = assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?;
+        if let Some(baseline) = baseline {
             baseline_data["baselineSnapshot"] = json!(baseline);
             baseline_data["exclusions"] = json!(baseline.exclusions);
         }
@@ -997,8 +1002,18 @@ impl Host {
             .await
             .map_err(|e| format!("Could not capture the isolated task baseline: {e:?}"))?;
         task = self.fresh_queued_task(&task.id)?;
-        let baseline = assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?;
+        // A job held back after its worktree was made keeps that baseline: the
+        // worktree can only be reused at the same commit.
+        let saved = task.result_data.as_ref()
+            .and_then(|data| serde_json::from_value::<assistant_git::GitSnapshot>(data["baselineSnapshot"].clone()).ok())
+            .filter(|saved| assistant_git::has_task_worktree(saved, &task.id, self.assistant_data_dir()));
+        let baseline = match saved {
+            Some(saved) => saved,
+            None => assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?,
+        };
         drop(lease);
+        // The capture runs many Git commands; keep what was saved meanwhile.
+        task = self.fresh_queued_task(&task.id)?;
         let mut startup_data = task.result_data.clone().unwrap_or_else(|| json!({}));
         startup_data["mode"] = json!(TaskMode::Isolated);
         startup_data["checks"] = json!(input.checks);
@@ -1090,8 +1105,7 @@ impl Host {
             serde_json::to_value(&prepared.workers).map_err(|e| e.to_string())?;
         result_data["leaseHeld"] = json!(false);
         // The worktree exists now, so record it even if the job may no longer
-        // start: Retry and cleanup need it. A job started elsewhere keeps its
-        // own record.
+        // start. A job started elsewhere keeps its own record.
         if latest.attempts.is_empty() {
             self.assistant_tasks
                 .set_result_data(&latest.id, latest.revision, owner, Some(result_data.clone()))
