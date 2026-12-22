@@ -7555,20 +7555,39 @@ impl Host {
     /// stay, so it can still be read. Refuses while the thread is busy. Takes
     /// `room_lifecycle`.
     pub(crate) fn retire_room_runtime(&self, id: &str) -> Result<(), String> {
-        let refuse_busy = || {
-            if self.handle(id).is_ok_and(|handle| handle.busy()) {
-                return Err("Stop this task and wait for its worker cleanup before archiving it.".to_string());
-            }
-            Ok(())
-        };
+        let busy = || "Stop this task and wait for its worker cleanup before archiving it.".to_string();
         {
             let _lifecycle = self.room_lifecycle.lock().unwrap();
-            refuse_busy()?;
+            if self.handle(id).is_ok_and(|handle| handle.busy()) {
+                return Err(busy());
+            }
         }
         self.retire_room_access(id)?;
         let _lifecycle = self.room_lifecycle.lock().unwrap();
-        refuse_busy()?;
-        self.retire_room_live_locked(id, self.handle(id).ok().as_ref());
+        let Ok(handle) = self.handle(id) else {
+            self.retire_room_live_locked(id, None);
+            return Ok(());
+        };
+        let _action = handle.checkout_action.try_write().map_err(|_| busy())?;
+        // As in `room_close`: a turn or command that already cloned this
+        // handle must neither start nor save once it is retired.
+        handle
+            .runtime
+            .retire_if_idle(|room| {
+                let snapshot = room.snapshot();
+                if snapshot
+                    .client_messages
+                    .values()
+                    .any(|record| record.state == apex_core::ClientMessageState::Running)
+                {
+                    return Err("Wait for the accepted messages to finish saving".into());
+                }
+                self.commit_client_snapshot(id, &handle, &snapshot)?;
+                handle.deleted.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .map_err(|why| if why.starts_with("room-busy:") { busy() } else { why })?;
+        self.retire_room_live_locked(id, Some(&handle));
         Ok(())
     }
 
@@ -17208,6 +17227,40 @@ done
         assert!(!t.workflow().unwrap().close_pending);
         assert_eq!(t.notes().len(), 1);
         assert!(t.host.task_branches.get("r", "a").unwrap().is_none());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archived_task_thread_is_not_watched_on_github() {
+        use crate::assistant_tasks::{HandoffPreparation, TaskDestination, TaskMode, TaskOwner};
+        let t = ship_thread(
+            "watch-archived",
+            &["a"],
+            &[("a", Access::Full, &["Built.\nDeck built {sha:a}"])],
+        );
+        t.runtime
+            .block_on(t.host.room_post("r".into(), "@a build".into()))
+            .unwrap();
+        let mut w = t.workflow().unwrap();
+        // Looking this up fails before reaching GitHub, so a lookup shows.
+        w.branch = "-unwatchable".into();
+        assert!(w.pr.is_none());
+        let owner = TaskOwner {
+            workspace_id: "workspace".into(),
+            cwd: t.repo.root().display().to_string(),
+            host_id: "local".into(),
+            conversation_id: "conversation".into(),
+        };
+        let task = t.host.assistant_tasks.prepare_handoff(HandoffPreparation {
+            request_id: "watched".into(), batch_id: "batch".into(), owner: owner.clone(), revision: 1,
+            original_request: "Fix it".into(), brief: "Fix it".into(),
+            destination: TaskDestination { thread_id: Some("r".into()), workers: vec!["a".into()], new_thread: false, new_thread_title: None },
+            mode: TaskMode::ReadOnly, review_criteria: vec![], lineage: None, context: None,
+        }).unwrap();
+        t.host.assistant_tasks.bind_execution(&task.id, task.revision, &owner, "r".into(), TaskMode::ReadOnly, Some(serde_json::json!({"archivedAtMs": 1}))).unwrap();
+
+        assert_eq!(t.runtime.block_on(t.host.watch_pull_request("r", w)), Ok(()));
         t.finish();
     }
 

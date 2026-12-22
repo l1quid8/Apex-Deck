@@ -175,7 +175,7 @@ impl Host {
         });
     }
 
-    async fn runner_tick(&self, room: &str, time: u64) -> Result<bool, String> {
+    pub(crate) async fn runner_tick(&self, room: &str, time: u64) -> Result<bool, String> {
         // Sleeping workers retry after maintenance; admitted ticks retain their
         // permit through provider work, state writes and cancellation cleanup.
         let Ok(_maintenance) = self.maintenance.enter() else {
@@ -187,6 +187,13 @@ impl Host {
             return Ok(false);
         };
         if snapshot.is_terminal() {
+            return Ok(false);
+        }
+        // A start that raced an archive can save a runner after archive removed
+        // them; it must never dispatch once the chat is opened to be read.
+        if self.refuse_archived_task_thread(room).is_err() {
+            self.runner_service.lock().unwrap().remove(room)?;
+            self.runner_changed(room);
             return Ok(false);
         }
         // A paused runner with nothing in flight is parked on the human. Do not

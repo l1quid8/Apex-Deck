@@ -1265,8 +1265,15 @@ impl Host {
         let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? else {
             return Ok(());
         };
-        let task = self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?;
-        match task.as_ref().and_then(archived_refusal) {
+        if entry.is_tombstoned() {
+            return Err("This execution thread was deleted.".into());
+        }
+        let task = self
+            .assistant_tasks
+            .get(&entry.task_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("The assistant task for this chat is missing.")?;
+        match archived_refusal(&task) {
             Some(refusal) => Err(refusal),
             None => Ok(()),
         }
@@ -1791,6 +1798,11 @@ impl Host {
                     self.recover_worker_cleanup(child)?;
                 }
                 self.recover_task_operations(&task.id)?;
+                // The conversation stays; only what is running for it goes.
+                // Before the lease release, which a refusal here can't undo.
+                if let Some(child) = &task.execution_thread_id {
+                    self.retire_room_runtime(child)?;
+                }
                 if task
                     .result_data
                     .as_ref()
@@ -1800,10 +1812,6 @@ impl Host {
                         .release(&task.id)
                 {
                     return Err("The task's project reservation could not be released; archive was stopped.".into());
-                }
-                // The conversation stays; only what is running for it goes.
-                if let Some(child) = &task.execution_thread_id {
-                    self.retire_room_runtime(child)?;
                 }
                 let disk_bytes = (task.mode == TaskMode::Isolated)
                     .then(|| {
@@ -3892,6 +3900,12 @@ mod tests {
             assert!(f.host.retire_room_runtime(&child).is_err());
             assert!(f.host.handle(&child).is_ok(), "a busy worker is left alone");
         }
+        {
+            let handle = f.host.handle(&child).unwrap();
+            let _reading = f.runtime.block_on(handle.room.lock());
+            assert!(f.host.retire_room_runtime(&child).is_err());
+            assert!(f.host.handle(&child).is_ok(), "a room in use is left alone");
+        }
         // Without its Git link the folder is no longer a checkout Deck will remove.
         std::fs::rename(worktree.join(".git"), worktree.join("git-link")).unwrap();
 
@@ -3976,6 +3990,81 @@ mod tests {
             assert_eq!(result, Err(ARCHIVED.to_string()), "{path}");
         }
         assert_eq!(f.host.room_state(child).unwrap()["snapshot"]["transcript"], transcript);
+    }
+
+    #[test]
+    fn archive_retires_handles_that_were_already_cloned() {
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-archive-clone");
+        let child = task.execution_thread_id.clone().unwrap();
+        let stale = f.host.handle(&child).unwrap();
+        let transcript = serde_json::to_value(f.host.store().room(&child).unwrap().unwrap().snapshot.transcript).unwrap();
+
+        f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
+
+        let posted = f.runtime.block_on(stale.runtime.begin_post("late", None, &|_| {}));
+        assert!(posted.is_err(), "a handle cloned before the archive must not admit a turn");
+        let saved = f.host.store().room(&child).unwrap().unwrap().snapshot.transcript;
+        assert_eq!(serde_json::to_value(saved).unwrap(), transcript);
+    }
+
+    #[test]
+    fn a_loop_saved_during_an_archive_is_removed_without_running() {
+        let f = fixture();
+        let child = archived_thread(&f, "req-archive-late-loop");
+        let transcript = f.host.room_state(child.clone()).unwrap()["snapshot"]["transcript"].clone();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        // Saved past the host's own check, as a start that raced the archive is.
+        f.host.runner_service.lock().unwrap().start(loop_start(&child, "late-loop"), now).unwrap();
+
+        assert!(!f.runtime.block_on(f.host.runner_tick(&child, now + 3_600_001)).unwrap());
+
+        assert!(f.host.runner_service.lock().unwrap().state(&child).unwrap().is_none());
+        assert_eq!(f.host.room_state(child).unwrap()["snapshot"]["transcript"], transcript);
+    }
+
+    #[test]
+    fn a_refused_teardown_leaves_an_in_place_task_archivable() {
+        let f = fixture();
+        let response = f.runtime.block_on(f.host.assistant_message_with(input(&f, "req-archive-lease"), handoff)).unwrap();
+        let initial: AssistantTask = serde_json::from_value(response["task"].clone()).unwrap();
+        let ready = wait_for(&f, &initial.id);
+        let (_, run_id) = f.host.assistant_tasks.begin_attempt(&ready.id, ready.revision, &ready.owner).unwrap();
+        let task = f.host.assistant_tasks.finish_attempt(&ready.id, &run_id, TaskOutcome {
+            status: TaskStatus::Failed,
+            result: Some("The worker failed.".into()),
+            result_data: ready.result_data.clone(),
+            usage: None,
+        }).unwrap();
+        assert_eq!(task.mode, TaskMode::InPlace);
+        assert_eq!(task.result_data.as_ref().unwrap()["leaseHeld"], true);
+        // The runner file can't be written, so the teardown is refused.
+        let runners = f.data.join("room-runners-v1.json.protected-fixture");
+        let _ = std::fs::remove_file(&runners);
+        std::fs::create_dir(&runners).unwrap();
+        assert!(f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).is_err());
+        std::fs::remove_dir(&runners).unwrap();
+
+        let archived = f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
+        assert!(archived.result_data.as_ref().unwrap()["archivedAtMs"].is_u64());
+        assert_eq!(archived.result_data.as_ref().unwrap()["leaseHeld"], false);
+    }
+
+    #[test]
+    fn a_deleted_task_thread_cannot_start_agents() {
+        let f = fixture();
+        let task = f.host.assistant_tasks.prepare_handoff(crate::assistant_tasks::HandoffPreparation {
+            request_id: "deleted-thread".into(), batch_id: "batch".into(), owner: f.owner.clone(),
+            revision: f.host.monitor_get("workspace").unwrap().unwrap().revision,
+            original_request: "Inspect login".into(), brief: "Inspect login".into(),
+            destination: TaskDestination { thread_id: Some("parent".into()), workers: vec!["null".into()], new_thread: false, new_thread_title: None },
+            mode: TaskMode::ReadOnly, review_criteria: vec![], lineage: None, context: None,
+        }).unwrap();
+        assert_eq!(f.host.refuse_archived_task_thread("parent"), Ok(()), "an ordinary thread");
+        f.host.assistant_tasks.bind_execution(&task.id, task.revision, &f.owner, "parent".into(), TaskMode::ReadOnly, None).unwrap();
+        assert_eq!(f.host.refuse_archived_task_thread("parent"), Ok(()), "a live task thread");
+        f.host.assistant_tasks.tombstone_execution("parent").unwrap();
+        assert_eq!(f.host.refuse_archived_task_thread("parent"), Err("This execution thread was deleted.".into()));
     }
 
     fn budget_paused_wait_task(f: &Fixture, request_id: &str, wait: RoomEvent, stop_first: bool) -> AssistantTask {

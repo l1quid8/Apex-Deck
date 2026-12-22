@@ -45,6 +45,10 @@ impl Host {
             let _guard = gate.lock().await;
             return self.finish_closed_pr(room, w).await;
         }
+        // Nobody can be woken in an archived task's chat, so don't ask GitHub.
+        if self.refuse_archived_task_thread(room).is_err() {
+            return Ok(());
+        }
         if w.pending()
             || matches!(w.phase, Phase::Merged | Phase::Blocked)
             || !self.merges_from_task_folder(room, &w)
