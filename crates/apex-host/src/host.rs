@@ -17281,7 +17281,6 @@ done
     }
 
     /// Makes thread "r" the worker chat of an assistant task.
-    #[cfg(unix)]
     fn bind_task_thread(t: &ShipThread, data: Option<serde_json::Value>) -> crate::assistant_tasks::AssistantTask {
         use crate::assistant_tasks::{HandoffPreparation, TaskDestination, TaskMode, TaskOwner};
         let owner = TaskOwner {
