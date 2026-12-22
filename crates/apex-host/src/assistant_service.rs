@@ -1850,6 +1850,14 @@ impl Host {
                     self.recover_worker_cleanup(child)?;
                 }
                 self.recover_task_operations(&task.id)?;
+                // The teardown drops agents' copies for good, so what can refuse is asked first.
+                if task.mode == TaskMode::Isolated {
+                    assistant_git::check_archive_worktree(
+                        Path::new(&input.owner.cwd),
+                        &task.id,
+                        self.assistant_data_dir(),
+                    )?;
+                }
                 // The conversation stays; only what is running for it goes.
                 // Before the lease release, which a refusal here can't undo.
                 // Held to the end of this arm, past saving `archivedAtMs`.
@@ -4032,7 +4040,7 @@ mod tests {
 
         assert!(f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).is_err());
 
-        assert!(f.host.handle(&child).is_err(), "the runtime is torn down before the worktree");
+        assert!(f.host.handle(&child).is_ok(), "a worktree that can't be removed is refused before anything stops");
         let state = f.host.room_state(child.clone()).unwrap();
         assert_eq!(state["snapshot"]["transcript"], transcript_before);
 
@@ -4527,6 +4535,32 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_archive_keeps_an_agents_copy_and_the_running_room() {
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-archive-copy");
+        let child = task.execution_thread_id.clone().unwrap();
+        settled(&f, &task);
+        let worktree = PathBuf::from(task.result_data.as_ref().unwrap()["executionPath"].as_str().unwrap());
+        let copy = crate::bot_copies::create_copy(&worktree, &f.data, &child, "helper").unwrap();
+        assert_eq!(copy.state, crate::bot_copies::CopyState::Working);
+        std::fs::write(copy.work.join("unsaved.txt"), "not folded in yet").unwrap();
+        let running = f.host.handle(&child).unwrap();
+
+        std::fs::rename(worktree.join(".git"), worktree.join("git-link")).unwrap();
+        assert!(f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).is_err());
+        std::fs::rename(worktree.join("git-link"), worktree.join(".git")).unwrap();
+
+        assert_eq!(crate::bot_copies::load_copies(&f.data), vec![copy.clone()]);
+        assert_eq!(std::fs::read_to_string(copy.work.join("unsaved.txt")).unwrap(), "not folded in yet");
+        assert!(f.host.handle(&child).is_ok_and(|handle| Arc::ptr_eq(&handle.room, &running.room)));
+        assert!(!running.deleted.load(Ordering::SeqCst), "the room must still take work");
+
+        f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
+        assert!(crate::bot_copies::load_copies(&f.data).is_empty());
+        assert!(!copy.work.exists() && !worktree.exists());
+    }
+
+    #[test]
     fn a_refused_archive_keeps_the_restore_points() {
         let f = fixture();
         let task = failed_isolated_task(&f, "req-archive-restore-points");
@@ -4538,16 +4572,28 @@ mod tests {
         let points = f.data.join("snapshots").join("threads").join(format!("{child}.json"));
         assert!(points.is_file());
 
+        // They are dropped on their own thread, so give a wrong drop time to land.
+        let kept = |refusal: &str| for _ in 0..40 {
+            assert!(points.is_file(), "a refused archive must keep the restore points: {refusal}");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
         std::fs::rename(worktree.join(".git"), worktree.join("git-link")).unwrap();
         assert!(f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).is_err());
         std::fs::rename(worktree.join("git-link"), worktree.join(".git")).unwrap();
-        // They are dropped on their own thread, so give a wrong drop time to land.
-        for _ in 0..40 {
-            assert!(points.is_file(), "a refused archive must keep the restore points");
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        f.host.room_state(child.clone()).unwrap();
+        kept("before the teardown");
         assert!(restorable());
+
+        // A task deleted meanwhile can't be saved as archived, long after the teardown.
+        let (host, id) = (f.host.clone(), task.id.clone());
+        *f.host.archive_hook.lock().unwrap() = Some(Box::new(move || {
+            let task = host.assistant_tasks.get(&id).unwrap().unwrap();
+            host.assistant_tasks.lifecycle(&id, task.revision, &task.owner, false).unwrap();
+        }));
+        assert!(f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).is_err());
+        assert!(f.host.handle(&child).is_err(), "this refusal comes after the teardown");
+        kept("after the teardown");
+        let deleted = f.host.assistant_tasks.get(&task.id).unwrap().unwrap();
+        f.host.assistant_tasks.lifecycle(&task.id, deleted.revision, &deleted.owner, true).unwrap();
 
         f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
         let deadline = std::time::Instant::now() + TASK_WAIT;
@@ -4562,10 +4608,12 @@ mod tests {
         let f = fixture();
         let task = failed_isolated_task(&f, "req-archive-mark");
         let child = task.execution_thread_id.clone().unwrap();
-        let worktree = PathBuf::from(task.result_data.as_ref().unwrap()["executionPath"].as_str().unwrap());
-        std::fs::rename(worktree.join(".git"), worktree.join("git-link")).unwrap();
+        // The runner file can't be written, so the teardown is refused after the mark is set.
+        let runners = f.data.join("room-runners-v1.json.protected-fixture");
+        let _ = std::fs::remove_file(&runners);
+        std::fs::create_dir(&runners).unwrap();
         assert!(f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).is_err());
-        std::fs::rename(worktree.join("git-link"), worktree.join(".git")).unwrap();
+        std::fs::remove_dir(&runners).unwrap();
 
         assert!(f.host.archiving.lock().unwrap().is_empty());
         assert_eq!(f.host.refuse_archived_task_thread(&child), Ok(()));
