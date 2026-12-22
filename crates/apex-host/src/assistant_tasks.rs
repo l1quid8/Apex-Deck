@@ -1492,13 +1492,19 @@ fn handoff_receipt(document: &Document, input: &HandoffPreparation) -> Result<Op
     document.tasks.get(&receipt.task_id).cloned().map(Some).ok_or_else(|| TaskError::new(TaskErrorKind::Storage, "Prepared handoff task is missing."))
 }
 
+pub(crate) const DELETED_TASK: &str = "Restore this deleted task before acting.";
+
+pub(crate) fn is_deleted(task: &AssistantTask) -> bool {
+    task.result_data.as_ref().is_some_and(|data| data["deletedAtMs"].is_number())
+}
+
 fn check_owner_revision(
     task: &AssistantTask,
     expected_revision: u64,
     owner: &TaskOwner,
 ) -> Result<(), TaskError> {
-    if task.result_data.as_ref().is_some_and(|data| data["deletedAtMs"].is_number()) {
-        return Err(TaskError::new(TaskErrorKind::InvalidTransition, "Restore this deleted task before acting."));
+    if is_deleted(task) {
+        return Err(TaskError::new(TaskErrorKind::InvalidTransition, DELETED_TASK));
     }
     if &task.owner != owner {
         return Err(TaskError::new(

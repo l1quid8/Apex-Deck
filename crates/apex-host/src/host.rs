@@ -789,8 +789,7 @@ impl Host {
         let active = self.assistant_runs.lock().unwrap().get(task_id).cloned();
         if active.is_some_and(|run| !run.finished.load(Ordering::SeqCst)) {
             return Err(
-                "Wait for the active task operation to stop before recovering its processes."
-                    .into(),
+                "Wait for the active task operation to stop, then try again.".into(),
             );
         }
         Ok(())
@@ -6567,6 +6566,8 @@ impl Host {
         self.refuse_archived_task_thread(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
+        // Again, now an archive can't finish meanwhile: see `mark_archiving`.
+        self.refuse_archived_task_thread(&id)?;
         self.require_idle(&id)?;
         let context = self.room_context(&id)?;
         {
@@ -6645,6 +6646,8 @@ impl Host {
         self.refuse_archived_task_thread(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
+        // Again, as in `room_compact`.
+        self.refuse_archived_task_thread(&id)?;
         self.require_idle(&id)?;
         let context = self.room_context(&id)?;
         let result = {
@@ -7541,6 +7544,15 @@ impl Host {
         });
     }
 
+    /// Drop what a thread needs only to run again or go back: its restore
+    /// points and temp folder. Call once nothing can bring it back to work.
+    pub(crate) fn forget_room_files(&self, id: &str) {
+        self.forget_snapshots(id);
+        if let Ok(name) = export::safe_file_name(id) {
+            let _ = std::fs::remove_dir_all(thread_temp_root().join(name));
+        }
+    }
+
     /// The turn the fold queue asks for when a copy's changes don't apply.
     pub(crate) async fn start_reconcile_turn(
         self: &Arc<Self>,
@@ -7597,8 +7609,8 @@ impl Host {
 
     /// Stop everything a thread has running and forget what only a live thread
     /// needs. The saved chat, its attachments journal and any execution entry
-    /// stay, so it can still be read. Refuses while the thread is busy. Takes
-    /// `room_lifecycle`.
+    /// stay, so it can still be read, and `forget_room_files` is left to the
+    /// caller. Refuses while the thread is busy. Takes `room_lifecycle`.
     pub(crate) fn retire_room_runtime(&self, id: &str) -> Result<(), String> {
         let busy = || "Stop this task and wait for its worker cleanup before archiving it.".to_string();
         {
@@ -7647,12 +7659,8 @@ impl Host {
     /// nothing can refuse any more.
     fn retire_room_live_locked(&self, id: &str, handle: Option<&RoomHandle>) {
         self.command_wake.forget_room(id);
-        self.forget_snapshots(id);
         if let Some(handle) = handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
         self.rooms.lock().unwrap().remove(id);
-        if let Ok(name) = export::safe_file_name(id) {
-            let _ = std::fs::remove_dir_all(thread_temp_root().join(name));
-        }
         for copy in crate::bot_copies::load_copies(&self.paths.data) {
             if copy.thread == id
                 && !matches!(
@@ -7701,6 +7709,7 @@ impl Host {
         }
         // Only once deletion can no longer be refused.
         self.retire_room_live_locked(id, handle.as_ref());
+        self.forget_room_files(id);
         let result = match handle {
             Some(handle) => delete_checkpoint(&handle, &self.store, id),
             None => self.store.delete_room(id),

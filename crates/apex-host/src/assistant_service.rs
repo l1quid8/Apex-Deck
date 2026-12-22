@@ -1342,6 +1342,10 @@ impl Host {
                 crate::assistant_tasks::DesiredState::Running => Ok(()),
                 _ => Err("Resume this task before starting work.".into()),
             })
+            .and_then(|()| match task_work_path(&task).is_dir() {
+                true => Ok(()),
+                false => Err("This task's folder is missing, so it can't run again.".into()),
+            })
             .map_err(nothing_removed)
     }
 
@@ -1517,12 +1521,7 @@ impl Host {
                     .map_err(|e| format!("Could not reserve checkout: {e:?}"))?,
             )
         };
-        let work_path = task
-            .result_data
-            .as_ref()
-            .and_then(|data| data["executionPath"].as_str())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&task.owner.cwd));
+        let work_path = task_work_path(&task);
         let baseline = if task.mode == TaskMode::ReadOnly { None } else { Some(assistant_git::capture(self.data_dir(), &work_path, &task.id, "baseline")?) };
         let (mut next, run_id) = self
             .begin_delegated_attempt(&task, &task.owner)
@@ -1708,7 +1707,7 @@ impl Host {
         if task.owner != input.owner || task.revision != input.revision {
             return Err("Task ownership or revision is stale.".into());
         }
-        if task.result_data.as_ref().is_some_and(|data| data["deletedAtMs"].is_number()) { return Err("Restore this deleted task before acting.".into()); }
+        if crate::assistant_tasks::is_deleted(&task) { return Err(crate::assistant_tasks::DELETED_TASK.into()); }
         if matches!(input.action.as_str(), "approve" | "retry" | "continue" | "request_changes" | "resume" | "revise_startup") {
             if let Some(lineage) = &task.lineage {
                 self.validate_delegated_task(lineage, true)?;
@@ -1906,6 +1905,10 @@ impl Host {
                     .assistant_tasks
                     .set_result_data(&latest.id, latest.revision, &input.owner, Some(data))
                     .map_err(|e| e.to_string())?;
+                // Only now: until this is saved, the task could still run again.
+                if let Some(child) = &task.execution_thread_id {
+                    self.forget_room_files(child);
+                }
                 self.assistant_changed(&input.owner.workspace_id);
                 self.assistant_tasks
                     .get(&task.id)
@@ -2729,6 +2732,15 @@ fn require_current_execution_thread(task: &AssistantTask, id: &str) -> Result<()
     Ok(())
 }
 
+/// The folder this task's next turn runs in.
+fn task_work_path(task: &AssistantTask) -> PathBuf {
+    task.result_data
+        .as_ref()
+        .and_then(|data| data["executionPath"].as_str())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&task.owner.cwd))
+}
+
 /// `live` is whether the open chat is waiting on the person right now.
 fn require_no_open_wait(task: &AssistantTask, live: bool) -> Result<(), String> {
     let saved = task.result_data.as_ref().is_some_and(|data| {
@@ -2763,6 +2775,10 @@ pub(crate) fn task_continuation_refusal(task: &AssistantTask) -> Option<String> 
         TaskStatus::NeedsYou => return Some("Answer the worker's open question or approval first, or cancel the current attempt.".into()),
         TaskStatus::Running | TaskStatus::Applying => return Some("This assistant task is still running.".into()),
         _ => return Some("This assistant task cannot be continued in its current state.".into()),
+    }
+    // Deleting keeps the status, so a failed task still looks like it could run.
+    if crate::assistant_tasks::is_deleted(task) {
+        return Some(crate::assistant_tasks::DELETED_TASK.into());
     }
     budget_exceeded(task).then(|| "Raise or remove this task's spend limit, or resume it from its pause to accept an unreported cost, before resuming.".into())
 }
@@ -4425,7 +4441,120 @@ mod tests {
         let f = fixture();
         let (task, child) = reviewable_task(&f, "req-history-stopping");
         f.host.assistant_runs.lock().unwrap().insert(task.id.clone(), Arc::new(AssistantRun::new()));
-        assert_retry_refused(&f, &child, "Nothing was removed. Wait for the active task operation to stop before recovering its processes.");
+        assert_retry_refused(&f, &child, "Nothing was removed. Wait for the active task operation to stop, then try again.");
+    }
+
+    #[test]
+    fn retry_without_the_task_folder_keeps_the_reply() {
+        const MISSING: &str = "Nothing was removed. This task's folder is missing, so it can't run again.";
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-history-folder");
+        let child = task.execution_thread_id.clone().unwrap();
+        settled(&f, &task);
+        let worktree = PathBuf::from(task.result_data.as_ref().unwrap()["executionPath"].as_str().unwrap());
+        let away = worktree.with_extension("away");
+        std::fs::rename(&worktree, &away).unwrap();
+        assert_retry_refused(&f, &child, MISSING);
+        // A file in its place is no folder either.
+        std::fs::write(&worktree, "").unwrap();
+        assert_retry_refused(&f, &child, MISSING);
+        std::fs::remove_file(&worktree).unwrap();
+        // Plain Revert starts nothing, so it isn't asked for the folder.
+        assert_eq!(f.host.require_task_history_change(&child), Ok(()));
+        std::fs::rename(&away, &worktree).unwrap();
+        f.runtime.block_on(f.host.room_revert_plan(child, 1, Some(ParticipantId::new("null")))).unwrap();
+
+        // Without a folder of its own, a task runs in the project's.
+        let f = fixture();
+        let (task, child) = reviewable_task(&f, "req-history-project-folder");
+        let mut data = task.result_data.clone().unwrap();
+        data.as_object_mut().unwrap().remove("executionPath");
+        f.host.assistant_tasks.set_result_data(&task.id, task.revision, &task.owner, Some(data)).unwrap();
+        let away = f.root.with_extension("away");
+        std::fs::rename(&f.root, &away).unwrap();
+        assert_retry_refused(&f, &child, MISSING);
+        std::fs::rename(&away, &f.root).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_failed_task_refuses_history_changes_until_restored() {
+        const DELETED: &str = "Restore this deleted task before acting.";
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-history-soft-deleted");
+        let child = task.execution_thread_id.clone().unwrap();
+        settled(&f, &task);
+        let deleted = f.host.assistant_tasks.lifecycle(&task.id, task.revision, &task.owner, false).unwrap();
+        assert_eq!(deleted.status, TaskStatus::Failed);
+
+        assert_eq!(f.runtime.block_on(f.host.room_rewind(child.clone(), 1)), Err(format!("Nothing was removed. {DELETED}")));
+        assert_history_kept(&f, &child, "deleted task");
+        assert_retry_refused(&f, &child, &format!("Nothing was removed. {DELETED}"));
+        let posted = f.runtime.block_on(f.host.assistant_continue_thread(
+            &child, Some("carry on".into()), vec![ParticipantId::new("null")], None, None, apex_core::GeneratedUiCapability::Unsupported,
+        ));
+        assert_eq!(posted, Err(DELETED.to_string()), "nothing is removed by a reply, so it doesn't say so");
+
+        f.host.assistant_tasks.lifecycle(&task.id, deleted.revision, &task.owner, true).unwrap();
+        f.runtime.block_on(f.host.room_rewind(child.clone(), 1)).unwrap();
+        assert_eq!(saved_transcript(&f, &child).as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn compact_and_curate_that_wait_out_an_archive_start_no_model() {
+        let f = fixture();
+        let (_, child) = reviewable_task(&f, "req-compact-race");
+        let before = serde_json::to_value(f.host.store().room(&child).unwrap().unwrap().snapshot).unwrap();
+        let handle = f.host.handle(&child).unwrap();
+        for curate in [false, true] {
+            let held = f.runtime.block_on(handle.lock_checkout_exclusive());
+            let clones = Arc::strong_count(&handle.room);
+            let (host, id) = (f.host.clone(), child.clone());
+            let command = f.runtime.spawn(async move {
+                if curate { host.room_curate(id).await.map(|_| ()) } else { host.room_compact(id).await }
+            });
+            // Past the first check once it has cloned the handle.
+            let deadline = std::time::Instant::now() + TASK_WAIT;
+            while Arc::strong_count(&handle.room) == clones {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mark = f.host.mark_archiving(&child);
+            drop(held);
+            assert_eq!(f.runtime.block_on(command).unwrap(), Err(ARCHIVED.to_string()), "curate: {curate}");
+            drop(mark);
+        }
+        assert_eq!(serde_json::to_value(f.host.store().room(&child).unwrap().unwrap().snapshot).unwrap(), before);
+    }
+
+    #[test]
+    fn a_refused_archive_keeps_the_restore_points() {
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-archive-restore-points");
+        let child = task.execution_thread_id.clone().unwrap();
+        settled(&f, &task);
+        let worktree = PathBuf::from(task.result_data.as_ref().unwrap()["executionPath"].as_str().unwrap());
+        let restorable = || f.runtime.block_on(f.host.room_revert_plan(child.clone(), 1, None)).unwrap().available;
+        assert!(restorable(), "the finished turn must have left a restore point");
+        let points = f.data.join("snapshots").join("threads").join(format!("{child}.json"));
+        assert!(points.is_file());
+
+        std::fs::rename(worktree.join(".git"), worktree.join("git-link")).unwrap();
+        assert!(f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).is_err());
+        std::fs::rename(worktree.join("git-link"), worktree.join(".git")).unwrap();
+        // They are dropped on their own thread, so give a wrong drop time to land.
+        for _ in 0..40 {
+            assert!(points.is_file(), "a refused archive must keep the restore points");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        f.host.room_state(child.clone()).unwrap();
+        assert!(restorable());
+
+        f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
+        let deadline = std::time::Instant::now() + TASK_WAIT;
+        while points.exists() {
+            assert!(std::time::Instant::now() < deadline, "a finished archive drops the restore points");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
