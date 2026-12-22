@@ -1529,6 +1529,8 @@ impl ConcurrentRoom {
         // spoken aloud. Off leaves the instructions exactly as before.
         if !is_voice {
             if let Some(layer) = crate::telemetry_layer::get_telemetry_layer_prompt(batch.telemetry_layer) {
+                // The layer asks for emojis; the thread's older "no status emojis" line would forbid them.
+                request.system = request.system.replacen(crate::view::STATUS_EMOJIS_OFF_SYSTEM, "", 1);
                 request.system.push_str("\n\n");
                 request.system.push_str(layer);
                 request.system.push('\n');

@@ -78,13 +78,18 @@ pub fn merged_at_head(raw: &str, head: &str) -> Result<Option<Merge>, String> {
 
 /// The Deck note telling the thread what the sweep did with `folder`.
 pub fn note(folder: &TaskFolder, merge: &Merge, closed: &Closed) -> String {
-    let merged = format!("PR #{} merged, so Deck closed the task folder for {}.", merge.number, folder.branch);
-    let path = crate::assistant_git::external_path(&folder.path);
-    let what = match closed {
-        Closed::Removed => format!("{} was removed.", path.display()),
-        Closed::Kept { path, why } => format!("{} was kept: {why}.", crate::assistant_git::external_path(path).display()),
+    let (mark, did, what) = match closed {
+        Closed::Removed => {
+            let path = crate::assistant_git::external_path(&folder.path);
+            (crate::deck_notes::DONE, "so I closed", format!("{} was removed.", path.display()))
+        }
+        Closed::Kept { path, why } => {
+            let path = crate::assistant_git::external_path(path);
+            (crate::deck_notes::KEPT, "but I kept", format!("{} was kept: {why}.", path.display()))
+        }
     };
-    format!("{merged} {what}\nhttps://github.com/{}/pull/{}", folder.repo, merge.number)
+    let merged = format!("{mark} **PR #{} merged, {did} the task folder for {}.**", merge.number, folder.branch);
+    format!("{merged}\n\n{what}\n\nhttps://github.com/{}/pull/{}", folder.repo, merge.number)
 }
 
 /// Folders no active workflow follows. The PR watcher closes the others.
@@ -168,10 +173,13 @@ mod tests {
         let merge = Merge { number: 7, head: "abc".into(), oid: "m1".into() };
         assert_eq!(
             note(&folder, &merge, &Closed::Removed),
-            "PR #7 merged, so Deck closed the task folder for fix/x. /w/fix-x was removed.\nhttps://github.com/o/r/pull/7"
+            "✅ **PR #7 merged, so I closed the task folder for fix/x.**\n\n/w/fix-x was removed.\n\nhttps://github.com/o/r/pull/7"
         );
         let kept = Closed::Kept { path: folder.path.clone(), why: "it has unsaved changes".into() };
-        assert!(note(&folder, &merge, &kept).contains("/w/fix-x was kept: it has unsaved changes."));
+        assert_eq!(
+            note(&folder, &merge, &kept),
+            "📌 **PR #7 merged, but I kept the task folder for fix/x.**\n\n/w/fix-x was kept: it has unsaved changes.\n\nhttps://github.com/o/r/pull/7"
+        );
     }
 
     #[test]

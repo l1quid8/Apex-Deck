@@ -21,6 +21,7 @@ pub mod triage;
 mod triage_review_dispatch;
 mod triage_review_ledger;
 mod plan_refresh;
+mod deck_notes;
 pub mod pr_watch;
 pub mod command_wake;
 pub mod task_branches;
