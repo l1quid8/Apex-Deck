@@ -190,17 +190,21 @@ pub fn tokio_command_in(data: &Path, program: &str, folder: &Path) -> Result<Pro
 /// holds project code. `args` must name the repository and be checked by the
 /// caller; `gh` runs in an empty folder of Deck's, so no checkout configures it.
 pub(crate) async fn signed_in_gh(data: &Path, args: &[String]) -> Result<String, String> {
+    let cmd = signed_in_command(data, args)?;
+    let out = command::host_output(cmd, std::time::Duration::from_secs(60)).await.map_err(|e| format!("gh: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("gh failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+fn signed_in_command(data: &Path, args: &[String]) -> Result<Command, String> {
     let folder = data.join("github-queries");
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let mut cmd = Command::new("gh");
     for key in inherited_git_envs() { cmd.env_remove(key); }
     cmd.current_dir(&folder).args(args).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
     if let Some(path) = crate::agents::login_path() { cmd.env("PATH", path); }
-    let out = command::host_output(cmd, std::time::Duration::from_secs(60)).await.map_err(|e| format!("gh: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("gh failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    Ok(cmd)
 }
 
 /// Carry the protected data context into blocking project work without lending
@@ -233,6 +237,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         Tmp(p)
+    }
+
+    #[test]
+    fn signed_in_gh_runs_in_decks_own_empty_folder_without_inherited_git_settings() {
+        let t = tmp();
+        let cmd = signed_in_command(&t.0, &["pr".into(), "list".into()]).unwrap();
+        let folder = t.0.join("github-queries");
+        assert_eq!(cmd.get_current_dir(), Some(folder.as_path()));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        assert_eq!(cmd.get_program(), "gh");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["pr", "list"]);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(std::ffi::OsStr::new("GH_PROMPT_DISABLED"), Some(std::ffi::OsStr::new("1")))));
+        for key in inherited_git_envs() {
+            assert!(envs.iter().any(|(k, v)| *k == std::ffi::OsStr::new(&key) && v.is_none()));
+        }
     }
 
     #[tokio::test]

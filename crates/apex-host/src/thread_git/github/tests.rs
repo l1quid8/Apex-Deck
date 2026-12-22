@@ -246,3 +246,58 @@ async fn externally_finished_prs_reconcile_during_pending_ci_even_at_a_newer_hea
         }
     }
 }
+
+/// Fails the test if a lookup gets as far as running anything.
+struct NeverRun;
+impl Shell for NeverRun {
+    async fn run(&self, _: &Path, _: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+        panic!("ran {program} {args:?}")
+    }
+}
+
+#[tokio::test]
+async fn the_watcher_refuses_saved_names_that_could_steer_gh() {
+    let dir = Path::new("/unused");
+    let named = |repo: &str, branch: &str| {
+        let mut w = workflow(dir);
+        w.repo = repo.into();
+        w.branch = branch.into();
+        w
+    };
+    let long = "x".repeat(256);
+    let mut bad: Vec<Workflow> = ["", "-R", "--repo=evil/repo", "a b", "a\nb", "a\u{7f}b", &long]
+        .iter()
+        .map(|branch| named("test/repo", branch))
+        .collect();
+    bad.extend(["", "repo", "-o/repo", "o/-repo", "../repo", "o/r/x", "o/r x", "evil.com/o/r"].iter().map(|repo| named(repo, "task")));
+    for w in bad {
+        assert!(find_pr_with(&NeverRun, dir, &w).await.is_err(), "{:?} {:?}", w.repo, w.branch);
+        assert!(observe_pr_with(&NeverRun, dir, &w).await.is_err(), "{:?} {:?}", w.repo, w.branch);
+    }
+}
+
+#[tokio::test]
+async fn the_watcher_still_follows_branches_deck_did_not_name() {
+    let dir = Path::new("/unused");
+    for branch in ["Feature_X", "l1quid8/fix.2", "a/b/c", "dependabot/npm_and_yarn/@types/node-20"] {
+        let mut w = workflow(dir);
+        w.branch = branch.into();
+        assert!(check_names(&w).is_ok(), "{branch}");
+    }
+}
+
+#[tokio::test]
+async fn the_signed_in_shell_runs_only_pull_request_lookups() {
+    let data = TestDataDir::new();
+    for (program, args) in [
+        ("git", &["push", "origin"][..]),
+        ("gh", &["pr", "merge", "42"][..]),
+        ("gh", &["api", "graphql"][..]),
+        ("gh", &["run", "view", "1"][..]),
+        ("gh", &["pr"][..]),
+        ("sh", &["pr", "view"][..]),
+    ] {
+        let why = SignedInShell.run(data.path(), data.path(), program, args).await.unwrap_err();
+        assert!(why.contains("only looks up pull requests"), "{program} {args:?}: {why}");
+    }
+}
