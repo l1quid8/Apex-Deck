@@ -5844,14 +5844,64 @@ async fn a_command_with_only_a_lookup_or_only_outside_text_still_runs() {
     }
 }
 
+/// A saved thread in the project, with no authority entry.
+fn unverified_thread(f: &Fixture) {
+    let saved = f.host.store().room(THREAD).unwrap().unwrap();
+    let path = f.host.store().room_reader().unwrap().file("legacy-room");
+    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+}
+
+const WHERE: &str = "Where should this go in slice? I can't open one of your saved threads, so I can't add it there. Say \"new thread\" to start one.";
+
+/// The project's only thread can't be read, so the project only looks empty.
+#[tokio::test]
+async fn a_job_for_an_unreadable_thread_asks_where_to_go() {
+    // Alfred names the thread, or guesses a new one because he can't see it.
+    for destination in [
+        serde_json::json!({"threadId":"legacy-room","workers":["jigga"],"newThread":false}),
+        serde_json::json!({"threadId":null,"workers":["jigga"],"newThread":true,"newThreadTitle":"Login"}),
+    ] {
+        let f = Fixture::new(); let project = phone_agents(&f);
+        unverified_thread(&f);
+        f.host.room_delete(THREAD.into()).unwrap();
+        let fake = Fake::new(true);
+        alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":[{"project":project,"brief":"Fix the login","destination":destination,"mode":"isolated"}]}));
+        f.host.personal_send(&f.id, "unreadable", "Have Opussy fix the login bug in Old plans").unwrap();
+        f.drain(&fake.tools()).await;
+        assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "{destination}: {}", last_reply(&f));
+        assert_eq!(last_reply(&f), WHERE, "{destination}");
+        assert_eq!(f.get().pending_handoffs[0].missing, crate::personal_handoff::HandoffSlot::Thread);
+        f.host.personal_send(&f.id, "unreadable-new", "new thread called Login").unwrap();
+        f.drain(&fake.tools()).await;
+        let jobs = f.host.assistant_tasks.list(None).unwrap();
+        assert_eq!(jobs.len(), 1, "{}", last_reply(&f));
+        assert!(jobs[0].destination.as_ref().unwrap().new_thread);
+    }
+}
+
+#[tokio::test]
+async fn several_jobs_for_an_unreadable_thread_do_not_go_to_new_ones() {
+    // Only your own words can choose a new thread here.
+    for (text, started) in [("Have Opussy fix the login bug and the logout bug in Old plans", 0), ("Create two new threads with Opussy: fix the login bug, and fix the logout bug", 2)] {
+        let f = Fixture::new(); let project = phone_agents(&f);
+        unverified_thread(&f);
+        f.host.room_delete(THREAD.into()).unwrap();
+        let mut jobs = new_thread_job(&project, "Login");
+        jobs.as_array_mut().unwrap().extend(new_thread_job(&project, "Logout").as_array().unwrap().clone());
+        let fake = Fake::new(true);
+        alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":jobs}));
+        f.host.personal_send(&f.id, "unreadable-two", text).unwrap();
+        f.drain(&fake.tools()).await;
+        assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), started, "{}", last_reply(&f));
+        if started == 0 { assert_eq!(last_reply(&f), format!("I couldn't start that job: {WHERE}")); }
+    }
+}
+
 /// A saved thread with no authority entry must not stop unrelated replies.
 #[tokio::test]
 async fn an_unverified_thread_does_not_stop_a_reply() {
-    let f = Fixture::new(); let project = phone_agents(&f);
-    let mut saved = serde_json::to_value(f.host.store().room(THREAD).unwrap().unwrap()).unwrap();
-    saved["cwd"] = project.cwd.clone().into();
-    let path = f.host.store().room_reader().unwrap().file("legacy-room");
-    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let f = Fixture::new(); phone_agents(&f);
+    unverified_thread(&f);
     let legacy = f.host.store().room("legacy-room").err().unwrap();
     assert!(legacy.starts_with("This legacy room has no verified authority manifest."), "{legacy}");
     let fake = Fake::new(true);

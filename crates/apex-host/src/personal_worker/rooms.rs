@@ -259,6 +259,12 @@ impl Host {
     /// Every chat in a project bound to this assistant with tools on, whose
     /// saved folder is still that project's folder.
     pub(crate) fn personal_rooms(&self, assistant: &PersonalAssistant) -> Result<Vec<Target>, String> {
+        self.personal_rooms_and_skipped(assistant).map(|(rooms, _)| rooms)
+    }
+
+    /// `personal_rooms`, and whether an unverified thread was left out. Only its
+    /// own file says which project it is in, so it could be in any of them.
+    pub(crate) fn personal_rooms_and_skipped(&self, assistant: &PersonalAssistant) -> Result<(Vec<Target>, bool), String> {
         let session = self.store().session()?;
         let titles = self.room_titles()?;
         let mut out = Vec::new();
@@ -312,7 +318,7 @@ impl Host {
             }
         }
         if !unverified.is_empty() { eprintln!("Personal assistant: left out threads with no verified authority manifest: {}", unverified.join(", ")); }
-        Ok(out)
+        Ok((out, !unverified.is_empty()))
     }
 
     /// Bounded fresh discovery. Search conversation text as well as titles,
