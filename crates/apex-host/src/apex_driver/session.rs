@@ -1,13 +1,35 @@
 //! Session state. `Preview` is the ordered, bound command state machine from
 //! PR 1 (now with the §3.4 operations); `Core` is the part the decision task
 //! shares with the session loop. Nothing here does I/O.
-use super::decision::Deps;
+use super::decision::{Deps, Receipt, ReceiptStatus};
 use super::protocol::Command;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+
+mod field_state;
+mod guarded;
+pub(super) use field_state::FieldState;
+mod inventory;
+mod item_source;
+pub(super) use item_source::ItemSource;
+mod menu;
+mod web_source;
+pub(super) use web_source::WebSource;
+pub(super) use guarded::GuardedEdit;
+pub(super) use inventory::Count as InventoryCount;
+pub(super) use menu::DocumentMenu;
+
+/// Only for recognizing potential preconditions in already masked text.
+/// Punctuation can separate a subject and its predicate, but can never
+/// make an unsupported command eligible for a native action.
+pub(super) fn condition_clauses(text: &str) -> impl Iterator<Item = Vec<&str>> {
+    text.split([',', '.', ':', ';', '!', '?', '\n', '—']).map(|part| {
+        part.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect()
+    })
+}
 
 pub(super) const MAX_EFFECTS: u32 = 20;
 pub(super) const MAX_EFFECTS_AUTOPILOT: u32 = 300;
@@ -34,6 +56,7 @@ pub(super) enum Effect {
     Continue,
     Dial { view: u64, target: String, op: String, value: Option<f64> },
     Rects(Vec<[i64; 4]>),
+    PanelReadback { id: String, rects: Vec<[i64; 4]> },
     VoiceToken(String),
 }
 
@@ -47,8 +70,15 @@ pub(super) struct TargetHint {
 
 pub(super) struct Cue {
     pub action_id: String,
+    pub published: bool,
     pub deadline: Instant,
     pub answer: Option<oneshot::Sender<bool>>,
+}
+
+/// The page handoff and its validated follow-up travel together.
+pub(super) struct PagePlan {
+    pub nav: super::navigation::Navigation,
+    pub rest: Option<Goal>,
 }
 
 /// An app to bring forward, then (optionally) the rest of the goal. `full` is the whole request
@@ -56,14 +86,21 @@ pub(super) struct Cue {
 #[derive(Clone)]
 pub(super) struct LaunchPlan {
     pub app: String,
-    /// Words followed the open clause (`rest` is None when they didn't make a goal).
-    pub has_rest: bool,
+    /// A named conversation can use a negative lookup to disambiguate
+    /// its name. A positive lookup never grants permission to launch.
+    pub destination_only: bool,
+    /// A known browser or file-list destination cannot be substituted by a namesake.
+    pub expected_bundle: Option<&'static str>,
     pub rest: Option<Goal>,
     pub full: Option<Goal>,
 }
 
 #[derive(Clone)]
 pub(super) struct Goal {
+    /// Native-only edits bind the condition and the write together. Neither
+    /// literal is ever available as a planner's writable handle.
+    pub guarded: Option<GuardedEdit>,
+    pub field_state: Option<FieldState>,
     /// Goal text with literals already replaced by value handles.
     pub text: String,
     pub handles: HashMap<String, String>,
@@ -75,6 +112,15 @@ pub(super) struct Goal {
 }
 
 impl Goal {
+    /// A selection is an existing nonempty range, never a field name.
+    pub(super) fn selection_only(&self) -> bool {
+        let text = self.text.trim().trim_end_matches('.').to_ascii_lowercase();
+        let words: Vec<_> = text.split_whitespace().collect();
+        self.field.is_none() && self.then.is_none() && self.handles.len() == 1
+            && self.handles.contains_key("v1")
+            && GuardedEdit::selection_action(&words)
+    }
+
     pub(super) fn cursor_only(&self) -> bool {
         let text = self.text.strip_suffix(" without pressing Return").unwrap_or(&self.text);
         let (text, tail) = text.split_once(", then ").unwrap_or((text, ""));
@@ -86,6 +132,53 @@ impl Goal {
     }
 
     pub(super) fn parse(text: &str) -> Option<Self> {
+        if DocumentMenu::unsupported(text) { return None; }
+        if WebSource::requested(text) || ItemSource::requested(text) {
+            let (masked, _) = super::protocol::extract_literals(text);
+            let lower = masked.trim().to_ascii_lowercase();
+            if WebSource::split(&lower).is_some_and(|(_,action)| WebSource::requested(action)) {
+                return None;
+            }
+            // Preserve compound context, e.g. a prior page in the
+            // browser's history. Admission must prove the whole request.
+            let goal = Self::parse_command(text)?;
+            return (goal.text.trim() == masked.trim() && goal.field.is_none() && goal.then.is_none()
+                && goal.guarded.is_none()).then_some(goal);
+        }
+        if FieldState::requested(text) { return FieldState::parse(text); }
+        // A polite lead-in must not turn a named edit into a generic
+        // plan. Remove it only for an intact, independently bound field.
+        let request = text.trim();
+        if request.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("please ")) {
+            let rest = request[7..].trim_start();
+            let (masked, _) = super::protocol::extract_literals(rest);
+            if Self::masked_field(&masked.to_ascii_lowercase()) {
+                if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
+                    return None;
+                }
+                let field = Self::parse(rest)?;
+                return (field.field.is_some() && field.then.is_none() && field.guarded.is_none()
+                    && field.handles.len() == 1).then_some(field);
+            }
+        }
+        // Detect a count before edit_clause or dictation can discard a
+        // trailing condition. Only the intact named operation is eligible.
+        if InventoryCount::requested(text) {
+            let (clean, _) = super::protocol::extract_literals(text);
+            let lower = clean.trim().to_ascii_lowercase();
+            let (Some(_), _) = InventoryCount::split(&lower).ok()? else { return None };
+            let goal = Self::parse_command(text)?;
+            return (goal.text.trim() == clean.trim() && goal.field.is_none()
+                && goal.then.is_none() && goal.guarded.is_none()).then_some(goal);
+        }
+        // A trailing condition can look like commentary after a quoted
+        // edit. Resolve the complete instruction before splitting clauses.
+        if let Some(edit) = GuardedEdit::parse(text).ok()? {
+            return Some(Self {
+                field_state: None, guarded: Some(edit), text: "Edit the focused document".into(),
+                handles: HashMap::new(), field: None, then: None,
+            });
+        }
         // Parse explicit no-send instructions outside both forms of a draft edit.
         // If the remaining words do not describe a single edit, decline to plan.
         let body = text.trim();
@@ -97,20 +190,10 @@ impl Goal {
                 return edit.cursor_only().then_some(edit);
             }
             if let Some(result) = Self::edit_clause(body, lower) { return result; }
-            for suffix in ["without submitting", "without sending", "without pressing enter", "without pressing return",
-                           "don't press enter", "don't press return", "don’t press enter", "don’t press return",
-                           "never press enter", "never press return", "never submit", "never send",
-                           "dont press enter", "dont press return", "don’t submit", "don’t send",
-                           "do not press enter", "do not press return", "don't submit", "do not submit", "don't send", "do not send"] {
-                let Some(before) = lower.strip_suffix(suffix) else { continue };
-                if !before.ends_with([' ', ',']) { continue; }
-                let before = before.trim_end_matches([',', ' ']);
-                let before = before.strip_suffix(" please").unwrap_or(before);
-                let before = before.strip_suffix(" and").or_else(|| before.strip_suffix(" but")).unwrap_or(before);
+            if let Some((before,no_return)) = Self::no_submission(lower) {
                 let prefix = body[..before.len()].trim_end_matches([',', ' ']);
                 let mut goal = Self::parse_command(prefix)?;
                 if goal.field.is_some() && goal.then.is_none() {
-                    let no_return = suffix.ends_with("enter") || suffix.ends_with("return");
                     goal.text.push_str(if no_return { " without pressing Return" } else { " without submitting" });
                     return Some(goal);
                 }
@@ -125,8 +208,116 @@ impl Goal {
         Self::parse_command(text)
     }
 
-    /// A quoted edit already has an unambiguous end. Additional commentary
-    /// cannot give the planner another turn. Only an explicit next action can.
+    /// A single dictated value may itself describe a change. Ask the
+    /// ordinary command parser where the payload ends. Excluding quotes
+    /// also prevents this classification from entering its unwrap path.
+    fn whole_spoken_value(request: &str, words: &[&str]) -> bool {
+        if request.contains(['"', '“', '”']) || words.iter().any(|w| {
+            Self::condition_marker(w) || matches!(*w, "then" | "but" | "and")
+        }) {
+            return false;
+        }
+        // The ordinary search parser preserves an explicit site outside
+        // the payload. The value handle need not be the last word.
+        let parsed = Self::searching(request, request.trim())
+            .unwrap_or_else(|| Self::parse_command(request));
+        parsed.is_some_and(|g| {
+            g.guarded.is_none() && g.field.is_none() && g.then.is_none()
+                && g.handles.len() == 1 && g.handles.contains_key("v1")
+                && !g.text.contains(", then ")
+        })
+    }
+
+    /// A complete, independently recognized single-field destination
+    /// isn't the source of an unrelated tab or folder operation. Preserve
+    /// the whole payload and fail closed on any ambiguous trailing words.
+    fn condition_subject(masked: &str) -> &str {
+        let body = masked.trim().strip_prefix("please ").unwrap_or(masked.trim());
+        let Some(rest) = body.strip_prefix("type ") else { return masked };
+        let Some(edit) = Self::spoken_field(rest) else { return masked };
+        let Some(value) = edit.handles.get("v1") else { return masked };
+        let Some(tail) = rest.strip_prefix(value) else { return masked };
+        if edit.then.is_some() || !Self::masked_field(&format!("type v1{tail}"))
+            || tail.split_whitespace().any(|word| matches!(word,
+                "has" | "have" | "is" | "are" | "was" | "were" | "before" | "after" | "unless"))
+        {
+            return masked;
+        }
+        &body[..body.len()-tail.len()]
+    }
+
+    /// A callback to open a different app must not run before we know
+    /// that its trailing clause is an action rather than a restriction.
+    /// Inspect the actual split made by either handoff parser. Quoted
+    /// values, including a complete sentence after "type", are opaque.
+    pub(super) fn qualified_handoff(tail: &str) -> bool {
+        let (masked, _) = super::protocol::extract_literals(tail);
+        let lower = masked.to_ascii_lowercase();
+        // A click name or dictated operand can swallow a subordinate
+        // clause. Check the raw words before creating any value handle.
+        let body = lower.trim().trim_end_matches(['.', '!', '?']);
+        body.is_empty() || body.contains([',', ';', ':', '“', '”', '"'])
+            || body.chars().any(char::is_control)
+            || Self::delayed_step(body) || FieldState::ambiguous_payload(body)
+            || super::decision::restricted_handoff(body)
+            || body.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                Self::condition_marker(word) || matches!(word,
+                    "with" | "under" | "provided" | "assuming" | "once" | "only" | "but")
+            })
+    }
+
+    fn condition_marker(word: &str) -> bool {
+        matches!(word, "if" | "unless" | "when" | "given" | "while")
+    }
+
+    /// Classify a complete edit of one named field. This can exclude a
+    /// label from condition detection, never authorize a write. In
+    /// particular a second destination or clause is not part of a label.
+    fn masked_field(masked: &str) -> bool {
+        let body = masked.trim().trim_end_matches(['.', '!', '?']);
+        let prefix = Self::no_submission(body).map_or(body, |(s, _)| s);
+        let words = prefix.split_whitespace().collect::<Vec<_>>();
+        let name = match words.as_slice() {
+            ["type", value, place @ ("in" | "on" | "inside" | "into"), label @ ..]
+                if value.chars().all(char::is_alphanumeric) => {
+                    match label {
+                        ["the" | "my" | "that" | "this", name @ ..] => name,
+                        name if *place == "into" => name,
+                        _ => return false,
+                    }
+                }
+            ["replace", "the", label @ .., "with", "v1"] => label,
+            _ => return false,
+        };
+        let Some((_, label)) = name.split_last() else { return false };
+        Self::named_box(&name.join(" ")) && label.iter().all(|w| {
+            w.chars().all(char::is_alphabetic) && !Self::destination(w) && !Self::condition_marker(w)
+                && !matches!(*w, "with" | "then" | "and" | "under" | "within") && !Self::box_role(w)
+        })
+    }
+
+    /// Share only the boundary of the existing prohibition. Classification
+    /// of a named field must never remove this restriction from the request.
+    fn no_submission(lower: &str) -> Option<(&str,bool)> {
+        for suffix in ["without submitting", "without sending", "without pressing enter", "without pressing return",
+                       "don't press enter", "don't press return", "don’t press enter", "don’t press return",
+                       "never press enter", "never press return", "never submit", "never send",
+                       "dont press enter", "dont press return", "don’t submit", "don’t send",
+                       "do not press enter", "do not press return", "don't submit", "do not submit", "don't send", "do not send"] {
+            let Some(before) = lower.strip_suffix(suffix) else { continue };
+            if before.is_empty() { return Some(("", suffix.ends_with("enter") || suffix.ends_with("return"))); }
+            if !before.ends_with([' ', ',']) { continue; }
+            let before = before.trim_end_matches([',', ' ']);
+            let before = before.strip_suffix(" please").unwrap_or(before);
+            let before = before.strip_suffix(" and").or_else(|| before.strip_suffix(" but")).unwrap_or(before);
+            return Some((before.trim_end_matches([',',' ']),suffix.ends_with("enter") || suffix.ends_with("return")));
+        }
+        None
+    }
+
+    /// A quoted edit already has an unambiguous end. Accept a complete
+    /// draft-only clause or keep an explicit action for ordered admission.
+    /// Never discard an unknown condition as trailing commentary.
     /// For dictation, keep ordinary conjunctions ("bread and butter") in v1.
     fn edit_clause(body: &str, lower: &str) -> Option<Option<Self>> {
         let (masked, literals) = super::protocol::extract_literals(lower);
@@ -157,6 +348,23 @@ impl Goal {
         // it could turn a named edit into typing in whichever app has focus.
         if Self::destination(tail) { return Some(None); }
         let prohibited = Self::restricted_input(tail);
+        if !voice {
+            let clause = tail.trim_end_matches(['.', '!', '?']);
+            let restriction = clause.strip_suffix(" it").unwrap_or(clause);
+            let no_send = Self::no_submission(restriction).is_some_and(|(prefix,_)| prefix.is_empty());
+            if !(no_send || clause == "as a draft" || Self::deferred(clause)) {
+                // Preserve an intact prohibition only for the existing
+                // no-action explanation. Never keep a runnable prefix.
+                if prohibited {
+                    return Some(Self::parse_command(body).filter(|g| {
+                        g.field.is_none() && g.then.is_none() && g.guarded.is_none()
+                            && matches!(super::decision::read_request(&g.text,&g.handles),
+                                super::decision::Request::Draft)
+                    }));
+                }
+                return Some(None);
+            }
+        }
         // Only one literal, entirely before the joiner. Byte offsets measured
         // from the end therefore survive replacement of that literal with v1.
         let cut = lower.len().checked_sub(masked.len() - at)?;
@@ -246,6 +454,12 @@ impl Goal {
         if handle_like != values.len() {
             return None;
         }
+        // Unwrapping a quoted example must not promote it to a native edit
+        // or pass its precondition to the planner.
+        if wrapped.is_some() && (InventoryCount::requested(command) || WebSource::requested(command)
+            || ItemSource::requested(command)
+            || DocumentMenu::unsupported(command) || FieldState::requested(command)
+            || GuardedEdit::parse(command).ok()?.is_some()) { return None; }
         if let Some((verb, rest)) = command.split_once(char::is_whitespace) {
             if verb.eq_ignore_ascii_case("type") {
                 if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
@@ -274,7 +488,7 @@ impl Goal {
                         }
                     }
                     let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
-                    return Some(Self { text: clean, handles, field: None, then: None });
+                    return Some(Self { field_state: None, guarded: None, text: clean, handles, field: None, then: None });
                 }
                 // "type hello and press enter": the text ends where a follow-up step begins,
                 // and that step stays in the goal's own words for the model.
@@ -303,11 +517,11 @@ impl Goal {
                 }
                 // Unquoted text that names sending or a Return is instructions, not text: "type hello but do not
                 // submit and press Enter" never types "hello but do not submit" (review of c83f2a78).
-                if super::decision::dictation_sends(value) {
+                if super::decision::dictation_sends(value) || FieldState::ambiguous_payload(value) {
                     return None;
                 }
                 let text = if after.is_empty() { "Type v1".to_string() } else { format!("Type v1, then {after}") };
-                return Some(Self { text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None });
+                return Some(Self { field_state: None, guarded: None, text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None });
             }
         }
         if wrapped.is_none() && !command.contains(['"', '“', '”']) {
@@ -328,9 +542,7 @@ impl Goal {
         // named box. Never treat a selection or a quoted find/replace as a box name.
         if let [value] = values.as_slice() {
             if let Some(name) = lower.strip_prefix("replace the ").and_then(|s| s.strip_suffix(" with v1")) {
-                let named_box = name.split_whitespace().count() > 1
-                    && matches!(name.split_whitespace().last(), Some("box" | "field" | "input" | "textbox"));
-                if named_box || matches!(name, "message" | "subject") {
+                if Self::named_box(name) || matches!(name, "message" | "subject") {
                     if text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}']) {
                         return None;
                     }
@@ -339,7 +551,24 @@ impl Goal {
             }
         }
         let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
-        Some(Self { text: clean, handles, field: None, then: None })
+        let goal = Self { field_state: None, guarded: None, text: clean, handles, field: None, then: None };
+        let words: Vec<_> = lower.split_whitespace().collect();
+        if matches!(words.as_slice(), ["replace","the","selection",..] | ["replace","the","selected","text",..])
+            && (!goal.selection_only() || text.chars().any(char::is_control) || text.contains(['\u{2028}', '\u{2029}'])
+                || goal.handles["v1"].is_empty())
+        {
+            return None;
+        }
+        Some(goal)
+    }
+
+    fn named_box(name: &str) -> bool {
+        name.split_whitespace().count() > 1
+            && name.split_whitespace().last().is_some_and(Self::box_role)
+    }
+
+    fn box_role(word: &str) -> bool {
+        matches!(word, "box" | "field" | "input" | "textbox")
     }
 
     fn restricted_input(command: &str) -> bool {
@@ -485,7 +714,7 @@ impl Goal {
         if !after.is_empty() {
             goal_text = format!("{goal_text}, then {after}");
         }
-        Some(Some(Self { text: goal_text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None }))
+        Some(Some(Self { field_state: None, guarded: None, text: goal_text, handles: HashMap::from([("v1".into(), value.into())]), field: None, then: None }))
     }
 
     fn typing(rest: &str) -> Option<Self> {
@@ -524,6 +753,7 @@ impl Goal {
         }
         let field = super::protocol::plain_label(&names.join(" "))?;
         Some(Self {
+            field_state: None, guarded: None,
             text: format!("Type v1 into {article}{field}{suffix}"),
             handles: HashMap::from([("v1".into(), value.into())]),
             field: Some(field),
@@ -567,6 +797,7 @@ impl Goal {
         const DETERMINERS: [&str; 4] = ["the", "this", "that", "my"];
         const BOXES: [&str; 6] = ["box", "field", "bar", "area", "input", "textbox"];
         let quotes = ['"', '“', '”'];
+        if !value.starts_with(quotes) && FieldState::ambiguous_payload(value) { return None; }
         let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
             .or_else(|| value.strip_prefix('“').and_then(|v| v.strip_suffix('”')))
             .unwrap_or(value);
@@ -598,6 +829,7 @@ impl Goal {
         let field = super::protocol::plain_label(&words.join(" "))?;
         let article = if the { "the " } else { "" };
         Some(Self {
+            field_state: None, guarded: None,
             text: format!("Type v1 into {article}{field}{suffix}"),
             handles: HashMap::from([("v1".into(), value.into())]),
             field: Some(field),
@@ -614,6 +846,9 @@ pub(super) struct Core {
     pub intent_revision: u64,
     pub next_view: u64,
     pub effects: u32,
+    /// Queued actions without a definitive receipt count toward the session
+    /// limit across corrections. They are not reported as confirmed effects.
+    unresolved_effects: u32,
     pub started: Instant,
     pub cue: Option<Cue>,
     /// A cue was (or may have been) switched on in the helper and not yet off.
@@ -621,24 +856,19 @@ pub(super) struct Core {
     pub acting: bool,
     pub goal: Option<Goal>,
     /// Taken before any await. A browser request cannot be replayed with Continue.
-    pub navigation: Option<Result<super::navigation::Navigation, ()>>,
+    pub navigation: Option<Result<PagePlan, ()>>,
     /// "open <app> [and …]". Taken before any await, like `navigation`.
     pub launch: Option<LaunchPlan>,
     /// Bundle ID of the app the helper last bound (only from the newest bind).
     pub target_bundle: Option<String>,
     pub rects: Vec<[i64; 4]>,
+    pub panel: super::panel::Panel,
     pub profile: Option<String>,
     pub voice: String,
     /// Why the last target bind failed (a code), so the goal can say what went wrong.
     pub target_failure: Option<String>,
     /// How long a cue waits for ⌘↵ (a field so tests can shorten it).
     pub cue_window: Duration,
-    /// The helper's `driver/frame` notice: the binding it was about, and that binding's own count, when the bound
-    /// window materially repainted. A model answer that lands after a notice about the same binding was decided on
-    /// an older picture. The binding is part of it because a rebind starts counting from one again (review of
-    /// 805f34df): a new window's first notice is generation 2, revision 1, and still counts.
-    pub frame_generation: u64,
-    pub frame_revision: u64,
     /// The Return after this goal's named edit (`decision::submit`). Kept across Continue; only a new goal resets it.
     pub submit: Submit,
     /// Steps of a request read whole (`decision::Request::Steps`) seen to go in. Only a new goal resets it.
@@ -664,6 +894,7 @@ pub(super) struct Core {
 impl Core {
     /// Marks the pending step tried and the act sent and unproven: called right before its act goes to the helper.
     pub(super) fn spend_pending(&mut self) {
+        self.unresolved_effects += 1;
         if std::mem::take(&mut self.pending_step) {
             self.step_tried = true;
         }
@@ -713,6 +944,7 @@ impl Core {
             intent_revision: 0,
             next_view: 1,
             effects: 0,
+            unresolved_effects: 0,
             started: Instant::now(),
             cue: None,
             cue_off: None,
@@ -722,6 +954,7 @@ impl Core {
             launch: None,
             target_bundle: None,
             rects: Vec::new(),
+            panel: Default::default(),
             profile: None,
             voice: "off".into(),
             target_failure: None,
@@ -734,8 +967,6 @@ impl Core {
             blind_scroll: false,
             pending_scroll: false,
             sent: None,
-            frame_generation: 0,
-            frame_revision: 0,
         }
     }
 
@@ -743,6 +974,7 @@ impl Core {
     /// pending proposal's cue. Returns the cue that was cleared, if any.
     pub(super) fn interrupt(&mut self) -> Option<String> {
         self.planning_generation += 1;
+        self.panel.cancel();
         self.acting = false;
         let cue = self.cue.take()?;
         self.cue_off = Some(cue.action_id.clone());
@@ -753,12 +985,48 @@ impl Core {
     pub(super) fn budget_left(&self) -> bool { self.budget_left_for(false) }
 
     pub(super) fn budget_left_for(&self, autopilot: bool) -> bool {
+        self.room_for_effects(autopilot, 1)
+    }
+
+    pub(super) fn room_for_effects(&self, autopilot: bool, count: u32) -> bool {
         let max = if autopilot { MAX_EFFECTS_AUTOPILOT } else { MAX_EFFECTS };
-        self.effects < max && self.started.elapsed() < MAX_SESSION
+        self.effects.saturating_add(self.unresolved_effects).saturating_add(count) <= max && self.started.elapsed() < MAX_SESSION
     }
 }
 
 pub(super) type Shared = Arc<Mutex<Core>>;
+
+/// Owned by the one pending RPC, independent of the cancelable goal task.
+/// A late answer can settle the session budget only, never an approval,
+/// a new goal's state, a submission or permission to replay an old action.
+pub(super) struct ActCharge {
+    owner: std::sync::Weak<Mutex<Core>>,
+    action_id: String,
+    view: u64,
+}
+
+impl ActCharge {
+    pub(super) fn new(owner: &Shared, action_id: &str, view: u64) -> Self {
+        Self { owner: Arc::downgrade(owner), action_id: action_id.into(), view }
+    }
+
+    pub(super) fn receipt(value: &serde_json::Value, action_id: &str, view: u64) -> Option<Receipt> {
+        use serde::Deserialize;
+        Receipt::deserialize(value).ok()
+            .filter(|r| r.action_id == action_id && r.view == view && r.effects <= 1)
+    }
+
+    pub(super) fn settle(self, value: &serde_json::Value) {
+        let Some(receipt) = Self::receipt(value, &self.action_id, self.view) else { return };
+        if receipt.effects == 0 && !matches!(receipt.status, ReceiptStatus::Refused | ReceiptStatus::Stale) {
+            return;
+        }
+        let Some(owner) = self.owner.upgrade() else { return };
+        let mut core = owner.lock().unwrap();
+        core.unresolved_effects -= 1;
+        core.effects += u32::from(receipt.effects);
+    }
+}
 
 pub(super) struct Preview {
     pub(super) session: String,
@@ -844,7 +1112,10 @@ impl Preview {
                     value: request.value,
                 });
             }
-            (Reserved | Ready | Paused, "island_rects") => effect = Some(Effect::Rects(request.rects?)),
+            (Reserved | Ready | Paused, "island_rects") => effect = Some(match request.panel_id {
+                Some(id) => Effect::PanelReadback { id, rects: request.rects? },
+                None => Effect::Rects(request.rects?),
+            }),
             (Ready | Paused, "voice_token") => effect = Some(Effect::VoiceToken(request.route?)),
             (Reserved | Ready | Paused, "stop") => self.phase = Ended,
             _ => return None,
@@ -1284,7 +1555,7 @@ mod tests {
         let g = core.planning_generation;
         assert_eq!(core.interrupt(), None);
         assert_eq!(core.planning_generation, g + 1);
-        core.cue = Some(Cue { action_id: "a".into(), deadline: Instant::now(), answer: None });
+        core.cue = Some(Cue { action_id: "a".into(), published: true, deadline: Instant::now(), answer: None });
         assert_eq!(core.interrupt(), Some("a".into()));
         assert!(core.cue.is_none());
         assert_eq!(core.cue_off, Some("a".into()));

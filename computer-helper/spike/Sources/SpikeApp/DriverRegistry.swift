@@ -6,6 +6,18 @@ import SpikeCore
 /// One control-only Preview owner. No turn token, writer lease or data socket.
 /// Count operations before routing, including queued work and browser replies.
 final class DriverRegistry {
+  /// Diagnostics only. Never include the request, an error string or any screen content.
+  enum EndReason: String {
+    case tapLoss = "tap_loss"
+    case screenLockOrAway = "screen_lock_or_away"
+    case sessionEnded = "session_ended"
+    case appStop = "app_stop"
+    case escape, deadline
+    case socketClosed = "socket_closed"
+    case protocolEnd = "protocol_end"
+    case unknown
+  }
+
   private let gate = NSLock()
   private var operations = 0
   private var owner: (session: String, channel: Int32)?
@@ -56,9 +68,9 @@ final class DriverRegistry {
     live = LiveSession(session: session, backend: backendFactory(), capture: captureFactory(),
       send: { Wire.send($0, fd: channel) },
       onEscape: { [weak self] in self?.escape(at: ProcessInfo.processInfo.systemUptime) },
-      onEnd: { [weak self] in self?.stop(session) })
+      onEnd: { [weak self] in self?.stop(session, reason: .protocolEnd) })
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + lifetime) { [weak self] in
-      self?.stop(session)
+      self?.stop(session, reason: .deadline)
     }
     return true
   }
@@ -78,31 +90,31 @@ final class DriverRegistry {
   func setAway(_ value: Bool) {
     gate.lock(); defer { gate.unlock() }
     away = value
-    if value { endLocked() }
+    if value { endLocked(.screenLockOrAway) }
   }
 
   func escape(at now: TimeInterval) {
     gate.lock(); defer { gate.unlock() }
     guard owner != nil else { return }
-    if let lastEscape, now >= lastEscape, now - lastEscape < 0.4 { endLocked() }
+    if let lastEscape, now >= lastEscape, now - lastEscape < 0.4 { endLocked(.escape) }
     else { lastEscape = now }
   }
 
-  func stop(_ session: String? = nil) {
+  func stop(_ session: String? = nil, reason: EndReason = .unknown) {
     gate.lock(); defer { gate.unlock() }
-    if session == nil || owner?.session == session { endLocked() }
+    if session == nil || owner?.session == session { endLocked(reason) }
   }
 
   /// Called before the owner reader closes its descriptor. Never wait on the
   /// server output lock, action queue, AX, or peer backpressure. EOF revokes
   /// even when the best-effort notification cannot fit in the socket buffer.
-  private func endLocked() {
+  private func endLocked(_ reason: EndReason) {
     guard let current = owner else { return }
     owner = nil
     lastEscape = nil
     live?.shutdown()
     live = nil
-    let line = "{\"jsonrpc\":\"2.0\",\"method\":\"driver/ended\",\"params\":{\"session\":\"\(current.session)\"}}\n"
+    let line = "{\"jsonrpc\":\"2.0\",\"method\":\"driver/ended\",\"params\":{\"session\":\"\(current.session)\",\"reason\":\"\(reason.rawValue)\"}}\n"
     line.withCString { _ = Darwin.send(current.channel, $0, line.utf8.count, MSG_DONTWAIT) }
     shutdown(current.channel, SHUT_RDWR)
   }

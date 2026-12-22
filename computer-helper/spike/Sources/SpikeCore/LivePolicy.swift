@@ -20,6 +20,15 @@ public struct LiveHelperState: Equatable {
 }
 
 public enum LiveEffect: Equatable {
+  /// An operation separately bound by a refreshed local document view.
+  /// This is never decoded as a model proposal.
+  case document
+  /// A separately bound native tab, never a model-proposed selector.
+  case tab
+  /// A local file list action. The model cannot provide a path or choose a row.
+  case item
+  /// A move onto a proven player control. No button event.
+  case reveal(ref: String)
   case click(ref: String)
   /// A pixel of the screenshot the model was shown (image space).
   case clickAt([Int])
@@ -85,9 +94,7 @@ public enum LivePolicy {
         || $0.value == 0x85 }
   }
 
-  /// Decide without recording anything.
-  public static func check(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
-    proposal: LiveProposal, value: String? = nil, ledger: LiveActionLedger) -> LiveDecision {
+  private static func invalidBinding(_ binding: LiveBinding, state: LiveHelperState, view: UInt64) -> LiveDecision? {
     guard case .driverSession(let session) = binding.owner else { return .refuse("wrong_owner") }
     guard LiveBinding.isLowerHex(session, count: 64), LiveBinding.isLowerHex(binding.actionID, count: 32) else {
       return .refuse("bad_binding")
@@ -95,9 +102,41 @@ public enum LivePolicy {
     guard session == state.session else { return .refuse("wrong_session") }
     // Everything below is a stale binding: zero effects, the host re-observes.
     guard binding.planningGeneration == state.generation, binding.intentRevision == state.intent,
-      binding.view == state.latestView, proposal.view == binding.view, binding.view >= 1 else {
+      binding.view == state.latestView, view == binding.view, binding.view >= 1 else {
       return .refuse("stale")
     }
+    return nil
+  }
+
+  public static func checkDocument(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
+    view: UInt64, ledger: LiveActionLedger) -> LiveDecision {
+    if let error = invalidBinding(binding,state:state,view:view) { return error }
+    return checked(.document,level:level,binding:binding,state:state,ledger:ledger)
+  }
+
+  public static func checkItem(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
+    view: UInt64, ledger: LiveActionLedger) -> LiveDecision {
+    if let error = invalidBinding(binding,state:state,view:view) { return error }
+    return checked(.item,level:level,binding:binding,state:state,ledger:ledger)
+  }
+
+  public static func checkTab(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
+    view: UInt64, ledger: LiveActionLedger) -> LiveDecision {
+    if let error = invalidBinding(binding,state:state,view:view) { return error }
+    return checked(.tab,level:level,binding:binding,state:state,ledger:ledger)
+  }
+
+  public static func checkReveal(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
+    view: UInt64, ref: String, ledger: LiveActionLedger) -> LiveDecision {
+    if let error = invalidBinding(binding,state:state,view:view) { return error }
+    guard LiveProposal.isRef(ref) else { return .refuse("bad_proposal") }
+    return checked(.reveal(ref:ref),level:level,binding:binding,state:state,ledger:ledger)
+  }
+
+  /// Decide without recording anything.
+  public static func check(level: LiveLevel, binding: LiveBinding, state: LiveHelperState,
+    proposal: LiveProposal, value: String? = nil, ledger: LiveActionLedger) -> LiveDecision {
+    if let error = invalidBinding(binding,state:state,view:proposal.view) { return error }
     let effect: LiveEffect
     switch proposal.verb {
     case .inspect, .point, .wait, .ask, .finish, .stop:
@@ -130,6 +169,11 @@ public enum LivePolicy {
       guard value == nil else { return .refuse("unexpected_value") }
       effect = .pressKey(keys: keys)
     }
+    return checked(effect,level:level,binding:binding,state:state,ledger:ledger)
+  }
+
+  private static func checked(_ effect: LiveEffect, level: LiveLevel, binding: LiveBinding,
+    state: LiveHelperState, ledger: LiveActionLedger) -> LiveDecision {
     guard level == .supervised else { return .refuse("not_supervised") }
     guard !state.takeover else { return .refuse("takeover") }
     guard state.fenceOpen else { return .refuse("fence_closed") }

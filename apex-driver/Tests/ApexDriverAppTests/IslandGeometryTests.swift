@@ -29,6 +29,26 @@ struct IslandGeometryTests {
     private let left = CGRect(x: 0, y: 950, width: 663.5, height: 32)
     private let right = CGRect(x: 848.5, y: 950, width: 663.5, height: 32)
 
+    @Test func fractionalMenuDoesNotCoverTheForegroundTabStripWhileWorking() throws {
+        let bounds = CGRect(x:0,y:0,width:1352,height:878)
+        let layout = try #require(IslandLayout(screen:bounds,
+            visibleFrame:CGRect(x:0,y:86,width:1352,height:763),
+            left:CGRect(x:0,y:849.5,width:593.5,height:28.5),
+            right:CGRect(x:758.5,y:849.5,width:593.5,height:28.5)))
+        let wings = layout.hitAreas(shelfOpen:false)
+        #expect(wings.count == 2)
+        #expect(wings.allSatisfy { $0.height == 28 && $0.minY == 0 })
+        let open = layout.hitAreas(shelfOpen:true)
+        #expect(Array(open.prefix(2)) == wings)
+        #expect(open.last?.minY == 28)
+        let tab = CGRect(x:578,y:809,width:248,height:40)
+        let strip = try #require(layout.placement.wings.first).union(try #require(layout.placement.wings.last))
+        #expect(!strip.intersects(tab))
+        #expect(layout.exclusion.intersects(tab))
+        #expect(IslandRects.global(frame:strip,primaryScreenHeight:878) == [468,0,416,28])
+        #expect(!wings.contains(where:{ $0.contains(CGPoint(x:strip.width/2,y:14)) }))
+    }
+
     @Test func wingsFlankTheCameraInsideTheMenuBar() throws {
         let layout = try #require(IslandLayout(screen: screen, left: left, right: right))
         guard case .notch(let leftWing, let rightWing) = layout.placement else {

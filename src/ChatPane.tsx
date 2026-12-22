@@ -24,6 +24,7 @@ import { CALL_VOICES, defaultVoiceOf, readVoiceSettings, preferenceFor } from '.
 import { voiceLabel } from './voice/callView';
 import type { VoiceSettings, VoiceTurn } from './voice/types';
 import { useHostConnection } from "./useHostConnection";
+import { composerRef } from "./composerIdentity";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { subscribeToImports } from "./legacyImportRefresh.ts";
 import { LegacyBadge, LegacyImportPanel } from "./LegacyImportScreen";
@@ -2896,8 +2897,17 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [serverRefreshing, setServerRefreshing] = useState(false);
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const outgoing = replies.length ? replyText(text, replies, participants) : text;
-  const routeRequest = useMemo(() => ({ backend, room: pane.id, outgoing, sticky: stickyFor(outgoing, queued) }),
-    [backend, pane.id, outgoing, queued, participants, optionsSaved, options.policy, lastMessage?.seq]);
+  // An in-flight lookup for another room or roster is never evidence
+  // about this one, even when its names and returned IDs happen to match.
+  // A plain text change alone does not transfer ownership of the draft.
+  const draftOwner = useMemo(() => ({ backend, room: pane.id }), [
+    ready, backend, backend.host?.id, backend.host?.connection,
+    hostConnection.hostId, hostConnection.revision, hostConnection.seenAt, hostConnection.status,
+    pane.workspaceId, pane.id, pane.mount, cwd, queued, participants, optionsSaved, options.policy,
+    lastMessage?.seq, replies, runnerMode,
+  ]);
+  const routeRequest = useMemo(() => ({ ...draftOwner, owner: draftOwner, outgoing, sticky: stickyFor(outgoing, queued) }),
+    [draftOwner, outgoing, queued]);
   const [resolvedRoute, setResolvedRoute] = useState<{ request: typeof routeRequest; ids: string[]; error?: string } | null>(null);
   const serverTargets = resolvedRoute?.ids ?? [];
   useEffect(() => {
@@ -3070,6 +3080,18 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const clearSkills = () => setSelectedSkills([]);
   const sendChecks = useRef({ participants, serverLists, providerModels });
   sendChecks.current = { participants, serverLists, providerModels };
+  // This identity covers only the unsent, active room draft. Its text
+  // can change which bots a future Send would address. Typing carries
+  // no permission to deliver it. Retire on any confirmed audience change.
+  const activeEditor = ready && visible && focused && composerMounted && !dock?.multi
+    && !profileMode && !talkOnly && !chatReadOnly && !chatBlocked && !ownSending
+    && !backend.demo && participants.length > 0 && !runnerMode && !("command" in parseComposer(text.trim()))
+    && resolvedRoute?.request.owner === draftOwner && !resolvedRoute.error;
+  const audience = JSON.stringify(serverTargets);
+  const composerName = useRef<HTMLSpanElement>(null);
+  const bindComposer = useMemo(() => composerRef(bindInput, activeEditor, composerName), [
+    bindInput, activeEditor, draftOwner, dock?.target, dock?.slot, audience,
+  ]);
   const checkSend = (to: string[], servers: string[], pictures: boolean): string | null => {
     const now = sendChecks.current;
     const images = pictures && imageNoticeFor(to, now.participants, now.providerModels);
@@ -4758,8 +4780,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
             input.current?.focus();
           }} />
           <div className="composer-field">
+        <span hidden ref={composerName}>Message the room</span>
         <textarea
-          ref={bindInput}
+          ref={bindComposer}
           aria-label="Message the room"
           aria-invalid={unknownServers.length > 0}
           onPaste={(e) => {

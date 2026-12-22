@@ -47,9 +47,55 @@ enum LiveTextRecognizer {
     region: CGRect?, budget: Double, minConfidence: Float,
     makeHandler: @escaping () -> VNImageRequestHandler
   ) -> Result<[RecognizedLine], RecognizeError> {
+    read(budget: budget, minConfidence: minConfidence) { correct, deadline in
+      scan(region: region, deadline: deadline, correct: correct, makeHandler: makeHandler)
+    }
+  }
+
+  static func read(budget: Double, minConfidence: Float,
+    scan: (Bool, DispatchTime) -> Result<[RecognizedLine], RecognizeError>
+  ) -> Result<[RecognizedLine], RecognizeError> {
+    let deadline = DispatchTime.now() + max(budget, 0)
+    let first = scan(false, deadline)
+    guard case .success(let raw) = first, !raw.allSatisfy({ $0.confidence >= minConfidence }) else { return first }
+
+    // A second reading is optional and shares the same frame and time budget. Do not lose
+    // any confident verbatim readings if confirmation is slow or unavailable.
+    let second = scan(true, deadline)
+    return .success(confirmed(raw, by: (try? second.get()) ?? [], minConfidence: minConfidence))
+  }
+
+  /// Never publish a correction. Require a unique, high-confidence match for the original
+  /// text in the same place, allowing only minor differences in Vision's bounding boxes.
+  static func confirmed(_ raw: [RecognizedLine], by evidence: [RecognizedLine], minConfidence: Float) -> [RecognizedLine] {
+    func samePlace(_ a: CGRect, _ b: CGRect) -> Bool {
+      let overlap = a.intersection(b)
+      guard !overlap.isEmpty else { return false }
+      let shared = overlap.width * overlap.height
+      return shared >= 0.85 * (a.width * a.height + b.width * b.height - shared)
+    }
+    return raw.compactMap { line in
+      if line.confidence >= minConfidence { return line }
+      guard !evidence.isEmpty, !line.box.isEmpty else { return nil }
+      var match: RecognizedLine?
+      for candidate in evidence where samePlace(candidate.box, line.box) {
+        guard match == nil, candidate.confidence >= minConfidence,
+              candidate.text.utf8.elementsEqual(line.text.utf8) else { return nil }
+        match = candidate
+      }
+      guard let match, raw.lazy.filter({ samePlace($0.box, match.box) }).prefix(2).count == 1 else { return nil }
+      return RecognizedLine(text: line.text, box: line.box, confidence: match.confidence)
+    }
+  }
+
+  private static func scan(
+    region: CGRect?, deadline: DispatchTime, correct: Bool,
+    makeHandler: @escaping () -> VNImageRequestHandler
+  ) -> Result<[RecognizedLine], RecognizeError> {
+    guard DispatchTime.now() < deadline else { return .failure(.timedOut) }
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
-    request.usesLanguageCorrection = false
+    request.usesLanguageCorrection = correct
     request.automaticallyDetectsLanguage = true
     request.minimumTextHeight = minimumTextHeight
     var roi: CGRect?
@@ -66,7 +112,7 @@ enum LiveTextRecognizer {
       do {
         try handler.perform([request])
         let lines: [RecognizedLine] = (request.results ?? []).compactMap { obs in
-          guard let top = obs.topCandidates(1).first, top.confidence >= minConfidence else { return nil }
+          guard let top = obs.topCandidates(1).first else { return nil }
           return RecognizedLine(text: top.string, box: wholeImageBox(obs.boundingBox, roi: roi), confidence: top.confidence)
         }
         slot.set(.success(lines))
@@ -75,7 +121,7 @@ enum LiveTextRecognizer {
       }
       done.signal()
     }
-    if done.wait(timeout: .now() + max(budget, 0)) == .timedOut {
+    if done.wait(timeout: deadline) == .timedOut {
       request.cancel()
       return .failure(.timedOut)
     }

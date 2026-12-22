@@ -6,6 +6,44 @@ final class ApexDriverTests: XCTestCase {
   private let args: [String: Any] = ["snapshot": "read", "element": 1, "text": "secret"]
   private let selected = ApexDriver.State(value: "old", selection: NSRange(location: 0, length: 3))
 
+  func testDraftInsertionProvesThePrefixAndEachCaretAndNeverRepeatsAnInterruptedBatch() throws {
+    let prefix = "Café "
+    let text = String(repeating:"x",count:15) + "🟠 end"
+    for mode in ["ok","stop","caret","value","readback","before"] {
+      var value = prefix, posted = 0
+      var cursor = NSRange(location:prefix.utf16.count,length:0)
+      let driver = try ApexDriver(args.merging(["text":text]) { $1 })
+      func read() throws -> ApexDriver.State {
+        if mode == "before" || (mode == "stop" && posted == 1) { throw Refusal("stopped") }
+        if mode == "readback" && posted == 2 { throw Refusal("stale") }
+        return .init(value:value,selection:cursor)
+      }
+      do {
+        try driver.append(original:prefix,inspect:read,post:{ key,expected in
+          guard case .text(let units) = key else { return XCTFail("unexpected Return") }
+          if posted == 1 {
+            if mode == "caret" { cursor.location -= 1 }
+            if mode == "value" { value = "X" + value.dropFirst() }
+          }
+          try expected.validateDispatch(read())
+          XCTAssertEqual(cursor,NSRange(location:value.utf16.count,length:0))
+          XCTAssertLessThanOrEqual(units.count,16)
+          posted += 1
+          value += String(decoding:units,as:UTF16.self)
+          cursor = NSRange(location:value.utf16.count,length:0)
+        })
+        XCTAssertEqual(mode,"ok")
+        XCTAssertEqual(value,prefix+text)
+      } catch {
+        XCTAssertNotEqual(mode,"ok")
+        if posted > 0 { XCTAssertTrue((error as? Refusal)?.code.contains("delivery_uncertain") == true) }
+      }
+      XCTAssertEqual(posted,mode == "before" ? 0 : ["ok","readback"].contains(mode) ? 2 : 1,mode)
+    }
+    let submitting = try ApexDriver(args.merging(["submit":true]) { $1 })
+    XCTAssertThrowsError(try submitting.append(original:prefix,inspect:{ self.selected },post:{ _,_ in XCTFail() }))
+  }
+
   func testOnlyDeclaredSingleLineReplacementsAreAccepted() throws {
     XCTAssertFalse(try ApexDriver(args).submit)
     for (key, value): (String, Any) in [

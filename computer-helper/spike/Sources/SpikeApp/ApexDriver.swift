@@ -71,9 +71,23 @@ struct ApexDriver {
   }
 
   /// Re-read the named control and caret after every wake. Bursts of events
-  /// must not use up the settling budget before the renderer updates.
-  func replace(original: String, inspect: () throws -> State, post: (Key, State) throws -> Void,
+  /// must not use up the settling budget before the renderer updates. `beforeText` may refuse
+  /// without sending a key. Once `post` begins the key may have reached the app, even if it throws.
+  func replace(original: String, inspect: () throws -> State, beforeText: (State) throws -> Void = { _ in },
+    post: (Key, State) throws -> Void,
     wait: () -> Void = { Thread.sleep(forTimeInterval: 0.02) }) throws -> String {
+    try edit(original:original,appending:false,inspect:inspect,beforeText:beforeText,post:post,wait:wait)
+  }
+
+  /// Only a collapsed end caret, without Return. No selection or focus write.
+  func append(original: String, inspect: () throws -> State, post: (Key, State) throws -> Void) throws {
+    guard !submit, !original.isEmpty else { throw Refusal("invalid_arguments") }
+    _ = try edit(original:original,appending:true,inspect:inspect,beforeText:{ _ in },post:post,
+      wait:{ Thread.sleep(forTimeInterval:0.02) })
+  }
+
+  private func edit(original: String, appending: Bool, inspect: () throws -> State,
+    beforeText: (State) throws -> Void, post: (Key, State) throws -> Void, wait: () -> Void) throws -> String {
     var sent = false
     var remaining = text[...]
     func settle(_ value: String, _ selection: NSRange) throws {
@@ -87,10 +101,11 @@ struct ApexDriver {
     }
     // A dropped event on an unchanged field is indistinguishable from a
     // successful edit. In particular it must never authorize a Return.
-    guard !original.utf16.elementsEqual(text.utf16) else { throw Refusal("field_already_matches; no keys sent") }
+    guard appending || !original.utf16.elementsEqual(text.utf16) else { throw Refusal("field_already_matches; no keys sent") }
     do {
       var expected = original
-      var selection = NSRange(location: 0, length: original.utf16.count)
+      var selection = appending ? NSRange(location:original.utf16.count,length:0)
+        : NSRange(location:0,length:original.utf16.count)
       while !remaining.isEmpty {
         // Keep grapheme clusters together, with a hard cap on each Unicode event.
         var chunk = ""
@@ -101,9 +116,11 @@ struct ApexDriver {
         guard !chunk.isEmpty else { throw Refusal("character_too_long") }
         try settle(expected, selection)
         let before = State(value: expected, selection: selection)
-        expected = sent ? expected + chunk : chunk
+        expected = sent || appending ? expected + chunk : chunk
+        let key = Key.text(Array(chunk.utf16))
+        try beforeText(before)
         sent = true
-        try post(.text(Array(chunk.utf16)), before)
+        try post(key, before)
         selection = NSRange(location: expected.utf16.count, length: 0)
       }
       try settle(expected, selection)

@@ -222,7 +222,7 @@ struct IslandSurfaceBackground: View {
                             topTrailingRadius: 0
                         )
                         .fill(Color.black)
-                        .frame(width: right.minX - left.maxX, height: IslandLayout.barHeight)
+                        .frame(width: right.minX - left.maxX, height: layout.stripHeight)
                     }
                 }
             }

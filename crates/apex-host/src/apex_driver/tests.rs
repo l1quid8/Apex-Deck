@@ -370,6 +370,8 @@ mod live {
 
     fn default_reply(method: &str, p: &serde_json::Value) -> Option<serde_json::Value> {
         Some(match method {
+            "driver/target" if p["preserve_window"] == true =>
+                json!({"app":"Calculator","window_title":"Calculator","bound":true,"preserved":true}),
             "driver/target" => json!({"app":"Calculator","window_title":"Calculator","bound":true}),
             "driver/observe" => observation(p["view"].as_u64().unwrap()),
             "driver/fence" => json!({"open":p["open"],"planning_generation":p["planning_generation"]}),
@@ -418,6 +420,8 @@ mod live {
                     }
                     Some(v) = injected.recv() => {
                         if write_half.write_all(format!("{v}\n").as_bytes()).await.is_err() { break }
+                        // The real helper immediately closes the reservation after driver/ended.
+                        if v["method"] == "driver/ended" { break; }
                     }
                     else => break,
                 }
@@ -668,6 +672,60 @@ mod live {
         seen.iter().rev().find(|v| v["event"] == "shelf").unwrap()["message"]["spans"][0]["text"].as_str().unwrap().to_string()
     }
 
+    #[tokio::test]
+    async fn visual_timing_is_opt_in_and_never_joins_a_model_prompt_or_app_event() {
+        for mode in ["shot", "ocr", "missing", "extra", "wrong_view", "reversed", "too_old", "bad_type", "no_image"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("redacted.jsonl");
+            let vision = !matches!(mode, "ocr" | "no_image");
+            let reply: Arc<Reply> = Arc::new(move |m, p| {
+                let mut result = default_reply(m, p)?;
+                if m != "driver/observe" { return Some(result); }
+                if vision { result["image"] = json!({"format":"jpeg","base64":"AQID"}); }
+                if mode == "missing" { return Some(result); }
+                let mut meta = json!({"source":"one_shot","view":p["view"],"request_age_ms":127,"completion_age_ms":82});
+                match mode {
+                    "ocr" => meta = json!({"source":"stream_ocr","view":p["view"],"display_age_ms":430,"reused":true}),
+                    "extra" => meta["title"] = json!("MUST_STAY_OUT"),
+                    "wrong_view" => meta["view"] = json!(0),
+                    "reversed" => meta["completion_age_ms"] = json!(128),
+                    "too_old" => meta["request_age_ms"] = json!(600001),
+                    "bad_type" => meta["request_age_ms"] = json!(true),
+                    _ => {}
+                }
+                result["visual_timing"] = meta;
+                Some(result)
+            });
+            let fake = decider(move |_, r| {
+                assert_eq!(r.observation.image.is_some(), vision);
+                let body = serde_json::to_string(&r.observation).unwrap();
+                assert!(!body.contains("timing") && !body.contains("age_ms") && !body.contains("MUST_STAY_OUT"));
+                Ok(finish(view_of(r)))
+            }, false);
+            let mut r = rig(fake, Level::Supervised, true, reply, |p| {
+                with_vision(vision)(p);
+                p.deps.activity = crate::apex_driver::activity::Activity::at(path.clone());
+            }).await;
+            goal(&mut r.app, "find the blue adapter").await;
+            let seen = r.app.goal_over().await;
+            assert_eq!(last_shelf(&seen), "All done", "{mode}");
+            assert!(r.log.lock().unwrap().iter().any(|(m,p)| m=="driver/observe" && p["visual_timing"]==true));
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1);
+            let activity = std::fs::read_to_string(&path).unwrap();
+            assert!(!activity.contains("MUST_STAY_OUT") && !activity.contains("AQID"));
+            let app = serde_json::to_string(&r.app.lines).unwrap();
+            assert!(!app.contains("age_ms") && !app.contains("timing"));
+            let logged = activity.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|e| e["event"]=="observe").unwrap();
+            assert!(logged["observe_ms"].is_u64());
+            match mode {
+                "shot" => assert_eq!(logged["visual_timing"], json!({"source":"one_shot","request_age_ms":127,"completion_age_ms":82})),
+                "ocr" => assert_eq!(logged["visual_timing"], json!({"source":"stream_ocr","display_age_ms":430,"reused":true})),
+                _ => assert!(logged["visual_timing"].is_null(), "{mode}"),
+            }
+        }
+    }
+
     /// The image is the profile's own record, nothing else: a profile without `vision` is never
     /// asked for a picture, and a helper that sends one anyway has it dropped before the model.
     #[tokio::test]
@@ -692,6 +750,27 @@ mod live {
         assert_eq!(last_shelf(&seen), "All done");
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1);
         assert!(!serde_json::to_string(&r.app.lines).unwrap().contains("AQID"));
+    }
+
+    #[tokio::test]
+    async fn observe_watches_for_takeover_in_the_current_plan() {
+        let mut r = rig(decider(|_, r| Ok(finish(view_of(r))), false),
+            Level::Supervised, true, default(), with_vision(true)).await;
+        goal(&mut r.app, "find the blue adapter").await;
+        assert_eq!(last_shelf(&r.app.goal_over().await), "All done");
+        assert_eq!(r.count("driver/act"), 0);
+        let gen = r.core.lock().unwrap().planning_generation;
+        for _ in 0..100 {
+            {
+                let log = r.log.lock().unwrap();
+                let read = log.iter().position(|(m, _)| m == "driver/observe").unwrap();
+                assert_eq!(log[read].1["planning_generation"], gen);
+                if log[read + 1..].iter().any(|(m, p)| m == "driver/fence" && p["open"] == false
+                    && p["planning_generation"] == gen) { return; }
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("input watch never ended after Finish");
     }
 
     /// A vision profile gets the picture (and only through the image side of the prompt).
@@ -784,7 +863,16 @@ mod live {
     #[tokio::test]
     async fn click_at_asks_in_words_and_forwards_the_pixel() {
         let fake = decider(|n, r| Ok(if n == 0 { click_at(view_of(r), [99, 40]) } else { finish(view_of(r)) }), false);
-        let mut r = rig(fake, Level::Supervised, true, picture_when_asked(), with_vision(true)).await;
+        let photo = picture_when_asked();
+        let reply: Arc<Reply> = Arc::new(move |m,p| {
+            let mut v = photo(m,p)?;
+            if m=="driver/observe" {
+                v["elements"][0]["label"] = json!("Thumbnail");
+                v["elements"][0]["frame"] = json!([85,35,15,12]);
+            }
+            Some(v)
+        });
+        let mut r = rig(fake, Level::Supervised, true, reply, with_vision(true)).await;
         goal(&mut r.app, "click the thumbnail").await;
         let confirm = approve(&mut r).await;
         assert_eq!(confirm["message"]["spans"][0]["text"], "Click here?");
@@ -792,7 +880,7 @@ mod live {
         assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"] == "Clicking there"), "{seen:?}");
         let log = r.log.lock().unwrap();
         let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
-        assert_eq!(act["proposal"], json!({"verb":"click","view":1,"at":[99,40]}));
+        assert_eq!(act["proposal"], json!({"verb":"click","view":1,"at":[99,40],"at_ref":"e1"}));
         assert_eq!(r.core.lock().unwrap().effects, 1);
     }
 
@@ -807,15 +895,29 @@ mod live {
                 _ => finish(v),
             })
         }, false);
-        let mut r = rig(fake, Level::Supervised, true, picture_when_asked(), with_vision(true)).await;
-        goal(&mut r.app, "scroll the video list and then type “preview” in the comment box").await;
+        let photo = picture_when_asked();
+        let reply: Arc<Reply> = Arc::new(move |m,p| {
+            let mut v = photo(m,p)?;
+            if m=="driver/observe" {
+                v["elements"][0]["label"] = json!("Video list");
+                v["elements"][0]["role"] = json!("AXList");
+                v["elements"][0]["frame"] = json!([10,20,30,20]);
+                if p["view"]==2 {
+                    v["elements"][1]["label"] = json!("Comment");
+                    v["elements"][1]["frame"] = json!([40,50,20,20]);
+                }
+            }
+            Some(v)
+        });
+        let mut r = rig(fake, Level::Supervised, true, reply, with_vision(true)).await;
+        goal(&mut r.app, "scroll the video list down and then type “preview” in the comment box").await;
         assert_eq!(approve(&mut r).await["message"]["spans"][0]["text"], "Scroll down here?");
         assert_eq!(approve(&mut r).await["message"]["spans"][0]["text"], "Type “preview” there?");
         r.app.goal_over().await;
         let log = r.log.lock().unwrap();
         let acts: Vec<_> = log.iter().filter(|(m, _)| m == "driver/act").map(|(_, p)| p.clone()).collect();
-        assert_eq!(acts[0]["proposal"], json!({"verb":"scroll","view":1,"at":[20,30],"direction":"down","steps":2}));
-        assert_eq!(acts[1]["proposal"], json!({"verb":"type_text","view":2,"at":[50,60],"value":"v1"}));
+        assert_eq!(acts[0]["proposal"], json!({"verb":"scroll","view":1,"at":[20,30],"at_ref":"e1","direction":"down","steps":2}));
+        assert_eq!(acts[1]["proposal"], json!({"verb":"type_text","view":2,"at":[50,60],"at_ref":"e2","value":"v1"}));
         assert_eq!(acts[1]["value"], "preview");
     }
 
@@ -841,6 +943,8 @@ mod live {
             let mut result = default_reply(m, p)?;
             if m == "driver/observe" && p["detail"] == "ax+safe-image-v1" {
                 result["image"] = json!({"format":"jpeg","base64":"AQID"});
+                result["elements"].as_array_mut().unwrap().push(json!({"ref":"e3","role":"AXButton","label":"Thumbnail",
+                    "frame":[8,8,5,5],"value":null,"actions":["press"],"enabled":true}));
             }
             Some(result)
         })
@@ -896,8 +1000,35 @@ mod live {
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1);
     }
 
-    /// Each goal binds the app the person was in at Option+Space: the hint rides `driver/target`, and
-    /// a second goal asks again instead of reusing the first goal's window.
+    /// A typed correction needs a positive acknowledgement of the original binding.
+    #[tokio::test]
+    async fn unhinted_correction_requires_the_same_window_before_observation() {
+        for acknowledge in [false, true] {
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let reply: Arc<Reply> = Arc::new(move |m, p| {
+                if m != "driver/target" { return default_reply(m, p); }
+                let first = first.swap(false, Ordering::SeqCst);
+                // An old helper picks another app but never supplies proof.
+                let same = p["preserve_window"] == true && acknowledge;
+                Some(json!({"app":if first || same {"Calculator"} else {"Other"},
+                    "window_title":"Test","bound":true,"preserved":same}))
+            });
+            let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            r.app.send("text", json!({"text":"press the blue adapter"})).await;
+            assert_eq!(r.app.next().await["state"], "ready");
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), usize::from(acknowledge));
+            assert_eq!(r.count("driver/observe") > 0, acknowledge);
+            let log = r.log.lock().unwrap();
+            let targets: Vec<_> = log.iter().filter(|(m, _)| m == "driver/target").map(|(_, p)| p).collect();
+            assert_eq!(targets.len(), 2);
+            assert!(targets[0].get("preserve_window").is_none());
+            assert_eq!(targets[1]["preserve_window"], true);
+        }
+    }
+
+    /// An explicit invocation carries the Option+Space hint on each new goal.
     #[tokio::test]
     async fn every_goal_retargets_the_app_the_person_was_in() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
@@ -976,9 +1107,11 @@ mod live {
         let launched_yet = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Arc::new(move |m, p| match m {
             "driver/target" => Some(if !launched_yet.load(Ordering::SeqCst) {
-                json!({"app":"Calculator","window_title":"Calculator","bound":true,"bundle_id":"com.apple.calculator","pid":10})
+                json!({"app":"Calculator","window_title":"Calculator","bound":true,"bundle_id":"com.apple.calculator","pid":10,
+                    "preserved":p["preserve_window"]==true})
             } else {
-                json!({"app":"TextEdit","window_title":"Untitled","bound":true,"bundle_id":launched,"pid":11})
+                json!({"app":"TextEdit","window_title":"Untitled","bound":true,"bundle_id":launched,"pid":11,
+                    "preserved":p["preserve_window"]==true})
             }),
             "driver/resolve_app" => Some(resolve.clone()),
             "driver/cue" if p["autopilot"] == true => Some(json!({"pending":false,"prepared":true})),
@@ -1158,7 +1291,12 @@ mod live {
 
     #[tokio::test]
     async fn open_unknown_name_is_an_ordinary_goal() {
-        let reply = launch_reply(json!({"__error":"app_not_found"}), "com.apple.calculator");
+        let fallback = launch_reply(json!({"__error":"app_not_found"}), "com.apple.calculator");
+        let reply: Arc<Reply> = Arc::new(move |m,p| {
+            let mut v = fallback(m,p)?;
+            if m=="driver/observe" { v["elements"][0]["role"] = json!("AXLink"); }
+            Some(v)
+        });
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
         goal(&mut r.app, "open the blue adapter").await;
         let _ = r.app.until(is_confirm).await;
@@ -1265,7 +1403,7 @@ mod live {
 
     async fn check_pending_interrupt(op: &str, params: serde_json::Value, state: &str, phase: &str) {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         let before = r.methods().len();
         r.app.send(op, params).await;
@@ -1291,7 +1429,7 @@ mod live {
     #[tokio::test]
     async fn a_speech_goal_never_approves_and_replaces_the_pending_cue() {
         let mut r = rig(decider(|n, r| { let v = view_of(r); Ok(if n == 0 { click(v, "e1") } else { finish(v) }) }, false), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         r.app.until(is_confirm).await;
         r.app.send("goal", json!({"text":"yes approve it, go ahead","source":"speech","epoch":1,"utterance":3})).await;
         let seen = r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;
@@ -1311,7 +1449,7 @@ mod live {
             default_reply(m, p)
         });
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         r.app.goal_over().await;
@@ -1324,7 +1462,7 @@ mod live {
     #[tokio::test]
     async fn declining_with_escape_acts_on_nothing() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
         let seen = r.app.goal_over().await;
@@ -1336,7 +1474,7 @@ mod live {
     async fn stop_during_inference_cancels_the_model_and_ends_the_helper() {
         let d = decider(|_, _| unreachable!(), true);
         let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         r.app.until(|v| v["phase"] == "thinking").await;
         timeout(Duration::from_secs(2), async { while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await } }).await.unwrap();
         let seq = r.app.send("stop", json!({})).await;
@@ -1346,6 +1484,1669 @@ mod live {
         assert!(timeout(Duration::from_secs(2), r.task).await.unwrap().unwrap().is_some());
         assert!(methods.iter().any(|m| m == "driver/stop"));
         assert!(!methods.iter().any(|m| m == "driver/act"));
+    }
+
+    fn panel_helper(mode: &'static str) -> Arc<Reply> {
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        Arc::new(move |m,p| {
+            if m == "driver/observe" && p["native_action"] == "tab" {
+                return Some(json!({"native_kind":"tab","view":p["view"],"native_ref":"e3"}));
+            }
+            if m == "driver/fence" {
+                if matches!(mode,"slow_open"|"moved") && p["open"] == true { return None; }
+                if let Some(gen) = p["planning_generation"].as_u64() {
+                    generation.store(gen,Ordering::SeqCst);
+                } else {
+                    return Some(json!({"open":mode=="open",
+                        "planning_generation":generation.load(Ordering::SeqCst)+u64::from(mode=="wrong_generation")}));
+                }
+            }
+            let mut reply = default_reply(m,p)?;
+            if m == "driver/target" { reply["bundle_id"] = json!("com.brave.Browser"); }
+            if m == "driver/act" { reply["detail"] = json!("changed"); }
+            Some(reply)
+        })
+    }
+
+    #[tokio::test]
+    async fn approved_native_action_waits_for_its_own_panel_and_closed_helper_fence() {
+        for mode in ["matched","slow_open","moved","old","wrong_frame","late","wrong_generation","open","interrupted"] {
+            let helper = panel_helper(mode);
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(false,Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            let expanded = json!([[25,0,400,66]]);
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            assert_eq!(r.app.next().await["state"],"ready");
+            goal(&mut r.app,"Switch to the tab titled “Práctica | News”.").await;
+            let cue = r.app.until(is_confirm).await.pop().unwrap();
+            r.app.send("island_rects",json!({"rects":expanded})).await;
+            r.app.until(|v|v["state"]=="ready").await;
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                "session":r.app.session,"action_id":cue["action_id"],"approved":true}}));
+            let request = r.app.event("progress").await;
+            assert_eq!(request["panel_id"],cue["action_id"]);
+            assert_eq!(r.count("driver/act"),0);
+            assert!(!r.log.lock().unwrap().iter().any(|(m,p)|m=="driver/fence" && p["open"]==true));
+            if mode == "interrupted" {
+                r.app.send("pause",json!({})).await;
+                r.app.until(|v|v["phase"]=="paused").await;
+                assert_eq!(r.count("driver/act"),0);
+                continue;
+            }
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            r.app.until(|v|v["state"]=="ready").await;
+            if mode != "late" {
+                let id = if mode == "old" { json!("f".repeat(32)) } else { request["panel_id"].clone() };
+                let now = if mode == "wrong_frame" { expanded.clone() } else { bar.clone() };
+                r.app.send("island_rects",json!({"rects":now,"panel_id":id})).await;
+            }
+            if matches!(mode,"slow_open"|"moved") {
+                let open = timeout(Duration::from_secs(2),async {
+                    loop {
+                        let request = r.raw.lock().unwrap().iter()
+                            .find(|v| v["method"] == "driver/fence" && v["params"]["open"] == true).cloned();
+                        if let Some(request) = request { break request; }
+                        sleep(Duration::from_millis(2)).await;
+                    }
+                }).await.unwrap();
+                if mode == "slow_open" {
+                    sleep(Duration::from_millis(1050)).await;
+                } else {
+                    for change in [&expanded,&bar] {
+                        let seq = r.app.send("island_rects",json!({"rects":change})).await;
+                        r.app.until(|v|v["seq"]==seq).await;
+                    }
+                }
+                r.helper_says(json!({"jsonrpc":"2.0","id":open["id"],
+                    "result":default_reply("driver/fence",&open["params"]).unwrap()}));
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(r.core.lock().unwrap().rects,vec![[25,0,400,28]]);
+            assert_eq!(last_text(&done).contains("Switched"),mode=="matched","{mode}");
+            assert_eq!(r.count("driver/act"),usize::from(mode=="matched"),"{mode}");
+            if !matches!(mode,"matched"|"slow_open"|"moved") {
+                assert!(!r.log.lock().unwrap().iter().any(|(m,p)|m=="driver/fence" && p["open"]==true));
+            }
+            r.app.send("island_rects",json!({"rects":expanded,"panel_id":request["panel_id"]})).await;
+            r.app.until(|v|v["state"]=="ready").await;
+            assert_eq!(r.core.lock().unwrap().rects,vec![[25,0,400,28]]);
+            assert_eq!(r.count("driver/act"),usize::from(mode=="matched"));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_document_is_never_submitted_as_a_hostname() {
+        for request in ["Open Summit.txt in Safari.", "Open Paper.TEXT in Google Chrome.",
+            "Open Example.txt in Brave and refresh.", "Open Brave and go to Notes.txt"] {
+            let d = decider(click_then_finish, false);
+            let reply: Arc<Reply> = Arc::new(|m,p| match m {
+                "driver/navigate" => Some(json!({"action_id":p["action_id"],"accepted":true,"frontmost":true})),
+                _ => default_reply(m,p),
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            let _ = r.app.goal_over().await;
+            assert_eq!(r.count("driver/navigate") + r.count("driver/act") + r.count("driver/cue")
+                + d.calls.load(Ordering::SeqCst),0,"{request}");
+        }
+        for address in ["https://example.txt", "example.org/notes.txt", "https://example.org/guide.text"] {
+            assert!(super::super::navigation::address(address).is_some(),"{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_and_peer_conditions_are_checked_twice_before_the_exact_finder_action() {
+        for (request, action, name, source, folder) in [
+            ("In the test folder, create a folder called April.", "create_folder","April","folder",Some("test")),
+            ("Inside the Maps folder, create a folder named “Spring Plan-3”.", "create_folder","Spring Plan-3","folder",Some("Maps")),
+            ("Inside the test folder, open the folder named Receipts.", "open_folder","Receipts","folder",Some("test")),
+            ("In the MAPS folder, select “Field Trip.pdf”.", "select","Field Trip.pdf","folder",Some("MAPS")),
+            ("With similar filenames visible, select Report Final.pdf.", "select","Report Final.pdf","similar_files",None),
+            ("With similar file names visible, select “Ice Cap.png”.", "select","Ice Cap.png","similar_files",None),
+        ] {
+            for mode in ["ok","unsupported","old","changed","path","unknown","decline"] {
+                let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+                let helper: Arc<Reply> = Arc::new(move |m,p| {
+                    if m=="driver/observe" && p["native_action"]=="item" {
+                        let mut info = json!({"native_kind":"item","view":p["view"],"native_ref":"e4"});
+                        if mode!="old" { info["confirmed_source"] = json!(source); }
+                        if mode=="path" { info["path"] = json!(true); }
+                        if mode=="changed" && p["view"]==2 { info["confirmed_source"] = json!("other"); }
+                        return Some(info);
+                    }
+                    let mut reply = default_reply(m,p)?;
+                    if m=="driver/target" && mode!="unsupported" { reply["bundle_id"] = json!("com.apple.finder"); }
+                    if m=="driver/act" {
+                        reply["detail"] = json!("changed");
+                        if mode=="unknown" { reply["status"] = json!("uncertain"); }
+                    }
+                    Some(reply)
+                });
+                let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+                r.autopilot.store(mode!="decline",Ordering::SeqCst);
+                goal(&mut r.app,request).await;
+                if mode=="decline" {
+                    let cue = r.app.until(|v|is_confirm(v)||v["phase"]=="ready").await.pop().unwrap();
+                    assert!(is_confirm(&cue));
+                    let text = cue["message"]["spans"][0]["text"].as_str().unwrap();
+                    assert!(text.contains(name) && text.contains(folder.unwrap_or("similar")), "{text}");
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                        "session":r.app.session,"action_id":cue["action_id"],"approved":false}}));
+                }
+                let done = r.app.goal_over().await;
+                let success = match action {
+                    "select" => "Selected the requested item",
+                    "create_folder" => "Created the requested folder",
+                    _ => "Opened the requested folder",
+                };
+                assert_eq!(last_text(&done).contains(success),mode=="ok","{request} {mode}: {}",last_text(&done));
+                r.app.send("continue",json!({})).await;
+                r.app.until(|v|v["phase"]=="ready").await;
+                assert_eq!(r.count("driver/act"),usize::from(matches!(mode,"ok"|"unknown")),"{mode}");
+                assert_eq!(r.count("driver/observe"),match mode { "unsupported"=>0, "old"|"path"=>1, _=>2 },"{mode}");
+                assert_eq!(r.count("driver/navigate")+r.count("driver/resolve_app")+d.calls.load(Ordering::SeqCst),0);
+                let mut op = json!({"action":action,"name":name,"source":source});
+                if let Some(parent) = folder { op["parent"] = json!(parent); }
+                for (m,p) in r.log.lock().unwrap().iter() {
+                    if m=="driver/observe" { assert_eq!(p["item"],op); assert_eq!(p["detail"],"ax"); }
+                    if m=="driver/act" { assert_eq!(p["proposal"],json!({"verb":"item","view":2,"operation":op})); }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_or_finder_follow_up_never_opens_a_namesake_instead() {
+        for request in ["Open Safari and search for jazz", "Open Google Chrome and click “Badge required”",
+            "Open Finder and select notes.txt"] {
+            let reply = launch_reply(json!({"app":"Safari","bundle_id":"com.brave.Browser"}), "com.brave.Browser");
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/resolve_app"),1,"{request}");
+            for op in ["driver/navigate","driver/cue","driver/observe","driver/act"] {
+                assert_eq!(r.count(op),0,"{request} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0);
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_requires_an_independent_action_even_when_the_app_can_be_opened() {
+        for request in [
+            "Go to example.org in Safari and search for jazz on youtube.com",
+            "Go to example.org in Safari and search for “jazz” on news.example.org",
+            "Open Safari and search for jazz on youtube.com",
+            "Open Safari and click the blue adapter a green badge required",
+            "Open Safari and click Save required",
+            "Open Safari and click upon approval",
+            "Open Safari and click on approval needed",
+            "Open Safari and click badge visible",
+            "Go to example.org in Safari and click upon approval",
+            "Open Safari and click the Badge required",
+            "Open Safari and click on the Badge required button",
+            "Go to example.org in Safari and click Badge required!",
+            "Open Safari and click the badge—required",
+            "Open Safari and type hello unless authorized",
+            "Open Safari and click Never Continue",
+            "Open Safari and search for jazz approval required",
+            "Open Safari and type the badge required in the Note box",
+            "Open TextEdit and click don’t continue",
+            "Open Safari and click Badge required",
+            "Open Safari and click “Save required”",
+            "Open Safari and select report.txt",
+            "Open Safari and open the file “Plan.txt” in TextEdit",
+            "Go to example.org in Safari and select report.txt",
+            "Open TextEdit and switch to the tab titled “Notes”",
+            "Open TextEdit and open a new tab",
+            "Open Safari, the Blue folder must be visible",
+            "Go to example.org in Safari, a green icon must be visible",
+            "Open Safari, a green badge required",
+            "Open Safari and click the blue adapter if the green icon appears",
+            "Go to example.org in Safari and click the blue adapter, with a warning visible",
+            "Open Safari and type hello, a green icon must be visible",
+            "Open Safari and search for jazz when a green icon appears",
+            "Open Safari, type “Hello” only if permitted",
+            "Open Safari, the button reads “click”",
+            "Open Safari and “click the green icon”",
+            "Open Safari, type this into",
+            "Open Safari, click “Go” and wait for me",
+        ] {
+            let reply = launch_reply(json!({"app":"Safari","bundle_id":"com.apple.Safari"}), "com.apple.Safari");
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            for op in ["driver/navigate","driver/resolve_app","driver/cue","driver/observe","driver/act"] {
+                assert_eq!(r.count(op),0,"{request} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unverified_folder_condition_cannot_become_a_launch_search_or_selection() {
+        for request in [
+            "In the Home folder, create a folder called “../Inbox”.",
+            "In the Maps folder, create a folder named Tmp.app.",
+            "In the Maps folder, create a folder called .Draft.",
+            "In the Maps folder, create a folder called Blue and open it.",
+            "In the Maps folder, create a folder called Work if possible.",
+            "In the Maps folder, create a folder called Work over the existing one.",
+            "In the Maps folder, create a folder called Work in Apps.",
+            "With similar filenames visible, create a folder called Mine.",
+            "Inside a folder, open the folder named Maps.",
+            "Inside the ../Sales folder, open the folder named Maps.",
+            "Inside the sales folder, open the folder named Maps then open Mail.",
+            "Open the folder named Maps inside the sales folder.",
+            "Select Maps.pdf with similar files visible",
+            "With similar filenames visible, select Maps.pdf and press Return.",
+            "With similar filenames visible, select all.",
+            "With similar filenames visible, open “Notes.txt” with TextEdit.",
+            "In the Projects folder, select Report.pdf if it is new.",
+            "Inside the test folder, open example.org in Brave.",
+            "Open Brave, if similar filenames are visible.",
+            "Open Safari, with the Blue folder visible",
+            "Open Safari, with similar-looking filenames visible",
+            "Open Brave, with similarly named files visible.",
+            "Open Brave, with a red warning present.",
+            "Go to example.org in Safari, with similarly named files visible.",
+            "Launch Mail, under a restriction.",
+            "Open Safari, if a green icon appears.",
+            "Open Brave, only when the desktop is blank.",
+            "Open Brave, as long as the Blue folder is visible",
+            "Open Chrome, when these files are similar",
+            "Select the file if similar names are present",
+            "Select Report.pdf if the folder is named Maps.",
+        ] {
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,Arc::new(default_reply),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            for op in ["driver/act","driver/observe","driver/navigate","driver/resolve_app","driver/cue"] {
+                assert_eq!(r.count(op),0,"{request} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_list_item_needs_two_matching_reads_and_one_verified_effect() {
+        for (request, action, name) in [
+            ("Select Field Trip.pdf.", "select", "Field Trip.pdf"),
+            ("Open the folder named Running Pause.", "open_folder", "Running Pause"),
+            ("Select the file named Pause Video.txt.", "select", "Pause Video.txt"),
+            ("Open the folder named Maps.", "open_folder", "Maps"),
+            ("Open the folder named “Notes.txt”.", "open_folder", "Notes.txt"),
+            ("Open Summit.txt in TextEdit.", "open_document", "Summit.txt"),
+            ("From Finder, open “My Trail.txt” with TextEdit.", "open_document", "My Trail.txt"),
+        ] {
+            for mode in ["ok", "missing", "wrong_ref", "extra", "unsupported", "uncertain", "refused", "bare"] {
+                let d = decider(|_,r| Ok(finish(view_of(r))), false);
+                let helper: Arc<Reply> = Arc::new(move |m,p| {
+                    if m == "driver/observe" && p["native_action"] == "item" {
+                        if mode == "missing" { return Some(json!({})); }
+                        let mut v = json!({"native_kind":"item", "view":p["view"], "native_ref":"e4"});
+                        if p["view"]==2 && mode=="wrong_ref" { v["native_ref"] = json!("e5"); }
+                        if mode=="extra" { v["path"] = json!(true); }
+                        return Some(v);
+                    }
+                    let mut reply = default_reply(m,p)?;
+                    if m=="driver/target" && mode!="unsupported" { reply["bundle_id"] = json!("com.apple.finder"); }
+                    if m=="driver/act" && mode!="bare" {
+                        reply["detail"] = json!("changed");
+                        if mode=="uncertain" { reply["status"] = json!("uncertain"); }
+                    }
+                    Some(reply)
+                });
+                let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+                r.autopilot.store(mode!="refused",Ordering::SeqCst);
+                goal(&mut r.app,request).await;
+                if mode=="refused" {
+                    let cue = r.app.until(|v| is_confirm(v) || v["phase"]=="ready").await.pop().unwrap();
+                    assert!(is_confirm(&cue));
+                    assert!(cue["message"]["spans"][0]["text"].as_str().unwrap().contains(name));
+                    if action=="open_document" {
+                        assert!(cue["message"]["spans"][0]["text"].as_str().unwrap().contains("TextEdit"));
+                    }
+                    if action=="open_folder" {
+                        assert!(!cue["message"]["spans"][0]["text"].as_str().unwrap().contains("in this window"));
+                    }
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                        "session":r.app.session,"action_id":cue["action_id"],"approved":false}}));
+                }
+                let done = r.app.goal_over().await;
+                assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+                let success = match action {
+                    "select" => "Selected the requested item",
+                    "open_document" => "Opened the requested document",
+                    _ => "Opened the requested folder",
+                };
+                assert_eq!(last_text(&done).contains(success),mode=="ok","{mode}: {}",last_text(&done));
+                r.app.send("continue",json!({})).await;
+                r.app.until(|v|v["phase"]=="ready").await;
+                assert_eq!(r.count("driver/act"),usize::from(matches!(mode,"ok"|"uncertain"|"bare")),"{mode}");
+                assert_eq!(r.count("driver/observe"),match mode {
+                    "unsupported"=>0, "missing"|"extra"=>1, _=>2
+                },"{mode}");
+                assert_eq!(r.count("driver/navigate"),0);
+                let mut operation = json!({"action":action,"name":name});
+                if action=="open_document" { operation["application"]=json!("TextEdit"); }
+                for (method,p) in r.log.lock().unwrap().iter() {
+                    if method=="driver/observe" {
+                        assert_eq!(p["detail"],"ax");
+                        assert_eq!(p["item"],operation);
+                        if p["view"]==2 { assert_eq!(p["native_from"],1); }
+                    } else if method=="driver/act" {
+                        assert_eq!(p["proposal"],json!({"verb":"item","view":2,"operation":operation}));
+                        assert_eq!(p.as_object().unwrap().len(),3);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn page_condition_is_never_an_unquoted_query_or_launch_hint() {
+        for text in [
+            "Search for lavender on the results page",
+            "Search for lavender on this results page",
+            "Search for lavender on that search results page",
+            "Search for red flowers from results.",
+            "Look up blue on the search results page",
+            "Open Brave and search for news with results visible",
+            "Search for “news” on the results page and press Enter",
+            "From results, open Mail and type “go”",
+            "Go to example.org in Brave, if the current tab is blank",
+            "Open Brave and go to example.org, unless the tab is empty",
+            "Open example.org in Chrome and only if this is a blank tab",
+            "Go to example.org in Brave, with the current tab blank",
+            "Launch Safari, when a tab is empty",
+            "Open example.org in Brave, provided the tab is still blank",
+        ] {
+            assert!(super::super::session::WebSource::requested(text),"{text}");
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,Arc::new(default_reply),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,text).await;
+            r.app.goal_over().await;
+            for op in ["driver/act","driver/observe","driver/navigate","driver/resolve_app","driver/cue"] {
+                assert_eq!(r.count(op),0,"{text} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blank_tab_needs_the_requested_browser_and_two_bound_address_actions() {
+        for mode in ["ok","manual","alias","empty","scheme","decline","no_browser","other_browser","missing","changed",
+            "phase","extra","swap","failed","unknown","second","bad_submit","lost","compound","path","creds","condition"] {
+            let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+            let panel = panel_helper("matched");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" { return panel(m,p); }
+                if m == "driver/observe" && p["native_action"] == "tab" {
+                    let mut read = json!({"native_kind":"tab","view":p["view"],"native_ref":"e3",
+                        "confirmed_source":"blank","confirmed_phase":p["tab"]["phase"]});
+                    match mode {
+                        "missing" => { read.as_object_mut().unwrap().remove("confirmed_source"); }
+                        "changed" if p["view"]==2 => read["confirmed_source"]=json!("results"),
+                        "phase" => read["confirmed_phase"]=json!("load"),
+                        "extra" => read["title"]=json!("ignored"),
+                        "swap" if p["view"]==2 => read["native_ref"]=json!("e4"),
+                        "second" if p["view"]==4 => read["confirmed_phase"]=json!("stage"),
+                        _=>{}
+                    }
+                    return Some(read);
+                }
+                let mut reply = default_reply(m,p)?;
+                if m == "driver/target" && mode != "no_browser" {
+                    reply["bundle_id"]=json!(if mode=="other_browser" {"com.apple.Safari"} else {"com.brave.Browser"});
+                }
+                if m == "driver/act" {
+                    let first = p["binding"]["view"]==2;
+                    reply["detail"]=json!(if first {"address_staged"} else {"address_loaded"});
+                    if first && mode=="unknown" || !first && mode=="bad_submit" { reply["detail"]=json!("changed"); }
+                    if first && mode=="failed" || !first && mode=="lost" { reply["status"]=json!("not_checked"); }
+                }
+                Some(reply)
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(!matches!(mode,"manual"|"decline"),Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            if matches!(mode,"manual"|"decline") {
+                r.app.send("island_rects",json!({"rects":bar})).await;
+                assert_eq!(r.app.next().await["state"],"ready");
+            }
+            goal(&mut r.app,match mode {
+                "alias" => "From a blank tab, open YouTube in Brave.",
+                "empty" => "In an empty tab, open https://example.org/ in Brave.",
+                "scheme" => "On an empty tab, open https://youtube in Brave.",
+                "path" => "From a blank tab, open example.org/private in Brave.",
+                "creds" => "From a blank tab, open user@example.org in Brave.",
+                "condition" => "From a blank tab with a message open, open example.org in Brave.",
+                "compound" => "From a blank tab, open example.org in Brave and search for lavender.",
+                _ => "From a blank tab, open example.org in Brave.",
+            }).await;
+            if matches!(mode,"manual"|"decline") {
+                let first = approve(&mut r).await;
+                let progress = r.app.event("progress").await;
+                assert_eq!(progress["panel_id"],first["action_id"]);
+                r.app.send("island_rects",json!({"rects":bar,"panel_id":first["action_id"]})).await;
+                let second = r.app.until(is_confirm).await.pop().unwrap();
+                assert_ne!(first["action_id"],second["action_id"]);
+                for cue in [&first,&second] { assert!(cue["message"].to_string().contains("https://example.org/")); }
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":second["action_id"],"approved":mode=="manual"}}));
+                if mode=="manual" {
+                    let progress = r.app.event("progress").await;
+                    assert_eq!(progress["panel_id"],second["action_id"]);
+                    r.app.send("island_rects",json!({"rects":bar,"panel_id":second["action_id"]})).await;
+                }
+            }
+            let done = r.app.goal_over().await;
+            let success = matches!(mode,"ok"|"manual"|"alias"|"empty");
+            let expected = if success || matches!(mode,"lost"|"bad_submit") {2}
+                else if matches!(mode,"failed"|"unknown"|"second"|"decline") {1} else {0};
+            assert_eq!(r.count("driver/act"),expected,"{mode}: {}",last_text(&done));
+            assert_eq!(last_text(&done)=="Opened the requested site in the same tab",success,"{mode}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            assert_eq!(r.count("driver/navigate"),0,"{mode}");
+            let url = if mode=="alias" {"https://youtube.com/"} else {"https://example.org/"};
+            {
+                let log = r.log.lock().unwrap();
+                for (m,p) in log.iter() {
+                    if m=="driver/observe" || m=="driver/act" {
+                        let view = if m=="driver/observe" { &p["view"] } else { &p["binding"]["view"] };
+                        let op = json!({"browser":"Brave","address":url,"source":"blank",
+                            "phase":if view.as_u64().unwrap()<=2 {"stage"} else {"load"}});
+                        if m=="driver/observe" {
+                            assert_eq!(p["detail"],"ax");
+                            assert_eq!(p["tab"],op);
+                        } else {
+                            assert_eq!(p["proposal"],json!({"verb":"tab","view":view,"operation":op}));
+                            assert!(p.get("arm").is_none() && p.get("value").is_none());
+                        }
+                    }
+                }
+            }
+            r.app.send("continue",json!({})).await;
+            r.app.until(|v|v["phase"]=="ready").await;
+            assert_eq!(r.count("driver/act"),expected,"{mode} retried");
+        }
+    }
+
+    #[tokio::test]
+    async fn source_page_stays_bound_through_new_tab_approval() {
+        for mode in ["ok","variant","legacy","lost","changed","extra","unknown","compound","wrong_target"] {
+            let d = decider(|_,r| Ok(press_key(view_of(r),"cmd+t")),false);
+            let panel = panel_helper("matched");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" { return panel(m,p); }
+                if m == "driver/observe" && p["native_action"] == "tab" {
+                    let mut read = json!({"native_kind":"tab","view":p["view"],"native_ref":"e4"});
+                    if mode != "legacy" && !(mode == "lost" && p["view"] == 2) {
+                        read["confirmed_source"] = json!(if mode == "changed" && p["view"] == 2 { "home" } else { "results" });
+                    }
+                    if mode == "extra" { read["url"] = json!("private"); }
+                    return Some(read);
+                }
+                let mut reply = default_reply(m,p)?;
+                if m == "driver/target" && mode != "wrong_target" { reply["bundle_id"] = json!("com.brave.Browser"); }
+                if m == "driver/act" { reply["detail"] = json!("changed"); }
+                Some(reply)
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(mode != "ok",Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            if mode == "ok" {
+                r.app.send("island_rects",json!({"rects":bar})).await;
+                assert_eq!(r.app.next().await["state"],"ready");
+            }
+            goal(&mut r.app,match mode {
+                "variant" => "On the results page, open the link “Brief | Harbor” in a new active tab.",
+                "unknown" => "From a list, open “Brief | Harbor” in a new active tab.",
+                "compound" => "From results, open “Brief | Harbor” in a new active tab and then close it.",
+                _ => "From results, open “Brief | Harbor” in a new tab and switch to it.",
+            }).await;
+            if mode == "ok" {
+                let cue = r.app.until(|v| is_confirm(v) || v["phase"]=="ready").await.pop().unwrap();
+                assert!(is_confirm(&cue),"the qualified link never reached approval");
+                assert!(cue["message"]["spans"][0]["text"].as_str().unwrap().contains("results"));
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":cue["action_id"],"approved":true}}));
+                let progress = r.app.event("progress").await;
+                assert_eq!(progress["panel_id"],cue["action_id"]);
+                r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+            }
+            let done = r.app.goal_over().await;
+            let ok = matches!(mode,"ok"|"variant");
+            assert_eq!(r.count("driver/act"),usize::from(ok),"{mode}");
+            assert_eq!(last_text(&done).contains("Opened the link in a new tab"),ok,"{mode}");
+            assert_eq!(r.count("driver/navigate")+d.calls.load(Ordering::SeqCst),0,"{mode}");
+            assert_eq!(r.count("driver/observe"),match mode {
+                "wrong_target"|"unknown"|"compound"=>0,"legacy"|"extra"=>1,_=>2
+            },"{mode}");
+            let op = json!({"title":"Brief | Harbor","disposition":"new_active","source":"results"});
+            for (m,p) in r.log.lock().unwrap().iter() {
+                if m=="driver/observe" { assert_eq!(p["tab"],op); assert_eq!(p["detail"],"ax"); }
+                if m=="driver/act" { assert_eq!(p["proposal"],json!({"verb":"tab","view":2,"operation":op})); }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn opening_a_named_link_does_not_create_a_blank_tab_or_lose_the_link() {
+        for mode in ["ok","unsupported","changed","untrusted","extra","decline","uncertain","bare","invalid"] {
+            // A model may propose a blank tab before preserving the source
+            // link. It must never be asked to improvise this operation.
+            let d = decider(|n,r| Ok(if n==0 { press_key(view_of(r),"cmd+t") } else { finish(view_of(r)) }),false);
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/observe" && p["native_action"] == "tab" {
+                    if mode=="unsupported" { return Some(json!({})); }
+                    let mut v = json!({"native_kind":"tab","view":p["view"],"native_ref":"e4"});
+                    if p["view"]==2 && mode=="changed" { v["native_ref"] = json!("e5"); }
+                    if mode=="extra" { v["image"] = json!(true); }
+                    return Some(v);
+                }
+                let mut reply = default_reply(m,p)?;
+                if m=="driver/target" && mode!="untrusted" { reply["bundle_id"] = json!("com.brave.Browser"); }
+                if m=="driver/act" && mode!="bare" {
+                    reply["detail"] = json!("changed");
+                    if mode=="uncertain" { reply["status"] = json!("uncertain"); }
+                }
+                Some(reply)
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(mode!="decline",Ordering::SeqCst);
+            goal(&mut r.app,if mode=="invalid" {
+                "Open “Brief | Harbor” in a new tab and switch to it, then close the original."
+            } else { "Open “Brief | Harbor” in a new tab and switch to it." }).await;
+            if mode=="decline" {
+                let cue = r.app.until(|v| is_confirm(v) || v["phase"]=="ready").await.pop().unwrap();
+                assert!(is_confirm(&cue));
+                assert_eq!(cue["message"]["spans"][0]["text"],"Open “Brief | Harbor” in a new tab and switch to it?");
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":cue["action_id"],"approved":false}}));
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            assert_eq!(last_text(&done).contains("Opened the link in a new tab"),mode=="ok","{mode}: {}",last_text(&done));
+            r.app.send("continue",json!({})).await;
+            r.app.until(|v|v["phase"]=="ready").await;
+            assert_eq!(r.count("driver/act"),usize::from(matches!(mode,"ok"|"uncertain"|"bare")),"{mode}");
+            assert_eq!(r.count("driver/observe"),match mode {
+                "untrusted"|"invalid"=>0,"unsupported"|"extra"=>1,_=>2
+            },"{mode}");
+            assert_eq!(r.count("driver/navigate"),0);
+            let operation = json!({"title":"Brief | Harbor","disposition":"new_active"});
+            for (method,p) in r.log.lock().unwrap().iter() {
+                if method=="driver/observe" {
+                    assert_eq!(p["detail"],"ax");
+                    assert_eq!(p["tab"],operation);
+                    if p["view"]==2 { assert_eq!(p["native_from"],1); }
+                } else if method=="driver/act" {
+                    assert_eq!(p["proposal"],json!({"verb":"tab","view":2,"operation":operation}));
+                    assert_eq!(p.as_object().unwrap().len(),3);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_count_never_disappears_during_goal_normalization() {
+        let mut unexpected = Vec::new();
+        for request in [
+            "Type “X” with 2 windows open.",
+            "When exactly three browser tabs are open, switch to the tab titled “City”.",
+            "With two browser windows, type “ok”.",
+            "Type “ready” if two document windows are open.",
+            "If 3 other tabs are open, click “Next”.",
+            "Type “Go” while there are 2 tabs.",
+            "With one window, switch to the tab titled “City”.",
+            "There are three tabs, click “City”.",
+            "Assuming two windows, click “City”.",
+            "Provided there are two windows, click “City”.",
+            "Two other tabs remain. Click “City”.",
+            "In this app I can see 2 extra windows. Press “Go”.",
+            "Only proceed given three tabs. Close “Blue”.",
+            "Type “Done” into the Notes field assuming two tabs remain open.",
+            "Type “Done” into the Notes field with two windows open.",
+            "“With two windows, append \"X\" to File.txt.”",
+            "\"With three tabs, switch to the tab titled “Plan”.\"",
+            "“Type Ready with two windows open.”",
+            "When 2 tabs are open, please click on the selected tab.",
+            "Open Brave and then switch to “City” when 2 tabs are open.",
+            "With 4 tabs open, select a tab titled “City” and then close it.",
+            "Click on “More” when there are two or three tabs.",
+            "In a group of 3 tabs, select “City”.",
+            "When there are 2 tabs in this window, launch Calendar.",
+            "Open Calendar then click “Today” if three tabs are open.",
+            "If exactly two windows are open, add “abc” at the end of Notes.txt.",
+        ] {
+            let d = decider(click_then_finish,false);
+            let mut r = rig(d.clone(),Level::Supervised,true,Arc::new(default_reply),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let observed = r.count("driver/observe");
+            let acted = r.count("driver/act");
+            if calls + observed + acted != 0 { unexpected.push((request,calls,observed,acted)); }
+        }
+        assert!(unexpected.is_empty(), "Dropped inventory conditions: {unexpected:?}");
+    }
+
+    #[tokio::test]
+    async fn inventory_count_must_survive_every_read_and_both_actions() {
+        for (kind,said,count) in [
+            ("document","With two windows open, add “Next” at the end of Notes.txt.",2),
+            ("tab","With three tabs, switch to the tab titled “Café”.",3),
+        ] {
+            for mode in ["match","old","missing","wrong","lost","after_raise","late"] {
+                let d = decider(|_,r| Ok(finish(view_of(r))),false);
+                let helper: Arc<Reply> = Arc::new(move |m,p| {
+                    if m=="driver/observe" && p["native_action"]==kind {
+                        let view = p["view"].as_u64().unwrap();
+                        let mut reply = json!({"view":view,"native_kind":kind,"native_ref":"e2"});
+                        if p[kind]["kind"]=="focus" { reply["focused"] = json!(false); }
+                        if mode=="missing" { return Some(json!({})); }
+                        if mode!="old" && !(mode=="lost" && view==2) {
+                            let wrong = mode=="wrong" || mode=="after_raise" && view==3 || mode=="late" && view==4;
+                            reply["confirmed_count"] = json!(if wrong { count+1 } else { count });
+                        }
+                        return Some(reply);
+                    }
+                    let mut reply = default_reply(m,p)?;
+                    if m=="driver/target" && kind=="tab" { reply["bundle_id"] = json!("com.brave.Browser"); }
+                    if m=="driver/act" { reply["detail"] = json!("changed"); }
+                    Some(reply)
+                });
+                let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+                r.autopilot.store(true,Ordering::SeqCst);
+                goal(&mut r.app,said).await;
+                r.app.goal_over().await;
+                assert_eq!(d.calls.load(Ordering::SeqCst),0,"{kind} {mode}");
+                let (reads,acts) = match mode {
+                    "old"|"missing"|"wrong" => (1,0),
+                    "lost" => (2,0),
+                    _ if kind=="tab" => (2,1),
+                    "after_raise" => (3,1),
+                    "late" => (4,1),
+                    _ => (4,2),
+                };
+                assert_eq!(r.count("driver/observe"),reads,"{kind} {mode}");
+                assert_eq!(r.count("driver/act"),acts,"{kind} {mode}");
+                for (method,p) in r.log.lock().unwrap().iter() {
+                    let op = match method.as_str() {
+                        "driver/observe" => &p[kind],
+                        "driver/act" => &p["proposal"]["operation"],
+                        _ => continue,
+                    };
+                    if kind=="tab" {
+                        assert_eq!(*op,json!({"title":"Café","tab_count":count}));
+                    } else {
+                        assert_eq!(op["window_count"],count);
+                        assert_eq!(op["name"],"Notes.txt");
+                        if op["kind"]=="append" { assert_eq!(op["text"],"Next"); }
+                        else { assert_eq!(op["kind"],"focus"); }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_named_tab_has_two_local_proofs_and_one_outcome_without_a_model() {
+        for mode in ["ok","untrusted","stale","extra","missing","uncertain","declined","duplicate"] {
+            let d = decider(|_,r| Ok(finish(view_of(r))),false);
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/observe" && p["native_action"] == "tab" {
+                    if mode == "missing" { return Some(json!({})); }
+                    let mut response = json!({"native_kind":"tab","view":p["view"],"native_ref":"e3"});
+                    if p["view"] == 2 {
+                        if mode == "stale" { response["native_ref"] = json!("e4"); }
+                        if mode == "extra" { response["image"] = json!(true); }
+                        if mode == "duplicate" { return Some(json!({"error":"ambiguous"})); }
+                    }
+                    return Some(response);
+                }
+                let mut reply = default_reply(m,p)?;
+                if m == "driver/target" && mode != "untrusted" { reply["bundle_id"] = json!("com.brave.Browser"); }
+                if m == "driver/act" {
+                    reply["detail"] = json!("changed");
+                    if mode == "uncertain" { reply["status"] = json!("uncertain"); }
+                }
+                Some(reply)
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(mode != "declined",Ordering::SeqCst);
+            goal(&mut r.app,"Switch to the tab titled “Práctica | News”." ).await;
+            if mode == "declined" {
+                let cue = r.app.until(is_confirm).await.pop().unwrap();
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":cue["action_id"],"approved":false}}));
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            assert_eq!(last_text(&done).contains("Switched"),mode == "ok","{mode}: {:?}",last_text(&done));
+            let progress: Vec<_> = done.iter().filter(|v| v["event"] == "progress").collect();
+            if matches!(mode,"ok"|"uncertain") {
+                assert_eq!(progress.len(),1);
+                assert_eq!(progress[0]["message"],super::super::protocol::shelf_message("status","Switching tabs"));
+                assert!(done.windows(2).any(|w| w[0]["phase"] == "acting" && w[1]["event"] == "progress"));
+            } else { assert!(progress.is_empty()); }
+            if mode == "uncertain" {
+                r.app.send("continue",json!({})).await;
+                r.app.until(|v|v["phase"]=="ready").await;
+            }
+            assert_eq!(r.count("driver/act"),usize::from(matches!(mode,"ok"|"uncertain")));
+            assert_eq!(r.count("driver/observe"),match mode { "untrusted" => 0, "missing" => 1, _ => 2 });
+            let log = r.log.lock().unwrap();
+            for (method,p) in log.iter() {
+                if method == "driver/observe" {
+                    assert_eq!(p["detail"],"ax");
+                    assert_eq!(p["tab"],json!({"title":"Práctica | News"}));
+                    if p["view"] == 2 { assert_eq!(p["native_from"],1); }
+                } else if method == "driver/act" {
+                    assert_eq!(p["proposal"],json!({"verb":"tab","view":2,"operation":{"title":"Práctica | News"}}));
+                    assert_eq!(p.as_object().unwrap().len(),3);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn named_append_checks_window_then_field_without_reusing_an_approval() {
+        for mode in ["already", "behind", "ambiguous", "shape", "moved", "unknown", "changed", "uncertain", "revoked",
+            "manual", "decline_raise", "decline_append"] {
+            let d = decider(|_,r| Ok(finish(view_of(r))),false);
+            let panel = panel_helper("matched");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" { return panel(m,p); }
+                if m == "driver/observe" && p["native_action"] == "document" {
+                    let mut reply = json!({"view":p["view"],"native_kind":"document","native_ref":"e2"});
+                    if p["document"]["kind"] == "focus" {
+                        if mode == "ambiguous" { return Some(json!({})); }
+                        reply["focused"] = json!(mode=="already" || (mode=="moved" && p["view"]==2));
+                        if mode == "shape" { reply["focused"] = json!(1); }
+                    } else if mode == "changed" && p.get("native_from").is_some() {
+                        reply["native_ref"] = json!("e5");
+                    }
+                    return Some(reply);
+                }
+                let mut reply = default_reply(m,p)?;
+                if m == "driver/act" {
+                    let focus = p["proposal"]["operation"]["kind"] == "focus";
+                    reply["detail"] = json!("changed");
+                    if (focus && mode=="unknown") || (!focus && mode=="uncertain") {
+                        reply["status"] = json!("uncertain");
+                    }
+                    if focus && mode=="revoked" { reply["effects"] = json!(0); }
+                }
+                Some(reply)
+            });
+            let mut r = rig(d.clone(), Level::Supervised, true, helper, with_vision(true)).await;
+            let manual = matches!(mode,"manual"|"decline_raise"|"decline_append");
+            r.autopilot.store(!manual,Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            if manual {
+                r.app.send("island_rects",json!({"rects":bar})).await;
+                assert_eq!(r.app.next().await["state"],"ready");
+            }
+            goal(&mut r.app,"Append “ ready” to “Shared Notes.txt”.").await;
+            if manual {
+                let first = r.app.until(is_confirm).await.pop().unwrap();
+                assert_eq!(r.count("driver/act"),0);
+                assert_eq!(r.count("driver/observe"),2);
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":first["action_id"],"approved":mode!="decline_raise"}}));
+                if mode != "decline_raise" {
+                    let progress = r.app.event("progress").await;
+                    assert_eq!(progress["panel_id"],first["action_id"]);
+                    r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+                    let second = r.app.until(is_confirm).await.pop().unwrap();
+                    assert_eq!(r.count("driver/act"),1);
+                    assert_eq!(r.count("driver/observe"),4);
+                    assert_ne!(first["action_id"],second["action_id"]);
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                        "session":r.app.session,"action_id":second["action_id"],"approved":mode=="manual"}}));
+                    if mode == "manual" {
+                        let progress = r.app.event("progress").await;
+                        assert_eq!(progress["panel_id"],second["action_id"]);
+                        r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+                    }
+                }
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            let log = r.log.lock().unwrap();
+            let sent: Vec<_> = log.iter().filter(|(m,_)| m=="driver/act").map(|(_,p)|p).collect();
+            let want: &[&str] = match mode {
+                "already" => &["append"],
+                "behind" | "uncertain" | "manual" => &["focus","append"],
+                "unknown" | "changed" | "revoked" | "decline_append" => &["focus"],
+                _ => &[],
+            };
+            assert_eq!(sent.len(),want.len(),"{mode}");
+            for (p,expected) in sent.iter().zip(want) {
+                let op = &p["proposal"]["operation"];
+                assert_eq!(op["kind"],*expected,"{mode}");
+                assert_eq!(op["name"],"Shared Notes.txt");
+                if *expected=="focus" { assert!(op.get("text").is_none()); }
+                else { assert_eq!(op["text"]," ready"); }
+            }
+            if sent.len()==2 {
+                assert_ne!(sent[0]["binding"]["action_id"],sent[1]["binding"]["action_id"]);
+                assert_eq!(sent[0]["binding"]["view"],2);
+                assert_eq!(sent[1]["binding"]["view"],4);
+            }
+            if matches!(mode,"ambiguous"|"shape"|"moved"|"unknown"|"revoked"|"decline_raise") {
+                assert!(log.iter().all(|(_,p)| p["document"]["kind"]!="append"),"{mode}");
+            }
+            assert_eq!(last_text(&done).contains("Updated the document"),matches!(mode,"already"|"behind"|"manual"),"{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_document_conditions_never_grant_a_writable_handle_or_a_planner_turn() {
+        let mut failed = Vec::new();
+        for request in [
+            "With “Agenda” on the first line, add “Budget” on a new line below.",
+            "In a blank document, type “Workshop agenda”.",
+            "With “Project ” at the cursor, type “update”.",
+            "With “Save this document” at the cursor, type “late” and click Next.",
+            "With “Plan” on the second line, append “Done” on a new line.",
+            "In a blank document, type “Test” then send it.",
+            "With “A” at the cursor, type v2.",
+            "Type “X” if the document is blank.",
+            "Write “X” if the document is blank.",
+            "With “A” at the cursor, paste “B”.",
+            "Type “X” with “Header” on the first line.",
+            "If the first line reads “Header”, put “work” below.",
+            "Please write “Y” when the document is empty.",
+            "Type “X” into an empty document, then press Return.",
+            "Type “X” if the file is empty.",
+            "Type “X” unless the editor is blank.",
+            "Replace the message with “Y” when the counter turns green.",
+            "When there is no draft, write “Y”.",
+        ] {
+            let d = decider(|_, r| Ok(finish(view_of(r))), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, Arc::new(default_reply), with_vision(true)).await;
+            goal(&mut r.app, request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let acts = r.count("driver/act");
+            if calls != 0 || acts != 0 { failed.push((request, calls, acts)); }
+        }
+        assert!(failed.is_empty(), "Unexpected (request, planner calls, dispatches): {failed:?}");
+    }
+
+    #[tokio::test]
+    async fn guarded_selection_must_not_invite_a_model_to_pick_or_expand_a_range() {
+        let mut escaped = Vec::new();
+        for request in [
+            "With a sentence selected, replace the selection with “We are ready.”",
+            "With a word selected, replace the selection with “Review”.",
+            "With text selected, replace the selection with “Done”.",
+            "With two sentences selected, replace the selection with “Ready”.",
+            "With a sentence selected, replace the selection with “Ready” then send it.",
+            "With a sentence selected, paste “Ready”.",
+            "From a selected sentence, replace the selection with “Ready”.",
+            "A sentence is currently selected. Paste “Ready”.",
+            "A word is selected, please type “Ready”.",
+            "With the selection made, type Ready.",
+            "Replace the selection with “Ready” if a sentence is selected.",
+        ] {
+            let d = decider(|_,r| Ok(finish(view_of(r))),false);
+            let mut r = rig(d.clone(), Level::Supervised, true, Arc::new(default_reply), with_vision(true)).await;
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let acted = r.count("driver/act");
+            if calls != 0 || acted != 0 { escaped.push((request,calls,acted)); }
+        }
+        assert!(escaped.is_empty(), "Unexpected (request, planner calls, dispatches): {escaped:?}");
+    }
+
+    #[tokio::test]
+    async fn conditional_menu_requests_cannot_become_unrelated_clicks_or_shortcuts() {
+        let mut errors = Vec::new();
+        for request in [
+            "After a seeded edit, undo the last edit.",
+            "After editing a saved local file, save this document.",
+            "After a change undo the last edit",
+            "With an unsaved edit, please save the file.",
+            "If the folder is open, undo.",
+            "In the draft, could you undo my previous change?",
+            "Once I have typed a note, save it.",
+            "Undo the last edit only if the title matches.",
+            "In that window: save the document.",
+            "Please, after that edit — undo it.",
+            "Type “Ready”, then save this file.",
+            "Type “Ready” and undo the last edit.",
+            "Type “Ready” into Note, then save.",
+            "Click “Draft”, then save the file.",
+            "Open TextEdit, then undo the last edit.",
+            "Save the file and close this window.",
+            "Save as “Copy.txt”.",
+            "Save changes under a new name.",
+            "Undo in the other window.",
+            "Save it unless I say stop.",
+            "If the last edit was typing, click Undo.",
+            "After editing the title, click Save.",
+            "If the last edit was typing, click “Undo”.",
+            "After editing the title, click “Save”.",
+            "After editing the title, press the button named “Save”.",
+            "If the draft is visible, click on the menu item labeled “Undo Typing”.",
+            "Select the toolbar control called “Save” after the edit.",
+            "Click the “Save” button if the document is edited.",
+            "Click Undo if the edit was made here.",
+            "Please (Undo) the last paste.",
+            "Type Ready, save the document.",
+            "Search for summer, undo the last edit.",
+            "Type Done, please undo.",
+            "Press the Save button once the editor is ready.",
+            "After opening the editor, click “Undo Typing”.",
+            "Press Enter then click Save if the file changed.",
+        ] {
+            let d = decider(click_then_finish,false);
+            let mut r = rig(d.clone(),Level::Supervised,true,Arc::new(default_reply),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let acts = r.count("driver/act");
+            let reads = r.count("driver/observe");
+            let launches = r.count("driver/resolve_app");
+            if calls + acts + reads + launches != 0 { errors.push((request,calls,acts,reads,launches)); }
+        }
+        assert!(errors.is_empty(),"Unexpected (request, planner, acts, reads, launches): {errors:?}");
+    }
+
+    #[tokio::test]
+    async fn missing_action_authority_never_reaches_approval_or_the_helper() {
+        let mut unexpected = Vec::new();
+        for request in [
+            "With a note open, replace the heading with “Plan”.",
+            "On the results page, play the third video.",
+            "From the calendar, copy the invitation into the email draft.",
+            "With a working draft, switch to the channel named “Planning”.",
+            "Move Draft.txt into Archives.",
+            "Rename Budget.pdf to Forecast.pdf.",
+            "Click “Archive”.",
+            "On a report, find “Summary”.",
+            "After editing the title, press the button named “Save”.",
+        ] {
+            for proposed in ["return","cmd+return","kp_enter","cmd+a","cmd+s","delete","click","write","field"] {
+                for auto in [false,true] {
+                    let d = decider(move |n,r| {
+                        let v = view_of(r);
+                        Ok(if n>0 { finish(v) } else { match proposed {
+                            "click" => click(v,"e1"),
+                            "write" => type_text(v,None,"v1"),
+                            "field" => replace_field(v,"e2","v1"),
+                            keys => press_key(v,keys),
+                        }})
+                    },false);
+                    let mut r = rig(d,Level::Supervised,true,default(),|_|{}).await;
+                    r.autopilot.store(auto,Ordering::SeqCst);
+                    goal(&mut r.app,request).await;
+                    let seen = r.app.until(|v| v["phase"]=="ready" || is_confirm(v)).await;
+                    if seen.iter().any(is_confirm) || r.count("driver/act")!=0 || r.count("driver/cue")!=0 {
+                        unexpected.push((request,proposed,auto));
+                    }
+                }
+            }
+        }
+        assert!(unexpected.is_empty(),"Unexpected approvals or actions ({}): {unexpected:?}",unexpected.len());
+    }
+
+    #[tokio::test]
+    async fn a_named_action_needs_its_recipient_even_in_a_valid_picture() {
+        let mut wrong = Vec::new();
+        for mode in ["pronoun","unresolved","wrong_pixel","hidden","duplicate","overlap","other_box","cursor","wrong_way","alias","passive","link"] {
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let mut v = default_reply(m,p)?;
+                if m=="driver/observe" {
+                    v["image"] = json!({"format":"jpeg","base64":"AQID"});
+                    if mode=="overlap" { v["elements"][1]["frame"]=json!([1,1,4,4]); }
+                    if mode=="hidden" { v["elements"][0]["enabled"]=json!(false); }
+                    if mode=="passive" { v["elements"][0]["actions"]=json!([]); }
+                    if mode=="link" { v["elements"][0]["role"]=json!("AXLink"); }
+                    if mode=="duplicate" { v["elements"][1]["label"]=json!("Blue adapter"); }
+                    if mode=="alias" { v["elements"][1]["ref"]=json!("e1"); }
+                    if mode=="wrong_way" { v["elements"][0]["role"]=json!("AXList"); }
+                    if mode=="cursor" {
+                        v["elements"][1]["label"]=json!("Document");
+                        v["elements"][1]["role"]=json!("AXTextArea");
+                    }
+                }
+                Some(v)
+            });
+            let d=decider(move |n,r| {
+                let v=view_of(r);
+                Ok(if n>0 {finish(v)} else {match mode {
+                    "pronoun"|"unresolved" => click(v,"e1"),
+                    "cursor" => type_text(v,None,"v1"),
+                    "other_box" => prop(v,Verb::TypeTextAt{at:[2,2],value:"v1".into()}),
+                    "wrong_way" => prop(v,Verb::Scroll{target:"e1".into(),direction:crate::apex_driver::decision::Direction::Up,steps:1}),
+                    "wrong_pixel" => click_at(v,[3,10]),
+                    _ => click_at(v,[2,2]),
+                }})
+            },false);
+            let request=match mode {
+                "pronoun"=>"Press it", "unresolved"=>"Open Blue adapter",
+                "cursor"=>"Write “Hello” in the document", "other_box"=>"Write “Hello” in Note",
+                "wrong_way"=>"Scroll down the list", _=>"Click Blue adapter",
+            };
+            let mut r=rig(d,Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            if r.count("driver/act")+r.count("driver/cue")>0 {wrong.push(mode);}
+        }
+        assert!(wrong.is_empty(),"{wrong:?}");
+    }
+
+    #[tokio::test]
+    async fn arbitrary_keys_never_spend_the_armed_destination_after_a_named_edit() {
+        for key in ["return","cmd+return","kp_enter","cmd+a"] {
+            let d=decider(move |n,r| Ok(match n {
+                0=>replace_field(view_of(r),"e2","v1"),
+                1=>press_key(view_of(r),key),
+                _=>finish(view_of(r)),
+            }),false);
+            let mut r=rig(d,Level::Supervised,true,default(),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,"Type Sample into Note and then click Blue adapter").await;
+            r.app.goal_over().await;
+            assert_eq!(acts_sent(&r),["replace_field"],"{key}");
+            assert!(keys_sent(&r).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blank_tab_shortcut_needs_a_browser_and_the_exact_requested_key() {
+        for (browser,key,acts) in [(false,"cmd+t",0),(true,"cmd+w",0),(true,"cmd+t",1)] {
+            let reply:Arc<Reply>=Arc::new(move |m,p| {
+                let mut v=default_reply(m,p)?;
+                if browser && m=="driver/target" { v["bundle_id"]=json!("com.apple.Safari"); }
+                Some(v)
+            });
+            let d=decider(move |_,r|Ok(press_key(view_of(r),key)),false);
+            let mut r=rig(d,Level::Supervised,true,reply,|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,"Open a new tab.").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),acts,"{key} browser={browser}");
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_named_insertion_ends_without_another_provider_observation() {
+        let d=decider(|n,r|Ok(if n==0 {type_text(view_of(r),Some("e2"),"v1")}else{finish(view_of(r))}),false);
+        let mut r=rig(d.clone(),Level::Supervised,true,default(),|_|{}).await;
+        r.autopilot.store(true,Ordering::SeqCst);
+        goal(&mut r.app,"Write “Local only” in the note").await;
+        r.app.goal_over().await;
+        assert_eq!((r.count("driver/act"),r.count("driver/observe"),d.calls.load(Ordering::SeqCst)),(1,1,1));
+    }
+
+    #[tokio::test]
+    async fn a_planner_cannot_report_an_incomplete_ordinary_request_as_finished() {
+        for completed in [0,1] {
+            let reply:Arc<Reply>=Arc::new(|m,p| {
+                let mut v=default_reply(m,p)?;
+                if m=="driver/observe" { v["elements"][0]["role"]=json!("AXList"); }
+                Some(v)
+            });
+            let d=decider(move |n,r|Ok(if n==completed {finish(view_of(r))} else {
+                prop(view_of(r),Verb::Scroll{target:"e1".into(),direction:crate::apex_driver::decision::Direction::Down,steps:2})
+            }),false);
+            let mut r=rig(d,Level::Supervised,true,reply,|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,"Scroll down the list twice").await;
+            let seen=r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),completed);
+            assert_ne!(last_shelf(&seen),"All done");
+        }
+    }
+
+    #[tokio::test]
+    async fn heading_replacement_never_drops_a_document_or_offers_a_planner_fallback() {
+        let mut unexpected = Vec::new();
+        for request in [
+            "In the agenda, replace “Monday” with “Thursday”.",
+            "In the report, replace “West” with “East” then send it.",
+            "In the summary, replace “Title” with “News” if ready.",
+            "In the budget.txt, replace “draft” with “final”.",
+            "In the “Schedule”, replace “Feb” with “Mar”.",
+            "In the log, replace v1 with “text”.",
+            "If open, in the log, replace “A” with “B”.",
+            "In the report: replace “Trip” with “Meeting”.",
+            "In the report — replace “Trip” with “Meeting”.",
+            "In the folder/notes, replace “Jan” with “June”.",
+            "Replace “May” with “June” in the schedule.",
+            "Replace Monday with “Friday” in the schedule.",
+            "Replace “Monday” with Friday in the schedule.",
+            "Replace Monday with Friday in the schedule.",
+            "Change Monday to Friday in the schedule.",
+            "Change “Monday” to Friday within the schedule.",
+            "Change Monday to “Friday” under June.",
+            "Type “Done” in the Heading field under the schedule.",
+            "Type “Done” in the Change field and submit.",
+            "Type “Done” in the Heading field if the editor is clear.",
+            "Type “Done” in the Heading field in the Notes field.",
+            "Type “Done” in the Change field, then click Confirm.",
+            "Type “Done” in the Change field under the Heading field.",
+            "Type Ready only if under the Schedule heading",
+            "Type Ready under the Schedule heading",
+            "Search for apple only if under the Schedule heading",
+            "Search for a change in the plan if approved",
+            "Type change in status only when approved",
+            "Please type “Done” into the Two Windows field.\n",
+            "Please \ttype “Done” in the Heading field.",
+            "Please type “Done” in the Heading field.\u{2028}",
+            "In the schedule, replace Friday with Tuesday.",
+            "In the title field, replace “Draft” with “Final”.",
+            "In the message box, replace “Left” with “Right”.",
+            "In the contact form field, replace “No” with “Yes”.",
+            "Under the Schedule heading, change “Monday” to “Friday”.",
+            "Change “Monday” to “Friday” under the Schedule heading.",
+            "Could you, please under the Schedule heading, change “A” to “B”?",
+            "Please use the document headed “Titles” and click “Done”.",
+            "Replace “Item” with “Next” within the meeting heading.",
+            "In the report, change “First” to “Last”.",
+            "Open the document headed “Weekly”, then type “hi”.",
+            "Inside the heading “Schedule”, click “Next”.",
+            "In the document headed “Log”, replace “A” with “B” then save.",
+            "In the document headed “”, replace “A” with “B”.",
+            "In the document headed v1, replace “A” with “B”.",
+            "In the document headed “Plan”, replace “A” with “A”.",
+            "In the blank document, replace “A” with “B”.",
+            "“In the schedule, replace \"Feb\" with \"Mar\".”",
+        ] {
+            let d = decider(click_then_finish,false);
+            let mut r = rig(d.clone(),Level::Supervised,true,Arc::new(default_reply),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let acted = r.count("driver/act");
+            let reads = r.count("driver/observe");
+            let expected = usize::from(request.starts_with("In the agenda,"));
+            if calls + acted != 0 || reads != expected { unexpected.push((request,calls,reads,acted)); }
+        }
+        assert!(unexpected.is_empty(),"Unexpected requests: {unexpected:?}");
+    }
+
+    #[tokio::test]
+    async fn document_commands_require_two_equivalent_reads_and_one_native_act() {
+        for (request, operation) in [
+            ("In the schedule, replace “Monday” with “Friday”.",
+                json!({"kind":"replace_line","scope":"named","heading":"schedule","find":"Monday","text":"Friday"})),
+            ("In the Meeting Notes, replace “June 1” with “June 2”.",
+                json!({"kind":"replace_line","scope":"named","heading":"meeting notes","find":"June 1","text":"June 2"})),
+            ("In the document headed “Notes”, replace “Dawn” with “Dusk”.",
+                json!({"kind":"replace_line","scope":"heading","heading":"notes","find":"Dawn","text":"Dusk"})),
+            ("With a sentence selected, replace the selection with “All set.”",
+                json!({"kind":"replace_selection","unit":"sentence","text":"All set."})),
+            ("With a word selected, replace the selected text with “ready”.",
+                json!({"kind":"replace_selection","unit":"word","text":"ready"})),
+            ("With text selected, replace the selection with “Go”.",
+                json!({"kind":"replace_selection","unit":"text","text":"Go"})),
+            ("With “Notes” on the first line, add “Next” on a new line below.",
+                json!({"kind":"line_after","expected":"Notes","text":"Next"})),
+            ("With “Part ” at the cursor, type “two”.",
+                json!({"kind":"insert_after","expected":"Part ","text":"two","scope":"focused_editor"})),
+            ("In a blank document, type “New title”.", json!({"kind":"fill_blank","text":"New title"})),
+            ("Undo the last edit.", json!({"kind":"undo"})),
+            ("Save this document.", json!({"kind":"save"})),
+            ("Add “Next topic” on a new line below.", json!({"kind":"new_line","text":"Next topic"})),
+            ("Replace “Tuesday” with “Friday”.", json!({"kind":"replace","find":"Tuesday","text":"Friday"})),
+            ("Find “résumé” and select its second occurrence.", json!({"kind":"select","find":"résumé","ordinal":2})),
+        ] {
+            for mode in ["ok", "ref", "extra", "fallback", "uncertain", "missing", "invoked"] {
+                let d = decider(|_,r| Ok(finish(view_of(r))), false);
+                let helper: Arc<Reply> = Arc::new(move |m,p| {
+                    if m == "driver/observe" && p["native_action"] == "document" && mode != "fallback" {
+                        let mut read = json!({"native_kind":"document","native_ref":"e2","view":p["view"]});
+                        if p["view"] == 2 {
+                            if mode == "ref" { read["native_ref"] = json!("e1"); }
+                            if mode == "extra" { read["value"] = json!("test"); }
+                            if mode == "missing" { return Some(json!({})); }
+                        }
+                        return Some(read);
+                    }
+                    let mut reply = default_reply(m,p)?;
+                    if m == "driver/act" { reply["detail"] = json!("changed"); }
+                    if m == "driver/act" && mode == "uncertain" { reply["status"] = json!("uncertain"); }
+                    if m == "driver/act" && mode == "invoked" {
+                        reply["status"] = json!("not_checked");
+                        reply["detail"] = json!("not_checked");
+                    }
+                    Some(reply)
+                });
+                let mut r = rig(d.clone(), Level::Supervised, true, helper, with_vision(true)).await;
+                r.autopilot.store(true, Ordering::SeqCst);
+                goal(&mut r.app, request).await;
+                let done = r.app.goal_over().await;
+                let deliver = matches!(mode, "ok" | "uncertain" | "invoked");
+                if deliver && matches!(operation["kind"].as_str(),Some("undo" | "save")) {
+                    let sentence = last_text(&done);
+                    assert!(sentence.contains("couldn't verify"),"{request} {mode} {sentence}");
+                    assert_eq!(sentence.contains("requested"),mode == "invoked","{sentence}");
+                    assert!(r.core.lock().unwrap().goal.is_none());
+                    r.app.send("continue",json!({})).await;
+                    r.app.until(|v|v["phase"]=="ready").await;
+                }
+                assert_eq!(d.calls.load(Ordering::SeqCst), 0, "{request} {mode}");
+                assert_eq!(r.count("driver/act"), usize::from(deliver), "{mode}");
+                assert_eq!(r.count("driver/observe"), if mode == "fallback" { 1 } else { 2 });
+                let log = r.log.lock().unwrap();
+                for (_,p) in log.iter().filter(|(method,_)| method == "driver/observe") {
+                    assert_eq!(p["detail"], "ax");
+                    assert_eq!(p["document"], operation);
+                    if p["view"] == 2 { assert_eq!(p["native_from"], 1); }
+                }
+                for (_,p) in log.iter().filter(|(method,_)| method == "driver/act") {
+                    assert_eq!(p["proposal"], json!({"verb":"document","view":2,"operation":operation}));
+                    assert_eq!(p["binding"]["view"], 2);
+                    assert_eq!(p["session"],r.app.session);
+                    assert_eq!(p.as_object().unwrap().len(), 3);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_document_is_never_edited_on_decline_revocation_or_spent_budget() {
+        for mode in ["declined","revoked","budget","ok","preview"] {
+            let d = decider(click_then_finish, false);
+            let generation = std::sync::atomic::AtomicU64::new(0);
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" {
+                    if let Some(gen) = p["planning_generation"].as_u64() {
+                        generation.store(gen,Ordering::SeqCst);
+                    } else {
+                        return Some(json!({"open":false,"planning_generation":generation.load(Ordering::SeqCst)}));
+                    }
+                }
+                if m == "driver/observe" && p["native_action"] == "document" {
+                    return Some(json!({"native_kind":"document","native_ref":"e2","view":p["view"]}));
+                }
+                let mut answer = default_reply(m,p)?;
+                if m == "driver/act" { answer["detail"] = json!("changed"); }
+                Some(answer)
+            });
+            let level = if mode == "preview" { Level::Preview } else { Level::Supervised };
+            let mut r = rig(d.clone(),level,true,helper, |_| {}).await;
+            let bar = json!([[10,0,380,30]]);
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            assert_eq!(r.app.next().await["state"],"ready");
+            if mode == "budget" { r.core.lock().unwrap().effects = u32::MAX; }
+            goal(&mut r.app,"Replace “oak” with “pine”.").await;
+            if !matches!(mode,"budget"|"preview") {
+                let cue = r.app.until(is_confirm).await.pop().unwrap();
+                assert_eq!(r.count("driver/act"),0);
+                if mode == "revoked" { r.supervised.store(false,Ordering::SeqCst); }
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":cue["action_id"],"approved":mode!="declined"}}));
+                if mode == "ok" {
+                    let progress = r.app.event("progress").await;
+                    assert_eq!(progress["panel_id"],cue["action_id"]);
+                    r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+                }
+            }
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0);
+            assert_eq!(r.count("driver/act"),usize::from(mode=="ok"),"{mode}");
+            let core = r.core.lock().unwrap();
+            assert!(core.goal.is_none() && !core.acting);
+        }
+    }
+
+    // State-qualified field edits have no cursor, screenshot, or planner fallback.
+    fn field_proof(label: &'static str, initial: &'static str, fault: &'static str) -> Arc<Reply> {
+        Arc::new(move |m, p| {
+            if m != "driver/observe" { return default_reply(m,p); }
+            let view = p["view"].as_u64().unwrap();
+            let mut o = observation(view);
+            let field = &mut o["elements"][1];
+            field["label"] = json!(label);
+            field["role"] = json!("AXTextArea");
+            field["value"] = json!(initial);
+            if fault == "plain" || (fault == "fallback" && view > 1) { return Some(o); }
+            if fault == "changed" && view > 1 { field["value"] = json!("changed draft"); }
+            if fault == "duplicate" {
+                let mut other = field.clone();
+                other["ref"] = json!("e3");
+                o["elements"].as_array_mut().unwrap().push(other);
+            }
+            let kind = if fault == "downgrade" { json!("replace") } else { p["native_action"].clone() };
+            Some(json!({"observation":o,"native_kind":kind,"native_ref":"e2"}))
+        })
+    }
+
+    #[tokio::test]
+    async fn field_condition_checks_before_one_replacement_and_never_arms_return() {
+        for (request, label, before, after, kind) in [
+            ("With a search field open, type “Lunch at noon” in the message box.", "Message the room", "", "Lunch at noon", "replace_with_search"),
+            ("With the search box open, type “Spare 🎈” into the Notes field.", "Notes", "", "Spare 🎈", "replace_with_search"),
+            ("With an empty composer, type hello world in the message box.", "Message the room", "", "hello world", "replace_empty"),
+            ("With a draft present, replace the message with “Meet at 4”.", "Message the room", "prior", "Meet at 4", "replace_draft"),
+            ("With the Notes field empty, type “ Friday, then send ” into Notes.", "Notes", "", " Friday, then send ", "replace_empty"),
+            ("With a nonempty Bio field, replace the Bio field with “tea ☕”.", "Bio", "old text", "tea ☕", "replace_draft"),
+        ] {
+            for auto in [true,false] {
+                let d = decider(click_then_finish,false);
+                let mut r = rig(d,Level::Supervised,true,field_proof(label,before,""),with_vision(true)).await;
+                r.autopilot.store(auto,Ordering::SeqCst);
+                goal(&mut r.app,request).await;
+                if !auto {
+                    let prompt = approve(&mut r).await;
+                    let text = prompt["message"]["spans"][0]["text"].as_str().unwrap();
+                    assert!(text.contains(label) && !text.contains(after));
+                    assert!(text.contains(if before.is_empty() { "empty" } else { "draft" }));
+                    if kind == "replace_with_search" { assert!(text.contains("search")); }
+                }
+                let seen = r.app.goal_over().await;
+                assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{request}");
+                assert_eq!(r.count("driver/act"),1,"{request}");
+                assert_eq!(r.count("driver/observe"),2);
+                let log = r.log.lock().unwrap();
+                for (_,p) in log.iter().filter(|(m,_)| m == "driver/observe") {
+                    assert_eq!(p["native_action"],kind);
+                    assert_eq!(p["detail"],"ax");
+                }
+                let act = &log.iter().find(|(m,_)| m == "driver/act").unwrap().1;
+                assert_eq!(act["value"],after);
+                assert_ne!(act["arm"],true);
+                assert_eq!(act["proposal"],json!({"verb":"replace_field","view":2,"ref":"e2","value":"v1"}));
+                assert_eq!(seen.last().unwrap()["message"]["spans"][0]["text"],"Typed without submitting");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn field_condition_cannot_be_discarded_as_a_comment() {
+        for command in [
+            "Type “tea” with the composer having no text.",
+            "Type “tea” once the composer clears.",
+            "Type “tea” after the draft is removed.",
+            "Type “tea” only for a completely empty composer.",
+            "Type “tea” into Message, assuming the draft is gone.",
+            "Type “tea” after it clears.",
+            "Type “tea” when ready and don't press Return.",
+            "Type “tea” with no text in the message box.",
+            "Type “tea” if there is no draft.",
+            "If the message box contains a draft, open Notes and type “tea”.",
+            "Type “tea” now that the search box is open.",
+            "Type “tea” as long as the search box is open.",
+            "Type “tea” after the search box opens.",
+            "Type “tea” once the search box opens.",
+            "Type tea after the search box opens.",
+            "Type tea once the search box opens.",
+            "Type tea now that the search box is open.",
+            "Type tea as long as the search box is open.",
+            "Type lunch now that the composer is empty.",
+            "Type lunch provided the draft has cleared.",
+            "Type coffee assuming the notes field was blank.",
+            "With a search field open, type “tea” into Search.",
+            "With a search box open, replace the message with “tea”.",
+            "With a search field open, type “tea” into the message box and send.",
+            "With a search field open, type “tea”.",
+            "With search results focused, type “tea” into the message box.",
+            "With a full composer, type “tea” into Message.",
+            "With a draft present, type “tea” in the message box. Then send.",
+            "With a draft present, type “tea” in the message box in the other room.",
+            "With an empty composer, type tea and send in the message box.",
+        ] {
+            let malicious = decider(|_,r|Ok(type_text(view_of(r),None,"v1")),false);
+            let mut r = rig(malicious,Level::Supervised,true,field_proof("Message","draft",""),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,command).await;
+            r.app.goal_over().await;
+            for op in ["driver/act","driver/cue","driver/observe","driver/resolve_app","driver/navigate"] {
+                assert_eq!(r.count(op),0,"{command} {op}");
+            }
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0,"{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn field_condition_requires_exact_proof_and_no_unbound_recipient() {
+        let request = "With a draft present, replace the message with “next”.";
+        let pair = "With a search field open, type “tea” into the message box.";
+        for (command,label,before,fault) in [
+            (pair,"Message the room","prior",""), (pair,"Search","",""), (pair,"Message the room","","downgrade"),
+            (pair,"Message the room","","fallback"), (pair,"Message the room","","changed"),
+            (pair,"Message the room","","plain"), (pair,"Message the room","","duplicate"),
+            (request,"Message the room","",""), (request,"Message the room","  ",""),
+            (request,"Message the room","prior","plain"), (request,"Message the room","prior","fallback"),
+            (request,"Message the room","prior","downgrade"), (request,"Message the room","prior","changed"),
+            (request,"Message the room","prior","duplicate"), (request,"Search messages","prior",""),
+            (request,"Message another account","prior",""),
+            ("With an empty composer, type tea in the message box.","Message the room","prior",""),
+            ("With an empty composer, type tea in the message box.","Message the room"," ",""),
+        ] {
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,
+                field_proof(label,before,fault),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,command).await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act")+r.count("driver/confirm")+r.decider.calls.load(Ordering::SeqCst),0,
+                "{command} {label} {fault}");
+            assert!(r.log.lock().unwrap().iter().filter(|(m,_)| m == "driver/observe").all(|(_,p)|p["detail"]=="ax"));
+        }
+    }
+
+    fn exact_edit_helper(fault: &'static str) -> Arc<Reply> {
+        Arc::new(move |m, p| {
+            if m != "driver/observe" || p.get("native_action").is_none() {
+                return default_reply(m, p);
+            }
+            let view = p["view"].as_u64().unwrap();
+            let mut obs = observation(view);
+            obs["elements"][1]["value"] = json!("prior");
+            if p["native_action"] == "newline" || p["native_action"] == "selection" {
+                obs["elements"][1]["role"] = json!("AXTextArea");
+            }
+            if fault == "plain" { return Some(obs); }
+            if view > 1 {
+                assert_eq!(p["native_from"], 1);
+                assert_eq!(p["detail"], "ax");
+                match fault {
+                    "image" => obs["image"] = json!({"format":"jpeg","base64":"AQID"}),
+                    "draft" => obs["elements"][1]["value"] = json!("oops"),
+                    "heading" => obs["elements"][0]["label"] = json!("Red adapter"),
+                    "ref" => return Some(json!({"observation":obs,"native_kind":p["native_action"],"native_ref":"e1"})),
+                    "kind" => return Some(json!({"observation":obs,"native_kind":"insert","native_ref":"e2"})),
+                    "unknown" => return Some(json!({"observation":obs,"native_kind":p["native_action"],"native_ref":"e2","initial":"ok"})),
+                    "fallback" => return Some(obs),
+                    "extra" => {
+                        let mut other = obs["elements"][1].clone();
+                        other["ref"] = json!("e3");
+                        obs["elements"].as_array_mut().unwrap().push(other);
+                    }
+                    _ => {}
+                }
+            }
+            Some(json!({"observation":obs,"native_kind":p["native_action"],"native_ref":"e2"}))
+        })
+    }
+
+    #[tokio::test]
+    async fn exact_edit_uses_only_an_equivalent_fresh_view_after_a_repaint() {
+        for (kind, request) in [("replace", "type hello into Note without submitting"), ("insert", "Type “hello”")] {
+            let hold = Arc::new(tokio::sync::Semaphore::new(0));
+            let d = holding_decider(move |_, r| {
+                assert!(!r.allow_image && r.observation.image.is_none());
+                Ok(if kind == "replace" { replace_field(view_of(r), "e2", "v1") }
+                    else { type_text(view_of(r), None, "v1") })
+            }, hold.clone());
+            let mut r = rig(d.clone(), Level::Supervised, true, exact_edit_helper(""), with_vision(true)).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            // Establish a bound stream before the repaint. A new stream
+            // generation is always a cancellation, even for native edits.
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":1}}));
+            sleep(Duration::from_millis(50)).await;
+            goal(&mut r.app, request).await;
+            timeout(Duration::from_secs(2), async {
+                while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
+            }).await.unwrap();
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":2}}));
+            sleep(Duration::from_millis(90)).await;
+            hold.add_permits(3);
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(r.count("driver/observe"), 2);
+            assert_eq!(r.count("driver/act"), 1);
+            let log = r.log.lock().unwrap();
+            let read = log.iter().find(|(m, _)| m == "driver/observe").unwrap();
+            assert_eq!(read.1["native_action"], kind);
+            let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+            assert_eq!(act["binding"]["view"], 2);
+            assert_eq!(act["proposal"]["view"], 2);
+            assert_ne!(act["arm"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_literal_requires_a_fresh_document_and_ends_after_one_edit() {
+        for mode in ["ok", "plain", "draft", "fallback", "other", "click", "submit"] {
+            let d = decider(move |n, r| Ok(if n > 0 { finish(view_of(r)) } else {
+                match mode {
+                    "other" => replace_field(view_of(r), "e2", "v1"),
+                    "click" => click(view_of(r), "e1"),
+                    "submit" => press_key(view_of(r), "return"),
+                    _ => type_text(view_of(r), None, "v1"),
+                }
+            }), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, exact_edit_helper(mode), with_vision(true)).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "Replace the selection with “New words.”").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), usize::from(mode == "ok"), "{mode}");
+            assert_eq!(d.calls.load(Ordering::SeqCst), usize::from(mode != "plain"), "{mode}");
+            let log = r.log.lock().unwrap();
+            let reads: Vec<_> = log.iter().filter(|(m, _)| m == "driver/observe").collect();
+            assert_eq!(reads[0].1["native_action"], "selection");
+            if mode == "ok" {
+                assert_eq!(reads.len(), 2);
+                let act = &log.iter().find(|(m, _)| m == "driver/act").unwrap().1;
+                assert_eq!(act["value"], "New words.");
+                assert_ne!(act["arm"], true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_native_edit_survives_only_repaints_in_the_same_capture() {
+        for (kind, request) in [("replace", "type hello into Note without submitting"),
+            ("insert", "Type “hello”"), ("newline", "Press Return")] {
+            for stream in [2, 1] {
+                let d = decider(move |_, r| Ok(match kind {
+                    "replace" => replace_field(view_of(r), "e2", "v1"),
+                    "insert" => type_text(view_of(r), None, "v1"),
+                    _ => press_key(view_of(r), "return"),
+                }), false);
+                let mut r = rig(d, Level::Supervised, true, exact_edit_helper(""), with_vision(true)).await;
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                    "params":{"session":r.app.session,"generation":1,"revision":1}}));
+                sleep(Duration::from_millis(40)).await;
+                goal(&mut r.app, request).await;
+                let confirm = r.app.until(is_confirm).await.pop().unwrap();
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                    "params":{"session":r.app.session,"generation":stream,"revision":2}}));
+                sleep(Duration::from_millis(50)).await;
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed",
+                    "params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
+                r.app.goal_over().await;
+                assert_eq!(r.count("driver/observe"), 2);
+                assert_eq!(r.count("driver/act"), usize::from(stream == 1), "{kind} {stream}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repaint_before_return_schedules_one_proof_and_never_outlives_a_pause_or_rebind() {
+        for event in ["same", "replace", "pause", "timeout"] {
+            let hold = Arc::new(tokio::sync::Semaphore::new(0));
+            let d = holding_decider(|_, r| Ok(press_key(view_of(r), "return")), hold.clone());
+            let mut r = rig(d.clone(),Level::Supervised,true,exact_edit_helper(""),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            let session = r.app.session.clone();
+            let frame = |generation,revision| json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":session,"generation":generation,"revision":revision}});
+            r.helper_says(frame(1,1));
+            sleep(Duration::from_millis(40)).await;
+            goal(&mut r.app,"Press Return").await;
+            timeout(Duration::from_secs(2), async {
+                while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(5)).await }
+            }).await.unwrap();
+            r.helper_says(frame(1,2));
+            sleep(Duration::from_millis(40)).await;
+            hold.add_permits(1);
+            match event {
+                "same" => r.helper_says(frame(1,3)),
+                "replace" => r.helper_says(frame(2,1)),
+                "pause" => { r.app.send("pause",json!({})).await; },
+                _ => r.helper_says(frame(1,2)),
+            }
+            if event == "pause" {
+                r.app.until(|v|v["phase"]=="paused").await;
+            } else {
+                r.app.goal_over().await;
+            }
+            let can_read = matches!(event,"same" | "timeout");
+            assert_eq!(r.count("driver/observe"),1 + usize::from(can_read),"{event}");
+            assert_eq!(r.count("driver/act"),usize::from(can_read),"{event}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_document_return_needs_a_second_proof_and_only_one_bare_key() {
+        for mode in ["ok","modifier","other","draft","fallback"] {
+            let d = decider(move |_,r| Ok(press_key(view_of(r),match mode {
+                "modifier" => "shift+return","other" => "tab",_ => "return",
+            })),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,exact_edit_helper(mode),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,"Press Return").await;
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+            assert_eq!(r.count("driver/act"),usize::from(mode=="ok"),"{mode}");
+            let log = r.log.lock().unwrap();
+            let reads: Vec<_> = log.iter().filter(|(m,_)| m=="driver/observe").collect();
+            assert_eq!(reads[0].1["native_action"],"newline");
+            if mode=="ok" {
+                assert_eq!(reads.len(),2);
+                let act = &log.iter().find(|(m,_)|m=="driver/act").unwrap().1;
+                assert_eq!(act["proposal"],json!({"verb":"press_key","keys":"return","view":2}));
+                assert_ne!(act["arm"],true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_edit_refuses_changed_or_unproven_refresh_before_approval() {
+        for fault in ["draft", "heading", "image", "ref", "fallback", "extra", "kind", "unknown"] {
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d, Level::Supervised, true, exact_edit_helper(fault), with_vision(true)).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, "type hello into Note without submitting").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), 0, "{fault}");
+            assert_eq!(r.count("driver/cue"), 0, "{fault}");
+            assert_eq!(r.count("driver/observe"), 2, "{fault}");
+        }
     }
 
     /// A frame notice that lands while the model is thinking makes its answer stale: the request is
@@ -1358,7 +3159,7 @@ mod live {
         let hold = Arc::new(tokio::sync::Semaphore::new(0));
         let d = holding_decider(always_click, hold.clone());
         let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         timeout(Duration::from_secs(2), async {
             while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
         }).await.unwrap();
@@ -1378,6 +3179,37 @@ mod live {
         assert_eq!(r.count("driver/act"), 0, "nothing is sent before approval");
     }
 
+    #[tokio::test]
+    async fn a_frame_change_while_opening_the_fence_cancels_the_pending_key() {
+        let reply = Arc::new(|m: &str, p: &serde_json::Value| {
+            if m == "driver/fence" && p["open"] == true { return None; }
+            default_reply(m, p)
+        });
+        let d = decider(|_, req| Ok(press_key(view_of(req), "return")), false);
+        let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, "press Enter").await;
+        let fence = timeout(Duration::from_secs(2), async {
+            loop {
+                let request = r.raw.lock().unwrap().iter()
+                    .find(|v| v["method"] == "driver/fence" && v["params"]["open"] == true).cloned();
+                if let Some(request) = request { break request; }
+                sleep(Duration::from_millis(2)).await;
+            }
+        }).await.expect("an approved action is waiting for the fence");
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+            "params":{"session":r.app.session,"generation":1,"revision":1}}));
+        // Deliberately do not yield between the notice and the reply.
+        r.helper_says(json!({"jsonrpc":"2.0","id":fence["id"],
+            "result":default_reply("driver/fence", &fence["params"]).unwrap()}));
+        let events = r.app.goal_over().await;
+        assert_eq!(r.count("driver/act"), 0, "a stale Return must never leave the Host");
+        assert_eq!(r.log.lock().unwrap().iter().rev().find(|(m, _)| m == "driver/fence").unwrap().1["open"], false);
+        assert!(!r.core.lock().unwrap().acting);
+        assert!(!r.core.lock().unwrap().step_tried);
+        assert!(last_text(&events).contains("changed"));
+    }
+
     /// The watcher only looks every 30 ms, so an answer that lands inside that gap used to be used
     /// even though the window had already moved. The counter is read again the instant the answer is
     /// in hand, so nothing that changed before that read can act (review of 2f4756d9).
@@ -1387,7 +3219,7 @@ mod live {
         let hold = Arc::new(tokio::sync::Semaphore::new(0));
         let d = holding_decider(always_click, hold.clone());
         let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         timeout(Duration::from_secs(2), async {
             while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
         }).await.unwrap();
@@ -1412,10 +3244,65 @@ mod live {
     async fn a_frame_change_before_the_request_does_not_discard_the_answer() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame","params":{"session":r.app.session,"revision":1}}));
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         r.app.until(is_confirm).await;
         assert_eq!(r.decider.calls.load(Ordering::SeqCst), 1);
         assert_eq!(r.count("driver/observe"), 1);
+    }
+
+    #[tokio::test]
+    async fn repaint_burst_waits_for_quiet_and_takes_only_one_fresh_look() {
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let d = holding_decider(|_, req| Ok(click(view_of(req), "e1")), hold.clone());
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "Press the blue adapter").await;
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
+        }).await.unwrap();
+        for revision in 1..=6 {
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":revision}}));
+            sleep(Duration::from_millis(80)).await;
+        }
+        assert_eq!(r.count("driver/observe"), 1, "no retry on a moving window");
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1, "no speculative inference during motion");
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) < 2 { sleep(Duration::from_millis(10)).await }
+        }).await.expect("fresh request after quiet");
+        assert_eq!(r.count("driver/observe"), 2);
+        // A repaint immediately after the quiet interval invalidates that fresh look too.
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+            "params":{"session":r.app.session,"generation":1,"revision":7}}));
+        sleep(Duration::from_millis(80)).await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover",
+            "params":{"session":r.app.session,"reason":"pointer"}}));
+        r.app.until(|v| v["phase"] == "held").await;
+        hold.add_permits(3);
+        sleep(Duration::from_millis(450)).await;
+        assert_eq!(r.count("driver/observe"), 2, "takeover cancels the pending retry");
+        assert_eq!(r.count("driver/act"), 0);
+    }
+
+    #[tokio::test]
+    async fn repaint_burst_has_a_deadline_and_never_revives_the_old_proposal() {
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        let d = holding_decider(|_, req| Ok(click(view_of(req), "e1")), hold.clone());
+        let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
+        goal(&mut r.app, "Press the blue adapter").await;
+        timeout(Duration::from_secs(2), async {
+            while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
+        }).await.unwrap();
+        for revision in 1..=29 {
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":revision}}));
+            sleep(Duration::from_millis(80)).await;
+        }
+        let events = timeout(Duration::from_millis(250), r.app.goal_over()).await.expect("bounded wait");
+        hold.add_permits(1);
+        assert!(last_text(&events).contains("kept changing"));
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r.count("driver/observe"), 1);
+        assert_eq!(r.count("driver/act"), 0);
     }
 
     /// A window that never stops repainting must still stop safely: the discards are bounded, and
@@ -1427,7 +3314,7 @@ mod live {
         let hold = Arc::new(tokio::sync::Semaphore::new(0));
         let d = holding_decider(always_click, hold.clone());
         let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         // Four changes in a row, each one landing while the model is still thinking.
         for (call, revision) in (1..=4u64).enumerate() {
             timeout(Duration::from_secs(2), async {
@@ -1465,7 +3352,7 @@ mod live {
             r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
                 "params":{"session":r.app.session,"generation":1,"revision":revision}}));
         }
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         timeout(Duration::from_secs(2), async {
             while d.calls.load(Ordering::SeqCst) == 0 { sleep(Duration::from_millis(10)).await }
         }).await.unwrap();
@@ -1487,7 +3374,7 @@ mod live {
     async fn takeover_holds_and_continue_observes_afresh() {
         let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
         let mut r = rig(decider(always_click, false), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         r.app.until(is_confirm).await;
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
         let seen = r.app.until(|v| v["phase"] == "held").await;
@@ -1510,7 +3397,7 @@ mod live {
         for declined in [false, true] {
             let d = if declined { decider(always_click, false) } else { decider(finish_now, false) };
             let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
-            goal(&mut r.app, "press it").await;
+            goal(&mut r.app, "Press the blue adapter").await;
             if declined {
                 let confirm = r.app.until(is_confirm).await.pop().unwrap();
                 r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
@@ -1531,7 +3418,7 @@ mod live {
     #[tokio::test]
     async fn an_exhausted_budget_ends_the_session_before_asking() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |p| p.core.lock().unwrap().effects = 20).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         let seen = r.app.until(|v| v["event"] == "ended").await;
         assert_eq!(seen.last().unwrap()["reason"], "finished");
         assert_eq!(r.count("driver/cue"), 0);
@@ -1542,7 +3429,7 @@ mod live {
     async fn preview_level_only_points_and_never_cues() {
         let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { click(v, "e1") } else { point(v, "e1") }) }, false);
         let mut r = rig(d, Level::Preview, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         let seen = r.app.goal_over().await;
         assert!(seen.iter().any(|v| v["message"]["spans"][0]["text"].as_str().is_some_and(|t| t.contains("supervised"))));
         assert_eq!((r.count("driver/cue"), r.count("driver/act")), (0, 0));
@@ -1685,6 +3572,17 @@ mod live {
     }
 
     fn search_reply(mode: &'static str) -> Arc<Reply> {
+        let base = search_projection(mode);
+        Arc::new(move |m, p| Some(search_envelope(p, base(m, p)?)))
+    }
+
+    fn search_envelope(p: &serde_json::Value, observation: serde_json::Value) -> serde_json::Value {
+        if p["native_action"] == "search_submit" {
+            json!({"native_kind":"search_submit","native_ref":"e8","observation":observation})
+        } else { observation }
+    }
+
+    fn search_projection(mode: &'static str) -> Arc<Reply> {
         let browser = selection_reply("ok");
         Arc::new(move |m: &str, p: &serde_json::Value| {
             if matches!(m, "driver/page" | "driver/target") { return browser(m, p); }
@@ -1716,7 +3614,7 @@ mod live {
                             link["frame"] = json!([10, 25, 60, 10]);
                             link["role"] = if mode == "send" { json!("AXButton") } else { json!("AXLink") };
                             link["label"] = if mode == "send" { json!("Send") }
-                                else if mode == "old" || p["view"] == 2 { json!("Old") } else { json!("New song") };
+                                else if mode == "old" || p["native_action"] == "search_submit" { json!("Old") } else { json!("New song") };
                             let mut title = link.clone();
                             title["ref"] = json!("e10");
                             title["role"] = json!("AXHeading");
@@ -1734,7 +3632,7 @@ mod live {
                     }
                 }
             }
-            if m == "driver/act" && p["binding"]["view"] == 2 && matches!(mode, "not_checked" | "uncertain" | "no_visible_change") {
+            if m == "driver/act" && p["binding"]["view"] == 3 && matches!(mode, "not_checked" | "uncertain" | "no_visible_change") {
                 result["status"] = json!(mode);
             }
             Some(result)
@@ -1889,6 +3787,20 @@ mod live {
     }
 
     #[tokio::test]
+    async fn an_application_with_a_draft_destination_name_is_not_a_handoff() {
+        for request in ["Open Blue and draft “Hello”", "Open Blue then write “Hello”"] {
+            let reply = launch_reply(json!({"app":"Blue","bundle_id":"org.example.Blue"}), "org.example.Blue");
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/resolve_app"),1);
+            assert_eq!(r.count("driver/navigate")+r.count("driver/cue")+r.count("driver/act"),0);
+            assert_eq!(r.decider.calls.load(Ordering::SeqCst),0);
+        }
+    }
+
+    #[tokio::test]
     async fn failed_open_cannot_draft_in_the_previous_destination() {
         let reply = Arc::new(|m: &str, p: &serde_json::Value| {
             if m == "driver/resolve_app" { return Some(json!({"__error":"app_not_found"})); }
@@ -2018,6 +3930,327 @@ mod live {
         })
     }
 
+    fn reveal_helper(fault: &'static str) -> Arc<Reply> {
+        Arc::new(move |method,p| {
+            let mut v = default_reply(method,p)?;
+            if method == "driver/target" { v["bundle_id"] = json!("com.apple.Safari"); }
+            if method == "driver/act" && p["proposal"]["verb"] == "reveal" {
+                v["detail"] = json!(if fault == "detail" { "selection_changed" } else { "changed" });
+                if fault == "uncertain" { v["status"] = json!("uncertain"); }
+                if fault == "empty" { v["effects"] = json!(0); }
+            }
+            if method != "driver/observe" { return Some(v); }
+            let view = p["view"].as_u64().unwrap();
+            v["elements"].as_array_mut().unwrap().truncate(1);
+            let label = match view {
+                1|2 => "Play (q)",
+                3|4 if fault == "hint" => "Play keyboard shortcut z",
+                3|4 => "Play keyboard shortcut q",
+                _ => "Pause (q)",
+            };
+            v["elements"][0]["label"] = json!(label);
+            if (view == 2 && fault == "drift") || (view >= 3 && fault == "moved") ||
+                (view == 4 && fault == "late") { v["elements"][0]["frame"][0] = json!(8); }
+            if view > 4 || view == 3 && fault == "generic" { return Some(v); }
+            let kind = match (view,fault) {
+                (2,"flip") => "resume",
+                (3,"loop") => "reveal",
+                (1..=2,_) => "reveal",
+                _ => "resume_revealed",
+            };
+            Some(json!({"native_kind":kind,"native_ref":"e1","observation":v}))
+        })
+    }
+
+    #[tokio::test]
+    async fn reveal_and_play_are_separately_approved_and_interruptible() {
+        for mode in ["manual","decline_move","decline_press","pause","takeover"] {
+            let d = decider(|_,r|Ok(click(view_of(r),"e1")),false);
+            let panel = panel_helper("matched");
+            let replies = reveal_helper("ok");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/fence" { panel(m,p) } else { replies(m,p) }
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(false,Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            assert_eq!(r.app.next().await["state"],"ready");
+            goal(&mut r.app,"Resume playback.").await;
+            let first = r.app.until(is_confirm).await.pop().unwrap();
+            assert_eq!(r.count("driver/act"),0);
+            assert_eq!(d.calls.load(Ordering::SeqCst),0);
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                "session":r.app.session,"action_id":first["action_id"],"approved":mode!="decline_move"}}));
+            if mode != "decline_move" {
+                let progress = r.app.event("progress").await;
+                assert_eq!(progress["panel_id"],first["action_id"]);
+                r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+                let second = r.app.until(is_confirm).await.pop().unwrap();
+                assert_eq!(r.count("driver/act"),1);
+                assert_eq!(r.count("driver/observe"),4);
+                assert_eq!(d.calls.load(Ordering::SeqCst),1);
+                assert_ne!(second["action_id"],first["action_id"]);
+                if matches!(mode,"pause"|"takeover") {
+                    if mode == "pause" {
+                        r.app.send("pause",json!({})).await;
+                        r.app.until(|v|v["phase"]=="paused").await;
+                        r.app.send("resume",json!({})).await;
+                        r.app.until(|v|v["phase"]=="ready").await;
+                    } else {
+                        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{
+                            "session":r.app.session,"reason":"pointer"}}));
+                        r.app.until(|v|v["phase"]=="held").await;
+                    }
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                        "session":r.app.session,"action_id":second["action_id"],"approved":true}}));
+                    r.app.send("continue",json!({})).await;
+                    r.app.until(|v|v["state"]=="ready").await;
+                    r.app.until(|v|v["phase"]=="ready").await;
+                    assert!(r.core.lock().unwrap().goal.is_none());
+                    assert_eq!(r.count("driver/act"),1);
+                    assert_eq!(r.count("driver/observe"),4);
+                    continue;
+                }
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":second["action_id"],"approved":mode=="manual"}}));
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),match mode {"manual"=>2,"decline_move"=>0,_=>1},"{mode}");
+            assert_eq!(last_text(&done).contains("button now says Pause"),mode=="manual");
+        }
+    }
+
+    #[tokio::test]
+    async fn player_reveal_never_confers_press_authority_or_proves_playback() {
+        for mode in ["ok","pause","drift","flip","budget","uncertain","detail","empty","hint","moved",
+            "generic","loop","late","wrong"] {
+            let d = decider(move |_,r| {
+                assert!(!r.allow_image && r.observation.image.is_none());
+                assert_eq!(view_of(r),3);
+                Ok(click(view_of(r),if mode=="wrong" { "e2" } else { "e1" }))
+            },false);
+            let mut r = rig(d.clone(),Level::Supervised,true,reveal_helper(mode),with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            if mode=="budget" { r.core.lock().unwrap().effects = session::MAX_EFFECTS_AUTOPILOT-1; }
+            goal(&mut r.app,if mode=="pause" {"Pause the video."} else {"Resume playback."}).await;
+            let done = r.app.goal_over().await;
+            let moves = usize::from(!matches!(mode,"pause"|"drift"|"flip"|"budget"));
+            assert_eq!(r.count("driver/act"),moves+usize::from(mode=="ok"),"{mode}: {}",last_text(&done));
+            assert_eq!(d.calls.load(Ordering::SeqCst),usize::from(matches!(mode,"ok"|"late"|"wrong")),"{mode}");
+            assert_eq!(last_text(&done).contains("button now says Pause"),mode=="ok","{mode}: {}",last_text(&done));
+            assert!(r.core.lock().unwrap().goal.is_none());
+            if mode=="ok" {
+                let log = r.log.lock().unwrap();
+                let acts: Vec<_> = log.iter().filter(|(m,_)|m=="driver/act").collect();
+                assert_eq!(acts[0].1["proposal"],json!({"view":2,"verb":"reveal","operation":{"ref":"e1"}}));
+                assert_eq!(acts[1].1["proposal"],json!({"view":4,"verb":"click","ref":"e1"}));
+                assert_ne!(acts[0].1["binding"]["action_id"],acts[1].1["binding"]["action_id"]);
+                assert_eq!(r.core.lock().unwrap().effects,2);
+                let reads: Vec<_> = log.iter().filter(|(m,_)|m=="driver/observe").collect();
+                assert_eq!(reads.len(),5);
+                assert_eq!(reads[1].1["native_from"],1);
+                assert_eq!(reads[2].1["native_action"],"resume_revealed");
+                assert_eq!(reads[2].1["detail"],"ax");
+                assert_eq!(reads[3].1["native_from"],3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stateful_playback_requires_the_native_player_and_matching_motion() {
+        for (request, kind) in [
+            ("With the player playing, pause it.", "pause"),
+            ("From paused playback, resume playback.", "resume"),
+            ("While the player is paused, resume it.", "resume"),
+            ("With playback running, pause playback", "pause"),
+        ] {
+            for mode in ["missing", "ok", "other_app", "changed", "wrong_action", "unverified"] {
+                let reply: Arc<Reply> = Arc::new(move |m,p| {
+                    let mut a = default_reply(m,p)?;
+                    if m == "driver/target" && mode != "other_app" { a["bundle_id"] = json!("com.apple.Safari"); }
+                    if m == "driver/observe" {
+                        let changed = p["view"] == 3 || (p["view"] == 2 && mode == "changed");
+                        a["elements"].as_array_mut()?.truncate(1);
+                        a["elements"][0]["label"] = json!(if (kind == "pause") != changed { "Pause (b)" } else { "Play (b)" });
+                        if p["view"] != 3 && mode != "missing" && p["native_action"] == kind {
+                            return Some(json!({"observation":a,"native_kind":kind,"native_ref":"e1"}));
+                        }
+                    }
+                    if m == "driver/act" && mode == "unverified" { a["status"] = json!("not_checked"); }
+                    Some(a)
+                });
+                let d = decider(move |n,r| Ok(if n > 1 { finish(view_of(r)) }
+                    else if mode == "wrong_action" { press_key(view_of(r),"space") } else { click(view_of(r),"e1") }),false);
+                let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+                r.autopilot.store(true,Ordering::SeqCst);
+                goal(&mut r.app,request).await;
+                let done = r.app.goal_over().await;
+                assert_eq!(d.calls.load(Ordering::SeqCst),usize::from(!matches!(mode,"missing"|"other_app")),"{request} {mode}");
+                assert_eq!(r.count("driver/act"),usize::from(matches!(mode,"ok"|"unverified")),"{request} {mode}");
+                assert_eq!(last_text(&done).contains("button now says"),mode=="ok","{request} {mode}");
+                if mode == "ok" {
+                    let log = r.log.lock().unwrap();
+                    let reads: Vec<_> = log.iter().filter(|(m,_)|m=="driver/observe").collect();
+                    assert_eq!(reads.len(),3);
+                    assert_eq!(reads[0].1["native_action"],kind);
+                    assert_eq!(reads[1].1["native_from"],1);
+                    assert_eq!(reads[1].1["detail"],"ax");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_state_never_leaves_a_generic_click_for_the_planner() {
+        let mut unexpected = Vec::new();
+        for request in [
+            "A sentence is selected, type Ready.", "A word is selected, please type Ready.",
+            "A sentence is currently selected. Paste Ready.", "Type “Done” while a sentence is selected.",
+            "While paused, click “Play”.", "While it is paused, click “Play”.",
+            "With the player stopped, click “Play”.", "With the video stopped, click “Play”.",
+            "With playback unavailable, press the button.", "While the player is buffering, click “Toggle”.",
+            "Click “Play” while paused.", "Press the button while playback is interrupted.",
+            "Click the icon with the player stopped.",
+            "While (paused), click “Play”.", "While it’s paused, click “Play”.",
+            "A sentence has been selected, paste Ready.", "A sentence is selected! Paste Ready.",
+            "While it's paused, click the button.", "With a (video) stopped, click “Play”.",
+        ] {
+            let d = decider(click_then_finish,false);
+            let mut r = rig(d.clone(),Level::Supervised,true,Arc::new(default_reply),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            let calls = d.calls.load(Ordering::SeqCst);
+            let observed = r.count("driver/observe");
+            let acted = r.count("driver/act");
+            if calls + observed + acted != 0 { unexpected.push((request,calls,observed,acted)); }
+        }
+        assert!(unexpected.is_empty(), "Unexpected (command, planner, observed, dispatched): {unexpected:?}");
+    }
+
+    #[tokio::test]
+    async fn stateful_playback_rejects_unprovable_media_and_reordered_conditions() {
+        for request in [
+            "If the video is playing, resume it", "Resume it while the video is playing",
+            "With the video paused, click “Play”", "With the video paused, click “Pause”",
+            "Tap “Play” if playback is paused", "Press “Play” while the player is running",
+            "Please, with a video playing, resume it", "Pause playback if it is paused",
+            "With the player paused, resume the video", "With audio playing, pause the audio",
+            "With a video playing, pause it.", "From a paused video, resume playback.",
+            "With the player playing, pause the player and open a new tab",
+            "When paused, resume playback", "While the other player is paused, resume it",
+        ] {
+            let d = decider(|_,r|Ok(finish(view_of(r))),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,playback_reply("ok",true),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{request}");
+            assert_eq!(r.count("driver/act"),0,"{request}");
+            assert_eq!(r.count("driver/observe"),0,"{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stateful_playback_refuses_conflicting_or_extra_steps_before_the_model() {
+        for request in [
+            "With playback paused, pause it", "With a video playing, resume playback",
+            "With a paused video, resume the audio", "With the audio playing, pause the other one",
+            "With a video playing, do not pause it", "With playback paused, resume it and submit",
+            "From a paused video, resume “elsewhere”", "With “a video” playing, pause it",
+            "With a video playing in another tab, pause it", "With playback running, pause it, then play",
+            "With a video playing pause it", "With the video playing, pause it twice",
+        ] {
+            let d = decider(|_,r|Ok(finish(view_of(r))),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,playback_reply("ok",true),|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,request).await;
+            r.app.goal_over().await;
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{request}");
+            assert_eq!(r.count("driver/act"),0,"{request}");
+            assert_eq!(r.count("driver/observe"),0,"{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_playback_rechecks_the_button_without_pixels_or_coordinate_authority() {
+        for (mode,pause) in ["ok","label","missing","extra","moved","wrong","browser","stream","generic","uncertain"]
+            .into_iter().flat_map(|mode| [true,false].map(|pause| (mode,pause))) {
+            let kind = if pause { "pause" } else { "resume" };
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = default_reply(m,p)?;
+                if m == "driver/act" && mode == "uncertain" { a["status"] = json!("uncertain"); }
+                if m == "driver/target" && mode != "browser" { a["bundle_id"] = json!("com.apple.Safari"); }
+                if m == "driver/observe" {
+                    let refreshed = p["view"] == 2;
+                    a["elements"].as_array_mut().unwrap().truncate(1);
+                    let changed = p["view"] == 3 || (refreshed && mode == "label");
+                    a["elements"][0]["label"] = json!(if pause != changed { "Pause (z)" } else { "Play (z)" });
+                    if refreshed && mode == "moved" { a["elements"][0]["frame"][1] = json!(50); }
+                    if refreshed && mode == "extra" {
+                        let mut copy = a["elements"][0].clone();
+                        copy["ref"] = json!("e2");
+                        a["elements"].as_array_mut().unwrap().push(copy);
+                    }
+                    if p["view"] != 3 && mode != "generic" && !(refreshed && mode == "missing") {
+                        return Some(json!({"observation":a,"native_kind":kind,"native_ref":"e1"}));
+                    }
+                }
+                Some(a)
+            });
+            let hold = Arc::new(tokio::sync::Semaphore::new(0));
+            let d = holding_decider(move |_,r| {
+                assert!(!r.allow_image && r.observation.image.is_none());
+                Ok(if mode=="wrong" {press_key(view_of(r),"space")} else {click(view_of(r),"e1")})
+            },hold.clone());
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":r.app.session,"generation":1,"revision":1}}));
+            sleep(Duration::from_millis(50)).await;
+            // Bare requests historically accept trailing punctuation and
+            // keep their own separate non-browser behavior.
+            let goal_text = if mode == "wrong" { if pause { "Pause playback.." } else { "Resume playback.." } }
+                else if pause { "Pause the video." } else { "Resume playback." };
+            goal(&mut r.app,goal_text).await;
+            if !matches!(mode,"browser"|"generic") {
+                timeout(Duration::from_secs(2),async {
+                    while d.calls.load(Ordering::SeqCst)==0 { sleep(Duration::from_millis(10)).await; }
+                }).await.unwrap_or_else(|_|panic!("missing decision for {mode}"));
+                for revision in 2..5 {
+                    let generation = if mode == "stream" { 2 } else { 1 };
+                    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+                        "params":{"session":r.app.session,"generation":generation,"revision":revision}}));
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+            hold.add_permits(2);
+            if mode == "uncertain" {
+                r.app.until(|v|v["phase"]=="held").await;
+                assert!(r.core.lock().unwrap().goal.is_none(),"{kind} must already be spent");
+                r.app.send("continue",json!({})).await;
+                r.app.until(|v|v["phase"]=="ready").await;
+                assert_eq!(r.count("driver/act"),1);
+                assert_eq!(r.count("driver/observe"),2);
+                assert_eq!(d.calls.load(Ordering::SeqCst),1);
+                continue;
+            }
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),usize::from(mode=="ok"),"{mode}: {:?}",last_text(&done));
+            assert_eq!(last_text(&done).contains(if pause { "button now says Play" } else { "button now says Pause" }),mode=="ok");
+            if mode == "generic" { assert_eq!(d.calls.load(Ordering::SeqCst),0); }
+            if mode=="ok" {
+                let log = r.log.lock().unwrap();
+                let views: Vec<_> = log.iter().filter(|(m,_)|m=="driver/observe").collect();
+                assert_eq!(views[0].1["native_action"],kind);
+                assert_eq!(views[1].1["native_from"],1);
+                assert_eq!(views[1].1["detail"],"ax");
+                assert_eq!(views.len(),3);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn playback_is_one_click_with_fresh_opposite_label_at_the_same_spot() {
         for mode in ["ok", "lag", "resume", "still", "size", "moved", "app", "window", "conflict", "unchecked",
@@ -2103,6 +4336,15 @@ mod live {
                         a["elements"].as_array_mut().unwrap().push(other);
                     }
                     "metadata" => a["elements"][0]["label"] = json!("Deep Blue 03:24"),
+                    "static_value" | "zero_area" | "button_value" | "conflict" | "outside" | "different" | "no_credit" => {
+                        a["elements"][0]["label"] = json!("Deep Blue 3 minutes, 24 seconds");
+                        a["elements"][2]["label"] = json!(if mode == "conflict" { "Another" } else { "" });
+                        a["elements"][2]["value"] = json!(if mode == "different" { "Deep Blue Live" } else { "Deep Blue" });
+                        if mode == "zero_area" { a["elements"][2]["frame"] = json!([2,5,0,9]); }
+                        if mode == "button_value" { a["elements"][0]["role"] = json!("AXButton"); }
+                        if mode == "outside" { a["elements"][2]["frame"] = json!([2,40,45,9]); }
+                        if mode == "no_credit" { a["elements"][1]["label"] = json!("Another Artist"); }
+                    }
                     "partial" => {
                         a["elements"][0]["label"] = json!("Deep Blue Live");
                         a["elements"][2]["label"] = json!("Deep Blue Live");
@@ -2124,14 +4366,49 @@ mod live {
     }
 
     #[tokio::test]
+    async fn matching_title_is_terminal_and_never_proves_playback_or_retries() {
+        for mode in ["match", "not_checked", "uncertain", "zero", "other"] {
+            let underlying = selection_reply("ok");
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let mut answer = underlying(m,p)?;
+                if m == "driver/act" {
+                    answer["status"] = if mode == "uncertain" {json!("uncertain")} else {json!("not_checked")};
+                    answer["detail"] = match mode {
+                        "not_checked" => json!("not_checked"),
+                        "other" => json!("title_matched_more"),
+                        _ => json!("title_matched"),
+                    };
+                    if mode == "zero" { answer["effects"] = json!(0); }
+                }
+                Some(answer)
+            });
+            let d = decider(|_,r|Ok(click(view_of(r),"e1")),false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app,"Play “Deep Blue” by Ocean Quartet").await;
+            if mode == "uncertain" {
+                r.app.until(|v| v["phase"] == "held").await;
+                assert!(r.core.lock().unwrap().goal.is_none());
+                r.app.send("continue",json!({})).await;
+                r.app.until(|v| v["phase"] == "ready").await;
+            } else {
+                let done = r.app.goal_over().await;
+                assert_eq!(last_text(&done) == "A page with the matching title is open. Playback is unverified.",mode=="match");
+            }
+            assert_eq!(r.count("driver/act"),1);
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+        }
+    }
+
+    #[tokio::test]
     async fn media_uses_one_local_title_and_nearby_credit_without_exposing_the_handle() {
-        for mode in ["ok", "metadata", "other", "far", "aside", "disabled", "ref", "duplicate", "partial", "unrelated", "wrong"] {
+        for mode in ["ok", "metadata", "static_value", "zero_area", "button_value", "conflict", "outside", "different", "no_credit", "other", "far", "aside", "disabled", "ref", "duplicate", "partial", "unrelated", "wrong"] {
             let d = decider(move |_, r| Ok(click(view_of(r), if mode == "wrong" { "e2" } else { "e1" })), false);
             let mut r = rig(d.clone(), Level::Supervised, true, selection_reply(mode), |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
             goal(&mut r.app, "Play “Deep Blue” by Ocean Quartet").await;
             let done = r.app.goal_over().await;
-            let ok = matches!(mode, "ok" | "metadata");
+            let ok = matches!(mode, "ok" | "metadata" | "static_value");
             assert_eq!(r.count("driver/act"), usize::from(ok), "{mode}");
             assert_eq!(last_text(&done) == "Clicked the item", ok, "{mode}");
             let prompts = d.goals.lock().unwrap();
@@ -2140,6 +4417,73 @@ mod live {
                 assert!(prompts[0].contains("ref e1") && prompts[0].contains("Ocean Quartet"));
                 assert!(!prompts[0].contains("Deep Blue") && !prompts[0].contains("v1"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn result_position_requires_the_same_verified_row_before_clicking() {
+        for mode in ["ok","manual","first","untrusted","plain","stripped","wrong_position",
+            "wrong_ref","reordered","changed","extra","clipped","ad","late","generic_click","unknown","unqualified"] {
+            let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = default_reply(m,p)?;
+                if m == "driver/target" && mode != "untrusted" { a["bundle_id"] = json!("com.apple.Safari"); }
+                if m == "driver/act" && mode != "generic_click" {
+                    a["detail"] = json!("playback_advanced");
+                    if mode == "unknown" { a["status"] = json!("not_checked"); }
+                }
+                if m != "driver/observe" { return Some(a); }
+                a["elements"] = json!([
+                    {"ref":"e1","role":"AXLink","label":"Home","enabled":true,"frame":[0,5,10,8],"actions":["press"]},
+                    {"ref":"e2","role":"AXLink","label":"Blue recital","enabled":true,"frame":[20,50,40,10],"actions":["press"]},
+                    {"ref":"e3","role":"AXLink","label":"Red recital","enabled":true,"frame":[20,20,40,10],"actions":["press"]},
+                    {"ref":"e4","role":"AXStaticText","label":"Red","enabled":true,"frame":[20,20,20,8],"actions":[]},
+                    {"ref":"e5","role":"AXStaticText","label":"Blue","enabled":true,"frame":[20,50,20,8],"actions":[]}
+                ]);
+                if mode=="plain" || mode=="late" && p["view"]==2 { return Some(a); }
+                if mode=="reordered" && p["view"]==2 {
+                    for (ix,y) in [(1,20),(4,20),(2,50),(3,50)] { a["elements"][ix]["frame"][1] = json!(y); }
+                }
+                if mode=="clipped" { a["image_size"]=json!([100,55]); }
+                if mode=="changed" && p["view"]==2 { a["elements"][1]["label"]=json!("Blue concert"); }
+                if mode=="ad" { a["elements"][2]["label"]=json!("Sponsored"); }
+                let rank = if mode=="first" {1} else {2};
+                let target = if matches!(mode,"wrong_ref"|"first") {"e3"} else {"e2"};
+                let mut out = json!({"native_kind":"result_link","native_ref":target,"observation":a,
+                    "confirmed_position":rank});
+                if mode=="stripped" { out.as_object_mut().unwrap().remove("confirmed_position"); }
+                if mode=="wrong_position" { out["confirmed_position"]=json!(1); }
+                if mode=="extra" { out["address"]=json!("never"); }
+                Some(out)
+            });
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+            r.autopilot.store(mode!="manual",Ordering::SeqCst);
+            goal(&mut r.app,match mode {
+                "first"=>"With results visible, play the first video.",
+                "unqualified"=>"From a list of tabs, play the second video.",
+                _=>"On the results page, play the second video.",
+            }).await;
+            if mode=="manual" { approve(&mut r).await; }
+            let done = r.app.goal_over().await;
+            let ok = matches!(mode,"ok"|"first"|"manual");
+            assert_eq!(last_text(&done)=="The requested video is playing",ok,"{mode}: {}",last_text(&done));
+            assert_eq!(r.count("driver/act"),usize::from(ok || matches!(mode,"generic_click"|"unknown")),"{mode}");
+            if mode!="unqualified" {
+                assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+                for (m,p) in r.log.lock().unwrap().iter() {
+                    if m=="driver/observe" {
+                        assert_eq!(p["detail"],"ax");
+                        assert_eq!(p["native_action"],"result_link");
+                        assert_eq!(p["result_position"],if mode=="first" {1} else {2});
+                    }
+                    if m=="driver/act" {
+                        assert_eq!(p["proposal"],json!({"view":2,"verb":"click","ref":if mode=="first" {"e3"} else {"e2"}}));
+                    }
+                }
+            }
+            r.app.send("continue",json!({})).await;
+            r.app.until(|v|v["phase"]=="ready").await;
+            assert_eq!(r.count("driver/act"),usize::from(ok || matches!(mode,"generic_click"|"unknown")),"{mode} retried");
         }
     }
 
@@ -2295,6 +4639,390 @@ mod live {
     }
 
     #[tokio::test]
+    async fn home_search_and_video_require_three_bound_actions_and_verified_playback() {
+        for (mode,effects) in [
+            ("ok",3), ("manual",3), ("second",3), ("click_only",3), ("no_receipt",3),
+            ("source",0), ("non_browser",0), ("other_origin",0), ("wrong_site",0), ("before_edit",0),
+            ("ambiguous",0), ("plain",0), ("unmasked",0), ("extra",0), ("after",0), ("nested",0),
+            ("old_query",1), ("before_submit",1), ("wrong_button",1), ("unverified",2),
+            ("old",2), ("changed",2), ("swap",2), ("wrong_ref",2), ("wrong_rank",2),
+            ("disclosure",2), ("generic",2), ("late",2), ("approval",2), ("subdomain",2),
+            ("one_left",0), ("two_left",0), ("private_row",2), ("raw_value",2), ("raw_window",2),
+            ("unordered",2), ("too_many",2), ("duplicate",2), ("wrong_action",2)
+        ] {
+            let base = search_projection("ok");
+            let deliveries = AtomicUsize::new(0);
+            let fences = AtomicUsize::new(0);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = base(m,p)?;
+                if m == "driver/fence" && p["open"] == true { fences.fetch_add(1,Ordering::SeqCst); }
+                if m == "driver/target" && mode=="non_browser" { return default_reply(m,p); }
+                if m == "driver/page" {
+                    let opened = fences.load(Ordering::SeqCst);
+                    let submitted = deliveries.load(Ordering::SeqCst) >= 2;
+                    let changed = mode=="before_edit" && opened>=1 || mode=="before_submit" && opened>=2;
+                    let revision = if submitted && mode=="approval" && opened==3 { 13 }
+                        else if changed || submitted && mode!="old" { 12 } else { 11 };
+                    let host = match mode {
+                        "wrong_site"=>"example.org.other.org", "other_origin"=>"other.org",
+                        "swap" if submitted=>"other.org", "subdomain" if submitted=>"example.org",
+                        _=>"www.example.org"
+                    };
+                    return Some(json!({"loaded":true,"host":host,"revision":revision}));
+                }
+                if m == "driver/act" {
+                    let ix = deliveries.fetch_add(1,Ordering::SeqCst);
+                    if ix==1 && mode=="unverified" || ix==2 && mode=="no_receipt" { a["status"]=json!("not_checked"); }
+                    if ix==2 && mode!="click_only" { a["detail"]=json!("playback_advanced"); }
+                }
+                if m!="driver/observe" { return Some(a); }
+                a["window_title"]=json!("");
+                let refresh = p.get("native_from").is_some();
+                match p["native_action"].as_str() {
+                    Some("home_query") => {
+                        a["elements"][0]["ref"]=json!("e1");
+                        a["elements"][1]["ref"]=json!("e2");
+                        a["elements"][1]["value"]=if mode=="unmasked" {json!("private")} else {json!(null)};
+                        if mode=="plain" { return Some(a); }
+                        let source = if mode=="source" && refresh {"results"} else {"home"};
+                        Some(json!({"native_kind":"home_query","native_ref":"e2","confirmed_source":source,"observation":a}))
+                    }
+                    Some("search_submit") => {
+                        a["elements"][1]["value"]=json!(if mode=="old_query" && refresh {"other"} else {"lunar tides"});
+                        if mode=="wrong_button" { return Some(a); }
+                        Some(search_envelope(p,a))
+                    }
+                    Some("search_video") => {
+                        a["elements"]=json!([
+                            {"ref":"e3","role":"AXLink","label":"Result 1","enabled":true,"frame":[20,20,40,10],"actions":["press"]},
+                            {"ref":"e4","role":"AXHeading","label":"Result 1","enabled":true,"frame":[20,20,20,8],"actions":[]},
+                            {"ref":"e2","role":"AXLink","label":"Result 2","enabled":true,"frame":[20,50,40,10],"actions":["press"]},
+                            {"ref":"e5","role":"AXHeading","label":"Result 2","enabled":true,"frame":[20,50,20,8],"actions":[]}
+                        ]);
+                        if !matches!(mode,"second"|"unordered"|"too_many"|"duplicate") {
+                            a["elements"].as_array_mut().unwrap().truncate(2);
+                        }
+                        if mode=="unordered" {
+                            for i in 0..4 { a["elements"][i]["frame"][1] = json!(if i<2 {50} else {20}); }
+                        }
+                        if mode=="duplicate" { a["elements"][3]["ref"] = json!("e3"); }
+                        if mode=="wrong_action" { a["elements"][0]["actions"] = json!(["press","step"]); }
+                        if mode=="changed" && refresh { a["elements"][1]["label"]=json!("Another title"); }
+                        if mode=="late" && refresh { return Some(a); }
+                        if mode=="private_row" { a["elements"][0]["label"]=json!("Private row"); }
+                        if mode=="raw_value" { a["elements"][1]["value"]=json!("private"); }
+                        if mode=="raw_window" { a["window_title"]=json!("private"); }
+                        let kind = if mode=="generic" {"result_link"} else {"search_video"};
+                        let target = if matches!(mode,"second"|"wrong_ref"|"duplicate") {"e2"} else {"e3"};
+                        let rank = if matches!(mode,"second"|"wrong_rank"|"duplicate"|"unordered") {2} else {1};
+                        let mut out=json!({"native_kind":kind,"native_ref":target,"observation":a,"confirmed_position":rank});
+                        if mode=="disclosure" { out["address"]=json!("private"); }
+                        Some(out)
+                    }
+                    _=>Some(a)
+                }
+            });
+            let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,with_vision(true)).await;
+            let manual = matches!(mode,"manual"|"approval");
+            r.autopilot.store(!manual,Ordering::SeqCst);
+            if matches!(mode,"one_left"|"two_left") {
+                let remaining = if mode == "one_left" {1} else {2};
+                r.core.lock().unwrap().effects = session::MAX_EFFECTS_AUTOPILOT - remaining;
+            }
+            goal(&mut r.app,match mode {
+                "second"|"duplicate"|"unordered"=>"On example.org home, search for “lunar tides” and play the second video.",
+                "ambiguous"=>"On example.org/home home, search for “lunar tides” and play the first video.",
+                "extra"=>"On example.org home, search for “lunar tides” and play the first video and send it.",
+                "nested"=>"Open Brave and on example.org home, search for “lunar tides” and play the first video.",
+                "after"=>"Search for “lunar tides” and play the first video on example.org home.",
+                _=>"On example.org home, search for “lunar tides” and play the first video.",
+            }).await;
+            if manual { for _ in 0..3 { approve(&mut r).await; } }
+            let done = if matches!(mode,"one_left"|"two_left") {
+                r.app.until(|v| v["event"]=="ended" || v["phase"]=="ready").await
+            } else { r.app.goal_over().await };
+            assert_eq!(r.count("driver/act"),effects,"{mode}: {}",last_text(&done));
+            assert_eq!(last_text(&done)=="The requested video is playing",matches!(mode,"ok"|"manual"|"second"),"{mode}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            assert_eq!(r.count("driver/launch")+r.count("driver/navigate"),0,"{mode}");
+            for (i,(_,p)) in r.log.lock().unwrap().iter().filter(|(m,_)|m=="driver/observe").enumerate() {
+                assert_eq!(p["detail"],"ax","{mode}");
+                assert_eq!(p["native_action"],["home_query","search_submit","search_video"][i/2],"{mode}");
+                if i>=4 { assert_eq!(p["result_position"],if matches!(mode,"second"|"duplicate"|"unordered") {2} else {1}); }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn qualified_search_checks_named_site_and_revision_before_each_effect() {
+        for (command, mode, effects) in [
+            ("Search for “jazz trio” on example.org.", "ok", 2),
+            ("On example.org, search for “jazz trio”.", "ok", 2),
+            ("Search for “jazz trio” on example.org", "wrong", 0),
+            ("Search for “jazz trio” on example.org", "missing", 0),
+            ("Search for “jazz trio” on example.org", "loading", 0),
+            ("Search for “jazz trio” on example.org", "before_edit", 0),
+            ("Search for “jazz trio” on example.org", "before_click", 1),
+            ("Search for “jazz trio” on example.org", "no_form", 0),
+            ("Search for “jazz trio” on example.org@evil.org", "ok", 0),
+            ("Search for “jazz trio” on example.org/path", "ok", 0),
+            ("Search for “jazz trio” on example.org and send it", "ok", 0),
+        ] {
+            let base = search_projection("ok");
+            let pages = AtomicUsize::new(0);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/page" {
+                    let n = pages.fetch_add(1, Ordering::SeqCst);
+                    let changed = (mode == "before_edit" && n >= 1) || (mode == "before_click" && n >= 3);
+                    let mut page = json!({"host":"www.example.org","loaded":true,"revision":if changed { 10 } else { 9 }});
+                    match mode {
+                        "wrong" => page["host"] = json!("example.org.other.org"),
+                        "missing" => page["revision"] = json!(null),
+                        "loading" => page["loaded"] = json!(false),
+                        _ => {}
+                    }
+                    return Some(page);
+                }
+                if m == "driver/observe" && mode == "no_form" { return default_reply(m,p); }
+                let mut answer = base(m,p)?;
+                if m == "driver/observe" {
+                    answer["elements"][1]["role"] = json!("AXComboBox");
+                    answer["elements"][1]["label"] = json!("search");
+                }
+                Some(search_envelope(p, answer))
+            });
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d.clone(), Level::Supervised, true, reply, |_| {}).await;
+            r.autopilot.store(true, Ordering::SeqCst);
+            goal(&mut r.app, command).await;
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"), effects, "{mode}: {command} {:?}",last_text(&done));
+            if effects == 2 {
+                assert_eq!(last_text(&done), "Clicked Search");
+                assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+                assert!(d.goals.lock().unwrap()[0].contains("search field e2"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn site_and_revision_stay_bound_after_edit_and_through_submit_and_result_approval() {
+        for (mode,effects) in [("after_edit",1),("submit",1),("site",1),("ordinal",2),("away",2),("ok",3)] {
+            let base = search_reply("result");
+            let delivered = AtomicUsize::new(0);
+            let opened = AtomicUsize::new(0);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/act" { delivered.fetch_add(1,Ordering::SeqCst); }
+                if m == "driver/fence" && p["open"] == true { opened.fetch_add(1,Ordering::SeqCst); }
+                if m != "driver/page" { return base(m,p); }
+                let done = delivered.load(Ordering::SeqCst);
+                let approved = opened.load(Ordering::SeqCst);
+                let wrong_site = mode == "site" && approved >= 2 || mode == "away" && approved >= 3;
+                let revision = if mode == "ordinal" && approved >= 3 { 11 }
+                    else if done >= 2 || mode == "after_edit" && done >= 1 || mode == "submit" && approved >= 2 { 10 }
+                    else { 9 };
+                let host = if wrong_site { "other.org" } else { "www.example.org" };
+                Some(json!({"host":host,"loaded":true,"revision":revision}))
+            });
+            let d = decider(|n,r| Ok(if n==0 {replace_field(view_of(r),"e2","v1")}
+                else {click(view_of(r),"e9")}),false);
+            let mut r = rig(d,Level::Supervised,true,reply,|_|{}).await;
+            goal(&mut r.app,"On example.org, search for “jazz trio” and play the first result.").await;
+            approve(&mut r).await;
+            if mode != "after_edit" { approve(&mut r).await; }
+            if effects >= 2 { approve(&mut r).await; }
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),effects,"{mode}: {}",last_text(&done));
+            assert_eq!(last_text(&done)=="Clicked the result",mode=="ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn qualified_search_follows_only_the_same_sites_new_result_revision() {
+        for (mode, effects) in [("ok",3),("old",2),("host",2),("late",2)] {
+            let base = search_reply("result");
+            let delivered = AtomicUsize::new(0);
+            let result_reads = AtomicUsize::new(0);
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                if m == "driver/act" { delivered.fetch_add(1,Ordering::SeqCst); }
+                if m != "driver/page" { return base(m,p); }
+                let submitted = delivered.load(Ordering::SeqCst) >= 2;
+                let revision = if !submitted || mode=="old" { 9 }
+                    else if mode=="late" && result_reads.fetch_add(1,Ordering::SeqCst)>0 { 11 }
+                    else { 10 };
+                let host = if submitted && mode=="host" { "other.org" } else { "www.example.org" };
+                Some(json!({"host":host,"loaded":true,"revision":revision}))
+            });
+            let d = decider(|n,r| Ok(if n==0 {replace_field(view_of(r),"e2","v1")}
+                else {click(view_of(r),"e9")}),false);
+            let mut r = rig(d,Level::Supervised,true,reply,|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,"On example.org, search for “jazz trio” and play the first result.").await;
+            let done = r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),effects,"{mode}: {:?}",last_text(&done));
+            assert_eq!(last_text(&done)=="Clicked the result",mode=="ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_never_accepts_an_ordinary_projection_in_place_of_native_proof() {
+        for initial in [true, false] {
+            let base = search_projection("ok");
+            let reply: Arc<Reply> = Arc::new(move |m,p| {
+                let a = base(m,p)?;
+                if m == "driver/observe" && p["native_action"] == "search_submit"
+                    && initial != p.get("native_from").is_none() {
+                    return Some(json!({"native_kind":"search_submit","native_ref":"e8","observation":a}));
+                }
+                Some(a)
+            });
+            let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
+            let mut r = rig(d.clone(),Level::Supervised,true,reply,|_|{}).await;
+            r.autopilot.store(true,Ordering::SeqCst);
+            goal(&mut r.app,"Search for “jazz trio”").await;
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),1,"initial={initial}");
+            assert_eq!(r.count("driver/observe"),if initial {2} else {3});
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_a_search_on_results_needs_a_proven_prior_form_and_a_separate_submission() {
+        for mode in ["ok","manual","not_browser","stripped","plain","fallback","source","ref","disabled",
+            "old_value","title","timing","changed","edited","old","wrong","submit","loss","extra","blank"] {
+            let base = search_projection("ok");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = base(m,p)?;
+                if m == "driver/target" && mode == "not_browser" { return default_reply(m,p); }
+                if m == "driver/act" && mode == "edited" { a["status"]=json!("not_checked"); }
+                if m == "driver/act" && mode == "loss" && p["binding"]["view"] == 4 { a["status"]=json!("uncertain"); }
+                if m != "driver/observe" { return Some(a); }
+                a["window_title"] = json!("");
+                let refresh = p.get("native_from").is_some();
+                if p["native_action"] == "result_query" {
+                    a["elements"][0]["ref"] = json!("e1");
+                    a["elements"][1]["ref"] = json!("e2");
+                    a["elements"][1]["value"] = if mode == "old_value" { json!("old") } else { json!(null) };
+                    if mode == "title" { a["window_title"] = json!("old"); }
+                    if mode == "disabled" { a["elements"][0]["enabled"] = json!(false); }
+                    if mode == "changed" && refresh { a["elements"][1]["frame"][1] = json!(12); }
+                    if mode == "plain" || mode == "fallback" && refresh { return Some(a); }
+                    let mut out = json!({"native_kind":"result_query","native_ref":"e2","confirmed_source":"results","observation":a});
+                    if mode == "stripped" { out.as_object_mut().unwrap().remove("confirmed_source"); }
+                    if mode == "source" { out["confirmed_source"] = json!("page"); }
+                    if mode == "timing" { out["other"] = json!(true); }
+                    if mode == "ref" && refresh { out["native_ref"] = json!("e1"); }
+                    return Some(out);
+                }
+                if mode == "submit" && refresh { return Some(a); }
+                if mode == "old" || (mode == "wrong" && refresh) { a["elements"][1]["value"]=json!("old"); }
+                Some(search_envelope(p,a))
+            });
+            let d = decider(|_,r| Ok(press_key(view_of(r),"return")),false);
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,with_vision(true)).await;
+            r.autopilot.store(mode!="manual",Ordering::SeqCst);
+            goal(&mut r.app,match mode {
+                "extra" => "With results visible, change the search to “jazz trio” and send it.",
+                "blank" => "With results visible, change the search to “ ”.",
+                _ => "With results visible, change the search to “jazz trio”.",
+            }).await;
+            if mode=="manual" { approve(&mut r).await; approve(&mut r).await; }
+            let done = if mode == "loss" { r.app.until(|v| v["phase"]=="held").await }
+                else { r.app.goal_over().await };
+            let ok = matches!(mode,"ok"|"manual");
+            let expected = match mode {
+                "ok"|"manual"|"loss" => 2,
+                "edited"|"submit"|"old"|"wrong" => 1,
+                _ => 0,
+            };
+            assert_eq!(r.count("driver/act"),expected,"{mode}: {}",last_text(&done));
+            assert_eq!(last_text(&done)=="Clicked Search",ok,"{mode}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),0,"{mode}");
+            {
+                let log = r.log.lock().unwrap();
+                let requests = log.iter().filter(|(m,_)|m=="driver/observe").map(|(_,p)|p);
+                for (n,p) in requests.enumerate() {
+                    assert_eq!(p["detail"],"ax");
+                    assert_eq!(p["native_action"],if n<2 {"result_query"} else {"search_submit"});
+                    assert!(p.get("visual_timing").is_none() && p.get("result_position").is_none());
+                }
+                for (n,(_,p)) in log.iter().filter(|(m,_)|m=="driver/act").enumerate() {
+                    assert_ne!(p["arm"],true);
+                    if n==0 {
+                        assert_eq!(p["proposal"],json!({"verb":"replace_field","value":"v1","view":2,"ref":"e2"}));
+                        assert_eq!(p["value"],"jazz trio");
+                    } else {
+                        assert_eq!(p["proposal"],json!({"verb":"click","view":4,"ref":"e8"}));
+                        assert!(p.get("value").is_none());
+                    }
+                }
+            }
+            r.app.send("continue",json!({})).await;
+            r.app.until(|v|v["phase"]=="ready").await;
+            assert_eq!(r.count("driver/act"),expected,"{mode} retried");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_search_authorizes_one_fresh_submit_only_for_the_verified_edit() {
+        for fault in ["paint","rebind","ref","query","changed","declined","unverified"] {
+            let base = search_projection("ok");
+            let helper: Arc<Reply> = Arc::new(move |m,p| {
+                let mut a = base(m,p)?;
+                if m == "driver/act" && fault=="unverified" {
+                    a["status"]=json!("notchecked");
+                }
+                if m == "driver/observe" && p["native_action"]=="search_submit" {
+                    assert_eq!(p["detail"],"ax");
+                    assert!(p.get("visual_timing").is_none());
+                    let refresh=p["native_from"]==2;
+                    if refresh && fault=="query" { a["elements"][1]["value"]=json!("other"); }
+                    if refresh && fault=="changed" { a["elements"][0]["frame"][0]=json!(333); }
+                    a=json!({"native_kind":"search_submit","native_ref":if refresh && fault=="ref" {"e7"} else {"e8"},
+                        "observation":a});
+                }
+                Some(a)
+            });
+            let d = decider(|_,r| Ok(replace_field(view_of(r),"e2","v1")), false);
+            let mut r = rig(d.clone(),Level::Supervised,true,helper,|_|{}).await;
+            let sid=r.app.session.clone();
+            let frame=|generation,revision|json!({"jsonrpc":"2.0","method":"driver/frame",
+                "params":{"session":sid,"generation":generation,"revision":revision}});
+            let confirm=|v:&serde_json::Value,approve|json!({"jsonrpc":"2.0","method":"driver/confirmed",
+                "params":{"session":sid,"action_id":v["action_id"],"approved":approve}});
+            r.helper_says(frame(1,1));
+            sleep(Duration::from_millis(35)).await;
+            goal(&mut r.app,"Search for “jazz trio”").await;
+            let edit=r.app.until(is_confirm).await.pop().unwrap();
+            r.helper_says(confirm(&edit,true));
+            if matches!(fault,"paint"|"rebind"|"declined") {
+                let submit=r.app.until(is_confirm).await.pop().unwrap();
+                assert_ne!(edit["action_id"],submit["action_id"]);
+                r.helper_says(frame(if fault=="rebind" {2} else {1},2));
+                sleep(Duration::from_millis(40)).await;
+                r.helper_says(confirm(&submit,fault!="declined"));
+            }
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),1+usize::from(fault=="paint"),"{fault}");
+            assert_eq!(d.calls.load(Ordering::SeqCst),1);
+            let log=r.log.lock().unwrap();
+            let reads:Vec<_>=log.iter().filter(|(m,_)|m=="driver/observe").map(|(_,p)|p).collect();
+            assert_eq!(reads.len(),if fault=="unverified" {1} else {3},"{fault}");
+            assert!(reads[0].get("native_action").is_none());
+            if fault=="paint" {
+                assert_eq!(reads[1]["native_action"],"search_submit");
+                assert_eq!(reads[2]["native_from"],2);
+                let act=&log.iter().filter(|(m,_)|m=="driver/act").nth(1).unwrap().1;
+                assert_eq!(act["proposal"],json!({"verb":"click","ref":"e8","view":3}));
+                assert_ne!(act["arm"],true);
+                assert!(act["value"].is_null());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn search_follows_a_verified_value_across_ref_changes_without_repeating_the_submit() {
         for mode in ["ok", "becomes_enabled"] {
             let d = decider(|_, r| Ok(replace_field(view_of(r), "e2", "v1")), false);
@@ -2308,7 +5036,7 @@ mod live {
             assert!(prompts[0].contains("search field e2") && !prompts[0].contains("jazz trio"));
             let log = r.log.lock().unwrap();
             let submit = &log.iter().filter(|(m,_)|m=="driver/act").nth(1).unwrap().1;
-            assert_eq!(submit["proposal"], json!({"verb":"click","ref":"e8","view":2}));
+            assert_eq!(submit["proposal"], json!({"verb":"click","ref":"e8","view":3}));
         }
     }
 
@@ -2397,15 +5125,15 @@ mod live {
             ("no_titles", "first video", "e4", false), ("overlap", "first video", "e4", false),
             ("sponsored", "first video", "e4", false), ("switched", "first video", "e4", false),
         ] {
-            let init = search_reply("ok");
+            let init = search_projection("ok");
             let reply = Arc::new(move |m: &str, p: &serde_json::Value| {
                 let mut a = init(m, p)?;
                 if m != "driver/observe" { return Some(a); }
-                if mode == "old" && p["view"] == 2 {
+                if mode == "old" && p["native_action"] == "search_submit" {
                     a["elements"].as_array_mut().unwrap().push(json!({"ref":"e6","role":"AXLink",
                         "label":"  RED  2:00 ","enabled":true,"frame":[10,30,70,10],"actions":["press"]}));
                 }
-                if p["view"].as_u64()? >= 3 {
+                if p["view"].as_u64()? >= 4 {
                     a["elements"] = json!([
                         {"ref":"e9","role":"AXLink","label":"Ad: Concert 1:00","enabled":true,"frame":[10,5,70,10],"actions":["press"]},
                         {"ref":"e10","role":"AXLink","label":"Visit site","enabled":true,"frame":[10,16,70,10],"actions":["press"]},
@@ -2429,7 +5157,7 @@ mod live {
                         _ => {}
                     }
                 }
-                Some(a)
+                Some(search_envelope(p, a))
             });
             let d = decider(move |n, r| Ok(if n == 0 { replace_field(view_of(r), "e2", "v1") }
                 else { click(view_of(r), target) }), false);
@@ -2462,8 +5190,8 @@ mod live {
                 }
                 if mode == "native" && m == "driver/target" { a["bundle_id"] = json!("com.apple.Music"); }
                 if mode == "no_form" && m == "driver/observe" { return default_reply(m, p); }
-                if m == "driver/observe" && p["view"].as_u64()? >= 3 {
-                    if mode == "moved" && p["view"] == 4 {
+                if m == "driver/observe" && p["view"].as_u64()? >= 4 {
+                    if mode == "moved" && p["view"] == 5 {
                         for i in [2, 3] { a["elements"][i]["frame"][1] = json!(40); }
                     }
                     a["elements"].as_array_mut().unwrap().push(json!({"ref":"e5","role":"AXList",
@@ -2931,6 +5659,79 @@ mod live {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    // Real Host loop and both socket pairs. Speech arrives after the helper has
+    // received the act but before it answers. No clock-driven interruption.
+    async fn speech_during_last_act() -> (Rig, serde_json::Value) {
+        let reply: Arc<Reply> = Arc::new(|m, p| {
+            if m == "driver/act" { return None; }
+            default_reply(m, p)
+        });
+        let mut r = rig(decider(|_, d| Ok(click(view_of(d), "e1")), false),
+            Level::Supervised, true, reply, |p| {
+                p.core.lock().unwrap().effects = crate::apex_driver::session::MAX_EFFECTS - 1;
+            }).await;
+        goal(&mut r.app, "Press the blue adapter").await;
+        let cue = r.app.until(is_confirm).await.pop().unwrap();
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed",
+            "params":{"session":r.app.session,"action_id":cue["action_id"],"approved":true}}));
+        let req = timeout(Duration::from_secs(2), async {
+            loop {
+                let act = r.raw.lock().unwrap().iter().find(|v| v["method"] == "driver/act").cloned();
+                if let Some(act) = act { break act; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        r.app.send("onset", json!({"epoch":1,"utterance":2})).await;
+        r.app.until(|v| v["phase"] == "listening").await;
+        let binding = &req["params"]["binding"];
+        let late = json!({"jsonrpc":"2.0","id":req["id"],"result":{
+            "action_id":binding["action_id"],"view":binding["view"],"status":"verified",
+            "effects":1,"detail":"selection_changed","next_view":null}});
+        (r, late)
+    }
+
+    #[tokio::test]
+    async fn onset_after_dispatch_cannot_restore_the_last_effect_or_replay_it() {
+        let (mut r, late) = speech_during_last_act().await;
+        assert!(!r.core.lock().unwrap().budget_left(), "an unanswered act must reserve the last effect");
+        r.helper_says(late);
+        r.app.send("goal", json!({"source":"speech","epoch":1,"utterance":2,"text":"Press the blue adapter"})).await;
+        let seen = r.app.until(|v| v["event"] == "ended" || is_confirm(v)).await;
+        assert_eq!(seen.last().unwrap()["reason"], "finished");
+        assert_eq!(r.count("driver/act"), 1);
+        assert_eq!(r.core.lock().unwrap().effects, crate::apex_driver::session::MAX_EFFECTS);
+    }
+
+    #[tokio::test]
+    async fn onset_after_dispatch_refunds_only_a_bound_definitive_zero() {
+        for mode in ["refused", "stale", "uncertain", "foreign", "other_view", "unparseable", "contradiction"] {
+            let (mut r, mut late) = speech_during_last_act().await;
+            assert!(!r.core.lock().unwrap().budget_left(), "{mode}");
+            let receipt = &mut late["result"];
+            receipt["status"] = json!(match mode {
+                "stale" | "uncertain" => mode,
+                "contradiction" => "verified",
+                _ => "refused",
+            });
+            receipt["effects"] = json!(0);
+            receipt["detail"] = json!("fence_closed");
+            match mode {
+                "foreign" => receipt["action_id"] = json!("other"),
+                "other_view" => receipt["view"] = json!(999),
+                "unparseable" => receipt["unexpected"] = json!(true),
+                _ => {}
+            }
+            r.helper_says(late);
+            goal(&mut r.app, "Press the blue adapter").await;
+            let seen = r.app.until(|v| v["event"] == "ended" || is_confirm(v)).await;
+            let refund = matches!(mode, "refused" | "stale");
+            assert_eq!(is_confirm(seen.last().unwrap()), refund, "{mode}");
+            assert_eq!(r.core.lock().unwrap().budget_left(), refund, "{mode}");
+            assert_eq!(r.core.lock().unwrap().effects, crate::apex_driver::session::MAX_EFFECTS - 1);
+            assert_eq!(r.count("driver/act"), 1, "{mode}");
+        }
     }
 
     /// Review of 26332ff5: a takeover while an act was out, a late refusal, then Continue: one act only, and never
@@ -3992,9 +6793,10 @@ mod live {
     async fn type_text_without_a_target_is_dispatched_and_resolved_locally() {
         let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { type_text(v, None, "v1") } else { finish(v) }) }, false);
         let mut r = rig(d.clone(), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "Write “hello there” in the document").await;
+        goal(&mut r.app, "Type “hello there”").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
-        assert_eq!(d.goals.lock().unwrap()[0], "Write v1 in the document");
+        assert_eq!(d.goals.lock().unwrap()[0],
+            "Type v1 at the current cursor using type_text with value v1. Omit ref and at. Do not click, replace or submit.");
         assert_eq!(confirm["message"]["spans"][0]["text"], "Type “hello there”?");
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         let seen = r.app.goal_over().await;
@@ -4049,6 +6851,10 @@ mod live {
                 if m == "driver/observe" {
                     a["elements"][0]["role"] = json!("AXList");
                     if kind == "button" { a["elements"][0]["role"] = json!("AXButton"); }
+                    if kind == "type" {
+                        a["elements"][1]["role"] = json!("AXTextArea");
+                        a["elements"][1]["label"] = json!("Document");
+                    }
                 }
                 if m == "driver/act" {
                     a["status"] = json!(status);
@@ -4062,14 +6868,18 @@ mod live {
                 let scroll = prop(v, Verb::Scroll { target: "e1".into(), steps: 3, direction: Direction::Down });
                 Ok(match (n, kind) {
                     (0, "button") => type_text(v, Some("e1"), "v1"),
-                    (0, "type") => type_text(v, None, "v1"),
+                    (0, "type") => type_text(v, Some("e2"), "v1"),
                     (0 | 1, "scroll") | (0, "scroll-once") => scroll,
                     _ => finish(v),
                 })
             }, false);
             let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
-            goal(&mut r.app, "Write “hello there” in the document").await;
+            goal(&mut r.app, match kind {
+                "scroll" => "Scroll down the list twice",
+                "scroll-once" => "Scroll down the list",
+                _ => "Write “hello there” in the document",
+            }).await;
             let seen = r.app.goal_over().await;
             assert_eq!(acts_sent(&r), acts, "{kind} {status}");
             assert_eq!(last_shelf(&seen), says, "{kind} {status}");
@@ -4086,7 +6896,8 @@ mod live {
         let stopped = "I couldn't confirm the last scroll moved anything, so I stopped";
         for (case, status, acts, says) in [
             ("clock", "not_checked", vec!["scroll"], stopped),
-            ("click_between", "not_checked", vec!["scroll", "click"], stopped),
+            // A request to scroll cannot be used to click an unrelated button.
+            ("click_between", "not_checked", vec!["scroll"], "I couldn't match that action to your request, so I stopped"),
             ("rows_moved", "not_checked", vec!["scroll"], stopped),
             ("floating_button", "no_visible_change", vec!["scroll"], stopped),
             ("other_list", "no_visible_change", vec!["scroll"], stopped),
@@ -4126,7 +6937,7 @@ mod live {
             }, false);
             let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
             r.autopilot.store(true, Ordering::SeqCst);
-            goal(&mut r.app, "Scroll down the list").await;
+            goal(&mut r.app, "Scroll down the list twice").await;
             let seen = r.app.goal_over().await;
             assert_eq!(acts_sent(&r), acts, "{case}");
             assert_eq!(last_shelf(&seen), says, "{case}");
@@ -4147,7 +6958,7 @@ mod live {
             ("no_receipt", "scroll", vec!["scroll"], stopped),
             ("no_receipt", "finish", vec!["scroll"], unproven),
             ("uncertain_click", "finish", vec!["click"], unproven),
-            ("uncertain_click", "scroll", vec!["click", "scroll"], unproven),
+            ("uncertain_click", "scroll", vec!["click"], "I couldn't match that action to your request, so I stopped"),
         ] {
             for autopilot in [true, false] {
                 // "no_receipt": the act's answer is held back until after the takeover, and then it is "verified": a
@@ -4156,7 +6967,7 @@ mod live {
                 let held_back = late.clone();
                 let reply: Arc<Reply> = Arc::new(move |m, p| {
                     let mut a = default_reply(m, p)?;
-                    if m == "driver/observe" {
+                    if m == "driver/observe" && how != "uncertain_click" {
                         a["elements"][0]["role"] = json!("AXList");
                     }
                     if m == "driver/act" && p["binding"]["view"] == 1 {
@@ -4181,8 +6992,8 @@ mod live {
                 }, false);
                 let mut r = rig(d, Level::Supervised, true, reply, |_| {}).await;
                 r.autopilot.store(autopilot, Ordering::SeqCst);
-                // The latest-message request allows only scrolls; the click case is a plain one.
-                goal(&mut r.app, if how == "uncertain_click" { "Scroll down the list" } else { "Scroll to the latest message" }).await;
+                // Continuing an uncertain click cannot authorize a different action.
+                goal(&mut r.app, if how == "uncertain_click" { "Click Blue adapter" } else { "Scroll to the latest message" }).await;
                 let approve = |r: &Rig, confirm: &serde_json::Value| r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed",
                     "params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
                 if !autopilot {
@@ -4199,11 +7010,8 @@ mod live {
                     r.app.until(|v| v["phase"] == "held").await;
                 }
                 r.app.send("continue", json!({})).await;
-                if !autopilot && next == "scroll" && how == "uncertain_click" {
-                    let confirm = r.app.until(is_confirm).await.pop().unwrap();
-                    approve(&r, &confirm);
-                }
                 let seen = r.app.goal_over().await;
+                assert!(!seen.iter().any(is_confirm),"Continue cannot authorize another action");
                 assert_eq!(acts_sent(&r), acts, "{how} {next} autopilot={autopilot}");
                 assert_eq!(last_shelf(&seen), says, "{how} {next} autopilot={autopilot}");
             }
@@ -4287,7 +7095,7 @@ mod live {
     async fn press_key_needs_no_element_and_says_what_it_presses() {
         let d = decider(|n, r| { let v = view_of(r); Ok(if n == 0 { press_key(v, "cmd+t") } else { finish(v) }) }, false);
         let mut r = rig(d, Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "open a new tab").await;
+        goal(&mut r.app, "Press Command+T").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         assert_eq!(confirm["message"]["spans"][0]["text"], "Press ⌘T?");
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
@@ -4337,7 +7145,7 @@ mod live {
         let v = r.app.next().await;
         // The reply keeps the session's state so the app's reply decoder accepts it.
         assert_eq!((v["state"].clone(), v["max"].clone(), v["seq"].clone()), (json!("ready"), json!(1), json!(2)));
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         r.app.until(is_confirm).await;
         r.app.send("dial", json!({"view":1,"ref":"e1","dial_op":"set","value":0.5})).await;
         let v = r.app.next().await;
@@ -4415,7 +7223,7 @@ mod live {
                 serde_json::Value::String(s) if s == session => *s = "a".repeat(64),
                 serde_json::Value::Object(map) => {
                     for (k, x) in map.iter_mut() {
-                        if k == "action_id" { *x = json!("b".repeat(32)); } else { normalise(x, session); }
+                        if k == "action_id" || k == "panel_id" { *x = json!("b".repeat(32)); } else { normalise(x, session); }
                     }
                 }
                 serde_json::Value::Array(a) => a.iter_mut().for_each(|x| normalise(x, session)),
@@ -4453,7 +7261,7 @@ mod live {
         // 2. Takeover → held, then declined with Esc.
         let always_click = |_: usize, r: &DecisionRequest| Ok(click(view_of(r), "e1"));
         let mut r = rig(decider(always_click, false), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         r.app.until(is_confirm).await;
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
         r.app.until(|v| v["phase"] == "held").await;
@@ -4479,6 +7287,31 @@ mod live {
         goal(&mut r.app, "make it a little warmer").await;
         r.app.goal_over().await;
         collect(std::mem::replace(&mut r.app, App { r: BufReader::new(UnixStream::pair().unwrap().0), session: String::new(), seq: 0, seen: VecDeque::new(), lines: Vec::new() }));
+        // 5. Both forms of direct progress come from real supervised flows.
+        for auto in [false,true] {
+            let mut r = rig(decider(click_then_finish,false),Level::Supervised,true,panel_helper("matched"),with_vision(true)).await;
+            r.autopilot.store(auto, Ordering::SeqCst);
+            let bar = json!([[25,0,400,28]]);
+            r.app.send("island_rects",json!({"rects":bar})).await;
+            assert_eq!(r.app.next().await["state"],"ready");
+            goal(&mut r.app,"Switch to the tab titled “Practice notes”.").await;
+            if !auto {
+                let cue = r.app.until(is_confirm).await.pop().unwrap();
+                r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+                    "session":r.app.session,"action_id":cue["action_id"],"approved":true}}));
+                let progress = r.app.event("progress").await;
+                assert_eq!(progress["panel_id"],cue["action_id"]);
+                r.app.send("island_rects",json!({"rects":bar,"panel_id":progress["panel_id"]})).await;
+            }
+            r.app.goal_over().await;
+            assert_eq!(r.count("driver/act"),1);
+            let mut lines = std::mem::take(&mut r.app.lines);
+            lines.retain(|v| v["event"] == "progress");
+            assert_eq!(lines.len(),1);
+            assert_eq!(lines[0].get("panel_id").is_none(),auto);
+            normalise(&mut lines[0],&r.app.session);
+            all.push(lines[0].to_string());
+        }
         all.sort();
         all.dedup();
         let produced = all.join("\n") + "\n";
@@ -4580,7 +7413,11 @@ mod live {
         });
         let (sent, _) = c2_flow(reply, notification).await;
         // The scripted ids must line up with the fixture, or replies would have gone to the wrong calls.
-        assert_eq!(sent.len(), 15);
+        // Each finished goal also closes its input watch. Compare the actual
+        // sequence, including the two close requests, instead of just its size.
+        let expected: Vec<serde_json::Value> = include_str!("../../../../docs/apexdriver/fixtures/c2-host-requests.jsonl")
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(sent, expected);
         assert_eq!(sent.last().unwrap()["method"], "driver/stop");
         // The By Feel probe is on the wire as a read-only dial, and nothing in it carries a value.
         let probe = sent.iter().find(|v| v["method"] == "driver/dial" && v["params"]["op"] == "probe").expect("a probe request");
@@ -4626,13 +7463,103 @@ mod live {
 
     // ── review fixes ─────────────────────────────────────────────────────────
 
+    async fn delayed_cue(window: Duration) -> (Rig, serde_json::Value) {
+        let reply: Arc<Reply> = Arc::new(|m, p| {
+            if m == "driver/cue" && p["pending"] == true { None } else { default_reply(m, p) }
+        });
+        let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, |p| {
+            p.core.lock().unwrap().cue_window = window;
+        }).await;
+        goal(&mut r.app, "Press the blue adapter").await;
+        let request = timeout(Duration::from_secs(2), async {
+            loop {
+                let request = r.raw.lock().unwrap().iter().find(|q| q["method"] == "driver/cue").cloned();
+                if let Some(request) = request { break request; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        (r, request)
+    }
+
+    fn acknowledge_cue(r: &Rig, request: &serde_json::Value, result: serde_json::Value) {
+        r.helper_says(json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
+    }
+
+    async fn check_unseen_cue(r: &mut Rig) {
+        let seen = timeout(Duration::from_secs(2), r.app.goal_over()).await.expect("a missing tap must end the goal");
+        assert!(!seen.iter().any(|v| is_confirm(v) || v["event"] == "confirm_cleared"), "{seen:?}");
+        assert_eq!(r.count("driver/act"), 0);
+        assert!(!r.log.lock().unwrap().iter().any(|(m, p)| m == "driver/fence" && p["open"] == true));
+    }
+
+    #[tokio::test]
+    async fn cue_admission_sends_the_bound_generation_and_accepts_a_current_reply() {
+        let (mut r, q) = delayed_cue(Duration::from_secs(3)).await;
+        assert_eq!(q["params"]["planning_generation"], r.core.lock().unwrap().planning_generation);
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        assert_eq!(approve(&mut r).await["action_id"], q["params"]["action_id"]);
+        r.app.goal_over().await;
+        assert_eq!(r.count("driver/act"), 1);
+    }
+
+    #[tokio::test]
+    async fn cue_admission_requires_a_real_pending_acknowledgment() {
+        for result in [json!({"pending":false}), json!({}), json!({"pending":1}), json!({"pending":"true"})] {
+            let (mut r, q) = delayed_cue(Duration::from_millis(350)).await;
+            acknowledge_cue(&r, &q, result);
+            check_unseen_cue(&mut r).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cue_admission_rechecks_deadline_after_a_delayed_answer() {
+        let (mut r, q) = delayed_cue(Duration::from_millis(400)).await;
+        r.core.lock().unwrap().cue.as_mut().unwrap().deadline = std::time::Instant::now();
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        check_unseen_cue(&mut r).await;
+    }
+
+    #[tokio::test]
+    async fn cue_admission_discards_approval_before_publication_even_if_ack_immediately_follows() {
+        let (mut r, q) = delayed_cue(Duration::from_millis(600)).await;
+        r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{
+            "session":r.app.session,"action_id":q["params"]["action_id"],"approved":true}}));
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        check_unseen_cue(&mut r).await;
+    }
+
+    #[tokio::test]
+    async fn cue_admission_ends_a_missing_reply_without_waiting_for_the_ordinary_slot() {
+        let (mut r, q) = delayed_cue(Duration::from_millis(250)).await;
+        check_unseen_cue(&mut r).await;
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        assert!(r.app.quiet().await.iter().all(|v| !is_confirm(v)));
+        let log = r.log.lock().unwrap();
+        let mut after = log.iter().skip_while(|(m, _)| m != "driver/cue").skip(1);
+        assert!(after.next().is_some_and(|(m,p)| m == "driver/fence" && p["open"] == false));
+        assert_eq!(after.filter(|(m,p)| m == "driver/cue" && p["pending"] == false
+            && p["action_id"] == q["params"]["action_id"]).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn cue_admission_speech_during_startup_retires_without_display() {
+        let (mut r, q) = delayed_cue(Duration::from_secs(2)).await;
+        r.app.send("onset", json!({"epoch":1,"utterance":1})).await;
+        let mut seen = r.app.until(|v| v["phase"] == "listening").await;
+        acknowledge_cue(&r, &q, json!({"pending":true}));
+        seen.extend(r.app.quiet().await);
+        assert!(!seen.iter().any(|v| is_confirm(v) || v["event"] == "confirm_cleared"));
+        assert_eq!(r.count("driver/act"), 0);
+        assert_eq!(r.count("driver/cue"), 2);
+    }
+
     /// A cue that times out on the host must switch the helper's ⌘↵/Esc tap off.
     #[tokio::test]
     async fn an_expired_cue_switches_the_helpers_key_tap_off() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |p| {
             p.core.lock().unwrap().cue_window = Duration::from_millis(300);
         }).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         let seen = r.app.until(|v| v["event"] == "confirm_cleared").await;
         assert_eq!(seen.last().unwrap()["outcome"], "expired");
         sleep(Duration::from_millis(100)).await;
@@ -4693,7 +7620,7 @@ mod live {
     #[tokio::test]
     async fn a_capability_pulled_during_a_cue_voids_the_approval() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         r.supervised.store(false, std::sync::atomic::Ordering::SeqCst);
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
@@ -4727,7 +7654,7 @@ mod live {
     #[tokio::test]
     async fn supervised_fence_is_not_flagged_autopilot() {
         let mut r = rig(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}).await;
-        goal(&mut r.app, "press it").await;
+        goal(&mut r.app, "Press the blue adapter").await;
         let confirm = r.app.until(is_confirm).await.pop().unwrap();
         r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
         r.app.until(|v| v["message"]["spans"][0]["text"] == "All done").await;

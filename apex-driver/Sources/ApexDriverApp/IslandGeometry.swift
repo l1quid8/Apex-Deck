@@ -47,6 +47,15 @@ struct IslandLayout: Equatable, Sendable {
 
     let placement: Placement
     let screen: CGRect
+    let fitsMenu: Bool
+
+    var stripHeight: CGFloat { placement.wings.first?.height ?? Self.barHeight }
+
+    func panelFrame(shelfOpen: Bool) -> CGRect {
+        let area = exclusion
+        let height = stripHeight + (shelfOpen ? Self.shelfHeight : 0)
+        return CGRect(x: area.minX, y: area.maxY - height, width: area.width, height: height)
+    }
 
     /// `left` and `right` are the real menu-bar areas either side of the camera
     /// (`auxiliaryTopLeftArea` / `auxiliaryTopRightArea`). The gap between them
@@ -61,13 +70,22 @@ struct IslandLayout: Equatable, Sendable {
             let gapStart = left.maxX, gapEnd = right.minX
             let width = min(IslandLayout.wingWidth, gapStart - screen.minX, screen.maxX - gapEnd)
             if width >= Self.wingWidth {
-                let top = screen.maxY - IslandLayout.barHeight
-                placement = .notch(left: CGRect(x: gapStart - width, y: top, width: width, height: IslandLayout.barHeight),
-                                   right: CGRect(x: gapEnd, y: top, width: width, height: IslandLayout.barHeight))
+                // Both wings, including the Stop hit target, must fit above
+                // the visible workspace. Do not round into the first tab row.
+                let margin = screen.maxY - (visibleFrame?.maxY ?? screen.maxY)
+                let safe = min(Self.barHeight, margin, left.height, right.height).rounded(.down)
+                fitsMenu = safe >= 28 && left.maxY >= screen.maxY && right.maxY >= screen.maxY
+                    && left.width >= width && right.width >= width
+                    && visibleFrame.map { !$0.isEmpty && screen.contains($0) } == true
+                let height = fitsMenu ? safe : Self.barHeight
+                let top = screen.maxY - height
+                placement = .notch(left: CGRect(x: gapStart - width, y: top, width: width, height: height),
+                                   right: CGRect(x: gapEnd, y: top, width: width, height: height))
                 return
             }
         }
         placement = .pill(Self.pill(screen: screen, visibleFrame: visibleFrame))
+        fitsMenu = false
     }
 
     /// Sits about 8 pt below the menu bar when one is showing, otherwise about
@@ -117,7 +135,7 @@ struct IslandLayout: Equatable, Sendable {
             CGRect(x: $0.minX - first.minX, y: 0, width: $0.width, height: $0.height)
         }
         if shelfOpen {
-            areas.append(CGRect(x: 0, y: IslandLayout.barHeight,
+            areas.append(CGRect(x: 0, y: stripHeight,
                                 width: shelf.width, height: shelf.height))
         }
         return areas

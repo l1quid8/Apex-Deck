@@ -32,7 +32,7 @@ final class RuntimeSession: @unchecked Sendable {
         case onset(epoch: UInt64, utterance: UInt64)
         case continueDriving
         case dial(ref: String, view: UInt64, op: DialOp, value: Double?)
-        case islandRects([[Int]])
+        case islandRects([[Int]], panelID: String? = nil)
         /// Ask the host for an ephemeral cloud-voice credential (C3 `voice_token`).
         case voiceToken(CloudProvider)
     }
@@ -75,6 +75,7 @@ final class RuntimeSession: @unchecked Sendable {
         var dial_op: String?
         var value: Double?
         var rects: [[Int]]?
+        var panel_id: String?
         var profile: String?
         var voice: String?
         var route: String?
@@ -95,7 +96,17 @@ final class RuntimeSession: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.apexdeck.driver.preview", qos: .userInitiated)
     private let connections: InstalledRuntime.Connections
     private let onLoss: @Sendable () -> Void
-    private let onEvent: @Sendable (RuntimeEvent) -> Void
+    private let onEvent: @Sendable (RuntimeEvent, UInt64) -> Void
+    // Local only. Neither revision is serialized or inferred from UI text.
+    struct TextFence: Equatable, Sendable {
+        var events: UInt64 = 0
+        var local: UInt64 = 0
+    }
+    private var currentText = TextFence()
+    func textFence(observedEvents: UInt64) -> TextFence {
+        gate.withLock { TextFence(events: observedEvents, local: currentText.local) }
+    }
+    func invalidateQueuedText() { gate.withLock { currentText.local &+= 1 } }
     /// Events we could not decode or did not know. Counted, never fatal.
     let ignoredEvents = EventTally()
     private var seq: UInt64 = 0
@@ -114,7 +125,7 @@ final class RuntimeSession: @unchecked Sendable {
 
     init(connections: InstalledRuntime.Connections = .installed,
          targetHint: @escaping @Sendable () -> TargetMemory.Snapshot? = { TargetMemory.current },
-         onEvent: @escaping @Sendable (RuntimeEvent) -> Void = { _ in },
+         onEvent: @escaping @Sendable (RuntimeEvent, UInt64) -> Void = { _, _ in },
          onLoss: @escaping @Sendable () -> Void) {
         self.targetHint = targetHint
         self.connections = connections
@@ -125,7 +136,16 @@ final class RuntimeSession: @unchecked Sendable {
     /// Deliver one stream line if it is an event. False ⇒ it was a reply.
     private func route(_ line: Data) -> Bool {
         switch RuntimeEvent.classify(line) {
-        case .event(let event): onEvent(event); return true
+        case .event(let event):
+            let revision = gate.withLock {
+                switch event {
+                case .takeover, .confirm, .ended, .phase: currentText.events &+= 1
+                case .shelf, .confirmCleared: break
+                }
+                return currentText.events
+            }
+            onEvent(event, revision)
+            return true
         case .ignoredEvent: ignoredEvents.ignore(); return true
         case .reply: return false
         }
@@ -187,7 +207,9 @@ final class RuntimeSession: @unchecked Sendable {
         monitor.resume()
     }
 
-    func perform(_ command: Command) async throws {
+    struct TextSuperseded: Error {}
+
+    func perform(_ command: Command, textFence: TextFence = .init()) async throws {
         if case .text(let value) = command {
             guard value.utf8.count <= 1024, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { throw Failure.invalidInput }
@@ -196,13 +218,16 @@ final class RuntimeSession: @unchecked Sendable {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 queue.async {
                     do {
-                        try self.process(command)
+                        try self.process(command, textFence: textFence)
                         // Inspect the matching reply here, before another command can replace it.
                         if case .dial = command, self.lastReply?.refused != nil {
                             continuation.resume(throwing: DialRefused())
                             return
                         }
                         continuation.resume()
+                    } catch is TextSuperseded {
+                        // Nothing was sent and the session is still valid.
+                        continuation.resume(throwing: TextSuperseded())
                     } catch {
                         // The caller owns command errors. A generic loss callback
                         // racing that error would hide the specific recovery cue.
@@ -261,7 +286,7 @@ final class RuntimeSession: @unchecked Sendable {
         }
     }
 
-    private func process(_ command: Command) throws {
+    private func process(_ command: Command, textFence: TextFence) throws {
         guard !gate.withLock({ stopped }) else { throw Failure.cancelled }
         let op: String
         let expected: State
@@ -321,29 +346,43 @@ final class RuntimeSession: @unchecked Sendable {
         case (.ready, .voiceToken(let provider)), (.paused, .voiceToken(let provider)):
             op = "voice_token"; expected = state ?? .ended
             extra = { $0.route = provider.rawValue }
-        case (.reserved, .islandRects(let rects)), (.ready, .islandRects(let rects)), (.paused, .islandRects(let rects)):
-            guard rects.count <= 4, rects.allSatisfy({ $0.count == 4 && $0[2] >= 0 && $0[3] >= 0 }) else {
+        case (.reserved, .islandRects(let rects, let id)), (.ready, .islandRects(let rects, let id)),
+             (.paused, .islandRects(let rects, let id)):
+            guard rects.count <= 4, rects.allSatisfy({ $0.count == 4 && $0[2] > 0 && $0[3] > 0 }) else {
                 throw Failure.invalidInput
             }
+            if let id {
+                guard id.wholeMatch(of:/[a-f0-9]{32}/) != nil, !rects.isEmpty else { throw Failure.invalidInput }
+                // Pause can finish before this queued readback. Drop the
+                // obsolete echo without ending the session or using a seq.
+                if state == .paused { return }
+                guard state == .ready else { throw Failure.invalidInput }
+            }
             op = "island_rects"; expected = state ?? .ended
-            extra = { $0.rects = rects }
+            extra = { $0.rects = rects; $0.panel_id = id }
         case (.paused, .goal), (.paused, .dial):
             // The host would end the session for these. Refused before sending, the session stays.
             throw Failure.invalidInput
         default: throw Failure.cancelled
         }
-        if session != nil { seq += 1 }
-        var request = Request(op: op, session: session, seq: session == nil ? nil : seq, text: text)
+        let nextSeq = session == nil ? nil : seq + 1
+        var request = Request(op: op, session: session, seq: nextSeq, text: text)
         extra?(&request)
         let frame = try JSONEncoder().encode(request) + [10]
         // Events may already be queued behind an idle period. Consume them first.
         if session != nil, let service = gate.withLock({ service }) { try drainService(service) }
-        let socket = try gate.withLock {
+        let submitted: RuntimeSocket? = try gate.withLock {
             guard !stopped, let service else { throw Failure.cancelled }
             guard !service.isClosedByPeer(), fence?.socket.hasPendingInput() != true else { throw Failure.disconnected }
+            // A buffered takeover may have been read above while its UI
+            // callback is still pending. Never send or sequence stale text.
+            if case .text = command, currentText != textFence { throw TextSuperseded() }
+            if case .islandRects(_, .some) = command, currentText != textFence { return nil }
             try service.sendLine(frame)
+            if let nextSeq { seq = nextSeq }
             return service
         }
+        guard let socket = submitted else { return }
         let data = session == nil ? try socket.reply(timeout: .seconds(10))
                                   : try streamReply(socket, timeout: Self.replyTimeout(op))
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data),

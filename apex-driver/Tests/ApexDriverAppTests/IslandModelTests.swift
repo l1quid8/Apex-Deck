@@ -13,6 +13,43 @@ struct IslandModelTests {
         return model
     }
 
+    @Test func onlyLocalProgressFitsInTheMenuBar() throws {
+        let screen = CGRect(x:-1352,y:40,width:1352,height:878)
+        func layout(margin: CGFloat = 29, notch: Bool = true) throws -> IslandLayout {
+            try #require(IslandLayout(screen:screen,
+                visibleFrame:CGRect(x:-1352,y:40,width:1352,height:878-margin),
+                left:notch ? CGRect(x:-1352,y:889.5,width:593.5,height:28.5) : nil,
+                right:notch ? CGRect(x:-593.5,y:889.5,width:593.5,height:28.5) : nil))
+        }
+        let menu = try layout()
+        #expect(IslandRects.global(frame:menu.panelFrame(shelfOpen:false),primaryScreenHeight:878) == [-884,-40,416,28])
+        #expect(menu.panelFrame(shelfOpen:true) == menu.exclusion)
+        var model = live()
+        model.driverPhase(.thinking)
+        #expect(model.compactProgress(in:menu) == .thinking)
+        for other in [try layout(margin:27.99),try layout(margin:0),try layout(notch:false)] {
+            #expect(model.compactProgress(in:other) == nil)
+        }
+        model.driverPhase(.acting)
+        #expect(model.compactProgress(in:menu) == .working)
+        model.setAudio(cloud:true)
+        #expect(model.compactProgress(in:menu) == nil)
+        model.setAudio(cloud:false)
+        for kind in [ShelfKind.status,.warn,.steer,.text] {
+            model.driverPhase(.acting)
+            model.hostShelf(ShelfMessage(kind,"Working on it…"))
+            #expect(model.compactProgress(in:menu) == nil)
+        }
+        model.driverPhase(.thinking)
+        model.confirmRequested(actionID:"test",message:.confirm("Continue?"))
+        #expect(model.compactProgress(in:menu) == nil)
+        #expect(model.shelf?.kind == .confirm)
+        model.tookOver(.pointer)
+        #expect(model.compactProgress(in:menu) == nil)
+        _ = model.openText()
+        #expect(model.compactProgress(in:menu) == nil)
+    }
+
     @Test func idleDrawsNothing() {
         var model = IslandModel()
         #expect(!model.isVisible)

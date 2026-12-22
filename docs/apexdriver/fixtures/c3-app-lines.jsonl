@@ -14,5 +14,6 @@
 {"op":"unmute","seq":13,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":1}
 {"op":"text","seq":14,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text":"hello","version":1}
 {"op":"voice_token","route":"openai","seq":15,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":1}
+{"op":"island_rects","panel_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","rects":[[25,0,400,28]],"seq":16,"session":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":1}
 {"name":"decide","on":true,"op":"capability","version":1}
 {"op":"profiles","version":1}

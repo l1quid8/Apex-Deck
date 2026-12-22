@@ -33,6 +33,11 @@ pub(super) fn bundle_id(browser: &str) -> Option<&'static str> {
     })
 }
 
+pub(super) fn named_browser_bundle(name: &str) -> Option<&'static str> {
+    let (_, browser) = BROWSERS.iter().find(|(alias,_)| name.eq_ignore_ascii_case(alias))?;
+    bundle_id(browser)
+}
+
 pub(super) fn browser_bundle(id: &str) -> bool {
     BROWSERS.iter().any(|(_, browser)| bundle_id(browser).is_some_and(|b| b.eq_ignore_ascii_case(id)))
 }
@@ -62,6 +67,27 @@ fn follow_up(original: &str, at: usize) -> Option<String> {
     }
     let after = after.trim();
     (!after.is_empty()).then(|| after.to_string())
+}
+
+/// An explicit precondition on an existing tab never authorizes a
+/// browser launch. Keep this route separate from the open-URL handoff.
+pub(super) fn blank_destination(command: &str) -> Option<Navigation> {
+    let (clause, action) = command.trim().split_once(',')?;
+    let words: Vec<_> = clause.split_whitespace().collect();
+    let words = words.strip_prefix(&["please"]).unwrap_or(&words);
+    if !matches!(words, ["from" | "in" | "on","a" | "an" | "the","blank" | "empty","tab"]) { return None; }
+    let action = action.trim().strip_suffix('.').unwrap_or(action.trim());
+    let (site, browser) = site_after_verb(action)?.rsplit_once(" in ")?;
+    let browser = BROWSERS.iter().find(|(name,_)| *name == browser)?.1;
+    // Stage a canonical HTTPS web root only. No path, arguments,
+    // credentials or follow-up may disappear during URL normalization.
+    let host = site.strip_prefix("https://").unwrap_or(site);
+    let host = host.strip_suffix('/').unwrap_or(host);
+    if host.contains(['/', '?', '#', '@', ':']) || host.ends_with('.')
+        || !host.contains('.') && host != site { return None; }
+    let url = address(host)?;
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() { return None; }
+    Some(Navigation { browser, url, rest:None })
 }
 
 /// None means an ordinary goal. Never fall through to the model for a rejected destination.
@@ -244,13 +270,25 @@ fn site_after_verb(text: &str) -> Option<&str> {
         .find_map(|prefix| text.strip_prefix(prefix))
 }
 
-fn address(text: &str) -> Option<Url> {
+/// A bare local document is not authority to send its name to a browser.
+/// An explicit HTTPS origin or a website with a path is unambiguous.
+pub(super) fn plain_document_leaf(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && (ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("text"))
+    })
+}
+
+pub(super) fn address(text: &str) -> Option<Url> {
     // Strip sentence punctuation on spoken site names, never from a URL path.
     let token = if text.contains(['/', '?', '#']) {
         text
     } else {
         text.strip_suffix('.').unwrap_or(text)
     };
+    let authority = token.split(['/', '?', '#']).next()?;
+    if plain_document_leaf(authority.trim_end_matches('.')) {
+        return None;
+    }
     let address = match token.to_ascii_lowercase().as_str() {
         "youtube" | "you tube" => "youtube.com",
         "google" => "google.com",

@@ -52,32 +52,67 @@ fn unique(obs: &Observation, matches: fn(&Element) -> bool) -> Option<&Element> 
         && obs.elements.iter().filter(|other| other.element_ref == e.element_ref).count() == 1).then_some(e)
 }
 
-/// Only a single query with a named search control. Leave site qualifiers,
-/// multiple values and unrelated instructions with the general planner.
-pub(super) fn search_tail(goal: &Goal) -> Option<&str> {
+/// Keep a named site separate from the query. A qualifier is a constraint
+/// on the bound page, never permission to visit a different site.
+pub(super) struct SearchRequest {
+    pub source: Option<super::super::session::WebSource>,
+    /// A search from a named root page is a single ordered transaction.
+    pub home_video: Option<usize>,
+    pub site: Option<String>,
+    pub tail: String,
+}
+
+pub(super) fn search_request(goal: &Goal) -> Result<Option<SearchRequest>, ()> {
     if goal.field.is_some()
         || goal.then.is_some()
         || goal.handles.len() != 1
-        || goal.handles.get("v1")?.trim().is_empty()
+        || !goal.handles.get("v1").is_some_and(|value| !value.trim().is_empty())
     {
-        return None;
+        return Ok(None);
     }
     let lower = goal.text.to_ascii_lowercase();
     let request = lower.strip_suffix('.').unwrap_or(&lower);
-    if matches!(request, "search for v1" | "change the search to v1") {
-        return Some("");
+    if let Some((source,body)) = super::super::session::WebSource::split(request) {
+        if !matches!(body, "change the search to v1" | "search for v1") { return Ok(None); }
+        return Ok(Some(SearchRequest { source:Some(source), home_video:None, site:None, tail:String::new() }));
     }
-    for join in ["search for v1 and ", "search for v1, then "] {
-        if let Some(after) = request.strip_prefix(join) {
-            let words: Vec<_> = after.split_whitespace().collect();
-            if matches!(words.as_slice(), ["play" | "select" | "open" | "click", "the",
-                "first" | "second" | "third" | "fourth" | "fifth" | "last",
-                "result" | "video" | "link" | "item" | "match" | "song"]) {
-                return goal.text.get(join.len()..);
-            }
+    let (site, body) = match request.strip_prefix("on ").and_then(|s| s.split_once(", ")) {
+        Some((site, rest)) if rest.starts_with("search for v1") => (Some(site), rest),
+        _ => (None, request),
+    };
+    let (action, tail) = body.split_once(", then ").or_else(|| body.split_once(" and ")).unwrap_or((body, ""));
+    let site = if let Some(name) = action.strip_prefix("search for v1 on ") {
+        if site.is_some() { return Err(()); }
+        Some(name)
+    } else if matches!(action, "search for v1" | "change the search to v1") {
+        site
+    } else if site.is_some() {
+        return Err(());
+    } else {
+        return Ok(None);
+    };
+    if body != action {
+        let words: Vec<_> = tail.split_whitespace().collect();
+        if !action.starts_with("search for v1") || !matches!(words.as_slice(), ["play" | "select" | "open" | "click", "the",
+            "first" | "second" | "third" | "fourth" | "fifth" | "last",
+            "result" | "video" | "link" | "item" | "match" | "song"]) {
+            return if site.is_some() { Err(()) } else { Ok(None) };
         }
     }
-    None
+    let mut home_video = None;
+    let site = site.map(|name| {
+        let name = if let Some(domain) = name.strip_suffix(" home") {
+            if !request.starts_with("on ") { return Err(()); }
+            let words = tail.split_whitespace().collect::<Vec<_>>();
+            let ["play","the",rank,"video"] = words.as_slice() else { return Err(()) };
+            home_video = Some(ordinal(rank).ok_or(())? + 1);
+            domain
+        } else { name };
+        if name.contains(['/', '?', '#', ':', '@']) || name.ends_with('.') { return Err(()); }
+        let url = super::super::navigation::address(name).ok_or(())?;
+        url.domain().map(str::to_owned).ok_or(())
+    }).transpose()?;
+    Ok(Some(SearchRequest { source:None, home_video, site, tail:tail.into() }))
 }
 
 #[derive(PartialEq)]
@@ -117,6 +152,21 @@ pub(super) enum Search {
 }
 
 impl Search {
+    // A prior query can contain private text. The trusted helper retains
+    // the actual form state and only projects its two controls.
+    pub(super) fn bound_query(obs: &Observation, target: &str) -> bool {
+        obs.elements.len() == 2 && obs.window_title.is_empty()
+            && obs.elements.iter().all(|e| e.value.is_none() && e.enabled)
+            && unique(obs, search_box).is_some_and(|e| e.element_ref == target)
+            && unique(obs, search_button).is_some_and(|e| e.element_ref != target && action(e))
+    }
+
+    pub(super) fn bound_submit(obs: &Observation, target: &str) -> bool {
+        unique(obs, search_button).is_some_and(|b| b.enabled && b.element_ref == target)
+            && unique(obs, search_box).is_some_and(|field| field.enabled && field.element_ref != target
+                && field.value.as_ref().is_some_and(|v| !v.is_empty() && v.trim()==v && v.chars().count()<=120))
+    }
+
     pub(super) fn start(tail: String, obs: &Observation) -> Result<Option<Self>, ()> {
         // A simple search can still need the general planner (open a browser
         // first). An ordinal follow-up must never escape the result guard.
@@ -192,6 +242,44 @@ pub(super) fn result_position(tail: &str) -> Option<usize> {
     ordinal(tail.split_whitespace().nth(2)?)
 }
 
+/// One-based on the wire. Keep the source attached to the intact
+/// instruction and recompute its row independently from the AX projection.
+pub(super) fn scoped_position(goal: &Goal) -> Option<usize> {
+    if goal.field.is_some() || goal.then.is_some() || !goal.handles.is_empty() { return None; }
+    let lower = goal.text.trim().to_ascii_lowercase();
+    let (super::super::session::WebSource::Results, action) = super::super::session::WebSource::split(&lower)?;
+    let words = action.strip_suffix('.').unwrap_or(action).split_whitespace().collect::<Vec<_>>();
+    let ["play","the",rank,"video"] = words.as_slice() else { return None };
+    ordinal(rank)?.checked_add(1)
+}
+
+pub(super) fn scoped_row(obs: &Observation, position: usize) -> Option<String> {
+    let index = position.checked_sub(1)?;
+    let rows = ordered_rows(obs,index)?;
+    let row = rows.get(index)?;
+    (row.role == "AXLink").then(|| row.element_ref.clone())
+}
+
+/// The submitted search never needs to reveal page text. Only the first
+/// requested rows cross the helper boundary, in native order. Independent
+/// geometry and ref checks below still have to select the same link.
+pub(super) fn private_position(obs: &Observation, position: usize) -> bool {
+    if !(1..=5).contains(&position) || !obs.window_title.is_empty() || obs.elements.len() != 2 * position {
+        return false;
+    }
+    let mut refs = std::collections::HashSet::new();
+    obs.elements.chunks_exact(2).enumerate().all(|(i,pair)| {
+        let [link,heading] = pair else { return false };
+        let label = format!("Result {}",i+1);
+        link.role == "AXLink" && heading.role == "AXHeading" && link.label == label && heading.label == label
+            && link.actions == ["press"] && heading.actions.is_empty()
+            && pair.iter().all(|e| e.enabled && e.value.is_none()
+                && is_element_ref(&e.element_ref) && refs.insert(&e.element_ref))
+            && title_row(obs,link)
+    }) && ordered_rows(obs,position-1).is_some_and(|rows|
+        rows.iter().zip(obs.elements.chunks_exact(2)).all(|(row,pair)| row.element_ref == pair[0].element_ref))
+}
+
 fn ordinal(word: &str) -> Option<usize> {
     ["first", "second", "third", "fourth", "fifth"].iter().position(|w| word.eq_ignore_ascii_case(w))
 }
@@ -229,7 +317,7 @@ fn player_label(label: &str) -> Option<bool> {
     match name { "pause" => Some(true), "play" => Some(false), _ => None }
 }
 
-fn player_button(obs: &Observation, pause: bool) -> Option<&Element> {
+pub(super) fn player_button(obs: &Observation, pause: bool) -> Option<&Element> {
     // Count disabled and conflicting matches too. The button only has meaning
     // when the observation identifies one player in one unambiguous state.
     let e = unique(obs, |e| player_label(&e.label).is_some())?;
@@ -245,7 +333,12 @@ fn title_matches(obs: &Observation, link: &Element, title: &str) -> bool {
     let prefix = link.label.split_whitespace().take(title.split_whitespace().count()).collect::<Vec<_>>().join(" ");
     same_name(&prefix, title) && obs.elements.iter().any(|text| {
         let [l, t, width, height] = text.frame.map(i128::from);
-        text.role == "AXStaticText" && same_name(&text.label, title)
+        // Some accessibility trees expose the visible text in AXValue only.
+        // A conflicting label is never overridden by a matching value.
+        let visible = if link.role == "AXLink" && text.label.trim().is_empty() {
+            text.value.as_deref().unwrap_or("")
+        } else { &text.label };
+        text.role == "AXStaticText" && same_name(visible, title)
             && width > 0 && height > 0 && l >= x && t >= y && l + width <= x + w && t + height <= y + h
     })
 }
@@ -349,16 +442,26 @@ fn draft_parts(request: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Only a complete named draft qualifies for disambiguation. The
+/// destination and value must survive as separate operands in the full goal.
+pub(super) fn destination_only(full: &Goal, app: &str, tail: &str) -> bool {
+    let text = full.text.trim().trim_end_matches('.').to_ascii_lowercase();
+    let Some((name,"v1")) = draft_parts(&text) else { return false };
+    let (masked, values) = super::super::protocol::extract_literals(tail);
+    let action = masked.trim().trim_end_matches('.').to_ascii_lowercase();
+    let [value] = values.as_slice() else { return false };
+    name == app && matches!(action.as_str(),"draft v1" | "write v1")
+        && !value.trim().is_empty() && full.handles.len() == 1 && full.handles.get("v1") == Some(value)
+        && full.then.is_none() && full.field.is_none() && full.guarded.is_none()
+}
+
 impl Selection {
-    pub(super) fn resolve(text: &str, handles: &std::collections::HashMap<String, String>, obs: &Observation, browser: bool) -> Result<Option<Self>, &'static str> {
+    pub(super) fn resolve(text: &str, handles: &std::collections::HashMap<String, String>, obs: &Observation, browser: bool,
+        playback: Option<super::playback::Transition>) -> Result<Option<Self>, &'static str> {
         let request = text.trim().trim_end_matches('.').to_ascii_lowercase();
         if handles.is_empty() {
-            let pause = match request.as_str() {
-                "pause playback" | "pause the video" | "pause this video" | "pause the audio" => Some(true),
-                "resume playback" | "resume the video" | "resume this video" | "resume the audio" => Some(false),
-                _ => None,
-            };
-            if let Some(pause) = pause {
+            if let Some(transition) = playback {
+                let pause = transition.pause();
                 let button = player_button(obs, pause).ok_or("I couldn't identify a single playback control")?;
                 return Ok(Some(Self::Playback { target: button.element_ref.clone(), pause }));
             }

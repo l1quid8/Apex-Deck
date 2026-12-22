@@ -76,6 +76,12 @@ extension RuntimeEvent {
             guard keys == ["event", "phase"], let raw = object["phase"] as? String,
                   let phase = DriverPhase(rawValue: raw) else { return nil }
             return .phase(phase)
+        case "progress":
+            let id = isActionID(object["panel_id"])
+            guard keys == (id == nil ? ["event", "message"] : ["event", "message", "panel_id"]),
+                  let raw = shelfMessage(object["message"]),
+                  let progress = ShelfMessage(actionProgress: raw, panelID: id) else { return nil }
+            return .shelf(progress)
         case "shelf":
             guard keys == ["event", "message"], let message = shelfMessage(object["message"]),
                   message.kind != .confirm else { return nil }

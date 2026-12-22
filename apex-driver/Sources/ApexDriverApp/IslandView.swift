@@ -12,9 +12,9 @@ struct IslandView: View {
     static let cloud = Color(red: 0.98, green: 0.75, blue: 0.30)
     static let stop = Color(red: 1.0, green: 0.44, blue: 0.40)
 
-    /// 32 pt of wings, plus the shelf when one is open.
+    /// Fixed wings for the selected display, plus the shelf when open.
     private var contentHeight: CGFloat {
-        IslandLayout.barHeight + (shelfOpen ? IslandLayout.shelfHeight : 0)
+        layout.stripHeight + (shelfOpen ? IslandLayout.shelfHeight : 0)
     }
 
     var body: some View {
@@ -42,7 +42,7 @@ struct IslandView: View {
         if controller.model.phase == .typing {
             TextRow(controller: controller)
         } else if shelfOpen, let message = controller.shelf {
-            ShelfRow(message: message, controller: controller, finish: controller.finish)
+            ShelfRow(message: message, controller: controller, finish: controller.finish, stripHeight: layout.stripHeight)
         }
     }
 
@@ -64,12 +64,20 @@ struct IslandView: View {
                             .foregroundStyle(controller.finish.cloudWaveColor).fixedSize()
                     }
                     Button(action: controller.showDetails) {
-                        Text(controller.paused ? "Paused" : controller.target)
-                            .font(.system(size: 12, weight: .medium))
-                            .minimumScaleFactor(0.9)
-                            .lineLimit(1)
+                        let progress = controller.model.compactProgress(in: layout)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(controller.paused ? "Paused" : controller.target)
+                                .font(.system(size: progress == nil ? 12 : 11, weight: .medium))
+                                .minimumScaleFactor(0.9)
+                                .lineLimit(1)
+                            if let progress {
+                                Text(progress.rawValue).font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.78)).fixedSize()
+                            }
+                        }
                     }
                     .accessibilityLabel("Preview details")
+                    .accessibilityValue(controller.model.compactProgress(in: layout) == nil ? "" : controller.shelf?.spoken ?? "")
                 }
                 .frame(width: layout.isPill ? nil : IslandLayout.wingWidth - 8, alignment: .leading)
             } else {
@@ -86,7 +94,7 @@ struct IslandView: View {
                     Image(systemName: controller.paused ? "play.fill" : "pause.fill")
                         .font(.system(size: 11, weight: .semibold))
                 }
-                .disabled(controller.busy || controller.canBecomeKey)
+                .disabled((controller.busy && !controller.waitingForPanel) || controller.canBecomeKey)
                 .accessibilityLabel(controller.paused ? "Resume" : "Pause")
             }
             Button(action: controller.stop) {
@@ -100,7 +108,7 @@ struct IslandView: View {
         }
         .buttonStyle(IslandButton())
         .foregroundStyle(.white.opacity(0.92))
-        .frame(height: IslandLayout.barHeight)
+        .frame(height: layout.stripHeight)
         .padding(.horizontal, 8)
     }
 }
@@ -110,6 +118,7 @@ struct ShelfRow: View {
     let message: ShelfMessage
     var controller: IslandController?
     var finish: IslandFinish = .black
+    var stripHeight: CGFloat = IslandLayout.barHeight
 
     /// Words with a dial are draggable; every other span stays plain text.
     private var hasDials: Bool {
@@ -126,7 +135,7 @@ struct ShelfRow: View {
                     ForEach(Array(message.spans.enumerated()), id: \.offset) { _, span in
                         if case .adjustable(let id, let text) = span, let dial = message.dials[id] {
                             AdjustableWordView(text: text, dial: dial, controller: controller,
-                                               panelSize: CGSize(width: proxy.size.width + 36, height: IslandLayout.barHeight + IslandLayout.shelfHeight))
+                                               panelSize: CGSize(width: proxy.size.width + 36, height: stripHeight + IslandLayout.shelfHeight))
                         } else {
                             Text(span.words).font(.system(size: 13.5)).foregroundStyle(.white.opacity(0.92))
                         }
