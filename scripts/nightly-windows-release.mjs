@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { channel } from '../desktop/channel.mjs';
 import { parseManifest, windowsAssetTag, WINDOWS_MANIFEST_NAME } from '../desktop/updater.mjs';
-import { MAIN_RUN_EVENTS, formatNightlyTag, sha256File, verifyFiles } from './nightly-linux-release.mjs';
+import { formatNightlyTag, sha256File, verifyFiles } from './nightly-linux-release.mjs';
 
 export const DEFAULT_REPO = 'l1quid8/apex-deck';
 export const DEFAULT_WORKFLOW = 'daemon.yml';
@@ -74,13 +74,13 @@ export function windowsJobsGreen(jobs) {
 
 function candidateRuns(runs, targetSha) {
   const list = (Array.isArray(runs) ? runs : []).filter((run) => run && typeof run === 'object' &&
-    run.head_branch === 'main' && MAIN_RUN_EVENTS.includes(run.event) && run.status === 'completed' && SHA40_RE.test(run.head_sha ?? '') &&
+    run.head_branch === 'main' && run.event === 'push' && run.status === 'completed' && SHA40_RE.test(run.head_sha ?? '') &&
     (!targetSha || run.head_sha === targetSha));
   return list.sort((a, b) => (Date.parse(b.created_at ?? '') || 0) - (Date.parse(a.created_at ?? '') || 0) ||
     Number(b.id ?? 0) - Number(a.id ?? 0));
 }
 
-/** Newest full run on main whose Windows jobs are green, or the exact target SHA's. Jobs are always checked. */
+/** Newest push run on main whose Windows jobs are green, or the exact target SHA's. Jobs are always checked. */
 export function pickGreenMainCommit(runs, { targetSha = '', jobsByRun = {} } = {}) {
   if (targetSha && !SHA40_RE.test(targetSha)) throw new Error(`Invalid target SHA: ${targetSha}`);
   const picked = candidateRuns(runs, targetSha).find((run) => windowsJobsGreen(jobsByRun?.[run.id]));
@@ -361,7 +361,7 @@ function main(argv) {
     if (stateFile) {
       state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     } else {
-      const runs = JSON.parse(defaultRunner('gh', ['api', `repos/${repo}/actions/workflows/${workflow}/runs?branch=main&status=completed&per_page=30`]).stdout || '{}').workflow_runs ?? [];
+      const runs = JSON.parse(defaultRunner('gh', ['api', `repos/${repo}/actions/workflows/${workflow}/runs?branch=main&event=push&status=completed&per_page=30`]).stdout || '{}').workflow_runs ?? [];
       const fetchJobs = (id) => {
         const body = JSON.parse(defaultRunner('gh', ['api', `repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`]).stdout || 'null');
         if (!body || !Array.isArray(body.jobs)) throw new Error(`Malformed job list for run ${id}.`);

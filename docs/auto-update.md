@@ -154,7 +154,7 @@ compares all four numeric parts after download and again before launch.
 through `scripts/nightly-windows-release.mjs`. It never touches Stable, the
 macOS release, or the Linux release.
 
-- **Commit.** It takes the newest full `daemon.yml` run on `main` whose shared and
+- **Commit.** It takes the newest `daemon.yml` push on `main` whose shared and
   Windows jobs all passed, or a `sha` given by hand. Linux and macOS results
   don't count. The commit must be newer than the one on the Windows feed, so a
   higher build number never carries older code. To undo a bad Nightly, revert on

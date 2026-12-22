@@ -2,7 +2,7 @@
 # Windows secrets, no shared jobs, and it reads and writes only
 # apex-deck-nightly-update-linux.json on the rolling `nightly` prerelease.
 #
-#   1. plan: newest full `daemon.yml` run on main whose Linux and shared jobs are
+#   1. plan: newest `daemon.yml` push on main whose Linux and shared jobs are
 #      green (macOS and Windows jobs are ignored); skip when the Linux feed
 #      already has that commit. buildNumber is the Linux feed's + 1.
 #   2. build: x86_64 and arm64 Nightly AppImages, each with the daemon built
