@@ -5441,7 +5441,8 @@ function ThreadView(props: {
     props.suggestionHost?.supports("phone_thread_git_v1");
   const decisionCard = decisionBackend && offer?.decision && canShowDecision && (pendingMerge || (!busy && decisionAt.fresh)) &&
     <ReplyDecisionCard key={offer.decision.key} backend={decisionBackend} room={props.paneId}
-      offer={offer} refresh={refresh} focused={false} report={props.onDecisionResult} />;
+      who={props.participants.find(p => p.id === offer.decision?.to)?.display_name}
+      phone offer={offer} refresh={refresh} focused={false} report={props.onDecisionResult} />;
   const showList = !props.suggestionHost || (offer && offer.mode !== "off" && !offer.decision);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const composerHistory = useComposerHistory(

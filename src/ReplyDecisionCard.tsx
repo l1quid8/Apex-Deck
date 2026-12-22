@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { Backend } from "./backend";
-import { actOnDecision, suggestionsMode, type PullStatusLine, type ReplyOffer } from "./replyDecision";
+import { actOnDecision, suggestionsMode, type DecisionAnswer, type PullStatusLine, type ReplyOffer } from "./replyDecision";
+import { QuestionAnswers } from "./QuestionForm";
 import "./replyDecision.css";
 
 export function useReplyOffer(backend: Backend | null, id: string, enabled: boolean, seq: number | null, busy: boolean) {
@@ -53,8 +54,10 @@ export function ReviewActionButton(props: React.ComponentProps<"button">) {
   return <button type="button" className="primary" {...props} />;
 }
 
-export function ReplyDecisionCard({ offer, backend, room, refresh, focused, report }: {
+export function ReplyDecisionCard({ offer, backend, room, refresh, focused, report, who, color, phone }: {
   offer: ReplyOffer; backend: Backend; room: string; refresh(): void; focused: boolean; report(message: string, error: boolean): void;
+  /** Who asked, for a question with several answers. */
+  who?: string; color?: string; phone?: boolean;
 }) {
   const card = offer.decision!;
   const working = useRef(false);
@@ -79,38 +82,37 @@ export function ReplyDecisionCard({ offer, backend, room, refresh, focused, repo
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [focused]);
-  async function choose(dismiss: boolean, choice?: string) {
+  async function choose(dismiss: boolean, answer?: DecisionAnswer) {
     if (working.current) return;
     working.current = true;
     setBusy(true);
     try {
-      const message = await actOnDecision(backend, room, offer, dismiss, choice);
+      const message = await actOnDecision(backend, room, offer, dismiss, answer);
       if (message) report(message, false);
     } catch (error) { report(String(error), true); }
     finally { refresh(); working.current = false; setBusy(false); }
   }
   const label = card.cancellable ? "Cancel" : card.primary;
   const choices = card.kind === "question" && card.choices && card.choices.length > 1 ? card.choices : null;
+  // The agent needs a pick, so it looks like the question form. Its turn is over: nothing waits on this.
+  if (choices) return <section className={`qform qform-ask reply-question${phone ? " phone" : ""}`} ref={section} aria-label={`${who ?? "The agent"} asks`} aria-busy={busy}>
+    <div className="qform-head">
+      <span className="qform-who" style={color ? { "--agent-color": color } as CSSProperties : undefined}>{who ?? "The agent"} asks</span>
+      <span className="qform-tag">Question</span>
+      {card.dismissible && <button type="button" className="qform-skip" ref={later} disabled={busy} onClick={() => void choose(true)}>Not yet</button>}
+    </div>
+    <p className="qform-q">{card.question}</p>
+    <QuestionAnswers question={card.question} options={choices.map(label => ({ label }))} disabled={busy}
+      onPick={label => void choose(false, { choice: label })} onType={text => void choose(false, { typed: text })} />
+    <div className="qform-foot"><span className="qform-so-far">Turn ended · answer anytime</span></div>
+  </section>;
   return <section className="reply-decision" ref={section} aria-label="Reply decision" aria-busy={busy}>
     {card.dismissible && <button className="dismiss" disabled={busy} aria-label="Dismiss decision" onClick={() => void choose(true)}>×</button>}
     {card.context && <p className="context">{card.context}</p>}
     <strong>{card.question}</strong>
     <PullStatus status={card.status} />
     {card.detail && <details><summary>Show check output</summary><pre>{card.detail}</pre></details>}
-    {choices && <>
-      <ol className="choices" aria-label="Answers">
-        {choices.map((choice, n) => <li key={choice}>
-          <button ref={n === 0 ? primary : undefined} disabled={busy} onClick={() => void choose(false, choice)}>
-            <span className="key" aria-hidden="true">{n + 1}</span>{choice}
-          </button>
-        </li>)}
-      </ol>
-      <div className="actions">
-        {card.dismissible && <button ref={later} disabled={busy} onClick={() => void choose(true)}>Not yet</button>}
-        <small>Tap one · 1 model turn</small>
-      </div>
-    </>}
-    {!choices && label && <div className="actions">
+    {label && <div className="actions">
       <ReviewActionButton ref={primary} disabled={busy || !!card.blocked} title={card.blocked} onClick={() => void choose(false)}>{label}</ReviewActionButton>
       {card.dismissible && <button ref={later} disabled={busy} onClick={() => void choose(true)}>Not yet</button>}
       <small>{card.blocked ? card.blocked : card.turns === 0 ? "0 turns · Deck runs it" : "1 model turn"}</small>

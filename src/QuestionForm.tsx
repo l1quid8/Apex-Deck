@@ -55,7 +55,6 @@ export function QuestionForm(props: QuestionFormProps) {
 function Asking(props: QuestionFormProps & { view: Extract<FormView, { kind: "question" }>; who: string }) {
   const { ask, position, of } = props.view;
   const [ask_, setAsk] = useState(() => askStart(ask.questions));
-  const [other, setOther] = useState("");
   const { step, answers } = ask_;
   const q = ask.questions[step];
   if (!q) return null;
@@ -63,17 +62,16 @@ function Asking(props: QuestionFormProps & { view: Extract<FormView, { kind: "qu
   const chosen = answers[step] ?? [];
   // Keep the move; a finished ask goes to the bot.
   const take = (move: AskMove) => {
-    if (move.state.step !== step) setOther("");
     setAsk(move.state);
     if (move.send) props.onAnswer(ask.request, move.send);
   };
   const pick = (label: string) => take(askPick(ask_, ask.questions, label));
-  const typed = () => { take(askType(ask_, ask.questions, other)); if (q.multi_select) setOther(""); };
+  const typed = (text: string) => take(askType(ask_, ask.questions, text));
   const next = () => {
     if (!chosen.length) return;
     const send = askSend(ask_, ask.questions);
     if (send) props.onAnswer(ask.request, send);
-    else { setOther(""); setAsk({ ...ask_, step: step + 1 }); }
+    else setAsk({ ...ask_, step: step + 1 });
   };
   const multi = ask.questions.length > 1;
   // Earlier answers stay in view; the current one shows as it is picked.
@@ -90,29 +88,8 @@ function Asking(props: QuestionFormProps & { view: Extract<FormView, { kind: "qu
         <button type="button" className="qform-skip" title="The agent hears you skipped it" onClick={() => props.onAnswer(ask.request, null)}>Skip</button>
       </div>
       <p className="qform-q">{q.question}</p>
-      <ol className={`qform-options${q.multi_select ? " multi" : " single"}`}>
-        {q.options.map((option, i) => {
-          const { text, recommended } = splitRecommended(option.label);
-          const on = chosen.includes(option.label);
-          return (
-            <li key={option.label}>
-              <button type="button" className={`${i === props.highlighted ? "on" : ""}${on ? " picked" : ""}`}
-                role={q.multi_select ? "checkbox" : "radio"} aria-checked={on}
-                onMouseEnter={() => props.onHighlight(i)} onClick={() => pick(option.label)}>
-                <span className="qform-mark" aria-hidden="true">{!props.phone && !q.multi_select ? i + 1 : ""}</span>
-                <span className="qform-text">{text}{recommended && <span className="qform-rec">Recommended</span>}</span>
-                {option.description && <span className="qform-desc">{option.description}</span>}
-              </button>
-            </li>
-          );
-        })}
-        <li className={`qform-other${other.trim() ? " typing" : ""}`}>
-          <input aria-label="Other answer" placeholder={q.options.length ? "Something else…" : "Your answer…"} value={other}
-            onChange={(e) => setOther(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); typed(); } }} />
-          {other.trim() && <button type="button" className="primary small" onClick={typed}>{q.multi_select ? "Add" : "Send"}</button>}
-        </li>
-      </ol>
+      <QuestionAnswers key={step} question={q.question} options={q.options} multi={q.multi_select} chosen={chosen} numbered={!props.phone}
+        highlighted={props.highlighted} onHighlight={props.onHighlight} onPick={pick} onType={typed} />
       {(step > 0 || q.multi_select || earlier.length > 0) && (
         <div className="qform-foot">
           {step > 0 && <button type="button" className="ghost small" onClick={() => setAsk({ ...ask_, step: step - 1 })}>Back</button>}
@@ -121,6 +98,47 @@ function Asking(props: QuestionFormProps & { view: Extract<FormView, { kind: "qu
         </div>
       )}
     </div>
+  );
+}
+
+/** The answers under a question: round marks for one answer, boxes for several, and a
+ *  row to type your own. The blocking form and a reply's question both use it. */
+export function QuestionAnswers({ question, options, multi = false, chosen = [], numbered = false, highlighted = -1, disabled = false, onHighlight, onPick, onType }: {
+  question: string; options: { label: string; description?: string | null }[]; multi?: boolean; chosen?: string[];
+  /** Show the number key that picks each row. */
+  numbered?: boolean; highlighted?: number; disabled?: boolean;
+  onHighlight?(index: number): void; onPick(label: string): void; onType(text: string): void;
+}) {
+  const [other, setOther] = useState("");
+  const typed = () => {
+    if (disabled || !other.trim()) return;
+    onType(other);
+    if (multi) setOther("");
+  };
+  return (
+    <ol className={`qform-options${multi ? " multi" : " single"}`} role={multi ? "group" : "radiogroup"} aria-label={question}>
+      {options.map((option, i) => {
+        const { text, recommended } = splitRecommended(option.label);
+        const on = chosen.includes(option.label);
+        return (
+          <li key={option.label} role="none">
+            <button type="button" className={`qform-option${i === highlighted ? " on" : ""}${on ? " picked" : ""}`} disabled={disabled}
+              role={multi ? "checkbox" : "radio"} aria-checked={on}
+              onMouseEnter={() => onHighlight?.(i)} onClick={() => onPick(option.label)}>
+              <span className="qform-mark" aria-hidden="true">{numbered && !multi ? i + 1 : ""}</span>
+              <span className="qform-text">{text}{recommended && <span className="qform-rec">Recommended</span>}</span>
+              {option.description && <span className="qform-desc">{option.description}</span>}
+            </button>
+          </li>
+        );
+      })}
+      <li role="none" className={`qform-other${other.trim() ? " typing" : ""}`}>
+        <input aria-label="Other answer" placeholder={options.length ? "Something else…" : "Your answer…"} value={other} disabled={disabled}
+          onChange={(e) => setOther(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); typed(); } }} />
+        {other.trim() && <button type="button" className="primary small" disabled={disabled} onClick={typed}>{multi ? "Add" : "Send"}</button>}
+      </li>
+    </ol>
   );
 }
 

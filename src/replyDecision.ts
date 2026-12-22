@@ -70,7 +70,10 @@ export function decisionPlace(offer: Pick<ReplyOffer, "replySeq" | "decisionSeq"
   return { fresh, at };
 }
 
-export async function actOnDecision(backend: Backend, id: string, shown: ReplyOffer, dismiss: boolean, choice?: string) {
+/** The answer picked from the agent's list, or the person's own words instead. */
+export type DecisionAnswer = { choice: string } | { typed: string };
+
+export async function actOnDecision(backend: Backend, id: string, shown: ReplyOffer, dismiss: boolean, answer?: DecisionAnswer) {
   const card = shown.decision;
   if (!card) throw new Error("This decision is no longer available.");
   if (dismiss) {
@@ -85,7 +88,15 @@ export async function actOnDecision(backend: Backend, id: string, shown: ReplyOf
       throw new Error("This decision changed. Review the updated reply.");
   }
   if (card.kind === "question" && card.to && card.prompt) {
-    const text = choice ?? card.prompt;
+    if (answer && "typed" in answer) {
+      const text = answer.typed.trim();
+      if (!text) throw new Error("Type an answer first.");
+      // The host takes a decision key only with an answer the agent offered. The person's
+      // own words go as their message to that agent: one reply, the thread's default agent kept.
+      await backend.call("room_post_to", { id, targets: [card.to], text, clientMessageId: crypto.randomUUID(), maxBotHops: 0, keepDefault: true });
+      return "Sent to the agent.";
+    }
+    const text = answer?.choice ?? card.prompt;
     if (text !== card.prompt && !card.choices?.includes(text)) throw new Error("That answer was not offered.");
     await backend.call("room_post_to", { id, targets: [card.to], text, decisionKey: card.key });
     return "Sent to the agent.";

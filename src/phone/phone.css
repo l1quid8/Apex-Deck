@@ -745,8 +745,9 @@
 
 /* The question form and Plan on the phone: thumb-sized, nothing to hover. */
 .qform.phone { margin: 0 0 8px; border-bottom: 1px solid var(--line); border-radius: 14px; }
-.qform.phone .qform-options button { min-height: 44px; font-size: 15px; }
+.qform.phone .qform-option { min-height: 44px; font-size: 15px; }
 .qform.phone .qform-other input { min-height: 44px; font-size: 16px; }
+.qform.phone .qform-other button { min-height: 44px; }
 /* Next steps stay quiet: one scrolling row of chips, no box or label. */
 .qform-steps.phone { background: transparent; border: 0; padding: 4px 0 2px; margin: 0; gap: 4px; }
 .qform-steps.phone .qform-label { display: none; }
