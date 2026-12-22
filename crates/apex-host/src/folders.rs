@@ -44,21 +44,6 @@ fn resolve_dir(path: Option<&str>, home: Option<PathBuf>) -> Result<(String, Pat
     Ok((shown, dir))
 }
 
-fn validate_folder_name(raw: &str) -> Result<&str, String> {
-    let name = raw.trim();
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name == ".git"
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
-        return Err("Use a folder name without path separators.".into());
-    }
-    Ok(name)
-}
-
 /// List the folder at `path`, or at `home` when there is none. A leading `~`
 /// is `home` too.
 pub fn list(path: Option<&str>, home: Option<PathBuf>) -> Result<Folder, String> {
@@ -69,7 +54,8 @@ pub fn list(path: Option<&str>, home: Option<PathBuf>) -> Result<Folder, String>
 /// Create one new folder named `name` inside `parent` (or `home` when there is
 /// none), and return the listing of the new folder.
 pub fn create(parent: Option<&str>, name: &str, home: Option<PathBuf>) -> Result<Folder, String> {
-    let name = validate_folder_name(name)?;
+    let name = name.trim();
+    crate::project_files::validate_name(name)?;
     let (_, parent_dir) = resolve_dir(parent, home)?;
     let target = parent_dir.join(name);
     let shown = target.to_string_lossy().into_owned();
@@ -240,6 +226,10 @@ mod tests {
             create(Some(&text(&dir)), "readme.md", None).unwrap_err(),
             "A file or folder with that name already exists."
         );
+        #[cfg(windows)]
+        for bad in ["C:apex-escape", "NUL", "dots..."] {
+            assert!(create(Some(&text(&dir)), bad, None).is_err(), "expected error for {bad:?}");
+        }
         let missing = text(&dir.join("nope"));
         assert_eq!(
             create(Some(&missing), "child", None).unwrap_err(),
