@@ -79,10 +79,12 @@ impl Host {
         let ids: Vec<String> = serde_json::from_str(&proposed.argv[1]).map_err(|_| "Bulk permanent deletion needs a JSON array of explicit thread IDs, never a title query.")?;
         validate_ids(&proposed.argv[0], &ids)?;
         let reachable = self.personal_rooms(assistant)?;
-        let anchor = reachable.iter().find(|room| room.thread == proposed.argv[0]).ok_or("That anchor isn't in a project this assistant can reach.")?;
+        // The listing leaves out an unverified thread; naming one keeps its own error.
+        let missing = |id: &str, why: String| self.personal_room_target(assistant, id).err().filter(|error| error == crate::storage::UNVERIFIED_ROOM).unwrap_or(why);
+        let anchor = reachable.iter().find(|room| room.thread == proposed.argv[0]).ok_or_else(|| missing(&proposed.argv[0], "That anchor isn't in a project this assistant can reach.".into()))?;
         let mut bound = Vec::with_capacity(ids.len());
         for id in ids {
-            let room = reachable.iter().find(|room| room.thread == id).ok_or_else(|| format!("Thread {id} isn't in a project this assistant can reach."))?;
+            let room = reachable.iter().find(|room| room.thread == id).ok_or_else(|| missing(&id, format!("Thread {id} isn't in a project this assistant can reach.")))?;
             if room.project != anchor.project { return Err("Every bulk deletion target must belong to the anchor's same assigned project.".into()); }
             bound.push(DeleteTarget { id, title: room.title.clone() });
         }

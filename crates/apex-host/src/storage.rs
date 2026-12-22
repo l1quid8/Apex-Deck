@@ -821,7 +821,7 @@ impl Store {
         // more trusted than the room file itself. A room saved before the
         // manifest existed keeps its own settings there, as it did before.
         if crate::authority_file::plain(&self.root)&&entry.is_none(){return Ok(room);}
-        let trusted:RoomAuthority=serde_json::from_value(entry.cloned().ok_or("This legacy room has no verified authority manifest. It requires explicit reauthorization; its original file was preserved.")?).map_err(|e|e.to_string())?;
+        let trusted:RoomAuthority=serde_json::from_value(entry.cloned().ok_or(UNVERIFIED_ROOM)?).map_err(|e|e.to_string())?;
         room.snapshot.kind=trusted.kind;
         room.cwd=trusted.cwd;
         room.snapshot.participants=trusted.participants;
@@ -1933,6 +1933,9 @@ pub(crate) fn plan_legacy_room(id: &str, bytes: &[u8]) -> Result<(LegacyRoom, us
     let authority = RoomAuthority { assistant_project: None, kind: apex_core::RoomKind::Work, cwd: saved.cwd, participants: saved.snapshot.participants, options: saved.snapshot.options, allowed: vec![], plan: saved.snapshot.plan, mounts, legacy: None };
     Ok((LegacyRoom { id: id.into(), authority, omitted_commands }, allowed, dropped))
 }
+
+/// A saved room with no manifest entry: its own fields can't be trusted.
+pub(crate) const UNVERIFIED_ROOM: &str = "This legacy room has no verified authority manifest. It requires explicit reauthorization; its original file was preserved.";
 
 /// The room manifest as read once. A room is saved file first, manifest second,
 /// so a room with no entry may still be on its way: the first one waits for any

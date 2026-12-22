@@ -5814,3 +5814,26 @@ async fn a_command_with_only_a_lookup_or_only_outside_text_still_runs() {
         assert_eq!((f.task().status, fake.runs()), (TaskStatus::Done, 1), "lookup={lookup}");
     }
 }
+
+/// A saved thread with no authority entry must not stop unrelated replies.
+#[tokio::test]
+async fn an_unverified_thread_does_not_stop_a_reply() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let mut saved = serde_json::to_value(f.host.store().room(THREAD).unwrap().unwrap()).unwrap();
+    saved["cwd"] = project.cwd.clone().into();
+    let path = f.host.store().room_reader().unwrap().file("legacy-room");
+    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let legacy = f.host.store().room("legacy-room").err().unwrap();
+    assert!(legacy.starts_with("This legacy room has no verified authority manifest."), "{legacy}");
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Hello."}"#);
+    f.host.personal_send(&f.id, "unverified", "Hello").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(last_reply(&f), "Hello.");
+    let a = f.get();
+    let listed: Vec<_> = f.host.personal_rooms(&a).unwrap().into_iter().map(|r| r.thread).collect();
+    assert_eq!(listed, vec![THREAD.to_owned()]);
+    assert_eq!(f.host.personal_room_target(&a, "legacy-room").err().as_ref(), Some(&legacy));
+    let mut batch: ProposedTask = serde_json::from_value(serde_json::json!({"tool":rooms::DELETE_MANY,"argv":[THREAD, serde_json::json!([THREAD, "legacy-room"]).to_string()]})).unwrap();
+    assert_eq!(f.host.personal_normalize_bulk_delete(&a, &mut batch).err(), Some(legacy));
+}

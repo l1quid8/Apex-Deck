@@ -268,6 +268,7 @@ impl Host {
         let store = self.store();
         let reader = store.room_reader()?;
         let mut loaded: HashMap<String, Option<crate::storage::SavedRoom>> = HashMap::new();
+        let mut unverified = Vec::new();
         for binding in assistant.projects.iter().filter(|b| b.tools != ProjectTools::Off) {
             let Ok(checked) = self.validate_project_binding(assistant, binding.clone()) else { continue };
             let mut threads: std::collections::BTreeSet<String> = self.monitor_get(&checked.project.workspace_id)?.into_iter().flat_map(|monitor| monitor.threads).collect();
@@ -284,7 +285,14 @@ impl Host {
                 if archived.contains(&thread) || saved_ids.binary_search(&thread).is_err() { continue; }
                 let meta=reader.meta(&thread);
                 if meta.is_some_and(|m|m.archived) {continue}
-                if !loaded.contains_key(&thread) { let room = reader.room(&thread)?; loaded.insert(thread.clone(), room); }
+                if !loaded.contains_key(&thread) {
+                    // One unverified thread must not stop every reply. Naming it still gives the error.
+                    let room = match reader.room(&thread) {
+                        Err(error) if error == crate::storage::UNVERIFIED_ROOM => { unverified.push(thread.clone()); None }
+                        room => room?,
+                    };
+                    loaded.insert(thread.clone(), room);
+                }
                 let Some(saved) = loaded.get(&thread).and_then(Option::as_ref) else { continue };
                 // Trash remains discoverable for explicit restore/delete, but no
                 // ordinary operation may touch it until restoration.
@@ -303,6 +311,7 @@ impl Host {
                 out.push(Target { project: checked.project.clone(), thread, title, workers, tools: checked.tools });
             }
         }
+        if !unverified.is_empty() { eprintln!("Personal assistant: left out threads with no verified authority manifest: {}", unverified.join(", ")); }
         Ok(out)
     }
 
