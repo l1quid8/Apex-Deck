@@ -1174,6 +1174,21 @@ mod tests {
         assert_eq!(records[0].route, "subscription");
         assert_eq!(records[0].origin, "subscription://codex");
         assert_eq!(records[0].model, "gpt-5.3-codex");
+        assert!(records[0].adapter_version > ADAPTER_VERSION);
+        assert_eq!(records[0].schema_version, SCHEMA_VERSION);
+        let mut stale = records[0].clone();
+        stale.adapter_version = ADAPTER_VERSION;
+        stale.vision = true;
+        let stale_only = std::slice::from_ref(&stale);
+        use super::super::decision::{profiles_from_records, resolve_profile};
+        use super::super::agents::load_driver_agents;
+        assert!(resolve_profile(stale_only, &expected_pid).is_none());
+        assert!(profiles_from_records(stale_only).is_empty());
+        assert_eq!(load_driver_agents(&saved, stale_only, |_| false).0[0].level, "none");
+        let mixed = [stale, records[0].clone()];
+        assert!(!resolve_profile(&mixed, &expected_pid).unwrap().2);
+        assert_eq!(profiles_from_records(&mixed).len(), 1);
+        assert_eq!(load_driver_agents(&saved, &mixed, |_| false).0[0].level, "supervised");
         assert_eq!(records[0].level, "supervised");
     }
 
