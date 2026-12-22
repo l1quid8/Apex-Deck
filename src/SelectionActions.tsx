@@ -9,6 +9,10 @@ export function SelectionActions(props: {
   /** A bot can answer More details. */
   canExplain: boolean;
   onAdd(): void; onExplain(): void;
+  /** Add to sub-thread. Absent where this thread can't have sub-threads. */
+  onSubThread?(): void;
+  /** Why Add to sub-thread is off, such as "1-level max" inside a sub-thread. */
+  subThreadBlocked?: string;
   ref?: Ref<HTMLSpanElement>;
 }) {
   return <span ref={props.ref} className={`selection-actions${props.side ? ` ${props.side}` : ""}`} role="toolbar" aria-label="Selected text" style={{ left: props.x, top: props.y }}>
