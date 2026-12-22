@@ -2618,6 +2618,8 @@ fn fail<T>(assistant: &mut PersonalAssistant, task_id: &str, why: &str, at: u64)
         task.last_update = Some(why.into());
     }
     assistant.post("system", "update", why.into(), Some(task_id.into()), None, at);
+    // No run will record an outcome, so settle the action's receipt here.
+    if let Some(admin) = assistant.admin_receipts.iter_mut().find(|r| r.task_id.as_deref() == Some(task_id)) { admin.summary = "Action failed".into(); admin.error = Some(admin.summary.clone()); admin.undo = None; }
     None
 }
 

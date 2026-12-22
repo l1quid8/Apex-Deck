@@ -5225,7 +5225,7 @@ async fn unfinished_admin_action_is_not_called_done() {
     // One step at a time, so nothing runs the task while the reply is written.
     assert!(f.host.personal_step(&fake.tools()).await.unwrap());
     assert_eq!(f.task().status, TaskStatus::Queued);
-    assert_eq!(admin_reply(&f, &sent.event_id), "I've started it, but it hasn't finished yet.");
+    assert_eq!(admin_reply(&f, &sent.event_id), "It hasn't started yet.");
     let receipt = f.get().admin_receipts.into_iter().find(|r| r.event_id.as_deref() == Some(&sent.event_id)).unwrap();
     assert_eq!(receipt.summary, "Not finished yet");
 }
@@ -5255,10 +5255,64 @@ async fn failed_admin_action_is_not_called_submitted() {
 
 #[test]
 fn unfinished_admin_reply_uses_the_task_status() {
-    let reply = |status: TaskStatus| admin::unfinished_reply(&serde_json::json!({"taskStatus":status,"resultLine":null}), "Completed app.thread.rename").unwrap();
-    assert_eq!(reply(TaskStatus::Done), "Completed app.thread.rename");
-    assert_eq!(reply(TaskStatus::Cancelled), "That didn't work.");
-    for status in [TaskStatus::Running, TaskStatus::Waiting, TaskStatus::Blocked] {
-        assert_eq!(reply(status), "I've started it, but it hasn't finished yet.");
+    let reply = |status: TaskStatus, kind: Option<DecisionKind>, ran: bool, line: Option<&str>| admin::unfinished_reply(&serde_json::json!({"taskStatus":status,"decisionKind":kind,"ran":ran,"resultLine":line}), "Completed app.thread.rename").unwrap();
+    use TaskStatus::*;
+    let approve = Some(DecisionKind::Approve);
+    for (status, kind, ran, text) in [
+        (NeedsYou, approve, false, "This needs your OK first. Nothing has happened yet."),
+        (NeedsYou, approve, true, "This needs your OK before it can go on."),
+        (NeedsYou, Some(DecisionKind::Uncertain), true, "This needs your OK before it can go on."),
+        (NeedsYou, Some(DecisionKind::HandOff), false, "This one is yours to do. Nothing has happened yet."),
+        (Queued, approve, false, "It hasn't started yet."),
+        (Waiting, approve, false, "It hasn't started yet."),
+        (Queued, approve, true, "It hasn't finished yet."),
+        (Waiting, approve, true, "It hasn't finished yet."),
+        (Running, approve, true, "I've started it, but it hasn't finished yet."),
+        (Blocked, approve, false, "It's blocked, so it hasn't finished."),
+        (Failed, approve, true, "That didn't work."),
+        (Cancelled, approve, false, "It was cancelled."),
+        (Done, approve, true, "Completed app.thread.rename"),
+    ] {
+        assert_eq!(reply(status, kind, ran, None), text, "{status:?} {kind:?} ran={ran}");
     }
+    for (status, start) in [(Blocked, "It's blocked, so it hasn't finished."), (Failed, "That didn't work."), (Cancelled, "It was cancelled.")] {
+        assert_eq!(reply(status, approve, false, Some("Why.")), format!("{start} Why."));
+    }
+}
+
+#[tokio::test]
+async fn handed_off_admin_action_says_it_is_yours_to_do() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Ask);
+    f.host.change_assistant(&f.id, |a| {
+        a.workspace_config_version = Some(4);
+        a.profile.as_mut().unwrap().access = apex_core::Access::Ask;
+        Ok(())
+    }).unwrap();
+    f.host.personal_rule_add(&f.id, "Hand changes to me", ToolClass::Write, ActionMode::HandOff).unwrap();
+    let fake = Fake::new(true);
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.rename","args":{"id":THREAD,"title":"Tidy name"}}}).to_string());
+    let sent = f.host.personal_send(&f.id, "rename-hand-off", "Tidy up the thread names").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.task().decision.unwrap().kind, DecisionKind::HandOff);
+    assert_eq!(admin_reply(&f, &sent.event_id), "This one is yours to do. Nothing has happened yet.");
+    assert!(f.host.store().chat_meta(THREAD).unwrap().is_none_or(|m| m.title != "Tidy name"));
+}
+
+#[tokio::test]
+async fn admin_task_that_fails_before_running_is_not_left_unfinished() {
+    let f = Fixture::new();
+    f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let fake = Fake::new(true);
+    fake.say(&serde_json::json!({"appCall":{"tool":"app.thread.rename","args":{"id":THREAD,"title":"Tidy name"}}}).to_string());
+    f.host.personal_send(&f.id, "rename-refused", "Rename it to Tidy name").unwrap();
+    assert!(f.host.personal_step(&fake.tools()).await.unwrap());
+    // Refused at the claim, so no run ever records an outcome.
+    f.host.change_assistant(&f.id, |a| { a.tasks[0].operation.as_mut().unwrap().host = "elsewhere".into(); Ok(()) }).unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.task().status, TaskStatus::Failed);
+    assert!(f.task().receipts.is_empty());
+    let receipt = f.get().admin_receipts.pop().unwrap();
+    assert_eq!((receipt.summary.as_str(), receipt.error.as_deref()), ("Action failed", Some("Action failed")));
 }

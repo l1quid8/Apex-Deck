@@ -44,16 +44,27 @@ fn step_output_value(value: &Value) -> Option<String> {
 }
 
 /// What to say about a task that had not completed when the reply was written.
+/// `ran` means an attempt was already made, so "nothing has happened" is untrue.
 pub(super) fn unfinished_reply(value: &Value, summary: &str) -> Result<String, String> {
     let status = serde_json::from_value(value["taskStatus"].clone()).map_err(|e| e.to_string())?;
+    let kind: Option<DecisionKind> =
+        serde_json::from_value(value["decisionKind"].clone()).map_err(|e| e.to_string())?;
+    let ran = value["ran"] == true;
+    let with_line = |start: &str| match value["resultLine"].as_str() {
+        Some(line) => format!("{start} {line}"),
+        None => start.to_owned(),
+    };
     Ok(match status {
+        TaskStatus::NeedsYou if kind == Some(DecisionKind::HandOff) => "This one is yours to do. Nothing has happened yet.".into(),
+        TaskStatus::NeedsYou if ran => "This needs your OK before it can go on.".into(),
         TaskStatus::NeedsYou => "This needs your OK first. Nothing has happened yet.".into(),
-        TaskStatus::Failed | TaskStatus::Cancelled => match value["resultLine"].as_str() {
-            Some(line) => format!("That didn't work. {line}"),
-            None => "That didn't work.".into(),
-        },
+        TaskStatus::Queued | TaskStatus::Waiting if ran => "It hasn't finished yet.".into(),
+        TaskStatus::Queued | TaskStatus::Waiting => "It hasn't started yet.".into(),
+        TaskStatus::Running => "I've started it, but it hasn't finished yet.".into(),
+        TaskStatus::Blocked => with_line("It's blocked, so it hasn't finished."),
+        TaskStatus::Failed => with_line("That didn't work."),
+        TaskStatus::Cancelled => with_line("It was cancelled."),
         TaskStatus::Done => summary.into(),
-        _ => "I've started it, but it hasn't finished yet.".into(),
     })
 }
 
@@ -464,12 +475,12 @@ impl Host {
             .map(|saved| saved.summary.clone())
             .unwrap_or_else(|| receipt.summary.clone());
         // Read now, not when it was proposed: it may have finished or failed since.
-        let status = current
+        let task = current
             .tasks
             .iter()
             .find(|t| t.id == task_id)
-            .ok_or("Task was removed")?
-            .status;
+            .ok_or("Task was removed")?;
+        let status = task.status;
         let failed = matches!(status, TaskStatus::Failed | TaskStatus::Cancelled);
         // The line the task already shows the person. The "Running ..." notice
         // belongs to this conversation event; how the task ended does not.
@@ -482,7 +493,7 @@ impl Host {
                     && m.event_id.as_deref() != Some(event_id)
                     && matches!(m.kind.as_str(), "result" | "update")
             })
-            .filter(|_| failed)
+            .filter(|_| failed || status == TaskStatus::Blocked)
             .map(|m| m.text.clone());
         if let Some(updated) = saved_receipt
             .filter(|saved| saved.summary != receipt.summary || saved.ok != receipt.ok)
@@ -497,7 +508,7 @@ impl Host {
             });
         }
         Ok((
-            json!({"state":"submitted","taskId":task_id,"taskStatus":status,"resultLine":result_line}),
+            json!({"state":"submitted","taskId":task_id,"taskStatus":status,"decisionKind":task.decision.as_ref().map(|d| d.kind),"ran":!task.receipts.is_empty(),"resultLine":result_line}),
             summary,
             if failed {
                 StepStatus::Failed
