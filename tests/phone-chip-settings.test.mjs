@@ -27,25 +27,29 @@ test('phone Settings previews chip styles and restores the selected style after 
         await wait('!!document.querySelector(".ph-preference")');
         await run('[...document.querySelectorAll(".ph-preference")].find(b=>b.textContent.includes("Appearance")).click()');
         await wait('!!document.querySelector(".ph-appearance")');
-        assert.equal(await run('!!document.querySelector("[role=radiogroup]")'),true,'Appearance contains chip controls');
-        assert.equal(await run('document.querySelectorAll("[role=radio]").length'),${CHIP_STYLES.length});
+        assert.equal(await run('!!document.querySelector(".ph-chip-preview [role=radiogroup]")'),true,'Appearance contains chip controls');
+        assert.equal(await run('document.querySelectorAll(".ph-chip-preview [role=radio]").length'),${CHIP_STYLES.length});
         for(const {id,label:name} of ${JSON.stringify(CHIP_STYLES)}) {
-          await run('([...document.querySelectorAll("[role=radio]")].find(b=>b.textContent.includes('+JSON.stringify(name)+'))).click()');
+          await run('([...document.querySelectorAll(".ph-chip-preview [role=radio]")].find(b=>b.textContent.includes('+JSON.stringify(name)+'))).click()');
           await new Promise(r=>setTimeout(r,50));
-          assert.equal(await run('document.querySelector("[role=radio][aria-checked=true]").textContent.replace("✓", "").trim()'),name);
+          assert.equal(await run('document.querySelector(".ph-chip-preview [role=radio][aria-checked=true]").textContent.replace("✓", "").trim()'),name);
           assert.equal(await run('document.querySelector(".ph-chip-preview [data-chip-style]").dataset.chipStyle'),id);
           assert.equal(await run('document.querySelector(".ph-app").dataset.chipStyle'),id,'selection updates the phone, not just the preview');
           assert.equal(await run('document.documentElement.scrollWidth <= innerWidth'),true,'no page overflow');
         }
-        await run('[...document.querySelectorAll("[role=radio]")].find(b=>b.textContent.includes("Ticket")).click()');
+        await run('[...document.querySelectorAll(".ph-chip-preview [role=radio]")].find(b=>b.textContent.includes("Ticket")).click()');
+        const names='[aria-label="Name on replies"] [role=radio]';
+        assert.equal(await run("document.querySelector('"+names+"[aria-checked=true]').textContent"),'Agent name','replies start with agent names');
+        await run("[...document.querySelectorAll('"+names+"')].find(b=>b.textContent==='Both').click()");
         await new Promise(r=>setTimeout(r,50));
         await win.webContents.reload();
         await wait('document.querySelector(".ph-app")?.dataset.chipStyle === "ticket"');
         await run('document.querySelector("button[aria-label=Settings]").click()');
         await wait('!!document.querySelector(".ph-preference")');
         await run('[...document.querySelectorAll(".ph-preference")].find(b=>b.textContent.includes("Appearance")).click()');
-        await wait('!!document.querySelector("[role=radio][aria-checked=true]")');
-        assert.equal(await run('document.querySelector("[role=radio][aria-checked=true]").textContent.replace("✓", "").trim()'),'Ticket');
+        await wait('!!document.querySelector(".ph-chip-preview [role=radio][aria-checked=true]")');
+        assert.equal(await run('document.querySelector(".ph-chip-preview [role=radio][aria-checked=true]").textContent.replace("✓", "").trim()'),'Ticket');
+        assert.equal(await run("document.querySelector('"+names+"[aria-checked=true]').textContent"),'Both','the name choice survives a reload');
         win.destroy();app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);

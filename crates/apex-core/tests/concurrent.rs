@@ -1776,6 +1776,32 @@ fn queued_reader_upgraded_to_full_waits_for_other_rooms_checkout_lease() {
 }
 
 #[test]
+fn a_reply_keeps_the_model_it_ran_on_when_settings_change_mid_turn() {
+    block_on(async {
+        let on = |model: &str| {
+            let mut config = ScriptedParticipant::new("writer", &[]).config().clone();
+            config.backend = apex_core::Backend::Agent { tool: apex_core::AgentTool::ClaudeCode, model: Some(model.into()) };
+            config
+        };
+        let (release, rx) = oneshot::channel();
+        let runtime = ConcurrentRoom::new(Room::new(vec![Arc::new(Held { config: on("opus"), release: Mutex::new(Some(rx)), started: None, cleanup_error: false })], RoomOptions::default()));
+        let first = runtime.begin_post("@writer go", None, &|_| {}).await.unwrap();
+        let run = runtime.run(first, &|_| {});
+        futures::pin_mut!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        assert!(runtime.room().lock().await.replace_turn_settings(Arc::new(Held { config: on("sonnet"), release: Mutex::new(None), started: None, cleanup_error: false })));
+        release.send(()).unwrap();
+        run.await;
+        let second = runtime.begin_post("@writer again", None, &|_| {}).await.unwrap();
+        runtime.run(second, &|_| {}).await;
+        let shared = runtime.room();
+        let room = shared.lock().await;
+        let models: Vec<_> = room.transcript().iter().map(|m| m.model.as_deref()).collect();
+        assert_eq!(models, [None, Some("opus"), None, Some("sonnet")], "yours name no model; each reply names its own");
+    });
+}
+
+#[test]
 fn read_only_line_never_doubles_the_full_stop() {
     assert_eq!(
         apex_core::read_only_line("Beta", "Alpha", "The folder is not a Git repository."),

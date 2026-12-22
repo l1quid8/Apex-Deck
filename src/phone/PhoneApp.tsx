@@ -38,7 +38,7 @@ import { MachinePage } from "./MachinePage";
 import { PhoneCodeReview, ReviewAttentionWatch } from "./PhoneCodeReview";
 import { PhoneAppPermissionsScreen, PhoneComputerUseScreen, usePhoneComputerStatus } from "./ComputerUseSettings";
 import { defaultAppearanceSettings, type AppearanceSettings as AppearanceState } from "../themes";
-import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneThinkingIndicator, savePhoneThinkingIndicator } from "./appearance";
+import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneReplyNames, savePhoneReplyNames, loadPhoneThinkingIndicator, savePhoneThinkingIndicator } from "./appearance";
 import type { ThinkingIndicator } from "../thinkingMotion";
 import { ChipStylePicker } from "../ChipStylePicker";
 import { ThinkingIndicatorControls } from "../ThinkingIndicatorControls";
@@ -104,7 +104,7 @@ import { applyProgressEvent, restoreProgress, type TurnProgress } from "../turnP
 import { applyCutEvent, applyTurnEvent, busyAfter, cutLine, cutOff, endedLine, resumeCut, turnWords, workingFrom, type PhoneCuts, type PhoneWorking } from "../phoneWorking";
 import {
   addMachine, editMachine, approvalWhere, botMeters, crewOpen, downLine, draftVisible, forkLine, loadMachines, machinesKey, mentionPicks, newThreadGate,
-  apiModelChoices, apiProviderName, modelChoices, pickMention, pillMeter, pressNewThread, reasoningLevels, refusalLine, removeMachine, saveMachines, settingsLine, tagFromBar, threadCount,
+  apiModelChoices, apiProviderName, botGroups, modelChoices, pickMention, pillMeter, pressNewThread, reasoningLevels, refusalLine, removeMachine, saveMachines, settingsLine, tagFromBar, threadCount,
   pillDrag, pillPullReveal, threadSend, threadTitleFromMessage, tokenWords, toolLine, toolRows, toolSearch, withPhoneChange, phoneSpeed,
   connectionKey, isPaired, withHints, readHostIds, withMacHostIds, savedStatusEmojis,
   type DirectMachine, type Machine, type PairedMachine, type MeterRow, type TurnChange, type LinkStatus, type LinkView, type MachineKind,
@@ -185,7 +185,8 @@ import { newBelow } from "./worktrees";
 import { copyText } from "../copyText";
 import { historyHasAttachments, placeThread, MoveRefused } from "../threadMove";
 import { mergePlan, percent } from "../battery";
-import { planKey, planOf } from "../plans";
+import { planKey, planOf, planRefreshEvery } from "../plans";
+import { DEFAULT_REPLY_NAMES, modelSetting, modelWords, replyHeading, REPLY_NAME_CHOICES, type ReplyNames } from "../replyNames";
 import type { Access, AgentTool, ApiModel, AppSession, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace } from "../types";
 import { createFolderUnsupported } from "../typedPath";
 import { addFolders } from "../workspaces";
@@ -496,6 +497,16 @@ export function PhoneApp() {
     setChipStyle(next);
     try { setChipSaveError(!savePhoneChipStyle(localStorage, next)); }
     catch { setChipSaveError(true); }
+  };
+  // What the heading over a reply names, saved on this phone like the chip style.
+  const [replyNames, setReplyNames] = useState<ReplyNames>(() => {
+    try { return loadPhoneReplyNames(localStorage); } catch { return DEFAULT_REPLY_NAMES; }
+  });
+  const [replyNamesSaveError, setReplyNamesSaveError] = useState(false);
+  const changeReplyNames = (next: ReplyNames) => {
+    setReplyNames(next);
+    try { setReplyNamesSaveError(!savePhoneReplyNames(localStorage, next)); }
+    catch { setReplyNamesSaveError(true); }
   };
   // The busy shape beside a working bot, saved on this phone like the chip style.
   const [thinkingIndicator, setThinkingIndicator] = useState<ThinkingIndicator>(() => {
@@ -2265,7 +2276,7 @@ export function PhoneApp() {
       }
       setCuts((all) => all[key] ? { ...all, [key]: resumeCut(all[key], state.active, state.snapshot.transcript, state.streams, state.progress) } : all);
       const configs = (rosterHeard ?? state.snapshot.participants).map(config => settingsHeard.get(config.id) ?? config);
-      setRoom({
+      setRoom((current) => ({
         id: openPane.id,
         hostId: openHostId,
         cardSession: state.live ? cardSession : undefined,
@@ -2282,13 +2293,13 @@ export function PhoneApp() {
         progress: restoreProgress(state.progress, state.active),
         configs,
         fill: {},
-        plans: {},
-        credits: {},
+        // A reload doesn't carry the plans, so the last ones stay until the machine reports again.
+        ...(current?.id === openPane.id && current.hostId === openHostId ? { plans: current.plans, credits: current.credits } : { plans: {}, credits: {} }),
         used: state.snapshot.usage ?? {},
         pins: state.snapshot.pins ?? [],
         compaction: state.snapshot.compaction ? { by: null, ...state.snapshot.compaction } : null,
         cwd: state.cwd ?? null,
-      });
+      }));
       // Connection log: how long the phone takes to draw the thread once it has it.
       const handed = Date.now();
       requestAnimationFrame(() => requestAnimationFrame(() => phoneTrace().add(`${traceName}: drawn ${Date.now() - handed} ms after loading`)));
@@ -2416,6 +2427,20 @@ export function PhoneApp() {
     // Reloading follows the open thread and that machine's connection, not every keystroke.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openPane?.id, openWorkspace?.id, openLink?.status, openHostId, openPath, cardSession, questionLink]);
+
+  // The thread itself doesn't carry its agents' plans, so ask for them: once it has loaded, on coming
+  // back to the app, and every so often while it is on screen. The answers arrive as plan_usage events.
+  const plansFor = room && !room.stale && openPane?.id === room.id && room.hostId === openHostId ? room.id : null;
+  const plansBusy = Object.keys(room?.working ?? {}).length > 0;
+  useEffect(() => {
+    if (!plansFor || openLink?.status !== "online") return;
+    const refresh = () => { if (!document.hidden) void phoneHost(openHostId)?.backend.roomRefreshPlans(plansFor).catch(() => {}); };
+    refresh();
+    const timer = setInterval(refresh, planRefreshEvery(plansBusy));
+    document.addEventListener("visibilitychange", refresh);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [plansFor, plansBusy, openHostId, openLink?.status]);
 
   // Who the message as typed goes to: its @names, or the bots named last when it has none.
   // Asked again as the draft changes and after each message, since a send can change it.
@@ -3783,6 +3808,13 @@ export function PhoneApp() {
             toIds={openRoom && answerers?.paneId === openRoom.id ? answerers.ids : null}
             crewShut={viewingPending ? false : crewShut}
             chipStyle={chipStyle}
+            replyNames={replyNames}
+            modelName={(id, model) => {
+              const config = openRoom?.configs.find((item) => item.id === id);
+              const backend = config?.backend;
+              const groups = !config || !openLink ? [] : botGroups(config, backend?.kind === "agent" ? offered[`${openLink.id}:${backend.tool}`] ?? [] : [], backend?.kind === "open_ai_compatible" ? apiOffered[apiAccountKey(openLink.id, backend)]?.models ?? [] : []);
+              return modelWords(model === undefined ? modelSetting(config) : model, groups);
+            }}
             workingPhrases={openPane ? findRoom(catalog, openHostId, openPane.id)?.workingPhrases : undefined}
             thinkingIndicator={thinkingIndicator}
             onCrew={foldCrew}
@@ -4151,6 +4183,14 @@ export function PhoneApp() {
               <p>Choose how agents look in the thread bar. Saved on this phone.</p>
               {chipSaveError && <p className="ph-banner" role="alert">This chip style is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
               <ChipStylePicker value={chipStyle} onChange={changeChipStyle} />
+            </section>
+            <section className="appearance-section" aria-labelledby="phone-reply-names-heading">
+              <h3 id="phone-reply-names-heading">Name on replies</h3>
+              <p>What shows above each reply in a conversation. Older replies show only the agent's name.</p>
+              {replyNamesSaveError && <p className="ph-banner" role="alert">This choice is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
+              <div className="ph-segment" role="radiogroup" aria-label="Name on replies">
+                {REPLY_NAME_CHOICES.map((choice) => <button key={choice.value} type="button" role="radio" aria-checked={replyNames === choice.value} onClick={() => changeReplyNames(choice.value)}>{choice.label}</button>)}
+              </div>
             </section>
             <div className="appearance-settings">
               {thinkingSaveError && <p className="ph-banner" role="alert">This indicator is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
@@ -5221,6 +5261,8 @@ function ThreadView(props: {
   toIds: string[] | null;
   workingPhrases?: readonly string[];
   /** The bot bar is folded into the title bar; the phone remembers this for every thread. */
+  /** What the heading over a reply names, and a model in words: the one a reply recorded, or with none given the agent's current one. */
+  replyNames?: ReplyNames; modelName?(id: string, model?: string | null): string | null;
   crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator | null; onCrew(shut: boolean): void;
   botOpen: string | null; onBot(id: string, pull: BotPull | null): void;
   /** Open the Bots sheet: add a bot to this thread, or take one out. */
@@ -5623,9 +5665,10 @@ function ThreadView(props: {
   // One round button: the mic while the box is empty, Send once it has something; while live the call pill stays beside Send.
   const round = composerButton({ hasContent: props.draft.text.trim() !== "" || props.draft.files.length > 0, canCall: !!props.call, live: props.callSlot.live, look: "pill" });
   const asking = (id: string) => props.approvals.some((card) => card.id === id);
-  const by = (id: string, live = false) => {
+  const by = (id: string, live = false, model?: string | null) => {
     const who = person(id);
-    return <div className="ph-by" style={{ "--agent-color": who.look.color } as CSSProperties}><Avatar seed={who.look.seed} color={who.look.color} size="sm" working={live && !asking(id)} /><span>{who.display_name}</span></div>;
+    const { title, subtitle } = replyHeading(props.replyNames ?? DEFAULT_REPLY_NAMES, who.display_name, props.modelName?.(id, model) ?? null);
+    return <div className="ph-by" style={{ "--agent-color": who.look.color } as CSSProperties}><Avatar seed={who.look.seed} color={who.look.color} size="sm" working={live && !asking(id)} /><span>{title}{subtitle && <small>{subtitle}</small>}</span></div>;
   };
   // The line /compact leaves, as on the desktop: tap it to read what the models now see instead.
   const compactedLine = (cut: NonNullable<Room["compaction"]>) => (
@@ -5790,7 +5833,7 @@ function ThreadView(props: {
         ) : (
           <section key={message.seq} className="ph-said" data-seq={message.seq}>
             <div className="ph-msg">
-              {by(message.speaker.id)}
+              {by(message.speaker.id, false, message.model ?? null)}
               {message.lateReplyFrom && <p className="late-reply-label">Late reply from {message.lateReplyFrom}</p>}
               {(() => {
                 const renderText = (text: string, final = false) => <div className="ph-md"><Markdown text={text} onOpen={openMarkdownLink} fence={(code) => (code.language === CARD_LANGUAGE

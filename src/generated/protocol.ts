@@ -637,6 +637,12 @@ export type Message = {
   droppedSkills?: Array<string>;
   /** Display label for a reply merged after the chat moved to another host. */
   lateReplyFrom?: string | null;
+  /**
+   * The model a bot's reply ran on, as its settings named it. Empty when the
+   * tool used its own default; absent on replies saved before this was
+   * recorded and from bots that have no model to name.
+   */
+  model?: string | null;
   origin?: MessageOrigin | null;
   /** Stable source position, independent of the editable transcript index. */
   originSeq?: number | null;

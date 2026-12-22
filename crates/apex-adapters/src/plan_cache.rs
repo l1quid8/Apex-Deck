@@ -63,6 +63,11 @@ impl Slot {
         (fresh || quiet).then(|| self.last.clone())
     }
 
+    /// How long until a failed read may be tried again.
+    fn retry_in(&self, now: Instant) -> Option<Duration> {
+        self.quiet_until.and_then(|until| until.checked_duration_since(now)).filter(|wait| !wait.is_zero())
+    }
+
     /// Take in what a read gave. A failure keeps the last answer and says
     /// how long to stay quiet.
     fn record(&mut self, now: Instant, result: Result<PlanUsage, Failure>) -> Result<Option<PlanUsage>, Failure> {
@@ -199,6 +204,12 @@ where
     }
 }
 
+/// How long until `tool`'s last failed read may be tried again, or `None`
+/// when its answer is not held back by a failure.
+pub(crate) fn retry_in(tool: AgentTool, model: Option<&str>) -> Option<Duration> {
+    provider(tool)?.slots().get(&slot_key(model))?.retry_in(Instant::now())
+}
+
 /// The last plan `tool` reported, without reading. Muse only says where
 /// the plan stands while a turn runs, so this is all there is to give.
 pub(crate) fn last(tool: AgentTool) -> Option<PlanUsage> {
@@ -278,6 +289,19 @@ mod tests {
         assert!(slot.record(later, Err(Failure::new("429", Failure::LIMITED))).is_err());
         assert_eq!(slot.answer(later + Failure::LIMITED - Duration::from_secs(1)), Some(Some(plan(5, false))));
         assert_eq!(slot.answer(later + Failure::LIMITED), None);
+    }
+
+    #[test]
+    fn a_failed_read_says_when_it_may_be_tried_again() {
+        let now = Instant::now();
+        let mut slot = Slot::default();
+        slot.record(now, Ok(plan(5, false))).unwrap();
+        assert_eq!(slot.retry_in(now), None);
+        assert!(slot.record(now, Err(Failure::new("429", Duration::from_secs(60)))).is_err());
+        assert_eq!(slot.retry_in(now + Duration::from_secs(20)), Some(Duration::from_secs(40)));
+        assert_eq!(slot.retry_in(now + Duration::from_secs(60)), None);
+        slot.record(now + Duration::from_secs(60), Ok(plan(9, false))).unwrap();
+        assert_eq!(slot.retry_in(now + Duration::from_secs(60)), None);
     }
 
     #[test]

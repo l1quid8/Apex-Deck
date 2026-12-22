@@ -45,6 +45,8 @@
   -webkit-backdrop-filter: blur(var(--deck-blur)) saturate(1.2);
   backdrop-filter: blur(var(--deck-blur)) saturate(1.2);
 }
+/* An agent's pulled-down menu keeps its own color all the way round. */
+:root[data-deck-theme="glass"] .ph-app .ph-sheet.ph-agent-pull-sheet { border-color: var(--agent-color, var(--deck-edge)); }
 :root:is([data-deck-theme="glass"], [data-deck-theme="flat"], [data-deck-theme="clay"]) .ph-app .ph-msg { margin-bottom: calc(18px * var(--deck-density, 1)); }
 /* A finished message has its actions under it, so the space goes under those. */
 :root:is([data-deck-theme="glass"], [data-deck-theme="flat"], [data-deck-theme="clay"]) .ph-app .ph-said > .ph-msg { margin-bottom: 2px; }

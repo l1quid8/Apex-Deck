@@ -495,6 +495,13 @@ pub async fn plan_usage_after_turn(tool: AgentTool, model: Option<&str>, context
     plan_usage_within(tool, model, context, Some(plan_cache::AFTER_TURN)).await
 }
 
+/// How long until a plan read that failed may be tried again. `None` when the
+/// last read worked. Nothing retries by itself: a caller that wants the real
+/// figure has to ask again after this.
+pub fn plan_usage_retry_in(tool: AgentTool, model: Option<&str>) -> Option<std::time::Duration> {
+    plan_cache::retry_in(tool, plan_cache_model(tool, model))
+}
+
 async fn plan_usage_within(tool: AgentTool, model: Option<&str>, context: &BuildContext, fresh: Option<std::time::Duration>) -> Option<PlanUsage> {
     let name = match tool {
         AgentTool::ClaudeCode => "Claude",
