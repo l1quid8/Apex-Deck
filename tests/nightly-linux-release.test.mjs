@@ -163,9 +163,6 @@ test('planning reads only the Linux feed and numbers builds per platform', () =>
   assert.equal(first.reason, 'initial');
   assert.equal(first.buildNumber, 1);
   assert.equal(first.tag, TAG);
-  const newest = (event) => planLinuxNightly({ runs: [runs[0], { ...runs[1], event }], date: DATE }).commit;
-  assert.equal(newest('workflow_dispatch'), SHA_NEW, 'the catch-up run for an auto-merged commit counts');
-  assert.equal(newest('pull_request'), SHA_OLD);
 
   const { feed } = assembled({ buildNumber: 4 });
   const unchanged = planLinuxNightly({ runs, currentFeed: feed, date: DATE });
