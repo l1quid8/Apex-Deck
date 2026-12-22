@@ -17,8 +17,8 @@ export function copyOriginalId(id: string): string | null {
 
 /** This machine's copy setting (settings.json `agentCopies`), as the host reads it. */
 export interface CopyPolicy { enabled: boolean; maxPerAgent: number }
-export const MAX_COPIES_PER_AGENT = 4;
-export const DEFAULT_COPY_POLICY: CopyPolicy = { enabled: true, maxPerAgent: MAX_COPIES_PER_AGENT };
+export const MAX_COPIES_PER_AGENT = 20;
+export const DEFAULT_COPY_POLICY: CopyPolicy = { enabled: true, maxPerAgent: 4 };
 
 /** Read the setting from raw settings; missing or out-of-range parts fall back (agent_instances::CopyPolicy). */
 export function copyPolicy(raw: unknown): CopyPolicy {
