@@ -497,3 +497,48 @@ fn note_saved_during_the_isolated_capture_survives() {
 fn note_saved_during_the_in_place_capture_survives() {
     note_saved_during_capture(TaskMode::InPlace);
 }
+
+/// Saves a note at one step of the dispatch, after its setup was saved.
+fn note_saved_at(step: &'static str) {
+    for mode in [TaskMode::Isolated, TaskMode::InPlace] {
+        let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+        let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+        let mut queued = task(&f, &receipt);
+        if mode == TaskMode::InPlace {
+            let mut data = queued.result_data.clone().unwrap();
+            data["mode"] = json!(mode);
+            queued = f.host.assistant_tasks.set_result_data(&queued.id, queued.revision, &queued.owner, Some(data)).unwrap();
+        }
+        let (host, id) = (f.host.clone(), queued.id.clone());
+        crate::assistant_service::DISPATCH_STEPS.lock().unwrap().insert((f.host.data_dir().to_path_buf(), step), Box::new(move || {
+            let current = host.assistant_tasks.get(&id).unwrap().unwrap();
+            let mut data = current.result_data.clone().unwrap();
+            data["queuedNotes"] = json!(["Keep the old login page."]);
+            host.assistant_tasks.set_result_data(&id, current.revision, &current.owner, Some(data)).unwrap();
+        }));
+        f.host.dispatch_queued(&queued).unwrap();
+        let finished = wait_for(&f, &queued.id);
+        assert_eq!(finished.status, TaskStatus::ReadyForReview, "{mode:?}: {:?}", finished.result);
+        assert_eq!(finished.result_data.as_ref().unwrap()["queuedNotes"], json!(["Keep the old login page."]));
+    }
+}
+
+#[test]
+fn note_saved_just_before_the_execution_is_bound_survives() {
+    note_saved_at("bind");
+}
+
+#[test]
+fn note_saved_just_before_the_attempt_begins_survives() {
+    note_saved_at("begin");
+}
+
+#[test]
+fn queued_job_without_a_destination_says_why_it_cannot_start() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let mut queued = task(&f, &receipt);
+    queued.destination = None;
+    assert_eq!(f.host.dispatch_queued(&queued), Err("This job has no destination chat to start in.".into()));
+    assert!(f.host.assistant_runs.lock().unwrap().is_empty());
+}

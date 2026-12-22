@@ -198,6 +198,8 @@ fn add_worktree(project_data: &Path, root: &Path, path: &Path, commit: &str) -> 
     command
         .writable(path)
         .current_dir(root)
+        // Git translates the word it locks a half-added worktree with.
+        .env("LC_ALL", "C")
         .args(["worktree", "add", "--detach", &git_path(path)?, commit])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -543,11 +545,16 @@ fn worktree_path(worker_parent: &Path) -> Result<PathBuf, String> {
         .join("worktree"))
 }
 
-/// Whether the folder is its own checkout with this commit at HEAD.
+/// Whether the folder is its own, fully added checkout with this commit at HEAD.
 fn worktree_is_at(data_dir: &Path, path: &Path, commit: &str) -> Result<bool, String> {
     let existing = checkout_root(data_dir, path)?;
     let head = git(data_dir, &existing, &["rev-parse", "HEAD"])?;
-    Ok(std::fs::canonicalize(path).ok().as_ref() == Some(&existing) && head.trim() == commit)
+    // A `git worktree add` killed partway leaves HEAD right and files missing,
+    // which a later save would record as deletions. Its lock is still there.
+    let admin = git(data_dir, &existing, &["rev-parse", "--absolute-git-dir"])?;
+    let half_added = std::fs::read_to_string(Path::new(admin.trim()).join("locked"))
+        .is_ok_and(|reason| reason.trim() == "initializing");
+    Ok(!half_added && std::fs::canonicalize(path).ok().as_ref() == Some(&existing) && head.trim() == commit)
 }
 
 /// Whether this task already has its worktree at this baseline, so a later
@@ -1147,6 +1154,22 @@ mod tests {
         )
         .unwrap();
         root
+    }
+    #[test]
+    fn a_half_added_worktree_is_not_reused() {
+        let data = crate::project_process::TestDataDir::new();
+        let root = std::fs::canonicalize(fixture()).unwrap();
+        let snapshot = capture(data.path(), &root, "half", "baseline").unwrap();
+        let path = prepare_worktree(&snapshot, "half", data.path()).unwrap();
+        // What `git worktree add` leaves when it is killed during the checkout.
+        let admin = git(data.path(), &path, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        std::fs::write(Path::new(admin.trim()).join("locked"), "initializing").unwrap();
+        std::fs::remove_file(path.join("tracked.txt")).unwrap();
+        assert!(!has_task_worktree(&snapshot, "half", data.path()));
+        let error = prepare_worktree(&snapshot, "half", data.path()).unwrap_err();
+        assert!(error.contains("already belongs to another checkout"), "{error}");
+        assert!(path.join(".git").is_file(), "the folder is kept");
+        std::fs::remove_dir_all(root).unwrap();
     }
     /// The filter gives up by itself so a failing test can't run forever.
     #[cfg(unix)]

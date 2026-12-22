@@ -30,6 +30,16 @@ use tokio::{
     sync::{watch, Notify},
 };
 
+/// Lets a test act between two steps of a dispatch, once, for one data folder.
+#[cfg(test)]
+pub(crate) static DISPATCH_STEPS: Mutex<std::collections::BTreeMap<(PathBuf, &'static str), Box<dyn FnOnce() + Send>>> = Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn dispatch_step(data: &Path, step: &'static str) {
+    let run = DISPATCH_STEPS.lock().unwrap().remove(&(data.to_path_buf(), step));
+    if let Some(run) = run { run() }
+}
+
 #[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadLabel {
@@ -915,6 +925,11 @@ impl Host {
             };
             (None, Some((profiles, options)))
         };
+        // Opening the rooms takes time; keep what was saved meanwhile.
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "bind");
+        task = self.fresh_queued_task(&task.id)?;
+        let mut baseline_data = task.result_data.clone().unwrap_or(baseline_data);
         // The source thread gets one short line, only on the task's first start.
         let post_source_line = !parent_id.is_empty()
             && !already_bound
@@ -950,7 +965,10 @@ impl Host {
             self.name_new_task_thread(&task, &child_id)?;
         }
         let design_files = self.design_worker_files(&task, &child_id)?;
-        self.ensure_delegated_start(&task)?;
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "begin");
+        // The last may-it-still-start check, on the copy the attempt claims.
+        let task = self.fresh_queued_task(&task.id)?;
         let (task, run_id) = self
             .begin_delegated_attempt(&task, owner)
             .map_err(|e| e.to_string())?;
@@ -1145,6 +1163,11 @@ impl Host {
             };
             (selected_profiles, options)
         };
+        // Opening the rooms takes time; keep what was saved meanwhile.
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "bind");
+        task = self.fresh_queued_task(&task.id)?;
+        let mut result_data = task.result_data.clone().unwrap_or(result_data);
         // The source thread gets one short line, only on the task's first start.
         let post_source_line = !parent_id.is_empty()
             && task.execution_thread_id.is_none()
@@ -1169,7 +1192,10 @@ impl Host {
             self.name_new_task_thread(&task, &child_id)?;
         }
         let design_files = self.design_worker_files(&task, &child_id)?;
-        self.ensure_delegated_start(&task)?;
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "begin");
+        // The last may-it-still-start check, on the copy the attempt claims.
+        let task = self.fresh_queued_task(&task.id)?;
         let (task, run_id) = self
             .begin_delegated_attempt(&task, owner)
             .map_err(|e| e.to_string())?;
@@ -1214,11 +1240,12 @@ impl Host {
         Ok(())
     }
 
-    /// Start one queued job. Fails with the reason when the job is not allowed
-    /// to start yet, and leaves it as it was.
+    /// Start one queued job. Fails with the reason when the job cannot start
+    /// yet, and leaves it as it was. An update's brief maintenance pause is not
+    /// a reason: admission is refused quietly and a later pass starts the job.
     pub(crate) fn dispatch_queued(self: &Arc<Self>, task: &AssistantTask) -> Result<(), String> {
         self.ensure_delegated_start(task)?;
-        let Some(destination) = task.destination.clone() else { return Ok(()) };
+        let Some(destination) = task.destination.clone() else { return Err("This job has no destination chat to start in.".into()) };
         let owner = task.owner.clone();
         let data = task.result_data.clone().unwrap_or_else(|| json!({}));
         let profiles: Vec<ParticipantConfig> =
