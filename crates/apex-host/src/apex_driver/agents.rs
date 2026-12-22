@@ -3,7 +3,9 @@
 //! Pure, fail-closed mapping from Deck's saved `ParticipantConfig`s and
 //! `driver-qualifications.json` records into non-secret wire payloads for
 //! `driver.sock`. Never serializes API keys or environment variable names.
-use apex_adapters::live_decision::{subscription_origin, DecisionConfig, Route, ADAPTER_VERSION, SCHEMA_VERSION};
+use apex_adapters::live_decision::{subscription_origin, DecisionConfig, Route};
+#[cfg(test)]
+use apex_adapters::live_decision::{adapter_version_for, ADAPTER_VERSION, SCHEMA_VERSION};
 use apex_adapters::live_qualify::{clean_base_url, origin_of, QualRecord};
 use apex_core::computer_live::profile_id;
 use apex_core::{Access, AgentTool, Backend, ParticipantConfig};
@@ -139,8 +141,7 @@ fn qual_level(quals: &[QualRecord], pid: &str) -> String {
     quals
         .iter()
         .find(|r| {
-            r.adapter_version == ADAPTER_VERSION
-                && r.schema_version == SCHEMA_VERSION
+            r.current_version()
                 && origin_of(&r.base_url).as_deref() == Some(r.origin.as_str())
                 && matches!(r.level.as_str(), "preview" | "supervised")
                 && !(r.route == "subscription" && r.model.trim().eq_ignore_ascii_case("default"))
@@ -639,7 +640,7 @@ mod tests {
             origin: "subscription://claude_code".into(),
             route: "subscription".into(),
             model: "default".into(),
-            adapter_version: ADAPTER_VERSION,
+            adapter_version: adapter_version_for("subscription"),
             schema_version: SCHEMA_VERSION,
             level: "supervised".into(),
             base_url: "subscription://claude_code".into(),
@@ -665,7 +666,7 @@ mod tests {
             origin: "subscription://codex".into(),
             route: "subscription".into(),
             model: "model-a".into(),
-            adapter_version: ADAPTER_VERSION,
+            adapter_version: adapter_version_for("subscription"),
             schema_version: SCHEMA_VERSION,
             level: "supervised".into(),
             base_url: "subscription://codex".into(),
@@ -711,7 +712,7 @@ mod tests {
             origin: "subscription://codex".into(),
             route: "subscription".into(),
             model: prefix,
-            adapter_version: ADAPTER_VERSION,
+            adapter_version: adapter_version_for("subscription"),
             schema_version: SCHEMA_VERSION,
             level: "supervised".into(),
             base_url: "subscription://codex".into(),
