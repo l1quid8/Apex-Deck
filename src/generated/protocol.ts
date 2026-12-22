@@ -509,6 +509,16 @@ export type FinanceTransaction = {
   transactionId: string;
 };
 
+/**
+ * A participant that was removed from a room, remembered so remaining agents
+ * know they left and do not keep `@mention`ing them.
+ */
+export type FormerParticipant = {
+  display_name: string;
+  id: ParticipantId;
+  mention: string;
+};
+
 export type GatewayConfig = {
   bind: string;
   enabled: boolean;
@@ -916,6 +926,8 @@ export type RoomSnapshot = {
   compaction?: Compaction | null;
   curations?: Array<Curation>;
   cursors?: Record<string, number>;
+  /** Participants removed from this room, kept so remaining agents do not `@mention` them. */
+  formerParticipants?: Array<FormerParticipant>;
   /** Import identity and its original omissions are atomic with the history. */
   importMoveId?: string | null;
   /**
