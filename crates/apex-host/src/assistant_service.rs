@@ -5318,7 +5318,9 @@ mod tests {
     fn a_save_past_its_limit_fails_the_job_keeps_the_work_and_tells_the_human() {
         let f = fixture();
         let (task, assistant) = controlled_delegation(&f, "limit-save", TaskMode::InPlace);
-        f.host.assistant_runs.lock().unwrap().get(&task.id).unwrap().save_limit_ms.store(2_000, Ordering::SeqCst);
+        // Long enough for a loaded Mac to start the filter before Deck ends Git,
+        // and well inside the 50 s the filter holds.
+        f.host.assistant_runs.lock().unwrap().get(&task.id).unwrap().save_limit_ms.store(10_000, Ordering::SeqCst);
         hold_result_save(&f, &task);
         let failed = wait_for(&f, &task.id);
         assert_eq!(failed.status, TaskStatus::Failed);
