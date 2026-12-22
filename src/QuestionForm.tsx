@@ -75,41 +75,57 @@ function Asking(props: QuestionFormProps & { view: Extract<FormView, { kind: "qu
     if (send) props.onAnswer(ask.request, send);
     else { setOther(""); setAsk({ ...ask_, step: step + 1 }); }
   };
+  const multi = ask.questions.length > 1;
+  // Earlier answers stay in view; the current one shows as it is picked.
+  const earlier = answers.slice(0, step).filter(a => a?.length);
   return (
     <div className={`qform qform-ask${props.phone ? " phone" : ""}`} role="group" aria-label={`${props.who} asks`}>
       <div className="qform-head">
         <span className="qform-who" style={props.colorOf ? { "--agent-color": props.colorOf(ask.id) } as CSSProperties : undefined}>{props.who} asks</span>
+        {q.header && <span className="qform-tag">{q.header}</span>}
         {of > 1 && <span className="qform-count">{position} of {of}</span>}
-        {ask.questions.length > 1 && <span className="qform-count">Question {step + 1} of {ask.questions.length}</span>}
-        <button type="button" className="qform-x" aria-label="Skip this question" title="Skip: the agent hears you skipped it" onClick={() => props.onAnswer(ask.request, null)}>✕</button>
+        {multi && <span className="qform-dots" role="img" aria-label={`Question ${step + 1} of ${ask.questions.length}`}>
+          {ask.questions.map((_, i) => <i key={i} className={i < step ? "done" : i === step ? "now" : ""} />)}
+        </span>}
+        <button type="button" className="qform-skip" title="The agent hears you skipped it" onClick={() => props.onAnswer(ask.request, null)}>Skip</button>
       </div>
-      {q.header && <div className="qform-tag">{q.header}</div>}
       <p className="qform-q">{q.question}</p>
-      <ol className="qform-options">
-        {q.options.map((option, i) => (
-          <li key={option.label}>
-            <button type="button" className={`${i === props.highlighted ? "on" : ""}${chosen.includes(option.label) ? " picked" : ""}`}
-              aria-pressed={q.multi_select ? chosen.includes(option.label) : undefined}
-              onMouseEnter={() => props.onHighlight(i)} onClick={() => pick(option.label)}>
-              {q.multi_select ? <span className="qform-box" aria-hidden="true">{chosen.includes(option.label) ? "☑" : "☐"}</span> : <kbd>{props.phone ? "" : i + 1}</kbd>}
-              <span className="qform-text">{option.label}</span>
-              {option.description && <span className="qform-desc">{option.description}</span>}
-            </button>
-          </li>
-        ))}
-        <li className="qform-other">
-          <input aria-label="Other answer" placeholder={q.options.length ? "Other…" : "Your answer…"} value={other}
+      <ol className={`qform-options${q.multi_select ? " multi" : " single"}`}>
+        {q.options.map((option, i) => {
+          const { text, recommended } = splitRecommended(option.label);
+          const on = chosen.includes(option.label);
+          return (
+            <li key={option.label}>
+              <button type="button" className={`${i === props.highlighted ? "on" : ""}${on ? " picked" : ""}`}
+                role={q.multi_select ? "checkbox" : "radio"} aria-checked={on}
+                onMouseEnter={() => props.onHighlight(i)} onClick={() => pick(option.label)}>
+                <span className="qform-mark" aria-hidden="true">{!props.phone && !q.multi_select ? i + 1 : ""}</span>
+                <span className="qform-text">{text}{recommended && <span className="qform-rec">Recommended</span>}</span>
+                {option.description && <span className="qform-desc">{option.description}</span>}
+              </button>
+            </li>
+          );
+        })}
+        <li className={`qform-other${other.trim() ? " typing" : ""}`}>
+          <input aria-label="Other answer" placeholder={q.options.length ? "Something else…" : "Your answer…"} value={other}
             onChange={(e) => setOther(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); typed(); } }} />
+          {other.trim() && <button type="button" className="primary small" onClick={typed}>{q.multi_select ? "Add" : "Send"}</button>}
         </li>
       </ol>
-      {(step > 0 || q.multi_select || chosen.length > 0) && (
+      {(step > 0 || q.multi_select || earlier.length > 0) && (
         <div className="qform-foot">
           {step > 0 && <button type="button" className="ghost small" onClick={() => setAsk({ ...ask_, step: step - 1 })}>Back</button>}
+          {(earlier.length > 0 || chosen.length > 0) && <span className="qform-so-far">So far: {answerText([...earlier, ...(chosen.length ? [chosen] : [])])}</span>}
           {q.multi_select && <button type="button" className="primary small" disabled={!chosen.length} onClick={next}>{last ? "Send" : "Next"}</button>}
-          {chosen.length > 0 && <span className="qform-so-far">{answerText([chosen])}</span>}
         </div>
       )}
     </div>
   );
+}
+
+/** An agent marks its pick with "(Recommended)"; the form shows it as a badge. The label sent back is unchanged. */
+export function splitRecommended(label: string): { text: string; recommended: boolean } {
+  const match = /^(.*?)\s*\(recommended\)\s*$/i.exec(label);
+  return match && match[1] ? { text: match[1], recommended: true } : { text: label, recommended: false };
 }

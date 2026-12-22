@@ -8818,7 +8818,7 @@ done
         use crate::reply_suggestions::Mode;
         let (host, runtime, data) = host("reply-choice-admission");
         let bot = Arc::new(apex_core::testing::ScriptedParticipant::new("bot", &[
-            "Measured the delay.\nDeck asks: Add a timestamp to the trace? | Add logging", "Next I will add logging.", "Done again.",
+            "Measured the delay.\nDeck asks: Add a timestamp to the trace? | Add logging | Leave it", "Next I will add logging.", "Done again.",
         ]));
         host.room_create("r".into(), vec![bot.config().clone()], RoomOptions::default(), None).unwrap();
         runtime.block_on(async {
@@ -8832,9 +8832,10 @@ done
                     "cmd": "room_post_to", "args": { "id": "r", "decisionKey": key, "text": label, "targets": [who] }
                 })).unwrap())
             };
+            assert_eq!(offer["decision"]["choices"], serde_json::json!(["Add logging", "Leave it"]));
             assert!(answer("Run instead", "bot").await.is_err());
             assert!(answer("Add logging", "elsewhere").await.is_err());
-            let (first, second) = tokio::join!(answer("Add logging", "bot"), answer("Add logging", "bot"));
+            let (first, second) = tokio::join!(answer("Leave it", "bot"), answer("Add logging", "bot"));
             assert!(first.is_ok() || second.is_ok(), "{first:?}, {second:?}");
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while host.handle("r").unwrap().busy() { tokio::task::yield_now().await; }

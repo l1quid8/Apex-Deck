@@ -96,6 +96,9 @@ test('Deck asks and the trailing Git receipt are both hidden', () => {
   assert.equal(visibleReply(`${withContext}\nDeck built ${sha}`), 'Done.');
   assert.equal(visibleReply(noQuestionMark), noQuestionMark);
   assert.equal(visibleReply(`${noQuestionMark}\nDeck built ${sha}`), noQuestionMark);
+  const several = 'Done.\nDeck asks: Which layout should the phone card use? | Stacked rows | Two columns | Keep current';
+  assert.equal(visibleReply(several), 'Done.');
+  assert.equal(visibleReply(`${several}\nDeck built ${sha}`), 'Done.');
 });
 
 test('receipts with a short or uppercase id or a closing period are hidden, others stay', () => {

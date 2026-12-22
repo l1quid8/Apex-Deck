@@ -79,24 +79,38 @@ export function ReplyDecisionCard({ offer, backend, room, refresh, focused, repo
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [focused]);
-  async function choose(dismiss: boolean) {
+  async function choose(dismiss: boolean, choice?: string) {
     if (working.current) return;
     working.current = true;
     setBusy(true);
     try {
-      const message = await actOnDecision(backend, room, offer, dismiss);
+      const message = await actOnDecision(backend, room, offer, dismiss, choice);
       if (message) report(message, false);
     } catch (error) { report(String(error), true); }
     finally { refresh(); working.current = false; setBusy(false); }
   }
   const label = card.cancellable ? "Cancel" : card.primary;
+  const choices = card.kind === "question" && card.choices && card.choices.length > 1 ? card.choices : null;
   return <section className="reply-decision" ref={section} aria-label="Reply decision" aria-busy={busy}>
     {card.dismissible && <button className="dismiss" disabled={busy} aria-label="Dismiss decision" onClick={() => void choose(true)}>×</button>}
     {card.context && <p className="context">{card.context}</p>}
     <strong>{card.question}</strong>
     <PullStatus status={card.status} />
     {card.detail && <details><summary>Show check output</summary><pre>{card.detail}</pre></details>}
-    {label && <div className="actions">
+    {choices && <>
+      <ol className="choices" aria-label="Answers">
+        {choices.map((choice, n) => <li key={choice}>
+          <button ref={n === 0 ? primary : undefined} disabled={busy} onClick={() => void choose(false, choice)}>
+            <span className="key" aria-hidden="true">{n + 1}</span>{choice}
+          </button>
+        </li>)}
+      </ol>
+      <div className="actions">
+        {card.dismissible && <button ref={later} disabled={busy} onClick={() => void choose(true)}>Not yet</button>}
+        <small>Tap one · 1 model turn</small>
+      </div>
+    </>}
+    {!choices && label && <div className="actions">
       <ReviewActionButton ref={primary} disabled={busy || !!card.blocked} title={card.blocked} onClick={() => void choose(false)}>{label}</ReviewActionButton>
       {card.dismissible && <button ref={later} disabled={busy} onClick={() => void choose(true)}>Not yet</button>}
       <small>{card.blocked ? card.blocked : card.turns === 0 ? "0 turns · Deck runs it" : "1 model turn"}</small>

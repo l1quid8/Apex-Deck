@@ -17,3 +17,7 @@
 .reply-decision.ship-offer { margin-top: 10px; }
 .reply-decision .result, .reply-decision .source { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
 .reply-decision .result.error { color: var(--danger, #d0453a); }
+.reply-decision .choices { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.reply-decision .choices button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 8px 12px; text-align: left; font-size: 13px; border: 1px solid var(--line); border-radius: 8px; background: transparent; }
+.reply-decision .choices button:hover:not(:disabled), .reply-decision .choices button:focus-visible { border-color: var(--accent, #4c8bf5); }
+.reply-decision .choices .key { flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--line); color: var(--muted); font-size: 11px; }
