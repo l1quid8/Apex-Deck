@@ -6,6 +6,7 @@ import {
   withMonitorSnapshot,
   reconcileMonitorHost,
   monitorAttentionEntries,
+  assistantTaskAttentionCount,
   assistantTaskAttentionSignal,
 } from '../src/monitorAttention.ts';
 import { clearReady, seenFlags } from '../src/attention.ts';
@@ -194,4 +195,15 @@ test('task attention filters orphaned monitor owners and flags needs-you, failur
   assert.equal(assistantTaskAttentionSignal([task('bad', 'failed')], owner).kind, 'failed');
   assert.equal(assistantTaskAttentionSignal([task('review', 'ready_for_review')], owner).kind, 'done');
   assert.throws(() => assistantTaskAttentionSignal([task('wrong-host', 'needs_you')].map(item => ({ ...item, owner: { ...owner, hostId: 'other' } })), owner), /does not match its owner/);
+});
+
+test('an archived failed or interrupted task no longer asks for attention', () => {
+  const owner = { workspaceId: 'project', cwd: '/project', hostId: 'local', conversationId: 'current' };
+  const task = (status, resultData = null) => ({ id: status, workspaceId: owner.workspaceId, owner, status, resultData, createdAtMs: 10, updatedAtMs: 20 });
+  const open = [task('failed'), task('interrupted')];
+  const archived = open.map(item => ({ ...item, resultData: { archivedAtMs: 5 } }));
+  assert.equal(assistantTaskAttentionCount(open), 2);
+  assert.equal(assistantTaskAttentionCount([...archived, task('needs_you')]), 1);
+  assert.match(assistantTaskAttentionSignal([...open, ...archived], owner).note, /^2 assistant tasks failed or stopped$/);
+  assert.equal(assistantTaskAttentionSignal(archived, owner), null);
 });

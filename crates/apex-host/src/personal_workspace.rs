@@ -483,11 +483,7 @@ impl Host {
                     (task.owner.host_id == old.project.host_id
                         || (task.owner.host_id == "local" && old.project.host_id == local))
                         && (gone || same_folder(&task.owner.cwd, &old.project.cwd))
-                        && (!matches!(
-                            task.status,
-                            crate::assistant_tasks::TaskStatus::Done
-                                | crate::assistant_tasks::TaskStatus::Cancelled
-                        ) || task
+                        && (!crate::assistant_service::finished_for_good(task) || task
                             .result_data
                             .as_ref()
                             .is_some_and(|data| data["leaseHeld"] == true))

@@ -745,8 +745,9 @@
 
 /* The question form and Plan on the phone: thumb-sized, nothing to hover. */
 .qform.phone { margin: 0 0 8px; border-bottom: 1px solid var(--line); border-radius: 14px; }
-.qform.phone .qform-options button { min-height: 44px; font-size: 15px; }
+.qform.phone .qform-option { min-height: 44px; font-size: 15px; }
 .qform.phone .qform-other input { min-height: 44px; font-size: 16px; }
+.qform.phone .qform-other button { min-height: 44px; }
 /* Next steps stay quiet: one scrolling row of chips, no box or label. */
 .qform-steps.phone { background: transparent; border: 0; padding: 4px 0 2px; margin: 0; gap: 4px; }
 .qform-steps.phone .qform-label { display: none; }
@@ -756,7 +757,9 @@
 .qform-steps.phone .qform-chips::-webkit-scrollbar { display: none; }
 .qform-steps.phone .qform-chips button { min-height: 36px; font-size: 14px; flex: none; color: var(--muted); }
 .qform-steps.phone .qform-x { min-width: 36px; min-height: 36px; padding: 0; color: var(--muted); }
-.qform.phone .qform-x { min-width: 44px; min-height: 44px; }
+.qform.phone .qform-x, .qform.phone .qform-skip { min-width: 44px; min-height: 44px; }
+.qform.phone .qform-q { font-size: 16px; -webkit-line-clamp: 3; }
+.qform.phone .qform-mark { width: 22px; height: 22px; }
 /* Next steps under a reply: on a phone they sit on one line, joined by "·", and the line scrolls
    sideways when they don't all fit. No suggestion breaks across lines or is cut short; holding one
    still shows its full prompt. A swipe that starts here scrolls the line, not the thread. */

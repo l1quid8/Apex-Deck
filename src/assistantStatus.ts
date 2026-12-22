@@ -1,5 +1,5 @@
 import type { PersonalTask } from './personalAssistant.ts';
-import { taskBelongsToAssistant, type AssistantTask } from './assistantTaskModel.ts';
+import { isArchivedTask, taskBelongsToAssistant, type AssistantTask } from './assistantTaskModel.ts';
 import type { AssistantProjectBinding, AssistantRef, ProjectRef } from './assistantIdentity.ts';
 import type { ParticipantConfig } from './types.ts';
 
@@ -20,6 +20,8 @@ function personalBucket(task: PersonalTask): Bucket { return task.deletedAt != n
 function delegatedBucket(task: AssistantTask): Bucket | null {
   if (task.resultData?.deletedAtMs != null) return 'deleted';
   const bucket = DELEGATED[task.status] ?? null;
+  // Archived work can't be retried, so there is nothing left to do about it.
+  if (bucket === 'failed' && isArchivedTask(task)) return 'finished';
   // A paused worker is not doing anything, whatever its last status said.
   return bucket === 'working' && task.desiredState === 'paused' ? null : bucket;
 }

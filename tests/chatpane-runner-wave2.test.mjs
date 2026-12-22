@@ -35,9 +35,9 @@ test('runnerClear is scoped to the exact runner ID and reset on room/runner chan
   assert.match(chatPane, /\[pane\.id,\s*runner\?\.id\]/);
 });
 
-test('schedule edits use mutateRunnerDetailed and handle conflicts without resuming', () => {
-  assert.match(chatPane, /mutateRunnerDetailed\(backend,\s*pane\.id,\s*runner,\s*'update_interval',\s*undefined,\s*seconds\)/);
-  assert.match(chatPane, /if\s*\(conflict\)\s*\{\s*setRunner\(conflict\)/);
+test('schedule edits use the conflict-safe helper and never resume', () => {
+  assert.match(chatPane, /applyIntervalUpdate\(backend, pane\.id, runner, seconds\)/);
+  assert.match(chatPane, /if \(snapshot\) setRunner\(snapshot\);/);
 });
 
 test('goal and loop starts use kind-specific defaultLimitsForKind', () => {

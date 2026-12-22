@@ -253,6 +253,17 @@ pub struct Host {
     pub(crate) assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots,
     write_gates: Mutex<HashMap<PathBuf, apex_core::CheckoutWriteGate>>,
     room_lifecycle: Mutex<()>,
+    /// Task threads an archive is tearing down; see `mark_archiving`.
+    pub(crate) archiving: Mutex<std::collections::HashSet<String>>,
+    /// Runs once between a wake's first checks and it reopening the room.
+    #[cfg(test)]
+    wake_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between a copy fold's first check and its admission.
+    #[cfg(test)]
+    fold_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between an archive's teardown and saving `archivedAtMs`.
+    #[cfg(test)]
+    pub(crate) archive_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) assistant_tasks: crate::assistant_tasks::AssistantTasks,
     pub(crate) project_memory: crate::project_memory::ProjectMemory,
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
@@ -575,6 +586,13 @@ impl Host {
             assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots::new(),
             write_gates: Mutex::default(),
             room_lifecycle: Mutex::default(),
+            archiving: Mutex::default(),
+            #[cfg(test)]
+            wake_hook: Mutex::default(),
+            #[cfg(test)]
+            fold_hook: Mutex::default(),
+            #[cfg(test)]
+            archive_hook: Mutex::default(),
             monitor_wake: Arc::new(tokio::sync::Notify::new()),
             monitor_clock: Mutex::new(None),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
@@ -600,24 +618,7 @@ impl Host {
                     let Some(host) = host_weak.upgrade() else {
                         return Err("host shut down".into());
                     };
-                    let _maintenance = host.maintenance.enter()?;
-                    let handle = host.handle(&thread_id)?;
-                    let error = Mutex::new(None);
-                    let batch = handle
-                        .runtime
-                        .begin_post_with_speaker(
-                            apex_core::Speaker::Bot(apex_core::ParticipantId::new("deck")),
-                            &message_text,
-                            Some(vec![bot_id]),
-                            &host.turn_sink(&thread_id, &handle, &error),
-                        )
-                        .await?;
-                    if let Some(why) = error.into_inner().unwrap() {
-                        return Err(why);
-                    }
-                    host.checkpoint_room(&handle, &thread_id).await?;
-                    host.run_batch_in_background(thread_id, handle, batch);
-                    Ok(())
+                    host.start_reconcile_turn(thread_id, bot_id, message_text).await
                 })
             }));
 
@@ -784,14 +785,18 @@ impl Host {
         Ok(host)
     }
 
-    pub(crate) fn recover_task_operations(&self, task_id: &str) -> Result<(), String> {
+    pub(crate) fn require_task_operation_stopped(&self, task_id: &str) -> Result<(), String> {
         let active = self.assistant_runs.lock().unwrap().get(task_id).cloned();
         if active.is_some_and(|run| !run.finished.load(Ordering::SeqCst)) {
             return Err(
-                "Wait for the active task operation to stop before recovering its processes."
-                    .into(),
+                "Wait for the active task operation to stop, then try again.".into(),
             );
         }
+        Ok(())
+    }
+
+    pub(crate) fn recover_task_operations(&self, task_id: &str) -> Result<(), String> {
+        self.require_task_operation_stopped(task_id)?;
         let safe = export::safe_file_name(task_id)?;
         apex_adapters::recover_owned_processes(
             &self.paths.data.join("operation-processes").join(safe),
@@ -2986,6 +2991,7 @@ impl Host {
             return serde_json::to_value(crate::runner::service::RunnerMutation::Applied(receipt))
                 .map_err(|e| e.to_string());
         }
+        self.refuse_archived_task_thread(&input.id)?;
         let handle = self.handle(&input.id)?;
         if input
             .expected_room_revision
@@ -3014,6 +3020,11 @@ impl Host {
             .lock()
             .unwrap()
             .start(input.clone(), now_ms)?;
+        // Again, now the runner is saved: see `mark_archiving`.
+        if let Err(refusal) = self.refuse_archived_task_thread(&input.id) {
+            self.runner_service.lock().unwrap().remove(&input.id)?;
+            return Err(refusal);
+        }
         if let crate::runner::service::RunnerMutation::Applied(snapshot) = &res {
             // One conversational line. Turn counts, call caps and dollar figures
             // stay in the snapshot for the panel; the thread just says what began.
@@ -6422,6 +6433,7 @@ impl Host {
 
     /// Retry: delete every message from `upto` on. The caller then runs a turn.
     pub async fn room_rewind(&self, id: String, upto: usize) -> Result<(), String> {
+        self.require_task_history_change(&id)?;
         self.invalidate_room_runner(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
@@ -6429,12 +6441,13 @@ impl Host {
             .observation_revision
             .fetch_add(1, Ordering::SeqCst);
         self.require_idle(&id)?;
-        self.store.clear_live_progress(&id, None)?;
-        self.steps.clear(&id);
         {
             let room = self.room(&id)?;
             let mut room = room.lock().await;
             self.require_idle(&id)?;
+            self.require_task_history_change(&id)?;
+            self.store.clear_live_progress(&id, None)?;
+            self.steps.clear(&id);
             room.rewind(upto);
         }
         self.save_room(&id).await?;
@@ -6450,6 +6463,10 @@ impl Host {
         at: usize,
         bot: Option<ParticipantId>,
     ) -> Result<checkpoints::RevertPlan, String> {
+        match &bot {
+            Some(bot) => self.require_task_retry(&id, bot)?,
+            None => self.require_task_history_change(&id)?,
+        }
         let Some(cwd) = self.room_cwd(&id)? else {
             return Ok(checkpoints::RevertPlan {
                 available: false,
@@ -6478,6 +6495,10 @@ impl Host {
         chat: bool,
         files: Vec<String>,
     ) -> Result<Vec<String>, String> {
+        match &bot {
+            Some(bot) => self.require_task_retry(&id, bot)?,
+            None => self.require_task_history_change(&id)?,
+        }
         self.invalidate_room_runner(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
@@ -6489,6 +6510,7 @@ impl Host {
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         self.require_idle(&id)?;
+        self.require_task_history_change(&id)?;
         if chat {
             self.store.clear_live_progress(&id, None)?;
             self.steps.clear(&id);
@@ -6562,8 +6584,11 @@ impl Host {
     /// in place of the messages so far. The transcript itself is kept. Returns
     /// when the summary is saved; its progress arrives as `room-event` events.
     pub async fn room_compact(&self, id: String) -> Result<(), String> {
+        self.refuse_archived_task_thread(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
+        // Again, now an archive can't finish meanwhile: see `mark_archiving`.
+        self.refuse_archived_task_thread(&id)?;
         self.require_idle(&id)?;
         let context = self.room_context(&id)?;
         {
@@ -6639,8 +6664,11 @@ impl Host {
 
     /// Curate between turns with the same verified tool-free builder as talk-only rooms.
     pub async fn room_curate(&self, id: String) -> Result<CurateReply, String> {
+        self.refuse_archived_task_thread(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
+        // Again, as in `room_compact`.
+        self.refuse_archived_task_thread(&id)?;
         self.require_idle(&id)?;
         let context = self.room_context(&id)?;
         let result = {
@@ -7537,14 +7565,55 @@ impl Host {
         });
     }
 
+    /// Drop what a thread needs only to run again or go back: its restore
+    /// points and temp folder. Call once nothing can bring it back to work.
+    pub(crate) fn forget_room_files(&self, id: &str) {
+        self.forget_snapshots(id);
+        if let Ok(name) = export::safe_file_name(id) {
+            let _ = std::fs::remove_dir_all(thread_temp_root().join(name));
+        }
+    }
+
+    /// The turn the fold queue asks for when a copy's changes don't apply.
+    pub(crate) async fn start_reconcile_turn(
+        self: &Arc<Self>,
+        thread_id: String,
+        bot_id: ParticipantId,
+        message_text: String,
+    ) -> Result<(), String> {
+        let _maintenance = self.maintenance.enter()?;
+        self.refuse_archived_task_thread(&thread_id)?;
+        #[cfg(test)]
+        if let Some(hook) = self.fold_hook.lock().unwrap().take() {
+            hook();
+        }
+        let handle = self.handle(&thread_id)?;
+        let error = Mutex::new(None);
+        let batch = handle
+            .runtime
+            .begin_post_with_commit(
+                apex_core::Speaker::Bot(apex_core::ParticipantId::new("deck")),
+                &message_text,
+                Some(vec![bot_id]),
+                // Again, now the handle is held: see `mark_archiving`.
+                &|_| self.refuse_archived_task_thread(&thread_id),
+                &self.turn_sink(&thread_id, &handle, &error),
+            )
+            .await?;
+        if let Some(why) = error.into_inner().unwrap() {
+            return Err(why);
+        }
+        self.checkpoint_room(&handle, &thread_id).await?;
+        self.run_batch_in_background(thread_id, handle, batch);
+        Ok(())
+    }
+
     pub fn room_delete(&self, id: String) -> Result<(), String> {
         {
             let _lifecycle = self.room_lifecycle.lock().unwrap();
             self.ensure_no_sub_threads_locked(&id)?;
         }
-        self.computer.revoke(Some(&id),None);
-        self.invalidate_room_runner(&id)?;
-        self.runner_service.lock().unwrap().remove(&id)?;
+        self.retire_room_access(&id)?;
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         self.ensure_no_sub_threads_locked(&id)?;
         let (result, execution) = self.room_delete_body_locked(&id)?;
@@ -7557,6 +7626,73 @@ impl Host {
             });
         }
         result
+    }
+
+    /// Stop everything a thread has running and forget what only a live thread
+    /// needs. The saved chat, its attachments journal and any execution entry
+    /// stay, so it can still be read, and `forget_room_files` is left to the
+    /// caller. Refuses while the thread is busy. Takes `room_lifecycle`.
+    pub(crate) fn retire_room_runtime(&self, id: &str) -> Result<(), String> {
+        let busy = || "Stop this task and wait for its worker cleanup before archiving it.".to_string();
+        {
+            let _lifecycle = self.room_lifecycle.lock().unwrap();
+            if self.handle(id).is_ok_and(|handle| handle.busy()) {
+                return Err(busy());
+            }
+        }
+        self.retire_room_access(id)?;
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        let Ok(handle) = self.handle(id) else {
+            self.retire_room_live_locked(id, None);
+            return Ok(());
+        };
+        let _action = handle.checkout_action.try_write().map_err(|_| busy())?;
+        // As in `room_close`: a turn or command that already cloned this
+        // handle must neither start nor save once it is retired.
+        handle
+            .runtime
+            .retire_if_idle(|room| {
+                let snapshot = room.snapshot();
+                if snapshot
+                    .client_messages
+                    .values()
+                    .any(|record| record.state == apex_core::ClientMessageState::Running)
+                {
+                    return Err("Wait for the accepted messages to finish saving".into());
+                }
+                self.commit_client_snapshot(id, &handle, &snapshot)?;
+                handle.deleted.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .map_err(|why| if why.starts_with("room-busy:") { busy() } else { why })?;
+        self.retire_room_live_locked(id, Some(&handle));
+        Ok(())
+    }
+
+    /// Computer access and the runner. Call without `room_lifecycle`.
+    fn retire_room_access(&self, id: &str) -> Result<(), String> {
+        self.computer.revoke(Some(id), None);
+        self.invalidate_room_runner(id)?;
+        self.runner_service.lock().unwrap().remove(id)
+    }
+
+    /// The rest of a thread's runtime. Call with `room_lifecycle` held, once
+    /// nothing can refuse any more.
+    fn retire_room_live_locked(&self, id: &str, handle: Option<&RoomHandle>) {
+        self.command_wake.forget_room(id);
+        if let Some(handle) = handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
+        self.rooms.lock().unwrap().remove(id);
+        for copy in crate::bot_copies::load_copies(&self.paths.data) {
+            if copy.thread == id
+                && !matches!(
+                    copy.state,
+                    crate::bot_copies::CopyState::NeedsYou { .. }
+                        | crate::bot_copies::CopyState::Folding
+                )
+            {
+                let _ = crate::bot_copies::remove_copy(&self.paths.data, &copy);
+            }
+        }
     }
 
     fn ensure_no_sub_threads_locked(&self, id: &str) -> Result<(), String> {
@@ -7593,24 +7729,8 @@ impl Host {
             self.assistant_tasks.tombstone_execution(id).map_err(|e|e.to_string())?;
         }
         // Only once deletion can no longer be refused.
-        self.command_wake.forget_room(id);
-        self.forget_snapshots(id);
-        if let Some(handle) = &handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
-        self.rooms.lock().unwrap().remove(id);
-        if let Ok(name) = export::safe_file_name(id) {
-            let _ = std::fs::remove_dir_all(thread_temp_root().join(name));
-        }
-        for copy in crate::bot_copies::load_copies(&self.paths.data) {
-            if copy.thread == id
-                && !matches!(
-                    copy.state,
-                    crate::bot_copies::CopyState::NeedsYou { .. }
-                        | crate::bot_copies::CopyState::Folding
-                )
-            {
-                let _ = crate::bot_copies::remove_copy(&self.paths.data, &copy);
-            }
-        }
+        self.retire_room_live_locked(id, handle.as_ref());
+        self.forget_room_files(id);
         let result = match handle {
             Some(handle) => delete_checkpoint(&handle, &self.store, id),
             None => self.store.delete_room(id),
@@ -7671,7 +7791,7 @@ impl Host {
         for rid in &all_ids {
             if let Some(entry) = self.assistant_tasks.execution(rid).map_err(|e| e.to_string())? {
                 let task = self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?.ok_or("Owning task not found")?;
-                if !matches!(task.status, crate::assistant_tasks::TaskStatus::Done | crate::assistant_tasks::TaskStatus::Cancelled) {
+                if !crate::assistant_service::finished_for_good(&task) {
                     self.assistant_task_action(crate::assistant_service::AssistantActionInput { task_id: task.id.clone(), revision: task.revision, owner: task.owner.clone(), action: "cancel".into(), text: None, destination: None, new_worker_profiles: vec![], checks: None, mode: None, spend_limit_micros: None }).await?;
                 }
                 self.assistant_changed(&entry.workspace_id);
@@ -7756,11 +7876,7 @@ impl Host {
                 .get(&entry.task_id)
                 .map_err(|e| e.to_string())?
                 .ok_or("Owning task not found")?;
-            if !matches!(
-                task.status,
-                crate::assistant_tasks::TaskStatus::Done
-                    | crate::assistant_tasks::TaskStatus::Cancelled
-            ) {
+            if !crate::assistant_service::finished_for_good(&task) {
                 self.assistant_task_action(crate::assistant_service::AssistantActionInput {
                     task_id: task.id.clone(),
                     revision: task.revision,
@@ -16246,7 +16362,7 @@ done
         let bot = Arc::new(apex_core::testing::ScriptedParticipant::new(
             "bot",
             &[
-                "Measured the delay.\nDeck asks: Add a timestamp to the trace? | Add logging",
+                "Measured the delay.\nDeck asks: Add a timestamp to the trace? | Add logging | Leave it",
                 "Next I will add logging.",
                 "Done again.",
             ],
@@ -16269,9 +16385,10 @@ done
                     "cmd": "room_post_to", "args": { "id": "r", "decisionKey": key, "text": label, "targets": [who] }
                 })).unwrap())
             };
+            assert_eq!(offer["decision"]["choices"], serde_json::json!(["Add logging", "Leave it"]));
             assert!(answer("Run instead", "bot").await.is_err());
             assert!(answer("Add logging", "elsewhere").await.is_err());
-            let (first, second) = tokio::join!(answer("Add logging", "bot"), answer("Add logging", "bot"));
+            let (first, second) = tokio::join!(answer("Leave it", "bot"), answer("Add logging", "bot"));
             assert!(first.is_ok() || second.is_ok(), "{first:?}, {second:?}");
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while host.handle("r").unwrap().busy() { tokio::task::yield_now().await; }
@@ -17228,6 +17345,142 @@ done
         assert!(!t.workflow().unwrap().close_pending);
         assert_eq!(t.notes().len(), 1);
         assert!(t.host.task_branches.get("r", "a").unwrap().is_none());
+        t.finish();
+    }
+
+    /// Makes thread "r" the worker chat of an assistant task.
+    fn bind_task_thread(t: &ShipThread, data: Option<serde_json::Value>) -> crate::assistant_tasks::AssistantTask {
+        use crate::assistant_tasks::{HandoffPreparation, TaskDestination, TaskMode, TaskOwner};
+        let owner = TaskOwner {
+            workspace_id: "workspace".into(),
+            cwd: t.repo.root().display().to_string(),
+            host_id: "local".into(),
+            conversation_id: "conversation".into(),
+        };
+        let task = t.host.assistant_tasks.prepare_handoff(HandoffPreparation {
+            request_id: "bound".into(), batch_id: "batch".into(), owner: owner.clone(), revision: 1,
+            original_request: "Fix it".into(), brief: "Fix it".into(),
+            destination: TaskDestination { thread_id: Some("r".into()), workers: vec!["a".into()], new_thread: false, new_thread_title: None },
+            mode: TaskMode::ReadOnly, review_criteria: vec![], lineage: None, context: None,
+        }).unwrap();
+        t.host.assistant_tasks.bind_execution(&task.id, task.revision, &owner, "r".into(), TaskMode::ReadOnly, data).unwrap()
+    }
+
+    #[test]
+    fn a_finished_task_thread_refuses_a_files_only_revert() {
+        let t = ship_thread("files-only-revert", &["a"], &[("a", apex_core::Access::Full, &["On it."])]);
+        let task = bind_task_thread(&t, None);
+        t.host.assistant_tasks.transition(&task.id, task.revision, &task.owner, crate::assistant_tasks::TaskStatus::Cancelled, None).unwrap();
+        let cwd = t.host.room_context("r").unwrap().cwd.unwrap();
+        let file = cwd.join("work.txt");
+        std::fs::write(&file, "before").unwrap();
+        t.host.snapshots.take("r", &cwd, 0, checkpoints::Kind::Restore, None).unwrap();
+        std::fs::write(&file, "after").unwrap();
+
+        let revert = t.runtime.block_on(t.host.room_revert("r".into(), 0, None, false, vec!["work.txt".into()]));
+        assert!(revert.as_ref().is_err_and(|e| e.starts_with("Nothing was removed. ")), "{revert:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    const ARCHIVED: &str = "This task is archived, so it can't run again. You can still read the conversation.";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_being_archived_refuses_wakes_and_stays_readable() {
+        let t = ship_thread("archiving-wake", &["a"], &[("a", Access::Full, &["On it."])]);
+        bind_task_thread(&t, None);
+        let a = ParticipantId::new("a");
+        let mark = t.host.mark_archiving("r");
+        let wake = t.runtime.block_on(t.host.wake_agent("r", &a, "@a fix the check".into()));
+        assert_eq!(wake, Err(ARCHIVED.to_string()));
+        let fold = t.runtime.block_on(t.host.start_reconcile_turn("r".into(), a.clone(), "Fix the conflict.".into()));
+        assert_eq!(fold, Err(ARCHIVED.to_string()));
+        t.host.room_state("r".into()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        t.host.runner_service.lock().unwrap().start(crate::runner::service::RunnerStartInput {
+            id: "r".into(),
+            request_id: "kept".into(),
+            expected_room_revision: None,
+            runner: crate::runner::service::RunnerStartPayload {
+                schema_version: crate::runner::SCHEMA_VERSION,
+                kind: crate::runner::RunnerKind::Loop,
+                objective: None,
+                prompt: Some("Check the build".into()),
+                interval_seconds: Some(3600),
+                workers: vec!["a".into()],
+                checker: None,
+                limits: crate::runner::RunnerLimits::default_loop_limits(),
+                checks: vec![],
+            },
+        }, now).unwrap();
+        assert!(t.runtime.block_on(t.host.runner_tick("r", now + 3_600_001)).unwrap());
+        assert!(t.host.runner_service.lock().unwrap().state("r").unwrap().is_some());
+        t.host.runner_service.lock().unwrap().remove("r").unwrap();
+        assert!(replies_from(&t, "a").is_empty());
+        assert!(!t.host.handle("r").unwrap().runtime.busy());
+        drop(mark);
+        t.runtime.block_on(t.host.wake_agent("r", &a, "@a fix the check".into())).unwrap();
+        t.until(|| !replies_from(&t, "a").is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wake_that_loses_to_a_completed_archive_starts_no_agent() {
+        let t = ship_thread("archive-wins-wake", &["a"], &[("a", Access::Full, &["On it."])]);
+        let task = bind_task_thread(&t, None);
+        let host = t.host.clone();
+        // A whole archive lands after the wake's first check.
+        *t.host.wake_hook.lock().unwrap() = Some(Box::new(move || {
+            let _mark = host.mark_archiving("r");
+            host.retire_room_runtime("r").unwrap();
+            host.assistant_tasks.set_result_data(&task.id, task.revision, &task.owner, Some(serde_json::json!({"archivedAtMs": 1}))).unwrap();
+        }));
+        let wake = t.runtime.block_on(t.host.wake_agent("r", &ParticipantId::new("a"), "@a fix the check".into()));
+        assert_eq!(wake, Err(ARCHIVED.to_string()));
+        assert!(replies_from(&t, "a").is_empty());
+        assert!(t.notes().is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_fold_that_loses_to_a_completed_archive_is_refused_at_admission() {
+        let t = ship_thread("archive-wins-fold", &["a"], &[("a", Access::Full, &["On it."])]);
+        let task = bind_task_thread(&t, None);
+        let host = t.host.clone();
+        // The archive is saved after the fold's first check, with the chat still open.
+        *t.host.fold_hook.lock().unwrap() = Some(Box::new(move || {
+            host.assistant_tasks.set_result_data(&task.id, task.revision, &task.owner, Some(serde_json::json!({"archivedAtMs": 1}))).unwrap();
+        }));
+        let fold = t.runtime.block_on(t.host.start_reconcile_turn("r".into(), ParticipantId::new("a"), "Fix the conflict.".into()));
+        assert_eq!(fold, Err(ARCHIVED.to_string()));
+        assert!(!t.host.handle("r").unwrap().runtime.busy());
+        assert!(replies_from(&t, "a").is_empty());
+        assert!(t.notes().is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archived_task_thread_is_not_watched_on_github() {
+        let t = ship_thread(
+            "watch-archived",
+            &["a"],
+            &[("a", Access::Full, &["Built.\nDeck built {sha:a}"])],
+        );
+        t.runtime
+            .block_on(t.host.room_post("r".into(), "@a build".into()))
+            .unwrap();
+        let mut w = t.workflow().unwrap();
+        // Looking this up fails before reaching GitHub, so a lookup shows.
+        w.branch = "-unwatchable".into();
+        assert!(w.pr.is_none());
+        bind_task_thread(&t, Some(serde_json::json!({"archivedAtMs": 1})));
+
+        assert_eq!(t.runtime.block_on(t.host.watch_pull_request("r", w)), Ok(()));
         t.finish();
     }
 

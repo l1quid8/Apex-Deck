@@ -112,3 +112,12 @@ test('new deleted snapshot wins over an older project cache', () => {
  const merged=delegatedTasksForAssistant({scope:{snapshot:{tasks:[task]}}},ref,[{project,tools:'ask'}],[deleted]);
  assert.equal(merged[0].resultData?.deletedAtMs,5);
 });
+
+test('an archived failed or interrupted task is finished work, not a failure to look at', () => {
+  const archived = ['failed', 'interrupted'].map(status => delegated(status, { resultData: { archivedAtMs: 5 } }));
+  assert.equal(assistantStatus({ ...base, delegatedTasks: archived }).label, 'Ready');
+  const items = assistantWorkItems([], archived, () => 'repo');
+  assert.equal(items.needsYou.length, 0);
+  assert.equal(items.finished.length, 2);
+  assert.equal(assistantWorkItems([], [delegated('failed')], () => 'repo').needsYou.length, 1);
+});
