@@ -7,8 +7,10 @@ import { RunnerProgressLine } from "./runner/RunnerProgressLine.tsx";
 import { RunnerControlsView } from "./runner/RunnerControlsView.tsx";
 import { RunnerStartBar } from "./runner/RunnerStartBar.tsx";
 import { useRunner } from './runner/useRunner.ts';
-import { runnerCommand, runnerAction, mutateRunnerDetailed } from './runner/client.ts';
-import { defaultLimitsForKind, formatInterval, type RunnerKind, type RunnerConfig } from './runner/types.ts';
+import { runnerCommand, runnerAction } from './runner/client.ts';
+import { applyIntervalUpdate, runnerHeaderPill } from './runner/desktopHost.ts';
+import { detectRunnerProposal, proposalObjective } from './runner/proposal.ts';
+import { defaultLimitsForKind, formatInterval, type RunnerKind, type RunnerConfig, type RunnerSnapshot } from './runner/types.ts';
 import { ThreadComposerBox, ComposerModeControls } from './ThreadComposer';
 import { pathBase } from "./paths";
 import { LOCAL_HOST_NAME } from "./hostFacts.ts";
@@ -225,6 +227,8 @@ interface Props {
   runnerSlot?: HTMLElement | null;
   /** Opens the right-panel Goal/Loop tab when controls are requested. */
   onOpenRunnerControls?: () => void;
+  /** This thread's goal or loop as it changes, on any machine, so the panel tab can name it. */
+  onRunner?: (paneId: string, snapshot: RunnerSnapshot | null) => void;
   pane: Pane;
   /** The workspace folder. Command-line participants run here. */
   cwd: string;
@@ -680,7 +684,7 @@ const MessageStamp = memo(function MessageStamp({ at, today }: { at: number; tod
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
-export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
+export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -706,6 +710,11 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
   const [runnerConfig]=useState<RunnerConfig>({});
   const runnerClear=useRef<string|null>(null);
   useEffect(()=>{runnerClear.current=null;},[pane.id,runner?.id]);
+  useEffect(()=>{onRunner?.(pane.id,runner);},[onRunner,pane.id,runner]);
+  useEffect(()=>()=>onRunner?.(pane.id,null),[onRunner,pane.id]);
+  /** The schedule picked on an offered loop, and whether the offer was turned down for this draft. */
+  const [offerInterval,setOfferInterval]=useState<number|null>(null);
+  const [offerOff,setOfferOff]=useState(false);
   const runnerUnfinished=!!runner&&!['completed','ended'].includes(runner.phase);
   const armRunner=(kind:RunnerKind)=>{
     if(runnerUnfinished){notify(`A ${runner!.kind} is unfinished here. End it first.`);return;}
@@ -4224,9 +4233,11 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     {removedNote && <p className="allowed-removed" role="status"><span aria-hidden="true">✓</span>{removedNote}</p>}
   </>;
   const newArtifacts = unseenArtifacts > 0 && !liveView;
+  const runnerPill = profileMode || talkOnly || !onOpenRunnerControls ? null : runnerHeaderPill(runner, runnerHostOffset);
   // Labels hide on a crowded top line, so each button names itself for screen readers.
   const threadCounts = (
     <div className="thread-counts">
+      {runnerPill && <button type="button" className={`ghost small runner-pill ${runnerPill.tone}`} title="Open the goal or loop controls" onClick={() => onOpenRunnerControls?.()}>{runnerPill.label}</button>}
       {artifacts.artifacts.length > 0 && <button key={artifactGlow || undefined} className={`ghost small${liveView ? " on" : ""}${artifactGlow ? " artifact-glow" : ""}`} aria-pressed={liveView !== null} aria-label={`Artifacts · ${artifacts.artifacts.length}${newArtifacts ? `, ${unseenArtifacts} new` : ""}`} title="Artifacts" onClick={toggleArtifacts}>
         <ArtifactsIcon /><span className="count-label">Artifacts · </span>{artifacts.artifacts.length}{newArtifacts && <span className="new-dot" aria-hidden="true" />}
       </button>}
@@ -4328,6 +4339,15 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     kind: "thread" as const, paneId: thread.paneId, hostId: thread.hostId, label: thread.title, detail: thread.project,
     disabledReason: thread.outside ? "In its own window" : threadBlock ?? undefined,
   }));
+  // A message that reads like a goal or loop is offered as one. Only Start starts it; Send still just sends.
+  useEffect(() => { if (!text.trim()) { setOfferInterval(null); setOfferOff(false); } }, [text]);
+  const offerable = !offerOff && !runnerMode && !runnerUnfinished && !planOn && !profileMode && !talkOnly && !chatReadOnly && !dock?.multi
+    && participants.length > 0 && !attached.length && !replies.length && !selectedSkills.length && !text.trimStart().startsWith("/")
+    && !!backend.roomRunnerStart && backend.supports?.('room_runner_v1') !== false;
+  const proposal = useMemo(() => offerable ? detectRunnerProposal(text) : null, [offerable, text]);
+  const offeredTask = proposal ? proposalObjective(text, proposal) : "";
+  const startBar = runnerMode && !runnerUnfinished ? { kind: runnerMode, objective: text, interval: runnerInterval }
+    : proposal && offeredTask ? { kind: proposal.kind, objective: offeredTask, interval: offerInterval ?? proposal.intervalSeconds ?? runnerInterval } : null;
   const renderComposer = (content: React.ReactNode) => dock ? (dock.slot ? createPortal(content, dock.slot) : null) : content;
   return (
     <div ref={root} data-bot-chip-style={chipParts.style ?? "classic"} className={`chat ${profileMode ? "" : `thread-chat${landing ? " thread-landing" : ""}`}`}>
@@ -4776,10 +4796,10 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                 .catch(error => notify(String(error), 'error'));
             }}
             onUpdateInterval={runner.kind === 'loop' ? (seconds) => {
-              void mutateRunnerDetailed(backend, pane.id, runner, 'update_interval', undefined, seconds)
-                .then(({ applied, conflict }) => {
-                  if (conflict) { setRunner(conflict); notify('Schedule changed elsewhere — refreshed.', 'info'); }
-                  else if (applied) { setRunner(applied); }
+              void applyIntervalUpdate(backend, pane.id, runner, seconds)
+                .then(({ conflict, snapshot }) => {
+                  if (snapshot) setRunner(snapshot);
+                  if (conflict) notify('Schedule changed elsewhere — refreshed.', 'info');
                 })
                 .catch(error => notify(String(error), 'error'));
             } : undefined}
@@ -4787,18 +4807,18 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
           />,
           runnerSlot,
         )}
-        {runnerMode && !runnerUnfinished && (
+        {startBar && (
           <RunnerStartBar
-            kind={runnerMode}
-            objective={text}
-            intervalSeconds={runnerInterval}
-            onInterval={setRunnerInterval}
+            kind={startBar.kind}
+            objective={startBar.objective}
+            intervalSeconds={startBar.interval}
+            onInterval={runnerMode ? setRunnerInterval : setOfferInterval}
             onStart={() => {
-              const body = text.trim();
+              const body = startBar.objective.trim();
               if (!body) return;
-              runCommand({ name: runnerMode, arg: runnerMode === 'loop' ? `${formatInterval(runnerInterval)} ${body}` : `start ${body}` });
+              runCommand({ name: startBar.kind, arg: startBar.kind === 'loop' ? `${formatInterval(startBar.interval)} ${body}` : `start ${body}` });
             }}
-            onCancel={() => setRunnerMode(null)}
+            onCancel={() => { if (runnerMode) setRunnerMode(null); else setOfferOff(true); }}
           />
         )}
         {selectedSkills.length > 0 && <div className="skill-chips" role="list" aria-label="Selected skills for this message">

@@ -82,7 +82,7 @@ import type { ReplyQuote } from "./reply.ts";
 import { canNavigateThreadCitation, cleanParentId, formatDeleteFamilyTitle, ONE_LEVEL_MAX, readSubThreadFolds, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadKey, subThreadTargets, type SubThreadRequest, writeSubThreadFolds, type ParsedThreadCitationLink, type SubThreadDeletePreview } from "./subThreads.ts";
 import { ProjectSidebar } from "./Sidebar";
 import { scheduledLoops } from "./scheduledSidebar.ts";
-import { runnerView } from "./runner/viewModel.ts";
+import { runnerPanelMeta } from "./runner/desktopHost.ts";
 import type { RunnerSnapshot } from "./runner/types.ts";
 import { ConnectionDialog, type ConnectionMode } from "./ConnectionDialog";
 import { MenuList, type MenuAnchor, type MenuEntry } from "./Menu";
@@ -671,6 +671,13 @@ export function App() {
   const [runnerSlot, setRunnerSlot] = useState<HTMLElement | null>(null);
   /** Every thread's goal or loop, by thread id, for the runner tab and the Scheduled rail section. */
   const [roomRunners, setRoomRunners] = useState<Record<string, RunnerSnapshot>>({});
+  /** The same for threads on screen, as each chat reads it from its own machine. */
+  const [openRunners, setOpenRunners] = useState<Record<string, RunnerSnapshot | null>>({});
+  const onRunner = useCallback((id: string, snapshot: RunnerSnapshot | null) => setOpenRunners((all) => (all[id] ?? null) === snapshot ? all : { ...all, [id]: snapshot }), []);
+  const openRunnerControls = (paneId: string) => {
+    setFocusedPane(paneId);
+    setPanel((p) => openTab({ ...p, open: true }, "runner", Date.now()));
+  };
   const artifactsTabActive = panel.tabs.find((t) => t.id === panel.active)?.kind === "artifacts";
   const detailsTabActive = panel.tabs.find((t) => t.id === panel.active)?.kind === "details";
   /** The runner tab is in front, so the thread portals its controls into it. */
@@ -1168,12 +1175,10 @@ export function App() {
   const detailsTarget = section === "threads" && !picking ? detailsThread(focusedPane, shown.filter((p) => p.kind === "chat").map((p) => p.id), recentThreads) : null;
   detailsTargetRef.current = detailsTarget;
   // The runner tab follows the thread in front, so its label and body always describe the same run.
-  const runnerSnapshot = detailsTarget ? roomRunners[detailsTarget] ?? null : null;
-  const runnerVm = runnerSnapshot && !runnerSnapshot.dismissed ? runnerView(runnerSnapshot, Date.now()) : null;
-  const runnerTabLabel = runnerVm ? (runnerVm.kind === "loop" ? "Loop" : "Goal") : undefined;
-  const runnerAttention = runnerVm && !runnerVm.isTerminal && runnerVm.needsYou
-    ? { active: true, details: runnerVm.kind === "loop" ? "This loop needs you" : "This goal needs you" }
-    : undefined;
+  const runnerSnapshot = detailsTarget ? openRunners[detailsTarget] ?? roomRunners[detailsTarget] ?? null : null;
+  const runnerMeta = runnerPanelMeta(runnerSnapshot);
+  const runnerTabLabel = runnerMeta?.tabLabel;
+  const runnerAttention = runnerMeta?.attention ? { active: true, details: runnerMeta.details } : undefined;
   /** The rail's Scheduled section: only loops that are still going, named by their thread. */
   const scheduled = useMemo(() => scheduledLoops(roomRunners, (roomId) => viewPanes.find((p) => p.id === roomId && p.kind === "chat")?.title), [roomRunners, viewPanes]);
   const artifactsHost: ArtifactsHost = {
@@ -3758,7 +3763,7 @@ export function App() {
                         onOpenInBrowser={openInBrowser}
                       />
                     ) : (
-                      <ChatPane {...subThreadPaneProps(pane, paneBackend)} onManageSkills={() => setSettingsOpen("extensions")} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
+                      <ChatPane {...subThreadPaneProps(pane, paneBackend)} runnerSlot={runnerSlot} onOpenRunnerControls={() => openRunnerControls(pane.id)} onRunner={onRunner} onManageSkills={() => setSettingsOpen("extensions")} tagThreads={(multiAllowed ? [...multiThreads.values()] : []).map(t => ({paneId:t.paneId,hostId:t.hostId,title:t.title,project:t.project??"",outside:!t.open}))} onTagThread={onTagThread} multiWaiting={multiAllowed && !multiDraft.on && multiDraft.doc.some(line => line.some(token => token.kind !== "text" || token.text.trim()))} onOpenMulti={openMulti} multiBlocked={batches.failed.length > 0} onSendApi={sendApis.register} dock={{ target: !multiOn && composerTarget?.id === pane.id, slot: composerSlot, since: dockSince.current, multi: multiOn }} onWantComposer={onWantComposer} onPlanRuns={onPlanRuns} onOpenPlan={openPlan} voiceSettings={settings.voice} onVoiceSettings={voice => setSettings(s => ({...s,voice}))} onVoiceFocus={id => { const target=viewPanes.find(p=>p.id===id); if(target)focusPane(target); }} visible={visible && section !== "agents"} onStatus={onThreadStatus} onCopy={onThreadCopy} menuRequest={(pane as Pane & { assistantTaskId?: string }).assistantTaskId ? undefined : threadRequests[pane.id]} onMenuDone={(id) => setThreadRequests((all) => all[pane.id]?.id === id ? { ...all, [pane.id]: undefined } : all)} reveal={reveal && reveal.room === pane.id && reveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? reveal : undefined} onRevealed={onRevealed} citationReveal={citationReveal && citationReveal.room === pane.id && citationReveal.hostId === (workspace ? workspaceHost(workspace) : "local") ? citationReveal : undefined} onCitationRevealed={onCitationRevealed} onOpenThreadCitation={(target) => openThreadCitation(workspace ? workspaceHost(workspace) : "local", pane.id, target)} onSeen={onThreadSeen} details={detailsHost} artifactsHost={artifactsHost} onOpenDesign={(path, originCwd) => {
                         const origin = designOrigin(pane, workspace);
                         openDesign(path, { ...origin, cwd: originCwd ?? origin.cwd });
                       }} onFork={(title, upto, at) => (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? Promise.resolve("") : forkThread(pane, title, upto, at)} moveAsk={askFor(pane)} work={workFor(pane)} pane={pane} cwd={chatFolder(pane, workspace)} onFolder={cwd => setChatFolder(pane.id, cwd)} onWorktrees={() => setPanel(p => openTab({...p, open:true}, "worktrees", Date.now()))} workspaceName={workspace?.name ?? ""} agents={hostAgents} backend={paneBackend} profiles={profiles} copyRenames={copyRenames} onCopyRenamed={onCopyRenamed} disabledProviders={disabledProviders} newThread={settings.newThread} newBotAccess={settings.newBotAccess} confirmSteer={settings.confirmSteer} chipParts={settings.botChips} thinkingIndicator={settings.thinkingIndicator} workingPhrases={findRoom(chats.catalog, hostOfPane(pane).hostId, pane.id)?.workingPhrases} codeRunButtons={settings.codeRunButtons} replyNames={settings.replyNames} onOpenTerminal={(command) => openTerminalWith(pane.workspaceId, command)} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} onConfirmSteer={(confirmSteer) => setSettings((s) => ({ ...s, confirmSteer }))} onProfilesChange={saveAgents} focused={pane.id === focusedPane && visible && !picking && !settingsOpen} onActivity={onActivity} onSignal={onSignal} onApprovals={onApprovals} onServer={onServer} onPreview={(address, auto) => openPreview(address, pane.id, auto)} />
