@@ -3696,6 +3696,7 @@ div.ws-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1p
 .selection-actions { position: fixed; z-index: 50; transform: translate(-50%, calc(-100% - 6px)); display: flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--panel, #1b2028); border: 1px solid var(--border, #2c3340); box-shadow: 0 4px 14px rgba(0,0,0,.35); }
 .selection-actions button { background: none; border: 0; padding: 4px 8px; border-radius: 6px; font-size: 12px; color: inherit; cursor: pointer; white-space: nowrap; }
 .selection-actions button:hover:not(:disabled) { background: rgba(255,255,255,.08); }
+.selection-actions button:disabled { opacity: .45; cursor: default; }
 .model-select { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* Speed in a bot's quick menu: label left, a compact switch right. */
 .bot-speed { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

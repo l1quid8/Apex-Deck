@@ -40,6 +40,20 @@ export interface SubThreadRequest {
 export interface SubThreadTarget {
   id: string;
   title: string;
+  /** When it was last used, which tells unnamed ones apart. */
+  usedAt?: number;
+}
+
+/** First row of the picker. Existing sub-threads are often still called "New sub-thread". */
+export const START_NEW_SUB_THREAD = "Start a new sub-thread";
+
+/** "Used today 11:25 PM" or "Used Dec 21, 11:25 PM"; empty when unknown. */
+export function subThreadUsed(target: SubThreadTarget, now = Date.now()): string {
+  if (!target.usedAt) return "";
+  const when = new Date(target.usedAt);
+  const time = when.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  return when.toDateString() === new Date(now).toDateString() ? `Used today ${time}`
+    : `Used ${when.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${time}`;
 }
 
 /** The anchor for an agent's reply; undefined for any other message. */
@@ -60,7 +74,7 @@ export function subThreadTargets<T extends SubThreadLinkable & { title: string; 
     seen.add(row.id);
     return true;
   });
-  return live.sort((a, b) => used(b) - used(a)).map((row) => ({ id: row.id, title: row.title }));
+  return live.sort((a, b) => used(b) - used(a)).map((row) => ({ id: row.id, title: row.title, ...(used(row) ? { usedAt: used(row) } : {}) }));
 }
 
 export interface SubThreadLinkable {
