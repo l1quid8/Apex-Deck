@@ -111,7 +111,7 @@ export function createShapeBag(random: () => number = Math.random): () => Thinki
 /** One session-wide bag, shared by every thread on this client. */
 const sessionBag = createShapeBag();
 
-// A working row can disappear for a question, a tool label or a tab switch.
+// A particle can disappear while a turn is stalled or offline, or for a tab switch.
 // Keep mounted turns pinned and only a bounded history of detached shapes.
 // A detached entry holds no canvases, timers, preferences or thread content.
 const assigned = new Map<string, { shape: ThinkingShape; mounts: number }>();

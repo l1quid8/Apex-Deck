@@ -123,7 +123,6 @@ import { DiffPanel } from "./DiffPanel";
 import { ChangedFilesStrip } from "./ChangedFilesStrip";
 import { GitChangesMenu, type GitMenuRequest } from "./GitChangesMenu";
 import { MAX_STEPS_SHOWN, SavedSteps, WorkSteps, InterruptedSteps } from "./WorkSteps.tsx";
-import { LiveActivityCompanion } from "./LiveActivityCompanion.tsx";
 import { ParticleActivity } from "./ParticleActivity.tsx";
 import { DEFAULT_THINKING_INDICATOR, type ThinkingIndicator } from "./thinkingMotion";
 import { companionModeFor, companionStatusFor } from "./liveCompanionState.ts";
@@ -4583,17 +4582,15 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
                   />
                 ))}
                 {answered[id] && <div className="qform-answered">You answered: {answered[id]}</div>}
-                <div className={`working-line ${asks[id]?.length ? "asking" : quiet ? "quiet" : ""}${showingLiveActivity ? " working-line-compact" : ""}${companion ? " working-line-companion" : ""}`} role={companion === "full" ? undefined : "status"}>
-                  {companion === "full" && thinkingIndicator ? (
-                    <ParticleActivity runKey={`${pane.id}:${id}:${turn?.startedAt}`} prefs={thinkingIndicator} status={companionStatus} phrases={workingPhrases} activity={liveActivity} />
-                  ) : companion ? (
-                    <LiveActivityCompanion mode={companion} status={companionStatus} />
-                  ) : !showingLiveActivity ? (
+                <div className={`working-line ${asks[id]?.length ? "asking" : quiet ? "quiet" : ""}${showingLiveActivity ? " working-line-compact" : ""}${companion ? " working-line-companion" : ""}`} role={companion ? undefined : "status"}>
+                  {companion ? (
+                    <ParticleActivity runKey={`${pane.id}:${id}:${turn?.startedAt}`} prefs={thinkingIndicator} mode={companion} status={companionStatus} phrases={workingPhrases} activity={liveActivity} />
+                  ) : (
                     <>
                       <span className="working-dots" aria-hidden="true"><i /><i /><i /></span>
                       <span className="working-status">{companionStatus}</span>
                     </>
-                  ) : null}
+                  )}
                   <span className="working-right">
                     {turn && !quiet && <span className="working-time">{elapsed(now - turn.startedAt)}</span>}
                     {turn && <button type="button" className="bubble-stop" aria-label={`Stop ${agentName(id)}`} title={chargeWarning([id]) ? `Stop ${agentName(id)}. ${chargeWarning([id])}` : `Stop ${agentName(id)}`} onClick={() => stopBots(id)}><StopSquare /> Stop</button>}
