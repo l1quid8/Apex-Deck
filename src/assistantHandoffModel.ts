@@ -144,7 +144,7 @@ export function deriveHandoffPill(task: AssistantTask, progress?: TaskConversati
   } else if (state === 'needs_ok') {
     label = 'needs your OK';
   } else if (state === 'waiting_to_start') {
-    label = `${firstWorker} · queued`;
+    label = `${firstWorker} · ${task.resultData?.startProblem ? "can't start yet" : 'queued'}`;
   } else if (state === 'needs_you') {
     label = `${firstWorker} · needs you`;
   } else if (state === 'stopping') {

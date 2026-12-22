@@ -47,7 +47,17 @@ pub(crate) struct MovedStart {
     timer: Option<Arc<()>>,
 }
 
+/// Said once when a job has waited a while for the checkout. The job stays
+/// queued and starts by itself, so this is kept until the wait ends.
+pub(crate) const CHECKOUT_BUSY: &str = "Another task is using this project.";
+
 pub(crate) const NO_DESTINATION: &str = "This job has no destination chat to start in.";
+
+fn clear_start_problem(data: &mut Value) {
+    if let Some(data) = data.as_object_mut() {
+        data.remove("startProblem");
+    }
+}
 
 /// Lets a test act between two steps of a dispatch, once, for one data folder.
 #[cfg(test)]
@@ -771,6 +781,26 @@ impl Host {
         child_id
     }
 
+    /// Wait for the checkout, and tell the person once if that takes long.
+    async fn tell_long_checkout_wait<T>(&self, id: &str, acquire: impl Future<Output = T>) -> T {
+        tokio::pin!(acquire);
+        loop {
+            let notice = std::time::Duration::from_millis(self.checkout_wait_notice_ms.load(Ordering::SeqCst));
+            tokio::select! {
+                biased;
+                lease = &mut acquire => return lease,
+                () = tokio::time::sleep(notice) => {}
+            }
+            match self.save_checkout_wait(id) {
+                Ok(true) => break,
+                // Paused, or saved by something else just now: look again later.
+                Ok(false) => {}
+                Err(error) => eprintln!("Personal assistant delegated work: {error}"),
+            }
+        }
+        acquire.await
+    }
+
     // Nine parts of one dispatch: the task itself, who asked for it, and the
     // snapshot the turn was prepared from. Nothing here is optional.
     #[allow(clippy::too_many_arguments)]
@@ -786,8 +816,9 @@ impl Host {
         run: Arc<AssistantRun>,
     ) -> Result<(), String> {
         task = self.fresh_queued_task(&task.id)?;
-        // It may start now, so an earlier "can't start" no longer holds.
-        let mut data = task.result_data.clone();
+        // It may start now, so an earlier "can't start" no longer holds. A wait
+        // for the checkout goes on, also after a restart, and was already told.
+        let mut data = task.result_data.clone().filter(|data| data["startProblem"]["reason"] != CHECKOUT_BUSY);
         if data.as_mut().and_then(Value::as_object_mut).and_then(|data| data.remove("startProblem")).is_some() {
             task = self
                 .assistant_tasks
@@ -852,8 +883,8 @@ impl Host {
                 .await;
         }
         let gate = self.checkout_gate(Path::new(&owner.cwd));
-        let _lease = if input.mode == TaskMode::ReadOnly { None } else { Some(gate
-            .acquire_retained(task.id.clone(), run.stop.clone())
+        let _lease = if input.mode == TaskMode::ReadOnly { None } else { Some(self
+            .tell_long_checkout_wait(&task.id, gate.acquire_retained(task.id.clone(), run.stop.clone()))
             .await
             .map_err(|e| format!("Could not reserve checkout: {e:?}"))?) };
         task = self.fresh_queued_task(&task.id)?;
@@ -864,6 +895,7 @@ impl Host {
             Some(baseline)
         };
         let mut baseline_data = task.result_data.clone().unwrap_or_else(|| initial_task_data(input, &profiles));
+        clear_start_problem(&mut baseline_data);
         baseline_data["leaseHeld"] = json!(input.mode != TaskMode::ReadOnly);
         baseline_data["executionPath"] = json!(owner.cwd);
         if let Some(baseline) = baseline {
@@ -1052,8 +1084,8 @@ impl Host {
     ) -> Result<(), String> {
         let mut stop = run.stop_tx.subscribe();
         let gate = self.checkout_gate(Path::new(&owner.cwd));
-        let lease = gate
-            .acquire(task.id.clone(), run.stop.clone())
+        let lease = self
+            .tell_long_checkout_wait(&task.id, gate.acquire(task.id.clone(), run.stop.clone()))
             .await
             .map_err(|e| format!("Could not capture the isolated task baseline: {e:?}"))?;
         task = self.fresh_queued_task(&task.id)?;
@@ -1070,6 +1102,7 @@ impl Host {
         // The capture runs many Git commands; keep what was saved meanwhile.
         task = self.fresh_queued_task(&task.id)?;
         let mut startup_data = task.result_data.clone().unwrap_or_else(|| json!({}));
+        clear_start_problem(&mut startup_data);
         startup_data["mode"] = json!(TaskMode::Isolated);
         startup_data["checks"] = json!(input.checks);
         startup_data["workerProfiles"] =

@@ -850,3 +850,88 @@ fn a_job_whose_started_line_was_claimed_does_not_post_it_again() {
     assert_eq!(wait_for(&f, &queued.id).status, TaskStatus::ReadyForReview);
     assert_eq!(started_lines(&f), 0);
 }
+
+const CHECKOUT_WAIT: &str = "**Please fix login in this project** can't start yet. Another task is using this project.";
+
+#[test]
+fn a_job_waiting_for_the_checkout_says_so_once_and_then_starts() {
+    for mode in [TaskMode::InPlace, TaskMode::Isolated] {
+        let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+        let root = std::path::Path::new(&f.input.project.cwd);
+        let hold = |host: &Host| f._runtime.block_on(host.checkout_gate(root).acquire("test-blocker", Default::default())).unwrap();
+        let blocker = hold(&f.host);
+        f.host.checkout_wait_notice_ms.store(50, Ordering::SeqCst);
+        let queued = queued_job(&f, mode);
+        f.host.redispatch_recovered_queued().unwrap();
+        soon("the wait to be reported", || !reports(&f, &queued.id).is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        f.host.redispatch_recovered_queued().unwrap();
+        let waiting = f.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+        assert_eq!((waiting.status, waiting.attempts.len()), (TaskStatus::Queued, 0));
+        assert_eq!(reports(&f, &queued.id), vec![CHECKOUT_WAIT.to_owned()], "{mode:?}");
+
+        // The service restarts while the job still waits.
+        let restarted = Host::try_new(HostPaths {data: f.base.join("data"), downloads: None}, f._runtime.handle().clone()).unwrap();
+        let blocker_again = hold(&restarted);
+        restarted.checkout_wait_notice_ms.store(50, Ordering::SeqCst);
+        restarted.redispatch_recovered_queued().unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        restarted.redispatch_recovered_queued().unwrap();
+        let still = restarted.assistant_tasks.get(&queued.id).unwrap().unwrap();
+        assert_eq!(still.result_data.as_ref().unwrap()["startProblem"], waiting.result_data.as_ref().unwrap()["startProblem"], "{mode:?}");
+        assert_eq!(reports(&f, &queued.id), vec![CHECKOUT_WAIT.to_owned()], "{mode:?} after a restart");
+
+        drop(blocker_again);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let finished = loop {
+            let task = restarted.assistant_tasks.get(&queued.id).unwrap().unwrap();
+            if !matches!(task.status, TaskStatus::Queued | TaskStatus::Running) { break task }
+            assert!(Instant::now() < deadline, "{mode:?}: {task:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(finished.status, TaskStatus::ReadyForReview, "{mode:?}: {:?}", finished.result);
+        assert!(finished.result_data.as_ref().unwrap().get("startProblem").is_none(), "{mode:?}");
+        // The first host stands in for the stopped service, so its wait never ends.
+        f.host.assistant_runs.lock().unwrap().get(&queued.id).unwrap().stop.store(true, Ordering::SeqCst);
+        drop(blocker);
+    }
+}
+
+#[test]
+fn a_short_or_paused_wait_for_the_checkout_says_nothing() {
+    for paused in [false, true] {
+        let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+        let gate = f.host.checkout_gate(std::path::Path::new(&f.input.project.cwd));
+        let blocker = f._runtime.block_on(gate.acquire("test-blocker", Default::default())).unwrap();
+        if paused { f.host.checkout_wait_notice_ms.store(500, Ordering::SeqCst); }
+        let queued = queued_job(&f, TaskMode::InPlace);
+        f.host.dispatch_queued(&queued).unwrap();
+        if paused { f.host.change_assistant(&f.input.assistant_id, |a| { a.paused = true; Ok(()) }).unwrap(); }
+        std::thread::sleep(Duration::from_millis(1_200));
+        assert!(reports(&f, &queued.id).is_empty(), "paused={paused}");
+        if paused {
+            // It is said once the assistant runs again and the wait goes on.
+            f.host.change_assistant(&f.input.assistant_id, |a| { a.paused = false; Ok(()) }).unwrap();
+            soon("the wait to be reported", || !reports(&f, &queued.id).is_empty());
+        }
+        f.host.assistant_runs.lock().unwrap().get(&queued.id).unwrap().stop.store(true, Ordering::SeqCst);
+        drop(blocker);
+    }
+}
+
+#[test]
+fn a_start_problem_ends_as_a_sentence() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let mut job = queued_job(&f, TaskMode::Isolated);
+    job.status = TaskStatus::NeedsYou;
+    let said = |reason: &str| crate::personal_worker::delegation_reports::start_report(&job, reason);
+    for (reason, shown) in [
+        ("npm ci failed", "npm ci failed."),
+        ("fatal: bad object (exit 128)\n", "fatal: bad object (exit 128)."),
+        ("It stopped.", "It stopped."),
+        ("Which one?", "Which one?"),
+        ("Git said \"no.\"", "Git said \"no.\""),
+    ] {
+        assert_eq!(said(reason), format!("**Please fix login in this project** needs you before it can start. {shown} Open the task to continue."));
+    }
+}

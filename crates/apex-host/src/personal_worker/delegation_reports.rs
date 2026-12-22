@@ -51,7 +51,15 @@ pub(crate) fn start_problem(task:&AssistantTask) -> Option<String> {
     task.result_data.as_ref()?["startProblem"]["reason"].as_str().map(str::to_owned)
 }
 
+/// Git and npm errors often end without a full stop, and more text follows.
+fn sentence(reason:&str) -> String {
+    let reason=reason.trim_end();
+    let end=reason.trim_end_matches(['"','\'','`',')',']','”','’']);
+    if end.ends_with(['.','!','?','…',':',';']) {reason.to_owned()} else {format!("{reason}.")}
+}
+
 pub(crate) fn start_report(task:&AssistantTask,reason:&str) -> String {
+    let reason=sentence(reason);
     let title=task.destination.as_ref().and_then(|d|d.new_thread_title.as_deref()).map(str::trim).filter(|t|!t.is_empty()).map(str::to_owned)
         .unwrap_or_else(||task.original_request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect());
     match task.status {

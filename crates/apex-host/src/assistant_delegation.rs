@@ -410,6 +410,32 @@ impl crate::host::Host {
             }
         })
     }
+
+    /// Save and report that a job is waiting for another task's checkout. Says
+    /// whether that is settled: told now or before, or not this person's to hear.
+    pub(crate) fn save_checkout_wait(&self, id: &str) -> Result<bool,String> {
+        use crate::{assistant_service::CHECKOUT_BUSY,assistant_tasks::{DesiredState,TaskErrorKind,TaskStatus}};
+        let read=||self.assistant_tasks.get(id).map_err(|e|e.to_string());
+        // A job no assistant handed out must not need the personal file.
+        let Some(lineage)=read()?.and_then(|task|task.lineage) else {return Ok(true)};
+        let saved=self.change_personal(|assistants| {
+            let Some(task)=read()? else {return Ok(None)};
+            if task.status!=TaskStatus::Queued || !task.attempts.is_empty()
+                || task.result_data.as_ref().is_some_and(|data|data["deletedAtMs"].is_number() || data["startProblem"]["reason"]==CHECKOUT_BUSY) {return Ok(None)}
+            if task.control.desired_state!=DesiredState::Running
+                || !assistants.iter().any(|a|a.id==lineage.assistant.assistant_id&&a.host_id==lineage.assistant.host_id&&!a.paused) {return Ok(Some(false))}
+            let marked=crate::personal_worker::delegation_reports::with_start_problem(task.result_data.clone(),CHECKOUT_BUSY);
+            match self.assistant_tasks.set_result_data(&task.id,task.revision,&task.owner,Some(marked)) {
+                Ok(_) => Ok(Some(true)),
+                Err(error) if error.kind==TaskErrorKind::StaleRevision => Ok(Some(false)),
+                Err(error) => Err(error.to_string()),
+            }
+        })?;
+        // This also posts the report.
+        if saved==Some(true) {self.assistant_changed(&lineage.project.workspace_id);}
+        Ok(saved!=Some(false))
+    }
+
     pub(crate) fn delegated_worker_profiles(&self, task: &crate::assistant_tasks::AssistantTask) -> Result<Vec<apex_core::ParticipantConfig>, String> {
         if task.attempts.is_empty() && task.destination.as_ref().is_some_and(|destination| destination.new_thread) {
             return self.selected_handoff_profiles(task.destination.as_ref().unwrap(), &task.owner);
