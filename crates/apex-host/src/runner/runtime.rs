@@ -189,6 +189,10 @@ impl Host {
         if snapshot.is_terminal() {
             return Ok(false);
         }
+        // An archive in progress may yet fail: leave the runner as it is.
+        if self.is_archiving(room) {
+            return Ok(true);
+        }
         // A start that raced an archive can save a runner after archive removed
         // them; it must never dispatch once the chat is opened to be read.
         if self.refuse_archived_task_thread(room).is_err() {
@@ -311,6 +315,15 @@ impl Host {
             .begin_turn(vec![ParticipantId::new(worker)], Some(0))
             .await?
             .with_runner_context(context, false);
+        // Again, now the turn holds the room: see `mark_archiving`.
+        if self.refuse_archived_task_thread(room).is_err() {
+            drop(batch);
+            self.runner_service
+                .lock()
+                .unwrap()
+                .pause_reason(room, RunnerReason::Human, time)?;
+            return Ok(true);
+        }
         let current = self.runner_service.lock().unwrap().state(room)?;
         if !current.is_some_and(|s| {
             s.id == dispatch.key.runner_id

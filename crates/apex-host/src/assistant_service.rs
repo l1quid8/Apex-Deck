@@ -1259,9 +1259,28 @@ impl Host {
         self.assistant_changed(&owner.workspace_id);
     }
 
+    pub(crate) fn is_archiving(&self, thread: &str) -> bool {
+        self.archiving.lock().unwrap().contains(thread)
+    }
+
+    /// Ordering that keeps agents out of a thread being archived: the mark is
+    /// set before `room_lifecycle` is taken for teardown, and whoever admits a
+    /// turn checks again once it holds the room's handle. A handle that existed
+    /// before the mark is retired by the teardown (or makes it refuse as busy);
+    /// a newer one is checked after the mark. The mark is cleared only after
+    /// `archivedAtMs` is saved, so the check reads the mark first, then the
+    /// ledger. `archiving` is a leaf lock: nothing is taken while it is held.
+    pub(crate) fn mark_archiving(&self, thread: &str) -> ArchivingMark<'_> {
+        self.archiving.lock().unwrap().insert(thread.to_string());
+        ArchivingMark { host: self, thread: thread.to_string() }
+    }
+
     /// An archived task's chat is for reading. Every way of starting an agent
     /// in a thread that skips `assistant_continue_thread` asks this first.
     pub(crate) fn refuse_archived_task_thread(&self, id: &str) -> Result<(), String> {
+        if self.is_archiving(id) {
+            return Err(archived_message());
+        }
         let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? else {
             return Ok(());
         };
@@ -1800,6 +1819,8 @@ impl Host {
                 self.recover_task_operations(&task.id)?;
                 // The conversation stays; only what is running for it goes.
                 // Before the lease release, which a refusal here can't undo.
+                // Held to the end of this arm, past saving `archivedAtMs`.
+                let _archiving = task.execution_thread_id.as_deref().map(|child| self.mark_archiving(child));
                 if let Some(child) = &task.execution_thread_id {
                     self.retire_room_runtime(child)?;
                 }
@@ -2640,7 +2661,23 @@ fn archived_refusal(task: &AssistantTask) -> Option<String> {
     task.result_data
         .as_ref()
         .is_some_and(|data| !data["archivedAtMs"].is_null())
-        .then(|| "This task is archived, so it can't run again. You can still read the conversation.".into())
+        .then(archived_message)
+}
+
+fn archived_message() -> String {
+    "This task is archived, so it can't run again. You can still read the conversation.".into()
+}
+
+/// Holds a thread's archiving mark, so every way out of an archive clears it.
+pub(crate) struct ArchivingMark<'a> {
+    host: &'a Host,
+    thread: String,
+}
+
+impl Drop for ArchivingMark<'_> {
+    fn drop(&mut self) {
+        self.host.archiving.lock().unwrap().remove(&self.thread);
+    }
 }
 
 /// Why this task's worker chat can't start another turn, if it can't.
@@ -4048,6 +4085,28 @@ mod tests {
         let archived = f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
         assert!(archived.result_data.as_ref().unwrap()["archivedAtMs"].is_u64());
         assert_eq!(archived.result_data.as_ref().unwrap()["leaseHeld"], false);
+    }
+
+    #[test]
+    fn a_failed_archive_clears_the_archiving_mark() {
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-archive-mark");
+        let child = task.execution_thread_id.clone().unwrap();
+        let worktree = PathBuf::from(task.result_data.as_ref().unwrap()["executionPath"].as_str().unwrap());
+        std::fs::rename(worktree.join(".git"), worktree.join("git-link")).unwrap();
+        assert!(f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).is_err());
+        std::fs::rename(worktree.join("git-link"), worktree.join(".git")).unwrap();
+
+        assert!(f.host.archiving.lock().unwrap().is_empty());
+        assert_eq!(f.host.refuse_archived_task_thread(&child), Ok(()));
+        assert!(f.runtime.block_on(f.host.assistant_continue_thread(
+            &child,
+            Some("carry on".into()),
+            vec![ParticipantId::new("null")],
+            None,
+            None,
+            apex_core::GeneratedUiCapability::Unsupported,
+        )).unwrap());
     }
 
     #[test]

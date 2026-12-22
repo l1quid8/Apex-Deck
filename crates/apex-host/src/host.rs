@@ -253,6 +253,11 @@ pub struct Host {
     pub(crate) assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots,
     write_gates: Mutex<HashMap<PathBuf, apex_core::CheckoutWriteGate>>,
     room_lifecycle: Mutex<()>,
+    /// Task threads an archive is tearing down; see `mark_archiving`.
+    pub(crate) archiving: Mutex<std::collections::HashSet<String>>,
+    /// Runs once between a wake's first checks and it reopening the room.
+    #[cfg(test)]
+    wake_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) assistant_tasks: crate::assistant_tasks::AssistantTasks,
     pub(crate) project_memory: crate::project_memory::ProjectMemory,
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
@@ -575,6 +580,9 @@ impl Host {
             assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots::new(),
             write_gates: Mutex::default(),
             room_lifecycle: Mutex::default(),
+            archiving: Mutex::default(),
+            #[cfg(test)]
+            wake_hook: Mutex::default(),
             monitor_wake: Arc::new(tokio::sync::Notify::new()),
             monitor_clock: Mutex::new(None),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
@@ -2979,6 +2987,11 @@ impl Host {
             .lock()
             .unwrap()
             .start(input.clone(), now_ms)?;
+        // Again, now the runner is saved: see `mark_archiving`.
+        if let Err(refusal) = self.refuse_archived_task_thread(&input.id) {
+            self.runner_service.lock().unwrap().remove(&input.id)?;
+            return Err(refusal);
+        }
         if let crate::runner::service::RunnerMutation::Applied(snapshot) = &res {
             // One conversational line. Turn counts, call caps and dollar figures
             // stay in the snapshot for the panel; the thread just says what began.
@@ -7515,10 +7528,12 @@ impl Host {
         let error = Mutex::new(None);
         let batch = handle
             .runtime
-            .begin_post_with_speaker(
+            .begin_post_with_commit(
                 apex_core::Speaker::Bot(apex_core::ParticipantId::new("deck")),
                 &message_text,
                 Some(vec![bot_id]),
+                // Again, now the handle is held: see `mark_archiving`.
+                &|_| self.refuse_archived_task_thread(&thread_id),
                 &self.turn_sink(&thread_id, &handle, &error),
             )
             .await?;
@@ -17230,10 +17245,90 @@ done
         t.finish();
     }
 
+    /// Makes thread "r" the worker chat of an assistant task.
+    #[cfg(unix)]
+    fn bind_task_thread(t: &ShipThread, data: Option<serde_json::Value>) -> crate::assistant_tasks::AssistantTask {
+        use crate::assistant_tasks::{HandoffPreparation, TaskDestination, TaskMode, TaskOwner};
+        let owner = TaskOwner {
+            workspace_id: "workspace".into(),
+            cwd: t.repo.root().display().to_string(),
+            host_id: "local".into(),
+            conversation_id: "conversation".into(),
+        };
+        let task = t.host.assistant_tasks.prepare_handoff(HandoffPreparation {
+            request_id: "bound".into(), batch_id: "batch".into(), owner: owner.clone(), revision: 1,
+            original_request: "Fix it".into(), brief: "Fix it".into(),
+            destination: TaskDestination { thread_id: Some("r".into()), workers: vec!["a".into()], new_thread: false, new_thread_title: None },
+            mode: TaskMode::ReadOnly, review_criteria: vec![], lineage: None, context: None,
+        }).unwrap();
+        t.host.assistant_tasks.bind_execution(&task.id, task.revision, &owner, "r".into(), TaskMode::ReadOnly, data).unwrap()
+    }
+
+    #[cfg(unix)]
+    const ARCHIVED: &str = "This task is archived, so it can't run again. You can still read the conversation.";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_being_archived_refuses_wakes_and_stays_readable() {
+        let t = ship_thread("archiving-wake", &["a"], &[("a", Access::Full, &["On it."])]);
+        bind_task_thread(&t, None);
+        let a = ParticipantId::new("a");
+        let mark = t.host.mark_archiving("r");
+        let wake = t.runtime.block_on(t.host.wake_agent("r", &a, "@a fix the check".into()));
+        assert_eq!(wake, Err(ARCHIVED.to_string()));
+        let fold = t.runtime.block_on(t.host.start_reconcile_turn("r".into(), a.clone(), "Fix the conflict.".into()));
+        assert_eq!(fold, Err(ARCHIVED.to_string()));
+        t.host.room_state("r".into()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        t.host.runner_service.lock().unwrap().start(crate::runner::service::RunnerStartInput {
+            id: "r".into(),
+            request_id: "kept".into(),
+            expected_room_revision: None,
+            runner: crate::runner::service::RunnerStartPayload {
+                schema_version: crate::runner::SCHEMA_VERSION,
+                kind: crate::runner::RunnerKind::Loop,
+                objective: None,
+                prompt: Some("Check the build".into()),
+                interval_seconds: Some(3600),
+                workers: vec!["a".into()],
+                checker: None,
+                limits: crate::runner::RunnerLimits::default_loop_limits(),
+                checks: vec![],
+            },
+        }, now).unwrap();
+        assert!(t.runtime.block_on(t.host.runner_tick("r", now + 3_600_001)).unwrap());
+        assert!(t.host.runner_service.lock().unwrap().state("r").unwrap().is_some());
+        t.host.runner_service.lock().unwrap().remove("r").unwrap();
+        assert!(replies_from(&t, "a").is_empty());
+        assert!(!t.host.handle("r").unwrap().runtime.busy());
+        drop(mark);
+        t.runtime.block_on(t.host.wake_agent("r", &a, "@a fix the check".into())).unwrap();
+        t.until(|| !replies_from(&t, "a").is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wake_that_loses_to_a_completed_archive_starts_no_agent() {
+        let t = ship_thread("archive-wins-wake", &["a"], &[("a", Access::Full, &["On it."])]);
+        let task = bind_task_thread(&t, None);
+        let host = t.host.clone();
+        // A whole archive lands after the wake's first check.
+        *t.host.wake_hook.lock().unwrap() = Some(Box::new(move || {
+            let _mark = host.mark_archiving("r");
+            host.retire_room_runtime("r").unwrap();
+            host.assistant_tasks.set_result_data(&task.id, task.revision, &task.owner, Some(serde_json::json!({"archivedAtMs": 1}))).unwrap();
+        }));
+        let wake = t.runtime.block_on(t.host.wake_agent("r", &ParticipantId::new("a"), "@a fix the check".into()));
+        assert_eq!(wake, Err(ARCHIVED.to_string()));
+        assert!(replies_from(&t, "a").is_empty());
+        assert!(t.notes().is_empty());
+        t.finish();
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_archived_task_thread_is_not_watched_on_github() {
-        use crate::assistant_tasks::{HandoffPreparation, TaskDestination, TaskMode, TaskOwner};
         let t = ship_thread(
             "watch-archived",
             &["a"],
@@ -17246,19 +17341,7 @@ done
         // Looking this up fails before reaching GitHub, so a lookup shows.
         w.branch = "-unwatchable".into();
         assert!(w.pr.is_none());
-        let owner = TaskOwner {
-            workspace_id: "workspace".into(),
-            cwd: t.repo.root().display().to_string(),
-            host_id: "local".into(),
-            conversation_id: "conversation".into(),
-        };
-        let task = t.host.assistant_tasks.prepare_handoff(HandoffPreparation {
-            request_id: "watched".into(), batch_id: "batch".into(), owner: owner.clone(), revision: 1,
-            original_request: "Fix it".into(), brief: "Fix it".into(),
-            destination: TaskDestination { thread_id: Some("r".into()), workers: vec!["a".into()], new_thread: false, new_thread_title: None },
-            mode: TaskMode::ReadOnly, review_criteria: vec![], lineage: None, context: None,
-        }).unwrap();
-        t.host.assistant_tasks.bind_execution(&task.id, task.revision, &owner, "r".into(), TaskMode::ReadOnly, Some(serde_json::json!({"archivedAtMs": 1}))).unwrap();
+        bind_task_thread(&t, Some(serde_json::json!({"archivedAtMs": 1})));
 
         assert_eq!(t.runtime.block_on(t.host.watch_pull_request("r", w)), Ok(()));
         t.finish();
