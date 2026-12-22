@@ -92,6 +92,9 @@ test('pickGreenMainCommit chooses only the newest completed green push on main',
   assert.deepEqual(pickGreenMainCommit(runs), { commit: SHA_NEW, runId: 102, createdAt: '2026-11-24T07:20:00Z' });
   assert.equal(pickGreenMainCommit(runs, { targetSha: SHA_FAIL }), null);
   assert.equal(pickGreenMainCommit(runs, { targetSha: SHA_OLD })?.commit, SHA_OLD);
+  const dispatched = { ...runs[3], id: 106, event: 'workflow_dispatch', head_sha: SHA_FAIL, created_at: '2026-11-24T08:00:00Z' };
+  assert.equal(pickGreenMainCommit([dispatched, ...runs])?.runId, 106, 'the catch-up run for an auto-merged commit counts');
+  assert.equal(pickGreenMainCommit([{ ...dispatched, event: 'pull_request' }, ...runs])?.runId, 102);
 });
 
 test('planNightlyRelease skips an unchanged green main SHA and advances buildNumber when main changes', () => {

@@ -3,7 +3,7 @@
 # apex-deck-nightly-update-windows.json on the rolling `nightly` prerelease.
 # Stable Windows releases and their feed are untouched.
 #
-#   1. plan: newest `daemon.yml` push on main whose shared and Windows jobs are
+#   1. plan: newest full `daemon.yml` run on main whose shared and Windows jobs are
 #      green (Linux and macOS jobs are ignored); skip when the Windows feed
 #      already has that commit. buildNumber is the Windows feed's + 1.
 #   2. build: compile Apex Deck Nightly from that exact commit. No signing

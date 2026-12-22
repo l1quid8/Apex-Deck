@@ -30,6 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { MAIN_RUN_EVENTS } from './nightly-linux-release.mjs';
 import { nightlyIdentity } from '../desktop/channelIdentity.mjs';
 
 export const DEFAULT_REPO = 'l1quid8/apex-deck';
@@ -136,7 +137,7 @@ export function pickGreenMainCommit(runs, { targetSha = '' } = {}) {
     if (run.head_branch !== 'main') return false;
     if (run.status !== 'completed' || run.conclusion !== 'success') return false;
     if (!SHA40_RE.test(run.head_sha ?? '')) return false;
-    if (!targetSha && run.event && run.event !== 'push') return false;
+    if (!targetSha && run.event && !MAIN_RUN_EVENTS.includes(run.event)) return false;
     return true;
   });
   green.sort((a, b) => {

@@ -6,9 +6,11 @@ name: daemon
 
 # A pull request runs once, for the pull request. A push runs only on main, so
 # a branch with an open pull request no longer runs everything twice.
+# main-ci-catchup.yml dispatches it for auto-merged commits, which get no push run.
 on:
   push:
     branches: [main]
+  workflow_dispatch:
   pull_request:
 
 concurrency:
