@@ -1511,6 +1511,10 @@ fn handoff_receipt(document: &Document, input: &HandoffPreparation) -> Result<Op
     document.tasks.get(&receipt.task_id).cloned().map(Some).ok_or_else(|| TaskError::new(TaskErrorKind::Storage, "Prepared handoff task is missing."))
 }
 
+/// The refusal of a save made from a copy of the task that is no longer the
+/// latest. Nothing is wrong with the task; the writer has to read it again.
+pub(crate) const TASK_CHANGED: &str = "This task changed; reload it before acting.";
+
 fn check_owner_revision(
     task: &AssistantTask,
     expected_revision: u64,
@@ -1528,7 +1532,7 @@ fn check_owner_revision(
     if task.revision != expected_revision {
         return Err(TaskError::new(
             TaskErrorKind::StaleRevision,
-            "This task changed; reload it before acting.",
+            TASK_CHANGED,
         ));
     }
     Ok(())

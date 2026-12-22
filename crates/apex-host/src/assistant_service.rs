@@ -9,6 +9,7 @@ use crate::{
     assistant_git,
     assistant_tasks::{
         AssistantTask, HumanRequest, TaskDestination, TaskMode, TaskOutcome, TaskOwner, TaskStatus,
+        TASK_CHANGED,
     },
     host::Host,
 };
@@ -30,12 +31,20 @@ use tokio::{
     sync::{watch, Notify},
 };
 
+/// The pause before a start that lost to another save is tried again: 100 ms,
+/// doubling up to 51 s.
+pub(crate) fn moved_start_pause(tries: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(100 << tries.saturating_sub(1).min(9))
+}
+
+pub(crate) const NO_DESTINATION: &str = "This job has no destination chat to start in.";
+
 /// Lets a test act between two steps of a dispatch, once, for one data folder.
 #[cfg(test)]
 pub(crate) static DISPATCH_STEPS: Mutex<std::collections::BTreeMap<(PathBuf, &'static str), Box<dyn FnOnce() + Send>>> = Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(test)]
-fn dispatch_step(data: &Path, step: &'static str) {
+pub(crate) fn dispatch_step(data: &Path, step: &'static str) {
     let run = DISPATCH_STEPS.lock().unwrap().remove(&(data.to_path_buf(), step));
     if let Some(run) = run { run() }
 }
@@ -112,7 +121,7 @@ pub(crate) struct AssistantRun {
     pub error: Mutex<Option<String>>,
 }
 impl AssistantRun {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (stop_tx, _) = watch::channel(false);
         Self {
             stop: Arc::new(AtomicBool::new(false)),
@@ -670,10 +679,9 @@ impl Host {
         }
         if current.control.desired_state != crate::assistant_tasks::DesiredState::Running { return Err("The task is paused or cancelled.".into()); }
         self.validate_standing_delegation(&current)?;
-        if let Some(lineage) = &current.lineage {
-            self.validate_delegated_source(&current)?;
-            self.validate_delegated_task(lineage, true)?;
-            self.validate_delegated_worker_profiles(lineage, &self.delegated_worker_profiles(&current)?)?;
+        if current.lineage.is_some() {
+            let profiles = self.delegated_worker_profiles(&current);
+            self.change_personal(|assistants| self.check_delegated_start(assistants, &current, profiles))?;
         }
         Ok(())
     }
@@ -682,12 +690,22 @@ impl Host {
     /// announcement, a note or a pause can be saved while a dispatch waits, so
     /// the copy the dispatch began with cannot be used to write.
     fn fresh_queued_task(&self, id: &str) -> Result<AssistantTask, String> {
-        let task = self.assistant_tasks.get(id).map_err(|e|e.to_string())?.ok_or("Task unavailable.")?;
-        self.ensure_delegated_start(&task)?;
-        if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
-            return Err("This job is no longer waiting to start.".into());
+        // The check reads files and waits for locks, so the job can be saved
+        // while it runs. Then it is judged again.
+        for _ in 0..3 {
+            let task = self.assistant_tasks.get(id).map_err(|e|e.to_string())?.ok_or("Task unavailable.")?;
+            self.ensure_delegated_start(&task)?;
+            #[cfg(test)]
+            dispatch_step(self.data_dir(), "checked");
+            if self.assistant_tasks.get(id).map_err(|e|e.to_string())?.is_none_or(|latest| latest.revision != task.revision) {
+                continue;
+            }
+            if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
+                return Err("This job is no longer waiting to start.".into());
+            }
+            return Ok(task);
         }
-        Ok(task)
+        Err(TASK_CHANGED.into())
     }
 
     fn schedule_dispatch(
@@ -945,6 +963,8 @@ impl Host {
         if post_source_line {
             baseline_data["sourceLinkPosted"] = json!(true);
         }
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "bound");
         task = self
             .assistant_tasks
             .bind_execution(
@@ -977,10 +997,13 @@ impl Host {
         dispatch_step(self.data_dir(), "begin");
         // The last may-it-still-start check, on the copy the attempt claims.
         let task = self.fresh_queued_task(&task.id)?;
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "beginning");
         let (task, run_id) = self
             .begin_delegated_attempt(&task, owner)
             .map_err(|e| e.to_string())?;
         run.began.store(true, Ordering::SeqCst);
+        self.assistant_moved_starts.lock().unwrap().remove(&task.id);
         *self.handle(&child_id)?.task_run_id.lock().unwrap() = Some(run_id.clone());
         if post_source_line {
             self.append_assistant_note(&parent_id, task_started_line(&task.original_request, &self.agent_names(&child_id, &workers)))
@@ -1095,10 +1118,11 @@ impl Host {
                 data["checks"] = json!(input.checks);
                 data["executionPath"] = json!(owner.cwd);
                 data["leaseHeld"] = json!(false);
-                let data = crate::personal_worker::delegation_reports::with_start_problem(Some(data), &needs_you.message);
-                // Both saves under the personal lock: a report pass must not
-                // read the reason while the job still looks queued.
-                self.change_personal(|_| {
+                let handed_out = task.lineage.is_some();
+                if handed_out {
+                    data = crate::personal_worker::delegation_reports::with_start_problem(Some(data), &needs_you.message);
+                }
+                let save = || {
                     let marked = self
                         .assistant_tasks
                         .set_result_data(&task.id, task.revision, owner, Some(data))
@@ -1112,7 +1136,15 @@ impl Host {
                             Some(needs_you.message.clone()),
                         )
                         .map_err(|e| e.to_string())
-                })?;
+                };
+                // Both saves under the personal lock: a report pass must not
+                // read the reason while the job still looks queued. A job no
+                // assistant handed out must not need the personal file.
+                if handed_out {
+                    self.change_personal(|_| save())?;
+                } else {
+                    save()?;
+                }
                 self.assistant_runs.lock().unwrap().remove(&task.id);
                 run.finished.store(true, Ordering::SeqCst);
                 run.done.notify_waiters();
@@ -1186,6 +1218,8 @@ impl Host {
         if post_source_line {
             result_data["sourceLinkPosted"] = json!(true);
         }
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "bound");
         task = self
             .assistant_tasks
             .bind_execution(
@@ -1207,10 +1241,13 @@ impl Host {
         dispatch_step(self.data_dir(), "begin");
         // The last may-it-still-start check, on the copy the attempt claims.
         let task = self.fresh_queued_task(&task.id)?;
+        #[cfg(test)]
+        dispatch_step(self.data_dir(), "beginning");
         let (task, run_id) = self
             .begin_delegated_attempt(&task, owner)
             .map_err(|e| e.to_string())?;
         run.began.store(true, Ordering::SeqCst);
+        self.assistant_moved_starts.lock().unwrap().remove(&task.id);
         *self.handle(&child_id)?.task_run_id.lock().unwrap() = Some(run_id.clone());
         if post_source_line {
             self.append_assistant_note(&parent_id, task_started_line(&task.original_request, &self.agent_names(&child_id, &workers)))
@@ -1245,10 +1282,7 @@ impl Host {
             if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
                 continue;
             }
-            if let Err(reason) = self.dispatch_queued(&task) {
-                saved |= self.cancel_invalid_standing_queue(&task, &reason)?
-                    || self.save_start_refusal(&task.id, &reason)?;
-            }
+            saved |= self.redispatch_queued(&task)?;
         }
         if saved {
             self.reconcile_delegation_results()?;
@@ -1256,12 +1290,44 @@ impl Host {
         Ok(())
     }
 
+    /// Start one queued job, or deal with the refusal. Says whether it saved
+    /// something the person should be told.
+    fn redispatch_queued(self: &Arc<Self>, task: &AssistantTask) -> Result<bool, String> {
+        let Err(reason) = self.dispatch_queued(task) else { return Ok(false) };
+        Ok(self.cancel_invalid_standing_queue(task, &reason)? || self.save_start_refusal(task, &reason)?)
+    }
+
+    /// Try again soon a start that lost to another save, waiting longer each
+    /// time so a save that keeps failing cannot spin. It does not wait for the
+    /// personal worker, whose next pass can be a minute away.
+    fn retry_moved_start(self: &Arc<Self>, id: String) {
+        let tries = {
+            let mut moved = self.assistant_moved_starts.lock().unwrap();
+            let tries = moved.entry(id.clone()).or_insert(0);
+            *tries += 1;
+            *tries
+        };
+        let wait = moved_start_pause(tries);
+        let host = Arc::clone(self);
+        self.runtime().spawn(async move {
+            tokio::time::sleep(wait).await;
+            let Ok(Some(task)) = host.assistant_tasks.get(&id) else { return };
+            if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
+                return;
+            }
+            let told = host.redispatch_queued(&task).and_then(|saved| if saved { host.reconcile_delegation_results() } else { Ok(()) });
+            if let Err(error) = told {
+                eprintln!("Personal assistant delegated work: {error}");
+            }
+        });
+    }
+
     /// Start one queued job. Fails with the reason when the job cannot start
     /// yet, and leaves it as it was. An update's brief maintenance pause is not
     /// a reason: admission is refused quietly and a later pass starts the job.
     pub(crate) fn dispatch_queued(self: &Arc<Self>, task: &AssistantTask) -> Result<(), String> {
         self.ensure_delegated_start(task)?;
-        let Some(destination) = task.destination.clone() else { return Err("This job has no destination chat to start in.".into()) };
+        let Some(destination) = task.destination.clone() else { return Err(NO_DESTINATION.into()) };
         let owner = task.owner.clone();
         let data = task.result_data.clone().unwrap_or_else(|| json!({}));
         let profiles: Vec<ParticipantConfig> =
@@ -1293,7 +1359,7 @@ impl Host {
     }
 
     fn fail_dispatch(
-        &self,
+        self: &Arc<Self>,
         queued: &AssistantTask,
         owner: &TaskOwner,
         error: String,
@@ -1301,6 +1367,8 @@ impl Host {
     ) {
         // An attempt this dispatch did not begin belongs to whoever did.
         let began = run.began.load(Ordering::SeqCst);
+        // Another save made this dispatch's copy old. Nothing has failed.
+        let moved = !began && error == TASK_CHANGED;
         let current = self.assistant_tasks.get(&queued.id).ok().flatten();
         let started_elsewhere = current.as_ref().filter(|task| !began && !task.attempts.is_empty());
         // Their reservation has this task's name too, so leave it while in use.
@@ -1309,21 +1377,8 @@ impl Host {
                 || task.result_data.as_ref().is_some_and(|data| data["leaseHeld"] == true)
         });
         if let Some(task) = current.as_ref().filter(|_| started_elsewhere.is_none()) {
-            if task.status == TaskStatus::Queued && self.ensure_delegated_start(&task).is_ok() {
-                // Both saves under the personal lock, as for a blocked setup.
-                let _ = self.change_personal(|_| {
-                    let mut task = task.clone();
-                    if task.attempts.is_empty() {
-                        let marked = crate::personal_worker::delegation_reports::with_start_problem(task.result_data.clone(), &error);
-                        task = self
-                            .assistant_tasks
-                            .set_result_data(&task.id, task.revision, owner, Some(marked))
-                            .map_err(|e| e.to_string())?;
-                    }
-                    self.assistant_tasks
-                        .transition(&task.id, task.revision, owner, TaskStatus::Failed, Some(error.clone()))
-                        .map_err(|e| e.to_string())
-                });
+            if task.status == TaskStatus::Queued && !moved && self.ensure_delegated_start(&task).is_ok() {
+                self.fail_queued_task(&task.id, owner, &error);
             } else if task.status == TaskStatus::Running {
                 if let Some(attempt) = task.attempts.last() {
                     let _ = self.assistant_tasks.finish_attempt(
@@ -1366,6 +1421,37 @@ impl Host {
         run.finished.store(true, Ordering::SeqCst);
         run.done.notify_waiters();
         self.assistant_changed(&owner.workspace_id);
+        if moved && current.is_some_and(|task| task.status == TaskStatus::Queued && task.attempts.is_empty()) {
+            self.retry_moved_start(queued.id.clone());
+        }
+    }
+
+    fn fail_queued_task(&self, id: &str, owner: &TaskOwner, error: &str) {
+        // Read again: the check before this takes long enough for a save.
+        let Ok(Some(task)) = self.assistant_tasks.get(id) else { return };
+        if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
+            return;
+        }
+        let fail = |revision| {
+            self.assistant_tasks
+                .transition(id, revision, owner, TaskStatus::Failed, Some(error.to_owned()))
+                .map_err(|e| e.to_string())
+        };
+        // A job no assistant handed out has no one to tell, and must not need
+        // the personal file.
+        if task.lineage.is_none() {
+            let _ = fail(task.revision);
+            return;
+        }
+        // Both saves under the personal lock, as for a blocked setup.
+        let _ = self.change_personal(|_| {
+            let marked = crate::personal_worker::delegation_reports::with_start_problem(task.result_data.clone(), error);
+            let marked = self
+                .assistant_tasks
+                .set_result_data(id, task.revision, owner, Some(marked))
+                .map_err(|e| e.to_string())?;
+            fail(marked.revision)
+        });
     }
 
     /// Intercept a human post into an assistant-owned execution thread so a

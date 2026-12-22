@@ -249,6 +249,8 @@ pub struct Host {
     startup: Mutex<Option<Vec<String>>>,
     pub(crate) assistant_conversations: crate::assistant_conversation::ConversationStore,
     pub(crate) assistant_runs: Mutex<HashMap<String, Arc<crate::assistant_service::AssistantRun>>>,
+    /// Jobs whose start lost to another save, with how often in a row.
+    pub(crate) assistant_moved_starts: Mutex<HashMap<String, u32>>,
     pub(crate) assistant_apply: tokio::sync::Mutex<()>,
     pub(crate) assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots,
     write_gates: Mutex<HashMap<PathBuf, apex_core::CheckoutWriteGate>>,
@@ -571,6 +573,7 @@ impl Host {
             project_memory,
             assistant_conversations,
             assistant_runs: Mutex::default(),
+            assistant_moved_starts: Mutex::default(),
             assistant_apply: tokio::sync::Mutex::new(()),
             assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots::new(),
             write_gates: Mutex::default(),

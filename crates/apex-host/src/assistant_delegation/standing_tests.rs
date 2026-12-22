@@ -517,3 +517,215 @@ fn old_start_failures_stay_quiet() {
     f.host.redispatch_recovered_queued().unwrap();
     assert!(reports(&f, &queued.id).is_empty());
 }
+
+const TOOLS_OFF: &str = "Project delegation is no longer enabled.";
+
+#[test]
+fn a_refusal_that_cleared_before_the_save_writes_nothing() {
+    let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
+    let queued = approved_then_refused(&f);
+    set_tools(&f, ProjectTools::Full);
+    assert_eq!(f.host.save_start_refusal(&queued, TOOLS_OFF), Ok(false));
+    assert_eq!(f.host.assistant_tasks.get(&queued.id).unwrap().unwrap(), queued);
+}
+
+#[test]
+fn a_refusal_judged_on_an_older_copy_writes_nothing() {
+    let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
+    let queued = approved_then_refused(&f);
+    let changed = f.host.assistant_tasks.set_result_data(&queued.id, queued.revision, &queued.owner, queued.result_data.clone()).unwrap();
+    assert_eq!(f.host.save_start_refusal(&queued, TOOLS_OFF), Ok(false));
+    assert_eq!(f.host.assistant_tasks.get(&queued.id).unwrap().unwrap(), changed);
+    assert_eq!(f.host.save_start_refusal(&changed, TOOLS_OFF), Ok(true));
+}
+
+#[test]
+fn a_dispatch_that_begins_while_the_save_waits_is_left_alone() {
+    let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
+    let queued = approved_then_refused(&f);
+    let saving = f.host.change_personal(|_| {
+        let (host, judged) = (f.host.clone(), queued.clone());
+        let saving = std::thread::spawn(move || host.save_start_refusal(&judged, TOOLS_OFF));
+        // Long enough for the save to be waiting on the lock held here.
+        std::thread::sleep(Duration::from_millis(300));
+        f.host.assistant_runs.lock().unwrap().insert(queued.id.clone(), Arc::new(crate::assistant_service::AssistantRun::new()));
+        Ok(saving)
+    }).unwrap();
+    assert_eq!(saving.join().unwrap(), Ok(false));
+    assert_eq!(f.host.assistant_tasks.get(&queued.id).unwrap().unwrap(), queued);
+}
+
+/// Saves a note, as the person's own note action does.
+fn save_note(host: &Host, id: &str) {
+    let current = host.assistant_tasks.get(id).unwrap().unwrap();
+    let mut data = current.result_data.clone().unwrap();
+    data["queuedNotes"] = json!(["Keep the old login page."]);
+    host.assistant_tasks.set_result_data(id, current.revision, &current.owner, Some(data)).unwrap();
+}
+
+fn at_step(host: &Arc<Host>, step: &'static str, run: impl FnOnce() + Send + 'static) {
+    crate::assistant_service::DISPATCH_STEPS.lock().unwrap().insert((host.data_dir().to_path_buf(), step), Box::new(run));
+}
+
+fn queued_job(f: &Fixture, mode: TaskMode) -> AssistantTask {
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let mut queued = task(f, &receipt);
+    if mode == TaskMode::InPlace {
+        let mut data = queued.result_data.clone().unwrap();
+        data["mode"] = json!(mode);
+        queued = f.host.assistant_tasks.set_result_data(&queued.id, queued.revision, &queued.owner, Some(data)).unwrap();
+    }
+    queued
+}
+
+/// An approved project job that no assistant handed out.
+fn project_job(f: &Fixture) -> AssistantTask {
+    let monitor = f.host.monitor_get("workspace").unwrap().unwrap();
+    let owner = TaskOwner { workspace_id: monitor.workspace_id, cwd: monitor.cwd, host_id: monitor.host_id, conversation_id: monitor.conversation_id };
+    let proposed = f.host.assistant_tasks.create_proposal(owner.clone(), "Fix login".into(), "Fix login".into()).unwrap();
+    let queued = f.host.assistant_tasks.set_destination(&proposed.id, proposed.revision, &owner, f.input.destination.clone(), "Fix login".into()).unwrap();
+    let mut data = queued.result_data.clone().unwrap();
+    data["mode"] = json!(TaskMode::Isolated);
+    f.host.assistant_tasks.set_result_data(&queued.id, queued.revision, &owner, Some(data)).unwrap()
+}
+
+/// Waits past the moment a dispatch gives up and leaves the job queued.
+fn assert_finishes_with_the_note(f: &Fixture, id: &str, case: &str) {
+    let finished = wait_for(f, id);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let finished = if finished.status == TaskStatus::Queued {
+        loop {
+            let task = f.host.assistant_tasks.get(id).unwrap().unwrap();
+            if !matches!(task.status, TaskStatus::Queued | TaskStatus::Running) { break task }
+            assert!(Instant::now() < deadline, "{case}: {task:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    } else { finished };
+    assert_eq!(finished.status, TaskStatus::ReadyForReview, "{case}: {:?}", finished.result);
+    assert_eq!(finished.attempts.len(), 1, "{case}");
+    assert_eq!(finished.result_data.as_ref().unwrap()["queuedNotes"], json!(["Keep the old login page."]), "{case}");
+    assert!(finished.result_data.as_ref().unwrap().get("startProblem").is_none(), "{case}");
+}
+
+#[test]
+fn a_note_saved_between_the_start_check_and_its_return_is_kept() {
+    for step in ["bind", "begin"] {
+        for mode in [TaskMode::Isolated, TaskMode::InPlace] {
+            let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+            let queued = queued_job(&f, mode);
+            let (host, id) = (f.host.clone(), queued.id.clone());
+            at_step(&f.host, step, move || {
+                let inner = host.clone();
+                at_step(&host, "checked", move || save_note(&inner, &id));
+            });
+            f.host.dispatch_queued(&queued).unwrap();
+            assert_finishes_with_the_note(&f, &queued.id, &format!("{step} {mode:?}"));
+        }
+    }
+}
+
+#[test]
+fn a_job_saved_just_before_the_dispatch_writes_is_tried_again() {
+    for step in ["bound", "beginning"] {
+        for mode in [TaskMode::Isolated, TaskMode::InPlace] {
+            let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+            let queued = queued_job(&f, mode);
+            let (host, id) = (f.host.clone(), queued.id.clone());
+            at_step(&f.host, step, move || save_note(&host, &id));
+            f.host.dispatch_queued(&queued).unwrap();
+            assert_finishes_with_the_note(&f, &queued.id, &format!("{step} {mode:?}"));
+            assert!(!reports(&f, &queued.id).iter().any(|text| text.contains("start")), "{step} {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_project_job_without_an_assistant_is_tried_again_too() {
+    for step in ["bound", "beginning"] {
+        let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+        let queued = project_job(&f);
+        let (host, id) = (f.host.clone(), queued.id.clone());
+        at_step(&f.host, step, move || save_note(&host, &id));
+        f.host.dispatch_queued(&queued).unwrap();
+        assert_finishes_with_the_note(&f, &queued.id, step);
+    }
+}
+
+/// Saves the job every time a dispatch is about to write it, noting when.
+fn keep_saving(host: Arc<Host>, id: String, tries: Arc<std::sync::Mutex<Vec<Instant>>>, on: Arc<std::sync::atomic::AtomicBool>) {
+    at_step(&host.clone(), "bound", move || {
+        if !on.load(Ordering::SeqCst) { return }
+        tries.lock().unwrap().push(Instant::now());
+        save_note(&host, &id);
+        keep_saving(host, id, tries, on);
+    });
+}
+
+#[test]
+fn a_save_that_keeps_failing_is_tried_again_with_growing_pauses() {
+    use crate::assistant_service::moved_start_pause;
+    assert_eq!([1, 2, 3, 10, 40].map(|tries| moved_start_pause(tries).as_millis()), [100, 200, 400, 51_200, 51_200]);
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let queued = queued_job(&f, TaskMode::InPlace);
+    let tries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    keep_saving(f.host.clone(), queued.id.clone(), tries.clone(), on.clone());
+    f.host.dispatch_queued(&queued).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while tries.lock().unwrap().len() < 4 {
+        assert!(Instant::now() < deadline, "{} tries", tries.lock().unwrap().len());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    on.store(false, Ordering::SeqCst);
+    for (index, pair) in tries.lock().unwrap().windows(2).enumerate() {
+        let pause = moved_start_pause(index as u32 + 1);
+        assert!(pair[1] - pair[0] >= pause, "try {} came after {:?}", index + 2, pair[1] - pair[0]);
+    }
+    assert_finishes_with_the_note(&f, &queued.id, "after the saves stop");
+    assert!(f.host.assistant_moved_starts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_project_job_without_an_assistant_does_not_need_the_personal_file() {
+    for (case, expected) in [("no git", TaskStatus::Failed), ("setup", TaskStatus::NeedsYou)] {
+        let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+        if case == "setup" {
+            commit_files(&f, &[("package.json", r#"{"name":"held","version":"1.0.0"}"#), ("yarn.lock", "")]);
+        } else {
+            std::fs::remove_dir_all(std::path::Path::new(&f.input.project.cwd).join(".git")).unwrap();
+        }
+        let queued = project_job(&f);
+        std::fs::write(f.host.store().folder().join("personal-assistants.json.protected-fixture"), "not json").unwrap();
+        assert!(f.host.store().personal().is_err());
+        f.host.dispatch_queued(&queued).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while f.host.assistant_runs.lock().unwrap().contains_key(&queued.id) {
+            assert!(Instant::now() < deadline, "{case}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after = f.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+        assert_eq!(after.status, expected, "{case}: {:?}", after.result);
+        assert!(after.result.is_some(), "{case}");
+    }
+}
+
+#[test]
+fn a_job_saved_during_its_cancellation_does_not_stop_the_other_jobs() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let first = queued_job(&f, TaskMode::Isolated);
+    let mut input = f.input.clone();
+    input.delegation_id = "second".into();
+    input.expected_revision = f.host.personal_get(&input.assistant_id).unwrap().revision;
+    let second = task(&f, &f.host.prepare_personal_delegation(input).unwrap());
+    f.host.change_assistant(&f.input.assistant_id, |a| { a.profile.as_mut().unwrap().access = Access::Ask; Ok(()) }).unwrap();
+    let order: Vec<_> = f.host.assistant_tasks.list(None).unwrap().into_iter().map(|task| task.id).collect();
+    assert_eq!(order.len(), 2);
+    let (host, id) = (f.host.clone(), order[0].clone());
+    at_step(&f.host, "cancel", move || save_note(&host, &id));
+    f.host.redispatch_recovered_queued().unwrap();
+    let status = |id: &str| f.host.assistant_tasks.get(id).unwrap().unwrap().status;
+    assert_eq!(status(&order[1]), TaskStatus::Cancelled);
+    f.host.redispatch_recovered_queued().unwrap();
+    assert_eq!(status(&first.id), TaskStatus::Cancelled);
+    assert_eq!(status(&second.id), TaskStatus::Cancelled);
+}
