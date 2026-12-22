@@ -4583,7 +4583,7 @@ export function PhoneApp() {
           const sharing = provider ? room.configs.filter((other) => planProvider(other) === provider && planModel(other) === planModel(config)).length : 0;
           return (
             <BotSheet key={`${room.id}:${who.id}`} pull={botPanel.pull} who={who} config={config} reported={reported} apiModels={apiModels}
-              status={asking ? "Waiting for you" : turn ? `${toolLine(turnWords(turn, false, room.plan))} · ${elapsed(Math.max(0, Date.now() - turn.startedAt))}` : next ? "Answers your next message" : "Ready"}
+              status={asking ? "Waiting for you" : turn ? `${room.plan ? "Planning" : "Working"} · ${elapsed(Math.max(0, Date.now() - turn.startedAt))}` : next ? "Answers your next message" : "Ready"}
               statusWarn={asking} working={Boolean(turn)} asking={asking}
               meters={botMeters(provider, room.fill[who.id], planOf(room.plans, provider, planModel(config)), new Date(), gatewayPlan(config) ? null : account?.balance ?? null)}
               shared={provider && sharing > 1 ? `The plan is shared by all ${sharing} ${TOOL_WORDS[provider] ?? provider} agents in this thread.` : ""}

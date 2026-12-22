@@ -64,3 +64,22 @@ test("an agent's menu on the phone is outlined in its color all the way round, i
   assert.match(sheet.slice(0, sheet.indexOf("}")), /border: 1px solid var\(--agent-color, var\(--line\)\);/);
   assert.match(themes, /\[data-deck-theme="glass"\] \.ph-app \.ph-sheet\.ph-agent-pull-sheet \{ border-color: var\(--agent-color/);
 });
+
+test("an agent's menu on the phone hides its scrollbar and prevents sideways overflow", () => {
+  const body = css.slice(css.indexOf(".ph-agent-pull-sheet > .ph-sheet-body {"));
+  const block = body.slice(0, body.indexOf("}"));
+  assert.match(block, /overflow-x:\s*hidden;/);
+  assert.match(block, /scrollbar-width:\s*none;/);
+  assert.match(block, /overflow-wrap:\s*anywhere;/);
+  assert.match(css, /\.ph-agent-pull-sheet > \.ph-sheet-body::-webkit-scrollbar\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /\.ph-meters\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+  assert.match(css, /\.ph-speed\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
+});
+
+test("an agent's menu on the phone shows a short status instead of raw command text", () => {
+  const start = phone.indexOf("<BotSheet ");
+  const end = phone.indexOf("/>", start);
+  const block = phone.slice(start, end);
+  assert.match(block, /status=\{asking \? "Waiting for you" : turn \? `\$\{room\.plan \? "Planning" : "Working"\} · \$\{elapsed\(/);
+  assert.doesNotMatch(block, /toolLine\(turnWords\(/);
+});

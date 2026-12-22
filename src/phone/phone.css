@@ -649,7 +649,14 @@
 }
 .ph-agent-pull-sheet[data-unfold] { animation: ph-agent-unfold 200ms cubic-bezier(.2, .8, .2, 1); }
 .ph-agent-pull-back[data-preview] .ph-agent-pull-sheet { transition: none; }
-.ph-agent-pull-sheet > .ph-sheet-body { padding-bottom: 14px; }
+.ph-agent-pull-sheet > .ph-sheet-body {
+  padding-bottom: 14px;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  overflow-wrap: anywhere;
+}
+.ph-agent-pull-sheet > .ph-sheet-body::-webkit-scrollbar { display: none; }
+.ph-agent-pull-sheet .ph-srow strong { min-width: 0; overflow-wrap: anywhere; }
 @keyframes ph-agent-unfold { from { clip-path: inset(0 0 90% 0 round 14px); } }
 @media (prefers-reduced-motion: reduce) {
   .ph-agent-pull-sheet, .ph-agent-pull-sheet[data-unfold] { animation: none; transition: none; }
@@ -840,18 +847,19 @@
 /* A held bot's details. */
 .ph-bot-head { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; }
 .ph-bot-head .ph-grow { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.ph-bot-head strong { font-size: 17px; color: var(--agent-color, var(--text)); }
-.ph-bot-head small { font-size: 13px; color: var(--muted); }
+.ph-bot-head strong { font-size: 17px; color: var(--agent-color, var(--text)); overflow-wrap: anywhere; }
+.ph-bot-head small { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .ph-usage p { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; }
 .ph-usage p span:first-child { color: var(--muted); flex: none; }
 .ph-usage p span:last-child { text-align: right; }
 .ph-sheet-text.ph-quiet { font-size: 12px; margin-top: 10px; }
 
 /* A held bot's meters: context and each plan window as bars in its colour, amber when low. */
-.ph-meters { display: grid; gap: 12px; padding: 14px; }
-.ph-meter p { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
-.ph-meter p span { color: var(--muted); }
-.ph-meter p b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.ph-meters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 14px; }
+.ph-meter { min-width: 0; }
+.ph-meter p { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; min-width: 0; }
+.ph-meter p span { color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.ph-meter p b { font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .ph-meter.low p b { color: var(--amber); }
 .ph-meter-track { display: block; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .ph-meter-track i { display: block; height: 100%; border-radius: inherit; background: var(--who, var(--mint)); transition: width .3s ease; }
@@ -1485,7 +1493,7 @@
 .ph-term-sheet .ph-term-row { cursor: pointer; }
 .ph-term-sheet .ph-term-row:hover:not(:disabled) { background-color: var(--panel-2); border-color: var(--line); color: var(--text); }
 .ph-tabs-amber-dot { position: absolute; top: 7px; right: 14px; width: 8px; height: 8px; border-radius: 50%; background: #f7b74f; box-shadow: 0 0 0 2px var(--tab-backdrop, #000); }
-.ph-speed { padding: 6px 14px 10px; display: grid; gap: 8px; }
+.ph-speed { padding: 6px 14px 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .ph-speed .ph-segment { margin-bottom: 0; }
 .ph-speed small { color: var(--muted); font-size: 12px; }
 /* Access has four choices: a tighter font so "Read-only" fits on a 375pt screen. */
