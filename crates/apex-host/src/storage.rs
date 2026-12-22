@@ -700,8 +700,8 @@ impl Store {
         })
     }
 
-    /// An edit by the Assistant: only what was sent changes. Returns the
-    /// session and the profile as it was before.
+    /// An edit by the Assistant: only what was sent changes, inside `backend`
+    /// and `media` too. Returns the session and the profile as it was before.
     pub(crate) fn patch_admin_agent_profile(
         &self, patch: serde_json::Value, clear: &[crate::personal_admin::AgentField],
     ) -> Result<(serde_json::Value, serde_json::Value), String> {
@@ -716,11 +716,15 @@ impl Store {
             for (key, value) in patch.as_object().ok_or("Missing profile")? {
                 if key == "id" || value.is_null() { continue; }
                 let mut value = value.clone();
-                if key == "backend" {
-                    let sent = value.as_object_mut().ok_or("Invalid agent backend")?;
+                if key == "backend" || key == "media" {
+                    let sent = value.as_object_mut().ok_or_else(|| format!("Invalid agent {key}"))?;
                     sent.retain(|_, v| !v.is_null());
-                    // The same backend keeps the settings that weren't sent.
-                    if let Some(saved) = fields.get(key).filter(|saved| ["kind", "tool"].iter().all(|k| saved.get(k) == sent.get(*k))).and_then(|saved| saved.as_object()) {
+                    if key == "media" && sent.is_empty() { continue; }
+                    // The saved settings stay unless sent. A backend of another
+                    // kind or tool is replaced; unsent kind and tool are inherited.
+                    let same = |saved: &&serde_json::Map<String, serde_json::Value>| key == "media"
+                        || ["kind", "tool"].iter().all(|k| sent.get(*k).is_none_or(|v| saved.get(*k) == Some(v)));
+                    if let Some(saved) = fields.get(key).and_then(|saved| saved.as_object()).filter(same) {
                         let mut merged = saved.clone();
                         merged.append(sent);
                         value = merged.into();
@@ -730,14 +734,23 @@ impl Store {
             }
             for field in clear {
                 let key = field.key();
-                if !patch[key].is_null() {
+                let sent = if *field == AgentField::Model { &patch["backend"][key] } else { &patch[key] };
+                if !sent.is_null() {
                     return Err(format!("Choose either a new value or clear for {key}."));
                 }
-                // The agent editor expects every saved agent to have a persona.
-                if *field == AgentField::Persona {
-                    fields.insert(key.into(), "".into());
-                } else {
-                    fields.remove(key);
+                match field {
+                    // The agent editor expects every saved agent to have a persona.
+                    AgentField::Persona => { fields.insert(key.into(), "".into()); }
+                    AgentField::Model => {
+                        if let Some(backend) = fields.get_mut("backend").and_then(|v| v.as_object_mut()) {
+                            match backend.get("kind").and_then(|v| v.as_str()) {
+                                Some("agent") => { backend.remove(key); }
+                                Some("open_ai_compatible") => return Err("This agent's provider connection needs a model. Send a new one instead.".into()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => { fields.remove(key); }
                 }
             }
             // Declared from least to most: read, ask, edits, full.
@@ -747,7 +760,23 @@ impl Store {
             }
             let parsed: apex_core::ParticipantConfig = serde_json::from_value(next.clone())
                 .map_err(|err| format!("Invalid agent profile: {err}"))?;
-            crate::personal_admin::check_profile_binding(&parsed, profiles)?;
+            // A misspelled nested key would be saved and silently ignored.
+            let backend = serde_json::to_value(&parsed.backend).map_err(|err| err.to_string())?;
+            let media = serde_json::json!(schemars::schema_for!(apex_core::MediaSettings));
+            for (name, known) in [("backend", &backend), ("media", &media["properties"])] {
+                if let Some(key) = patch[name].as_object().and_then(|sent| sent.keys().find(|key| known.get(key.as_str()).is_none())) {
+                    return Err(format!("Unknown {name} field: {key}"));
+                }
+            }
+            let saved = serde_json::from_value::<apex_core::ParticipantConfig>(before.clone()).ok();
+            if saved.as_ref() == Some(&parsed) {
+                return Err("Nothing changed. To empty a field, list it in clear.".into());
+            }
+            if let Err(error) = crate::personal_admin::check_profile_binding(&parsed, profiles) {
+                let only_lower = (parsed.access as u8) < saved_access as u8
+                    && saved.is_some_and(|saved| saved.backend == parsed.backend);
+                return Err(if only_lower { "Change this agent's access in the agent editor.".into() } else { error });
+            }
             check_saved_mention(profiles, Some(index), &parsed)?;
             profiles[index] = next;
             Ok(before)
@@ -2662,7 +2691,9 @@ mod tests {
         assert_eq!(patched(json!({"id":"opus"}), &[AgentField::Voice]), expected);
 
         for backend in [json!({"kind":"agent","tool":"claude_code"}), json!({"kind":"agent","tool":"claude_code","model":null})] {
-            assert_eq!(patched(json!({"id":"opus","backend":backend}), &[]), original);
+            let mut expected = original.clone();
+            expected["display_name"] = json!("Opal");
+            assert_eq!(patched(json!({"id":"opus","display_name":"Opal","backend":backend}), &[]), expected);
         }
 
         let mut expected = original.clone();
@@ -2701,7 +2732,8 @@ mod tests {
         }
         // Nested nulls keep the saved address and key.
         seed(&api);
-        store.patch_admin_agent_profile(json!({"id":"opus","backend":{"kind":"open_ai_compatible","base_url":null,"api_key_env":null}}), &[]).unwrap();
+        store.patch_admin_agent_profile(json!({"id":"opus","display_name":"Opal","backend":{"kind":"open_ai_compatible","base_url":null,"api_key_env":null}}), &[]).unwrap();
+        api["display_name"] = json!("Opal");
         assert_eq!(saved(), api);
 
         seed(&original);
@@ -2711,6 +2743,120 @@ mod tests {
         store.save_session(&both).unwrap();
         assert!(store.patch_admin_agent_profile(json!({"id":"opus","display_name":"Sonny"}), &[]).unwrap_err().contains("already answers to"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Edits one saved agent in its own store. A refused edit must save nothing.
+    fn patch_agent(saved: &serde_json::Value, patch: serde_json::Value, clear: &[&str]) -> Result<serde_json::Value, String> {
+        let root = temp();
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("session.json");
+        std::fs::write(&file, serde_json::json!({"version":1,"profiles":[saved]}).to_string()).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let clear: Vec<crate::personal_admin::AgentField> = clear.iter().map(|name| serde_json::from_value(serde_json::json!(name)).unwrap()).collect();
+        let result = Store::new(root.clone()).patch_admin_agent_profile(patch, &clear);
+        if result.is_err() { assert_eq!(std::fs::read(&file).unwrap(), before); }
+        std::fs::remove_dir_all(root).unwrap();
+        result.map(|(session, _)| session["profiles"][0].clone())
+    }
+
+    fn coder(access: &str) -> serde_json::Value {
+        serde_json::json!({"id":"opus","display_name":"Opus","persona":"p","access":access,
+            "backend":{"kind":"agent","tool":"claude_code","model":"opus","later":1}})
+    }
+
+    fn painter() -> serde_json::Value {
+        serde_json::json!({"id":"art","display_name":"Art","access":"read",
+            "backend":{"kind":"open_ai_compatible","base_url":"https://saved.example/v1","model":"m","api_key_env":"SAVED_KEY"},
+            "media":{"aspect_ratio":"16:9","quality":"high","later":true}})
+    }
+
+    const NOTHING_CHANGED: &str = "Nothing changed. To empty a field, list it in clear.";
+
+    #[test]
+    fn admin_agent_patch_merges_media() {
+        use serde_json::json;
+        let saved = painter();
+        let mut expected = saved.clone();
+        expected["media"]["quality"] = json!("low");
+        assert_eq!(patch_agent(&saved, json!({"id":"art","media":{"quality":"low","aspect_ratio":null}}), &[]), Ok(expected));
+        for media in [json!({}), json!({"quality":null})] {
+            assert_eq!(patch_agent(&saved, json!({"id":"art","media":media}), &[]), Err(NOTHING_CHANGED.into()));
+            assert_eq!(patch_agent(&coder("read"), json!({"id":"opus","media":media}), &[]), Err(NOTHING_CHANGED.into()));
+        }
+        let mut expected = saved.clone();
+        expected.as_object_mut().unwrap().remove("media");
+        assert_eq!(patch_agent(&saved, json!({"id":"art"}), &["media"]), Ok(expected));
+    }
+
+    #[test]
+    fn admin_agent_patch_reports_an_edit_that_changes_nothing() {
+        use serde_json::json;
+        let saved = coder("full");
+        for patch in [json!({"id":"opus"}), json!({"id":"opus","persona":null}), json!({"id":"opus","display_name":"Opus","backend":{"kind":"agent","tool":"claude_code","model":null}})] {
+            assert_eq!(patch_agent(&saved, patch, &[]), Err(NOTHING_CHANGED.into()));
+        }
+        // Emptying what is already empty is no change either.
+        let bare = json!({"id":"opus","display_name":"Opus","effort":null,"backend":{"kind":"scripted"}});
+        assert_eq!(patch_agent(&bare, json!({"id":"opus"}), &["persona","effort","voice","model"]), Err(NOTHING_CHANGED.into()));
+    }
+
+    #[test]
+    fn admin_agent_patch_can_reset_the_model() {
+        use serde_json::json;
+        let saved = coder("ask");
+        let mut expected = saved.clone();
+        expected["backend"].as_object_mut().unwrap().remove("model");
+        assert_eq!(patch_agent(&saved, json!({"id":"opus"}), &["model"]), Ok(expected));
+        assert_eq!(patch_agent(&saved, json!({"id":"opus","backend":{"model":"sonnet"}}), &["model"]), Err("Choose either a new value or clear for model.".into()));
+        assert_eq!(patch_agent(&painter(), json!({"id":"art"}), &["model"]), Err("This agent's provider connection needs a model. Send a new one instead.".into()));
+        // Dropping the model of a protected agent changes what it runs.
+        assert!(patch_agent(&coder("full"), json!({"id":"opus"}), &["model"]).unwrap_err().contains("native agent editor"));
+    }
+
+    #[test]
+    fn admin_agent_patch_inherits_the_saved_backend_shape() {
+        use serde_json::json;
+        let saved = coder("ask");
+        let mut expected = saved.clone();
+        expected["backend"]["model"] = json!("sonnet");
+        for backend in [json!({"model":"sonnet"}), json!({"kind":"agent","model":"sonnet"}), json!({"tool":"claude_code","model":"sonnet"}), json!({"kind":null,"tool":null,"model":"sonnet"})] {
+            assert_eq!(patch_agent(&saved, json!({"id":"opus","backend":backend}), &[]), Ok(expected.clone()));
+        }
+        for backend in [json!({"tool":"codex"}), json!({"kind":"cli"})] {
+            assert!(patch_agent(&saved, json!({"id":"opus","backend":backend}), &[]).unwrap_err().starts_with("Invalid agent profile: missing field"));
+        }
+        // Inheriting the shape gives no way round the native editor.
+        assert!(patch_agent(&coder("full"), json!({"id":"opus","backend":{"model":"sonnet"}}), &[]).unwrap_err().contains("native agent editor"));
+        for backend in [json!({"model":"other"}), json!({"base_url":"https://other.example/v1"}), json!({"api_key_env":"OTHER_KEY"})] {
+            assert!(patch_agent(&painter(), json!({"id":"art","backend":backend}), &[]).unwrap_err().contains("native agent editor"));
+        }
+        let shell = json!({"id":"sh","display_name":"Sh","backend":{"kind":"cli","program":"/bin/cat","args":[]}});
+        for backend in [json!({"program":"/bin/sh"}), json!({"args":["-c"]})] {
+            assert!(patch_agent(&shell, json!({"id":"sh","backend":backend}), &[]).unwrap_err().contains("native agent editor"));
+        }
+        assert_eq!(patch_agent(&saved, json!({"id":"opus","backend":{"model":"sonnet"},"access":"full"}), &[]), Err("Raise this agent's access in the agent editor.".into()));
+    }
+
+    #[test]
+    fn admin_agent_patch_refuses_unknown_nested_keys() {
+        use serde_json::json;
+        for (backend, key) in [(json!({"modle":"sonnet"}), "modle"), (json!({"model":"sonnet","base_url":"https://x.example"}), "base_url"),
+            (json!({"kind":"scripted","later":2}), "later"), (json!({"Model":null}), "Model")] {
+            assert_eq!(patch_agent(&coder("read"), json!({"id":"opus","backend":backend}), &[]), Err(format!("Unknown backend field: {key}")));
+        }
+        assert_eq!(patch_agent(&painter(), json!({"id":"art","media":{"qualty":"low"}}), &[]), Err("Unknown media field: qualty".into()));
+    }
+
+    #[test]
+    fn admin_agent_patch_explains_a_refused_reduction() {
+        use serde_json::json;
+        const EDITOR: &str = "Change this agent's access in the agent editor.";
+        assert_eq!(patch_agent(&coder("full"), json!({"id":"opus","access":"edits"}), &[]), Err(EDITOR.into()));
+        let mut api = painter();
+        api["access"] = json!("full");
+        assert_eq!(patch_agent(&api, json!({"id":"art","access":"read"}), &[]), Err(EDITOR.into()));
+        // A backend change is still the reason when there is one.
+        assert!(patch_agent(&coder("full"), json!({"id":"opus","access":"edits","backend":{"model":"sonnet"}}), &[]).unwrap_err().contains("native agent editor"));
     }
 
     #[test]

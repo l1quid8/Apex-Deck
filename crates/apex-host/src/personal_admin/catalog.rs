@@ -41,6 +41,8 @@ struct AgentPatch {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AgentField {
     Persona,
+    /// `backend.model`, back to the tool's own default.
+    Model,
     Effort,
     Speed,
     Appearance,
@@ -51,6 +53,7 @@ impl AgentField {
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Persona => "persona",
+            Self::Model => "model",
             Self::Effort => "effort",
             Self::Speed => "speed",
             Self::Appearance => "appearance",

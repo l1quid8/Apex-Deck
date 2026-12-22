@@ -405,6 +405,27 @@ impl Host {
 
 type Outcome = (Value, String, Option<UiTarget>, Option<UndoPatch>);
 
+/// The profile fields an edit changed, compared as Deck reads them.
+fn changed_fields(before: &Value, after: &Value) -> String {
+    let read = |saved: &Value| {
+        serde_json::from_value::<apex_core::ParticipantConfig>(saved.clone())
+            .and_then(serde_json::to_value)
+            .unwrap_or_else(|_| saved.clone())
+    };
+    let (before, after) = (read(before), read(after));
+    let keys: std::collections::BTreeSet<&String> = [&before, &after]
+        .iter()
+        .filter_map(|profile| profile.as_object())
+        .flat_map(|fields| fields.keys())
+        .collect();
+    let changed: Vec<&str> = keys
+        .into_iter()
+        .filter(|key| before[key.as_str()] != after[key.as_str()])
+        .map(String::as_str)
+        .collect();
+    changed.join(", ")
+}
+
 fn string(args: &Value, name: &str) -> Result<String, String> {
     args[name]
         .as_str()
@@ -490,6 +511,10 @@ impl Host {
                 let target = UiTarget::Agents {
                     agent_id: Some(id.clone()),
                 };
+                let summary = match &before {
+                    Some(before) => format!("Updated saved agent: {}", changed_fields(before, &actual)),
+                    None => "Created saved agent".into(),
+                };
                 let undo = match before {
                     Some(profile) => UndoPatch::RestoreAgent {
                         profile,
@@ -501,17 +526,7 @@ impl Host {
                         expected: actual.clone(),
                     },
                 };
-                Ok((
-                    actual,
-                    if update {
-                        "Updated saved agent"
-                    } else {
-                        "Created saved agent"
-                    }
-                    .into(),
-                    Some(target),
-                    Some(undo),
-                ))
+                Ok((actual, summary, Some(target), Some(undo)))
             }
             "app.agent.delete" => {
                 let (session, profile) = self.store().delete_agent_profile(&string(args, "id")?)?;
@@ -977,6 +992,21 @@ mod tests {
             assert!(!call(&host, "app.agent.update", args).await.ok);
         }
         assert_eq!(saved(), original);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_edit_summary_names_what_changed() {
+        let (host, root) = fixture("agent-summary");
+        assert!(call(&host, "app.agent.create", json!({"profile":{"id":"maya","display_name":"Maya","persona":"p","backend":{"kind":"scripted"}}})).await.ok);
+        let edited = call(&host, "app.agent.update", json!({"profile":{"id":"maya","display_name":"May","effort":"high","persona":null}})).await;
+        assert!(edited.ok, "{:?}", edited.receipt.error);
+        assert_eq!(edited.receipt.summary, "Updated saved agent: display_name, effort");
+        let same = call(&host, "app.agent.update", json!({"profile":{"id":"maya","persona":null}})).await;
+        assert!(!same.ok);
+        assert_eq!(same.receipt.summary, "Nothing changed. To empty a field, list it in clear.");
+        assert!(same.receipt.undo.is_none());
+        assert!(host.personal_admin_undo("a", &same.receipt.id).await.is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
