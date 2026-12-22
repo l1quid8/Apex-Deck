@@ -62,8 +62,8 @@ test("the pill counts checklist progress, shows loop cadence, and flags check-in
     { id: "a", status: "done", evidence: [] }, { id: "b", status: "pending", evidence: [] },
   ] } })), "1/2");
   assert.equal(runnerStatusPill(snapshot({ kind: "loop", intervalSeconds: 600, phase: "scheduled" })), "10m");
-  assert.equal(runnerStatusPill(snapshot({ phase: "waiting" })), "Needs you");
-  assert.equal(runnerStatusPill(snapshot({ phase: "paused", reason: "limit", limitKind: "check_in" })), "Needs you");
+  assert.equal(runnerStatusPill(snapshot({ phase: "waiting" })), "Waiting for you");
+  assert.equal(runnerStatusPill(snapshot({ phase: "paused", reason: "limit", limitKind: "check_in" })), "Waiting for you");
   assert.equal(runnerStatusPill(snapshot({ kind: "loop", intervalSeconds: 90, phase: "scheduled" })), "90s");
 });
 

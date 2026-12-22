@@ -10,7 +10,7 @@ const base = { offline: false, paused: false, personalTasks: [], delegatedTasks:
 
 test('status counts personal and delegated together', () => {
   const status = assistantStatus({ ...base, personalTasks: [personal('needsYou')], delegatedTasks: [delegated('ready_for_review')] });
-  assert.deepEqual(status, { state: 'needs_you', needsYou: 2, failed: 0, working: 0, label: 'Needs you · 2' });
+  assert.deepEqual(status, { state: 'needs_you', needsYou: 2, failed: 0, working: 0, label: 'Waiting for you · 2' });
 });
 
 test('needs you outranks failed, failed outranks working', () => {

@@ -1172,7 +1172,7 @@ export function App() {
   const runnerVm = runnerSnapshot && !runnerSnapshot.dismissed ? runnerView(runnerSnapshot, Date.now()) : null;
   const runnerTabLabel = runnerVm ? (runnerVm.kind === "loop" ? "Loop" : "Goal") : undefined;
   const runnerAttention = runnerVm && !runnerVm.isTerminal && runnerVm.needsYou
-    ? { active: true, details: runnerVm.kind === "loop" ? "This loop needs you" : "This goal needs you" }
+    ? { active: true, details: runnerVm.kind === "loop" ? "This loop is waiting for you" : "This goal is waiting for you" }
     : undefined;
   /** The rail's Scheduled section: only loops that are still going, named by their thread. */
   const scheduled = useMemo(() => scheduledLoops(roomRunners, (roomId) => viewPanes.find((p) => p.id === roomId && p.kind === "chat")?.title), [roomRunners, viewPanes]);
@@ -1219,7 +1219,7 @@ export function App() {
       return target && id !== pane.id ? [{ id, title: `Pane ${index + 1} · ${target.title}` }] : [];
     });
     const externalReason = inDeckReason || popoutRefusal(pane) || (!window.apexDeck?.popout ? "Pop-outs need the Deck app." : undefined);
-    return { id: pane.id, title: pane.title, project: workspaces.find((workspace) => workspace.id === pane.workspaceId)?.name ?? "", kind: pane.kind as "chat" | "terminal", status: statusOf(pane), note: attention[pane.id]?.note ?? "", ready: attention[pane.id]?.kind === "done", readyCount: listed.filter((candidate) => candidate.workspaceId === pane.workspaceId && attention[candidate.id]?.kind === "done").length, needsCount: attention[pane.id]?.kind === "needs_input" ? projectNeeds.length : undefined, needsDetails: projectNeeds.map((candidate) => `${candidate.title}: ${attention[candidate.id]?.note ?? "Needs your response"}`).join("; "), navigation: { targets, inDeckReason, externalReason } };
+    return { id: pane.id, title: pane.title, project: workspaces.find((workspace) => workspace.id === pane.workspaceId)?.name ?? "", kind: pane.kind as "chat" | "terminal", status: statusOf(pane), note: attention[pane.id]?.note ?? "", ready: attention[pane.id]?.kind === "done", readyCount: listed.filter((candidate) => candidate.workspaceId === pane.workspaceId && attention[candidate.id]?.kind === "done").length, needsCount: attention[pane.id]?.kind === "needs_input" ? projectNeeds.length : undefined, needsDetails: projectNeeds.map((candidate) => `${candidate.title}: ${attention[candidate.id]?.note ?? "Waiting for you"}`).join("; "), navigation: { targets, inDeckReason, externalReason } };
   });
 
   /** Rearrange the panes in view into one of the ready-made layouts. */
@@ -2451,7 +2451,7 @@ export function App() {
         setAssistantTaskNeedsDetails((all) => {
           const details = snapshot.tasks
             .filter((task) => task.owner.conversationId === owner.conversationId && ["needs_you", "needs_clarification", "proposed"].includes(task.status))
-            .map((task) => `${task.status === "proposed" ? "Proposed" : task.status === "needs_clarification" ? "Needs clarification" : "Needs you"}: ${(task.originalRequest || task.brief).slice(0, 120)}`);
+            .map((task) => `${task.status === "proposed" ? "Proposed" : task.status === "needs_clarification" ? "Needs clarification" : "Waiting for you"}: ${(task.originalRequest || task.brief).slice(0, 120)}`);
           if (JSON.stringify(all[workspaceId] ?? []) === JSON.stringify(details)) return all;
           const next = { ...all };
           if (details.length) next[workspaceId] = details; else delete next[workspaceId];
@@ -2606,7 +2606,7 @@ export function App() {
     const routeHostId=host?.routeHostId??'';
     return deriveCompanionCatalog({owner,assistant:{id:owner.assistantId,hostId:summary?.ref.hostId??'',projects:summary?.projects??[]},routeHostId,authenticatedHostId:authenticatedProjectHost(routeHostId),catalog:chats.catalog,panes:viewPanes,workspaces,focusedPane,excluded:deleting,authenticatedHostForRoute:authenticatedProjectHost,canonicalProjectForWorkspace,threadStatus:(route,id)=>{
       const pane=viewPanes.find(p=>p.id===id&&workspaceHost(workspaces.find(w=>w.id===p.workspaceId)??{id:'',name:'',path:''})===route);
-      const state=pane&&threadStatus[pane.id];return state?.waiting?.length?'Needs you':state?.busy?'Working':state?'Idle':undefined;
+      const state=pane&&threadStatus[pane.id];return state?.waiting?.length?'Waiting for you':state?.busy?'Working':state?'Idle':undefined;
     }});
   }
   function companionChoiceFor(owner:AssistantRef,catalog:CompanionCatalog):CompanionSelection {

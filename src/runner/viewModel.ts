@@ -84,8 +84,8 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   }
 
   let stateLabel: string = snapshot.phase;
-  if (waiting) stateLabel = 'Needs you';
-  else if (snapshot.phase === 'paused') stateLabel = limitHit ? 'Limit hit' : needsYou ? 'Needs you' : 'Paused';
+  if (waiting) stateLabel = 'Waiting for you';
+  else if (snapshot.phase === 'paused') stateLabel = limitHit ? 'Limit hit' : needsYou ? 'Waiting for you' : 'Paused';
   else if (snapshot.phase === 'running') stateLabel = 'Running';
   else if (snapshot.phase === 'scheduled') stateLabel = 'Scheduled';
   else if (snapshot.phase === 'completed') stateLabel = 'Finished';
@@ -103,7 +103,7 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
   } else {
     activityLine = snapshot.checkpoint?.next || snapshot.checkpoint?.done || 'Working';
   }
-  if (waiting) activityLine = 'Waiting for your answer';
+  if (waiting) activityLine = 'Waiting for you';
   else if (isTerminal) activityLine = snapshot.phase === 'completed' ? 'Goal completed' : 'Ended';
   else if (hardLimit) activityLine = limitKind === 'cost' ? 'Cost cap reached' : limitKind === 'invocations' ? 'Call cap reached' : 'Limit reached';
   else if (snapshot.phase === 'paused') activityLine = isCheckIn ? 'Check-in' : 'Paused';
@@ -117,7 +117,7 @@ export function runnerView(snapshot: RunnerSnapshot | null, nowMs: number): Runn
       ? 'Limit hit'
       : snapshot.kind === 'loop'
         ? (snapshot.intervalSeconds ? formatInterval(snapshot.intervalSeconds) : 'Scheduled')
-        : hasChecklist ? `${checklistDone}/${checklistTotal}` : (needsYou ? 'Needs you' : snapshot.phase === 'paused' ? 'Paused' : 'Working');
+        : hasChecklist ? `${checklistDone}/${checklistTotal}` : (needsYou ? 'Waiting for you' : snapshot.phase === 'paused' ? 'Paused' : 'Working');
     headerPillLabel = `${name} · ${tail}`;
   }
 

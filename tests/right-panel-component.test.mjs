@@ -94,7 +94,7 @@ test('the runner tab takes the thread\'s own word, Goal or Loop', () => {
 
 test('the runner flag shows while a goal needs you, from another tab too, in the Tasks amber style', async () => {
   const state = { ...model.openTab(model.defaultPanel(), 'runner', 1), open: true, active: 'details' };
-  const flagged = render(state, {}, { runnerAttention: { active: true, details: 'This goal needs you' } });
+  const flagged = render(state, {}, { runnerAttention: { active: true, details: 'This goal is waiting for you' } });
   assert.ok(tabClassOf(flagged, 'runner').includes('has-attention'), 'the runner tab is flagged while Details is in front');
   assert.equal(tabClassOf(flagged, 'runner').includes('active'), false);
   assert.equal(tabClassOf(flagged, 'details').includes('has-attention'), false, 'only the runner tab carries it');

@@ -111,21 +111,21 @@ test('runnerHeaderPill distinguishes human pause, waiting approval, soft check-i
     0,
     31_000,
   );
-  assert.deepEqual(waitingGoal, { label: 'Goal · Needs you', attention: true, tone: 'waiting' });
+  assert.deepEqual(waitingGoal, { label: 'Goal · Waiting for you', attention: true, tone: 'waiting' });
 
   const softCheckIn = runnerHeaderPill(
     makeGoal({ phase: 'paused', reason: 'limit', limitKind: 'check_in' }),
     0,
     31_000,
   );
-  assert.deepEqual(softCheckIn, { label: 'Goal · Needs you', attention: true, tone: 'attention' });
+  assert.deepEqual(softCheckIn, { label: 'Goal · Waiting for you', attention: true, tone: 'attention' });
 
   const loopCheckIn = runnerHeaderPill(
     makeLoop({ phase: 'paused', reason: 'limit', limitKind: 'check_in' }),
     0,
     31_000,
   );
-  assert.deepEqual(loopCheckIn, { label: 'Loop · Needs you', attention: true, tone: 'attention' });
+  assert.deepEqual(loopCheckIn, { label: 'Loop · Waiting for you', attention: true, tone: 'attention' });
 
   const costCap = runnerHeaderPill(
     makeGoal({ phase: 'paused', reason: 'limit', limitKind: 'cost' }),

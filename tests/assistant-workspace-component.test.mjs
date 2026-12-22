@@ -177,7 +177,7 @@ test('legacy edits access stays explicit and is retained until the user chooses 
 });
 
 test('failed and interrupted delegated work stays visible in the session strip status',()=>{
- for(const [status,label] of [['failed','Failed · 1'],['interrupted','Failed · 1'],['needs_clarification','Needs you · 1']]){
+ for(const [status,label] of [['failed','Failed · 1'],['interrupted','Failed · 1'],['needs_clarification','Waiting for you · 1']]){
   const h=mount();const tree=h.workspace({lane:{name:'Null',hostName:'Mac',assistant:record,offline:false},section:'chat',onNavigate(){},chat:'chat',projects:'projects',editor:'editor',delegatedTasks:[{status}]});
   assert.equal(text(find(tree,n=>n.props.className==='assistant-session-status')),label);
  }
@@ -230,7 +230,7 @@ test('there is no Chat/Work tab strip at all',()=>{
 test('status counts work that needs you and failed work',()=>{
  const tree=header(headerLane({tasks:[{id:'t',status:'needsYou',goal:'g',updatedAt:1}]}),{delegatedTasks:[{id:'d',status:'failed',originalRequest:'x',workers:[],updatedAtMs:1}]});
  const status=find(tree,n=>n.props?.className==='assistant-session-status');
- assert.equal(text(status),'Needs you · 1');assert.equal(status.props['data-state'],'needs_you');
+ assert.equal(text(status),'Waiting for you · 1');assert.equal(status.props['data-state'],'needs_you');
 });
 test('menu holds Projects & access, Browser, Memory, Settings and Pause, with no runtime popover left',()=>{
  assert.deepEqual(all(header(headerLane()),n=>n.props?.role==='menuitem').map(text),['Apex AssistantReady','Projects & access','Browser','Memory','Settings','Pause']);

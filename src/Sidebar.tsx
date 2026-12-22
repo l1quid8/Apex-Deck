@@ -447,7 +447,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
           <button type="button" key={`scheduled:${item.roomId}`} className="scheduled-row" data-scheduled-room={item.roomId}
             title={`${item.title} · ${item.status}${item.cadence ? ` · every ${item.cadence}` : ""}`}
             onClick={() => props.onOpenScheduled?.(item.roomId)}>
-            <span className={`scheduled-dot ${item.status.toLowerCase().replace(" ", "-")}`} aria-hidden="true" />
+            <span className={`scheduled-dot ${item.status.toLowerCase().replaceAll(" ", "-")}`} aria-hidden="true" />
             <span className="scheduled-title">{item.title}</span>
             {item.cadence && <span className="scheduled-cadence">{item.cadence}</span>}
             <span className="scheduled-status">{item.status}</span>

@@ -79,7 +79,7 @@ export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer 
     return () => { for (const off of unsubs) off(); };
   }, [covered, connectedKey]);
   const count = terminalList?.owners === connectedKey ? terminalList.count : undefined;
-  const codeDetail = terminalNeedsAnswer ? "A terminal needs you" : count === undefined ? "Tap to open · hold to switch"
+  const codeDetail = terminalNeedsAnswer ? "Waiting for you" : count === undefined ? "Tap to open · hold to switch"
     : `${count} open ${count === 1 ? "terminal" : "terminals"}`;
   const projects = reviewProjects(onlineHosts, workspaces);
   const projectKeys = JSON.stringify(projects.map(project => project.key));
@@ -116,7 +116,7 @@ export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer 
   const tiles = [
     { item: "agents", title: "Agents", detail: agentCount === undefined ? "Agents and assistants" : `${agentCount} ${agentCount === 1 ? "agent" : "agents"}`, Icon: Command, tone: "mint", attention: false, keywords: "agents assistants" },
     { item: "code", title: "Code", detail: codeDetail, Icon: Terminal, tone: "cyan", attention: terminalNeedsAnswer, keywords: "code terminal terminals" },
-    { item: "tasks", title: "Tasks", detail: taskCount ? `${taskCount} ${taskCount === 1 ? "needs" : "need"} you` : "Nothing needs you", Icon: CheckCircle, tone: "amber", attention: taskAttention, keywords: "tasks todos" },
+    { item: "tasks", title: "Tasks", detail: taskCount ? `${taskCount} waiting for you` : "Nothing waiting for you", Icon: CheckCircle, tone: "amber", attention: taskAttention, keywords: "tasks todos" },
     { item: "library", title: "Library", detail: "Files and images", Icon: Folder, tone: "plain", attention: false, keywords: "library files images" },
     { item: "review", title: "Code Review", detail: reviewDetail, Icon: GitBranch, tone: "review", attention: reviewAttention, keywords: "code review awaiting review needs attention pull requests" },
     { item: "finance", title: "Finance", detail: financeDetail, Icon: CreditCard, tone: "mint", attention: false, keywords: "finance bank cards spending purchases transactions plaid" },

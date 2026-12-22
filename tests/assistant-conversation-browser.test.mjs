@@ -44,7 +44,7 @@ test('round 1 handoff replies, pills, and popover stay literal', () => {
 
   assert.equal(deriveHandoffPill(handoffTask({ status: 'proposed', attempts: [] })).label, 'needs your OK');
   assert.deepEqual(deriveHandoffPill(handoffTask({ status: 'proposed', attempts: [] })).availableActions, ['open']);
-  assert.equal(deriveHandoffPill(handoffTask({ status: 'needs_you' })).label, 'Hyke · needs you');
+  assert.equal(deriveHandoffPill(handoffTask({ status: 'needs_you' })).label, 'Hyke · waiting for you');
   assert.equal(deriveHandoffPill(handoffTask({ status: 'failed' })).label, "Hyke · couldn't finish");
   assert.deepEqual(deriveHandoffPill(handoffTask({ status: 'failed' })).availableActions, ['open']);
   assert.equal(deriveHandoffPill(handoffTask({ status: 'queued', attempts: [] })).label, 'Hyke · queued');

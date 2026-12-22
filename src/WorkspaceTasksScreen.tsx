@@ -5,10 +5,10 @@ import type { AssistantTaskSnapshot } from './assistantTaskModel.ts';
 import type { ParticipantConfig } from './types.ts';
 import { parseTaskQuickAdd, proposeWorkerTask, type TaskDelegationTarget, type TaskDelegationDraft, type TaskWorkerThreadCreator } from './taskManagerDelegation.ts';
 import { assistantIdentityKey, projectIdentityKey } from './assistantIdentity.ts';
-import { collectWorkspaceTasks, filterWorkspaceTasks, canPurgeWorkspaceTask, purgeWorkspaceTasks, guardWorkspaceTaskBackend, type WorkspaceTaskRow, type PersonalTaskSource } from './workspaceTasks.ts';
+import { collectWorkspaceTasks, filterWorkspaceTasks, canPurgeWorkspaceTask, purgeWorkspaceTasks, guardWorkspaceTaskBackend, workspaceTaskStatusWords, type WorkspaceTaskRow, type PersonalTaskSource } from './workspaceTasks.ts';
 import './workspace-tasks.css';
 
-const GROUPS = [{ id: 'waiting', label: 'Needs you' }, { id: 'working', label: 'In progress' }, { id: 'scheduled', label: 'Scheduled' }, { id: 'done', label: 'Done' }] as const;
+const GROUPS = [{ id: 'waiting', label: 'Waiting for you' }, { id: 'working', label: 'In progress' }, { id: 'scheduled', label: 'Scheduled' }, { id: 'done', label: 'Done' }] as const;
 function readCollapsed(): Set<string> {
   try { const value: unknown = JSON.parse(localStorage.getItem('apex.workspace-tasks.collapsed-v2') ?? '["done"]'); return new Set(Array.isArray(value) ? value.filter((key): key is string => typeof key === 'string') : ['done']); }
   catch { return new Set(['done']); }
@@ -182,7 +182,7 @@ export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRo
             {selecting ? <input type="checkbox" aria-label={`Select ${row.title}`} checked={picks.has(row.key)} disabled={!deletable(row)} onChange={() => pick(row)} /> : <span className="workspace-task-dot" data-state={row.group} aria-hidden="true" />}
             <button type="button" className="workspace-task-row" onClick={() => selecting ? pick(row) : setSelected(row.key)}>
               <strong title={row.title}>{row.title}</strong><time dateTime={new Date(row.updatedAt).toISOString()} title={`${row.source === 'schedule' ? 'Created' : 'Last updated'} ${new Date(row.updatedAt).toLocaleString()}`}>{new Date(row.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</time>
-              <span className="muted">{row.assistantName} · {row.projectName} · {row.status.replaceAll('_', ' ')}{row.dismissed ? ' · Dismissed' : ''}{row.offline ? ` · Offline · Last observed ${new Date(row.observedAt).toLocaleString()}` : ''}</span>
+              <span className="muted">{row.assistantName} · {row.projectName} · {workspaceTaskStatusWords(row)}{row.dismissed ? ' · Dismissed' : ''}{row.offline ? ` · Offline · Last observed ${new Date(row.observedAt).toLocaleString()}` : ''}</span>
             </button>
             {!selecting && <button type="button" className="workspace-task-trash" aria-label={`Delete ${row.title}`} title={deletable(row) ? 'Delete permanently' : 'Reconnect, finish or stop this task before deleting'} disabled={!deletable(row)} onClick={() => confirm([row])}>×</button>}
           </li>)}</ul>

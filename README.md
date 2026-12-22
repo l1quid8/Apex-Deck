@@ -40,7 +40,7 @@ teammate in **Chat** and it plans the work, hands it to your agents in its
 projects, waits for your Approve where needed, and brings the result back as a
 card you review in one step. **Work** lists what needs you, what is running,
 its projects and what finished. Teammates keep memory, rules and schedules,
-and one status (Needs you, Failed, Working, Paused, Offline) shows the same
+and one status (Waiting for you, Failed, Working, Paused, Offline) shows the same
 everywhere. See [docs/apexagent-delegation.md](docs/apexagent-delegation.md).
 
 **Voice calls.** The microphone beside Send starts a call with a bot in the

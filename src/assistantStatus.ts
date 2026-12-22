@@ -30,7 +30,7 @@ export function assistantStatus(input: { offline: boolean; paused: boolean; pers
   for (const task of input.delegatedTasks) { const bucket = delegatedBucket(task); if (bucket) count[bucket]++; }
   const { needsYou, failed, working } = count;
   const state: AssistantStatusState = input.offline ? 'offline' : input.paused ? 'paused' : needsYou ? 'needs_you' : failed ? 'failed' : working ? 'working' : 'ready';
-  const label = { offline: 'Offline', paused: 'Paused', needs_you: `Needs you · ${needsYou}`, failed: `Failed · ${failed}`, working: `Working · ${working}`, ready: 'Ready' }[state];
+  const label = { offline: 'Offline', paused: 'Paused', needs_you: `Waiting for you · ${needsYou}`, failed: `Failed · ${failed}`, working: `Working · ${working}`, ready: 'Ready' }[state];
   return { state, needsYou, failed, working, label };
 }
 

@@ -26,7 +26,7 @@ test('task owner matching checks the whole workspace and conversation binding', 
 
 test('task status and absent usage are rendered explicitly', () => {
   assert.equal(taskStatusLabel('ready_for_review'), 'Ready for review');
-  assert.equal(taskStatusLabel('needs_you'), 'Needs you');
+  assert.equal(taskStatusLabel('needs_you'), 'Waiting for you');
   assert.equal(taskUsageLabel(undefined), 'Usage: Unknown');
   assert.equal(taskUsageLabel({ inputTokens: 120, outputTokens: 30, costMicros: null }), 'Usage: 120 in · 30 out · cost Unknown');
 });

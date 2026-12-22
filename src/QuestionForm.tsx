@@ -47,7 +47,7 @@ export function QuestionForm(props: QuestionFormProps) {
   }
   const who = props.nameOf(view.ask.id);
   if (props.collapsed) {
-    return <button type="button" className="qform qform-collapsed" onClick={props.onExpand}>{who} is waiting on you</button>;
+    return <button type="button" className="qform qform-collapsed" onClick={props.onExpand}>{who} is waiting for you</button>;
   }
   return <Asking key={view.ask.request} {...props} view={view} who={who} />;
 }

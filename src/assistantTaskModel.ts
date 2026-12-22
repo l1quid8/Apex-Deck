@@ -139,7 +139,7 @@ export function isTaskOwnedBy(task: Pick<AssistantTask, 'owner'>, owner: Assista
 export function taskStatusLabel(status: AssistantTaskStatus | string): string {
   const labels: Record<string, string> = {
     proposed: 'Proposed', needs_clarification: 'Needs clarification', queued: 'Queued', running: 'Running',
-    needs_you: 'Needs you', ready_for_review: 'Ready for review', applying: 'Applying', done: 'Done',
+    needs_you: 'Waiting for you', ready_for_review: 'Ready for review', applying: 'Applying', done: 'Done',
     failed: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted',
   };
   return labels[status] ?? status.replaceAll('_', ' ');

@@ -24,7 +24,7 @@ test('a missing or nonsense cadence is blank, never NaN', () => {
 });
 
 test('only unfinished phases get a word', () => {
-  assert.equal(loopStatus('waiting'), 'Needs you');
+  assert.equal(loopStatus('waiting'), 'Waiting for you');
   assert.equal(loopStatus('running'), 'Running');
   assert.equal(loopStatus('scheduled'), 'Scheduled');
   assert.equal(loopStatus('paused'), 'Paused');
@@ -64,7 +64,7 @@ test('needs-you first, then running, then the next check, then paused', () => {
     needs: loop({ phase: 'waiting' }),
   };
   const rows = scheduledLoops(runners, titles({ paused: 'p', soon: 's', later: 'l', running: 'r', needs: 'n' }));
-  assert.deepEqual(rows.map((r) => r.status), ['Needs you', 'Running', 'Scheduled', 'Scheduled', 'Paused']);
+  assert.deepEqual(rows.map((r) => r.status), ['Waiting for you', 'Running', 'Scheduled', 'Scheduled', 'Paused']);
   assert.deepEqual(rows.slice(2, 4).map((r) => r.roomId), ['soon', 'later']);
 });
 
@@ -80,16 +80,16 @@ test('no map and no titles give an empty list, never a crash', () => {
   assert.deepEqual(scheduledLoops({ a: loop() }, () => '   '), []);
 });
 
-test('paused loops needing attention rank as Needs you, ordinary pauses stay Paused', () => {
+test('paused loops needing attention rank as Waiting for you, ordinary pauses stay Paused', () => {
   assert.equal(loopStatus('paused', 'none'), 'Paused');
   assert.equal(loopStatus('paused', 'human'), 'Paused');
-  assert.equal(loopStatus('paused', 'limit', 'check_in'), 'Needs you');
-  assert.equal(loopStatus('paused', 'limit', 'cost'), 'Needs you');
-  assert.equal(loopStatus('paused', 'limit', 'invocations'), 'Needs you');
-  assert.equal(loopStatus('paused', 'limit'), 'Needs you');
-  assert.equal(loopStatus('paused', 'blocked'), 'Needs you');
-  assert.equal(loopStatus('paused', 'stuck'), 'Needs you');
-  assert.equal(loopStatus('paused', 'provider_error'), 'Needs you');
+  assert.equal(loopStatus('paused', 'limit', 'check_in'), 'Waiting for you');
+  assert.equal(loopStatus('paused', 'limit', 'cost'), 'Waiting for you');
+  assert.equal(loopStatus('paused', 'limit', 'invocations'), 'Waiting for you');
+  assert.equal(loopStatus('paused', 'limit'), 'Waiting for you');
+  assert.equal(loopStatus('paused', 'blocked'), 'Waiting for you');
+  assert.equal(loopStatus('paused', 'stuck'), 'Waiting for you');
+  assert.equal(loopStatus('paused', 'provider_error'), 'Waiting for you');
 
   const runners = {
     human: loop({ phase: 'paused', reason: 'human' }),
@@ -99,8 +99,8 @@ test('paused loops needing attention rank as Needs you, ordinary pauses stay Pau
   };
   const rows = scheduledLoops(runners, titles({ human: 'Human pause', checkIn: 'Check-in', cost: 'Cost cap', running: 'Running' }));
   assert.deepEqual(rows.map((r) => [r.roomId, r.status, r.rank]), [
-    ['checkIn', 'Needs you', 3],
-    ['cost', 'Needs you', 3],
+    ['checkIn', 'Waiting for you', 3],
+    ['cost', 'Waiting for you', 3],
     ['running', 'Running', 2],
     ['human', 'Paused', 0],
   ]);

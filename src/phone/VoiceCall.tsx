@@ -416,12 +416,12 @@ export function PhoneCallBar({ voice, onOpen, who, last = false, hidden = false 
   const candidate = voice.candidates(s.hostId, s.roomId).find((c) => c.participantId === s.participantId);
   const agent = candidate?.name ?? s.participantId;
   const minutes = Math.floor((state.startedAt ? Date.now() - state.startedAt : 0) / 60_000);
-  const needs = voice.view().attention ? ", needs you" : "";
+  const needs = voice.view().attention ? ", waiting for you" : "";
   return (
     <div className={`ph-call-bar${last ? " last" : ""}`} role="group" aria-label={`Call with ${agent}`}>
       <button type="button" className="ph-call-bar-main" aria-label={`On call with ${agent}, ${minutes} minute${minutes === 1 ? "" : "s"}${needs}. Double tap to return to call`} onClick={() => onOpen(s.hostId, s.roomId)}>
         <i className="ph-call-live" aria-hidden="true" /><Face who={who} id={s.participantId} />
-        <span className="ph-call-bar-text">On call with {agent}{needs ? " · needs you" : ""}</span>
+        <span className="ph-call-bar-text">{needs ? `${agent} · waiting for you` : `On call with ${agent}`}</span>
         <Clock since={state.startedAt} />
       </button>
       <Mute muted={state.muted} voice={voice} small />

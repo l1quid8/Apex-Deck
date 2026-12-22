@@ -20,7 +20,7 @@ type Props = {
   /** Whether a terminal is open, so the header can show ‹ Code instead of the Code title. */
   onViewingChange?: (viewing: boolean) => void;
 };
-const dotText: Record<string, string> = { ask: "Needs an answer", run: "Running", idle: "Idle", fail: "Failed", ended: "Finished" };
+const dotText: Record<string, string> = { ask: "Waiting for you", run: "Running", idle: "Idle", fail: "Failed", ended: "Finished" };
 /** The Code home lists this many of the machine's terminals; See all has the rest. */
 const HOME_ROWS = 8;
 /** age() says "now" for under a minute, which takes no "ago". */

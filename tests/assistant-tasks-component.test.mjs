@@ -564,7 +564,7 @@ test('sidebar statuses follow task events and a changed owner cannot keep or ope
   assert.ok(row); assert.match(textOf(row), /Running/);
   status = 'needs_you'; revision++; changed({ workspaceId: owner.workspaceId }); await tick(); tree = h.render();
   row = find(tree, node => node.props.className === 'assistant-task-sidebar-row');
-  assert.match(textOf(row), /Needs you/);
+  assert.match(textOf(row), /Waiting for you/);
   row.props.onClick(); tree = h.render(); assert.ok(button(tree, 'Cancel task'));
   h.setProps({ owner: ownerB }); tree = h.render();
   assert.doesNotMatch(textOf(tree), /Fix parser/);

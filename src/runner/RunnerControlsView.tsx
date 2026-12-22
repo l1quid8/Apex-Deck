@@ -70,9 +70,9 @@ export function RunnerControlsView({ snapshot, hostNowOffsetMs, onAction, onRevi
       raise it in Settings, or end this {snapshot.kind} and start again.
     </p>}
     {view.waiting && <p className="runner-controls-checkin" role="note">
-      Waiting on your answer in the chat. Chatting does not approve it by itself.
+      Waiting for you in the chat. Chatting does not approve it by itself.
     </p>}
-    {view.needsYou && !view.isCheckIn && !view.hardLimit && !view.waiting && <p className="runner-controls-checkin" role="note">Waiting for your answer in the chat.</p>}
+    {view.needsYou && !view.isCheckIn && !view.hardLimit && !view.waiting && <p className="runner-controls-checkin" role="note">Waiting for you in the chat.</p>}
 
     {snapshot.kind === 'goal'
       ? view.elapsedLabel && <p className="runner-controls-meta">Working for {view.elapsedLabel}</p>

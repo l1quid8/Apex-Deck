@@ -4,7 +4,7 @@ import { dashboard, GROUP_LABEL, type DashboardDestination, type DashGroup, type
 import { MenuList, type MenuAnchor, type MenuEntry } from "./Menu";
 
 const COLLAPSED_KEY = "apex-deck:dashboard-collapsed:v1";
-const STATUS_LABEL = { working: "Working", idle: "Idle", exited: "Exited", needs_input: "Needs you", failed: "Failed", done: "Done" };
+const STATUS_LABEL = { working: "Working", idle: "Idle", exited: "Exited", needs_input: "Waiting for you", failed: "Failed", done: "Done" };
 
 export function RightDashboard({ rows, onOpen, visible = true }: { rows: DashRow[]; onOpen: (id: string, destination?: DashboardDestination) => void; visible?: boolean }) {
   const [query, setQuery] = useState("");
@@ -41,7 +41,7 @@ export function RightDashboard({ rows, onOpen, visible = true }: { rows: DashRow
   };
   const waiting = rows.filter((row) => row.status === "needs_input");
   const waitingTitle = waiting.length
-    ? `Waiting for you (${waiting.length})\n${waiting.map((row) => `${row.title}${row.project ? ` · ${row.project}` : ""}: ${row.note || "Needs your response"}`).join("\n")}`
+    ? `Waiting for you (${waiting.length})\n${waiting.map((row) => `${row.title}${row.project ? ` · ${row.project}` : ""}${row.note ? `: ${row.note}` : ""}`).join("\n")}`
     : undefined;
   return <div className="right-dashboard">
     <header className="right-dashboard-heading"><h2>Dashboard</h2><p className="muted">Your workspace at a glance</p></header>

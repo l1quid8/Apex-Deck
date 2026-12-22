@@ -39,7 +39,7 @@ test('chip_replaces_the_plan_card_when_the_host_supports_it', () => {
   const tree = chip(run());
   assert.equal(tree.type, 'button');
   assert.match(text(tree), /Fix colours/);
-  assert.match(text(tree), /Needs your decision/);
+  assert.match(text(tree), /Waiting for you/);
   assert.equal(walk(tree).some((n) => n.type === 'button' && /Start/.test(text(n))), false, 'the decision lives in the panel, not the chip');
   assert.match(read('ChatPane.tsx'), /planShowsChip\(ask\.action, ask\.request, planRuns, planTab\)/);
 });
