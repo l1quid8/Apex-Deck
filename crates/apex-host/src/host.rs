@@ -258,6 +258,12 @@ pub struct Host {
     /// Runs once between a wake's first checks and it reopening the room.
     #[cfg(test)]
     wake_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between a copy fold's first check and its admission.
+    #[cfg(test)]
+    fold_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between an archive's teardown and saving `archivedAtMs`.
+    #[cfg(test)]
+    pub(crate) archive_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) assistant_tasks: crate::assistant_tasks::AssistantTasks,
     pub(crate) project_memory: crate::project_memory::ProjectMemory,
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
@@ -583,6 +589,10 @@ impl Host {
             archiving: Mutex::default(),
             #[cfg(test)]
             wake_hook: Mutex::default(),
+            #[cfg(test)]
+            fold_hook: Mutex::default(),
+            #[cfg(test)]
+            archive_hook: Mutex::default(),
             monitor_wake: Arc::new(tokio::sync::Notify::new()),
             monitor_clock: Mutex::new(None),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
@@ -7524,6 +7534,10 @@ impl Host {
     ) -> Result<(), String> {
         let _maintenance = self.maintenance.enter()?;
         self.refuse_archived_task_thread(&thread_id)?;
+        #[cfg(test)]
+        if let Some(hook) = self.fold_hook.lock().unwrap().take() {
+            hook();
+        }
         let handle = self.handle(&thread_id)?;
         let error = Mutex::new(None);
         let batch = handle
@@ -17321,6 +17335,24 @@ done
         }));
         let wake = t.runtime.block_on(t.host.wake_agent("r", &ParticipantId::new("a"), "@a fix the check".into()));
         assert_eq!(wake, Err(ARCHIVED.to_string()));
+        assert!(replies_from(&t, "a").is_empty());
+        assert!(t.notes().is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_fold_that_loses_to_a_completed_archive_is_refused_at_admission() {
+        let t = ship_thread("archive-wins-fold", &["a"], &[("a", Access::Full, &["On it."])]);
+        let task = bind_task_thread(&t, None);
+        let host = t.host.clone();
+        // The archive is saved after the fold's first check, with the chat still open.
+        *t.host.fold_hook.lock().unwrap() = Some(Box::new(move || {
+            host.assistant_tasks.set_result_data(&task.id, task.revision, &task.owner, Some(serde_json::json!({"archivedAtMs": 1}))).unwrap();
+        }));
+        let fold = t.runtime.block_on(t.host.start_reconcile_turn("r".into(), ParticipantId::new("a"), "Fix the conflict.".into()));
+        assert_eq!(fold, Err(ARCHIVED.to_string()));
+        assert!(!t.host.handle("r").unwrap().runtime.busy());
         assert!(replies_from(&t, "a").is_empty());
         assert!(t.notes().is_empty());
         t.finish();

@@ -1848,6 +1848,10 @@ impl Host {
                         self.assistant_data_dir(),
                     )?;
                 }
+                #[cfg(test)]
+                if let Some(hook) = self.archive_hook.lock().unwrap().take() {
+                    hook();
+                }
                 let latest = self
                     .assistant_tasks
                     .get(&task.id)
@@ -4085,6 +4089,37 @@ mod tests {
         let archived = f.runtime.block_on(f.host.assistant_task_action(archive_action(&f, &task))).unwrap();
         assert!(archived.result_data.as_ref().unwrap()["archivedAtMs"].is_u64());
         assert_eq!(archived.result_data.as_ref().unwrap()["leaseHeld"], false);
+    }
+
+    #[test]
+    fn an_archive_refuses_wakes_and_folds_between_teardown_and_save() {
+        let f = fixture();
+        let task = failed_isolated_task(&f, "req-archive-order");
+        let child = task.execution_thread_id.clone().unwrap();
+        let (reached, at_hook) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel::<()>();
+        *f.host.archive_hook.lock().unwrap() = Some(Box::new(move || {
+            reached.send(()).unwrap();
+            // A timeout, so a failed assertion can't leave the runtime stuck.
+            let _ = resume.recv_timeout(TASK_WAIT);
+        }));
+        let host = f.host.clone();
+        let action = archive_action(&f, &task);
+        let archive = f.runtime.spawn(async move { host.assistant_task_action(action).await });
+        at_hook.recv_timeout(TASK_WAIT).unwrap();
+
+        assert!(f.host.handle(&child).is_err(), "the chat is torn down");
+        let saved = f.host.assistant_tasks.get(&task.id).unwrap().unwrap();
+        assert!(saved.result_data.unwrap()["archivedAtMs"].is_null(), "nothing is saved yet");
+        let null = ParticipantId::new("null");
+        let wake = f.runtime.block_on(f.host.wake_agent(&child, &null, "@null carry on".into()));
+        assert_eq!(wake, Err(ARCHIVED.to_string()));
+        let fold = f.runtime.block_on(f.host.start_reconcile_turn(child.clone(), null, "Fix the conflict.".into()));
+        assert_eq!(fold, Err(ARCHIVED.to_string()));
+        assert!(f.host.handle(&child).is_err(), "the refusals must not reopen the chat");
+
+        release.send(()).unwrap();
+        f.runtime.block_on(archive).unwrap().unwrap();
     }
 
     #[test]
