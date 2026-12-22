@@ -238,6 +238,17 @@ pub fn thread_pick(text: &str, threads: &[Named]) -> Option<ThreadPick> {
     (best.len() == 1).then(|| ThreadPick::Existing(best[0].id.clone()))
 }
 
+/// The text names this listed thread, even beside other threads or "new
+/// thread". A title inside a longer named one, or shared by two, doesn't count.
+pub fn names_thread(text: &str, threads: &[Named], id: &str) -> bool {
+    let text = fold(text);
+    let Some(title) = threads.iter().find(|t| t.id == id).map(|t| fold(&t.name)) else { return false };
+    phrase_occurs(&text, &title) && !threads.iter().any(|t| {
+        let other = fold(&t.name);
+        t.id != id && phrase_occurs(&text, &other) && phrase_occurs(&other, &title)
+    })
+}
+
 /// The title after "call it", "called", "named" or "titled", kept as typed.
 pub fn new_title(text: &str) -> Option<String> {
     // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.

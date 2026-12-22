@@ -1263,7 +1263,7 @@ impl Host {
             let mode=human_request.map_or(proposed.mode,|text|crate::assistant_delegation::human_handoff_mode(text,proposed.mode));
             // Several jobs at once get the single-job guards: your project, your
             // agents, and agents that can run the mode. Ids replace names here.
-            let destination=match self.check_extra_delegation(&initial,event_id,&proposed.project,&proposed.destination,mode) {
+            let destination=match self.check_extra_delegation(&initial,event_id,&proposed.project,&proposed.brief,&proposed.destination,mode) {
                 Ok(destination)=>destination,
                 Err(error)=>{refusals.push(error);continue;}
             };

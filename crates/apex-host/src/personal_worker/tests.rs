@@ -5879,6 +5879,88 @@ async fn a_job_for_an_unreadable_thread_asks_where_to_go() {
     }
 }
 
+/// Nothing is saved for one of several jobs, so it has to be sent again.
+fn resend(job: &str) -> String {
+    format!("I can't open one of your saved threads, so I don't know where \"{job}\" should go. Send that job again and say which thread, or \"new thread\".")
+}
+
+fn review_job(project: &crate::personal_workspace::ProjectRef, brief: &str, thread: Option<&str>, title: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"project":project,"brief":brief,"destination":{"threadId":thread,"workers":["jigga"],"newThread":thread.is_none(),"newThreadTitle":title},"mode":"read_only"})
+}
+
+/// Alfred picks a new thread before he knows the project.
+#[tokio::test]
+async fn a_new_thread_picked_before_the_project_is_known_waits_for_start() {
+    for skipped in [true, false] {
+        let f = Fixture::new(); phone_agents(&f); let hem = second_project(&f);
+        if skipped { unverified_thread(&f); }
+        let fake = Fake::new(true);
+        alfred_says(&fake, serde_json::json!({"reply":"Sure.","delegations":[review_job(&hem, "Previews", None, Some("Previews"))]}));
+        let say = async |id: &str, text: &str| { f.host.personal_send(&f.id, id, text).unwrap(); f.drain(&fake.tools()).await; last_reply(&f) };
+        let jobs = || f.host.assistant_tasks.list(None).unwrap().len();
+        assert_eq!(say("where", "get opussy on the attachment previews").await, "Which project: slice or hem?");
+        let answer = say("where-hem", "hem").await;
+        if !skipped { assert_eq!((jobs(), answer.as_str()), (1, "Starting **Previews** in hem with Opussy · read-only")); continue }
+        assert_eq!((jobs(), answer.as_str()), (0, "Start Previews in hem with Opussy · read-only. Tap Start or say go."));
+        assert_eq!(say("where-who", "use Methos").await, "Start Previews in hem with Methos · read-only. Tap Start or say go.");
+        assert_eq!(jobs(), 0);
+        say("where-go", "go").await;
+        assert_eq!(jobs(), 1);
+    }
+}
+
+/// The project has a listed thread too, so it doesn't look empty.
+#[tokio::test]
+async fn a_thread_alfred_picked_beside_an_unreadable_one_waits_for_start() {
+    const OLD: &str = "Have Opussy review the login bug in Old plans";
+    const NAMED: &str = "Have Opussy review the login bug in Checkout fix";
+    for (skipped, text, thread, said) in [
+        (true, OLD, None, "Start Login in slice with Opussy · read-only. Tap Start or say go."),
+        (true, OLD, Some(THREAD), "Add this to Checkout fix in slice with Opussy · read-only. Tap Start or say go."),
+        // Your own words, or nothing left out: it starts as before.
+        (true, NAMED, None, "Adding this to **Checkout fix** in slice with Opussy · read-only"),
+        (false, OLD, None, "Starting **Login** in slice with Opussy · read-only"),
+        (false, OLD, Some(THREAD), "Adding this to **Checkout fix** in slice with Opussy · read-only"),
+    ] {
+        let f = Fixture::new(); let project = phone_agents(&f);
+        if skipped { unverified_thread(&f); }
+        let fake = Fake::new(true);
+        let title = thread.is_none().then_some("Login");
+        alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":[review_job(&project, "Review the login", thread, title)]}));
+        f.host.personal_send(&f.id, "beside", text).unwrap();
+        f.drain(&fake.tools()).await;
+        assert_eq!(last_reply(&f), said, "skipped={skipped}");
+        let waits = said.ends_with("say go.");
+        assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), usize::from(!waits), "{said}");
+        assert_eq!(f.get().pending_handoffs.len(), usize::from(waits), "{said}");
+    }
+}
+
+/// One of several jobs has no plan to confirm, so only your own pick starts.
+#[tokio::test]
+async fn several_jobs_beside_an_unreadable_thread_start_only_where_you_said() {
+    for (skipped, text, started, refused) in [
+        (true, "Have Opussy review the login bug and the logout bug in Old plans", 0, vec!["Login", "Review the logout"]),
+        (true, "Have Opussy review the login bug in Old plans, and the logout bug in Checkout fix", 1, vec!["Login"]),
+        (true, "Have Opussy review the login bug in a new thread, and the logout bug in Checkout fix", 2, vec![]),
+        (false, "Have Opussy review the login bug and the logout bug in Old plans", 2, vec![]),
+    ] {
+        let f = Fixture::new(); let project = phone_agents(&f);
+        if skipped { unverified_thread(&f); }
+        let fake = Fake::new(true);
+        alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":[
+            review_job(&project, "Review the login", None, Some("Login")), review_job(&project, "Review the logout", Some(THREAD), None)]}));
+        f.host.personal_send(&f.id, "beside-two", text).unwrap();
+        f.drain(&fake.tools()).await;
+        let jobs = f.host.assistant_tasks.list(None).unwrap();
+        assert_eq!(jobs.len(), started, "skipped={skipped} {text}: {}", last_reply(&f));
+        if started == 1 { assert_eq!(jobs[0].destination.as_ref().unwrap().thread_id.as_deref(), Some(THREAD)); }
+        let reasons = refused.into_iter().map(resend).collect::<Vec<_>>().join(" ");
+        let said = match started { 0 => format!("I couldn't start that job: {reasons}"), 1 => format!("On it.\nI couldn't prepare one of the jobs: {reasons}"), _ => "On it.".into() };
+        assert_eq!(last_reply(&f), said, "skipped={skipped} {text}");
+    }
+}
+
 #[tokio::test]
 async fn several_jobs_for_an_unreadable_thread_do_not_go_to_new_ones() {
     // Only your own words can choose a new thread here.
@@ -5893,7 +5975,7 @@ async fn several_jobs_for_an_unreadable_thread_do_not_go_to_new_ones() {
         f.host.personal_send(&f.id, "unreadable-two", text).unwrap();
         f.drain(&fake.tools()).await;
         assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), started, "{}", last_reply(&f));
-        if started == 0 { assert_eq!(last_reply(&f), format!("I couldn't start that job: {WHERE}")); }
+        if started == 0 { assert_eq!(last_reply(&f), format!("I couldn't start that job: {} {}", resend("Login"), resend("Logout"))); }
     }
 }
 

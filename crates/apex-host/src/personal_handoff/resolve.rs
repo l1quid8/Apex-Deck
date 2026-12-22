@@ -196,7 +196,7 @@ impl crate::Host {
         // Alfred's own fields count only with no outside text in context, and
         // a request that wasn't clearly for work always waits for Start.
         let clean = proposal.filter(|_| !seen_outside);
-        let confirm_required = seen_outside || !work || hold;
+        let mut confirm_required = seen_outside || !work || hold;
         let choices = self.handoff_choices(assistant)?;
 
         let named_thread = intent::thread_pick(&text, &choices.threads_in(None));
@@ -223,9 +223,10 @@ impl crate::Host {
                 Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: typed.and_then(|t| intent::trim_project_tail(&t, &project_names)).or_else(title) }),
             // With no outside text in context, Alfred's own thread choice stands,
             // unless he may want a new one only because he can't see the old one.
+            // When a thread was left out, you may have meant that one: you confirm.
             _ => clean.as_ref().and_then(|p| p.destination.clone()).filter(|d| {
                 (d.new_thread && !choices.may_hide_thread(project.as_ref())) || d.thread_id.as_ref().is_some_and(|id| threads.iter().any(|t| t.id == *id))
-            }).map(|mut d| { if d.new_thread && d.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) { d.new_thread_title = title(); } d }),
+            }).map(|mut d| { if d.new_thread && d.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) { d.new_thread_title = title(); } confirm_required |= choices.skipped_thread; d }),
         };
         // A project with no threads yet can only take a new one.
         if destination.is_none() && project.is_some() && threads.is_empty() && !choices.skipped_thread {
@@ -290,7 +291,7 @@ impl crate::Host {
     /// same rules as a single job: you named its project (or there is only
     /// one), it uses only agents you named (when you named any), and every
     /// agent in its thread can run the mode. Returns the destination with ids.
-    pub(crate) fn check_extra_delegation(&self, assistant: &PersonalAssistant, event_id: &str, project: &ProjectRef, destination: &TaskDestination, mode: TaskMode) -> Result<TaskDestination, String> {
+    pub(crate) fn check_extra_delegation(&self, assistant: &PersonalAssistant, event_id: &str, project: &ProjectRef, brief: &str, destination: &TaskDestination, mode: TaskMode) -> Result<TaskDestination, String> {
         let (text, _) = Self::handoff_human_text(assistant, event_id)?;
         let choices = self.handoff_choices(assistant)?;
         let label = choices.project_label(project);
@@ -300,8 +301,16 @@ impl crate::Host {
         if !choices.projects.iter().any(|(p, _)| p == project) || !(only || thread_named || intent::project_pick(&text, &names).is_some()) {
             return Err(format!("you didn't name {label} for one of the jobs, so I didn't start it."));
         }
-        if destination.new_thread && choices.may_hide_thread(Some(project)) && !matches!(intent::thread_pick(&text, &[]), Some(ThreadPick::New { .. })) {
-            return Err(choices.ask_where(project));
+        // With a thread left out you may have meant that one, and there is no
+        // plan to confirm here, so only a thread you asked for is used.
+        let asked_for = || match &destination.thread_id {
+            Some(id) => intent::names_thread(&text, &choices.threads_in(Some(project)), id),
+            None => matches!(intent::thread_pick(&text, &[]), Some(ThreadPick::New { .. })),
+        };
+        if choices.skipped_thread && !asked_for() {
+            let job = destination.new_thread_title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(brief);
+            let job = job.trim().lines().next().unwrap_or_default().chars().take(80).collect::<String>();
+            return Err(format!("I can't open one of your saved threads, so I don't know where \"{job}\" should go. Send that job again and say which thread, or \"new thread\"."));
         }
         let mut destination = destination.clone();
         if !destination.workers.is_empty() {
