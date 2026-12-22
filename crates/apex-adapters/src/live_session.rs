@@ -267,6 +267,11 @@ impl Drop for LiveTurn {
 mod tests {
     use super::*;
 
+    /// The pool is one per process and holds only `CAP` workers, so a test that
+    /// takes a place in it must not run beside one that needs them all.
+    #[cfg(unix)]
+    static POOL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn message(role: Role, content: &str) -> ViewTurn {
         ViewTurn {
             role,
@@ -316,6 +321,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_worker_is_not_reused_once_the_path_it_runs_with_changes() {
+        let _pool = POOL_TESTS.lock().await;
         use apex_core::{testing::ScriptedParticipant, Participant, ParticipantId};
         use std::process::Stdio;
         let key = |path: Option<&str>| Key {
@@ -351,6 +357,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn busy_workers_hold_reservations_and_only_the_oldest_idle_worker_is_evicted() {
+        let _pool = POOL_TESTS.lock().await;
         use apex_core::{testing::ScriptedParticipant, Participant, ParticipantId};
         use std::process::Stdio;
         let key = || Key {
