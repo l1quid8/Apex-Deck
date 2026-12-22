@@ -328,42 +328,41 @@ struct ProposedFact {
     expires_in_days: Option<f64>,
 }
 
-/// Why an action in a reply that followed a tool step is left out.
-#[derive(Clone, Copy)]
+/// Why an action Alfred proposed is left out of his reply.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DropReason {
-    /// Others' words were in front of him, so they may have set it.
+    /// He read others' words in this reply, so they may have set it.
     ReadOthersText,
+    /// Outside content is in the conversation, from before this reply.
+    OutsideEarlier,
     /// He already changed something, so it could repeat the same work.
     AlreadyActed,
 }
 
-/// How every notice ends. A saved reply opens with its notice, so this also
-/// finds it again when failed jobs replace the rest of that reply.
-const DROPPED_ASK: &str = "Ask me for just that and I'll do it.";
-
-fn saved_notice(reply: &str) -> Option<&str> {
-    reply.split("\n\n").next().filter(|part| part.starts_with("I didn't ") && part.ends_with(DROPPED_ASK))
-}
-
-/// Take out the actions `why` rules out, and return the notice that says so.
-fn drop_unreviewed_actions(reply: &mut ModelReply, why: DropReason) -> Option<String> {
+/// Take out the actions `why` rules out, and return them in words.
+fn drop_unreviewed_actions(reply: &mut ModelReply, why: DropReason) -> Vec<&'static str> {
     let mut items = Vec::new();
     if reply.task.take().is_some() { items.push("run the command"); }
-    if matches!(why, DropReason::ReadOthersText) && reply.schedule.take().is_some() { items.push("save the schedule"); }
+    if why != DropReason::AlreadyActed && reply.schedule.take().is_some() { items.push("save the schedule"); }
     if !std::mem::take(&mut reply.helpers).is_empty() { items.push("start the helpers"); }
-    // After others' text a job isn't dropped: it waits for Start. After a change,
+    if why != DropReason::AlreadyActed && !std::mem::take(&mut reply.forget).is_empty() { items.push("erase the memory"); }
+    // After outside text a job isn't dropped: it waits for Start. After a change,
     // even one Deck couldn't read goes, or your own words would start it again.
-    if matches!(why, DropReason::AlreadyActed) {
+    if why == DropReason::AlreadyActed {
         let jobs = !std::mem::take(&mut reply.delegations).is_empty() | reply.handoff_draft.take().is_some() | (std::mem::take(&mut reply.bad_delegations) > 0);
         reply.bad_delegation_reasons.clear();
         if jobs { items.push("hand off the job"); }
     }
-    if items.is_empty() { return None; }
+    items
+}
+
+fn dropped_notice(items: &[&str], why: DropReason) -> String {
     let because = match why {
         DropReason::ReadOthersText => "I'd just read text written by others",
+        DropReason::OutsideEarlier => "outside content is earlier in this conversation",
         DropReason::AlreadyActed => "I'd already made a change in this reply",
     };
-    Some(format!("I didn't {}, because {because}. {DROPPED_ASK}", items.join(" or ")))
+    format!("I didn't {}, because {because}. Ask me for just that and I'll do it.", items.join(" or "))
 }
 
 fn reply_stopped(assistant:&PersonalAssistant,event_id:&str)->bool {
@@ -994,11 +993,10 @@ impl Host {
                     wants_next_steps && !admin_acted && !out.computer_used && !out.text_only_computer,
                 );
                 let mut reply = computer::settle_reply(raw, &out, crate::personal::permissions::full_access(&snapshot));
-                // Only a reply that followed a tool step is held back here.
-                let why = if !admin_acted { None }
-                    else if turn.read_outside || turn_outside { Some(DropReason::ReadOthersText) }
+                let why = if turn.read_outside || turn_outside { Some(DropReason::ReadOthersText) }
                     else if turn.tried_change { Some(DropReason::AlreadyActed) } else { None };
-                let dropped_notice = why.and_then(|why| drop_unreviewed_actions(&mut reply, why));
+                // Only a reply that followed a tool step is held back here.
+                let dropped = why.filter(|_| admin_acted).map(|why| drop_unreviewed_actions(&mut reply, why)).unwrap_or_default();
                 if let Some(proposed)=reply.task.as_ref() {
                     if let Some(tool)=proposed.tool.as_deref() {
                         if let Some(prompt)=self.propose_model_handoff_control(&snapshot.id,&event.id,tool,&proposed.argv)? {
@@ -1013,7 +1011,8 @@ impl Host {
                     next_steps,
                     read_outside,
                     tried_change: turn.tried_change,
-                    dropped_notice,
+                    dropped,
+                    why,
                 };
                 self.commit_reply(tools, &snapshot.id, &event.id, &text, reply, cost, seen, out.computer_used, details)
             }
@@ -1180,6 +1179,8 @@ impl Host {
         if !initial.events.iter().any(|e|e.id==event_id && e.state==EventState::Processing) {return Ok(());}
         let mut next_steps = details.next_steps;
         let read_outside = details.read_outside;
+        let mut dropped = details.dropped;
+        let why = details.why.unwrap_or(DropReason::OutsideEarlier);
         let human_turn=initial.events.iter().find(|e|e.id==event_id).is_some_and(|e|matches!(e.source,EventSource::Human{..}));
         let wants_work=!reply.delegations.is_empty()||reply.handoff_draft.is_some()||reply.bad_delegations>0;
         // Several clean jobs at once keep the per-job path below; one job (or
@@ -1197,7 +1198,8 @@ impl Host {
             reply.delegations.clear();reply.handoff_draft=None;reply.bad_delegations=0;
             if seen.any() {
                 // None of this prompt's model-selected work is authorization.
-                reply.task=None;reply.schedule=None;reply.helpers.clear();reply.remember.clear();reply.forget.clear();
+                dropped.extend(drop_unreviewed_actions(&mut reply,why));
+                if !std::mem::take(&mut reply.remember).is_empty() {dropped.push("save that to memory");}
             }
             match resolution {
                 Ok(crate::personal_handoff::HandoffResolution::Start{project,destination,brief,mode,sentence})=>{reply.reply=sentence;resolved=Some((project,destination,brief,mode));}
@@ -1205,7 +1207,7 @@ impl Host {
                 Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't set that up: {error}");}
             }
         } else if !wants_work && human_turn && reply.task.is_none() && reply.schedule.is_none()
-            && reply.helpers.is_empty() && !screen && !details.tried_change && details.dropped_notice.is_none() {
+            && reply.helpers.is_empty() && !screen && !details.tried_change && dropped.is_empty() {
             // Alfred asked his own question about a job you clearly asked for:
             // Deck keeps the job so your answer can finish it. If he already
             // acted (made the thread, sent the message, used the computer),
@@ -1265,7 +1267,7 @@ impl Host {
             if frozen.is_empty() {handoff_failed=true;text=format!("I couldn't start that job: {}",reasons.join(" "));}
             else {text=format!("{text}\nI couldn't prepare one of the jobs: {}",reasons.join(" "));}
         }
-        if let Some(notice)=&details.dropped_notice {text=format!("{notice}\n\n{text}").trim_end().to_owned();}
+        if !dropped.is_empty() {text=format!("{}\n\n{text}",dropped_notice(&dropped,why)).trim_end().to_owned();}
         let step_count = details.steps.filter(|steps| !steps.steps.is_empty())
             .and_then(|steps| self.append_personal_steps(assistant_id, event_id, steps).ok().map(|()| steps.steps.len()));
         let prepared=crate::personal::PreparedPersonalReply {
@@ -1362,7 +1364,7 @@ impl Host {
             let at=now();
             if recovered_control {a.post("system","update","The worker is still waiting. Use its explicit Stop or Continue control.".into(),None,Some(event_id.into()),at);}
             if prepared.cost.purpose!="handoff" {a.add_cost(prepared.cost.clone());}
-            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {saved_notice(&prepared.reply).into_iter().chain([failures.join("\n").as_str()]).collect::<Vec<_>>().join("\n\n")} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
+            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {failures.join("\n")} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
             // The publication referenced by gates always has a real message id.
             let text=if text.trim().is_empty() {"The project work is ready.".into()} else {text};
             // The model wrote its reply expecting the task to start. If the app

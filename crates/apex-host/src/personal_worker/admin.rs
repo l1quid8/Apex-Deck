@@ -530,7 +530,7 @@ impl Host {
         outside: bool,
     ) -> Result<(ReasonOut, AdminTurn), String> {
         let mut turn = AdminTurn { acted: true, ..AdminTurn::default() };
-        // Host-written replies can quote names and errors. As one JSON string,
+        // Host-written replies can quote names, errors and output. As one JSON string,
         // nothing inside them can be read back as an action.
         macro_rules! action_reply { ($out:expr) => {{
             let mut out: ReasonOut = $out;
@@ -674,8 +674,7 @@ impl Host {
                             status,
                             elapsed_ms,
                         );
-                        // Wrapped so a command's output is never read as a model reply.
-                        return action_reply!(ReasonOut::text(json!({"reply":reply_text}).to_string()));
+                        return action_reply!(ReasonOut::text(reply_text));
                     }
                     Err(error) if error == crate::personal_admin::ASSIGN_PROJECT => {
                         self.admin_assignment_offer(owner, event_id, &call.tool)?;

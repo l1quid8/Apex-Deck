@@ -15,7 +15,9 @@ pub(super) struct CompletedReply<'a> {
     /// Alfred tried a Deck change this turn (not just a read).
     pub(super) tried_change: bool,
     /// What Alfred proposed after a lookup or a change and Deck left out.
-    pub(super) dropped_notice: Option<String>,
+    pub(super) dropped: Vec<&'static str>,
+    /// Why anything left out of this reply had to be, if this turn gave a reason.
+    pub(super) why: Option<super::DropReason>,
 }
 
 pub(super) fn listen(

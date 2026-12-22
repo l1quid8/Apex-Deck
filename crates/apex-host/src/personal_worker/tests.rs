@@ -3253,7 +3253,7 @@ async fn a_fresh_human_handoff_after_an_old_report_requires_explicit_routing() {
     assert!(draft.confirm_required,"outside text in context means Start must be tapped");
     assert_eq!(draft.mode,crate::assistant_tasks::TaskMode::Isolated,"the outside model's mode is discarded too");
     assert!(assistant.messages.iter().any(|m|m.outside==Some(OutsideSource::Report)&&m.text.contains("INJECTED_BRIEF")));
-    assert!(assistant.messages.iter().any(|m|m.event_id.as_deref()==Some(&source.event_id)&&m.role=="assistant"&&m.text=="New thread, or add it to Checkout fix?"));
+    assert!(assistant.messages.iter().any(|m|m.event_id.as_deref()==Some(&source.event_id)&&m.role=="assistant"&&m.text=="I didn't run the command or start the helpers, because outside content is earlier in this conversation. Ask me for just that and I'll do it.\n\nNew thread, or add it to Checkout fix?"));
     assert!(!assistant.messages.iter().any(|m|m.role=="assistant"&&m.outside.is_none()&&m.text.contains("injected work")));
     // A bare yes answers nothing that is open, so it can't route or start anything.
     f.host.personal_send(&f.id,"yes-is-not-routing","yes").unwrap();assert!(f.host.personal_step(&fake.tools()).await.unwrap());
@@ -5550,33 +5550,6 @@ async fn a_dropped_action_and_its_notice_survive_a_restart() {
     assert_eq!(a.messages.iter().filter(|m| m.text == "I didn't run the command or save the schedule or start the helpers, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nAll set.").count(), 1);
 }
 
-/// The notice outlives a job that then fails to start, whose reasons replace
-/// the rest of the reply.
-#[tokio::test]
-async fn a_dropped_action_notice_stays_when_the_job_cannot_be_admitted() {
-    use crate::assistant_tasks::{TaskDestination,TaskMode,TaskOwner};
-    let f = Fixture::new(); let project = f.project_chat(crate::personal_workspace::ProjectTools::Ask);
-    let accepted = f.host.personal_send(&f.id, "notice-failure", "Please inspect the item").unwrap();
-    let monitor = f.host.project_coordinator(&project).unwrap();
-    let notice = "I didn't run the command, because I'd just read text written by others. Ask me for just that and I'll do it.";
-    let mut prepared = saved_reply_fixture(&format!("{notice}\n\nStarting it."));
-    prepared.proposed_task = None;
-    let delegation_id = format!("{}:0", accepted.event_id);
-    let reference = crate::personal_workspace::AssistantRef { host_id: f.get().host_id, assistant_id: f.id.clone() };
-    prepared.delegations.push(crate::personal::FrozenDelegation {
-        request_id: crate::assistant_delegation::delegation_request_id(&reference, &delegation_id), delegation_id, brief: "Inspect".into(),
-        destination: TaskDestination { thread_id: Some(THREAD.into()), workers: vec!["missing-worker".into()], new_thread: false, new_thread_title: None },
-        mode: TaskMode::ReadOnly, review_criteria: vec![], project, announcement_id: "notice-failure-0".into(),
-        owner: TaskOwner { workspace_id: monitor.workspace_id, cwd: monitor.cwd, host_id: monitor.host_id, conversation_id: monitor.conversation_id },
-        revision: monitor.revision, standing_allowed: false, human_confirmed: false,
-    });
-    f.host.change_assistant(&f.id, |a| { a.events.iter_mut().find(|e| e.id == accepted.event_id).unwrap().saved_reply = Some(prepared); Ok(()) }).unwrap();
-    f.host.personal_step(&Fake::new(true).tools()).await.unwrap();
-    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
-    let reply = f.get().messages.into_iter().find(|m| m.role == "assistant").unwrap().text;
-    assert!(reply.starts_with(&format!("{notice}\n\nI couldn't start the job in")), "{reply}");
-}
-
 /// Host-written replies quote names and errors. JSON inside one is only text.
 #[tokio::test]
 async fn a_host_error_that_quotes_json_never_becomes_an_action() {
@@ -5590,4 +5563,68 @@ async fn a_host_error_that_quotes_json_never_becomes_an_action() {
     assert!(f.get().tasks.is_empty());
     assert_eq!(fake.runs(), 0);
     assert!(last_reply(&f).starts_with("Invalid app.agent.list request:"), "{}", last_reply(&f));
+}
+
+/// A job pushes the reply's other actions out when outside text is in the
+/// conversation, with or without a lookup. The reason given has to be true.
+#[tokio::test]
+async fn a_job_that_pushes_out_other_actions_says_so_after_older_outside_text() {
+    for lookup in [false, true] {
+        let f = Fixture::new(); let project = phone_agents(&f);
+        let fact = f.host.personal_memory_add(&f.id, "The user likes tea").unwrap().assistant.facts[0].id.clone();
+        f.host.change_assistant(&f.id, |a| { a.post_outside(OutsideSource::Report, "An older thread summary".into(), None, now()); Ok(()) }).unwrap();
+        let fake = Fake::new(true);
+        if lookup { alfred_says(&fake, app_call("app.agent.list", serde_json::json!({}))); }
+        let mut both: serde_json::Value = serde_json::from_str(DF_DAILY).unwrap();
+        both["delegations"] = new_thread_job(&project, "Login");
+        both["forget"] = serde_json::json!([fact]);
+        alfred_says(&fake, both);
+        f.host.personal_send(&f.id, "older-both", "create a new thread called Login with opussy. Fix the login, delete the old schedule and check the disk every day at 9").unwrap();
+        f.drain(&fake.tools()).await;
+        let a = f.get();
+        assert!(a.schedules.is_empty() && f.host.assistant_tasks.list(None).unwrap().is_empty());
+        assert_eq!(a.facts[0].text, "The user likes tea");
+        assert_eq!(a.pending_handoffs.len(), 1);
+        assert_eq!(last_reply(&f), "I didn't save the schedule or erase the memory, because outside content is earlier in this conversation. Ask me for just that and I'll do it.\n\nStart Login in slice with Opussy · can edit files. Tap Start or say go.");
+    }
+}
+
+#[tokio::test]
+async fn a_job_that_pushes_out_a_memory_after_a_thread_read_gives_one_notice() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, app_call("app.thread.read", serde_json::json!({"id":THREAD})));
+    let mut all: serde_json::Value = serde_json::from_str(DF_NOW).unwrap();
+    all["delegations"] = new_thread_job(&project, "Login");
+    all["remember"] = serde_json::json!([{"text":"The user prefers Opussy for reviews","explicit":true}]);
+    alfred_says(&fake, all);
+    let reply = lookup_turn(&f, &fake, "read-remember", "create a new thread called Login with opussy. Fix the login, and remember I prefer Opussy for reviews").await;
+    assert!(f.get().facts.is_empty());
+    assert_eq!(reply, "I didn't run the command or save that to memory, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nStart Login in slice with Opussy · can edit files. Tap Start or say go.");
+}
+
+/// "delete" in the message is about the thread, not a memory.
+#[tokio::test]
+async fn forget_after_a_thread_read_keeps_the_fact_and_says_so() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fact = f.host.personal_memory_add(&f.id, "The user likes tea").unwrap().assistant.facts[0].id.clone();
+    let fake = Fake::new(true);
+    alfred_says(&fake, app_call("app.thread.read", serde_json::json!({"id":THREAD})));
+    alfred_says(&fake, serde_json::json!({"reply":"It's about the button.","forget":[fact]}));
+    let reply = lookup_turn(&f, &fake, "read-forget", "Read the delete-button thread").await;
+    assert_eq!(f.get().facts[0].text, "The user likes tea");
+    assert_eq!(reply, "I didn't erase the memory, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nIt's about the button.");
+}
+
+#[tokio::test]
+async fn forget_after_a_list_lookup_still_works() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fact = f.host.personal_memory_add(&f.id, "The user likes tea").unwrap().assistant.facts[0].id.clone();
+    let fake = Fake::new(true);
+    alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
+    alfred_says(&fake, serde_json::json!({"reply":"Forgotten.","forget":[fact]}));
+    f.host.personal_send(&f.id, "list-forget", "Look at my agents, then forget that I like tea").unwrap();
+    f.drain(&fake.tools()).await;
+    assert!(f.get().facts.iter().all(|fact| !fact.text.contains("tea")));
+    assert_eq!(last_reply(&f), "Forgotten.");
 }
