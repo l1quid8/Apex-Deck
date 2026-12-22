@@ -53,7 +53,7 @@ pub fn listing(folder: &TaskFolder) -> Result<Vec<String>, String> {
 }
 
 /// `owner/name` in GitHub's own characters, neither starting with a dash.
-fn valid_repo(repo: &str) -> bool {
+pub(crate) fn valid_repo(repo: &str) -> bool {
     let part = |part: &str| {
         !part.is_empty() && !part.starts_with('-') && part != "." && part != ".."
             && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))

@@ -259,15 +259,33 @@ struct ListedPull {
     head_ref_oid: String,
     is_cross_repository: bool,
 }
+/// Saved workflows are plain files, so check the names again before they reach
+/// the person's signed-in `gh`. Adopted pull requests can sit on branches Deck
+/// did not name, so this only refuses what git itself would, or a flag.
+fn check_names(w: &Workflow) -> Result<(), String> {
+    if !crate::merged_task_folders::valid_repo(&w.repo) {
+        return Err("Invalid saved repository name.".into());
+    }
+    let branch = &w.branch;
+    if branch.is_empty()
+        || branch.len() > 255
+        || branch.starts_with('-')
+        || branch.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Invalid saved branch name.".into());
+    }
+    Ok(())
+}
 /// Find a same-repository PR even if the builder opened it outside Deck.
 pub(crate) async fn find_pr(data: &Path, w: &Workflow) -> Result<Option<u64>, String> {
-    find_pr_with(&ProjectShell, data, w).await
+    find_pr_with(&SignedInShell, data, w).await
 }
 async fn find_pr_with(
     shell: &impl Shell,
     data: &Path,
     w: &Workflow,
 ) -> Result<Option<u64>, String> {
+    check_names(w)?;
     let gh_repo = format!("github.com/{}", w.repo);
     let raw = shell
         .run(
@@ -305,7 +323,7 @@ async fn find_pr_with(
 /// Read current GitHub state using the PR's own head, which can advance
 /// independently of the latest Deck receipt.
 pub(crate) async fn observe_pr(data: &Path, w: &Workflow) -> Result<Observation, String> {
-    observe_pr_with(&ProjectShell, data, w).await
+    observe_pr_with(&SignedInShell, data, w).await
 }
 async fn view_pull(
     shell: &impl Shell,
@@ -337,6 +355,7 @@ async fn observe_pr_with(
     data: &Path,
     w: &Workflow,
 ) -> Result<Observation, String> {
+    check_names(w)?;
     let number = w.pr.ok_or("No pull request to observe.")?;
     let pr = view_pull(shell, data, w, number).await?;
     if pr.number != number
@@ -492,6 +511,25 @@ impl Shell for ProjectShell {
         args: &[&str],
     ) -> Result<String, String> {
         run(data, cwd, program, args).await
+    }
+}
+/// The watcher's shell: the person's own GitHub login, outside the project
+/// sandbox, which has none. It can only look up pull requests, and it ignores
+/// `cwd` so no checkout configures `gh`. Merging and git stay in `ProjectShell`.
+struct SignedInShell;
+impl Shell for SignedInShell {
+    async fn run(
+        &self,
+        data: &Path,
+        _cwd: &Path,
+        program: &str,
+        args: &[&str],
+    ) -> Result<String, String> {
+        if program != "gh" || !matches!(args, ["pr", "list" | "view", ..]) {
+            return Err("Deck's signed-in GitHub shell only looks up pull requests.".into());
+        }
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        crate::project_process::signed_in_gh(data, &args).await
     }
 }
 impl ThreadGit {
