@@ -100,6 +100,10 @@ pub struct Decision {
     pub to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// A question with 2 to 4 answers: every one the agent offered, in its
+    /// order. `prompt` is the first, so an older client still shows one button.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
     /// Why the main button is off: what GitHub would refuse, found before asking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
@@ -162,6 +166,7 @@ fn git_card(room: &str, seq: usize, w: &Workflow, kind: Kind, action: &str, ques
         pr: w.pr,
         to: None,
         prompt: None,
+        choices: Vec::new(),
         blocked: None,
         status: Vec::new(),
     }
@@ -270,7 +275,7 @@ fn question(facts: &Facts<'_>, reply: &Reply<'_>) -> Option<Decision> {
         kind: Kind::Question,
         context: String::new(),
         question: ask.question,
-        primary: Some(ask.label.clone()),
+        primary: Some(ask.choices[0].clone()),
         turns: 1,
         dismissible: true,
         cancellable: false,
@@ -278,7 +283,8 @@ fn question(facts: &Facts<'_>, reply: &Reply<'_>) -> Option<Decision> {
         head: None,
         pr: None,
         to: Some(by.to_owned()),
-        prompt: Some(ask.label),
+        prompt: Some(ask.choices[0].clone()),
+        choices: if ask.choices.len() > 1 { ask.choices } else { Vec::new() },
         blocked: None,
         status: Vec::new(),
     })
@@ -287,14 +293,18 @@ fn question(facts: &Facts<'_>, reply: &Reply<'_>) -> Option<Decision> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Ask {
     pub question: String,
-    pub label: String,
+    /// One label is a yes; 2 to 4 are the answers to pick from.
+    pub choices: Vec<String>,
 }
+
+/// The most answers one question may offer.
+pub const MAX_CHOICES: usize = 4;
 
 /// Words that belong to buttons the Mac runs itself. An agent's button may not
 /// borrow them, so a text-only button never reads as a Deck action.
 const HOST_ACTIONS: [&str; 4] = ["merg", "push", "cancel", "ship"];
 
-/// `Deck asks: <question>? | <yes label>` as the reply's last line, or the
+/// `Deck asks: <question>? | <label> [| <label>…]` (up to 4 labels) as the reply's last line, or the
 /// line before a `Deck built` / `Deck ship` / `Deck review passed` receipt.
 /// Anything malformed is no question at all.
 pub fn ask(text: &str) -> Option<Ask> {
@@ -303,24 +313,29 @@ pub fn ask(text: &str) -> Option<Ask> {
     if line.starts_with("Deck built ") || line.starts_with("Deck ship ") || line.starts_with("Deck review passed ") {
         line = lines.next()?;
     }
-    let (question, label) = line.strip_prefix("Deck asks: ")?.rsplit_once(" | ")?;
-    let (question, label) = (question.trim(), label.trim());
+    let mut parts = line.strip_prefix("Deck asks: ")?.split(" | ").map(str::trim);
+    let question = parts.next()?;
+    let choices: Vec<&str> = parts.collect();
     let plain = |s: &str| !s.chars().any(|c| c.is_control() || c == '|' || c == '`');
-    let words = label.to_lowercase();
-    let tokens: Vec<&str> = words.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let borrows = tokens
-        .iter()
-        .any(|word| *word == "pr" || *word == "prs" || HOST_ACTIONS.iter().any(|action| word.starts_with(action)))
-        || tokens
-            .windows(2)
-            .any(|pair| pair[0] == "pull" && matches!(pair[1], "request" | "requests"));
+    let borrows = |label: &str| {
+        let words = label.to_lowercase();
+        let tokens: Vec<&str> = words.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        tokens
+            .iter()
+            .any(|word| *word == "pr" || *word == "prs" || HOST_ACTIONS.iter().any(|action| word.starts_with(action)))
+            || tokens
+                .windows(2)
+                .any(|pair| pair[0] == "pull" && matches!(pair[1], "request" | "requests"))
+    };
+    let label_ok = |label: &&str| (2..=40).contains(&label.chars().count()) && plain(label) && !borrows(label);
+    let distinct = choices.iter().enumerate().all(|(i, a)| choices[..i].iter().all(|b| a.to_lowercase() != b.to_lowercase()));
     ((8..=160).contains(&question.chars().count())
         && question.contains('?')
-        && (2..=40).contains(&label.chars().count())
         && plain(question)
-        && plain(label)
-        && !borrows)
-        .then(|| Ask { question: question.into(), label: label.into() })
+        && (1..=MAX_CHOICES).contains(&choices.len())
+        && choices.iter().all(label_ok)
+        && distinct)
+        .then(|| Ask { question: question.into(), choices: choices.into_iter().map(str::to_owned).collect() })
 }
 
 /// The user's own file, not a protected ledger: a dismissal only hides a card.
@@ -419,7 +434,10 @@ impl crate::Host {
         use sha2::{Digest, Sha256};
         let shown = self.room_reply_decision(id.clone()).await?;
         let card = &shown["decision"];
-        if card["kind"] != "question" || card["key"] != key || card["prompt"] != text ||
+        // The text must be one the card offered: its yes, or one of its choices.
+        let offered = card["prompt"] == text.as_str()
+            || card["choices"].as_array().is_some_and(|all| all.iter().any(|c| c == text.as_str()));
+        if card["kind"] != "question" || card["key"] != key || !offered ||
             targets.len() != 1 || card["to"] != targets[0].as_str() {
             return Err("This reply decision changed. Refresh the thread.".into());
         }
@@ -628,9 +646,9 @@ mod tests {
         assert_eq!(ask("All set.\nDeck asks: Ready to go now? | Shipping"), None);
         assert_eq!(ask("All set.\nDeck asks: Ready to open? | Pull Request"), None);
         assert_eq!(ask("All set.\nDeck asks: Ready to open? | Open a PR"), None);
-        assert_eq!(ask("All set.\nDeck asks: Print the summary? | Print it").unwrap().label, "Print it");
+        assert_eq!(ask("All set.\nDeck asks: Print the summary? | Print it").unwrap().choices, ["Print it"]);
         let above = ask(&format!("Done.\nDeck asks: Show the setting on the phone too? | Show it on the phone\nDeck ship {sha}")).unwrap();
-        assert_eq!(above.label, "Show it on the phone");
+        assert_eq!(above.choices, ["Show it on the phone"]);
     }
 
     #[test]
@@ -727,13 +745,13 @@ mod tests {
     #[test]
     fn an_agents_line_is_validated_and_cannot_name_a_git_action() {
         let ok = ask("Text.\nDeck asks: Add diagnostic logging to the reopen path? | Yes, add logging").unwrap();
-        assert_eq!(ok, Ask { question: "Add diagnostic logging to the reopen path?".into(), label: "Yes, add logging".into() });
+        assert_eq!(ok, Ask { question: "Add diagnostic logging to the reopen path?".into(), choices: vec!["Yes, add logging".into()] });
         let with_context = ask("Text.\nDeck asks: Stop the old Claude session? It still loads the trading keys. | Stop session").unwrap();
         assert_eq!(
             with_context,
             Ask {
                 question: "Stop the old Claude session? It still loads the trading keys.".into(),
-                label: "Stop session".into(),
+                choices: vec!["Stop session".into()],
             }
         );
         let sha = "c".repeat(40);
@@ -755,6 +773,41 @@ mod tests {
             "Deck asks: Add diagnostic logging to the path?",
             "deck asks: Add diagnostic logging to the path? | Yes",
             "Deck asks: Add diagnostic logging to the path? | Yes\nAnd then more text.",
+        ] {
+            assert_eq!(ask(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_agent_instruction_asks_only_for_the_persons_own_decisions_and_its_examples_parse() {
+        for text in [apex_core::concurrent::DECK_ASKS, apex_core::concurrent::DECK_ASKS_FULL] {
+            assert!(text.contains("scope, design, their devices or accounts") && text.contains("Decide everything else yourself"), "{text}");
+            assert!(text.contains("Never list next steps or suggestions as labels") && !text.contains("ways forward"), "{text}");
+            let examples: Vec<Ask> = text.split("For example: ").skip(1)
+                .map(|rest| rest.split_once(". ").unwrap().0)
+                .map(|line| ask(line).unwrap_or_else(|| panic!("{line}"))).collect();
+            assert_eq!(examples.iter().map(|e| e.choices.len()).collect::<Vec<_>>(), [1, 2]);
+        }
+    }
+
+    #[test]
+    fn a_question_may_offer_two_to_four_answers() {
+        let three = ask("Options.
+Deck asks: Which layout should the phone card use? | Stacked rows | Two columns | Keep current").unwrap();
+        assert_eq!(three.choices, ["Stacked rows", "Two columns", "Keep current"]);
+        let card = decided(Mode::DecisionCard, None, PASSED, "Options.
+Deck asks: Which layout should the phone card use? | Stacked rows | Two columns", &[]).unwrap();
+        assert_eq!((card.kind, card.prompt.as_deref(), card.primary.as_deref()), (Kind::Question, Some("Stacked rows"), Some("Stacked rows")), "an older client still gets one button");
+        assert_eq!(card.choices, ["Stacked rows", "Two columns"]);
+        let yes = decided(Mode::DecisionCard, None, PASSED, "Deck asks: Add a timestamp so we can measure the delay? | Yes, add logging", &[]).unwrap();
+        assert!(yes.choices.is_empty() && serde_json::to_value(&yes).unwrap().get("choices").is_none(), "one label stays a yes");
+        for bad in [
+            "Deck asks: Which layout should the phone card use? | A1 | B2 | C3 | D4 | E5",
+            "Deck asks: Which layout should the phone card use? | Rows | rows",
+            "Deck asks: Which layout should the phone card use? | Rows | Push it",
+            "Deck asks: Which layout should the phone card use? | Rows | Open a PR",
+            "Deck asks: Which layout should the phone card use? | Rows | ",
+            "Deck asks: Which layout should the phone card use? | Rows | x",
         ] {
             assert_eq!(ask(bad), None, "{bad}");
         }

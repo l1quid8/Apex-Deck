@@ -1125,9 +1125,6 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   // A Git card sits under the reply whose receipt Deck accepted, never a newer one.
   const decisionAt = decisionPlace(offer, messagesOf(entries).map(m => ({ seq: m.seq, bot: m.speaker.kind === "bot" })));
   const decisionSeq = decisionAt.at;
-  const decisionCard = offer?.decision && (pendingMerge || (!busy && decisionAt.fresh)) ?
-    <ReplyDecisionCard key={offer.decision.key} offer={offer} backend={backend} room={pane.id} refresh={refreshDecision}
-      focused={focused} report={(message, error) => notify(message, error ? "error" : "info")} /> : null;
   const inline = offer?.mode === "next_steps";
   const rawForm = formView(questionState[pane.id], inline ? 3 : 1);
   const allowList = (backend.demo || offer?.mode === "decision_card") && !offer?.decision;
@@ -1201,6 +1198,10 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   }
   const appearance = (id: string) => identities.current.get(id) ?? legacyAppearance(id);
   const color = (id: string) => appearance(id).color;
+  const decisionCard = offer?.decision && (pendingMerge || (!busy && decisionAt.fresh)) ?
+    <ReplyDecisionCard key={offer.decision.key} offer={offer} backend={backend} room={pane.id} refresh={refreshDecision}
+      who={offer.decision.to && agentName(offer.decision.to)} color={offer.decision.to && color(offer.decision.to)}
+      focused={focused} report={(message, error) => notify(message, error ? "error" : "info")} /> : null;
   // Who is at work right now, for the line above the composer: bots still
   // replying, and bots stopped on an approval card waiting for you.
   /** Who a quote will lead with right now, for its Send to ▾ button. */
