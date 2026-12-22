@@ -1,4 +1,5 @@
-// The desktop's message buttons, with only Quote/Reply and Copy exposed on the phone.
+// The desktop's message buttons, with only Quote/Reply and Copy exposed on the phone, plus
+// Start sub-thread from this reply under an agent's reply where the thread can have one.
 // The chevron reveals Read aloud, Pin, Retry/Revert and Fork, in the desktop's order.
 // Your row mirrors a bot's. A compact date keeps the time on the same line.
 // Touch screens show it all the time; a mouse shows it while the message is hovered.
@@ -8,6 +9,7 @@ import { DeckIcon } from "../DeckIcon";
 import { ReadAloudAction } from "../ReadAloudAction";
 import { actionChevron } from "../messageActions";
 import { goBackTitle, type GoBack, type RevertScope } from "../revertConfirm";
+import { SUB_THREAD_FROM_REPLY } from "../subThreads";
 
 const forkIcon = <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 2v5a3 3 0 0 0 3 3 3 3 0 0 1 3 3v1M11 2v4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/><circle cx="5" cy="2.5" r="1.2" fill="currentColor"/><circle cx="11" cy="2.5" r="1.2" fill="currentColor"/></svg>;
 const retryIcon = <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v2.5h-2.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>;
@@ -45,6 +47,10 @@ export function MessageActions(props: {
   busy: boolean; onGoBack(): void;
   /** Absent where a thread can't be forked. */
   onFork?: () => void;
+  /** Start a sub-thread from this reply. Absent where the thread can't have them; ignored on your own messages. */
+  onSubThread?: () => void;
+  /** Why it is off, such as "1-level max" inside a sub-thread. */
+  subThreadBlocked?: string;
   /** The Retry or Revert question for this message is open. */
   asking: boolean;
 }) {
@@ -76,6 +82,11 @@ export function MessageActions(props: {
     </button>,
     <button key="copy" type="button" className="msg-action copy" title="Copy" aria-label={props.copied ? "Copied" : "Copy message"} onClick={props.onCopy}>
       {props.copied ? <span className="copied">Copied</span> : <DeckIcon name="copy" size={16} />}
+    </button>,
+    !mine && props.onSubThread && <button key="sub-thread" type="button" className="msg-action sub-thread" title={props.subThreadBlocked || SUB_THREAD_FROM_REPLY}
+      aria-label={props.subThreadBlocked ? `${SUB_THREAD_FROM_REPLY} (${props.subThreadBlocked})` : SUB_THREAD_FROM_REPLY}
+      disabled={Boolean(props.subThreadBlocked)} onClick={props.onSubThread}>
+      <DeckIcon name="sub-thread" size={18} />
     </button>,
   ];
   const extra = [

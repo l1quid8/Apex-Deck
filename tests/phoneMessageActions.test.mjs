@@ -172,6 +172,9 @@ test("the phone keeps the desktop's buttons: a change to ChatPane's row must rea
   assert.ok(desktop, "ChatPane's message row exists");
   const phone = readFileSync(new URL("../src/phone/MessageActions.tsx", import.meta.url), "utf8").match(/export function MessageActions\(([\s\S]*?)\n\}\n/);
   assert.ok(phone, "the phone's message row exists");
-  assert.deepEqual(keys(desktop[1]), ["quote", "copy", "read-aloud", "pin", "goback", "fork"]);
-  assert.deepEqual(keys(phone[1]).filter((key) => key !== "more" && key !== "time"), keys(desktop[1]));
+  assert.deepEqual(keys(desktop[1]), ["quote", "copy", "read-aloud", "pin", "goback", "fork", "sub-thread"]);
+  // The phone keeps sub-thread in the row you always see, beside Copy; the rest stay in the desktop's order.
+  const onPhone = keys(phone[1]).filter((key) => key !== "more" && key !== "time");
+  assert.deepEqual(onPhone.slice(0, 3), ["quote", "copy", "sub-thread"]);
+  assert.deepEqual([...onPhone.filter((key) => key !== "sub-thread"), "sub-thread"], keys(desktop[1]));
 });

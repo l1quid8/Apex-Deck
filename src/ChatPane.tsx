@@ -145,6 +145,8 @@ import { ParticipantQueues, queuedSticky, type ParticipantMessage, type QueueHol
 import { queueSync } from "./phoneQueue";
 import { handOffChoices, handOffLabel, moreDetailsText, partQuote, quoteFor, quoteTarget, replyText, replyLead, replyWith, type ReplyQuote } from "./reply";
 import { SelectionActions } from "./SelectionActions";
+import { MenuList } from "./Menu";
+import { START_NEW_SUB_THREAD, SUB_THREAD_FROM_REPLY, subThreadAnchor, subThreadUsed, type SubThreadRequest, type SubThreadTarget } from "./subThreads";
 import { checkingImages, imageInputNotice } from "./imageInput";
 import { attachedAudio, attachedImages, attachedVideos, attachmentName, isImage, replyAudio, replyImages, replyVideos, withAttachments, type Attachment } from "./attachments";
 import { mediaKind, priceLabel } from "./media";
@@ -260,6 +262,17 @@ interface Props {
   /** What this chat did with a rename, for the note in the app. */
   onCopyRenamed?: (seq: number, outcome: CopyOutcome) => void;
   onFork?: (title: string, upto: number | null, at: number) => Promise<string>;
+  /** Start or add to a sub-thread. Absent where this thread can't have any. Rejects with the reason on failure. */
+  onSubThread?: (request: SubThreadRequest) => Promise<void>;
+  /** This host can start a sub-thread from one reply; without it the reply action is hidden. */
+  subThreadAnchors?: boolean;
+  /** Why sub-threads are off here, such as "1-level max". */
+  subThreadBlocked?: string;
+  /** This thread's live sub-threads, for the highlight menu. */
+  subThreads?: readonly SubThreadTarget[];
+  /** Quotes sent here from the parent thread, added to the message box once per id. */
+  incomingQuotes?: { id: string; quotes: ReplyQuote[] };
+  onIncomingQuotesTaken?: (id: string) => void;
   /** The Work bar above the message box: project, Files, Tools and where it runs. Threads only. */
   work?: WorkContext;
   /** A started thread was pointed somewhere else: ask New thread or Fork there. With `why`, it couldn't move there, and Fork isn't offered. */
@@ -668,7 +681,7 @@ const MessageStamp = memo(function MessageStamp({ at, today }: { at: number; tod
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
-export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal }: Props) {
+export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -1005,6 +1018,14 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     window.addEventListener(INSERT_COMPOSER_EVENT, insert);
     return () => window.removeEventListener(INSERT_COMPOSER_EVENT, insert);
   }, [pane.id, text, onWantComposer]);
+  /** Ids of the incoming quotes already added: a re-render or a repeated effect must not add them again. */
+  const takenQuotes = useRef(new Set<string>());
+  useEffect(() => {
+    if (!incomingQuotes || takenQuotes.current.has(incomingQuotes.id) || profileMode || !visible || !roomReady || !showComposer()) return;
+    takenQuotes.current.add(incomingQuotes.id);
+    setReplies((list) => incomingQuotes.quotes.reduce((all, next) => all.some((q) => q.id === next.id && q.name === next.name && q.text === next.text) ? all : [...all, next], list));
+    onIncomingQuotesTaken?.(incomingQuotes.id);
+  }, [incomingQuotes, profileMode, visible, roomReady, onWantComposer]); // eslint-disable-line react-hooks/exhaustive-deps
   const composer = useRef<HTMLDivElement>(null);
   // Grow the message box with its text, up to the CSS max-height.
   useLayoutEffect(() => {
@@ -2150,6 +2171,31 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       try { onChatSend(message); } catch (error) { notify(String(error), 'error'); }
     } else void turnQueue.send(message).catch((error) => notify(String(error), "error"));
   };
+  /** One sub-thread request at a time, so a second click can't start a second sub-thread. */
+  const subThreadInFlight = useRef(false);
+  const askSubThread = async (request: SubThreadRequest) => {
+    if (!onSubThread || subThreadInFlight.current) return;
+    subThreadInFlight.current = true;
+    try {
+      await onSubThread(request);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error), "error");
+    } finally {
+      subThreadInFlight.current = false;
+    }
+  };
+  /** Highlighted text waiting for you to choose which sub-thread it goes to. */
+  const [subThreadPick, setSubThreadPick] = useState<{ x: number; y: number; quote: ReplyQuote; anchor: SubThreadRequest["anchor"] } | null>(null);
+  useEffect(() => { setSubThreadPick(null); }, [pane.id, backend, visible]);
+  const subThreadPicked = () => {
+    if (!picked) return;
+    const quote = pickedQuote(picked);
+    const anchor = subThreadAnchors ? subThreadAnchor(picked.message) : undefined;
+    setPicked(null);
+    window.getSelection()?.removeAllRanges();
+    if (!subThreads?.length) void askSubThread({ anchor, quote });
+    else setSubThreadPick({ x: picked.x, y: picked.y, quote, anchor });
+  };
   const retryIcon = <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v2.5h-2.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>;
   const revertIcon = <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4v3.5h3.5M3.4 7.3A5 5 0 1 1 4.5 11.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>;
   /** The Retry or Revert waiting on its confirmation. */
@@ -2284,6 +2330,9 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
     const extra = [
       goBackKind && <button key="goback" type="button" className={`msg-action ${goBackKind}`} disabled={busy || chatReadOnly} aria-label={goBackLabel} title={goBackHint} onClick={() => goBack(message)}>{goBackKind === "retry" ? retryIcon : revertIcon}</button>,
       onFork && <button key="fork" type="button" className="msg-action fork" aria-label={talkOnly ? "Copy into a new chat" : "Fork from here"} title={talkOnly ? "Copy into a new chat" : "Fork from here"} onClick={fork}>{forkIcon}</button>,
+      onSubThread && subThreadAnchors && message.speaker.kind === "bot" && <button key="sub-thread" type="button" className="msg-action sub-thread" disabled={Boolean(subThreadBlocked) || chatReadOnly}
+        aria-label={subThreadBlocked ? `${SUB_THREAD_FROM_REPLY} (${subThreadBlocked})` : SUB_THREAD_FROM_REPLY} title={subThreadBlocked || SUB_THREAD_FROM_REPLY}
+        onClick={() => void askSubThread({ anchor: subThreadAnchor(message) })}><DeckIcon name="sub-thread" size={16} /></button>,
     ];
     // Your messages mirror a model's row: time, chevron, fork, revert, pin, copy, reply.
     const mine = message.speaker.kind === "human";
@@ -4327,7 +4376,11 @@ export function ChatPane({ tagThreads, onTagThread, multiWaiting = false, multiB
       <div className="transcript" ref={scroller} onScroll={() => { setPicked(null); onTranscriptScroll(); }}
         onMouseUp={() => requestAnimationFrame(pickSelection)} onKeyUp={(e) => e.shiftKey && pickSelection()}
         onMouseDown={(e) => { if (!(e.target as Element).closest(".selection-actions")) setPicked(null); }}>
-        {picked && <SelectionActions x={picked.x} y={picked.y} canExplain={ready && participants.length > 0} onAdd={addPicked} onExplain={explainPicked} />}
+        {picked && <SelectionActions x={picked.x} y={picked.y} canExplain={ready && participants.length > 0} onAdd={addPicked} onExplain={explainPicked} onSubThread={onSubThread && !chatReadOnly ? subThreadPicked : undefined} subThreadBlocked={subThreadBlocked} />}
+        {subThreadPick && onSubThread && visible && createPortal(<MenuList id={`sub-thread:${pane.id}`} label="Add to sub-thread" anchor={{ x: subThreadPick.x, y: subThreadPick.y }} onClose={() => setSubThreadPick(null)} entries={[
+          { key: "new", label: START_NEW_SUB_THREAD, onSelect: () => void askSubThread({ anchor: subThreadPick.anchor, quote: subThreadPick.quote }) },
+          ...(subThreads ?? []).map((target, index) => ({ key: `into:${target.id}`, label: `↳ ${target.title}`, side: subThreadUsed(target) || undefined, separated: index === 0, onSelect: () => void askSubThread({ quote: subThreadPick.quote, into: target.id }) })),
+        ]} />, document.body)}
         {landing && (
           <div className={`empty${quickAdd === "dock" ? " away" : ""}`}>
             <LandingTexture settings={landingTexture} />
