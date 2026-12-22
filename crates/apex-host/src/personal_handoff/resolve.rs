@@ -42,9 +42,20 @@ struct Choices {
     agents: Vec<apex_core::ParticipantConfig>,
     /// Room participant names for ids that aren't saved agents.
     room_names: Vec<(String, String)>,
+    /// A saved thread couldn't be verified, so it isn't in `threads`.
+    skipped_thread: bool,
 }
 
 impl Choices {
+    /// No thread is listed for `project`, but one that was left out may be in it.
+    fn may_hide_thread(&self, project: Option<&ProjectRef>) -> bool {
+        self.skipped_thread && self.threads_in(project).is_empty()
+    }
+
+    fn ask_where(&self, project: &ProjectRef) -> String {
+        format!("Where should this go in {}? I can't open one of your saved threads, so I can't add it there. Say \"new thread\" to start one.", self.project_label(project))
+    }
+
     fn name(&self, id: &str) -> String {
         self.agents.iter().find(|p| p.id.as_str() == id).map(|p| p.display_name.clone())
             .or_else(|| self.room_names.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()))
@@ -109,7 +120,7 @@ impl crate::Host {
     fn handoff_choices(&self, assistant: &PersonalAssistant) -> Result<Choices, String> {
         let projects = assistant.projects.iter().filter(|b| self.checked_handoff_project(assistant, &b.project).is_ok())
             .map(|b| (b.project.clone(), self.delegation_project(&b.project))).collect::<Vec<_>>();
-        let rooms = self.personal_rooms(assistant)?;
+        let (rooms, skipped_thread) = self.personal_rooms_and_skipped(assistant)?;
         let mut room_names = Vec::new();
         let mut threads = Vec::new();
         for room in rooms {
@@ -122,7 +133,7 @@ impl crate::Host {
         }
         let agents = self.saved_handoff_profiles()?.into_iter()
             .filter(|p| crate::personal_worker::endpoint_refusal(assistant, p).is_none()).collect();
-        Ok(Choices { projects, threads, agents, room_names })
+        Ok(Choices { projects, threads, agents, room_names, skipped_thread })
     }
 
     /// The verified human text behind `event_id`, or why it can't start work.
@@ -185,7 +196,7 @@ impl crate::Host {
         // Alfred's own fields count only with no outside text in context, and
         // a request that wasn't clearly for work always waits for Start.
         let clean = proposal.filter(|_| !seen_outside);
-        let confirm_required = seen_outside || !work || hold;
+        let mut confirm_required = seen_outside || !work || hold;
         let choices = self.handoff_choices(assistant)?;
 
         let named_thread = intent::thread_pick(&text, &choices.threads_in(None));
@@ -210,13 +221,15 @@ impl crate::Host {
                 Some(TaskDestination { thread_id: Some(id), workers: vec![], new_thread: false, new_thread_title: None }),
             Some(ThreadPick::New { title: typed }) =>
                 Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: typed.and_then(|t| intent::trim_project_tail(&t, &project_names)).or_else(title) }),
-            // With no outside text in context, Alfred's own thread choice stands.
+            // With no outside text in context, Alfred's own thread choice stands,
+            // unless he may want a new one only because he can't see the old one.
+            // When a thread was left out, you may have meant that one: you confirm.
             _ => clean.as_ref().and_then(|p| p.destination.clone()).filter(|d| {
-                d.new_thread || d.thread_id.as_ref().is_some_and(|id| threads.iter().any(|t| t.id == *id))
-            }).map(|mut d| { if d.new_thread && d.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) { d.new_thread_title = title(); } d }),
+                (d.new_thread && !choices.may_hide_thread(project.as_ref())) || d.thread_id.as_ref().is_some_and(|id| threads.iter().any(|t| t.id == *id))
+            }).map(|mut d| { if d.new_thread && d.new_thread_title.as_deref().is_none_or(|t| t.trim().is_empty()) { d.new_thread_title = title(); } confirm_required |= choices.skipped_thread; d }),
         };
         // A project with no threads yet can only take a new one.
-        if destination.is_none() && project.is_some() && threads.is_empty() {
+        if destination.is_none() && project.is_some() && threads.is_empty() && !choices.skipped_thread {
             destination = Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: title() });
         }
 
@@ -278,7 +291,7 @@ impl crate::Host {
     /// same rules as a single job: you named its project (or there is only
     /// one), it uses only agents you named (when you named any), and every
     /// agent in its thread can run the mode. Returns the destination with ids.
-    pub(crate) fn check_extra_delegation(&self, assistant: &PersonalAssistant, event_id: &str, project: &ProjectRef, destination: &TaskDestination, mode: TaskMode) -> Result<TaskDestination, String> {
+    pub(crate) fn check_extra_delegation(&self, assistant: &PersonalAssistant, event_id: &str, project: &ProjectRef, brief: &str, destination: &TaskDestination, mode: TaskMode) -> Result<TaskDestination, String> {
         let (text, _) = Self::handoff_human_text(assistant, event_id)?;
         let choices = self.handoff_choices(assistant)?;
         let label = choices.project_label(project);
@@ -287,6 +300,17 @@ impl crate::Host {
         let thread_named = destination.thread_id.as_ref().is_some_and(|id| intent::thread_pick(&text, &choices.threads_in(Some(project))) == Some(ThreadPick::Existing(id.clone())));
         if !choices.projects.iter().any(|(p, _)| p == project) || !(only || thread_named || intent::project_pick(&text, &names).is_some()) {
             return Err(format!("you didn't name {label} for one of the jobs, so I didn't start it."));
+        }
+        // With a thread left out you may have meant that one, and there is no
+        // plan to confirm here, so only a thread you asked for is used.
+        let asked_for = || match &destination.thread_id {
+            Some(id) => intent::names_thread(&text, &choices.threads_in(Some(project)), id),
+            None => matches!(intent::thread_pick(&text, &[]), Some(ThreadPick::New { .. })),
+        };
+        if choices.skipped_thread && !asked_for() {
+            let job = destination.new_thread_title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(brief);
+            let job = job.trim().lines().next().unwrap_or_default().chars().take(80).collect::<String>();
+            return Err(format!("I can't open one of your saved threads, so I don't know where \"{job}\" should go. Send that job again and say which thread, or \"new thread\"."));
         }
         let mut destination = destination.clone();
         if !destination.workers.is_empty() {
@@ -347,12 +371,13 @@ impl crate::Host {
         let project_names = choices.project_names().into_iter().filter(|n| n.id == project.workspace_id).collect::<Vec<_>>();
         let threads = choices.threads_in(Some(&project));
         // A project with no threads yet can only take a new one; agents named so far come along.
-        if threads.is_empty() && draft.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none()) {
+        if threads.is_empty() && !choices.skipped_thread && draft.destination.as_ref().is_none_or(|d| !d.new_thread && d.thread_id.is_none()) {
             let workers = draft.destination.take().map(|d| d.workers).unwrap_or_default();
             draft.destination = Some(TaskDestination { thread_id: None, workers, new_thread: true, new_thread_title: intent::new_title_in(&draft.original_request, &project_names).or_else(|| intent::topic_title(&draft.original_request)) });
         }
         let Some(mut destination) = draft.destination.clone().filter(|d| d.new_thread || d.thread_id.is_some()) else {
             draft.missing = HandoffSlot::Thread;
+            if threads.is_empty() { return Settled::Wait(draft, choices.ask_where(&project)); }
             let recent = threads.iter().rev().take(2).map(|t| t.name.clone()).collect::<Vec<_>>();
             return Settled::Wait(draft, format!("New thread, or add it to {}?", join_names(&recent, "or")));
         };

@@ -249,6 +249,11 @@ pub struct Host {
     startup: Mutex<Option<Vec<String>>>,
     pub(crate) assistant_conversations: crate::assistant_conversation::ConversationStore,
     pub(crate) assistant_runs: Mutex<HashMap<String, Arc<crate::assistant_service::AssistantRun>>>,
+    /// Jobs whose start lost to another save, and their quick retries.
+    pub(crate) assistant_moved_starts: Mutex<HashMap<String, crate::assistant_service::MovedStart>>,
+    /// How long a job may wait for another task's checkout before the person is told.
+    /// Tests shorten it.
+    pub(crate) checkout_wait_notice_ms: std::sync::atomic::AtomicU64,
     pub(crate) assistant_apply: tokio::sync::Mutex<()>,
     pub(crate) assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots,
     write_gates: Mutex<HashMap<PathBuf, apex_core::CheckoutWriteGate>>,
@@ -582,6 +587,8 @@ impl Host {
             project_memory,
             assistant_conversations,
             assistant_runs: Mutex::default(),
+            assistant_moved_starts: Mutex::default(),
+            checkout_wait_notice_ms: 60_000.into(),
             assistant_apply: tokio::sync::Mutex::new(()),
             assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots::new(),
             write_gates: Mutex::default(),
@@ -1119,6 +1126,7 @@ impl Host {
     }
 
     pub(crate) fn assistant_changed(&self, workspace_id: &str) {
+        self.forget_settled_starts();
         let _ = self.reconcile_delegation_results();
         self.emit(HostEvent::AssistantTasksChanged {
             workspace_id: workspace_id.into(),

@@ -362,24 +362,99 @@ impl crate::host::Host {
         })
     }
 
-    pub(crate) fn cancel_invalid_standing_queue(&self, task: &crate::assistant_tasks::AssistantTask, reason: &str) -> Result<(),String> {
-        if task.result_data.as_ref().is_none_or(|data|data["standingTrust"]!=true) {return Ok(())}
+    /// Says whether it cancelled the job and saved why.
+    pub(crate) fn cancel_invalid_standing_queue(&self, task: &crate::assistant_tasks::AssistantTask, reason: &str) -> Result<bool,String> {
+        if task.result_data.as_ref().is_none_or(|data|data["standingTrust"]!=true) {return Ok(false)}
         let profiles=self.delegated_worker_profiles(task).unwrap_or_default();
-        self.change_personal(|assistants| {
+        let cancelled=self.change_personal(|assistants| {
             let current=self.assistant_tasks.get(&task.id).map_err(|e|e.to_string())?.ok_or("Task unavailable.")?;
-            if current.status!=crate::assistant_tasks::TaskStatus::Queued || !current.attempts.is_empty() || current.control.desired_state!=crate::assistant_tasks::DesiredState::Running {return Ok(())}
+            if current.status!=crate::assistant_tasks::TaskStatus::Queued || !current.attempts.is_empty() || current.control.desired_state!=crate::assistant_tasks::DesiredState::Running {return Ok(false)}
             if let Some(assistant)=current.lineage.as_ref().and_then(|lineage|assistants.iter().find(|assistant|assistant.id==lineage.assistant.assistant_id&&assistant.host_id==lineage.assistant.host_id)) {
-                if assistant.paused {return Ok(())}
+                if assistant.paused {return Ok(false)}
                 if assistant.budget.daily_limit_micros.is_some() && personal_cost_inflight(assistant,None) {
                     self.assistant_tasks.hold_standing_queue(&current,"Waiting for the current assistant reply or helper to finish and record its cost before launch.").map_err(|e|e.to_string())?;
-                    return Ok(())
+                    return Ok(false)
                 }
-                if check_standing_delegation(self,assistant,&current,&profiles).is_ok() {return Ok(())}
+                if check_standing_delegation(self,assistant,&current,&profiles).is_ok() {return Ok(false)}
             }
+            #[cfg(test)]
+            crate::assistant_service::dispatch_step(self.data_dir(), "cancel");
+            let marked=crate::personal_worker::delegation_reports::with_start_problem(current.result_data.clone(),reason);
+            let current=self.assistant_tasks.set_result_data(&current.id,current.revision,&current.owner,Some(marked)).map_err(|e|e.to_string())?;
             self.assistant_tasks.transition(&current.id,current.revision,&current.owner,crate::assistant_tasks::TaskStatus::Cancelled,Some(format!("Delegation cancelled before launch: {reason}"))).map_err(|e|e.to_string())?;
-            Ok(())
+            Ok(true)
+        });
+        match cancelled {
+            // Something else saved the job; the next pass looks again, and
+            // the other jobs in this one still get their turn.
+            Err(error) if error==crate::assistant_tasks::TASK_CHANGED => Ok(false),
+            other => other,
+        }
+    }
+
+    /// Save why a waiting job may not start, so the person is told. Standing
+    /// jobs are cancelled instead. `judged` is the copy the refusal was made
+    /// on: nothing is saved if the job or the refusal has changed since. Says
+    /// whether anything was saved.
+    pub(crate) fn save_start_refusal(&self, judged: &crate::assistant_tasks::AssistantTask, reason: &str) -> Result<bool,String> {
+        let Some(lineage)=&judged.lineage else {return Ok(false)};
+        // A dispatch in flight owns the job, and may still start it.
+        let dispatching=||self.assistant_runs.lock().unwrap().contains_key(&judged.id);
+        if dispatching() {return Ok(false)}
+        let profiles=self.delegated_worker_profiles(judged);
+        self.change_personal(|assistants| {
+            if dispatching() {return Ok(false)}
+            let Some(task)=self.assistant_tasks.get(&judged.id).map_err(|e|e.to_string())? else {return Ok(false)};
+            if task.revision!=judged.revision
+                || task.status!=crate::assistant_tasks::TaskStatus::Queued || !task.attempts.is_empty() || task.control.desired_state!=crate::assistant_tasks::DesiredState::Running
+                || task.announcement_gate.as_ref().is_some_and(|gate|gate.released_at_ms.is_none())
+                || task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true || data["deletedAtMs"].is_number() || data["startProblem"]["reason"]==reason) {return Ok(false)}
+            if !assistants.iter().any(|a|a.id==lineage.assistant.assistant_id&&a.host_id==lineage.assistant.host_id&&!a.paused) {return Ok(false)}
+            // Assistant settings can change without touching the job.
+            let still=self.check_delegated_start(assistants,&task,profiles).and_then(|()|match task.destination {
+                Some(_) => Ok(()),
+                None => Err(crate::assistant_service::NO_DESTINATION.into()),
+            });
+            if still.err().as_deref()!=Some(reason) {return Ok(false)}
+            let marked=crate::personal_worker::delegation_reports::with_start_problem(task.result_data.clone(),reason);
+            match self.assistant_tasks.set_result_data(&task.id,task.revision,&task.owner,Some(marked)) {
+                Ok(_) => Ok(true),
+                // Something else saved the job; the next pass looks again.
+                Err(error) if error.kind==crate::assistant_tasks::TaskErrorKind::StaleRevision => Ok(false),
+                Err(error) => Err(error.to_string()),
+            }
         })
     }
+
+    /// Save and report that a job is waiting for the checkout. Says whether that
+    /// is settled: told now or before, or not this person's to hear.
+    pub(crate) fn save_checkout_wait(&self, id: &str) -> Result<bool,String> {
+        use crate::{assistant_service::CHECKOUT_BUSY,assistant_tasks::{DesiredState,TaskErrorKind,TaskStatus}};
+        let read=||self.assistant_tasks.get(id).map_err(|e|e.to_string());
+        // A job no assistant handed out must not need the personal file.
+        let Some(lineage)=read()?.and_then(|task|task.lineage) else {return Ok(true)};
+        let saved=self.change_personal(|assistants| {
+            let Some(task)=read()? else {return Ok(None)};
+            if task.status!=TaskStatus::Queued || !task.attempts.is_empty()
+                || task.result_data.as_ref().is_some_and(|data|data["deletedAtMs"].is_number() || data["startProblem"]["reason"]==CHECKOUT_BUSY) {return Ok(None)}
+            if task.control.desired_state!=DesiredState::Running
+                || !assistants.iter().any(|a|a.id==lineage.assistant.assistant_id&&a.host_id==lineage.assistant.host_id&&!a.paused) {return Ok(Some(false))}
+            let mut marked=crate::personal_worker::delegation_reports::with_start_problem(task.result_data.clone(),CHECKOUT_BUSY);
+            // A wait is reported once by its time. That is also kept on its own,
+            // because another start problem can replace this one meanwhile.
+            if marked["checkoutWaitAtMs"].is_u64() {marked["startProblem"]["atMs"]=marked["checkoutWaitAtMs"].clone();}
+            else {marked["checkoutWaitAtMs"]=marked["startProblem"]["atMs"].clone();}
+            match self.assistant_tasks.set_result_data(&task.id,task.revision,&task.owner,Some(marked)) {
+                Ok(_) => Ok(Some(true)),
+                Err(error) if error.kind==TaskErrorKind::StaleRevision => Ok(Some(false)),
+                Err(error) => Err(error.to_string()),
+            }
+        })?;
+        // This also posts the report.
+        if saved==Some(true) {self.assistant_changed(&lineage.project.workspace_id);}
+        Ok(saved!=Some(false))
+    }
+
     pub(crate) fn delegated_worker_profiles(&self, task: &crate::assistant_tasks::AssistantTask) -> Result<Vec<apex_core::ParticipantConfig>, String> {
         if task.attempts.is_empty() && task.destination.as_ref().is_some_and(|destination| destination.new_thread) {
             return self.selected_handoff_profiles(task.destination.as_ref().unwrap(), &task.owner);
@@ -401,24 +476,33 @@ impl crate::host::Host {
         Ok(())
     }
 
-    pub(crate) fn validate_delegated_source(&self, task:&crate::assistant_tasks::AssistantTask) -> Result<(),String> {
-        let Some(lineage)=&task.lineage else {return Ok(())};
-        self.change_personal(|assistants| {
-            let assistant=assistants.iter().find(|assistant|assistant.id==lineage.assistant.assistant_id && assistant.host_id==lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
-            check_handoff_source(assistant,task)
-        })
-    }
-
     pub(crate) fn validate_delegated_task(&self, lineage: &AssistantLineage, require_running: bool) -> Result<(), String> {
         self.change_personal(|assistants| {
             let assistant = assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
-            if assistant.archived_at.is_some(){return Err("The owning assistant is archived.".into());}
-            if require_running && assistant.paused { return Err("The owning assistant is paused.".into()); }
-            let binding = assistant.projects.iter().find(|b| b.project == lineage.project && b.tools != ProjectTools::Off).ok_or("Project delegation is no longer enabled.")?;
-            let checked = self.validate_project_binding(assistant, binding.clone())?;
-            if checked.project != lineage.project { return Err("Project identity changed.".into()); }
-            Ok(())
+            self.check_delegated_task(assistant, lineage, require_running)
         })
+    }
+
+    fn check_delegated_task(&self, assistant: &PersonalAssistant, lineage: &AssistantLineage, require_running: bool) -> Result<(), String> {
+        if assistant.archived_at.is_some(){return Err("The owning assistant is archived.".into());}
+        if require_running && assistant.paused { return Err("The owning assistant is paused.".into()); }
+        let binding = assistant.projects.iter().find(|b| b.project == lineage.project && b.tools != ProjectTools::Off).ok_or("Project delegation is no longer enabled.")?;
+        let checked = self.validate_project_binding(assistant, binding.clone())?;
+        if checked.project != lineage.project { return Err("Project identity changed.".into()); }
+        Ok(())
+    }
+
+    /// What must still hold for an assistant's job to start, for a caller that
+    /// holds the personal lock. None of it may take that lock again.
+    pub(crate) fn check_delegated_start(&self, assistants: &[PersonalAssistant], task: &crate::assistant_tasks::AssistantTask, profiles: Result<Vec<apex_core::ParticipantConfig>, String>) -> Result<(), String> {
+        let Some(lineage)=&task.lineage else {return Ok(())};
+        let assistant=assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
+        check_handoff_source(assistant,task)?;
+        self.check_delegated_task(assistant, lineage, true)?;
+        for profile in &profiles? {
+            if let Some(reason) = crate::personal_worker::endpoint_refusal(assistant, profile) { return Err(reason); }
+        }
+        Ok(())
     }
 
     /// Whether `begin_delegated_attempt` would refuse, without claiming anything.
@@ -463,6 +547,15 @@ impl crate::host::Host {
                         crate::personal_worker::delegation_reports::post(assistant,text,task.id.clone(),lineage.source_event_id.clone(),crate::personal::now());
                     }
                     assistant.revision += 1;
+                }
+                if let Some(reason)=crate::personal_worker::delegation_reports::start_problem(&task) {
+                    let at=task.result_data.as_ref().and_then(|data|data["startProblem"]["atMs"].as_u64());
+                    let receipt = serde_json::to_string(&(&lineage.project, &task.id, "start", at)).map_err(|e| e.to_string())?;
+                    if assistant.delegated_result_receipts.insert(receipt) {
+                        let text=crate::personal_worker::delegation_reports::start_report(&task,&reason);
+                        crate::personal_worker::delegation_reports::post(assistant,text,task.id.clone(),lineage.source_event_id.clone(),crate::personal::now());
+                        assistant.revision += 1;
+                    }
                 }
             }
             Ok(())

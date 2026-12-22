@@ -31,6 +31,45 @@ pub(crate) fn post(assistant:&mut PersonalAssistant,text:String,task_id:String,e
     if let Some(message)=assistant.messages.last_mut() {message.kind="result".into();message.task_id=Some(task_id);}
 }
 
+/// A job's saved data with the reason it has not started.
+pub(crate) fn with_start_problem(data:Option<serde_json::Value>,reason:&str) -> serde_json::Value {
+    let mut data=data.unwrap_or_else(||serde_json::json!({}));
+    data["startProblem"]=serde_json::json!({"atMs":crate::personal::now(),"reason":reason});
+    data
+}
+
+/// Why a job with no attempt has not started, while that is still news. A job
+/// the person paused or cancelled has none.
+pub(crate) fn start_problem(task:&AssistantTask) -> Option<String> {
+    let wanted=task.control.desired_state==crate::assistant_tasks::DesiredState::Running;
+    let unstarted=match task.status {
+        JobStatus::Failed|JobStatus::NeedsYou => true,
+        JobStatus::Queued|JobStatus::Cancelled => wanted,
+        _ => false,
+    };
+    if !unstarted || !task.attempts.is_empty() {return None;}
+    task.result_data.as_ref()?["startProblem"]["reason"].as_str().map(str::to_owned)
+}
+
+/// Git and npm errors often end without a full stop, and more text follows.
+fn sentence(reason:&str) -> String {
+    let reason=reason.trim_end();
+    let end=reason.trim_end_matches(['"','\'','`',')',']','”','’']);
+    if end.ends_with(['.','!','?','…',':',';']) {reason.to_owned()} else {format!("{reason}.")}
+}
+
+pub(crate) fn start_report(task:&AssistantTask,reason:&str) -> String {
+    let reason=sentence(reason);
+    let title=task.destination.as_ref().and_then(|d|d.new_thread_title.as_deref()).map(str::trim).filter(|t|!t.is_empty()).map(str::to_owned)
+        .unwrap_or_else(||task.original_request.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect());
+    match task.status {
+        JobStatus::NeedsYou => format!("**{title}** needs you before it can start. {reason} Open the task to continue."),
+        JobStatus::Cancelled => format!("I didn't start **{title}**. {reason}"),
+        JobStatus::Queued => format!("**{title}** can't start yet. {reason}"),
+        _ => format!("I couldn't start **{title}**. {reason}"),
+    }
+}
+
 pub(crate) fn queue(assistant: &mut PersonalAssistant, task:&AssistantTask, attempt:&TaskAttempt, at:u64) {
     let request=format!("internal:delegated-report:{}:{}",task.id,attempt.run_id);
     if assistant.events.iter().any(|e|e.request_id==request) {return;}

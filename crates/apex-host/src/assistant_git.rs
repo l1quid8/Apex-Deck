@@ -198,6 +198,8 @@ fn add_worktree(project_data: &Path, root: &Path, path: &Path, commit: &str) -> 
     command
         .writable(path)
         .current_dir(root)
+        // Git translates the word it locks a half-added worktree with.
+        .env("LC_ALL", "C")
         .args(["worktree", "add", "--detach", &git_path(path)?, commit])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -512,12 +514,13 @@ fn task_base(root: &Path, data_dir: &Path, task_id: &str) -> Result<PathBuf, Str
     task_dir(&data, task_id)
 }
 
-/// Create or reopen the task's detached worker checkout at its captured baseline.
-pub fn prepare_worktree(
+/// Check that a baseline is still usable and name the checkout and the folder
+/// that holds this task's worktree.
+fn worktree_home(
     snapshot: &GitSnapshot,
     task_id: &str,
     data_dir: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, PathBuf), String> {
     let root = checkout_root(data_dir, &snapshot.root)?;
     if root != snapshot.root || !safe_component(task_id) {
         return Err("Invalid task checkout or id.".into());
@@ -533,16 +536,46 @@ pub fn prepare_worktree(
         return Err("The task baseline commit is unavailable.".into());
     }
     let worker_parent = task_base(&root, data_dir, task_id)?;
-    std::fs::create_dir_all(&worker_parent).map_err(|e| e.to_string())?;
-    let path = std::fs::canonicalize(&worker_parent)
+    Ok((root, worker_parent))
+}
+
+fn worktree_path(worker_parent: &Path) -> Result<PathBuf, String> {
+    Ok(std::fs::canonicalize(worker_parent)
         .map_err(|e| e.to_string())?
-        .join("worktree");
+        .join("worktree"))
+}
+
+/// Whether the folder is its own, fully added checkout with this commit at HEAD.
+fn worktree_is_at(data_dir: &Path, path: &Path, commit: &str) -> Result<bool, String> {
+    let existing = checkout_root(data_dir, path)?;
+    let head = git(data_dir, &existing, &["rev-parse", "HEAD"])?;
+    // A `git worktree add` killed partway leaves HEAD right and files missing,
+    // which a later save would record as deletions. Its lock is still there.
+    let admin = git(data_dir, &existing, &["rev-parse", "--absolute-git-dir"])?;
+    let half_added = std::fs::read_to_string(Path::new(admin.trim()).join("locked"))
+        .is_ok_and(|reason| reason.trim() == "initializing");
+    Ok(!half_added && std::fs::canonicalize(path).ok().as_ref() == Some(&existing) && head.trim() == commit)
+}
+
+/// Whether this task already has its worktree at this baseline, so a later
+/// start must keep the baseline to use it.
+pub(crate) fn has_task_worktree(snapshot: &GitSnapshot, task_id: &str, data_dir: &Path) -> bool {
+    worktree_home(snapshot, task_id, data_dir)
+        .and_then(|(_, parent)| worktree_path(&parent))
+        .is_ok_and(|path| path.exists() && worktree_is_at(data_dir, &path, &snapshot.commit).unwrap_or(false))
+}
+
+/// Create or reopen the task's detached worker checkout at its captured baseline.
+pub fn prepare_worktree(
+    snapshot: &GitSnapshot,
+    task_id: &str,
+    data_dir: &Path,
+) -> Result<PathBuf, String> {
+    let (root, worker_parent) = worktree_home(snapshot, task_id, data_dir)?;
+    std::fs::create_dir_all(&worker_parent).map_err(|e| e.to_string())?;
+    let path = worktree_path(&worker_parent)?;
     if path.exists() {
-        let existing = checkout_root(data_dir, &path)?;
-        let head = git(data_dir, &existing, &["rev-parse", "HEAD"])?;
-        if std::fs::canonicalize(&path).ok().as_ref() == Some(&existing)
-            && head.trim() == snapshot.commit
-        {
+        if worktree_is_at(data_dir, &path, &snapshot.commit)? {
             return Ok(path);
         }
         return Err("The task worktree path already belongs to another checkout.".into());
@@ -1132,6 +1165,22 @@ mod tests {
         )
         .unwrap();
         root
+    }
+    #[test]
+    fn a_half_added_worktree_is_not_reused() {
+        let data = crate::project_process::TestDataDir::new();
+        let root = std::fs::canonicalize(fixture()).unwrap();
+        let snapshot = capture(data.path(), &root, "half", "baseline").unwrap();
+        let path = prepare_worktree(&snapshot, "half", data.path()).unwrap();
+        // What `git worktree add` leaves when it is killed during the checkout.
+        let admin = git(data.path(), &path, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        std::fs::write(Path::new(admin.trim()).join("locked"), "initializing").unwrap();
+        std::fs::remove_file(path.join("tracked.txt")).unwrap();
+        assert!(!has_task_worktree(&snapshot, "half", data.path()));
+        let error = prepare_worktree(&snapshot, "half", data.path()).unwrap_err();
+        assert!(error.contains("already belongs to another checkout"), "{error}");
+        assert!(path.join(".git").is_file(), "the folder is kept");
+        std::fs::remove_dir_all(root).unwrap();
     }
     /// The filter gives up by itself so a failing test can't run forever.
     #[cfg(unix)]

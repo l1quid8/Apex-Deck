@@ -328,6 +328,46 @@ struct ProposedFact {
     expires_in_days: Option<f64>,
 }
 
+/// Why an action Alfred proposed is left out of his reply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropReason {
+    /// He read others' words in this reply, so they may have set it.
+    ReadOthersText,
+    /// Outside content is in the conversation, from before this reply.
+    OutsideEarlier,
+    /// He already changed something, so it could repeat the same work.
+    AlreadyActed,
+    /// Both of these happened in this reply.
+    ReadAndActed,
+}
+
+/// Take out the actions `why` rules out, and return them in words.
+fn drop_unreviewed_actions(reply: &mut ModelReply, why: DropReason) -> Vec<&'static str> {
+    let mut items = Vec::new();
+    if let Some(task) = reply.task.take() { items.push(if task.tool.as_deref().is_some_and(rooms::known) { "do that in the thread" } else { "run the command" }); }
+    if why != DropReason::AlreadyActed && reply.schedule.take().is_some() { items.push("save the schedule"); }
+    if !std::mem::take(&mut reply.helpers).is_empty() { items.push("start the helpers"); }
+    if why != DropReason::AlreadyActed && !std::mem::take(&mut reply.forget).is_empty() { items.push("erase the memory"); }
+    // After outside text a job isn't dropped: it waits for Start. After a change,
+    // even one Deck couldn't read goes, or your own words would start it again.
+    if matches!(why, DropReason::AlreadyActed | DropReason::ReadAndActed) {
+        let jobs = !std::mem::take(&mut reply.delegations).is_empty() | reply.handoff_draft.take().is_some() | (std::mem::take(&mut reply.bad_delegations) > 0);
+        reply.bad_delegation_reasons.clear();
+        if jobs { items.push("hand off the job"); }
+    }
+    items
+}
+
+fn dropped_notice(items: &[&str], why: DropReason) -> String {
+    let because = match why {
+        DropReason::ReadOthersText => "I'd just read text written by others",
+        DropReason::OutsideEarlier => "outside content is earlier in this conversation",
+        DropReason::AlreadyActed => "I'd already made a change in this reply",
+        DropReason::ReadAndActed => "I'd just read text written by others and already made a change in this reply",
+    };
+    format!("I didn't {}, because {because}. Ask me for just that and I'll do it.", items.join(" or "))
+}
+
 fn reply_stopped(assistant:&PersonalAssistant,event_id:&str)->bool {
     let stop=format!("reply-stop:{event_id}");
     assistant.events.iter().any(|event|matches!(&event.source,EventSource::Internal {what} if what==&stop))
@@ -956,10 +996,19 @@ impl Host {
                     wants_next_steps && !admin_acted && !out.computer_used && !out.text_only_computer,
                 );
                 let mut reply = computer::settle_reply(raw, &out, crate::personal::permissions::full_access(&snapshot));
+                let why = match (turn.read_outside || turn_outside, turn.tried_change) {
+                    (true, true) => Some(DropReason::ReadAndActed),
+                    (true, false) => Some(DropReason::ReadOthersText),
+                    (false, true) => Some(DropReason::AlreadyActed),
+                    (false, false) => None,
+                };
+                // Only a reply that followed a tool step is held back here.
+                let dropped = why.filter(|_| admin_acted).map(|why| drop_unreviewed_actions(&mut reply, why)).unwrap_or_default();
+                let mut host_written = false;
                 if let Some(proposed)=reply.task.as_ref() {
                     if let Some(tool)=proposed.tool.as_deref() {
                         if let Some(prompt)=self.propose_model_handoff_control(&snapshot.id,&event.id,tool,&proposed.argv)? {
-                            reply.task=None; reply.reply=prompt;
+                            reply.task=None; reply.reply=prompt; host_written=true;
                         }
                     }
                 }
@@ -969,7 +1018,11 @@ impl Host {
                     steps: Some(&steps),
                     next_steps,
                     read_outside,
+                    followed_step: admin_acted,
+                    host_written,
                     tried_change: turn.tried_change,
+                    dropped,
+                    why,
                 };
                 self.commit_reply(tools, &snapshot.id, &event.id, &text, reply, cost, seen, out.computer_used, details)
             }
@@ -1136,6 +1189,12 @@ impl Host {
         if !initial.events.iter().any(|e|e.id==event_id && e.state==EventState::Processing) {return Ok(());}
         let mut next_steps = details.next_steps;
         let read_outside = details.read_outside;
+        let mut dropped = details.dropped;
+        let why = details.why.unwrap_or(DropReason::OutsideEarlier);
+        let mut host_written = details.host_written;
+        // Others' text is in the prompt and a lookup came first: he may not act
+        // on it by himself, not even with Full access.
+        let needs_ok = details.followed_step && seen.any();
         let human_turn=initial.events.iter().find(|e|e.id==event_id).is_some_and(|e|matches!(e.source,EventSource::Human{..}));
         let wants_work=!reply.delegations.is_empty()||reply.handoff_draft.is_some()||reply.bad_delegations>0;
         // Several clean jobs at once keep the per-job path below; one job (or
@@ -1153,15 +1212,17 @@ impl Host {
             reply.delegations.clear();reply.handoff_draft=None;reply.bad_delegations=0;
             if seen.any() {
                 // None of this prompt's model-selected work is authorization.
-                reply.task=None;reply.schedule=None;reply.helpers.clear();reply.remember.clear();reply.forget.clear();
+                dropped.extend(drop_unreviewed_actions(&mut reply,why));
+                if !std::mem::take(&mut reply.remember).is_empty() {dropped.push("save that to memory");}
             }
             match resolution {
                 Ok(crate::personal_handoff::HandoffResolution::Start{project,destination,brief,mode,sentence})=>{reply.reply=sentence;resolved=Some((project,destination,brief,mode));}
                 Ok(crate::personal_handoff::HandoffResolution::Reply(text))=>{handoff_failed=text.starts_with("I didn't start");reply.reply=text;}
                 Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't set that up: {error}");}
             }
+            host_written=true;
         } else if !wants_work && human_turn && reply.task.is_none() && reply.schedule.is_none()
-            && reply.helpers.is_empty() && !screen && !details.tried_change {
+            && reply.helpers.is_empty() && !screen && !details.tried_change && dropped.is_empty() {
             // Alfred asked his own question about a job you clearly asked for:
             // Deck keeps the job so your answer can finish it. If he already
             // acted (made the thread, sent the message, used the computer),
@@ -1169,8 +1230,10 @@ impl Host {
             if let Ok(Some(question))=self.hold_unproposed_handoff(&initial,event_id,seen.any()) {
                 next_steps.clear();
                 reply.reply=question;
+                host_written=true;
             }
         }
+        if needs_ok && !std::mem::take(&mut reply.helpers).is_empty() {dropped.push("start the helpers");}
         // Normalize once before saving; recovery consumes exactly this payload.
         let bulk_error=reply.task.as_mut().and_then(|task|self.personal_normalize_bulk_delete(&initial,task).err());
         if bulk_error.is_some() { next_steps.clear(); }
@@ -1200,7 +1263,7 @@ impl Host {
             let mode=human_request.map_or(proposed.mode,|text|crate::assistant_delegation::human_handoff_mode(text,proposed.mode));
             // Several jobs at once get the single-job guards: your project, your
             // agents, and agents that can run the mode. Ids replace names here.
-            let destination=match self.check_extra_delegation(&initial,event_id,&proposed.project,&proposed.destination,mode) {
+            let destination=match self.check_extra_delegation(&initial,event_id,&proposed.project,&proposed.brief,&proposed.destination,mode) {
                 Ok(destination)=>destination,
                 Err(error)=>{refusals.push(error);continue;}
             };
@@ -1218,16 +1281,23 @@ impl Host {
             let mut reasons=refusals.clone();
             if unread>0 {reasons.push(reply.bad_delegation_reasons.first().cloned().unwrap_or_else(||"I wrote the job in a shape Deck couldn't read.".into()));}
             reasons.dedup();
-            if frozen.is_empty() {handoff_failed=true;text=format!("I couldn't start that job: {}",reasons.join(" "));}
+            if frozen.is_empty() {handoff_failed=true;host_written=true;text=format!("I couldn't start that job: {}",reasons.join(" "));}
             else {text=format!("{text}\nI couldn't prepare one of the jobs: {}",reasons.join(" "));}
         }
+        let notice=if dropped.is_empty() {String::new()} else {dropped_notice(&dropped,why)};
+        // Alfred wrote his text expecting his actions to happen, so it is marked as his.
+        let label=if host_written || text.is_empty() {""} else {"My original reply:\n"};
+        let waiting_reply=if needs_ok && (reply.task.is_some() || reply.schedule.is_some()) {
+            format!("{label}{text}")
+        } else {String::new()};
+        if !notice.is_empty() {text=format!("{notice}\n\n{label}{text}").trim_end().to_owned();}
         let step_count = details.steps.filter(|steps| !steps.steps.is_empty())
             .and_then(|steps| self.append_personal_steps(assistant_id, event_id, steps).ok().map(|()| steps.steps.len()));
         let prepared=crate::personal::PreparedPersonalReply {
             reply:text,cost,step_count,next_steps,remember:reply.remember.iter().map(|f|serde_json::to_value(f).unwrap()).collect(),forget:reply.forget,
             helpers:reply.helpers.iter().map(|h|h.assignment.trim().chars().take(2_000).collect::<String>()).filter(|s|!s.is_empty()).take(MAX_HELPERS).collect(),
             proposed_task:reply.task.map(|t|{let mut saved=serde_json::to_value(t).unwrap();if let Some(error)=bulk_error {saved["preparationError"]=serde_json::json!(error);}saved}),proposed_schedule:reply.schedule.map(|t|serde_json::to_value(t).unwrap()),
-            delegated_request_ids:frozen.iter().map(|f|f.request_id.clone()).collect(),delegations:frozen,screen,outside:seen.any(),handoff_failed,read_outside,
+            delegated_request_ids:frozen.iter().map(|f|f.request_id.clone()).collect(),delegations:frozen,screen,outside:seen.any(),handoff_failed,read_outside,needs_ok,waiting_reply,dropped_notice:notice,
         };
         #[cfg(test)]
         tests::reply_boundary(self, assistant_id, event_id, "before-save");
@@ -1317,14 +1387,16 @@ impl Host {
             let at=now();
             if recovered_control {a.post("system","update","The worker is still waiting. Use its explicit Stop or Continue control.".into(),None,Some(event_id.into()),at);}
             if prepared.cost.purpose!="handoff" {a.add_cost(prepared.cost.clone());}
-            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {failures.join("\n")} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
+            // A host line in place of the reply keeps what was left out of it.
+            let noted=|line:String|if prepared.dropped_notice.is_empty() {line} else {format!("{}\n\n{line}",prepared.dropped_notice)};
+            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {noted(failures.join("\n"))} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
             // The publication referenced by gates always has a real message id.
             let text=if text.trim().is_empty() {"The project work is ready.".into()} else {text};
             // The model wrote its reply expecting the task to start. If the app
             // turns the task down, that reply would claim work that never began.
             let refused=if admitted.is_empty() {proposed_task.as_ref().and_then(|task|task_refusal(a,tools,task,room.as_ref()))} else {None};
             // The reason follows in the app's own "No task was made" line.
-            let text=if refused.is_some() {"I couldn't start that, so nothing is running.".to_owned()} else {text};
+            let text=if refused.is_some() {noted("I couldn't start that, so nothing is running.".to_owned())} else {text};
             if prepared.screen {a.post_outside(OutsideSource::Screen,text,Some(event_id.into()),at);} else {let kind=if refused.is_some() || prepared.handoff_failed || !failures.is_empty() {"delegation_failed"} else {"chat"};let task_id=if admitted.len()==1 {Some(admitted[0].1.clone())} else {None};a.post("assistant",kind,text,task_id,Some(event_id.into()),at);if prepared.read_outside {if let Some(posted)=a.messages.last_mut() {posted.outside=Some(OutsideSource::Report);}}}
             let message = a.messages.last_mut().expect("the reply was just appended");
             message.step_count = prepared.step_count;
@@ -1353,8 +1425,24 @@ impl Host {
             }
             let forget=if ["forget","delete","remove","erase"].iter().any(|word|asked.to_lowercase().contains(word)) {prepared.forget.as_slice()} else {&[]};
             apply_memory(a,&allowed_facts,forget,event_id,at);
-            if let Some(task)=proposed_task {propose_task(a,tools,&local,event_id,asked,task,room,native,routine,prepared.outside,at);}
-            if let Some(schedule)=proposed_schedule {propose_schedule(a,event_id,schedule,at);}
+            let (tasks_before,schedules_before)=(a.tasks.len(),a.schedules.len());
+            if let Some(task)=proposed_task {propose_task(a,tools,&local,event_id,asked,task,room,native,routine,prepared.outside,prepared.needs_ok,at);}
+            if let Some(schedule)=proposed_schedule {propose_schedule(a,event_id,schedule,prepared.needs_ok,at);}
+            // Only now is it known whether an OK is being asked for.
+            let command_asks=a.tasks[tasks_before..].iter().any(|t|t.decision.as_ref().is_some_and(|d|d.kind==DecisionKind::Approve && d.status==DecisionStatus::Open));
+            let schedule_asks=a.schedules[schedules_before..].iter().any(|s|s.status==ScheduleStatus::Proposed);
+            if prepared.needs_ok && (command_asks || schedule_asks) {
+                let lead=match (command_asks,schedule_asks) {
+                    (true,true)=>"These need your OK first, in the requests below. The schedule is also under Notifications.",
+                    (true,false)=>"This needs your OK first, in the request below.",
+                    _=>"This needs your OK first, in the request below or under Notifications.",
+                };
+                if let Some(message)=a.messages.iter_mut().find(|m|m.id==message_id) {
+                    // A refused command keeps its line; the schedule beside it still waits.
+                    if refused.is_some() {message.text.push_str(" The schedule needs your OK first, in the request below or under Notifications.");}
+                    else {message.text=format!("{}\n\n{}",format!("{lead} {}",prepared.dropped_notice).trim_end(),prepared.waiting_reply).trim_end().to_owned();}
+                }
+            }
             for assignment in &prepared.helpers {
                 let id=a.next_task_id();a.tasks.push(PersonalTask {responsibility_id:None,deleted_at:None,id,goal:format!("Helper: {}",assignment.chars().take(120).collect::<String>()),completion_criteria:vec!["a written report".into()],target_host:a.host_id.clone(),status:TaskStatus::Queued,operation:None,decision:None,receipts:vec![],from_event:event_id.into(),max_attempts:2,created_at:at,updated_at:at,last_update:Some("Waiting to start.".into()),class:ToolClass::Read,kind:TaskKind::Helper,wait:None,runs_done:0,parent:Some(event_id.into()),schedule_id:None,assignment:Some(assignment.clone())});
             }
@@ -1423,7 +1511,7 @@ impl Host {
             return self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())?.map(|(_,task)|task.id).ok_or("The saved handoff could not be admitted.".into());
         }
         let (owner,revision,standing_allowed)=self.capture_personal_handoff(&a,event_id,&project,false,false)?;
-        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,handoff_failed:false,read_outside:false,delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed,human_confirmed:true}]};
+        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,handoff_failed:false,read_outside:false,needs_ok:false,waiting_reply:String::new(),dropped_notice:String::new(),delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed,human_confirmed:true}]};
         self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) {return Err("Reply stopped by you.".into());}
             let e=a.events.iter_mut().find(|e|e.id==event_id).ok_or("Original request unavailable.")?;
@@ -2115,7 +2203,7 @@ pub(crate) fn queue_watch_question(
     })).map_err(|e| e.to_string())?;
     let local = assistant.host_id.clone();
     let before = assistant.tasks.len();
-    propose_task(assistant, tools, &local, &event.id, text, proposed, Some(Ok(room)), None, None, false, at);
+    propose_task(assistant, tools, &local, &event.id, text, proposed, Some(Ok(room)), None, None, false, false, at);
     Ok(assistant.tasks.get_mut(before).map(|task| {
         task.responsibility_id = Some(watch_id.to_owned());
         task.status
@@ -2123,8 +2211,9 @@ pub(crate) fn queue_watch_question(
 }
 
 /// A proposed task goes through the gateway: it runs, asks or is handed over.
+/// With `needs_ok` it never runs before the person answers.
 #[allow(clippy::too_many_arguments)]
-fn propose_task(assistant: &mut PersonalAssistant, tools: &WorkerTools, local: &str, event_id: &str, asked: &str, proposed: ProposedTask, room: Option<Result<rooms::Target, String>>, native_request: Option<String>, routine_request: Option<String>, outside: bool, at: u64) {
+fn propose_task(assistant: &mut PersonalAssistant, tools: &WorkerTools, local: &str, event_id: &str, asked: &str, proposed: ProposedTask, room: Option<Result<rooms::Target, String>>, native_request: Option<String>, routine_request: Option<String>, outside: bool, needs_ok: bool, at: u64) {
     if let Some(Err(why)) = &room {
         assistant.post("system", "update", format!("No task was made: {why}"), None, Some(event_id.to_owned()), at);
         return;
@@ -2183,7 +2272,7 @@ fn propose_task(assistant: &mut PersonalAssistant, tools: &WorkerTools, local: &
     let permission_marker = if routine && !crate::personal::permissions::full_access(assistant) {
         crate::personal::permissions::routine_marker(assistant,&task).map(Some)
     } else { crate::personal::permissions::marker(assistant, &task, false, authorization_outside) };
-    let gate = if matches!(gate, gateway::Gate::Run(_)) && permission_marker.is_err() { gateway::Gate::Ask } else { gate };
+    let gate = if matches!(gate, gateway::Gate::Run(_)) && (needs_ok || permission_marker.is_err()) { gateway::Gate::Ask } else { gate };
     let class_word = match task.class { ToolClass::Read => "reading", ToolClass::Write => "changing things", ToolClass::Send => "sending", ToolClass::Spend => "spending" };
     let plan = operation.plan.as_ref().map(|p| describe_plan(assistant, p)).filter(|p| !p.is_empty()).map(|p| format!(" ({p})")).unwrap_or_default();
     // The reply was written before the app set the limit; say what was actually set.
@@ -2264,7 +2353,8 @@ fn task_check(assistant: &PersonalAssistant, tools: &WorkerTools, proposed: &Pro
     (tool, place_on, problem)
 }
 
-fn propose_schedule(assistant: &mut PersonalAssistant, event_id: &str, proposed: ProposedSchedule, at: u64) {
+/// With `needs_ok`, Full access doesn't confirm it for the person.
+fn propose_schedule(assistant: &mut PersonalAssistant, event_id: &str, proposed: ProposedSchedule, needs_ok: bool, at: u64) {
     let every_ms = proposed.every_minutes.and_then(|m| minutes_ms(m, 30 * 86_400_000));
     let daily_at = proposed.daily_at.map(|d| d.trim().to_owned()).filter(|d| {
         d.split_once(':').is_some_and(|(h, m)| h.parse::<u32>().is_ok_and(|h| h < 24) && m.parse::<u32>().is_ok_and(|m| m < 60))
@@ -2296,7 +2386,7 @@ fn propose_schedule(assistant: &mut PersonalAssistant, event_id: &str, proposed:
         next_at: None, status: ScheduleStatus::Proposed, created_at: at, params_hash: operation.hash(),
         last_task_id: None, runs: 0, decision: Some(decision),
     };
-    if crate::personal::permissions::full_access_operation(assistant,&operation) {
+    if !needs_ok && crate::personal::permissions::full_access_operation(assistant,&operation) {
         let task=scheduled_task(assistant,&schedule,operation.clone(),schedule.decision.clone().unwrap(),String::new(),at);
         let refusal=match gateway::gate(assistant,&task,None) {
             gateway::Gate::Run(ActionMode::Auto)=>None,
@@ -2618,6 +2708,8 @@ fn fail<T>(assistant: &mut PersonalAssistant, task_id: &str, why: &str, at: u64)
         task.last_update = Some(why.into());
     }
     assistant.post("system", "update", why.into(), Some(task_id.into()), None, at);
+    // No run will record an outcome, so settle the action's receipt here.
+    if let Some(admin) = assistant.admin_receipts.iter_mut().find(|r| r.task_id.as_deref() == Some(task_id)) { admin.summary = "Action failed".into(); admin.error = Some(admin.summary.clone()); admin.undo = None; }
     None
 }
 
@@ -2859,7 +2951,7 @@ mod native_proposal_regression {
             if let Some(tool)=tool {input["tool"]=tool.into();}
             let proposed: ProposedTask=serde_json::from_value(input).unwrap();
             let data=crate::project_process::TestDataDir::new();
-            propose_task(&mut assistant,&WorkerTools::real(data.path()),"h","pe-1","Assign a worker",proposed,None,None,None,false,5);
+            propose_task(&mut assistant,&WorkerTools::real(data.path()),"h","pe-1","Assign a worker",proposed,None,None,None,false,false,5);
             assert!(assistant.tasks.is_empty(),"a native action must never become a command approval or executable task");
             let refusal=&assistant.messages.last().expect("visible refusal").text;
             assert!(refusal.contains("No task was made")&&refusal.contains("room.assign")&&refusal.contains("tool"),"refusal should explain the native tool form: {refusal}");

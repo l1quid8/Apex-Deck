@@ -714,6 +714,8 @@ impl AssistantTasks {
         }
         let task = document.tasks.get_mut(task_id).unwrap();
         task.status = status;
+        // Back in the queue: a retry, so a wait for the checkout is a new one.
+        if status == TaskStatus::Queued { forget_checkout_wait(task); }
         task.result = result;
         task.updated_at_ms = now_ms();
         task.revision += 1;
@@ -756,6 +758,8 @@ impl AssistantTasks {
         if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Applying) {
             return Err(TaskError::new(TaskErrorKind::InvalidTransition, "This task cannot be paused or resumed."));
         }
+        // Stopping a job ends its wait for the checkout.
+        forget_checkout_wait(task);
         task.control.desired_state = desired;
         task.control.pause_reason = if desired == DesiredState::Paused { reason } else { None };
         task.control.control_revision += 1;
@@ -1038,6 +1042,34 @@ impl AssistantTasks {
         let result = task.clone();
         save_mutation(&self.inner, &mut document, before)?;
         Ok(result)
+    }
+
+    /// The job has the checkout, so its wait is over.
+    pub(crate) fn end_checkout_wait(&self, task_id: &str) -> Result<(), TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let task = document.tasks.get_mut(task_id).ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
+        if !forget_checkout_wait(task) { return Ok(()); }
+        task.updated_at_ms = now_ms();
+        task.revision += 1;
+        save_mutation(&self.inner, &mut document, before)
+    }
+
+    /// Claim the one "Task started" line a task posts to its source thread.
+    /// Says yes once.
+    pub(crate) fn claim_source_line(&self, task_id: &str) -> Result<bool, TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let task = document.tasks.get_mut(task_id).ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
+        let data = task.result_data.get_or_insert_with(|| serde_json::json!({}));
+        if data["sourceLinkPosted"] == true {
+            return Ok(false);
+        }
+        data["sourceLinkPosted"] = serde_json::json!(true);
+        task.updated_at_ms = now_ms();
+        task.revision += 1;
+        save_mutation(&self.inner, &mut document, before)?;
+        Ok(true)
     }
 
     /// Track an approval wait on the same run without making an in-flight user action stale.
@@ -1492,6 +1524,10 @@ fn handoff_receipt(document: &Document, input: &HandoffPreparation) -> Result<Op
     document.tasks.get(&receipt.task_id).cloned().map(Some).ok_or_else(|| TaskError::new(TaskErrorKind::Storage, "Prepared handoff task is missing."))
 }
 
+/// The refusal of a save made from a copy of the task that is no longer the
+/// latest. Nothing is wrong with the task; the writer has to read it again.
+pub(crate) const TASK_CHANGED: &str = "This task changed; reload it before acting.";
+
 pub(crate) const DELETED_TASK: &str = "Restore this deleted task before acting.";
 
 pub(crate) fn is_deleted(task: &AssistantTask) -> bool {
@@ -1515,10 +1551,19 @@ fn check_owner_revision(
     if task.revision != expected_revision {
         return Err(TaskError::new(
             TaskErrorKind::StaleRevision,
-            "This task changed; reload it before acting.",
+            TASK_CHANGED,
         ));
     }
     Ok(())
+}
+
+/// Drop what was saved when the person was told of a wait for the checkout, so
+/// the next wait is told too. Says whether there was anything to drop.
+fn forget_checkout_wait(task: &mut AssistantTask) -> bool {
+    let Some(data) = task.result_data.as_mut().and_then(serde_json::Value::as_object_mut) else { return false };
+    let shown = data.get("startProblem").is_some_and(|problem| problem["reason"] == crate::assistant_service::CHECKOUT_BUSY);
+    if shown { data.remove("startProblem"); }
+    data.remove("checkoutWaitAtMs").is_some() || shown
 }
 
 fn allowed(from: TaskStatus, to: TaskStatus) -> bool {
@@ -1948,6 +1993,20 @@ mod tests {
         assert_ne!(new_run, run);
         assert_eq!(retry.attempts[0].result.as_deref(), Some("No checkpoint; retry required"));
         assert!(store.finish_attempt(&task.id, &run, TaskOutcome {status:TaskStatus::ReadyForReview,result:Some("late".into()),result_data:None,usage:None}).is_err());
+    }
+
+    #[test]
+    fn a_retry_forgets_an_earlier_wait_for_the_checkout() {
+        let path = folder();
+        let store = AssistantTasks::open(ledger(&path)).unwrap();
+        let task = store.prepare_handoff(HandoffPreparation { request_id: "wait".into(), batch_id:"wait".into(), owner:owner(), revision:1, original_request:"fix it".into(), brief:"fix it".into(), destination:destination(), mode:TaskMode::Isolated, review_criteria:vec![], lineage:None, context:None }).unwrap();
+        let task = store.set_destination(&task.id, task.revision, &owner(), destination(), "fix it".into()).unwrap();
+        let data = serde_json::json!({"checkoutWaitAtMs": 5, "startProblem": {"atMs": 6, "reason": "Git failed."}});
+        let task = store.set_result_data(&task.id, task.revision, &owner(), Some(data.clone())).unwrap();
+        let failed = store.transition(&task.id, task.revision, &owner(), TaskStatus::Failed, None).unwrap();
+        assert_eq!(failed.result_data, Some(data));
+        let queued = store.transition(&task.id, failed.revision, &owner(), TaskStatus::Queued, None).unwrap();
+        assert_eq!(queued.result_data, Some(serde_json::json!({"startProblem": {"atMs": 6, "reason": "Git failed."}})));
     }
 
     #[test]
