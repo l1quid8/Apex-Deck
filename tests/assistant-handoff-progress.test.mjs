@@ -59,7 +59,7 @@ test('the worker picker never offers to start with an agent nobody ticked',()=>{
 test('a queued task that cannot start yet says so instead of queued',()=>{
  const queued={...task,status:'queued',attempts:[],resultData:null};
  assert.match(deriveHandoffPill(queued).label,/ · queued$/);
- const stuck={...queued,resultData:{startProblem:{atMs:1,reason:'Another task is using this project.'}}};
+ const stuck={...queued,resultData:{startProblem:{atMs:1,reason:'Something else is using this project.'}}};
  assert.match(deriveHandoffPill(stuck).label,/ · can't start yet$/);
  assert.equal(deriveHandoffPill(stuck).status,'waiting_to_start');
  assert.deepEqual(deriveHandoffPill(stuck).availableActions,deriveHandoffPill(queued).availableActions);

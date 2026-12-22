@@ -49,7 +49,7 @@ pub(crate) struct MovedStart {
 
 /// Said once when a job has waited a while for the checkout. The job stays
 /// queued and starts by itself, so this is kept until the wait ends.
-pub(crate) const CHECKOUT_BUSY: &str = "Another task is using this project.";
+pub(crate) const CHECKOUT_BUSY: &str = "Something else is using this project.";
 
 pub(crate) const NO_DESTINATION: &str = "This job has no destination chat to start in.";
 
@@ -887,6 +887,7 @@ impl Host {
             .tell_long_checkout_wait(&task.id, gate.acquire_retained(task.id.clone(), run.stop.clone()))
             .await
             .map_err(|e| format!("Could not reserve checkout: {e:?}"))?) };
+        self.assistant_tasks.end_checkout_wait(&task.id).map_err(|e| e.to_string())?;
         task = self.fresh_queued_task(&task.id)?;
         let baseline = if input.mode == TaskMode::ReadOnly { None } else {
             let baseline = assistant_git::capture(self.data_dir(), Path::new(&owner.cwd), &task.id, "baseline")?;
@@ -1088,6 +1089,7 @@ impl Host {
             .tell_long_checkout_wait(&task.id, gate.acquire(task.id.clone(), run.stop.clone()))
             .await
             .map_err(|e| format!("Could not capture the isolated task baseline: {e:?}"))?;
+        self.assistant_tasks.end_checkout_wait(&task.id).map_err(|e| e.to_string())?;
         task = self.fresh_queued_task(&task.id)?;
         // A job held back after its worktree was made keeps that baseline: the
         // worktree can only be reused at the same commit.

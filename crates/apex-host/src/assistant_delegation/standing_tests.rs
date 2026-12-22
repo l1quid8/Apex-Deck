@@ -851,7 +851,7 @@ fn a_job_whose_started_line_was_claimed_does_not_post_it_again() {
     assert_eq!(started_lines(&f), 0);
 }
 
-const CHECKOUT_WAIT: &str = "**Please fix login in this project** can't start yet. Another task is using this project.";
+const CHECKOUT_WAIT: &str = "**Please fix login in this project** can't start yet. Something else is using this project.";
 
 #[test]
 fn a_job_waiting_for_the_checkout_says_so_once_and_then_starts() {
@@ -870,9 +870,12 @@ fn a_job_waiting_for_the_checkout_says_so_once_and_then_starts() {
         assert_eq!((waiting.status, waiting.attempts.len()), (TaskStatus::Queued, 0));
         assert_eq!(reports(&f, &queued.id), vec![CHECKOUT_WAIT.to_owned()], "{mode:?}");
 
-        // The service restarts while the job still waits.
+        // The service restarts while the job still waits. Paused, so its own
+        // first pass can't take the checkout before the blocker does.
+        f.host.change_assistant(&f.input.assistant_id, |a| { a.paused = true; Ok(()) }).unwrap();
         let restarted = Host::try_new(HostPaths {data: f.base.join("data"), downloads: None}, f._runtime.handle().clone()).unwrap();
         let blocker_again = hold(&restarted);
+        restarted.change_assistant(&f.input.assistant_id, |a| { a.paused = false; Ok(()) }).unwrap();
         restarted.checkout_wait_notice_ms.store(50, Ordering::SeqCst);
         restarted.redispatch_recovered_queued().unwrap();
         std::thread::sleep(Duration::from_millis(400));
@@ -906,6 +909,9 @@ fn a_short_or_paused_wait_for_the_checkout_says_nothing() {
         if paused { f.host.checkout_wait_notice_ms.store(500, Ordering::SeqCst); }
         let queued = queued_job(&f, TaskMode::InPlace);
         f.host.dispatch_queued(&queued).unwrap();
+        // A pause before this would end the dispatch at its first check, and
+        // the personal worker that tries again does not run here.
+        soon("the dispatch to wait for the checkout", || gate.queued() == 1);
         if paused { f.host.change_assistant(&f.input.assistant_id, |a| { a.paused = true; Ok(()) }).unwrap(); }
         std::thread::sleep(Duration::from_millis(1_200));
         assert!(reports(&f, &queued.id).is_empty(), "paused={paused}");
@@ -917,6 +923,97 @@ fn a_short_or_paused_wait_for_the_checkout_says_nothing() {
         f.host.assistant_runs.lock().unwrap().get(&queued.id).unwrap().stop.store(true, Ordering::SeqCst);
         drop(blocker);
     }
+}
+
+/// An approved job the person has been told is waiting for the checkout. The
+/// other work holds it until the lease is dropped.
+fn told_to_wait(f: &Fixture) -> (AssistantTask, apex_core::WriteLease) {
+    let blocker = hold_checkout(f, &f.host);
+    f.host.checkout_wait_notice_ms.store(50, Ordering::SeqCst);
+    let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+    let proposed = task(f, &receipt);
+    act(f, &proposed, "approve");
+    soon("the wait to be reported", || reports(f, &proposed.id).len() == 1);
+    (f.host.assistant_tasks.get(&proposed.id).unwrap().unwrap(), blocker)
+}
+
+fn hold_checkout(f: &Fixture, host: &Host) -> apex_core::WriteLease {
+    f._runtime.block_on(host.checkout_gate(std::path::Path::new(&f.input.project.cwd)).acquire("test-blocker", Default::default())).unwrap()
+}
+
+fn act(f: &Fixture, task: &AssistantTask, action: &str) -> AssistantTask {
+    f._runtime.block_on(f.host.assistant_task_action(crate::assistant_service::AssistantActionInput {
+        task_id: task.id.clone(), revision: task.revision, owner: task.owner.clone(),
+        action: action.into(), mode: None, text: None, destination: task.destination.clone(),
+        new_worker_profiles: vec![], checks: None, spend_limit_micros: None,
+    })).unwrap()
+}
+
+/// Stops a job and sets it going again while the checkout is still in use.
+fn a_wait_after(stop: &str, go: &str) {
+    let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
+    let (waiting, blocker) = told_to_wait(&f);
+    let stopped = act(&f, &waiting, stop);
+    assert!(stopped.result_data.as_ref().unwrap().get("startProblem").is_none(), "{stop}");
+    f.host.checkout_wait_notice_ms.store(1_000, Ordering::SeqCst);
+    let again = act(&f, &stopped, go);
+    assert_eq!(again.status, TaskStatus::Queued);
+    assert!(again.result_data.as_ref().unwrap().get("startProblem").is_none(), "{go}");
+    soon("the new wait to be reported", || reports(&f, &waiting.id).len() == 2);
+    assert_eq!(reports(&f, &waiting.id), vec![CHECKOUT_WAIT.to_owned(); 2]);
+    drop(blocker);
+    assert_eq!(wait_for(&f, &waiting.id).status, TaskStatus::ReadyForReview);
+}
+
+#[test]
+fn a_wait_after_cancel_and_retry_is_reported_again() { a_wait_after("cancel", "retry"); }
+
+#[test]
+fn a_wait_after_pause_and_resume_is_reported_again() { a_wait_after("pause", "resume"); }
+
+#[test]
+fn a_wait_interrupted_by_another_start_problem_is_reported_once() {
+    let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
+    let (waiting, _blocker) = told_to_wait(&f);
+    // The service restarts while the project's tools are off for a moment.
+    set_tools(&f, ProjectTools::Off);
+    let restarted = Host::try_new(HostPaths {data: f.base.join("data"), downloads: None}, f._runtime.handle().clone()).unwrap();
+    let blocker = hold_checkout(&f, &restarted);
+    restarted.checkout_wait_notice_ms.store(50, Ordering::SeqCst);
+    let reason = || restarted.assistant_tasks.get(&waiting.id).unwrap().unwrap().result_data.unwrap()["startProblem"]["reason"].clone();
+    restarted.redispatch_recovered_queued().unwrap();
+    assert_eq!(reason(), TOOLS_OFF);
+    restarted.change_assistant(&f.input.assistant_id, |a| { a.projects[0].tools = ProjectTools::Full; Ok(()) }).unwrap();
+    restarted.redispatch_recovered_queued().unwrap();
+    soon("the wait to be shown again", || reason() == crate::assistant_service::CHECKOUT_BUSY);
+    restarted.reconcile_delegation_results().unwrap();
+    let said = reports(&f, &waiting.id);
+    assert_eq!(said, vec![CHECKOUT_WAIT.to_owned(), format!("**Please fix login in this project** can't start yet. {TOOLS_OFF}")]);
+    for host in [&f.host, &restarted] {
+        host.assistant_runs.lock().unwrap().get(&waiting.id).unwrap().stop.store(true, Ordering::SeqCst);
+    }
+    drop(blocker);
+}
+
+#[test]
+fn a_wait_after_the_checkout_was_acquired_is_reported_again() {
+    let f = fixture(Access::Ask, ProjectTools::Full, Some(4));
+    let (waiting, blocker) = told_to_wait(&f);
+    // It gets the checkout, but may not start while the assistant is paused.
+    let pause = |paused| f.host.change_assistant(&f.input.assistant_id, |a| { a.paused = paused; Ok(()) }).unwrap();
+    pause(true);
+    drop(blocker);
+    soon("the dispatch to give up", || !f.host.assistant_runs.lock().unwrap().contains_key(&waiting.id));
+    let held = f.host.assistant_tasks.get(&waiting.id).unwrap().unwrap();
+    assert_eq!((held.status, held.attempts.len()), (TaskStatus::Queued, 0));
+    let blocker = hold_checkout(&f, &f.host);
+    pause(false);
+    f.host.redispatch_recovered_queued().unwrap();
+    soon("the new wait to be reported", || reports(&f, &waiting.id).len() == 2);
+    drop(blocker);
+    let finished = wait_for(&f, &waiting.id);
+    assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert!(finished.result_data.unwrap().get("checkoutWaitAtMs").is_none());
 }
 
 #[test]
