@@ -1298,6 +1298,55 @@ impl Host {
         }
     }
 
+    /// Retry and Revert delete messages before anything runs, so a task thread
+    /// that can't run again is refused first. Never takes the personal lock:
+    /// this is also asked while the room lock is held.
+    pub(crate) fn require_task_history_change(&self, id: &str) -> Result<(), String> {
+        let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let task = self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?;
+        let Some(task) = task.filter(|_| !entry.is_tombstoned()) else {
+            return Err(nothing_removed("The task behind this thread is gone.".into()));
+        };
+        self.refuse_archived_task_thread(id).map_err(nothing_removed)?;
+        match task_continuation_refusal(&task) {
+            Some(refusal) => Err(nothing_removed(refusal)),
+            None => Ok(()),
+        }
+    }
+
+    /// The same for a Retry, which also starts a new attempt: what would refuse
+    /// that attempt has to refuse here. Takes the personal lock, so never call
+    /// this while a room lock is held.
+    pub(crate) fn require_task_retry(&self, id: &str) -> Result<(), String> {
+        self.require_task_history_change(id)?;
+        let Some(entry) = self.assistant_tasks.execution(id).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let task = self
+            .assistant_tasks
+            .get(&entry.task_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| nothing_removed("The task behind this thread is gone.".into()))?;
+        self.require_current_assignment(&task)
+            .and_then(|()| self.validate_delegated_attempt(&task))
+            .map_err(nothing_removed)
+    }
+
+    fn require_current_assignment(&self, task: &AssistantTask) -> Result<(), String> {
+        let monitor = self
+            .monitor_get(&task.owner.workspace_id)?
+            .ok_or("ApexAgent assignment disappeared.")?;
+        if monitor.cwd != task.owner.cwd
+            || monitor.host_id != task.owner.host_id
+            || monitor.conversation_id != task.owner.conversation_id
+        {
+            return Err("This task belongs to a previous ApexAgent assignment.".into());
+        }
+        Ok(())
+    }
+
     /// Intercept a human post into an assistant-owned execution thread so a
     /// review continuation becomes a new, durable run and invalidates the old
     /// review snapshot. Questions and approvals must be answered through their
@@ -1386,15 +1435,7 @@ impl Host {
         if let Some(refusal) = task_continuation_refusal(&task) {
             return Err(refusal);
         }
-        let monitor = self
-            .monitor_get(&task.owner.workspace_id)?
-            .ok_or("ApexAgent assignment disappeared.")?;
-        if monitor.cwd != task.owner.cwd
-            || monitor.host_id != task.owner.host_id
-            || monitor.conversation_id != task.owner.conversation_id
-        {
-            return Err("This task belongs to a previous ApexAgent assignment.".into());
-        }
+        self.require_current_assignment(&task)?;
         let handle = match self.handle(id) {
             Ok(handle) => handle,
             Err(_) => {
@@ -2666,6 +2707,10 @@ fn archived_refusal(task: &AssistantTask) -> Option<String> {
         .as_ref()
         .is_some_and(|data| !data["archivedAtMs"].is_null())
         .then(archived_message)
+}
+
+fn nothing_removed(reason: String) -> String {
+    format!("Nothing was removed. {reason}")
 }
 
 fn archived_message() -> String {
@@ -4120,6 +4165,165 @@ mod tests {
 
         release.send(()).unwrap();
         f.runtime.block_on(archive).unwrap().unwrap();
+    }
+
+    fn saved_transcript(f: &Fixture, thread: &str) -> Value {
+        serde_json::to_value(f.host.store().room(thread).unwrap().unwrap().snapshot.transcript).unwrap()
+    }
+
+    fn settled(f: &Fixture, task: &AssistantTask) {
+        let child = task.execution_thread_id.clone().unwrap();
+        f.runtime.block_on(async {
+            let deadline = std::time::Instant::now() + TASK_WAIT;
+            while f.host.assistant_runs.lock().unwrap().contains_key(&task.id) || f.host.handle(&child).unwrap().busy() {
+                assert!(std::time::Instant::now() < deadline, "the worker never settled");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    fn reviewable_task(f: &Fixture, request_id: &str) -> (AssistantTask, String) {
+        let mut request = input(f, request_id);
+        request.mode = TaskMode::ReadOnly;
+        let response = f.runtime.block_on(f.host.assistant_message_with(request, handoff)).unwrap();
+        let initial: AssistantTask = serde_json::from_value(response["task"].clone()).unwrap();
+        let task = wait_for(f, &initial.id);
+        assert_eq!(task.status, TaskStatus::ReadyForReview);
+        settled(f, &task);
+        let child = task.execution_thread_id.clone().unwrap();
+        (task, child)
+    }
+
+    /// Every history change is refused and the saved chat stays as it was.
+    fn assert_history_kept(f: &Fixture, child: &str, state: &str) {
+        let before = saved_transcript(f, child);
+        assert!(before.as_array().unwrap().len() > 1, "{state}: there must be a reply to lose");
+        let results = f.runtime.block_on(async {
+            vec![
+                ("plan", f.host.room_revert_plan(child.into(), 1, None).await.map(|_| ())),
+                ("revert", f.host.room_revert(child.into(), 1, None, true, vec![]).await.map(|_| ())),
+                ("rewind", f.host.room_rewind(child.into(), 1).await),
+            ]
+        });
+        for (path, result) in results {
+            assert!(result.as_ref().is_err_and(|e| e.starts_with("Nothing was removed. ")), "{state} {path}: {result:?}");
+        }
+        assert_eq!(saved_transcript(f, child), before, "{state}");
+    }
+
+    #[test]
+    fn finished_task_thread_refuses_history_changes_without_losing_messages() {
+        for status in [TaskStatus::Done, TaskStatus::Cancelled, TaskStatus::Running] {
+            let f = fixture();
+            let (task, child) = reviewable_task(&f, "req-history");
+            if status == TaskStatus::Running {
+                f.host.assistant_tasks.begin_attempt(&task.id, task.revision, &task.owner).unwrap();
+            } else if status == TaskStatus::Done {
+                let task = f.host.assistant_tasks.transition(&task.id, task.revision, &task.owner, TaskStatus::Applying, None).unwrap();
+                f.host.assistant_tasks.transition(&task.id, task.revision, &task.owner, status, None).unwrap();
+            } else {
+                f.host.assistant_tasks.transition(&task.id, task.revision, &task.owner, status, None).unwrap();
+            }
+            assert_history_kept(&f, &child, &format!("{status:?}"));
+        }
+        let f = fixture();
+        let (_, child) = reviewable_task(&f, "req-history-review");
+        f.runtime.block_on(f.host.room_revert(child.clone(), 1, None, true, vec![])).unwrap();
+        assert_eq!(saved_transcript(&f, &child).as_array().unwrap().len(), 1);
+
+        let f = fixture();
+        f.runtime.block_on(f.host.room_post("parent".into(), "@null hello".into())).unwrap();
+        f.runtime.block_on(f.host.room_revert("parent".into(), 0, None, true, vec![])).unwrap();
+        assert_eq!(saved_transcript(&f, "parent"), json!([]));
+    }
+
+    #[test]
+    fn a_deleted_task_thread_refuses_history_changes() {
+        let f = fixture();
+        let (_, child) = reviewable_task(&f, "req-history-deleted");
+        f.host.assistant_tasks.tombstone_execution(&child).unwrap();
+        let gone = "Nothing was removed. The task behind this thread is gone.";
+        assert_eq!(f.runtime.block_on(f.host.room_rewind(child.clone(), 1)), Err(gone.to_string()));
+        assert_history_kept(&f, &child, "deleted");
+    }
+
+    #[test]
+    fn a_history_change_that_loses_to_an_archive_removes_nothing() {
+        let f = fixture();
+        let (_, child) = reviewable_task(&f, "req-history-race");
+        let before = saved_transcript(&f, &child);
+        let handle = f.host.handle(&child).unwrap();
+        for rewind in [false, true] {
+            let held = f.runtime.block_on(handle.room.lock());
+            let seen = handle.observation_revision.load(Ordering::SeqCst);
+            let (host, id) = (f.host.clone(), child.clone());
+            let change = f.runtime.spawn(async move {
+                if rewind { host.room_rewind(id, 1).await } else { host.room_revert(id, 1, None, true, vec![]).await.map(|_| ()) }
+            });
+            // Past the first check once it has touched the handle.
+            let deadline = std::time::Instant::now() + TASK_WAIT;
+            while handle.observation_revision.load(Ordering::SeqCst) == seen {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mark = f.host.mark_archiving(&child);
+            drop(held);
+            assert_eq!(f.runtime.block_on(change).unwrap(), Err(format!("Nothing was removed. {ARCHIVED}")), "rewind: {rewind}");
+            drop(mark);
+        }
+        assert_eq!(saved_transcript(&f, &child), before);
+    }
+
+    fn reviewable_delegation(f: &Fixture) -> (AssistantTask, String, String) {
+        std::fs::write(f.data.join("host-id"),"owner").unwrap();
+        let assistant = f.host.personal_create(crate::personal::CreateInput {
+            name:"Ada".into(),style:String::new(),folder:f.owner.cwd.clone(),
+            profile:profile("reasoner", Backend::OpenAiCompatible {base_url:"http://127.0.0.1:9/v1".into(),model:"fixture".into(),api_key_env:None}, Access::Read),
+            workspace_version:None,look:None,projects:None,avatar_draft_id:None,avatar_generation_id:None,avatar_asset_id:None,
+        }).unwrap();
+        let project = crate::personal_workspace::ProjectRef {host_id:assistant.host_id.clone(),workspace_id:f.owner.workspace_id.clone(),cwd:f.root.canonicalize().unwrap().to_string_lossy().into_owned()};
+        f.host.session_save(json!({"version":1,"workspaces":[{"id":project.workspace_id,"hostId":project.host_id,"path":project.cwd}]})).unwrap();
+        f.host.change_assistant(&assistant.id, |a| {a.projects=vec![crate::personal_workspace::AssistantProjectBinding {project:project.clone(),tools:crate::personal_workspace::ProjectTools::Ask}];Ok(())}).unwrap();
+        let accepted=f.host.personal_send(&assistant.id,"delegate-source","Please inspect login").unwrap();
+        let current=f.host.personal_get(&assistant.id).unwrap();
+        let input=crate::assistant_delegation::DelegationInput {assistant_id:assistant.id.clone(),project,source_event_id:accepted.event_id,delegation_id:"delegation".into(),brief:"Inspect login".into(),destination:TaskDestination {thread_id:Some("parent".into()),workers:vec!["null".into()],new_thread: false, new_thread_title: None},mode:TaskMode::ReadOnly,review_criteria:vec![],expected_revision:current.revision};
+        let receipt=f.host.prepare_personal_delegation(input).unwrap();
+        let task=f.host.assistant_tasks.get(receipt["taskId"].as_str().unwrap()).unwrap().unwrap();
+        f.runtime.block_on(f.host.assistant_task_action(AssistantActionInput {task_id:task.id.clone(),revision:task.revision,owner:task.owner.clone(),action:"approve".into(),mode:Some(TaskMode::ReadOnly),text:None,destination:task.destination.clone(),new_worker_profiles:vec![],checks:None,spend_limit_micros:None})).unwrap();
+        let task = wait_for(f, &task.id);
+        assert_eq!(task.status, TaskStatus::ReadyForReview);
+        settled(f, &task);
+        let child = task.execution_thread_id.clone().unwrap();
+        (task, child, assistant.id)
+    }
+
+    fn assert_retry_refused(f: &Fixture, child: &str, refusal: &str) {
+        let before = saved_transcript(f, child);
+        let worker = Some(ParticipantId::new("null"));
+        let plan = f.runtime.block_on(f.host.room_revert_plan(child.into(), 1, worker.clone())).map(|_| ());
+        let revert = f.runtime.block_on(f.host.room_revert(child.into(), 1, worker, true, vec![])).map(|_| ());
+        assert_eq!(plan, Err(refusal.to_string()));
+        assert_eq!(revert, Err(refusal.to_string()));
+        assert_eq!(saved_transcript(f, child), before);
+    }
+
+    #[test]
+    fn retry_while_the_assistant_is_paused_keeps_the_reply() {
+        let f = fixture();
+        let (_, child, assistant) = reviewable_delegation(&f);
+        f.host.personal_pause(&assistant,"pause-owner",true).unwrap();
+        assert_retry_refused(&f, &child, "Nothing was removed. The owning assistant is paused.");
+        // Revert puts the message back in the box, so it isn't lost.
+        f.runtime.block_on(f.host.room_revert(child.clone(), 1, None, true, vec![])).unwrap();
+        assert_eq!(saved_transcript(&f, &child).as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_after_the_project_was_reassigned_keeps_the_reply() {
+        let f = fixture();
+        let (_, child) = reviewable_task(&f, "req-history-reassigned");
+        f.host.change_monitors(|monitors| { monitors[0].conversation_id = "another".into(); Ok(()) }).unwrap();
+        assert_retry_refused(&f, &child, "Nothing was removed. This task belongs to a previous ApexAgent assignment.");
     }
 
     #[test]

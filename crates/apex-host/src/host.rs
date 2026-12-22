@@ -6408,6 +6408,7 @@ impl Host {
 
     /// Retry: delete every message from `upto` on. The caller then runs a turn.
     pub async fn room_rewind(&self, id: String, upto: usize) -> Result<(), String> {
+        self.require_task_history_change(&id)?;
         self.invalidate_room_runner(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
@@ -6415,12 +6416,13 @@ impl Host {
             .observation_revision
             .fetch_add(1, Ordering::SeqCst);
         self.require_idle(&id)?;
-        self.store.clear_live_progress(&id, None)?;
-        self.steps.clear(&id);
         {
             let room = self.room(&id)?;
             let mut room = room.lock().await;
             self.require_idle(&id)?;
+            self.require_task_history_change(&id)?;
+            self.store.clear_live_progress(&id, None)?;
+            self.steps.clear(&id);
             room.rewind(upto);
         }
         self.save_room(&id).await?;
@@ -6436,6 +6438,10 @@ impl Host {
         at: usize,
         bot: Option<ParticipantId>,
     ) -> Result<checkpoints::RevertPlan, String> {
+        match bot {
+            Some(_) => self.require_task_retry(&id)?,
+            None => self.require_task_history_change(&id)?,
+        }
         let Some(cwd) = self.room_context(&id)?.cwd else {
             return Ok(checkpoints::RevertPlan {
                 available: false,
@@ -6464,6 +6470,10 @@ impl Host {
         chat: bool,
         files: Vec<String>,
     ) -> Result<Vec<String>, String> {
+        match bot {
+            Some(_) => self.require_task_retry(&id)?,
+            None => self.require_task_history_change(&id)?,
+        }
         self.invalidate_room_runner(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
@@ -6475,6 +6485,7 @@ impl Host {
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         self.require_idle(&id)?;
+        self.require_task_history_change(&id)?;
         if chat {
             self.store.clear_live_progress(&id, None)?;
             self.steps.clear(&id);
