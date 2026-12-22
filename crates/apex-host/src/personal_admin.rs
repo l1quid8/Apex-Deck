@@ -207,7 +207,7 @@ pub struct AdminToolResult {
 }
 
 mod catalog;
-pub(crate) use catalog::validate_call;
+pub(crate) use catalog::{validate_call, AgentField};
 pub use catalog::{admin_tool_schemas, tool_risk};
 
 #[derive(Default)]
@@ -464,8 +464,17 @@ impl Host {
             "app.agent.create" | "app.agent.update" => {
                 let profile = args.get("profile").ok_or("Missing profile")?.clone();
                 let id = string(&profile, "id")?;
-                let replace = call.tool == "app.agent.update";
-                let (session, before) = self.store().save_admin_agent_profile(profile, replace)?;
+                let update = call.tool == "app.agent.update";
+                let (session, before) = if update {
+                    let clear: Option<Vec<AgentField>> =
+                        serde_json::from_value(args["clear"].clone()).map_err(|e| e.to_string())?;
+                    let (session, before) = self
+                        .store()
+                        .patch_admin_agent_profile(profile, &clear.unwrap_or_default())?;
+                    (session, Some(before))
+                } else {
+                    self.store().save_admin_agent_profile(profile, false)?
+                };
                 let actual = session["profiles"]
                     .as_array()
                     .and_then(|rows| {
@@ -494,7 +503,7 @@ impl Host {
                 };
                 Ok((
                     actual,
-                    if replace {
+                    if update {
                         "Updated saved agent"
                     } else {
                         "Created saved agent"
@@ -935,6 +944,39 @@ mod tests {
         host.change_assistant("a", |a| { a.projects.clear(); Ok(()) }).unwrap();
         assert!(!call(&host, "app.thread.read", json!({"id":"scoped"})).await.ok);
         assert!(!call(&host, "app.thread.create", json!({"id":"unassigned","kind":"chat"})).await.ok);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_rename_undo_restores_the_whole_profile() {
+        let (host, root) = fixture("agent-rename");
+        let original = json!({"id":"opus","display_name":"Opussy","persona":"Always write tests first.","access":"full",
+            "effort":"high","voice":"bf_emma","future":42,
+            "backend":{"kind":"agent","tool":"claude_code","model":"opus"}});
+        // Seeded directly: only the native editor may save a Full access agent.
+        host.store().save_session(&json!({"version":1,"profiles":[original]})).unwrap();
+        let saved = || host.store().session().unwrap().unwrap()["profiles"][0].clone();
+        let renamed = call(&host, "app.agent.update", json!({"profile":{"id":"opus","display_name":"Opal"}})).await;
+        assert!(renamed.ok, "{:?}", renamed.receipt.error);
+        let mut expected = original.clone();
+        expected["display_name"] = json!("Opal");
+        assert_eq!(saved(), expected);
+        host.personal_admin_undo("a", &renamed.receipt.id).await.unwrap();
+        assert_eq!(saved(), original);
+
+        let cleared = call(&host, "app.agent.update", json!({"profile":{"id":"opus"},"clear":["voice","effort"]})).await;
+        assert!(cleared.ok, "{:?}", cleared.receipt.error);
+        assert!(saved().get("voice").is_none() && saved().get("effort").is_none());
+        host.personal_admin_undo("a", &cleared.receipt.id).await.unwrap();
+        assert_eq!(saved(), original);
+        for args in [
+            json!({"profile":{"id":"opus","future":1}}),
+            json!({"profile":{"id":"opus"},"clear":["access"]}),
+            json!({"profile":{"display_name":"Opal"}}),
+        ] {
+            assert!(!call(&host, "app.agent.update", args).await.ok);
+        }
+        assert_eq!(saved(), original);
         std::fs::remove_dir_all(root).unwrap();
     }
 

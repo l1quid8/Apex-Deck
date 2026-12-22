@@ -343,6 +343,19 @@ pub const MAX_SAVED_CARDS: usize = 500;
 /// equal a content revision, which always starts with "sha256:".
 pub const ARTIFACTS_MISSING_REVISION: &str = "missing";
 
+/// Two saved agents can't answer to the same @mention; `index` is the one being edited.
+fn check_saved_mention(profiles: &[serde_json::Value], index: Option<usize>, agent: &apex_core::ParticipantConfig) -> Result<(), String> {
+    let mention = apex_core::mention_for(agent);
+    for (i, saved) in profiles.iter().enumerate() {
+        if Some(i) == index { continue; }
+        if serde_json::from_value::<apex_core::ParticipantConfig>(saved.clone()).ok()
+            .is_some_and(|other| apex_core::mention_for(&other) == mention) {
+            return Err(format!("A saved agent already answers to @{mention}"));
+        }
+    }
+    Ok(())
+}
+
 /// The revision of an artifacts file: a SHA-256 of its exact bytes, so any
 /// write, old clients included, changes it without changing the file format.
 pub fn artifacts_revision(bytes: Option<&[u8]>) -> String {
@@ -667,20 +680,13 @@ impl Store {
             .map_err(|err| format!("Invalid agent profile: {err}"))?;
         let id = parsed.id.to_string();
         if id.trim().is_empty() { return Err("Missing agent identity".into()); }
-        let mention = apex_core::mention_for(&parsed);
         self.edit_admin_profiles(move |profiles| {
             if !restoring_receipt {crate::personal_admin::check_profile_binding(&parsed, profiles)?;}
             let index = profiles.iter().position(|p| p["id"].as_str().is_some_and(|v| v.eq_ignore_ascii_case(&id)));
             if expected.is_some_and(|v| index.map(|i| &profiles[i]) != Some(v)) {
                 return Err("The saved agent changed after this action".into());
             }
-            for (i, saved) in profiles.iter().enumerate() {
-                if Some(i) == index { continue; }
-                if serde_json::from_value::<apex_core::ParticipantConfig>(saved.clone()).ok()
-                    .is_some_and(|other| apex_core::mention_for(&other) == mention) {
-                    return Err(format!("A saved agent already answers to @{mention}"));
-                }
-            }
+            check_saved_mention(profiles, index, &parsed)?;
             match (index, replace) {
                 (Some(i), true) => {
                     let mut profile = profile;
@@ -691,6 +697,60 @@ impl Store {
                 (Some(_), false) => Err("That agent identity is already saved".into()),
                 (None, true) => Err("Agent no longer exists".into()),
             }
+        })
+    }
+
+    /// An edit by the Assistant: only what was sent changes. Returns the
+    /// session and the profile as it was before.
+    pub(crate) fn patch_admin_agent_profile(
+        &self, patch: serde_json::Value, clear: &[crate::personal_admin::AgentField],
+    ) -> Result<(serde_json::Value, serde_json::Value), String> {
+        use crate::personal_admin::AgentField;
+        self.edit_admin_profiles(|profiles| {
+            let id = patch["id"].as_str().ok_or("Missing agent identity")?;
+            let index = profiles.iter().position(|p| p["id"].as_str().is_some_and(|v| v.eq_ignore_ascii_case(id)))
+                .ok_or("Agent no longer exists")?;
+            let before = profiles[index].clone();
+            let mut next = before.clone();
+            let fields = next.as_object_mut().ok_or("Saved agent is malformed")?;
+            for (key, value) in patch.as_object().ok_or("Missing profile")? {
+                if key == "id" || value.is_null() { continue; }
+                let mut value = value.clone();
+                if key == "backend" {
+                    let sent = value.as_object_mut().ok_or("Invalid agent backend")?;
+                    sent.retain(|_, v| !v.is_null());
+                    // The same backend keeps the settings that weren't sent.
+                    if let Some(saved) = fields.get(key).filter(|saved| ["kind", "tool"].iter().all(|k| saved.get(k) == sent.get(*k))).and_then(|saved| saved.as_object()) {
+                        let mut merged = saved.clone();
+                        merged.append(sent);
+                        value = merged.into();
+                    }
+                }
+                fields.insert(key.clone(), value);
+            }
+            for field in clear {
+                let key = field.key();
+                if !patch[key].is_null() {
+                    return Err(format!("Choose either a new value or clear for {key}."));
+                }
+                // The agent editor expects every saved agent to have a persona.
+                if *field == AgentField::Persona {
+                    fields.insert(key.into(), "".into());
+                } else {
+                    fields.remove(key);
+                }
+            }
+            // Declared from least to most: read, ask, edits, full.
+            let saved_access: apex_core::Access = serde_json::from_value(before["access"].clone()).unwrap_or_default();
+            if serde_json::from_value::<apex_core::Access>(next["access"].clone()).is_ok_and(|access| access as u8 > saved_access as u8) {
+                return Err("Raise this agent's access in the agent editor.".into());
+            }
+            let parsed: apex_core::ParticipantConfig = serde_json::from_value(next.clone())
+                .map_err(|err| format!("Invalid agent profile: {err}"))?;
+            crate::personal_admin::check_profile_binding(&parsed, profiles)?;
+            check_saved_mention(profiles, Some(index), &parsed)?;
+            profiles[index] = next;
+            Ok(before)
         })
     }
 
@@ -2566,6 +2626,90 @@ mod tests {
         assert_eq!(deleted["savedBy"], "agent-profile");
         assert_eq!(deleted["profileSavedBy"], "agent-profile");
         assert_eq!(Store::new(root.clone()).session().unwrap(), Some(deleted));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn admin_agent_patch_keeps_everything_not_sent() {
+        use crate::personal_admin::AgentField;
+        use serde_json::{json, Value};
+        let root = temp();
+        let store = Store::new(root.clone());
+        let original = json!({"id":"opus","display_name":"Opussy","persona":"Always write tests first.","access":"full",
+          "effort":"high","voice":"bf_emma","future":42,
+          "backend":{"kind":"agent","tool":"claude_code","model":"opus"}});
+        std::fs::create_dir_all(&root).unwrap();
+        // Seeded directly: only the native editor may save a Full access agent.
+        let seed = |profile: &Value| std::fs::write(root.join("session.json"), json!({"version":1,"profiles":[profile]}).to_string()).unwrap();
+        let saved = || store.session().unwrap().unwrap()["profiles"][0].clone();
+        let patched = |patch: Value, clear: &[AgentField]| {
+            seed(&original);
+            let (session, before) = store.patch_admin_agent_profile(patch, clear).unwrap();
+            assert_eq!(before, original);
+            assert_eq!(session["profiles"][0], saved());
+            saved()
+        };
+        let mut expected = original.clone();
+        expected["display_name"] = json!("Opal");
+        assert_eq!(patched(json!({"id":"OPUS","display_name":"Opal","persona":null}), &[]), expected);
+
+        let mut expected = original.clone();
+        expected["persona"] = json!("");
+        assert_eq!(patched(json!({"id":"opus"}), &[AgentField::Persona]), expected);
+
+        let mut expected = original.clone();
+        expected.as_object_mut().unwrap().remove("voice");
+        assert_eq!(patched(json!({"id":"opus"}), &[AgentField::Voice]), expected);
+
+        for backend in [json!({"kind":"agent","tool":"claude_code"}), json!({"kind":"agent","tool":"claude_code","model":null})] {
+            assert_eq!(patched(json!({"id":"opus","backend":backend}), &[]), original);
+        }
+
+        let mut expected = original.clone();
+        expected["access"] = json!("read");
+        assert_eq!(patched(json!({"id":"opus","access":"read"}), &[]), expected);
+
+        let refused = |start: &Value, patch: Value, clear: &[AgentField]| {
+            seed(start);
+            let before = store.session().unwrap();
+            let error = store.patch_admin_agent_profile(patch, clear).unwrap_err();
+            assert_eq!(store.session().unwrap(), before);
+            error
+        };
+        let mut reader = original.clone();
+        reader["access"] = json!("read");
+        for access in ["ask", "edits", "full"] {
+            assert_eq!(refused(&reader, json!({"id":"opus","access":access}), &[]), "Raise this agent's access in the agent editor.");
+        }
+        assert_eq!(refused(&original, json!({"id":"missing","display_name":"X"}), &[]), "Agent no longer exists");
+        assert_eq!(refused(&original, json!({"id":"opus","voice":"af_sky"}), &[AgentField::Voice]), "Choose either a new value or clear for voice.");
+        // A backend change at the same access still needs the native editor.
+        for backend in [
+            json!({"kind":"agent","tool":"claude_code","model":"sonnet"}),
+            json!({"kind":"agent","tool":"codex"}),
+            json!({"kind":"cli","program":"/bin/sh"}),
+        ] {
+            assert!(refused(&original, json!({"id":"opus","backend":backend}), &[]).contains("native agent editor"));
+        }
+        let mut api = reader.clone();
+        api["backend"] = json!({"kind":"open_ai_compatible","base_url":"https://saved.example/v1","model":"m","api_key_env":"SAVED_KEY"});
+        for backend in [
+            json!({"kind":"open_ai_compatible","base_url":"https://other.example/v1"}),
+            json!({"kind":"open_ai_compatible","api_key_env":"OTHER_KEY"}),
+        ] {
+            assert!(refused(&api, json!({"id":"opus","backend":backend}), &[]).contains("native agent editor"));
+        }
+        // Nested nulls keep the saved address and key.
+        seed(&api);
+        store.patch_admin_agent_profile(json!({"id":"opus","backend":{"kind":"open_ai_compatible","base_url":null,"api_key_env":null}}), &[]).unwrap();
+        assert_eq!(saved(), api);
+
+        seed(&original);
+        let mut both = json!({"version":1,"profiles":[original.clone(), original.clone()]});
+        both["profiles"][1]["id"] = json!("other");
+        both["profiles"][1]["display_name"] = json!("Sonny");
+        store.save_session(&both).unwrap();
+        assert!(store.patch_admin_agent_profile(json!({"id":"opus","display_name":"Sonny"}), &[]).unwrap_err().contains("already answers to"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
