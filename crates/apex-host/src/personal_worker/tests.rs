@@ -4417,7 +4417,7 @@ async fn explicit_human_grounded_memory_saves_after_historical_reports_while_blo
         proposed_schedule: None,
         delegated_request_ids: vec![],
         handoff_failed: false,
-        read_outside: false,
+        read_outside: false, needs_ok: false, dropped_notice: String::new(),
         delegations: vec![],
         screen: false,
         outside: true,
@@ -5255,7 +5255,7 @@ async fn failed_admin_action_is_not_called_submitted() {
 
 #[test]
 fn unfinished_admin_reply_uses_the_task_status() {
-    let reply = |status: TaskStatus, kind: Option<DecisionKind>, ran: bool, line: Option<&str>| admin::unfinished_reply(&serde_json::json!({"taskStatus":status,"decisionKind":kind,"ran":ran,"resultLine":line}), "Completed app.thread.rename").unwrap();
+    let reply = |status: TaskStatus, kind: Option<DecisionKind>, ran: bool, line: Option<&str>| admin::unfinished_reply(&serde_json::json!({"taskStatus":status,"decisionKind":kind,"ran":ran,"resultLine":line}), "Completed app.thread.rename", false).unwrap();
     use TaskStatus::*;
     let approve = Some(DecisionKind::Approve);
     for (status, kind, ran, text) in [
@@ -5386,7 +5386,7 @@ async fn command_after_reading_a_thread_is_dropped_and_said() {
     alfred_says(&fake, app_call("app.thread.read", serde_json::json!({"id":THREAD})));
     fake.say(DF_NOW);
     let reply = lookup_turn(&f, &fake, "read-command", "Read Checkout fix").await;
-    assert_eq!(reply, "I didn't run the command, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nRunning it now.");
+    assert_eq!(reply, "I didn't run the command, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nMy original reply:\nRunning it now.");
     assert_eq!(f.get().tasks.len(), 1);
     assert!(no_command_tasks(&f), "only the read ran");
     assert_eq!(fake.runs(), 0);
@@ -5452,7 +5452,7 @@ async fn job_after_creating_a_thread_is_not_started_twice() {
         assert!(f.host.store().room("login-qa").unwrap().is_some());
         assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "{}", last_reply(&f));
         assert!(f.get().pending_handoffs.is_empty());
-        assert_eq!(last_reply(&f), "I didn't hand off the job, because I'd already made a change in this reply. Ask me for just that and I'll do it.\n\nLogin is open.");
+        assert_eq!(last_reply(&f), "I didn't hand off the job, because I'd already made a change in this reply. Ask me for just that and I'll do it.\n\nMy original reply:\nLogin is open.");
     }
 }
 
@@ -5504,7 +5504,7 @@ async fn command_after_a_send_is_dropped_and_said() {
     alfred_says(&fake, send_to_thread());
     fake.say(DF_NOW);
     let reply = lookup_turn(&f, &fake, "send-command", "Tell jigga in Checkout fix to check the login").await;
-    assert_eq!(reply, "I didn't run the command, because I'd already made a change in this reply. Ask me for just that and I'll do it.\n\nRunning it now.");
+    assert_eq!(reply, "I didn't run the command, because I'd already made a change in this reply. Ask me for just that and I'll do it.\n\nMy original reply:\nRunning it now.");
     assert!(f.get().tasks.iter().all(|t| t.operation.as_ref().is_some_and(|op| op.tool == rooms::SEND)), "only the send ran");
     assert_eq!(fake.runs(), 0);
 }
@@ -5547,7 +5547,7 @@ async fn a_dropped_action_and_its_notice_survive_a_restart() {
     assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 2, "recovery makes no model call");
     let a = f.get();
     assert!(a.tasks.is_empty() && a.schedules.is_empty());
-    assert_eq!(a.messages.iter().filter(|m| m.text == "I didn't run the command or save the schedule or start the helpers, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nAll set.").count(), 1);
+    assert_eq!(a.messages.iter().filter(|m| m.text == "I didn't run the command or save the schedule or start the helpers, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nMy original reply:\nAll set.").count(), 1);
 }
 
 /// Host-written replies quote names and errors. JSON inside one is only text.
@@ -5613,7 +5613,7 @@ async fn forget_after_a_thread_read_keeps_the_fact_and_says_so() {
     alfred_says(&fake, serde_json::json!({"reply":"It's about the button.","forget":[fact]}));
     let reply = lookup_turn(&f, &fake, "read-forget", "Read the delete-button thread").await;
     assert_eq!(f.get().facts[0].text, "The user likes tea");
-    assert_eq!(reply, "I didn't erase the memory, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nIt's about the button.");
+    assert_eq!(reply, "I didn't erase the memory, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nMy original reply:\nIt's about the button.");
 }
 
 #[tokio::test]
@@ -5627,4 +5627,190 @@ async fn forget_after_a_list_lookup_still_works() {
     f.drain(&fake.tools()).await;
     assert!(f.get().facts.iter().all(|fact| !fact.text.contains("tea")));
     assert_eq!(last_reply(&f), "Forgotten.");
+}
+
+#[test]
+fn an_unfinished_step_after_a_finished_change_does_not_deny_the_change() {
+    let reply = |kind: DecisionKind, ran: bool| admin::unfinished_reply(&serde_json::json!({"taskStatus":TaskStatus::NeedsYou,"decisionKind":kind,"ran":ran}), "", true).unwrap();
+    assert_eq!(reply(DecisionKind::Approve, false), "The earlier step is done. This one needs your OK first.");
+    assert_eq!(reply(DecisionKind::HandOff, false), "The earlier step is done. This one is yours to do.");
+    assert_eq!(reply(DecisionKind::Approve, true), "This needs your OK before it can go on.");
+}
+
+/// Two renames. The first one runs, then the rules change before the second.
+#[tokio::test]
+async fn a_second_change_that_needs_an_ok_says_the_first_is_done() {
+    for (mode, expected) in [
+        (ActionMode::Ask, "The earlier step is done. This one needs your OK first."),
+        (ActionMode::HandOff, "The earlier step is done. This one is yours to do."),
+    ] {
+        let f = Fixture::new(); phone_agents(&f);
+        let fake = Fake::new(true);
+        alfred_says(&fake, app_call("app.thread.rename", serde_json::json!({"id":THREAD,"title":"First name"})));
+        alfred_says(&fake, app_call("app.thread.rename", serde_json::json!({"id":THREAD,"title":"Second name"})));
+        let mut tools = fake.tools();
+        let (inner, host, id) = (tools.reason.clone(), f.host.clone(), f.id.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        tools.reason = Arc::new(move |profile, request, roots| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                host.change_assistant(&id, |a| {
+                    a.profile.as_mut().unwrap().access = apex_core::Access::Ask;
+                    a.rules.clear();
+                    a.modes.write = mode;
+                    if mode == ActionMode::HandOff {
+                        a.rules.push(serde_json::from_value(serde_json::json!({"id":"mine","text":"Hand changes to me","class":"write","mode":"handOff","createdAt":1})).unwrap());
+                    }
+                    Ok(())
+                }).unwrap();
+            }
+            inner(profile, request, roots)
+        });
+        f.host.start_personal_worker_with(tools).unwrap();
+        let sent = f.host.personal_send(&f.id, "two-renames", "Tidy up the thread names").unwrap();
+        f.until("both renames settle", |a| a.events.iter().any(|e| e.id == sent.event_id && e.state == EventState::Done)).await;
+        assert_eq!(f.host.store().chat_meta(THREAD).unwrap().unwrap().title, "First name");
+        assert_eq!(admin_reply(&f, &sent.event_id), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_read_after_a_change_does_not_offer_the_job_again() {
+    let f = Fixture::new(); let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, make_qa_thread(&project));
+    alfred_says(&fake, app_call("app.thread.read", serde_json::json!({"id":THREAD})));
+    let mut both: serde_json::Value = serde_json::from_str(DF_DAILY).unwrap();
+    both["delegations"] = new_thread_job(&project, "Login");
+    alfred_says(&fake, both);
+    let reply = lookup_turn(&f, &fake, "made-read-job", "create a new thread called Login with opussy. Fix the login").await;
+    assert!(f.host.store().room("login-qa").unwrap().is_some());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty() && f.get().pending_handoffs.is_empty() && f.get().schedules.is_empty(), "{reply}");
+    assert_eq!(reply, "I didn't save the schedule or hand off the job, because I'd just read text written by others and already made a change in this reply. Ask me for just that and I'll do it.\n\nMy original reply:\nScheduled.");
+}
+
+#[tokio::test]
+async fn opening_a_screen_does_not_drop_the_command_after_it() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, app_call("app.ui.focus_thread", serde_json::json!({"id":THREAD})));
+    fake.say(DF_NOW);
+    let sent = f.host.personal_send(&f.id, "open-command", "Open Checkout fix and run df -h").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(admin_reply(&f, &sent.event_id), "Running it now.");
+    assert_eq!(fake.runs(), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_thread_action_is_not_called_a_command() {
+    let f = Fixture::new(); phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, app_call("app.thread.read", serde_json::json!({"id":THREAD})));
+    fake.say(&room_reply(rooms::RENAME, &[THREAD, "New name"]));
+    let reply = lookup_turn(&f, &fake, "read-rename", "Read Checkout fix").await;
+    assert_eq!(reply, "I didn't do that in the thread, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nMy original reply:\nOn it.");
+}
+
+/// Full access, with an older outside summary still in the conversation.
+fn older_outside_text(f: &Fixture) {
+    phone_agents(f);
+    f.host.change_assistant(&f.id, |a| { a.post_outside(OutsideSource::Report, "An older thread summary".into(), None, now()); Ok(()) }).unwrap();
+}
+
+/// Back to the moment after the reply was saved and before it was posted.
+fn back_to_saved_reply(f: &mut Fixture, event_id: &str) {
+    f.host.change_assistant(&f.id, |a| {
+        a.messages.retain(|m| m.role == "human" || m.outside.is_some());
+        a.tasks.clear();
+        a.schedules.clear();
+        a.events.iter_mut().find(|e| e.id == event_id).unwrap().state = EventState::Processing;
+        Ok(())
+    }).unwrap();
+    f.restart();
+}
+
+#[tokio::test]
+async fn a_command_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
+    let mut f = Fixture::new(); older_outside_text(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
+    fake.say(DF_NOW);
+    let sent = f.host.personal_send(&f.id, "older-command", "Check my agents").unwrap();
+    f.drain(&fake.tools()).await;
+    for restarted in [false, true] {
+        if restarted { back_to_saved_reply(&mut f, &sent.event_id); f.drain(&fake.tools()).await; }
+        assert_eq!(f.task().status, TaskStatus::NeedsYou, "restarted={restarted}");
+        assert_eq!(f.task().decision.unwrap().status, DecisionStatus::Open);
+        assert_eq!(fake.runs(), 0);
+        assert!(f.get().messages.iter().any(|m| m.kind == "approval"));
+    }
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 2, "recovery makes no model call");
+    let decision = f.task().decision.unwrap();
+    f.host.personal_decide(&f.id, "ok-command", &decision.id, &decision.params_hash, true).unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!((f.task().status, fake.runs()), (TaskStatus::Done, 1), "{:?}", f.task().last_update);
+}
+
+#[tokio::test]
+async fn a_schedule_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
+    let mut f = Fixture::new(); older_outside_text(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
+    fake.say(DF_DAILY);
+    let sent = f.host.personal_send(&f.id, "older-schedule", "Check my agents").unwrap();
+    f.drain(&fake.tools()).await;
+    for restarted in [false, true] {
+        if restarted { back_to_saved_reply(&mut f, &sent.event_id); f.drain(&fake.tools()).await; }
+        let schedule = f.get().schedules.pop().unwrap();
+        assert_eq!((schedule.status, schedule.next_at), (ScheduleStatus::Proposed, None), "restarted={restarted}");
+    }
+    let decision = f.get().schedules[0].decision.clone().unwrap();
+    f.host.personal_decide(&f.id, "ok-schedule", &decision.id, &decision.params_hash, true).unwrap();
+    f.drain(&fake.tools()).await;
+    let schedule = f.get().schedules.pop().unwrap();
+    assert_eq!(schedule.status, ScheduleStatus::Active);
+    let due = schedule.next_at.unwrap();
+    while f.host.personal_step_at(&fake.tools(), due).await.unwrap() {}
+    assert_eq!(fake.runs(), 1, "a confirmed schedule still runs: {:?}", f.get().tasks);
+}
+
+/// A schedule kept after a change needs the same OK.
+#[tokio::test]
+async fn a_schedule_after_a_change_and_older_outside_text_waits_for_an_ok() {
+    let f = Fixture::new(); older_outside_text(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, app_call("app.thread.rename", serde_json::json!({"id":THREAD,"title":"New name"})));
+    fake.say(DF_DAILY);
+    lookup_turn(&f, &fake, "older-change", "Rename Checkout fix to New name").await;
+    assert_eq!(f.get().schedules[0].status, ScheduleStatus::Proposed);
+}
+
+#[tokio::test]
+async fn helpers_after_a_lookup_and_older_outside_text_are_dropped_and_said() {
+    const NOTICE: &str = "I didn't start the helpers, because outside content is earlier in this conversation. Ask me for just that and I'll do it.";
+    // With a command that is kept, and with one Deck refuses.
+    for (argv, rest) in [(serde_json::json!(["df", "-h"]), "My original reply:\nOn it."), (serde_json::json!([]), "I couldn't start that, so nothing is running.")] {
+        let f = Fixture::new(); older_outside_text(&f);
+        let fake = Fake::new(true);
+        alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
+        alfred_says(&fake, serde_json::json!({"reply":"On it.","task":{"argv":argv},"helpers":[{"assignment":"Look around"}]}));
+        f.host.personal_send(&f.id, "older-helper", "Check my agents").unwrap();
+        f.drain(&fake.tools()).await;
+        assert!(f.get().tasks.iter().all(|t| t.kind != TaskKind::Helper && t.status == TaskStatus::NeedsYou));
+        assert_eq!(last_reply(&f), format!("{NOTICE}\n\n{rest}"));
+    }
+}
+
+/// What Full access does today without a tool step, or without outside text.
+#[tokio::test]
+async fn a_command_with_only_a_lookup_or_only_outside_text_still_runs() {
+    for lookup in [false, true] {
+        let f = Fixture::new();
+        if lookup { phone_agents(&f); } else { older_outside_text(&f); }
+        let fake = Fake::new(true);
+        if lookup { alfred_says(&fake, app_call("app.agent.list", serde_json::json!({}))); }
+        fake.say(DF_NOW);
+        f.host.personal_send(&f.id, "plain-command", "Check the disk").unwrap();
+        f.drain(&fake.tools()).await;
+        assert_eq!((f.task().status, fake.runs()), (TaskStatus::Done, 1), "lookup={lookup}");
+    }
 }

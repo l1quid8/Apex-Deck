@@ -12,6 +12,10 @@ pub(super) struct CompletedReply<'a> {
     pub(super) next_steps: Vec<String>,
     /// This turn read thread or notebook text itself (not just older context).
     pub(super) read_outside: bool,
+    /// The reply came after a tool step, so a list or a change came first.
+    pub(super) followed_step: bool,
+    /// Deck wrote the reply text, not Alfred.
+    pub(super) host_written: bool,
     /// Alfred tried a Deck change this turn (not just a read).
     pub(super) tried_change: bool,
     /// What Alfred proposed after a lookup or a change and Deck left out.
