@@ -75,17 +75,43 @@ test("all app-local iPhone bridges have registered Android peers or scoped excep
   assert.doesNotMatch(release, /\bApexDevTrustPlugin\b/);
 });
 
+function checkDependencies(plugins, spm, settings, gradle) {
+  const manifest = clean(spm);
+  const target = manifest.match(/\.target\(\s*name:\s*"CapApp-SPM",\s*dependencies:\s*\[([^\]]*)\]/)?.[1];
+  assert.ok(target, "Missing CapApp-SPM target");
+  const packages = [...manifest.matchAll(/\.package\(\s*name:\s*"(\w+)",\s*path:\s*"[^"]*node_modules\/([^"]+)"\)/g)];
+  assert.deepEqual(packages.map(m => m[2]).sort(), plugins);
+  const products = matches(target, /\.product\(\s*name:\s*"(\w+)",\s*package:\s*"\1"\)/g);
+  const android = clean(settings);
+  assert.deepEqual(matches(android, /node_modules\/([^']+)\/android'/g), plugins);
+  const linked = matches(clean(gradle), /implementation\s+project\(\s*':([^']+)'\s*\)/g);
+  for (const [, product, pkg] of packages) {
+    assert.ok(products.includes(product), "Missing SwiftPM product " + product);
+    const project = pkg.replace("@", "").replace("/", "-");
+    assert.ok(android.includes("include ':" + project + "'"), "Missing Gradle include " + project);
+    assert.ok(linked.includes(project), "Missing Gradle dependency " + project);
+  }
+}
+
+const spm = read("iphone/App/CapApp-SPM/Package.swift");
+const settings = read("android/capacitor.settings.gradle");
+const gradle = read("android/app/capacitor.build.gradle");
+const supported = ["@capacitor/app", "@capacitor/keyboard", "@capacitor/push-notifications"];
+
+test("a declared package must also be linked in both app targets", () => {
+  const missing = spm.replace('.product(name: "CapacitorKeyboard", package: "CapacitorKeyboard")', "");
+  assert.throws(() => checkDependencies(supported, missing, settings, gradle), /Missing SwiftPM product CapacitorKeyboard/);
+  const commented = gradle.replace("implementation project(':capacitor-keyboard')", "// $&");
+  assert.throws(() => checkDependencies(supported, spm, settings, commented), /Missing Gradle dependency capacitor-keyboard/);
+});
+
 test("auto-installed Capacitor plugins are present in both native projects", () => {
-  const spm = read("iphone/App/CapApp-SPM/Package.swift");
-  const settings = read("android/capacitor.settings.gradle");
-  const gradle = read("android/app/capacitor.build.gradle");
   const { dependencies, devDependencies } = JSON.parse(read("package.json"));
   const plugins = Object.keys({ ...dependencies, ...devDependencies })
     .filter(pkg => JSON.parse(read("node_modules/" + pkg + "/package.json")).capacitor?.ios).sort();
-  assert.deepEqual(plugins, ["@capacitor/app", "@capacitor/keyboard", "@capacitor/push-notifications"],
+  assert.deepEqual(plugins, supported,
     "Review native support before adding a Capacitor dependency");
-  assert.deepEqual(matches(spm, /node_modules\/([^"]+)"/g), plugins);
-  assert.deepEqual(matches(settings, /node_modules\/([^']+)\/android'/g), plugins);
+  checkDependencies(plugins, spm, settings, gradle);
   for (const pkg of plugins) {
     const dir = join("node_modules", pkg);
     const swift = sources(join(dir, "ios/Sources"), ".swift").flatMap(args => swiftPlugins(...args));
@@ -97,7 +123,6 @@ test("auto-installed Capacitor plugins are present in both native projects", () 
     assert.equal(swift.length, 1, pkg + ": review plugin declarations");
     const [plugin] = swift;
     assert.deepEqual(java.find(p => p.name === plugin.name)?.methods, plugin.methods, pkg + ": method mismatch");
-    assert.ok(gradle.includes("implementation project(':" + pkg.replace("@", "").replace("/", "-") + "')"), pkg);
   }
 });
 
