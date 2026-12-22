@@ -57,6 +57,8 @@ impl Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    /// The commit has no pull request yet: Deck opens one on a tap, 0 turns.
+    PullRequest,
     /// The commit's pull request: Deck merges on a tap, 0 turns. When GitHub
     /// would refuse, the card says why and its button is off.
     Merge,
@@ -171,14 +173,29 @@ pub fn merging_card(room: &str, seq: usize, w: &Workflow) -> Decision {
     git_card(room, seq, w, Kind::Merging, "merging", question, None, 0, None)
 }
 
+/// The pull request card when GitHub answered that this branch has no open
+/// pull request yet. Never shown when the lookup failed.
+pub fn pr_card(room: &str, seq: usize, w: &Workflow, ready: &Readiness) -> Option<Decision> {
+    if ready.pr.is_some() || !ready.no_pr {
+        return None;
+    }
+    let mut card = git_card(room, seq, w, Kind::PullRequest, "pull_request", "Open a pull request?", Some("Pull Request"), 0, None);
+    card.context = format!("{} · {} · no pull request yet", w.branch, short(&w.head));
+    card.pr = None;
+    Some(card)
+}
+
 /// The pull request for `w`'s commit, with whatever stands in its way shown
-/// before the tap. None when the commit has no pull request.
+/// before the tap. When GitHub confirmed there is no open pull request, offers
+/// a Pull Request card instead. None when the lookup failed.
 pub fn ship_card(room: &str, seq: usize, w: &Workflow, ready: &Readiness) -> Option<Decision> {
-    let pr = ready.pr?;
+    let Some(pr) = ready.pr else {
+        return pr_card(room, seq, w, ready);
+    };
     let (question, label) = match (&ready.blocker, ready.waiting) {
-        (None, _) => ("Merge into main?", "Ship it"),
-        (Some(_), true) => ("Merge into main once the checks pass?", "Ship when checks pass"),
-        (Some(_), false) => ("This can't merge yet.", "Ship it"),
+        (None, _) => ("Merge into main?", "Merge"),
+        (Some(_), true) => ("Merge into main once the checks pass?", "Merge when checks pass"),
+        (Some(_), false) => ("This can't merge yet.", "Merge"),
     };
     let mut card = git_card(room, seq, w, Kind::Merge, "merge", question, Some(label), 0, None);
     // A different model's review is the author's job now; shown when there was one.
@@ -290,9 +307,11 @@ pub fn ask(text: &str) -> Option<Ask> {
     let (question, label) = (question.trim(), label.trim());
     let plain = |s: &str| !s.chars().any(|c| c.is_control() || c == '|' || c == '`');
     let words = label.to_lowercase();
-    let borrows = words
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| HOST_ACTIONS.iter().any(|action| word.starts_with(action)));
+    let tokens: Vec<&str> = words.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let borrows = tokens
+        .iter()
+        .any(|word| *word == "pr" || HOST_ACTIONS.iter().any(|action| word.starts_with(action)))
+        || tokens.windows(2).any(|pair| pair == ["pull", "request"]);
     ((8..=160).contains(&question.chars().count())
         && question.contains('?')
         && (2..=40).contains(&label.chars().count())
@@ -488,7 +507,7 @@ mod tests {
         assert_eq!(decided(card, Some(&ready), Checks::Unknown("no pull request".into()), "Done.", &[]), None);
         // Review and required checks passed on the same commit.
         let merge = decided(card, Some(&ready), PASSED, "Done.", &[]).unwrap();
-        assert_eq!((merge.kind, merge.turns, merge.primary.as_deref(), merge.pr), (Kind::Merge, 0, Some("Ship it"), Some(42)));
+        assert_eq!((merge.kind, merge.turns, merge.primary.as_deref(), merge.pr), (Kind::Merge, 0, Some("Merge"), Some(42)));
         assert_eq!(decided(card, Some(&workflow(Phase::Cancelled, true)), PASSED, "Done.", &[]).unwrap().kind, Kind::Merge, "a cancelled merge can be asked again");
         // A required check failed.
         let fix = decided(card, Some(&ready), Checks::Failed { pr: 42, detail: "Windows failed\nlog".into() }, "Done.", &[]).unwrap();
@@ -516,7 +535,7 @@ mod tests {
     fn the_merge_card_needs_only_passing_checks() {
         let card = Mode::DecisionCard;
         let unreviewed = decided(card, Some(&workflow(Phase::Ready, false)), PASSED, "Done.", &[]).unwrap();
-        assert_eq!((unreviewed.kind, unreviewed.context.as_str(), unreviewed.primary.as_deref()), (Kind::Merge, "PR #42 · checks passed", Some("Ship it")));
+        assert_eq!((unreviewed.kind, unreviewed.context.as_str(), unreviewed.primary.as_deref()), (Kind::Merge, "PR #42 · checks passed", Some("Merge")));
         let reviewed = decided(card, Some(&workflow(Phase::Ready, true)), PASSED, "Done.", &[]).unwrap();
         assert_eq!(reviewed.context, "PR #42 · checks passed · review passed for aaaaaaaa");
     }
@@ -525,13 +544,13 @@ mod tests {
     fn where_main_requires_no_checks_the_card_says_so_instead_of_checks_passed() {
         let unguarded = Readiness { unguarded: true, ..reading(42, Checks::Passed { pr: 42 }, None, false) };
         let card = shown(&workflow(Phase::Ready, false), &unguarded, "Done.", &[]).unwrap();
-        assert_eq!((card.kind, card.context.as_str(), card.primary.as_deref()), (Kind::Merge, "PR #42 · no required checks", Some("Ship it")));
+        assert_eq!((card.kind, card.context.as_str(), card.primary.as_deref()), (Kind::Merge, "PR #42 · no required checks", Some("Merge")));
         let reviewed = shown(&workflow(Phase::Ready, true), &unguarded, "Done.", &[]).unwrap();
         assert_eq!(reviewed.context, "PR #42 · no required checks · review passed for aaaaaaaa");
     }
 
     fn reading(pr: u64, checks: Checks, blocker: Option<&str>, waiting: bool) -> Readiness {
-        Readiness { pr: Some(pr), checks, lines: vec![Line { label: "Conflicts".into(), text: "none".into(), state: crate::thread_git::Light::Ok }], blocker: blocker.map(str::to_owned), waiting, unguarded: false }
+        Readiness { pr: Some(pr), checks, lines: vec![Line { label: "Conflicts".into(), text: "none".into(), state: crate::thread_git::Light::Ok }], blocker: blocker.map(str::to_owned), waiting, unguarded: false, no_pr: false }
     }
     fn shown(w: &Workflow, ready: &Readiness, text: &str, dismissed: &[String]) -> Option<Decision> {
         let head = "a".repeat(40);
@@ -546,14 +565,14 @@ mod tests {
         let w = workflow(Phase::Ready, false);
         for why in ["This pull request is still a draft", "It conflicts with main", "It needs an approving review"] {
             let card = shown(&w, &reading(42, Checks::Running, Some(why), false), "Done.", &[]).unwrap();
-            assert_eq!((card.kind, card.blocked.as_deref(), card.primary.as_deref(), card.turns), (Kind::Merge, Some(why), Some("Ship it"), 0), "{why}");
+            assert_eq!((card.kind, card.blocked.as_deref(), card.primary.as_deref(), card.turns), (Kind::Merge, Some(why), Some("Merge"), 0), "{why}");
             assert_eq!(card.context, format!("PR #42 · {why}"));
             assert_eq!(card.question, "This can't merge yet.");
             assert_eq!(card.status.len(), 1, "the rows come with it");
         }
         // The same card once nothing is in the way.
         let ready = shown(&w, &reading(42, Checks::Passed { pr: 42 }, None, false), "Done.", &[]).unwrap();
-        assert_eq!((ready.blocked.clone(), ready.primary.as_deref(), ready.question.as_str()), (None, Some("Ship it"), "Merge into main?"));
+        assert_eq!((ready.blocked.clone(), ready.primary.as_deref(), ready.question.as_str()), (None, Some("Merge"), "Merge into main?"));
         let json = serde_json::to_value(&ready).unwrap();
         assert_eq!(json["status"][0], serde_json::json!({ "label": "Conflicts", "text": "none", "state": "ok" }));
         assert!(json.get("blocked").is_none());
@@ -562,7 +581,7 @@ mod tests {
     #[test]
     fn checks_still_running_can_be_shipped_ahead_of_time() {
         let card = shown(&workflow(Phase::Ready, false), &reading(42, Checks::Running, Some("3 checks are still running"), true), "Done.", &[]).unwrap();
-        assert_eq!((card.kind, card.blocked.clone(), card.primary.as_deref()), (Kind::Merge, None, Some("Ship when checks pass")));
+        assert_eq!((card.kind, card.blocked.clone(), card.primary.as_deref()), (Kind::Merge, None, Some("Merge when checks pass")));
         assert_eq!(card.question, "Merge into main once the checks pass?");
         assert_eq!(card.context, "PR #42 · 3 checks are still running");
     }
@@ -570,7 +589,7 @@ mod tests {
     #[test]
     fn a_merge_github_refused_can_be_asked_again() {
         let blocked = workflow(Phase::Blocked, false);
-        assert_eq!(shown(&blocked, &reading(42, Checks::Passed { pr: 42 }, None, false), "Done.", &[]).unwrap().primary.as_deref(), Some("Ship it"));
+        assert_eq!(shown(&blocked, &reading(42, Checks::Passed { pr: 42 }, None, false), "Done.", &[]).unwrap().primary.as_deref(), Some("Merge"));
         assert_eq!(shown(&blocked, &reading(42, Checks::Running, Some("GitHub is blocking this merge"), false), "Done.", &[]).unwrap().blocked.as_deref(), Some("GitHub is blocking this merge"));
     }
 
@@ -601,12 +620,35 @@ mod tests {
     }
 
     #[test]
-    fn a_button_may_not_say_ship_and_a_ship_line_is_a_receipt() {
+    fn a_button_may_not_say_ship_or_pull_request_and_a_ship_line_is_a_receipt() {
         let sha = "c".repeat(40);
         assert_eq!(ask("All set.\nDeck asks: Ready to go? | Ship it"), None);
         assert_eq!(ask("All set.\nDeck asks: Ready to go now? | Shipping"), None);
+        assert_eq!(ask("All set.\nDeck asks: Ready to open? | Pull Request"), None);
+        assert_eq!(ask("All set.\nDeck asks: Ready to open? | Open a PR"), None);
+        assert_eq!(ask("All set.\nDeck asks: Print the summary? | Print it").unwrap().label, "Print it");
         let above = ask(&format!("Done.\nDeck asks: Show the setting on the phone too? | Show it on the phone\nDeck ship {sha}")).unwrap();
         assert_eq!(above.label, "Show it on the phone");
+    }
+
+    #[test]
+    fn pull_request_card_requires_confirmed_no_pr_and_respects_stale_and_dismissal() {
+        let w = workflow(Phase::Ready, false);
+        let no_pr = Readiness::no_pr();
+        let card = shown(&w, &no_pr, "Done.", &[]).unwrap();
+        assert_eq!((card.kind, card.primary.as_deref(), card.pr, card.turns, card.dismissible), (Kind::PullRequest, Some("Pull Request"), None, 0, true));
+        // Lookup failure never shows Pull Request.
+        let failed = Readiness::unknown("gh auth failed");
+        assert_eq!(shown(&w, &failed, "Done.", &[]), None);
+        // Dismissed card stays hidden.
+        assert_eq!(shown(&w, &no_pr, "Done.", &[card.key.clone()]), None);
+        // Stale commit (different HEAD) hides the card.
+        let other = "b".repeat(40);
+        let stale = decide(
+            &Facts { mode: Mode::DecisionCard, watched: false, room: "r", busy: false, reply: Some(Reply { seq: 7, by: Some("jigga"), text: "Done." }), workflow: Some(&w), head: Some(&other), ready: &no_pr },
+            |_| false,
+        );
+        assert_eq!(stale, None);
     }
 
     #[test]

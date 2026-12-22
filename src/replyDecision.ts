@@ -10,7 +10,7 @@ export function suggestionsMode(raw: unknown): SuggestionsMode {
 
 export interface ReplyDecision {
   key: string;
-  kind: "question" | "merge" | "fix_checks" | "fix_failed" | "merging";
+  kind: "question" | "pull_request" | "merge" | "fix_checks" | "fix_failed" | "merging";
   context: string;
   question: string;
   primary?: string;
@@ -87,7 +87,7 @@ export async function actOnDecision(backend: Backend, id: string, shown: ReplyOf
     return "Sent to the agent.";
   }
   if (card.kind === "question") throw new Error("There is no executable action.");
-  const kind = ({ merge: "merge_ready", fix_checks: "fix_checks", fix_failed: "ask_fix", merging: "cancel_merge" } as const)[card.kind];
+  const kind = ({ pull_request: "open_pull_request", merge: "merge_ready", fix_checks: "fix_checks", fix_failed: "ask_fix", merging: "cancel_merge" } as const)[card.kind];
   if (!kind || (kind === "cancel_merge" && !card.cancellable))
     throw new Error("This action is no longer available.");
   // The card names the merge request it showed, which may be in an agent's task
@@ -98,7 +98,7 @@ export async function actOnDecision(backend: Backend, id: string, shown: ReplyOf
 }
 
 export async function actOnWorkflow(backend: Backend, id: string,
-  kind: "merge_ready" | "fix_checks" | "ask_fix" | "cancel_merge",
+  kind: "open_pull_request" | "merge_ready" | "fix_checks" | "ask_fix" | "cancel_merge",
   shown: Pick<ThreadWorkflow, "root" | "branch" | "repo" | "generation" | "head">, reviewedPr?: number) {
   const { root, branch, repo, generation, head } = shown;
   const checkout = { root, branch, repo, generation, head };

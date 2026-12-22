@@ -40,11 +40,18 @@ pub struct Readiness {
     /// GitHub requires no checks on main, so only the person's tap on what
     /// they saw can merge it.
     pub unguarded: bool,
+    /// GitHub answered and confirmed this branch has no open pull request.
+    /// False when the lookup failed (e.g. no login in the sandbox).
+    pub no_pr: bool,
 }
 impl Readiness {
     pub fn unknown(why: impl Into<String>) -> Self {
         let why = why.into();
-        Self { pr: None, checks: Checks::Unknown(why.clone()), lines: Vec::new(), blocker: (!why.is_empty()).then_some(why), waiting: false, unguarded: false }
+        Self { pr: None, checks: Checks::Unknown(why.clone()), lines: Vec::new(), blocker: (!why.is_empty()).then_some(why), waiting: false, unguarded: false, no_pr: false }
+    }
+    /// GitHub answered and there is no open pull request for this branch.
+    pub fn no_pr() -> Self {
+        Self { no_pr: true, ..Self::unknown("This branch has no open pull request.") }
     }
     /// A merge asked for now would go through at once.
     pub fn ready(&self) -> bool {
@@ -62,7 +69,7 @@ impl Readiness {
                 (Some(*pr), vec![line("Checks", first.clone(), Light::Bad)], Some(first), false)
             }
         };
-        Self { pr, checks, lines, blocker, waiting, unguarded: false }
+        Self { pr, checks, lines, blocker, waiting, unguarded: false, no_pr: false }
     }
 }
 
@@ -105,7 +112,8 @@ pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Resul
                 .await?;
             match list.trim().parse::<u64>() {
                 Ok(number) => number,
-                Err(_) => return Ok(Readiness::unknown("This branch has no open pull request.")),
+                Err(_) if list.trim().is_empty() => return Ok(Readiness::no_pr()),
+                Err(_) => return Ok(Readiness::unknown("Could not read pull request number from GitHub.")),
             }
         }
     };
@@ -202,7 +210,7 @@ pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Resul
         (Checks::Running, Some("GitHub is blocking this merge".to_owned()), false)
     };
     let waiting = waiting && !unguarded;
-    Ok(Readiness { pr: Some(number), checks, lines, blocker, waiting, unguarded })
+    Ok(Readiness { pr: Some(number), checks, lines, blocker, waiting, unguarded, no_pr: false })
 }
 
 #[cfg(test)]

@@ -201,6 +201,10 @@ mod pr_watch_runtime;
 mod agent_instances;
 #[path = "telemetry_layer.rs"]
 mod telemetry_layer;
+#[path = "git_settings.rs"]
+mod git_settings;
+#[path = "open_pr.rs"]
+mod open_pr;
 
 pub(crate) enum ClientTurn {
     Normal,
@@ -273,6 +277,7 @@ pub struct Host {
     /// Copies started for a message that isn't admitted yet; the sweep leaves them.
     pub(crate) agent_instances: agent_instances::AgentInstances,
     pub(crate) telemetry_layer: telemetry_layer::TelemetryLayer,
+    pub(crate) git_settings: git_settings::GitSettings,
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
     pub(crate) finance: Arc<crate::finance::Finance>,
@@ -461,6 +466,7 @@ impl Host {
         let store = Store::new(paths.data.join("saved-chats-v1"));
         let agent_instances = agent_instances::AgentInstances::new(store.settings().ok().flatten().as_ref());
         let telemetry_layer = telemetry_layer::TelemetryLayer::new(store.settings().ok().flatten().as_ref());
+        let git_settings = git_settings::GitSettings::new(store.settings().ok().flatten().as_ref());
         store.interrupt_client_messages()?;
         store.settle_promotes()?;
         let snapshots = Arc::new(checkpoints::Snapshots::new(paths.data.join("snapshots")));
@@ -576,7 +582,7 @@ impl Host {
             steps: Default::default(),
             phone,
             fold_queue,
-            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer,
+            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer, git_settings,
             finance,
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
@@ -4037,7 +4043,8 @@ impl Host {
         let delegated = batch.is_delegated();
         let error = Mutex::new(None);
         let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off)
-            .with_telemetry_layer(self.telemetry_layer.mode());
+            .with_telemetry_layer(self.telemetry_layer.mode())
+            .with_agents_open_pull_requests(self.git_settings.agents_open_pull_requests());
         // Unattended Read turns may emit ordinary text only. The saved profile
         // can be Full and must never lend its Git authority to a print reply.
         let allow_receipts = batch.access_override().is_none()
@@ -7251,7 +7258,7 @@ impl Host {
     pub fn settings_save(&self, mut settings: serde_json::Value) -> Result<(), String> {
         let _write = self.settings_write.lock().unwrap();
         // Machine preferences an older client does not know are kept, not dropped.
-        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING] {
+        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING, apex_core::git_settings::SETTING] {
             if settings.is_object() && settings.get(key).is_none() {
                 if let Some(kept) = self.settings_load()?.and_then(|s| s.get(key).cloned()) {
                     settings[key] = kept;
@@ -7311,6 +7318,7 @@ impl Host {
             )));
         self.agent_instances.follow_settings(&settings);
         self.telemetry_layer.follow_settings(&settings);
+        self.git_settings.follow_settings(&settings);
         apex_adapters::set_code_mode_enabled(&self.paths.data, settings["apexCodeMode"].as_str() != Some("off"));
         apply_user_identity(&settings);
         // Card guidance stays on across settings saves.
@@ -8354,7 +8362,8 @@ impl Host {
     ) -> Result<crate::git_changes::Outcome, String> {
         use crate::thread_git::ThreadGitAction as Action;
         let _decision = match &action {
-            Action::MergeReady { .. }
+            Action::OpenPullRequest { .. }
+            | Action::MergeReady { .. }
             | Action::RequestMerge { .. }
             | Action::FixChecks { .. }
             | Action::AskFix { .. } => Some(self.triage.lock_room(&id).await),
@@ -8426,7 +8435,8 @@ impl Host {
                     .admit(&id, &crate::thread_git::WorkflowKey::of(shown))?
             }
             // Card actions name the merge request they showed, which may be in a task folder.
-            Action::MergeReady { expected }
+            Action::OpenPullRequest { expected }
+            | Action::MergeReady { expected }
             | Action::FixChecks { expected }
             | Action::AskFix { expected } => {
                 let selected_pr = match expected {
@@ -8480,6 +8490,21 @@ impl Host {
                     );
                 }
                 match &action {
+                    Action::OpenPullRequest { .. } => {
+                        let out = open_pr::open_pull_request(
+                            data,
+                            &root,
+                            &w.repo,
+                            &w.branch,
+                            "main",
+                            &w.head,
+                        )
+                        .await?;
+                        // Refresh readiness in place so the card updates cleanly.
+                        let ready = crate::thread_git::readiness(data, &w).await;
+                        self.reply_suggestions.observe(&id, &w.head, ready);
+                        out
+                    }
                     Action::MergeReady { .. } => {
                         // A second tap on a merge already in flight shares it; anything else is rechecked now.
                         let mut wait = false;
@@ -8498,7 +8523,7 @@ impl Host {
                             // Words name a pull request whose state the person hasn't seen. With
                             // nothing on GitHub guarding main, only a tap on what they saw merges it.
                             if ready.unguarded && relay.is_some_and(|(_, _, by_words)| by_words) {
-                                return Err("GitHub requires no checks on main, so Deck won't merge on words said here. Tap Ship it on the card or merge it from Code Review.".into());
+                                return Err("GitHub requires no checks on main, so Deck won't merge on words said here. Tap Merge on the card or merge it from Code Review.".into());
                             }
                             // Whatever GitHub would refuse is said now, before anything is asked of it.
                             match &ready.blocker {
@@ -16262,7 +16287,7 @@ done
         repo: crate::task_branches::fixture::Repo,
         shas: HashMap<String, String>,
     }
-    const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Ship it once the checks pass.";
+    const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Merge once the checks pass.";
     fn ship_thread(
         name: &str,
         owners: &[&str],
@@ -17601,7 +17626,7 @@ done
         );
         t.host.relay_ship_later("alfred", "pe-1", "ship PR 9006");
         t.until(|| told(&t).len() == 1);
-        assert_eq!(told(&t), vec!["Couldn't ship PR #9006: GitHub requires no checks on main, so Deck won't merge on words said here. Tap Ship it on the card or merge it from Code Review.".to_string()]);
+        assert_eq!(told(&t), vec!["Couldn't ship PR #9006: GitHub requires no checks on main, so Deck won't merge on words said here. Tap Merge on the card or merge it from Code Review.".to_string()]);
         let w = t.workflow().unwrap();
         assert_eq!(
             (w.phase, w.generation, w.relayed_by),
@@ -17631,7 +17656,7 @@ done
     fn words_to_an_assistant_ship_only_under_its_saved_full_access() {
         use crate::thread_git::{Checks, Phase};
         for (name, access, tools, why) in [
-            ("relay-ask", "ask", "full", "Couldn't ship PR #9003: Alfred doesn't have saved Full access, so Deck won't merge on words said here. Tap Ship it on the card instead."),
+            ("relay-ask", "ask", "full", "Couldn't ship PR #9003: Alfred doesn't have saved Full access, so Deck won't merge on words said here. Tap Merge on the card instead."),
             ("relay-tools", "full", "ask", "Couldn't ship PR #9003: none of Alfred's projects has saved Full access. Nothing was merged."),
         ] {
             let t = ship_thread(name, &["a"], &[("a", apex_core::Access::Full, &["Built.\nDeck built {sha:a}"])]);

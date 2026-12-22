@@ -9,6 +9,7 @@ use crate::folder_trust;
 mod command;
 pub(crate) mod homes;
 pub use command::{ProjectCommand, ProjectAsyncCommand, ProjectChild, prepare};
+pub(crate) use command::host_output;
 
 /// The design's Full-gate message, centralized here so UI can reuse it.
 pub fn full_refusal() -> &'static str {
@@ -32,7 +33,7 @@ pub fn mark_tainted_if_lower(data: &Path, folder: &Path, access: apex_core::Acce
     }
 }
 
-fn inherited_git_envs() -> Vec<String> {
+pub(crate) fn inherited_git_envs() -> Vec<String> {
     std::env::vars().filter_map(|(k,_)| if k.starts_with("GIT_") { Some(k) } else { None }).collect()
 }
 

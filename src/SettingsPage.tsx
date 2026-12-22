@@ -3,6 +3,7 @@ import { artifactAutoOpen, setArtifactAutoOpen } from "./artifacts";
 import { AppearanceStudio } from "./AppearanceStudio";
 import { ReplySuggestionsSetting } from "./ReplySuggestionsSetting";
 import { TelemetryLayerSetting } from "./TelemetryLayerSetting";
+import { AgentsOpenPullRequestsSetting } from "./AgentsOpenPullRequestsSetting";
 import { CodeModeControl } from "./CodeModeControl";
 import { AgentCopiesControl, COPIES_HINT } from "./AgentCopiesControl";
 import type { AppearanceStudioState } from "./useAppearanceDraft";
@@ -35,7 +36,7 @@ import { updateActions, updateNote, type UpdateStatus } from "./updates.ts";
 import type { Access, AgentInfo, ParticipantConfig, TurnPolicy } from "./types";
 
 // Back-compat + new ids
-export type SettingsSection = 'general' | 'appearance' | 'hosts' | 'phones' | 'providers' | 'gateway' | 'calls' | 'threads' | 'terminal' | 'mods' | 'shortcuts' | 'computer' | 'models' | 'computers' | 'extensions' | 'data' | 'about';
+export type SettingsSection = 'general' | 'appearance' | 'hosts' | 'phones' | 'providers' | 'gateway' | 'calls' | 'threads' | 'git' | 'terminal' | 'mods' | 'shortcuts' | 'computer' | 'models' | 'computers' | 'extensions' | 'data' | 'about';
 
 const LEGACY_TO_NEW: Record<string, SettingsSectionId> = {
   hosts: 'computers',
@@ -61,6 +62,7 @@ const LEADS: Partial<Record<SettingsSectionId, string>> = {
   general: "The everyday details that make Deck yours. Artifact handling and code-block Run buttons live here; other groups live nearby.",
     calls: "Choose how you talk with your agents. Local and GPT-Live keep their preferences separately.",
   threads: "A starting point for the next conversation. Existing threads keep their own settings.",
+  git: "Git and pull request defaults for this machine.",
   terminal: "Make the terminal comfortable to work in. Open terminals update straight away.",
   models: "Your models, connected and ready when you need them. Choose what appears when adding agents.",
   computers: "The machines where your work happens. Friendly name, connection status, and actionable recovery.",
@@ -78,6 +80,7 @@ const ICONS: Record<SettingsSectionId, string> = {
   appearance: '◐',
   calls: '◌',
   threads: '▤',
+  git: '⎇',
   terminal: '›_',
   models: '▦',
   computers: '▱',
@@ -425,6 +428,11 @@ export function SettingsPage({ section, onSection, settings, onChange, appearanc
             {resolvedSection==='models' && <ProvidersSection settings={settings} onChange={onChange} agents={agents} profiles={profiles} backend={backend} highlightId={highlightId} />}
             {resolvedSection==='calls' && <CallsSection settings={settings} onChange={onChange} backend={backend} highlightId={highlightId} />}
             {resolvedSection==='threads' && <ThreadsSection settings={settings} onChange={onChange} highlightId={highlightId} />}
+            {resolvedSection==='git' && <div className="settings-card">
+              <div className="settings-row" id="agents-open-pull-requests" tabIndex={-1}>
+                <AgentsOpenPullRequestsSetting backend={backend} />
+              </div>
+            </div>}
             {resolvedSection==='terminal' && <>
               <TerminalSection settings={settings} onChange={onChange} highlightId={highlightId} />
               {backend.host?.id === 'local' && !backend.demo && <PrintGrantSettings backend={backend} highlight={highlightId === 'print-grants'} />}
