@@ -1,4 +1,13 @@
-import type { CompanionMode } from "./LiveActivityCompanion.tsx";
+/**
+ * What the words beside the particle do. The particle itself stays the same one
+ * for the whole turn.
+ * - `full`: thinking, working, running tools in the live window, or between steps.
+ *   Rotating phrases.
+ * - `gentle`: writing, planning, curating, or a named tool outside the live window.
+ *   The real status.
+ * - `waiting`: waiting on an answer or approval. The real status, holding still.
+ */
+export type CompanionMode = "full" | "gentle" | "waiting";
 
 export interface CompanionStateInput {
   /** A turn is still running for this bot. */
@@ -25,12 +34,12 @@ export interface CompanionStatusLabels {
 }
 
 /**
- * Determine which desktop companion mode applies for a live turn.
+ * Determine which mode the working line shows for a live turn.
  *
  * Precedence:
- * 1. Completed / stopped / failed / historical: null (no companion)
- * 2. Quiet / stalled: null (hide companion, keep warning)
- * 3. Waiting for input/approval: "waiting" (stationary, "Waiting for you")
+ * 1. Completed / stopped / failed / historical: null (three dots)
+ * 2. Quiet / stalled: null (three dots beside the warning)
+ * 3. Waiting for input/approval: "waiting" (holds still, "Waiting for you")
  * 4. Curating / Writing / Planning / tool outside live window: "gentle"
  * 5. Thinking / working / live activity window / between steps: "full"
  */

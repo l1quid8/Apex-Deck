@@ -414,18 +414,19 @@ fn duration(ms: u64) -> String {
 /// The note Deck posts for `record`. `woken` is false for a passive note no
 /// agent turn follows.
 pub fn note(record: &Record, woken: bool) -> String {
+    use crate::deck_notes::{DONE, FAILED, STOPPED, WARN};
     let Some(finished) = &record.finished else { return String::new() };
     let took = duration(finished.duration_ms);
-    let what = match &finished.outcome {
-        Outcome::Exited { code: 0 } => format!("finished: exit 0 after {took}."),
-        Outcome::Exited { code } => format!("failed: exit {code} after {took}."),
-        Outcome::Killed => format!("was killed by a signal after {took}."),
-        Outcome::TimedOut => format!("hit the {}-hour limit, so Deck stopped it.", TIMEOUT.as_secs() / 3600),
-        Outcome::Stopped => format!("was stopped after {took}."),
-        Outcome::Failed { error } => format!("could not be watched: {error}"),
-        Outcome::Lost => "was cut off when Deck restarted, so the command result was lost.".to_owned(),
+    let (mark, what) = match &finished.outcome {
+        Outcome::Exited { code: 0 } => (DONE, format!("finished: exit 0 after {took}.")),
+        Outcome::Exited { code } => (FAILED, format!("failed: exit {code} after {took}.")),
+        Outcome::Killed => (FAILED, format!("was killed by a signal after {took}.")),
+        Outcome::TimedOut => (STOPPED, format!("hit the {}-hour limit, so I stopped it.", TIMEOUT.as_secs() / 3600)),
+        Outcome::Stopped => (STOPPED, format!("was stopped after {took}.")),
+        Outcome::Failed { error } => (FAILED, format!("could not be watched: {error}")),
+        Outcome::Lost => (WARN, "was cut off when Deck restarted, so the command result was lost.".to_owned()),
     };
-    let mut text = format!("Your background command {what}\n`{}` in {}\nLog: {}", record.command, record.cwd.display(), record.log.display());
+    let mut text = format!("{mark} **Your background command {what}**\n\n`{}` in {}\nLog: {}", record.command, record.cwd.display(), record.log.display());
     if !finished.tail.trim().is_empty() {
         text.push_str(&format!("\nLast lines:\n```\n{}\n```", finished.tail.replace("```", "``\u{200b}`")));
     }

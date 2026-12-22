@@ -17,3 +17,6 @@
 .reply-decision.ship-offer { margin-top: 10px; }
 .reply-decision .result, .reply-decision .source { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
 .reply-decision .result.error { color: var(--danger, #d0453a); }
+/* A question with several answers: the question form, standing alone under the reply. */
+.qform.reply-question { margin: 8px 0 0; border-bottom: 1px solid var(--line); border-radius: 12px; overflow-wrap: anywhere; }
+.reply-question button:disabled, .reply-question input:disabled { opacity: .5; cursor: not-allowed; }

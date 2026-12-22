@@ -167,6 +167,21 @@ fn check_standing_delegation(host: &crate::host::Host, assistant: &PersonalAssis
     Ok(())
 }
 
+/// What must hold for a delegated task to start an attempt. Call it under the
+/// personal lock.
+fn check_delegated_attempt(host: &crate::host::Host, assistants: &[PersonalAssistant], lineage: &AssistantLineage, task: &crate::assistant_tasks::AssistantTask, profiles: &[apex_core::ParticipantConfig]) -> Result<(),String> {
+    let assistant = assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
+    if assistant.archived_at.is_some(){return Err("The owning assistant is archived.".into());}
+    if assistant.paused { return Err("The owning assistant is paused.".into()); }
+    check_handoff_source(assistant,task)?;
+    if assistant.workspace_config_version.is_some() && assistant.profile.as_ref().is_some_and(|p| p.access == apex_core::Access::Read) && task.mode != TaskMode::ReadOnly { return Err("This assistant now has read-only Project tools access.".into()); }
+    if !assistant.projects.iter().any(|b|b.project == lineage.project && b.tools != ProjectTools::Off) { return Err("Project tools are disabled for this assistant.".into()); }
+    for profile in profiles {
+        if let Some(reason) = crate::personal_worker::endpoint_refusal(assistant, profile) { return Err(reason); }
+    }
+    check_standing_delegation(host,assistant,task,profiles)
+}
+
 fn check_handoff_source(assistant:&PersonalAssistant, task:&crate::assistant_tasks::AssistantTask) -> Result<(),String> {
     let Some(lineage)=&task.lineage else {return Ok(())};
     let stopped=format!("reply-stop:{}",lineage.source_event_id);
@@ -490,22 +505,20 @@ impl crate::host::Host {
         Ok(())
     }
 
+    /// Whether `begin_delegated_attempt` would refuse, without claiming anything.
+    pub(crate) fn validate_delegated_attempt(&self, task: &crate::assistant_tasks::AssistantTask) -> Result<(), String> {
+        let Some(lineage) = &task.lineage else { return Ok(()) };
+        let profiles = self.delegated_worker_profiles(task)?;
+        self.change_personal(|assistants| check_delegated_attempt(self, assistants, lineage, task, &profiles))
+    }
+
     /// Shares the personal pause lock with the durable attempt claim. A saved
     /// pause cannot slip between the last owner check and a new worker start.
     pub(crate) fn begin_delegated_attempt(&self, task: &crate::assistant_tasks::AssistantTask, owner: &TaskOwner) -> Result<(crate::assistant_tasks::AssistantTask, String), String> {
         if let Some(lineage) = &task.lineage {
             let profiles = self.delegated_worker_profiles(task)?;
             self.change_personal(|assistants| {
-                let assistant = assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
-                if assistant.archived_at.is_some(){return Err("The owning assistant is archived.".into());}
-                if assistant.paused { return Err("The owning assistant is paused.".into()); }
-                check_handoff_source(assistant,task)?;
-                if assistant.workspace_config_version.is_some() && assistant.profile.as_ref().is_some_and(|p| p.access == apex_core::Access::Read) && task.mode != TaskMode::ReadOnly { return Err("This assistant now has read-only Project tools access.".into()); }
-                if !assistant.projects.iter().any(|b|b.project == lineage.project && b.tools != ProjectTools::Off) { return Err("Project tools are disabled for this assistant.".into()); }
-                for profile in &profiles {
-                    if let Some(reason) = crate::personal_worker::endpoint_refusal(assistant, profile) { return Err(reason); }
-                }
-                check_standing_delegation(self,assistant,task,&profiles)?;
+                check_delegated_attempt(self, assistants, lineage, task, &profiles)?;
                 self.assistant_tasks.begin_attempt(&task.id,task.revision,owner).map_err(|e|e.to_string())
             })
         } else { self.assistant_tasks.begin_attempt(&task.id,task.revision,owner).map_err(|e|e.to_string()) }

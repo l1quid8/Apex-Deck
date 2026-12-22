@@ -378,7 +378,9 @@ async fn run_owned_with_path(project_data: &std::path::Path,
     registry: &OwnedProcessRegistry,
     login_path: Option<&str>,
 ) -> Result<Output, String> {
-    let mut command = crate::project_process::tokio_command_in(project_data, program, cwd)?;
+    // On Windows npm is `npm.cmd`, which a bare name does not start.
+    let found = apex_adapters::executable_program(program, login_path);
+    let mut command = crate::project_process::tokio_command_in(project_data, found.to_str().ok_or("The setup program's path is not valid text.")?, cwd)?;
     // GUI/LaunchAgent hosts may have a minimal PATH. Match the normal worker
     // launch context without mutating the daemon's global environment.
     if let Some(path) = login_path {

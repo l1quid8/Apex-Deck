@@ -234,3 +234,7 @@
 .runner-work {margin:10px 0;padding:8px;border:1px solid var(--line,#8884);border-radius:8px;min-width:0;}
 .runner-work>summary {cursor:pointer;font-size:12px;color:var(--muted,var(--color-text-secondary));padding:4px;min-height:24px;}
 .ph-chat .runner-work>summary {min-height:44px;display:flex;align-items:center;}
+/* The thread header's quiet pill: opens the goal or loop controls in the side panel. */
+.runner-pill {white-space:nowrap;}
+.runner-pill.attention,.runner-pill.waiting {color:#f59e0b;}
+.right-runner-slot > .runner-controls {padding:12px;}

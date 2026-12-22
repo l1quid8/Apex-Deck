@@ -822,3 +822,22 @@ test('an untitled saved chat is shown as "Saved chat" but sent to the host with 
   assert.match(source, /chatThreads\.map\(\(pane\) => \(\{ id: pane\.id, label: pane\.label \}\)\)/);
   assert.doesNotMatch(source, /label: pane\.title \}\)\)\)\);/);
 });
+
+for (const status of ['failed', 'interrupted']) test(`an archived ${status} task offers no Retry, Resume or Cancel, and an unarchived one keeps them`, async () => {
+  const open = async (overrides) => {
+    const shown = task({ status, mode: 'isolated', legacy: true, ...overrides });
+    const h = harness({ demo: false, call: async () => snapshot([shown]) }); let tree = h.render(); await tick(); tree = h.render(); openDetail(tree); tree = h.render(); h.unmount(); return tree;
+  };
+  let tree = await open({});
+  assert.ok(button(tree, 'Retry task')); assert.ok(button(tree, 'Cancel task')); assert.match(textOf(tree), /before you retry it/);
+  assert.ok(button(await open({ desiredState: 'paused' }), 'Resume task'));
+  tree = await open({ desiredState: 'paused', resultData: { archivedAtMs: 5 } });
+  for (const label of ['Retry task', 'Resume task', 'Cancel task']) assert.equal(button(tree, label), null, label);
+  assert.doesNotMatch(textOf(tree), /before you retry it|Resume enables Retry/);
+  assert.match(textOf(tree), /Isolated worktree archived/);
+});
+
+test('an archived interrupted task is listed as finished', () => {
+  assert.equal(taskViewModule.projectTaskGroup({ status: 'interrupted' }), 'needsYou');
+  assert.equal(taskViewModule.projectTaskGroup({ status: 'interrupted', resultData: { archivedAtMs: 5 } }), 'finished');
+});

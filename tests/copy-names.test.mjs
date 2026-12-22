@@ -58,6 +58,8 @@ test("typing a copy handle still asks for a new copy", () => {
 test("the copy setting falls back when missing or out of range", () => {
   assert.deepEqual(copyPolicy(null), { enabled: true, maxPerAgent: 4 });
   assert.deepEqual(copyPolicy({ agentCopies: { enabled: false, maxPerAgent: 2 } }), { enabled: false, maxPerAgent: 2 });
-  assert.deepEqual(copyPolicy({ agentCopies: { enabled: "no", maxPerAgent: 9 } }), { enabled: true, maxPerAgent: 4 });
+  assert.deepEqual(copyPolicy({ agentCopies: { enabled: "no", maxPerAgent: 9 } }), { enabled: true, maxPerAgent: 9 });
+  assert.deepEqual(copyPolicy({ agentCopies: { maxPerAgent: 20 } }), { enabled: true, maxPerAgent: 20 });
+  assert.deepEqual(copyPolicy({ agentCopies: { maxPerAgent: 21 } }), { enabled: true, maxPerAgent: 4 });
   assert.deepEqual(copyPolicy({ agentCopies: { maxPerAgent: 0 } }), { enabled: true, maxPerAgent: 4 });
 });

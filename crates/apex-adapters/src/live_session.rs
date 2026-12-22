@@ -98,6 +98,7 @@ fn retire(entry: Option<Entry>) {
 pub(crate) struct Key {
     pub config: apex_core::ParticipantConfig,
     pub cwd: Option<std::path::PathBuf>,
+    pub path: Option<String>,
     pub system: String,
     pub plan: Option<apex_core::Access>,
     pub args: Vec<String>,
@@ -266,6 +267,11 @@ impl Drop for LiveTurn {
 mod tests {
     use super::*;
 
+    /// The pool is one per process and holds only `CAP` workers, so a test that
+    /// takes a place in it must not run beside one that needs them all.
+    #[cfg(unix)]
+    static POOL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn message(role: Role, content: &str) -> ViewTurn {
         ViewTurn {
             role,
@@ -310,14 +316,54 @@ mod tests {
             Some("[User]: next\n\n")
         );
     }
+    /// A worker keeps the PATH it was started with, so one started before the
+    /// terminal's PATH was known would go on missing tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_is_not_reused_once_the_path_it_runs_with_changes() {
+        let _pool = POOL_TESTS.lock().await;
+        use apex_core::{testing::ScriptedParticipant, Participant, ParticipantId};
+        use std::process::Stdio;
+        let key = |path: Option<&str>| Key {
+            config: ScriptedParticipant::new("path-test", &[]).config().clone(),
+            cwd: None,
+            path: path.map(str::to_owned),
+            system: String::new(),
+            plan: None,
+            args: vec![],
+            hooked: false,
+            tools_disabled: false,
+            mcp_disabled: false,
+            code_mode: false,
+        };
+        let slot = Arc::new(Slot::new(None, ParticipantId::new("path-test")));
+        let registry = crate::owned_process::Registry::default();
+        let mut view = vec![message(Role::User, "first")];
+        let mut turn = slot.begin(key(None), &view).unwrap();
+        let mut command = tokio::process::Command::new("cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        turn.process = Some(Process::Claude(ClaudeProcess::new(registry.spawn(&mut command).unwrap())));
+        for (path, reused) in [(None, true), (Some("/late/bin"), false)] {
+            turn.finish("saved");
+            view.push(message(Role::Assistant, "saved"));
+            view.push(message(Role::User, "next"));
+            turn = slot.begin(key(path), &view).unwrap();
+            assert_eq!(turn.process.is_some(), reused, "{path:?}");
+        }
+        drop(turn);
+        slot.clear();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn busy_workers_hold_reservations_and_only_the_oldest_idle_worker_is_evicted() {
+        let _pool = POOL_TESTS.lock().await;
         use apex_core::{testing::ScriptedParticipant, Participant, ParticipantId};
         use std::process::Stdio;
         let key = || Key {
             config: ScriptedParticipant::new("pool-test", &[]).config().clone(),
             cwd: None,
+            path: None,
             system: String::new(),
             plan: None,
             args: vec![],

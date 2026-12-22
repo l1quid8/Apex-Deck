@@ -22,6 +22,8 @@ export interface ReplyDecision {
   pr?: number;
   to?: string;
   prompt?: string;
+  /** A question with 2 to 4 answers, in the agent's order. Absent for a yes. */
+  choices?: string[];
   /** Why the main button is off: what GitHub would refuse, found before asking. */
   blocked?: string;
   /** A pull request's checks, conflicts and review, one row each. */
@@ -68,7 +70,10 @@ export function decisionPlace(offer: Pick<ReplyOffer, "replySeq" | "decisionSeq"
   return { fresh, at };
 }
 
-export async function actOnDecision(backend: Backend, id: string, shown: ReplyOffer, dismiss: boolean) {
+/** The answer picked from the agent's list, or the person's own words instead. */
+export type DecisionAnswer = { choice: string } | { typed: string };
+
+export async function actOnDecision(backend: Backend, id: string, shown: ReplyOffer, dismiss: boolean, answer?: DecisionAnswer) {
   const card = shown.decision;
   if (!card) throw new Error("This decision is no longer available.");
   if (dismiss) {
@@ -83,7 +88,17 @@ export async function actOnDecision(backend: Backend, id: string, shown: ReplyOf
       throw new Error("This decision changed. Review the updated reply.");
   }
   if (card.kind === "question" && card.to && card.prompt) {
-    await backend.call("room_post_to", { id, targets: [card.to], text: card.prompt, decisionKey: card.key });
+    if (answer && "typed" in answer) {
+      const text = answer.typed.trim();
+      if (!text) throw new Error("Type an answer first.");
+      // The host takes a decision key only with an answer the agent offered. The person's
+      // own words go as their message to that agent: one reply, the thread's default agent kept.
+      await backend.call("room_post_to", { id, targets: [card.to], text, clientMessageId: crypto.randomUUID(), maxBotHops: 0, keepDefault: true });
+      return "Sent to the agent.";
+    }
+    const text = answer?.choice ?? card.prompt;
+    if (text !== card.prompt && !card.choices?.includes(text)) throw new Error("That answer was not offered.");
+    await backend.call("room_post_to", { id, targets: [card.to], text, decisionKey: card.key });
     return "Sent to the agent.";
   }
   if (card.kind === "question") throw new Error("There is no executable action.");
@@ -117,5 +132,5 @@ export function visibleReply(text: string): string {
   let shown = text;
   if (RECEIPT_LINE.test(shown)) shown = shown.replace(RECEIPT_LINE, "");
   if (!shown.includes("Deck asks: ")) return shown === text ? text : shown.trimEnd();
-  return shown.replace(/(?:^|\n)Deck asks: (?=[^\n|`]*\?)[^\n|`]{8,160} \| [^\n|`]{2,40}\s*$/u, "").trimEnd();
+  return shown.replace(/(?:^|\n)Deck asks: (?=[^\n|`]*\?)[^\n|`]{8,160}(?: \| [^\n|`]{2,40}){1,4}\s*$/u, "").trimEnd();
 }

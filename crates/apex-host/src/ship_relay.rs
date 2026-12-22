@@ -340,7 +340,8 @@ impl Host {
     /// How a merge asked for from an assistant's conversation ended, said there too.
     pub(crate) fn ship_report(&self, w: &Workflow, text: &str) {
         if let Some(assistant) = &w.relayed_by {
-            self.ship_post(assistant, None, text.to_owned());
+            // It can go out as a text message, where bold would show as asterisks.
+            self.ship_post(assistant, None, crate::deck_notes::plain(text).replace("**", ""));
         }
     }
 
@@ -391,7 +392,7 @@ impl Host {
         self.ship_relay.finds.lock().unwrap().retain(|(owner, number, _), _| !(owner == assistant_id && *number == pr));
         let how = if by_words { format!("You told {} to ship", assistant.name) } else { format!("In {}'s conversation you tapped Merge for", assistant.name) };
         let commit = short(&workflow.head);
-        if let Err(why) = self.deck_note(&room, format!("{how} PR #{pr}. Deck is merging commit {commit}; a newer commit would need your go-ahead again.")).await {
+        if let Err(why) = self.deck_note(&room, format!("{} **{how} PR #{pr}, so I'm on it.**\n\nI'm merging commit {commit}. A newer commit would need your go-ahead again.", crate::deck_notes::STARTED)).await {
             eprintln!("[apex-deck] could not post the ship note in {room}: {why}");
         }
         let waiting = self.reply_suggestions.recent_checks(&room, &workflow.head).filter(|ready| ready.waiting).and_then(|ready| ready.blocker);

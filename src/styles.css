@@ -1141,7 +1141,7 @@ html[data-platform="windows"] .titlebar {
   min-width: min(260px, 100% - 48px);
 }
 .bot-row:has(> .bubble.writing) { min-width: min(308px, 100%); }
-/* Reserve room for rotating companion phrases so changing phrase length never shifts the bubble or footer. */
+/* Reserve room for rotating phrases so changing phrase length never shifts the bubble or footer. */
 .bubble.writing:has(.working-line-companion),
 .bot-row > .bubble.writing:has(.working-line-companion) {
   flex: 1 1 auto;
@@ -1500,16 +1500,12 @@ html[data-platform="windows"] .titlebar {
   box-sizing: content-box;
 }
 
-/* Desktop live activity companion: strict grayscale, no glow, pill, gradient, or shadow.
-   The icon is measured in em against the phrase's own text size (14px at the
-   current 13px wording, down from 18px) so it stays proportionate on every
-   desktop platform, at browser zoom, and on narrow phone-width layouts. */
+/* The particle and its words in a working line. The particle is measured in em
+   against the words' own text size (thinkingGlyph.css), so it stays proportionate
+   on every desktop platform, at browser zoom, and on narrow layouts. */
 .lc {
   --lc-ink: #d4d4d4;
-  --lc-dim: #858585;
   --lc-words: #b8b8b8;
-  --lc-art: 1.08em;
-  --lc-slot: 1.54em;
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
@@ -1519,49 +1515,8 @@ html[data-platform="windows"] .titlebar {
 }
 :root[data-deck-light="true"] .lc {
   --lc-ink: #3a3a3a;
-  --lc-dim: #7a7a7a;
   --lc-words: #595959;
 }
-.lc-slot {
-  flex: none;
-  width: var(--lc-slot);
-  height: var(--lc-slot);
-  display: grid;
-  place-items: center;
-  overflow: visible;
-}
-.lc-mover {
-  position: relative;
-  display: block;
-  width: var(--lc-art);
-  height: var(--lc-art);
-  transform-origin: 50% 100%;
-  will-change: transform;
-}
-.lc-rotor {
-  position: absolute;
-  inset: 0;
-  display: block;
-  width: var(--lc-art);
-  height: var(--lc-art);
-  transform-origin: 50% 50%;
-  will-change: transform;
-}
-.lc-layer {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  pointer-events: none;
-}
-.lc-layer > svg,
-.lc-art {
-  display: block;
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-}
-.lc-art .lc-p { fill: var(--lc-ink); }
-.lc-art .lc-s { fill: var(--lc-dim); }
 /* The words: a soft band of the chosen ink sweeps across them on a continuous
    loop, so the line reads as alive while the shape turns. The band is tinted
    from --lc-ink, which ParticleActivity sets to the saved colour; the rest of
@@ -1614,7 +1569,7 @@ html[data-platform="windows"] .titlebar {
   clip-path: inset(50%);
   white-space: nowrap;
 }
-/* Replace the continuous active-row spinner with a quiet static dot while the companion is shown. */
+/* Replace the continuous active-row spinner with a quiet static dot while the particle is shown. */
 .work-steps-window[data-companion="true"] .work-steps-spinner {
   animation: none;
   width: 5px;
@@ -1626,7 +1581,6 @@ html[data-platform="windows"] .titlebar {
   background: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
-  .lc-mover, .lc-rotor { will-change: auto; }
   /* Freeze the sweep to one flat colour, matching the still shape. */
   .lc-phrase {
     animation: none;
@@ -3698,6 +3652,7 @@ div.ws-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1p
 .selection-actions { position: fixed; z-index: 50; transform: translate(-50%, calc(-100% - 6px)); display: flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--panel, #1b2028); border: 1px solid var(--border, #2c3340); box-shadow: 0 4px 14px rgba(0,0,0,.35); }
 .selection-actions button { background: none; border: 0; padding: 4px 8px; border-radius: 6px; font-size: 12px; color: inherit; cursor: pointer; white-space: nowrap; }
 .selection-actions button:hover:not(:disabled) { background: rgba(255,255,255,.08); }
+.selection-actions button:disabled { opacity: .45; cursor: default; }
 .model-select { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* Speed in a bot's quick menu: label left, a compact switch right. */
 .bot-speed { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -4417,7 +4372,7 @@ button.mod-status:hover { color: var(--text); }
 .qform-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
 .qform-chips { display: flex; flex: 1; min-width: 0; gap: 6px; overflow-x: auto; scrollbar-width: none; }
 .qform-chips button { flex: none; min-height: 0; padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--text); white-space: nowrap; }
-.qform-chips button.on, .qform-options button.on { border-color: color-mix(in srgb, var(--text) 45%, var(--line)); }
+.qform-chips button.on, .qform-option.on { border-color: color-mix(in srgb, var(--text) 45%, var(--line)); }
 .qform kbd { margin-right: 6px; color: var(--muted); font: inherit; }
 .qform-x { flex: none; margin-left: auto; min-height: 0; padding: 2px 6px; border: 0; background: transparent; color: var(--muted); }
 .qform-x:hover { color: var(--text); }
@@ -4426,14 +4381,39 @@ button.mod-status:hover { color: var(--text); }
 .qform-count, .qform-tag { color: var(--muted); font-size: 11px; }
 .qform-q { margin: 2px 0 8px; }
 .qform-options { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
-.qform-options button { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; width: 100%; min-height: 0; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text); text-align: left; }
-.qform-options button:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
-.qform-options button.picked { border-color: var(--line); background: color-mix(in srgb, var(--text) 6%, transparent); }
+.qform-option { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; width: 100%; min-height: 0; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text); text-align: left; }
+.qform-option:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.qform-option.picked { border-color: var(--line); background: color-mix(in srgb, var(--text) 6%, transparent); }
 .qform-desc { grid-column: 2; color: var(--muted); font-size: 12px; }
 .qform-other input { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--text); font: inherit; }
 .qform-foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .qform-so-far { color: var(--muted); font-size: 12px; }
 .qform-answered { margin: 4px 0; color: var(--muted); font-size: 12px; }
+/* The question form: the question is the headline, one answer is a round mark, several are boxes. */
+.qform-ask .qform-head { flex-wrap: wrap; }
+.qform-ask .qform-tag { padding: 1px 6px; border: 1px solid var(--line); border-radius: 999px; }
+.qform-ask .qform-q { margin: 2px 0 10px; font-size: 14px; font-weight: 600; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.qform-ask .qform-q:hover, .qform-ask .qform-q:focus-within { -webkit-line-clamp: unset; }
+.qform-dots { display: inline-flex; gap: 4px; align-items: center; }
+.qform-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--line); }
+.qform-dots i.done { background: color-mix(in srgb, var(--text) 45%, var(--line)); }
+.qform-dots i.now { width: 14px; border-radius: 3px; background: var(--agent-color, var(--accent, #4c8bf5)); }
+.qform-skip { flex: none; margin-left: auto; min-height: 0; padding: 2px 8px; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
+.qform-skip:hover { color: var(--text); }
+.qform-ask .qform-option { align-items: center; padding: 8px 10px; border-color: var(--line); }
+.qform-ask .qform-option.on { border-color: color-mix(in srgb, var(--text) 45%, var(--line)); }
+.qform-mark { display: inline-grid; place-items: center; width: 18px; height: 18px; border: 1.5px solid color-mix(in srgb, var(--text) 35%, var(--line)); border-radius: 50%; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.qform-options.multi .qform-mark { border-radius: 4px; }
+.qform-option.picked .qform-mark { border-color: var(--accent, #4c8bf5); background: var(--accent, #4c8bf5); color: #fff; }
+.qform-options.multi .qform-option.picked .qform-mark::before { content: "✓"; font-size: 12px; }
+.qform-options.single .qform-option.picked .qform-mark { box-shadow: inset 0 0 0 3px var(--panel-2, #fff); }
+.qform-rec { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--ok, #2e9e5b) 16%, transparent); color: var(--ok, #2e9e5b); font-size: 11px; font-weight: 600; vertical-align: 1px; }
+.qform-ask .qform-desc { grid-column: 2; }
+.qform-ask .qform-other { display: flex; gap: 6px; align-items: center; }
+.qform-ask .qform-other input { flex: 1; min-width: 0; border-style: dashed; }
+.qform-other button { flex: none; }
+.qform-ask .qform-other.typing input { border-style: solid; }
+.qform-ask .qform-foot .qform-so-far { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Plan: a steady cyan box and a small chip first in the bot row, the TL;DR pill's size. */
 .composer.plan:not(.tldr) .composer-box { border-color: color-mix(in srgb, var(--brand-cyan) 70%, transparent); }

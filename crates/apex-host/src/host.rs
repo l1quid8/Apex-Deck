@@ -258,6 +258,17 @@ pub struct Host {
     pub(crate) assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots,
     write_gates: Mutex<HashMap<PathBuf, apex_core::CheckoutWriteGate>>,
     room_lifecycle: Mutex<()>,
+    /// Task threads an archive is tearing down; see `mark_archiving`.
+    pub(crate) archiving: Mutex<std::collections::HashSet<String>>,
+    /// Runs once between a wake's first checks and it reopening the room.
+    #[cfg(test)]
+    wake_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between a copy fold's first check and its admission.
+    #[cfg(test)]
+    fold_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between an archive's teardown and saving `archivedAtMs`.
+    #[cfg(test)]
+    pub(crate) archive_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) assistant_tasks: crate::assistant_tasks::AssistantTasks,
     pub(crate) project_memory: crate::project_memory::ProjectMemory,
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
@@ -582,6 +593,13 @@ impl Host {
             assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots::new(),
             write_gates: Mutex::default(),
             room_lifecycle: Mutex::default(),
+            archiving: Mutex::default(),
+            #[cfg(test)]
+            wake_hook: Mutex::default(),
+            #[cfg(test)]
+            fold_hook: Mutex::default(),
+            #[cfg(test)]
+            archive_hook: Mutex::default(),
             monitor_wake: Arc::new(tokio::sync::Notify::new()),
             monitor_clock: Mutex::new(None),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
@@ -607,24 +625,7 @@ impl Host {
                     let Some(host) = host_weak.upgrade() else {
                         return Err("host shut down".into());
                     };
-                    let _maintenance = host.maintenance.enter()?;
-                    let handle = host.handle(&thread_id)?;
-                    let error = Mutex::new(None);
-                    let batch = handle
-                        .runtime
-                        .begin_post_with_speaker(
-                            apex_core::Speaker::Bot(apex_core::ParticipantId::new("deck")),
-                            &message_text,
-                            Some(vec![bot_id]),
-                            &host.turn_sink(&thread_id, &handle, &error),
-                        )
-                        .await?;
-                    if let Some(why) = error.into_inner().unwrap() {
-                        return Err(why);
-                    }
-                    host.checkpoint_room(&handle, &thread_id).await?;
-                    host.run_batch_in_background(thread_id, handle, batch);
-                    Ok(())
+                    host.start_reconcile_turn(thread_id, bot_id, message_text).await
                 })
             }));
 
@@ -791,14 +792,18 @@ impl Host {
         Ok(host)
     }
 
-    pub(crate) fn recover_task_operations(&self, task_id: &str) -> Result<(), String> {
+    pub(crate) fn require_task_operation_stopped(&self, task_id: &str) -> Result<(), String> {
         let active = self.assistant_runs.lock().unwrap().get(task_id).cloned();
         if active.is_some_and(|run| !run.finished.load(Ordering::SeqCst)) {
             return Err(
-                "Wait for the active task operation to stop before recovering its processes."
-                    .into(),
+                "Wait for the active task operation to stop, then try again.".into(),
             );
         }
+        Ok(())
+    }
+
+    pub(crate) fn recover_task_operations(&self, task_id: &str) -> Result<(), String> {
+        self.require_task_operation_stopped(task_id)?;
         let safe = export::safe_file_name(task_id)?;
         apex_adapters::recover_owned_processes(
             &self.paths.data.join("operation-processes").join(safe),
@@ -1402,11 +1407,25 @@ impl Host {
     }
 
     fn room_context(&self, id: &str) -> Result<BuildContext, String> {
-        self.rooms
+        let mut context = self
+            .rooms
             .lock()
             .unwrap()
             .get(id)
             .map(|handle| handle.context.clone())
+            .ok_or_else(|| format!("no group chat with id {id}"))?;
+        // Outside the lock: reading the PATH can take seconds.
+        context.path = context.current_path();
+        Ok(context)
+    }
+
+    /// The folder a room works in, without `room_context`'s wait for the PATH.
+    fn room_cwd(&self, id: &str) -> Result<Option<PathBuf>, String> {
+        self.rooms
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|handle| handle.context.cwd.clone())
             .ok_or_else(|| format!("no group chat with id {id}"))
     }
 
@@ -1490,7 +1509,7 @@ impl Host {
             .cwd
             .clone()
             .map(|p| p.to_string_lossy().into_owned());
-        let path = handle.context.path.clone();
+        let path = handle.context.current_path();
         let discovered = match tool {
             AgentTool::Codex => apex_adapters::codex_passive_tool_servers(cwd, path).await,
             AgentTool::ClaudeCode => apex_adapters::claude_passive_tool_servers(cwd, path).await,
@@ -1548,7 +1567,7 @@ impl Host {
             .cwd
             .clone()
             .map(|p| p.to_string_lossy().into_owned());
-        let path = handle.context.path.clone();
+        let path = handle.context.current_path();
         let (provider_key, names) = match target.config().backend {
             apex_core::Backend::Agent {
                 tool: AgentTool::Codex,
@@ -2070,6 +2089,8 @@ impl Host {
         anchor: Option<crate::sub_threads::SubThreadAnchor>,
     ) -> Result<RoomSnapshot, String> {
         let digest = crate::sub_threads::create_request_digest(&parent_id, &id, title.as_deref(), anchor);
+        // A retry can take seconds, so it happens here and not under the lock.
+        let _ = agents::login_path();
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         let parent_deleted = self.store.deleted_threads()?.contains(&parent_id);
         let parent_saved = self.store.room(&parent_id)?;
@@ -2581,6 +2602,8 @@ impl Host {
                 "A chat project can only be assigned when creating a talk-only thread.".into(),
             );
         }
+        // A retry can take seconds, so it happens here and not under the lock.
+        let _ = agents::login_path();
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         self.room_open_with_kind_locked(id, default_kind, participants, options, cwd, saved_only, create_only, chat_project, None)
     }
@@ -2700,6 +2723,7 @@ impl Host {
 
             cwd: cwd.filter(|c| !c.is_empty()).map(PathBuf::from),
             path: agents::login_path(),
+            find_path: Some(agents::login_path),
             temp: thread_temp_dir(&id).ok(),
             media_dir: if kind.is_chat() {
                 None
@@ -2975,6 +2999,7 @@ impl Host {
             return serde_json::to_value(crate::runner::service::RunnerMutation::Applied(receipt))
                 .map_err(|e| e.to_string());
         }
+        self.refuse_archived_task_thread(&input.id)?;
         let handle = self.handle(&input.id)?;
         if input
             .expected_room_revision
@@ -3003,6 +3028,11 @@ impl Host {
             .lock()
             .unwrap()
             .start(input.clone(), now_ms)?;
+        // Again, now the runner is saved: see `mark_archiving`.
+        if let Err(refusal) = self.refuse_archived_task_thread(&input.id) {
+            self.runner_service.lock().unwrap().remove(&input.id)?;
+            return Err(refusal);
+        }
         if let crate::runner::service::RunnerMutation::Applied(snapshot) = &res {
             // One conversational line. Turn counts, call caps and dollar figures
             // stay in the snapshot for the panel; the thread just says what began.
@@ -3361,7 +3391,7 @@ impl Host {
                 .map(|r| r.branch.as_str())
                 .collect::<Vec<_>>()
                 .join(" and ");
-            self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: it matches the newest commit in more than one folder ({branches}). Nothing changed; write the full commit id from the folder you mean.", by.display_name));
+            self.deck_note_later(id, crate::thread_git::ship::not_accepted(&by.display_name, &short, &format!("it matches the newest commit in more than one folder ({branches})"), "Write the full commit id from the folder you mean."));
             return;
         }
         let Some(receipt) = found.pop() else {
@@ -3371,7 +3401,7 @@ impl Host {
             if kind == Marker::Ship {
                 // Already merged: nothing to take on, and nothing silent about it.
                 if on_main {
-                    self.deck_note_later(id, format!("Deck didn't merge commit {short}: it is already on main in this thread's folder, so there is nothing to merge. Nothing was merged."));
+                    self.deck_note_later(id, crate::thread_git::ship::no_merge(&short, "it is already on main in this thread's folder, so there is nothing to merge", ""));
                 } else {
                     self.ship_later(
                         id,
@@ -3404,7 +3434,7 @@ impl Host {
                     )
                 })
             {
-                self.deck_note_later(id, format!("{}'s review of commit {short} is noted in this thread. Deck checks it when someone ships that commit.", by.display_name));
+                self.deck_note_later(id, crate::thread_git::ship::review_noted(&by.display_name, &short));
                 return;
             }
             let why = match unreadable {
@@ -3420,10 +3450,7 @@ impl Host {
             };
             self.deck_note_later(
                 id,
-                format!(
-                    "Deck didn't accept {}'s receipt for commit {short}: {why} Nothing changed.",
-                    by.display_name
-                ),
+                crate::thread_git::ship::not_accepted(&by.display_name, &short, &why, ""),
             );
             return;
         };
@@ -3441,7 +3468,7 @@ impl Host {
                 b != by.id.as_str()
                     && Self::agent_family(handle, &b) == Self::agent_family(handle, by.id.as_str())
             }) {
-                self.deck_note_later(id, format!("{}'s review receipt for commit {short} wasn't counted: an agent and its copies can't pass review on each other's work.", by.display_name));
+                self.deck_note_later(id, crate::thread_git::ship::review_not_counted(&by.display_name, &short, "an agent and its copies can't pass review on each other's work"));
                 return;
             }
         }
@@ -3466,7 +3493,7 @@ impl Host {
                 .pr
                 .map(|pr| format!("PR #{pr}"))
                 .unwrap_or_else(|| old.branch.clone());
-            let note = format!("{what} has a new commit, so your go-ahead for {} no longer applies. Nothing was merged.", old.head.get(..8).unwrap_or(&old.head));
+            let note = crate::thread_git::ship::go_ahead_ended(&what, old.head.get(..8).unwrap_or(&old.head));
             self.ship_report(&old, &note);
             self.deck_note_later(id, note);
         }
@@ -3475,21 +3502,17 @@ impl Host {
                 eprintln!("[apex-deck] thread Git receipt: {why}");
                 self.deck_note_later(
                     id,
-                    format!(
-                        "Deck didn't accept {}'s receipt for commit {short}: {} Nothing changed.",
-                        by.display_name,
-                        why.trim().trim_end_matches('.').to_owned() + "."
-                    ),
+                    crate::thread_git::ship::not_accepted(&by.display_name, &short, &why, ""),
                 );
             }
             Ok(RecordOutcome::Ignored) => {
-                self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: that commit is on main, not a task branch. Nothing changed.", by.display_name));
+                self.deck_note_later(id, crate::thread_git::ship::not_accepted(&by.display_name, &short, "that commit is on main, not a task branch", ""));
             }
             Ok(RecordOutcome::Moved) => {
-                self.deck_note_later(id, format!("Deck didn't accept {}'s receipt for commit {short}: the folder changed while Deck was reading it. Nothing changed; end a reply with the receipt again.", by.display_name));
+                self.deck_note_later(id, crate::thread_git::ship::not_accepted(&by.display_name, &short, "the folder changed while I was reading it", "End a reply with the receipt again."));
             }
             Ok(RecordOutcome::ReviewUnmatched) => {
-                self.deck_note_later(id, format!("{}'s review receipt for commit {short} doesn't match the commit waiting to merge, so it wasn't counted.", by.display_name));
+                self.deck_note_later(id, crate::thread_git::ship::review_not_counted(&by.display_name, &short, "it doesn't match the commit waiting to merge"));
             }
             Ok(RecordOutcome::BusyOther { other }) => {
                 let name = |id: &str| {
@@ -3504,7 +3527,7 @@ impl Host {
                         .map(|p| p.display_name.clone())
                         .unwrap_or_else(|| id.to_owned())
                 };
-                self.deck_note_later(id, format!("Deck merges one pull request per thread at a time, and {}'s is in progress. {}, end a reply with your Deck ship or Deck built line again after it lands.", name(&other), by.display_name));
+                self.deck_note_later(id, crate::thread_git::ship::one_at_a_time(&name(&other), &by.display_name));
             }
             Ok(RecordOutcome::Recorded) if kind == Marker::Ship => {
                 use crate::thread_git::ship;
@@ -3563,7 +3586,7 @@ impl Host {
                     )
                 };
                 if !armed {
-                    self.deck_note_later(id, ship::NOT_SAID.into());
+                    self.deck_note_later(id, ship::not_said());
                 } else if let Err(why) = self.thread_git.ship(id, by.id.as_str(), &sha) {
                     self.deck_note_later(id, ship::no_merge(&short, &why, ""));
                 }
@@ -3588,13 +3611,25 @@ impl Host {
             .room
             .lock()
             .await
-            .append_deck_note(text, &self.turn_sink(room, &handle, &error));
+            .append_deck_note(self.deck_voice(&handle, text), &self.turn_sink(room, &handle, &error));
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         self.checkpoint_room(&handle, room).await?;
         if let Some(error) = error.into_inner().unwrap() {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Whether Deck's own lines in a thread carry emojis: the thread has status
+    /// emojis on, or the machine's emoji layer is on.
+    pub(crate) fn deck_emojis(&self, options: &RoomOptions) -> bool {
+        options.status_emojis || self.telemetry_layer.mode() != apex_core::telemetry_layer::TelemetryLayerMode::Off
+    }
+
+    /// `note` as this thread should show it: every Deck note passes through here.
+    pub(crate) fn deck_voice(&self, handle: &RoomHandle, note: String) -> String {
+        let emojis = self.deck_emojis(&handle.checkpoint.lock().unwrap().snapshot.options);
+        if emojis { note } else { crate::deck_notes::plain(&note) }
     }
 
     /// Open a saved thread that no window has open, as Deck's own notes do.
@@ -3678,18 +3713,14 @@ impl Host {
             .flatten()
             .filter(|w| w.head == job.head)
             .map_or(0, |w| w.kept_edits);
-        let mut note = crate::thread_git::ship::merged_note(
+        let kept = kept.map(|(path, why)| (crate::assistant_git::external_path(&path).display().to_string(), why));
+        let note = crate::thread_git::ship::merged_note(
             &pr,
             job.result_oid.as_deref(),
             deferred.as_ref(),
             kept_edits,
+            kept.as_ref().map(|(path, why)| (path.as_str(), why.as_str())),
         );
-        if let Some((path, why)) = kept {
-            note.push_str(&format!(
-                " The task folder {} was kept: {why}.",
-                crate::assistant_git::external_path(&path).display()
-            ));
-        }
         self.ship_report(job, &note);
         if let Err(why) = self.deck_note(room, note).await {
             eprintln!("[apex-deck] could not post the merge note in {room}: {why}");
@@ -4831,6 +4862,8 @@ impl Host {
         if move_id.is_empty() || move_id.len() > 256 {
             return Err("invalid move ID".into());
         }
+        // A retry can take seconds, so it happens here and not under the lock.
+        let path = agents::login_path();
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         if let Some((existing_id, saved)) = self.store.imported_chat(&move_id)? {
             let meta = self.store.update_chat_meta(&existing_id, |meta| {
@@ -4873,7 +4906,6 @@ impl Host {
         if self.rooms.lock().unwrap().contains_key(&id) {
             return Err("a thread with that id already exists".into());
         }
-        let path = agents::login_path();
         let mut accepted = vec![];
         let mut skipped = vec![];
         let saved_profiles = self.chat_saved_profiles()?;
@@ -6399,7 +6431,7 @@ impl Host {
             self.require_idle(&id)?;
             room.clear();
         }
-        let (snapshots, cwd) = (Arc::clone(&self.snapshots), self.room_context(&id)?.cwd);
+        let (snapshots, cwd) = (Arc::clone(&self.snapshots), self.room_cwd(&id)?);
         let thread = id.clone();
         let _ = tokio::task::spawn_blocking(move || snapshots.clear(&thread, cwd.as_deref())).await;
         self.save_room(&id).await?;
@@ -6409,6 +6441,7 @@ impl Host {
 
     /// Retry: delete every message from `upto` on. The caller then runs a turn.
     pub async fn room_rewind(&self, id: String, upto: usize) -> Result<(), String> {
+        self.require_task_history_change(&id)?;
         self.invalidate_room_runner(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
@@ -6416,12 +6449,13 @@ impl Host {
             .observation_revision
             .fetch_add(1, Ordering::SeqCst);
         self.require_idle(&id)?;
-        self.store.clear_live_progress(&id, None)?;
-        self.steps.clear(&id);
         {
             let room = self.room(&id)?;
             let mut room = room.lock().await;
             self.require_idle(&id)?;
+            self.require_task_history_change(&id)?;
+            self.store.clear_live_progress(&id, None)?;
+            self.steps.clear(&id);
             room.rewind(upto);
         }
         self.save_room(&id).await?;
@@ -6437,7 +6471,11 @@ impl Host {
         at: usize,
         bot: Option<ParticipantId>,
     ) -> Result<checkpoints::RevertPlan, String> {
-        let Some(cwd) = self.room_context(&id)?.cwd else {
+        match &bot {
+            Some(bot) => self.require_task_retry(&id, bot)?,
+            None => self.require_task_history_change(&id)?,
+        }
+        let Some(cwd) = self.room_cwd(&id)? else {
             return Ok(checkpoints::RevertPlan {
                 available: false,
                 note: Some(
@@ -6465,6 +6503,10 @@ impl Host {
         chat: bool,
         files: Vec<String>,
     ) -> Result<Vec<String>, String> {
+        match &bot {
+            Some(bot) => self.require_task_retry(&id, bot)?,
+            None => self.require_task_history_change(&id)?,
+        }
         self.invalidate_room_runner(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
@@ -6472,10 +6514,11 @@ impl Host {
             .observation_revision
             .fetch_add(1, Ordering::SeqCst);
         self.require_idle(&id)?;
-        let cwd = self.room_context(&id)?.cwd;
+        let cwd = self.room_cwd(&id)?;
         let room = self.room(&id)?;
         let mut room = room.lock().await;
         self.require_idle(&id)?;
+        self.require_task_history_change(&id)?;
         if chat {
             self.store.clear_live_progress(&id, None)?;
             self.steps.clear(&id);
@@ -6549,8 +6592,11 @@ impl Host {
     /// in place of the messages so far. The transcript itself is kept. Returns
     /// when the summary is saved; its progress arrives as `room-event` events.
     pub async fn room_compact(&self, id: String) -> Result<(), String> {
+        self.refuse_archived_task_thread(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
+        // Again, now an archive can't finish meanwhile: see `mark_archiving`.
+        self.refuse_archived_task_thread(&id)?;
         self.require_idle(&id)?;
         let context = self.room_context(&id)?;
         {
@@ -6626,8 +6672,11 @@ impl Host {
 
     /// Curate between turns with the same verified tool-free builder as talk-only rooms.
     pub async fn room_curate(&self, id: String) -> Result<CurateReply, String> {
+        self.refuse_archived_task_thread(&id)?;
         let handle = self.handle(&id)?;
         let _action = handle.lock_checkout().await?;
+        // Again, as in `room_compact`.
+        self.refuse_archived_task_thread(&id)?;
         self.require_idle(&id)?;
         let context = self.room_context(&id)?;
         let result = {
@@ -7524,14 +7573,55 @@ impl Host {
         });
     }
 
+    /// Drop what a thread needs only to run again or go back: its restore
+    /// points and temp folder. Call once nothing can bring it back to work.
+    pub(crate) fn forget_room_files(&self, id: &str) {
+        self.forget_snapshots(id);
+        if let Ok(name) = export::safe_file_name(id) {
+            let _ = std::fs::remove_dir_all(thread_temp_root().join(name));
+        }
+    }
+
+    /// The turn the fold queue asks for when a copy's changes don't apply.
+    pub(crate) async fn start_reconcile_turn(
+        self: &Arc<Self>,
+        thread_id: String,
+        bot_id: ParticipantId,
+        message_text: String,
+    ) -> Result<(), String> {
+        let _maintenance = self.maintenance.enter()?;
+        self.refuse_archived_task_thread(&thread_id)?;
+        #[cfg(test)]
+        if let Some(hook) = self.fold_hook.lock().unwrap().take() {
+            hook();
+        }
+        let handle = self.handle(&thread_id)?;
+        let error = Mutex::new(None);
+        let batch = handle
+            .runtime
+            .begin_post_with_commit(
+                apex_core::Speaker::Bot(apex_core::ParticipantId::new("deck")),
+                &message_text,
+                Some(vec![bot_id]),
+                // Again, now the handle is held: see `mark_archiving`.
+                &|_| self.refuse_archived_task_thread(&thread_id),
+                &self.turn_sink(&thread_id, &handle, &error),
+            )
+            .await?;
+        if let Some(why) = error.into_inner().unwrap() {
+            return Err(why);
+        }
+        self.checkpoint_room(&handle, &thread_id).await?;
+        self.run_batch_in_background(thread_id, handle, batch);
+        Ok(())
+    }
+
     pub fn room_delete(&self, id: String) -> Result<(), String> {
         {
             let _lifecycle = self.room_lifecycle.lock().unwrap();
             self.ensure_no_sub_threads_locked(&id)?;
         }
-        self.computer.revoke(Some(&id),None);
-        self.invalidate_room_runner(&id)?;
-        self.runner_service.lock().unwrap().remove(&id)?;
+        self.retire_room_access(&id)?;
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         self.ensure_no_sub_threads_locked(&id)?;
         let (result, execution) = self.room_delete_body_locked(&id)?;
@@ -7544,6 +7634,73 @@ impl Host {
             });
         }
         result
+    }
+
+    /// Stop everything a thread has running and forget what only a live thread
+    /// needs. The saved chat, its attachments journal and any execution entry
+    /// stay, so it can still be read, and `forget_room_files` is left to the
+    /// caller. Refuses while the thread is busy. Takes `room_lifecycle`.
+    pub(crate) fn retire_room_runtime(&self, id: &str) -> Result<(), String> {
+        let busy = || "Stop this task and wait for its worker cleanup before archiving it.".to_string();
+        {
+            let _lifecycle = self.room_lifecycle.lock().unwrap();
+            if self.handle(id).is_ok_and(|handle| handle.busy()) {
+                return Err(busy());
+            }
+        }
+        self.retire_room_access(id)?;
+        let _lifecycle = self.room_lifecycle.lock().unwrap();
+        let Ok(handle) = self.handle(id) else {
+            self.retire_room_live_locked(id, None);
+            return Ok(());
+        };
+        let _action = handle.checkout_action.try_write().map_err(|_| busy())?;
+        // As in `room_close`: a turn or command that already cloned this
+        // handle must neither start nor save once it is retired.
+        handle
+            .runtime
+            .retire_if_idle(|room| {
+                let snapshot = room.snapshot();
+                if snapshot
+                    .client_messages
+                    .values()
+                    .any(|record| record.state == apex_core::ClientMessageState::Running)
+                {
+                    return Err("Wait for the accepted messages to finish saving".into());
+                }
+                self.commit_client_snapshot(id, &handle, &snapshot)?;
+                handle.deleted.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .map_err(|why| if why.starts_with("room-busy:") { busy() } else { why })?;
+        self.retire_room_live_locked(id, Some(&handle));
+        Ok(())
+    }
+
+    /// Computer access and the runner. Call without `room_lifecycle`.
+    fn retire_room_access(&self, id: &str) -> Result<(), String> {
+        self.computer.revoke(Some(id), None);
+        self.invalidate_room_runner(id)?;
+        self.runner_service.lock().unwrap().remove(id)
+    }
+
+    /// The rest of a thread's runtime. Call with `room_lifecycle` held, once
+    /// nothing can refuse any more.
+    fn retire_room_live_locked(&self, id: &str, handle: Option<&RoomHandle>) {
+        self.command_wake.forget_room(id);
+        if let Some(handle) = handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
+        self.rooms.lock().unwrap().remove(id);
+        for copy in crate::bot_copies::load_copies(&self.paths.data) {
+            if copy.thread == id
+                && !matches!(
+                    copy.state,
+                    crate::bot_copies::CopyState::NeedsYou { .. }
+                        | crate::bot_copies::CopyState::Folding
+                )
+            {
+                let _ = crate::bot_copies::remove_copy(&self.paths.data, &copy);
+            }
+        }
     }
 
     fn ensure_no_sub_threads_locked(&self, id: &str) -> Result<(), String> {
@@ -7580,24 +7737,8 @@ impl Host {
             self.assistant_tasks.tombstone_execution(id).map_err(|e|e.to_string())?;
         }
         // Only once deletion can no longer be refused.
-        self.command_wake.forget_room(id);
-        self.forget_snapshots(id);
-        if let Some(handle) = &handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
-        self.rooms.lock().unwrap().remove(id);
-        if let Ok(name) = export::safe_file_name(id) {
-            let _ = std::fs::remove_dir_all(thread_temp_root().join(name));
-        }
-        for copy in crate::bot_copies::load_copies(&self.paths.data) {
-            if copy.thread == id
-                && !matches!(
-                    copy.state,
-                    crate::bot_copies::CopyState::NeedsYou { .. }
-                        | crate::bot_copies::CopyState::Folding
-                )
-            {
-                let _ = crate::bot_copies::remove_copy(&self.paths.data, &copy);
-            }
-        }
+        self.retire_room_live_locked(id, handle.as_ref());
+        self.forget_room_files(id);
         let result = match handle {
             Some(handle) => delete_checkpoint(&handle, &self.store, id),
             None => self.store.delete_room(id),
@@ -7658,7 +7799,7 @@ impl Host {
         for rid in &all_ids {
             if let Some(entry) = self.assistant_tasks.execution(rid).map_err(|e| e.to_string())? {
                 let task = self.assistant_tasks.get(&entry.task_id).map_err(|e| e.to_string())?.ok_or("Owning task not found")?;
-                if !matches!(task.status, crate::assistant_tasks::TaskStatus::Done | crate::assistant_tasks::TaskStatus::Cancelled) {
+                if !crate::assistant_service::finished_for_good(&task) {
                     self.assistant_task_action(crate::assistant_service::AssistantActionInput { task_id: task.id.clone(), revision: task.revision, owner: task.owner.clone(), action: "cancel".into(), text: None, destination: None, new_worker_profiles: vec![], checks: None, mode: None, spend_limit_micros: None }).await?;
                 }
                 self.assistant_changed(&entry.workspace_id);
@@ -7743,11 +7884,7 @@ impl Host {
                 .get(&entry.task_id)
                 .map_err(|e| e.to_string())?
                 .ok_or("Owning task not found")?;
-            if !matches!(
-                task.status,
-                crate::assistant_tasks::TaskStatus::Done
-                    | crate::assistant_tasks::TaskStatus::Cancelled
-            ) {
+            if !crate::assistant_service::finished_for_good(&task) {
                 self.assistant_task_action(crate::assistant_service::AssistantActionInput {
                     task_id: task.id.clone(),
                     revision: task.revision,
@@ -8117,8 +8254,8 @@ impl Host {
             .await
         {
             let text = match pr {
-                Some(pr) => format!("Couldn't merge PR #{pr}: {why}"),
-                None => format!("Couldn't merge {branch}: {why}"),
+                Some(pr) => crate::thread_git::ship::blocked_note(&format!("PR #{pr}"), &why),
+                None => crate::thread_git::ship::blocked_note(&branch, &why),
             };
             self.ship_report(&asked, &text);
             if let Err(error) = self.deck_note(&room, text).await {
@@ -8358,8 +8495,7 @@ impl Host {
 
     pub async fn room_git_status(&self, id: String) -> Result<crate::git_changes::State, String> {
         let cwd = self
-            .room_context(&id)?
-            .cwd
+            .room_cwd(&id)?
             .ok_or("This thread has no workspace folder.")?;
         let data = self.paths.data.clone();
         let mut state =
@@ -8762,8 +8898,7 @@ impl Host {
     /// Reads the saved copy, so it answers while models are still working.
     pub async fn room_diff(&self, id: String) -> Result<changes::ThreadDiff, String> {
         let cwd = self
-            .room_context(&id)?
-            .cwd
+            .room_cwd(&id)?
             .ok_or("this thread has no workspace folder")?;
         let saved = self
             .store
@@ -8808,8 +8943,7 @@ impl Host {
     ) -> Result<(), String> {
         let _lifecycle = self.room_lifecycle.lock().unwrap();
         let cwd = self
-            .room_context(&source)?
-            .cwd
+            .room_cwd(&source)?
             .map(|p| p.to_string_lossy().into_owned());
         let source_root = self
             .attachment_dir(&source)?
@@ -12781,6 +12915,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A thread can be opened while the machine is too busy to read the
+    /// terminal's PATH. It stays open until the daemon restarts, so it has to
+    /// pick the PATH up by itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_opened_before_the_path_was_known_gets_it_later() {
+        use apex_core::Participant;
+        use std::os::unix::fs::PermissionsExt;
+        static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let (mut handle, _, root) = checkpoint_fixture("late-path");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let codex = bin.join("codex");
+        std::fs::write(&codex, "#!/bin/sh\n[ \"$1 $2\" = 'mcp list' ] || exit 9\necho '[{\"name\":\"late-mcp\",\"enabled\":true}]'\n").unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        BIN.set(format!("{}:/usr/bin:/bin", bin.display())).unwrap();
+        handle.context.cwd = Some(root.clone());
+        handle.context.find_path = Some(|| BIN.get().cloned());
+        let mut config = apex_core::testing::ScriptedParticipant::new("codex", &[]).config().clone();
+        config.backend = apex_core::Backend::Agent { tool: AgentTool::Codex, model: None };
+        handle.checkpoint.lock().unwrap().snapshot.participants = vec![config.clone()];
+        handle.runtime = ConcurrentRoom::new(Room::new(vec![apex_adapters::build(config, &handle.context)], RoomOptions::default()));
+        handle.room = handle.runtime.room();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let host = Host::new(HostPaths { data: root.join("data"), downloads: None }, runtime.handle().clone());
+        host.rooms.lock().unwrap().insert("late".into(), handle);
+
+        assert_eq!(host.room_context("late").unwrap().path.as_ref(), BIN.get());
+        let tools = runtime.block_on(host.tool_inventory("late".into(), "codex".into())).unwrap();
+        assert!(tools.servers.iter().any(|server| server.token == "late-mcp"));
+
+        // Every thread is opened with a way to ask again.
+        host.room_open("opened".into(), vec![], RoomOptions::default(), None, false).unwrap();
+        assert!(host.rooms.lock().unwrap()["opened"].context.find_path.is_some());
+
+        // Forking holds a lock every open and delete waits for, and needs only the folder.
+        {
+            let mut rooms = host.rooms.lock().unwrap();
+            let context = &mut rooms.get_mut("opened").unwrap().context;
+            context.path = None;
+            context.find_path = Some(|| panic!("read the PATH under the lock"));
+        }
+        host.room_fork("opened".into(), "forked".into(), None).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn checkpoint_fixture(name: &str) -> (RoomHandle, Store, std::path::PathBuf) {
         let path =
             std::env::temp_dir().join(format!("apex-checkpoint-{name}-{}", std::process::id()));
@@ -16190,7 +16370,7 @@ done
         let bot = Arc::new(apex_core::testing::ScriptedParticipant::new(
             "bot",
             &[
-                "Measured the delay.\nDeck asks: Add a timestamp to the trace? | Add logging",
+                "Measured the delay.\nDeck asks: Add a timestamp to the trace? | Add logging | Leave it",
                 "Next I will add logging.",
                 "Done again.",
             ],
@@ -16213,9 +16393,10 @@ done
                     "cmd": "room_post_to", "args": { "id": "r", "decisionKey": key, "text": label, "targets": [who] }
                 })).unwrap())
             };
+            assert_eq!(offer["decision"]["choices"], serde_json::json!(["Add logging", "Leave it"]));
             assert!(answer("Run instead", "bot").await.is_err());
             assert!(answer("Add logging", "elsewhere").await.is_err());
-            let (first, second) = tokio::join!(answer("Add logging", "bot"), answer("Add logging", "bot"));
+            let (first, second) = tokio::join!(answer("Leave it", "bot"), answer("Add logging", "bot"));
             assert!(first.is_ok() || second.is_ok(), "{first:?}, {second:?}");
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while host.handle("r").unwrap().busy() { tokio::task::yield_now().await; }
@@ -16350,7 +16531,10 @@ done
         repo: crate::task_branches::fixture::Repo,
         shas: HashMap<String, String>,
     }
-    const NOT_SAID: &str = "You haven't said \"ship it\" in this thread since the last merge, so Deck won't merge this on its own. Tap Merge once the checks pass.";
+    /// What an agent-made thread shows with emojis off, the default.
+    fn quiet(note: String) -> String {
+        crate::deck_notes::plain(&note)
+    }
     fn ship_thread(
         name: &str,
         owners: &[&str],
@@ -16570,11 +16754,11 @@ done
         let short = hand[..8].to_ascii_lowercase();
         t.say("a", "@a ship it");
         // Nothing is adopted, and the note names the missing review and the next step.
-        let wanted = crate::thread_git::ship::no_merge(
+        let wanted = quiet(crate::thread_git::ship::no_merge(
             &short,
             "no independent review of it is in this thread",
             &crate::thread_git::ship::ask_for_review(&hand),
-        );
+        ));
         t.until(|| t.notes().last() == Some(&wanted));
         assert_eq!(t.workflow(), None, "an unreviewed commit is never merged");
         t.finish();
@@ -16596,11 +16780,11 @@ done
         let short = hand[..8].to_ascii_lowercase();
         t.say("b", "@b review that branch");
         t.say("a", "@a ship it");
-        let wanted = crate::thread_git::ship::no_merge(
+        let wanted = quiet(crate::thread_git::ship::no_merge(
             &short,
             &crate::thread_git::ship::no_open_pull(&["test/repo".into()]),
             &crate::thread_git::ship::open_a_pull_request(&hand),
-        );
+        ));
         t.until(|| t.notes().last() == Some(&wanted));
         assert_eq!(t.workflow(), None, "no pull request, nothing merged");
         t.finish();
@@ -16619,7 +16803,7 @@ done
         );
         t.say("b", "@b review that branch");
         t.say("a", "@a take a look when the checks pass");
-        t.until(|| t.notes().last().map(String::as_str) == Some(crate::thread_git::ship::NOT_SAID));
+        t.until(|| t.notes().last() == Some(&quiet(crate::thread_git::ship::not_said())));
         assert_eq!(
             t.workflow(),
             None,
@@ -16852,7 +17036,7 @@ done
         let notes = t.notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].starts_with("Your background command failed: exit 1"),
+            notes[0].starts_with("**Your background command failed: exit 1"),
             "{}",
             notes[0]
         );
@@ -16889,7 +17073,7 @@ done
         drop(busy);
         t.runtime.block_on(t.host.deliver_command_result(&id));
         t.until(|| !replies_from(&t, "a").is_empty());
-        assert!(t.notes()[0].starts_with("Your background command finished: exit 0"));
+        assert!(t.notes()[0].starts_with("**Your background command finished: exit 0"));
         assert!(t.host.command_wake.pending().is_empty());
         t.finish();
     }
@@ -16910,7 +17094,7 @@ done
         let notes = t.notes();
         assert_eq!(notes.len(), 1);
         assert!(
-            notes[0].starts_with("Your background command finished: exit 0")
+            notes[0].starts_with("**Your background command finished: exit 0")
                 && !notes[0].contains("Carry on"),
             "{}",
             notes[0]
@@ -16946,7 +17130,7 @@ done
         let notes = t.notes();
         assert_eq!(notes.len(), 1);
         assert!(
-            notes[0].starts_with("Your background command was stopped"),
+            notes[0].starts_with("**Your background command was stopped"),
             "{}",
             notes[0]
         );
@@ -16977,7 +17161,7 @@ done
         let notes = t.notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes[0].starts_with("Your background command finished: exit 0")
+            notes[0].starts_with("**Your background command finished: exit 0")
                 && !notes[0].contains("Carry on"),
             "{}",
             notes[0]
@@ -17127,7 +17311,7 @@ done
         assert!(t.host.task_branches.get("r", "a").unwrap().is_none());
         assert!(folder.path.is_dir());
         let display_path = crate::assistant_git::external_path(Path::new(&w.root));
-        assert_eq!(t.notes(), vec![format!("PR #42 was closed without merging. Its task folder stays at {}.\n{} · https://github.com/{}/pull/42", display_path.display(), w.branch, w.repo)]);
+        assert_eq!(t.notes(), vec![format!("**PR #42 was closed without merging.**\n\nIts task folder stays at {}.\n\n{} · https://github.com/{}/pull/42", display_path.display(), w.branch, w.repo)]);
         let closed = t.host.store.room("r").unwrap().unwrap().snapshot;
         assert!(!crate::thread_git::ship::ship_armed(
             &closed.transcript,
@@ -17169,6 +17353,142 @@ done
         assert!(!t.workflow().unwrap().close_pending);
         assert_eq!(t.notes().len(), 1);
         assert!(t.host.task_branches.get("r", "a").unwrap().is_none());
+        t.finish();
+    }
+
+    /// Makes thread "r" the worker chat of an assistant task.
+    fn bind_task_thread(t: &ShipThread, data: Option<serde_json::Value>) -> crate::assistant_tasks::AssistantTask {
+        use crate::assistant_tasks::{HandoffPreparation, TaskDestination, TaskMode, TaskOwner};
+        let owner = TaskOwner {
+            workspace_id: "workspace".into(),
+            cwd: t.repo.root().display().to_string(),
+            host_id: "local".into(),
+            conversation_id: "conversation".into(),
+        };
+        let task = t.host.assistant_tasks.prepare_handoff(HandoffPreparation {
+            request_id: "bound".into(), batch_id: "batch".into(), owner: owner.clone(), revision: 1,
+            original_request: "Fix it".into(), brief: "Fix it".into(),
+            destination: TaskDestination { thread_id: Some("r".into()), workers: vec!["a".into()], new_thread: false, new_thread_title: None },
+            mode: TaskMode::ReadOnly, review_criteria: vec![], lineage: None, context: None,
+        }).unwrap();
+        t.host.assistant_tasks.bind_execution(&task.id, task.revision, &owner, "r".into(), TaskMode::ReadOnly, data).unwrap()
+    }
+
+    #[test]
+    fn a_finished_task_thread_refuses_a_files_only_revert() {
+        let t = ship_thread("files-only-revert", &["a"], &[("a", apex_core::Access::Full, &["On it."])]);
+        let task = bind_task_thread(&t, None);
+        t.host.assistant_tasks.transition(&task.id, task.revision, &task.owner, crate::assistant_tasks::TaskStatus::Cancelled, None).unwrap();
+        let cwd = t.host.room_context("r").unwrap().cwd.unwrap();
+        let file = cwd.join("work.txt");
+        std::fs::write(&file, "before").unwrap();
+        t.host.snapshots.take("r", &cwd, 0, checkpoints::Kind::Restore, None).unwrap();
+        std::fs::write(&file, "after").unwrap();
+
+        let revert = t.runtime.block_on(t.host.room_revert("r".into(), 0, None, false, vec!["work.txt".into()]));
+        assert!(revert.as_ref().is_err_and(|e| e.starts_with("Nothing was removed. ")), "{revert:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    const ARCHIVED: &str = "This task is archived, so it can't run again. You can still read the conversation.";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_being_archived_refuses_wakes_and_stays_readable() {
+        let t = ship_thread("archiving-wake", &["a"], &[("a", Access::Full, &["On it."])]);
+        bind_task_thread(&t, None);
+        let a = ParticipantId::new("a");
+        let mark = t.host.mark_archiving("r");
+        let wake = t.runtime.block_on(t.host.wake_agent("r", &a, "@a fix the check".into()));
+        assert_eq!(wake, Err(ARCHIVED.to_string()));
+        let fold = t.runtime.block_on(t.host.start_reconcile_turn("r".into(), a.clone(), "Fix the conflict.".into()));
+        assert_eq!(fold, Err(ARCHIVED.to_string()));
+        t.host.room_state("r".into()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        t.host.runner_service.lock().unwrap().start(crate::runner::service::RunnerStartInput {
+            id: "r".into(),
+            request_id: "kept".into(),
+            expected_room_revision: None,
+            runner: crate::runner::service::RunnerStartPayload {
+                schema_version: crate::runner::SCHEMA_VERSION,
+                kind: crate::runner::RunnerKind::Loop,
+                objective: None,
+                prompt: Some("Check the build".into()),
+                interval_seconds: Some(3600),
+                workers: vec!["a".into()],
+                checker: None,
+                limits: crate::runner::RunnerLimits::default_loop_limits(),
+                checks: vec![],
+            },
+        }, now).unwrap();
+        assert!(t.runtime.block_on(t.host.runner_tick("r", now + 3_600_001)).unwrap());
+        assert!(t.host.runner_service.lock().unwrap().state("r").unwrap().is_some());
+        t.host.runner_service.lock().unwrap().remove("r").unwrap();
+        assert!(replies_from(&t, "a").is_empty());
+        assert!(!t.host.handle("r").unwrap().runtime.busy());
+        drop(mark);
+        t.runtime.block_on(t.host.wake_agent("r", &a, "@a fix the check".into())).unwrap();
+        t.until(|| !replies_from(&t, "a").is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wake_that_loses_to_a_completed_archive_starts_no_agent() {
+        let t = ship_thread("archive-wins-wake", &["a"], &[("a", Access::Full, &["On it."])]);
+        let task = bind_task_thread(&t, None);
+        let host = t.host.clone();
+        // A whole archive lands after the wake's first check.
+        *t.host.wake_hook.lock().unwrap() = Some(Box::new(move || {
+            let _mark = host.mark_archiving("r");
+            host.retire_room_runtime("r").unwrap();
+            host.assistant_tasks.set_result_data(&task.id, task.revision, &task.owner, Some(serde_json::json!({"archivedAtMs": 1}))).unwrap();
+        }));
+        let wake = t.runtime.block_on(t.host.wake_agent("r", &ParticipantId::new("a"), "@a fix the check".into()));
+        assert_eq!(wake, Err(ARCHIVED.to_string()));
+        assert!(replies_from(&t, "a").is_empty());
+        assert!(t.notes().is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_fold_that_loses_to_a_completed_archive_is_refused_at_admission() {
+        let t = ship_thread("archive-wins-fold", &["a"], &[("a", Access::Full, &["On it."])]);
+        let task = bind_task_thread(&t, None);
+        let host = t.host.clone();
+        // The archive is saved after the fold's first check, with the chat still open.
+        *t.host.fold_hook.lock().unwrap() = Some(Box::new(move || {
+            host.assistant_tasks.set_result_data(&task.id, task.revision, &task.owner, Some(serde_json::json!({"archivedAtMs": 1}))).unwrap();
+        }));
+        let fold = t.runtime.block_on(t.host.start_reconcile_turn("r".into(), ParticipantId::new("a"), "Fix the conflict.".into()));
+        assert_eq!(fold, Err(ARCHIVED.to_string()));
+        assert!(!t.host.handle("r").unwrap().runtime.busy());
+        assert!(replies_from(&t, "a").is_empty());
+        assert!(t.notes().is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archived_task_thread_is_not_watched_on_github() {
+        let t = ship_thread(
+            "watch-archived",
+            &["a"],
+            &[("a", Access::Full, &["Built.\nDeck built {sha:a}"])],
+        );
+        t.runtime
+            .block_on(t.host.room_post("r".into(), "@a build".into()))
+            .unwrap();
+        let mut w = t.workflow().unwrap();
+        // Looking this up fails before reaching GitHub, so a lookup shows.
+        w.branch = "-unwatchable".into();
+        assert!(w.pr.is_none());
+        bind_task_thread(&t, Some(serde_json::json!({"archivedAtMs": 1})));
+
+        assert_eq!(t.runtime.block_on(t.host.watch_pull_request("r", w)), Ok(()));
         t.finish();
     }
 
@@ -17265,7 +17585,7 @@ done
         assert_eq!(notes.len(), 2);
         assert!(notes
             .iter()
-            .all(|note| note.starts_with("PR #42 was closed without merging.")));
+            .all(|note| note.starts_with("**PR #42 was closed without merging.**")));
         assert!(!t.workflow().unwrap().close_pending);
         t.finish();
     }
@@ -17312,7 +17632,7 @@ done
         assert_eq!(
             t.notes(),
             vec![format!(
-                "PR #42 was closed without merging.\n{} · https://github.com/{}/pull/42",
+                "**PR #42 was closed without merging.**\n\n{} · https://github.com/{}/pull/42",
                 w.branch, w.repo
             )]
         );
@@ -17395,7 +17715,7 @@ done
         assert!(t.notes().is_empty(), "{:?}", t.notes());
         // A receipt Deck can't match says why, and the card stays on the reply it accepted.
         t.say("a", "@a and the old commit?");
-        t.until(|| t.notes() == vec!["Deck didn't accept a's receipt for commit 0000000: it isn't the newest commit in a's folder. Nothing changed.".to_string()]);
+        t.until(|| t.notes() == vec!["**I couldn't accept a's receipt for commit 0000000.**\n\nHere's why: it isn't the newest commit in a's folder. Nothing changed.".to_string()]);
         let after = t.workflow().unwrap();
         assert_eq!(
             (after.head.as_str(), after.receipt_seq),
@@ -17415,7 +17735,7 @@ done
             &[("b", apex_core::Access::Full, &[review.as_str()])],
         );
         t.say("b", "@b review it");
-        t.until(|| t.notes() == vec!["b's review of commit 11111111 is noted in this thread. Deck checks it when someone ships that commit.".to_string()]);
+        t.until(|| t.notes() == vec![quiet(crate::thread_git::ship::review_noted("b", "11111111"))]);
         t.finish();
         // A tracked commit is waiting for review: the reviewer learns their line didn't count.
         let t = ship_thread(
@@ -17433,7 +17753,7 @@ done
         t.say("a", "@a fix the alert");
         assert_eq!(t.workflow().unwrap().phase, crate::thread_git::Phase::Ready);
         t.say("b", "@b review it");
-        t.until(|| t.notes() == vec!["Deck didn't accept b's receipt for commit 11111111: it isn't the newest commit in b's folder. Nothing changed.".to_string()]);
+        t.until(|| t.notes() == vec!["**I couldn't accept b's receipt for commit 11111111.**\n\nHere's why: it isn't the newest commit in b's folder. Nothing changed.".to_string()]);
         t.finish();
     }
 
@@ -17524,7 +17844,7 @@ done
         let short = &t.sha("a")[..8];
         t.until(|| t.notes().len() == 1);
         let note = &t.notes()[0];
-        assert!(note.starts_with(&format!("Deck didn't accept a's receipt for commit {short}: it matches the newest commit in more than one folder")), "{note}");
+        assert!(note.starts_with(&format!("**I couldn't accept a's receipt for commit {short}.**\n\nHere's why: it matches the newest commit in more than one folder")), "{note}");
         assert!(
             note.contains("fix/a") && note.contains("fix/twin"),
             "{note}"
@@ -17546,7 +17866,7 @@ done
             crate::thread_git::Phase::Ready,
             "counts as Deck built"
         );
-        t.until(|| t.notes() == vec![NOT_SAID.to_string()]);
+        t.until(|| t.notes() == vec![quiet(crate::thread_git::ship::not_said())]);
         t.say("a", "@a Fix the alert, ship it");
         assert_eq!(
             t.workflow().unwrap().phase,
@@ -17618,10 +17938,11 @@ done
         let merging = t.workflow().unwrap();
         assert!(merging.pending(), "{:?}", merging.phase);
         assert_eq!(merging.relayed_by.as_deref(), Some("alfred"));
-        t.until(|| t.notes() == vec![format!("You told Alfred to ship PR #9001. Deck is merging commit {commit}; a newer commit would need your go-ahead again.")]);
+        t.until(|| t.notes() == vec![format!("**You told Alfred to ship PR #9001, so I'm on it.**\n\nI'm merging commit {commit}. A newer commit would need your go-ahead again.")]);
         // How it ends is said in Alfred's conversation too.
-        t.host.ship_report(&merging, "Merged PR #9001 into main at 12345678. Your Mac's main is updated. Awaiting your test.");
+        t.host.ship_report(&merging, "🎉 **PR #9001 is merged.**\n\nIt's ready for you to test.");
         assert_eq!(told(&t).len(), 2);
+        assert_eq!(told(&t)[1], "PR #9001 is merged.\n\nIt's ready for you to test.", "it may go out as a text message");
         t.finish();
     }
 
@@ -17776,8 +18097,8 @@ done
         t.host.thread_git.put("r", approved).unwrap();
         crate::thread_git::fake_checks(t.sha("a"), Checks::Running);
         t.say("a", "@a one more fix");
-        let gone = "PR #9004 has a new commit, so your go-ahead for bbbbbbbb no longer applies. Nothing was merged.";
-        t.until(|| t.notes() == vec![gone.to_string()]);
+        let gone = "PR #9004 has a new commit, so your go-ahead for bbbbbbbb no longer applies.\n\nNothing was merged.";
+        t.until(|| t.notes() == vec![quiet(crate::thread_git::ship::go_ahead_ended("PR #9004", "bbbbbbbb"))]);
         assert_eq!(told(&t).last().map(String::as_str), Some(gone));
         let now = t.workflow().unwrap();
         assert_eq!(
@@ -17950,11 +18271,11 @@ done
         let short_a = t.sha("a")[..8].to_ascii_lowercase();
         t.until(|| {
             t.notes()
-                == vec![crate::thread_git::ship::no_merge(
+                == vec![quiet(crate::thread_git::ship::no_merge(
                     &short_a,
                     "that commit is a's merge request in this thread, and only a can ship it",
                     crate::thread_git::ship::let_them_ship(),
-                )]
+                ))]
         });
         t.say("c", "@c ship it");
         assert_eq!(
@@ -17968,11 +18289,11 @@ done
         let short_c = t.sha("c")[..8].to_ascii_lowercase();
         t.until(|| {
             t.notes().last()
-                == Some(&crate::thread_git::ship::no_merge(
+                == Some(&quiet(crate::thread_git::ship::no_merge(
                     &short_c,
                     &crate::thread_git::ship::needs_full("c"),
                     "",
-                ))
+                )))
         });
         t.host
             .handle("r")
@@ -17991,11 +18312,11 @@ done
         );
         t.until(|| {
             t.notes().last()
-                == Some(&crate::thread_git::ship::no_merge(
+                == Some(&quiet(crate::thread_git::ship::no_merge(
                     &short_a,
                     &crate::thread_git::ship::needs_full("a"),
                     "",
-                ))
+                )))
         });
         assert_eq!(
             t.notes().len(),
@@ -18021,7 +18342,7 @@ done
         assert_eq!(t.workflow(), None);
         // The receipt line is hidden on screen, so Deck says why nothing happened.
         let short = t.sha("base")[..8].to_ascii_lowercase();
-        t.until(|| t.notes() == vec![format!("Deck didn't merge commit {short}: it is already on main in this thread's folder, so there is nothing to merge. Nothing was merged.")]);
+        t.until(|| t.notes() == vec![quiet(crate::thread_git::ship::no_merge(&short, "it is already on main in this thread's folder, so there is nothing to merge", ""))]);
         t.finish();
     }
 
@@ -18040,7 +18361,7 @@ done
         let in_flight = t.workflow().unwrap();
         assert!(in_flight.pending());
         t.say("b", "@b now yours");
-        t.until(|| t.notes() == vec!["Deck merges one pull request per thread at a time, and a's is in progress. b, end a reply with your Deck ship or Deck built line again after it lands.".to_string()]);
+        t.until(|| t.notes() == vec![quiet(crate::thread_git::ship::one_at_a_time("a", "b"))]);
         let now = t.workflow().unwrap();
         assert_eq!(
             (now.builder, now.head, now.generation),
@@ -18068,7 +18389,7 @@ done
             expected: Shown::Key(key.clone()),
         })
         .unwrap();
-        t.until(|| t.notes() == vec![crate::thread_git::ship::cancel_note(None)]);
+        t.until(|| t.notes() == vec![quiet(crate::thread_git::ship::cancel_note(None))]);
         // The background worker may already have confirmed it.
         assert!(matches!(
             t.workflow().unwrap().phase,
@@ -18271,7 +18592,7 @@ done
         t.runtime
             .block_on(t.host.advance_thread_merge("r".into(), job.clone()));
         t.until(|| {
-            t.notes() == vec!["Couldn't merge fix/a: Merge stopped before submission.".to_string()]
+            t.notes() == vec!["**I couldn't merge fix/a.**\n\nMerge stopped before submission.".to_string()]
         });
         assert_eq!(
             t.workflow().unwrap().phase,
@@ -18331,7 +18652,7 @@ done
         t.runtime
             .block_on(t.host.advance_thread_merge("r".into(), job.clone()));
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("Merged PR #42 into main at {at}. Your Mac's main is updated. Awaiting your test.")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}")]);
         assert_eq!(
             git(t.repo.root(), &["rev-parse", "HEAD"]),
             job.result_oid.clone().unwrap(),
@@ -18378,7 +18699,7 @@ done
             .display()
             .to_string();
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("Merged PR #42 into main at {at}. Your Mac's main wasn't updated: its main has commits that aren't on GitHub. Its files are as you left them. The task folder {shown} was kept: it has changes the pull request doesn't contain.")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nI didn't update the project folder on your Mac: its main has commits that aren't on GitHub. Your files there are as you left them.\n\nI kept the task folder {shown}: it has changes the pull request doesn't contain.\n\nMerge commit {at}")]);
         assert!(Path::new(&job.root).is_dir());
         assert_eq!(
             t.workflow().unwrap().phase,
@@ -18411,7 +18732,7 @@ done
             .display()
             .to_string();
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("Merged PR #42 into main at {at}. Your Mac's main is updated. Awaiting your test. The task folder {shown} was kept: its agent was still working in it.")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nI kept the task folder {shown}: its agent was still working in it.\n\nMerge commit {at}")]);
         assert!(
             Path::new(&job.root).is_dir(),
             "never deleted under a running turn"
@@ -18470,6 +18791,26 @@ done
     }
 
     #[test]
+    fn decks_notes_carry_emojis_when_the_emoji_layer_or_the_thread_asks() {
+        use apex_core::telemetry_layer::TelemetryLayerMode::{Full, Minimal, Off};
+        let t = ship_thread("note-emojis", &["a"], &[("a", apex_core::Access::Full, &[])]);
+        let note = crate::thread_git::ship::not_said();
+        let post = || {
+            t.runtime.block_on(t.host.deck_note("r", note.clone())).unwrap();
+            t.notes().pop().unwrap()
+        };
+        assert_eq!(post(), quiet(note.clone()), "both off");
+        for mode in [Minimal, Full] {
+            t.host.settings_telemetry_layer_set(mode).unwrap();
+            assert_eq!(post(), note, "{mode:?}");
+        }
+        t.host.settings_telemetry_layer_set(Off).unwrap();
+        assert_eq!(post(), quiet(note.clone()), "off again");
+        assert!(t.host.deck_emojis(&RoomOptions { status_emojis: true, ..RoomOptions::default() }));
+        t.finish();
+    }
+
+    #[test]
     fn a_closed_thread_still_gets_the_note() {
         let t = ship_thread(
             "merge-note-closed",
@@ -18484,7 +18825,7 @@ done
             .block_on(t.host.advance_thread_merge("r".into(), job));
         let saved = t.host.store.room("r").unwrap().unwrap();
         let deck = apex_core::Speaker::Bot(ParticipantId::new("deck"));
-        assert!(saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == format!("Merged PR #42 into main at {at}. Your Mac's main is updated. Awaiting your test.")), "{:?}", saved.snapshot.transcript);
+        assert!(saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}")), "{:?}", saved.snapshot.transcript);
         t.finish();
     }
 
@@ -19675,6 +20016,7 @@ done
             watchdog_managed: false,
             cwd: saved.cwd.as_ref().map(PathBuf::from),
             path: Some(format!("{}:/usr/bin:/bin", bin.display())),
+            find_path: None,
             codex_hook: None,
             temp: None,
             process_registry: None,

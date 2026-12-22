@@ -22,6 +22,12 @@
   - **Data directory isolation:** Run only one dev instance at a time against the shared data directory, or pass a worktree-specific path (`APEX_DECK_DATA_DIR="$HOME/Library/Application Support/dev.apexdeck.app.<name>"`) when running multiple instances concurrently.
 - **Production `.dmg` release checkout:** `$HOME/Downloads/apex-deck/release`
   - Treat this as a separate checkout used only for `.dmg` release builds, never as a subfolder of the dev repository.
+- **Windows PC paths:** The commands in this file use the Mac paths. On the Windows PC, use these instead (Git Bash syntax; quote them, because some contain spaces):
+  - Main clone: `"$HOME/OneDrive/Desktop/Apex Deck"`. Use it for `git worktree` and branch commands, not for development.
+  - Task worktrees: `"$HOME/OneDrive/Desktop/Apex Deck-worktrees/<name>"`. Never put a worktree directly on the Desktop.
+  - Dev checkout: `"D:/apex-deck-dev"`, on branch `dev/windows-hmr`. Start the dev app there with `npm run desktop:dev` and leave `APEX_DECK_DATA_DIR` unset, so it uses the separate Dev-HMR data.
+  - After a merge, replace cleanup step 5 with: confirm the dev checkout is on `dev/windows-hmr` with no modified tracked files (stop and report otherwise), then run `git -C "D:/apex-deck-dev" fetch origin` and `git -C "D:/apex-deck-dev" merge --ff-only origin/main`.
+  - The `.dmg` release checkout is Mac-only.
 - **Preserve shared state:** Run `git status` before editing files or changing git state.
 - **Task isolation (default):** Always fetch first, branch from `origin/main` into an absolute sibling worktree directory, and install dependencies before running checks:
   1. `git fetch origin`
@@ -35,6 +41,15 @@
   3. Remove the worktree: `git -C "$HOME/Downloads/apex-deck" worktree remove "$HOME/Downloads/apex-deck-worktrees/<name>"`. If it refuses due to modified or untracked files, stop and report. Never add `--force`.
   4. Delete the branch: `git -C "$HOME/Downloads/apex-deck" branch -D <type>/<name>` and `git -C "$HOME/Downloads/apex-deck" push origin --delete <type>/<name>`. A "remote ref does not exist" error means it was already deleted and is fine.
   5. Update the dev checkout: in `$HOME/Downloads/apex-deck`, confirm it is on `main` with no modified tracked files (stop and report otherwise), then run `git -C "$HOME/Downloads/apex-deck" pull --ff-only`.
+
+---
+
+## Side projects stay out of this repo
+
+- This repo is only for Apex Deck's own code, tests, and docs.
+- Personal tools and agent side work (for example a bug finder's brief, scripts, findings, logs, or screenshots) go in their own folder directly under the user's home folder, such as `$HOME/apex-finder`. Never put them in this repo, its branches, or its worktrees.
+- A side project may use a worktree as a copy of the app to read or test, but must keep its own files outside it.
+- If it isn't clear whether something belongs here, ask the user before creating it.
 
 ---
 
@@ -89,6 +104,3 @@ Share Tailscale links rather than `localhost` so previews work across Macs and p
 - Give each new host subsystem its own module and state.
 - Keep command admission and subsystem wiring in `Host`.
 - Co-locate event reduction and persistence with the subsystem that owns them.
-
-
-Once you commit this, run `git check-ignore release` inside `$HOME/Downloads/apex-deck` to verify `release/` is ignored (and add it to `.gitignore` if not). If you later run `tailscale serve --help` and `tailscale funnel --help`, you can swap in the exact targeted `off` flags and Funnel ports so agents don't have to look them up each session.

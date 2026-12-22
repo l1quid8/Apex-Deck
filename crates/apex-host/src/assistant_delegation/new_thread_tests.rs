@@ -367,12 +367,19 @@ fn note_saved_while_waiting_for_a_slot_survives() {
     assert_eq!(finished.result_data.as_ref().unwrap()["queuedNotes"], json!(["Keep the old login page."]));
 }
 
+/// Where a held command and its test signal each other. A project command on
+/// Linux runs in a jail with its own `/tmp`, so the files have to be in the
+/// repository's `.git`, which that jail shares with every checkout of it.
+fn hold_dir(f: &Fixture) -> std::path::PathBuf {
+    f.base.join("repo").join(".git")
+}
+
 /// Holds the worktree's `npm ci` open until the returned file is written, and
 /// returns once setup is inside it.
 fn dispatch_and_hold_worktree_setup(f: &Fixture) -> (AssistantTask, std::path::PathBuf) {
     let root = std::path::Path::new(&f.input.project.cwd);
-    let entered = f.base.join("setup-entered");
-    let release = f.base.join("setup-release");
+    let entered = hold_dir(f).join("setup-entered");
+    let release = hold_dir(f).join("setup-release");
     std::fs::write(root.join("hold.js"), format!(
         "const fs=require('fs');fs.writeFileSync({},'');const end=Date.now()+60000;const wait=()=>{{if(!fs.existsSync({})&&Date.now()<end)setTimeout(wait,20)}};wait();",
         json!(entered.to_string_lossy()), json!(release.to_string_lossy()),
@@ -468,7 +475,7 @@ fn note_saved_during_capture(mode: TaskMode) {
         queued = f.host.assistant_tasks.set_result_data(&queued.id, queued.revision, &queued.owner, Some(data)).unwrap();
     }
     let root = std::path::Path::new(&f.input.project.cwd);
-    let (script, entered, release) = (f.base.join("hold.sh"), f.base.join("capture-entered"), f.base.join("capture-release"));
+    let (script, entered, release) = (hold_dir(&f).join("hold.sh"), hold_dir(&f).join("capture-entered"), hold_dir(&f).join("capture-release"));
     std::fs::write(&script, format!(
         "touch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done\ncat\n",
         entered.display(), release.display(),

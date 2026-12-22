@@ -415,7 +415,7 @@ fn delegate_copying(
         Ok(agent)
     };
     runtime
-        .begin_delegation_with_copies(&lead.config.id, turn, target, assignment, save, &|_| {}, Some((&make, apex_core::agent_copies::MAX_COPIES_PER_AGENT)))
+        .begin_delegation_with_copies(&lead.config.id, turn, target, assignment, save, &|_| {}, Some((&make, apex_core::agent_copies::DEFAULT_COPIES_PER_AGENT)))
         .now_or_never()
         .expect("admission waited for an active provider call")
 }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { decisionPlace, suggestionsMode, visibleReply } from '../src/replyDecision.ts';
+import { actOnDecision, decisionPlace, suggestionsMode, visibleReply } from '../src/replyDecision.ts';
 import { gitCardBranchActions, gitCardReply } from '../src/gitChanges.ts';
 import { withAppearanceApp } from './helpers/appearance-app.mjs';
 
@@ -32,15 +32,20 @@ const cards = {
   ship_waiting:{kind:'merge',question:'Merge into main once the checks pass?',context:'PR #84 · 3 checks are still running',primary:'Merge when checks pass',pr:84,status:[{label:'Checks',text:'3 still running, 23 passed',state:'wait'},{label:'Required checks',text:'waiting for all-checks-passed',state:'wait'},{label:'Conflicts',...clean},{label:'Review',text:'not required',state:'ok'}]},
   merging:{question:'Merging…',cancellable:true,context:'Waiting for checks on PR #84…'},
   question:{question:'Add a timestamp to the trace?',primary:'Add logging',to:'bot',prompt:'Add logging'},
+  pick:{kind:'question',question:'Which layout should the phone card use?',primary:'Stacked rows (Recommended)',to:'bot',prompt:'Stacked rows (Recommended)',choices:['Stacked rows (Recommended)','Two columns','Keep current'],turns:1},
   fix_checks:{question:'Send the failed check to the builder?',primary:'Ask agent to fix',detail:'Windows failed'}
 };
 const listeners = new Set();
 function changed(){ for (const cb of listeners) cb({replySuggestions:mode}); }
 window.scene = next => {kind=next;changed();};
 window.actions=[];window.expected=[];
+window.askForm=()=>recordQuestion('r',{type:'question_requested',id:'bot',request:'q-1',questions:[
+  {header:'Latency',question:'What latency should we aim for?',multi_select:false,options:[{label:'50 ms (Recommended)',description:'Matches desktop today.'},{label:'80 ms',description:'Easier over busy Wi-Fi.'}]},
+  {header:'Devices',question:'Which devices must pass?',multi_select:true,options:[{label:'iPhone'},{label:'iPad'}]}]});
 window.steps=()=>recordQuestion('r',{type:'next_steps',id:'bot',steps:[{label:'Measure',prompt:'Measure again'},{label:'Blue',prompt:'I prefer blue'},{label:'Red',prompt:'I prefer red'}],pending:false});
 const backend = {...await getBackend(),demo:false,
   roomState:async()=>({snapshot,active:[],approvals:[],questions:[],mounts:[]}),roomClose:async()=>{},
+  roomAnswer:async(id,request,answers)=>{window.actions.push({request,answers});recordQuestion('r',{type:'question_resolved',id:'bot',request});},
   onSettingsChanged:async cb=>{listeners.add(cb);return ()=>listeners.delete(cb);},
   call:async(cmd,args)=>{
     if(cmd==='settings_load') return {replySuggestions:mode};
@@ -96,6 +101,28 @@ test('Deck asks and the trailing Git receipt are both hidden', () => {
   assert.equal(visibleReply(`${withContext}\nDeck built ${sha}`), 'Done.');
   assert.equal(visibleReply(noQuestionMark), noQuestionMark);
   assert.equal(visibleReply(`${noQuestionMark}\nDeck built ${sha}`), noQuestionMark);
+  const several = 'Done.\nDeck asks: Which layout should the phone card use? | Stacked rows | Two columns | Keep current';
+  assert.equal(visibleReply(several), 'Done.');
+  assert.equal(visibleReply(`${several}\nDeck built ${sha}`), 'Done.');
+});
+
+test('a typed answer goes as the person\'s own message, and only an offered label carries the decision key', async () => {
+  const decision = {key:'k',kind:'question',question:'Which?',to:'bot',prompt:'Rows',choices:['Rows','Columns'],turns:1,dismissible:true,cancellable:false};
+  const calls = [];
+  let live = decision;
+  const backend = {call:async(cmd,args)=>{ if(cmd==='room_reply_decision') return {decision:live}; calls.push(args); return {}; }};
+  const act = answer => actOnDecision(backend,'r',{decision},false,answer);
+  await act({choice:'Columns'});
+  assert.deepEqual(calls.pop(),{id:'r',targets:['bot'],text:'Columns',decisionKey:'k'});
+  await act({typed:'  Rows, but tighter '});
+  const {clientMessageId,...typed} = calls.pop();
+  assert.ok(clientMessageId);
+  assert.deepEqual(typed,{id:'r',targets:['bot'],text:'Rows, but tighter',maxBotHops:0,keepDefault:true});
+  await assert.rejects(act({choice:'Neither'}),/not offered/);
+  await assert.rejects(act({typed:'  '}),/Type an answer/);
+  live = {...decision,key:'newer'};
+  await assert.rejects(act({typed:'Too late'}),/changed/);
+  assert.equal(calls.length,0);
 });
 
 test('receipts with a short or uppercase id or a closing period are hidden, others stay', () => {
@@ -243,11 +270,57 @@ test('desktop switches suggestion modes, dispatches once and keeps Cancel access
     await run('window.scene("question")');await until('!!document.querySelector(".reply-decision .dismiss")');
     await click(card+' .dismiss');await until('!document.querySelector(".reply-decision")');
     assert.equal(await run('window.actions.at(-1)'),'question-1');
+    // Several answers: the question form's look, one tap or your own words, and nothing sent by Not yet.
+    const ask = '.bubble.bot.completed[data-seq="1"] .reply-question';
+    await run('window.scene("pick")');await until('!!document.querySelector('+JSON.stringify(ask)+')');
+    assert.equal(await run('document.querySelector(".reply-decision")'),null);
+    assert.deepEqual(await run('[...document.querySelectorAll(".reply-question [role=radio] .qform-text")].map(e=>e.firstChild.textContent)'),['Stacked rows','Two columns','Keep current']);
+    assert.equal(await run('document.querySelectorAll(".reply-question .qform-rec").length'),1);
+    assert.match(await run('document.querySelector(".reply-question").textContent'),/Builder asksQuestionNot yet.*Turn ended · answer anytime/);
+    await shot('desktop-reply-question');
+    await run('(()=>{const b=document.querySelectorAll(".reply-question [role=radio]")[1];b.click();b.click();})()');
+    await until('!document.querySelector(".reply-question")');
+    assert.deepEqual(await run('window.actions.at(-1)'),{id:'r',text:'Two columns',targets:['bot'],decisionKey:'pick-1'});
+    await run('window.scene("pick")');await until('!!document.querySelector(".reply-question")');
+    await run('(()=>{const el=document.querySelector(".reply-question input");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(el,"Rows, but tighter");el.dispatchEvent(new Event("input",{bubbles:true}));})()');
+    await until('!!document.querySelector(".reply-question .qform-other button")');
+    assert.ok(await run('(()=>{const row=document.querySelector(".reply-question .qform-other");return row.querySelector("input").offsetWidth>row.querySelector("button").offsetWidth*2;})()'),'what you type stays readable beside Send');
+    await shot('desktop-reply-question-typed');
+    await click(ask+' .qform-other button');await until('!document.querySelector(".reply-question")');
+    assert.deepEqual(await run('(({clientMessageId,...rest})=>rest)(window.actions.at(-1))'),{id:'r',text:'Rows, but tighter',targets:['bot'],maxBotHops:0,keepDefault:true});
+    await run('window.scene("pick")');await until('!!document.querySelector(".reply-question")');
+    await click(ask+' .qform-skip');await until('!document.querySelector(".reply-question")');
+    assert.equal(await run('window.actions.at(-1)'),'pick-1');
     // Deck accepted reply 0's receipt; the newer reply 1 never takes the merge card.
     await run('window.acceptedSeq=0;window.scene("merge")');
     await until('!!document.querySelector(\'.bubble.bot.completed[data-seq="0"] .reply-decision\')');
     assert.equal(await run('document.querySelectorAll(".reply-decision").length'),1);
     assert.equal(await run('!!document.querySelector('+JSON.stringify(card)+')'),false,'the newer reply has no merge card');
+  `, { plugins: [fixture] });
+});
+
+test('the mid-turn question form takes a pick, several picks and typed answers, and Skip', { timeout: 150000 }, async () => {
+  await withAppearanceApp('question-form-desktop', String.raw`
+    const type = async text => { await run('(()=>{const el=document.querySelector(".qform-ask input");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(el,'+JSON.stringify(text)+');el.dispatchEvent(new Event("input",{bubbles:true}));})()');await until('!!document.querySelector(".qform-ask .qform-other button")'); };
+    const click = selector => run('document.querySelector('+JSON.stringify(selector)+').click()');
+    await run('window.scene("none");window.askForm()');
+    await until('!!document.querySelector(".composer .qform-ask, .composer-input .qform-ask")');
+    assert.deepEqual(await run('[...document.querySelectorAll(".qform-ask .qform-mark")].map(e=>e.textContent)'),['1','2'],'single answers show their number key');
+    await shot('desktop-question-form');
+    await click('.qform-ask .qform-option');
+    await until('document.querySelector(".qform-ask .qform-q").textContent==="Which devices must pass?"');
+    await click('.qform-ask .qform-option');
+    await type('Older iPhones');
+    assert.ok(await run('(()=>{const row=document.querySelector(".qform-ask .qform-other");return row.querySelector("input").offsetWidth>row.querySelector("button").offsetWidth*2;})()'));
+    await shot('desktop-question-form-several');
+    await click('.qform-ask .qform-other button');
+    await until('document.querySelector(".qform-ask .qform-so-far").textContent.includes("Older iPhones")');
+    await click('.qform-ask .qform-foot .primary');
+    await until('!document.querySelector(".qform-ask")');
+    assert.deepEqual(await run('window.actions.at(-1)'),{request:'q-1',answers:[['50 ms (Recommended)'],['iPhone','Older iPhones']]});
+    await run('window.askForm()');await until('!!document.querySelector(".qform-ask")');
+    await click('.qform-ask .qform-skip');await until('!document.querySelector(".qform-ask")');
+    assert.deepEqual(await run('window.actions.at(-1)'),{request:'q-1',answers:null});
   `, { plugins: [fixture] });
 });
 

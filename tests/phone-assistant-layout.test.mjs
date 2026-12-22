@@ -155,6 +155,8 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         await run(()=>document.querySelector('.ph-working-toggle').click());
         await wait(()=>document.querySelector('.ph-working-toggle').getAttribute('aria-expanded')==='true');
         assert.match(await run(()=>document.querySelector('.ph-progress').textContent),/preparing a reply/);
+        const order=await run(()=>{const box=s=>document.querySelector('.ph-live '+s).getBoundingClientRect();return {name:box('.ph-by').bottom,top:box('.ph-progress').top,bottom:box('.ph-progress').bottom,line:box('.ph-working').top,lineEnd:box('.ph-working').bottom,queued:box('.ph-queued-count').top};});
+        assert.ok(order.name<=order.top&&order.bottom<=order.line&&order.lineEnd<=order.queued,'the work opens above the working line and the queue stays below: '+JSON.stringify(order));
         await run(()=>document.querySelector('.ph-stop').click());
         await wait(()=>window.fixture.stopped.length===1);
         assert.deepEqual(await run(()=>window.fixture.stopped),['active']);
@@ -247,6 +249,18 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           f.setTranscript(f.longTranscript,[]);
         });
         await wait(()=>!!document.querySelector('[data-message-id="history-23"]'));
+        await run(()=>{const f=window.fixture;f.setTranscript(f.longTranscript,[f.newActive]);});
+        await wait(()=>!!document.querySelector('.ph-live'));
+        const settled=()=>run(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve([document.querySelector('.ph-working').getBoundingClientRect().bottom,document.querySelector('.ph-composer').getBoundingClientRect().top])))));
+        const [folded]=await settled();
+        for(const expanded of ['true','false']){
+          await run(()=>document.querySelector('.ph-working-toggle').click());
+          await wait(expanded==='true'?()=>!!document.querySelector('.ph-live .ph-progress'):()=>!document.querySelector('.ph-live .ph-progress'));
+          const [line,composer]=await settled();
+          assert.ok(Math.abs(line-folded)<=1&&line<=composer,'opening or folding the work leaves the working line under the thumb: '+JSON.stringify({expanded,folded,line,composer}));
+        }
+        await run(()=>{const f=window.fixture;f.setTranscript(f.longTranscript,[]);});
+        await wait(()=>!document.querySelector('.ph-live'));
         await run(()=>{const list=document.querySelector('.apex-agent-tabpanel');list.dispatchEvent(new WheelEvent('wheel',{bubbles:true}));list.scrollTop=0;list.dispatchEvent(new Event('scroll'));window.fixture.type('Return to the newest message');});
         await wait(()=>!document.querySelector('.assistant-phone-send').disabled);
         await run(()=>document.querySelector('.assistant-phone-send').click());

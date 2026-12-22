@@ -83,7 +83,8 @@ impl ProjectCommand {
         // jails; other platforms cannot launch a command constructed before taint.
         let folder=self.folder.canonicalize()?;
         super::check_project(&self.data,&folder).map_err(io::Error::other)?;
-        command.current_dir(&folder);
+        // Windows' verbatim form is not a folder `cmd.exe`, and so npm, can work in.
+        command.current_dir(crate::assistant_git::external_path(&folder));
         let input=self.input.take();
         let stdin=if input.is_some(){Stdio::piped()}else{self.stdin.take().unwrap_or_else(||if output {Stdio::null()}else{Stdio::inherit()})};
         Ok(SpawnConfig { command, data:self.data.clone(), folder, writable:std::mem::take(&mut self.writable), readable:std::mem::take(&mut self.readable),

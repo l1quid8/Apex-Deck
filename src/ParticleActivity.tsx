@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { CompanionDirector, createCompanionRng } from "./liveCompanionEngine";
 import { ThinkingGlyph } from "./ThinkingGlyph";
+import type { CompanionMode } from "./liveCompanionState";
 import type { ThinkingIndicator } from "./thinkingMotion";
 
 interface PhraseContext {
@@ -25,7 +26,7 @@ function WorkingPhrase({ phrases, activity }: PhraseContext) {
       timer = window.setTimeout(() => {
         if (!document.hidden && !motion?.matches) setPhrase(director.nextPhrase(context.current.phrases, context.current.activity));
         schedule();
-      }, director.nextTransformDelay());
+      }, director.nextPhraseDelay());
     };
     schedule();
     document.addEventListener("visibilitychange", schedule);
@@ -40,10 +41,15 @@ function WorkingPhrase({ phrases, activity }: PhraseContext) {
   return <span className="lc-phrase" aria-hidden="true">{phrase}</span>;
 }
 
-/** Only for ordinary work. Keep the real status stable for assistive technology. */
-export function ParticleActivity({ runKey, prefs, status, phrases, activity }: PhraseContext & {
+/**
+ * One particle for the whole turn. Only the words beside it change with the mode:
+ * rotating phrases for ordinary work, the real status for everything else. The
+ * status is announced from one place, so the visible words stay decorative.
+ */
+export function ParticleActivity({ runKey, prefs, mode = "full", status, phrases, activity }: PhraseContext & {
   runKey: string;
   prefs: ThinkingIndicator;
+  mode?: CompanionMode;
   status: string;
 }) {
   // The phrase's shimmer band takes its tint from the saved colour; while the
@@ -51,9 +57,11 @@ export function ParticleActivity({ runKey, prefs, status, phrases, activity }: P
   const shell = useRef<HTMLSpanElement | null>(null);
   const ink = { "--lc-ink": prefs.hex } as CSSProperties;
   return (
-    <span ref={shell} key={runKey} className="lc" data-mode="full" data-cycle={prefs.cycle ? "true" : undefined} style={ink}>
-      <ThinkingGlyph runKey={runKey} prefs={prefs} shell={shell} />
-      <WorkingPhrase key={phrases?.join("|")} phrases={phrases} activity={activity} />
+    <span ref={shell} key={runKey} className="lc" data-mode={mode} data-cycle={prefs.cycle ? "true" : undefined} style={ink}>
+      <ThinkingGlyph runKey={runKey} prefs={prefs} shell={shell} still={mode === "waiting"} />
+      {mode === "full"
+        ? <WorkingPhrase key={phrases?.join("|")} phrases={phrases} activity={activity} />
+        : <span className="lc-phrase" aria-hidden="true">{status}</span>}
       <span className="lc-sr" role="status">{status}</span>
     </span>
   );

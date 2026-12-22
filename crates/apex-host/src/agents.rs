@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 use apex_core::AgentTool;
 use serde::Serialize;
@@ -113,25 +115,73 @@ fn probe_with_shell(shell: &str, programs: &[&str]) -> Option<Vec<String>> {
     )
 }
 
-/// The PATH the user's own terminal has, read once. On macOS and Linux it
-/// comes from their login shell. Windows has no login shell to ask, so it is
-/// the app's own PATH followed by the saved machine and user PATH (what a new
-/// terminal gets) and npm's global folder. `None` if it could not be read;
-/// callers then keep the app's PATH.
+/// The PATH the user's own terminal has, remembered once it has been read. On
+/// macOS and Linux it comes from their login shell. Windows has no login shell
+/// to ask, so it is the app's own PATH followed by the saved machine and user
+/// PATH (what a new terminal gets) and npm's global folder. `None` if it could
+/// not be read; callers then keep the app's PATH, and must ask again next time
+/// rather than keep the `None`: a busy machine can fail to answer once.
 pub fn login_path() -> Option<String> {
-    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            #[cfg(windows)]
-            {
-                Some(windows_path::read())
+    static REMEMBERED: RememberedPath = RememberedPath::new(Duration::from_secs(30));
+    REMEMBERED.get(|| {
+        #[cfg(windows)]
+        {
+            Some(windows_path::read())
+        }
+        #[cfg(not(windows))]
+        {
+            read_login_path(&user_shell())
+        }
+    })
+}
+
+/// A PATH that is read until one read succeeds, then never again.
+struct RememberedPath {
+    found: OnceLock<String>,
+    /// When the last read failed. Held during a read, so only one runs at a time.
+    failed_at: Mutex<Option<Instant>>,
+    has_failed: AtomicBool,
+    /// How long to wait after a failed read before the next one.
+    retry_after: Duration,
+}
+
+impl RememberedPath {
+    const fn new(retry_after: Duration) -> Self {
+        Self { found: OnceLock::new(), failed_at: Mutex::new(None), has_failed: AtomicBool::new(false), retry_after }
+    }
+
+    /// `read` can take five seconds, so everyone waits only for the first one.
+    /// After a failure one caller reads again and the rest get `None` at once.
+    fn get(&self, read: impl FnOnce() -> Option<String>) -> Option<String> {
+        if let Some(path) = self.found.get() {
+            return Some(path.clone());
+        }
+        let mut failed_at = if self.has_failed.load(Ordering::Acquire) {
+            match self.failed_at.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return self.found.get().cloned(),
             }
-            #[cfg(not(windows))]
-            {
-                read_login_path(&user_shell())
+        } else {
+            self.failed_at.lock().unwrap_or_else(PoisonError::into_inner)
+        };
+        // Another caller may have finished a read while this one waited.
+        if let Some(path) = self.found.get() {
+            return Some(path.clone());
+        }
+        if failed_at.is_some_and(|at| at.elapsed() < self.retry_after) {
+            return None;
+        }
+        // Async code asks too. Let its worker's other tasks move on meanwhile.
+        match crate::authority_reads::blocking_document_io(read) {
+            Some(path) => Some(self.found.get_or_init(|| path).clone()),
+            None => {
+                *failed_at = Some(Instant::now());
+                self.has_failed.store(true, Ordering::Release);
+                None
             }
-        })
-        .clone()
+        }
+    }
 }
 
 /// The PATH to search for installed tools: the login PATH when known, else the app's own.
@@ -220,11 +270,11 @@ fn read_login_path(shell: &str) -> Option<String> {
 /// because shell startup files can hang.
 fn run_with_deadline(command: &mut Command) -> Option<String> {
     let mut child = command.spawn().ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() >= deadline => {
+            Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -357,6 +407,104 @@ mod tests {
         let path = read_login_path("/bin/sh").unwrap();
         assert!(path.split(':').any(|dir| dir == "/usr/bin" || dir == "/bin"), "{path}");
         assert!(read_login_path("/usr/bin/fish").is_none());
+    }
+
+    /// Seen on an overloaded Mac: the one read at start timed out, and no
+    /// tool in Homebrew's folder could be found until the daemon restarted.
+    #[test]
+    fn a_shell_that_timed_out_is_asked_again_until_it_answers_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("apex-deck-slow-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (shell, runs) = (dir.join("sh"), dir.join("runs"));
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\necho run >> '{0}'\n[ $(wc -l < '{0}') -gt 1 ] || exec sleep 60\necho APEXPATH:/opt/homebrew/bin:/usr/bin\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let read = || read_login_path(shell.to_str().unwrap());
+        let count = || std::fs::read_to_string(&runs).unwrap_or_default().lines().count();
+
+        let remembered = RememberedPath::new(Duration::ZERO);
+        assert_eq!(remembered.get(read), None, "the first read hangs");
+        // More than one try, because the machine running this may itself be busy.
+        let found = (0..5).find_map(|_| remembered.get(read));
+        assert_eq!(found.as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+
+        let asked = count();
+        assert_eq!(remembered.get(read), found);
+        assert_eq!(count(), asked, "a PATH that was read is not read again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_read_is_not_repeated_until_the_wait_is_over() {
+        let remembered = RememberedPath::new(Duration::from_millis(200));
+        assert_eq!(remembered.get(|| None), None);
+        assert_eq!(remembered.get(|| panic!("asked again too soon")), None);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(remembered.get(|| Some("/found".into())).as_deref(), Some("/found"));
+    }
+
+    #[test]
+    fn only_one_caller_retries_and_the_others_do_not_wait_for_it() {
+        use std::sync::mpsc::channel;
+        let remembered = RememberedPath::new(Duration::ZERO);
+        assert_eq!(remembered.get(|| None), None);
+        let ((started, has_started), (release, released)) = (channel(), channel::<()>());
+        std::thread::scope(|scope| {
+            let retry = scope.spawn(|| {
+                remembered.get(move || {
+                    started.send(()).unwrap();
+                    let _ = released.recv_timeout(Duration::from_secs(20));
+                    Some("/found".into())
+                })
+            });
+            has_started.recv().expect("a later call must read again");
+            assert_eq!(remembered.get(|| panic!("a second shell was started")), None);
+            release.send(()).unwrap();
+            assert_eq!(retry.join().unwrap().as_deref(), Some("/found"));
+        });
+        assert_eq!(remembered.get(|| panic!("read again after a success")).as_deref(), Some("/found"));
+    }
+
+    /// Host and the gateway ask from async code, where a blocked worker holds up unrelated work.
+    #[test]
+    fn a_slow_read_leaves_the_async_worker_free_for_other_tasks() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let (other_ran, has_other_run) = std::sync::mpsc::channel();
+        let found = runtime.block_on(async {
+            tokio::spawn(async move {
+                tokio::spawn(async move { other_ran.send(()).unwrap() });
+                RememberedPath::new(Duration::ZERO)
+                    .get(|| has_other_run.recv_timeout(Duration::from_secs(10)).ok().map(|()| "/found".into()))
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(found.as_deref(), Some("/found"), "the read held up the other task");
+    }
+
+    /// Nothing is known yet at start, so falling back would lose tools that are there.
+    #[test]
+    fn callers_during_the_first_read_wait_for_its_answer() {
+        let remembered = RememberedPath::new(Duration::ZERO);
+        let (started, has_started) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                remembered.get(move || {
+                    started.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    Some("/found".into())
+                })
+            });
+            has_started.recv().unwrap();
+            assert_eq!(remembered.get(|| panic!("a second shell was started")).as_deref(), Some("/found"));
+        });
     }
 
     #[test]

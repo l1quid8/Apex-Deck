@@ -135,7 +135,7 @@ import { MediaPinContext } from "../media/MediaView";
 import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
-import { canNavigateThreadCitation, isThreadCitationUrl, parseThreadCitationLink, SUB_THREADS_CAPABILITY, subThreadKey, type SubThreadDeletePreview } from "../subThreads";
+import { canNavigateThreadCitation, isThreadCitationUrl, ONE_LEVEL_MAX, parseThreadCitationLink, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadTarget } from "../subThreads";
 import { AgentSheet } from "./AgentSheet";
 import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
@@ -792,6 +792,10 @@ export function PhoneApp() {
   const [quotes, setQuotes] = useState<Record<string, ReplyQuote[]>>({});
   /** The Retry or Revert question open under a message. */
   const [goingBack, setGoingBack] = useState<GoingBack | null>(null);
+  /** Add to sub-thread's choice, when the open thread already has some: where the highlighted quote goes. */
+  const [subThreadPick, setSubThreadPick] = useState<null | { key: string; parent: AssistantVisiblePane; hostId: string; anchor?: SubThreadAnchor; quote: ReplyQuote; targets: SubThreadTarget[] }>(null);
+  /** A sub-thread is being made; a second tap does nothing. */
+  const subThreadBusy = useRef(false);
   /** A pin or unpin is on its way; one at a time, as on the desktop. */
   const { actions: pinActions, pending: pinning } = useThreadPinActions();
   const [approvalStays, setApprovalStays] = useState<Record<string, boolean>>({});
@@ -3083,21 +3087,31 @@ export function PhoneApp() {
     }
   }
 
-  /** A one-level sub-thread under a Work thread, on the same machine and project. Saved like a new
-      thread: the host catalog on a server, the Mac's saved thread list otherwise. */
-  async function subThreadFrom(parent: Pane) {
-    if (parent.parentId) return;
+  /** A one-level sub-thread under the given thread, on the same machine and project. A thread in the
+   *  saved list is saved like a new thread: the host catalog on a server, the Mac's saved thread list
+   *  otherwise. A chat, or a Work thread made from one, lives only in its machine's list. A quote waits
+   *  in the new thread's box; nothing is sent. */
+  async function subThreadFrom(parent: AssistantVisiblePane, request: SubThreadRequest = {}) {
+    if (subThreadBusy.current) return;
     const hId = sessionHost(parent);
+    const saved = panes.some((item) => item.id === parent.id && sessionHost(item) === hId);
+    if (parent.parentId || findRoom(chatView, hId, parent.id)?.parentId) return;
     const host = hId ? phoneHost(hId) : null;
     if (!host || toLink(host.connection.get().status) !== "online") { setNotice("Connect to this machine first."); return; }
     if (host.backend.supports?.(SUB_THREADS_CAPABILITY) !== true) { setNotice("This machine doesn't support sub-threads yet."); return; }
-    const serverCatalog = host.machine.kind === "server" && host.supports("chat_rooms");
+    const rights = saved ? null : rightsOf(hId);
+    if (rights && !rights.post) { setNotice(rights.postWhy); return; }
+    const serverCatalog = !saved || (host.machine.kind === "server" && host.supports("chat_rooms"));
     if (!serverCatalog && (!mac || mac.status !== "online")) { setNotice(mac ? downLine(mac) : "Pair this phone with your Mac before saving a thread."); return; }
     const id = crypto.randomUUID();
+    subThreadBusy.current = true;
     try {
-      await host.backend.call("sub_thread_create", { parentId: parent.id, id });
+      // The anchor is both numbers or neither.
+      await host.backend.call("sub_thread_create", { parentId: parent.id, id, ...(request.anchor ? { fromSeq: request.anchor.fromSeq, fromOriginSeq: request.anchor.fromOriginSeq } : {}) });
+      let childHost = hId;
       if (!serverCatalog) {
         const child: Pane = { id, workspaceId: parent.workspaceId, kind: "chat", title: "New sub-thread", parentId: parent.id, activeAt: Date.now(), ...(parent.mount ? { mount: parent.mount } : {}) };
+        childHost = sessionHost(child);
         try {
           await saveSession((current) => current.panes.some((item) => item.id === id) ? current : { ...current, panes: [...current.panes, child] });
         } catch (error) {
@@ -3105,12 +3119,48 @@ export function PhoneApp() {
           throw error;
         }
       }
-      await refreshChats(hId).catch(() => null);
+      const listed = await refreshChats(hId).catch(() => null);
+      // The key `openKey` will be for the child once it is open.
+      if (request.quote) addSubThreadQuote(threadKey({ id }, childHost), request.quote);
       setFolded((all) => ({ ...all, [`sub:${subThreadKey(hId, parent.id)}`]: false }));
-      openThread(id);
+      if (saved) openThread(id);
+      else if (listed?.some((row) => row.id === id)) openChatRow({ hostId: hId, id });
+      else setNotice("The sub-thread was created, but this phone couldn't load it yet. Open it from Threads.");
     } catch (error) {
       setNotice(`Could not create sub-thread: ${words(error)}`);
+    } finally {
+      subThreadBusy.current = false;
     }
+  }
+
+  function addSubThreadQuote(key: string, quote: ReplyQuote) {
+    setQuotes((all) => ({ ...all, [key]: withQuote(all[key] ?? [], quote) }));
+  }
+
+  /** The icon under a reply (no `part`) starts a sub-thread from it. Add to sub-thread quotes the `part`
+   *  into a new one, or asks which when the thread already has some. */
+  function subThreadFromMessage(parent: AssistantVisiblePane, message: Message, part?: string) {
+    if (stillUpdating()) return;
+    const hostId = sessionHost(parent);
+    const anchor = phoneHost(hostId)?.backend.supports?.(SUB_THREADS_ANCHOR_CAPABILITY) === true ? subThreadAnchor(message) : undefined;
+    if (part === undefined) {
+      if (anchor) void subThreadFrom(parent, { anchor });
+      return;
+    }
+    const quote = partQuote(message, part, nameIn);
+    const saved = panes.map((pane) => ({ ...pane, hostId: sessionHost(pane) }));
+    const listed = (chatView.hosts[hostId]?.rooms ?? []).filter((row) => !row.movedTo && !saved.some((pane) => pane.id === row.id && pane.hostId === row.hostId));
+    const targets = subThreadTargets([...saved, ...listed], hostId, parent.id);
+    if (!targets.length) { void subThreadFrom(parent, { anchor, quote }); return; }
+    setSubThreadPick({ key: threadKey(parent, hostId), parent, hostId, anchor, quote, targets });
+  }
+
+  /** Add the quote to an existing sub-thread's box, leaving what was typed there, and open it. */
+  function addToSubThread(hostId: string, id: string, quote: ReplyQuote) {
+    setSubThreadPick(null);
+    addSubThreadQuote(threadKey({ id }, hostId), quote);
+    if (panes.some((pane) => pane.id === id && sessionHost(pane) === hostId)) openThread(id);
+    else openChatRow({ hostId, id });
   }
 
   /** Fork from one message on the same machine and project: the new thread keeps the history up to and including it. */
@@ -3464,6 +3514,11 @@ export function PhoneApp() {
   // finishes, for the amber dot on ⋯; the folder in use comes from the thread already loaded.
   const [worktreesOpen, setWorktreesOpen] = useState(false);
   useEffect(() => { setWorktreesOpen(false); }, [openId, openHostId]);
+  useEffect(() => { setSubThreadPick(null); }, [openKey, tab]);
+  // Sub-threads of the open thread. A task's thread belongs to its assistant, so it gets none.
+  const subThreadBackend = openPane && !openPane.assistantTaskId ? phoneHost(openHostId)?.backend : undefined;
+  const canSubThread = subThreadBackend?.supports?.(SUB_THREADS_CAPABILITY) === true && (!(openChat || openWork) || rightsOf(openHostId).post);
+  const subThreadBlocked = openPane && (openPane.parentId || openChat?.parentId || openWork?.parentId || findRoom(chatView, openHostId, openPane.id)?.parentId) ? ONE_LEVEL_MAX : undefined;
   const suggestionHost = phoneHost(openHostId);
   const supportsSuggestions = suggestionHost?.supports("reply_suggestions_v1");
   const gitHost = openPane && !openChat && !viewingPending && !openPane.assistantTaskId && openPath ? phoneHost(openHostId) : null;
@@ -3515,7 +3570,7 @@ export function PhoneApp() {
     ? linkedQuestionForm(openRoom.asks, openRoom.runId, linkedQuestion) : { kind: "none" as const };
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
   const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
-  const covered = showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen;
+  const covered = showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
   const cardHostId = openRoom && cardHost && cardConnection?.status.kind === "connected"
     && !openChat?.movedTo && !openChat?.promotedTo && !openChat?.trashedAt && !openChat?.archived
     ? JSON.stringify([isPaired(cardHost.machine) ? cardHost.machine.hostEndpointId : cardHost.machine.id, cardConnection.status.hostId]) : undefined;
@@ -3924,6 +3979,9 @@ export function PhoneApp() {
                 if (stillUpdating()) return;
                 void forkFrom(openPane, seq);
               },
+              onSubThread: canSubThread ? (message, part) => subThreadFromMessage(openPane, message, part) : undefined,
+              subThreadAnchors: subThreadBackend?.supports?.(SUB_THREADS_ANCHOR_CAPABILITY) === true,
+              subThreadBlocked,
             }}
             goingBack={goingBack}
             onGoingBack={setGoingBack}
@@ -4873,6 +4931,14 @@ export function PhoneApp() {
               onLater={() => setChatSheet(null)} onDiscard={() => { dropLegacy(); setChatSheet(null); }} />
           </Sheet>
         )}
+        {subThreadPick && (
+          <Sheet title="Add to sub-thread" onClose={() => setSubThreadPick(null)}>
+            <MenuRow label={START_NEW_SUB_THREAD} onClick={() => { const pick = subThreadPick; setSubThreadPick(null); void subThreadFrom(pick.parent, { anchor: pick.anchor, quote: pick.quote }); }} />
+            {subThreadPick.targets.map((target) => (
+              <MenuRow key={target.id} label={`↳ ${target.title}`} detail={subThreadUsed(target)} onClick={() => addToSubThread(subThreadPick.hostId, target.id, subThreadPick.quote)} />
+            ))}
+          </Sheet>
+        )}
         {browse && (
           <Sheet title="Choose a folder" onClose={() => { setBrowse(null); setCreatingFolder(false); setNewFolderName(""); setCreateFolderBusy(false); }}>
             <p className="ph-sheet-text">{browse.projectName ? `For ${browse.projectName} on ${linkOf(browse.hostId)?.name ?? browse.hostId}.` : `New project on ${linkOf(browse.hostId)?.name ?? browse.hostId}.`}{browse.macCopy ? ` This is a separate copy from ${mac?.name ?? "your Mac"}'s. Nothing is copied over.` : ""}</p>
@@ -5286,7 +5352,7 @@ function ThreadView(props: {
   /** The bot bar is folded into the title bar; the phone remembers this for every thread. */
   /** What the heading over a reply names, and a model in words: the one a reply recorded, or with none given the agent's current one. */
   replyNames?: ReplyNames; modelName?(id: string, model?: string | null): string | null;
-  crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator | null; onCrew(shut: boolean): void;
+  crewShut: boolean; chipStyle?: ChipStyle; thinkingIndicator?: ThinkingIndicator; onCrew(shut: boolean): void;
   botOpen: string | null; onBot(id: string, pull: BotPull | null): void;
   /** Open the Bots sheet: add a bot to this thread, or take one out. */
   onBots(): void;
@@ -5338,6 +5404,12 @@ function ThreadView(props: {
     onGoBack(message: Message): void;
     /** Absent where a thread can't be forked. */
     onFork?: (seq: number) => void;
+    /** Start a sub-thread from a reply, or add the picked `part` to one. Absent where a thread can't have them. */
+    onSubThread?: (message: Message, part?: string) => void;
+    /** The machine can anchor a sub-thread to a reply; without it there's no icon under replies. */
+    subThreadAnchors?: boolean;
+    /** Why this thread can't have sub-threads of its own. */
+    subThreadBlocked?: string;
   };
   /** The Retry or Revert question open under a message. */
   goingBack: GoingBack | null; onGoingBack(next: GoingBack | null): void; onAnswerGoBack(always: boolean): void;
@@ -5369,7 +5441,8 @@ function ThreadView(props: {
     props.suggestionHost?.supports("phone_thread_git_v1");
   const decisionCard = decisionBackend && offer?.decision && canShowDecision && (pendingMerge || (!busy && decisionAt.fresh)) &&
     <ReplyDecisionCard key={offer.decision.key} backend={decisionBackend} room={props.paneId}
-      offer={offer} refresh={refresh} focused={false} report={props.onDecisionResult} />;
+      who={offer.decision.to && (props.participants.find(p => p.id === offer.decision?.to)?.display_name ?? agentLabel(offer.decision.to, props.participants))}
+      phone offer={offer} refresh={refresh} focused={false} report={props.onDecisionResult} />;
   const showList = !props.suggestionHost || (offer && offer.mode !== "off" && !offer.decision);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const composerHistory = useComposerHistory(
@@ -5463,6 +5536,8 @@ function ThreadView(props: {
         pinned={props.pins.some((pin) => pinSource(pin) === message.seq)} pinning={props.pinning} onPin={() => actions.onPin(message)}
         busy={working.length > 0} onGoBack={() => actions.onGoBack(message)}
         onFork={actions.onFork && (() => actions.onFork?.(message.seq))}
+        onSubThread={actions.onSubThread && actions.subThreadAnchors && message.speaker.kind === "bot" ? () => actions.onSubThread?.(message) : undefined}
+        subThreadBlocked={actions.subThreadBlocked}
         asking={going !== null} />
       {going && <GoBackAsk going={going} who={who || "the agent"} nameOf={(id) => person(id).display_name}
         onScope={(scope) => props.onGoingBack({ ...going, scope })}
@@ -5927,7 +6002,7 @@ function ThreadView(props: {
             <PhoneWorkingTurn key={`w-${id}`} name={name} doing={doing} header={by(id, true)} open={open}
               progressId={`ph-progress-${id}`} onToggle={() => watch(id)} stepCount={stepCount}
               time={elapsed(Math.max(0, now - turn.startedAt))} asking={asking(id)}
-              companion={companion} thinkingIndicator={props.thinkingIndicator ?? null}
+              companion={companion} thinkingIndicator={props.thinkingIndicator}
               workingPhrases={props.workingPhrases} activity={phaseLabel ? null : words}
               runKey={`${props.paneId}:${id}:${turn.startedAt}`}
               onStop={!paused ? () => props.onStop(id) : undefined}>
@@ -6027,6 +6102,11 @@ function ThreadView(props: {
           props.actions?.onQuote(message, text);
           inputRef.current?.focus();
         }}
+        onSubThread={props.actions.onSubThread && ((seq, text) => {
+          const message = props.messages.find((m) => m.seq === seq);
+          if (message) props.actions?.onSubThread?.(message, text);
+        })}
+        subThreadBlocked={props.actions.subThreadBlocked}
         onExplain={(seq, text) => {
           const message = props.messages.find((m) => m.seq === seq);
           if (message) props.actions?.onExplain(message, text);

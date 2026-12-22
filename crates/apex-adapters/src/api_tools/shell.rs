@@ -96,6 +96,8 @@ mod windows_runtime_tests {
 pub(crate) struct Env {
     pub cwd: Option<PathBuf>,
     pub path: Option<String>,
+    /// Asked for each command while `path` isn't known.
+    pub find_path: Option<fn() -> Option<String>>,
     pub temp: Option<PathBuf>,
     pub cargo_target_dir: Option<PathBuf>,
     pub access: Option<apex_core::Access>,
@@ -110,8 +112,13 @@ pub(crate) struct Env {
 }
 
 impl Env {
+    /// `path`, or what `find_path` answers now while it isn't known.
+    pub fn current_path(&self) -> Option<String> {
+        self.path.clone().or_else(|| self.find_path.and_then(|find| find()))
+    }
+
     #[cfg(windows)]
-    fn windows_shell(&self) -> PathBuf { windows_shell(|key| std::env::var_os(key), self.path.as_deref()) }
+    fn windows_shell(&self) -> PathBuf { windows_shell(|key| std::env::var_os(key), self.current_path().as_deref()) }
 
     #[cfg(windows)]
     pub(super) fn shell_description(&self) -> &'static str {
@@ -128,7 +135,7 @@ impl Env {
             {
                 let cwd = self.cwd.as_deref().ok_or("Missing grant folder.")?;
                 let root = super::print::folder(cwd).map_err(|e| e.to_string())?;
-                let mut cmd = grant_command(self.path.as_deref(), cwd, root, "/bin/sh")?;
+                let mut cmd = grant_command(self.current_path().as_deref(), cwd, root, "/bin/sh")?;
                 cmd.arg("-c").arg(script);
                 return Ok(cmd);
             }
@@ -162,7 +169,7 @@ impl Env {
             .env("PAGER", "cat")
             .env("GIT_PAGER", "cat")
             .env("GIT_TERMINAL_PROMPT", "0");
-        if let Some(path) = &self.path {
+        if let Some(path) = self.current_path() {
             command.env("PATH", path);
         }
         if let Some(temp) = self.temp.as_ref().filter(|dir| dir.is_dir()) {
@@ -268,7 +275,8 @@ fn start(env: &Env, registry: &Registry, script: &str) -> Result<Started, String
     #[cfg(unix)]
     if let Some(access) = env.access {
         if crate::linux_jail::should_jail(access) {
-            let bwrap = crate::gateway_sandbox::find_bwrap(env.path.as_deref());
+            let path = env.current_path();
+            let bwrap = crate::gateway_sandbox::find_bwrap(path.as_deref());
             match crate::linux_jail::state(bwrap.as_deref()) {
                 crate::linux_jail::JailState::Fails(reason) => return Err(reason),
                 crate::linux_jail::JailState::Works => {}
@@ -281,7 +289,7 @@ fn start(env: &Env, registry: &Registry, script: &str) -> Result<Started, String
                 let cwd = env.cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp")));
                 let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
                 let data_dir = env.data_dir.clone().unwrap_or_else(|| home.join(".local/share/apex-deck"));
-                let path_os = env.path.as_ref().map(std::ffi::OsString::from).unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+                let path_os = path.map(std::ffi::OsString::from).unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
                 let spec = crate::linux_jail::build_spec(
                     std::path::Path::new("/bin/sh"),
                     &["-c".into(), script.into()],
@@ -367,7 +375,7 @@ pub(crate) async fn run(env: &Env, registry: &Registry, script: &str, timeout: D
 pub(super) async fn run_argv(env: &Env, registry: &Registry, cwd: &std::path::Path,
     root: cap_std::fs::Dir, argv: &[String], timeout: Duration) -> Result<Finished, String> {
     let program = argv.first().ok_or("Missing granted executable.")?;
-    let mut cmd = grant_command(env.path.as_deref(), cwd, root, program)?;
+    let mut cmd = grant_command(env.current_path().as_deref(), cwd, root, program)?;
     cmd.args(&argv[1..]);
     let child = registry.spawn_cleared(&mut cmd).map_err(|e| e.to_string())?;
     complete(capture(child), timeout).await
@@ -537,6 +545,20 @@ mod tests {
 
     fn env() -> Env {
         Env { cwd: Some(std::env::temp_dir()), ..Env::default() }
+    }
+
+    /// An API agent's thread can be opened while the terminal's PATH can't be read.
+    #[tokio::test]
+    async fn a_command_gets_the_path_that_became_known_after_the_thread_opened() {
+        static KNOWN: Mutex<Option<String>> = Mutex::new(None);
+        let tools = super::super::ToolBox::new(&crate::BuildContext {
+            cwd: Some(std::env::temp_dir()),
+            find_path: Some(|| KNOWN.lock().unwrap().clone()),
+            ..Default::default()
+        });
+        *KNOWN.lock().unwrap() = Some("/late/bin:/usr/bin:/bin".into());
+        let finished = run(&tools.env, &Registry::default(), "echo \"$PATH\"", Duration::from_secs(10)).await.unwrap();
+        assert_eq!(finished.output.trim(), "/late/bin:/usr/bin:/bin");
     }
 
     #[tokio::test]
