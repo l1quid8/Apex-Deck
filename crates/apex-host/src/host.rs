@@ -249,8 +249,8 @@ pub struct Host {
     startup: Mutex<Option<Vec<String>>>,
     pub(crate) assistant_conversations: crate::assistant_conversation::ConversationStore,
     pub(crate) assistant_runs: Mutex<HashMap<String, Arc<crate::assistant_service::AssistantRun>>>,
-    /// Jobs whose start lost to another save, with how often in a row.
-    pub(crate) assistant_moved_starts: Mutex<HashMap<String, u32>>,
+    /// Jobs whose start lost to another save, and their quick retries.
+    pub(crate) assistant_moved_starts: Mutex<HashMap<String, crate::assistant_service::MovedStart>>,
     pub(crate) assistant_apply: tokio::sync::Mutex<()>,
     pub(crate) assistant_isolated_slots: crate::assistant_isolation::IsolatedSlots,
     write_gates: Mutex<HashMap<PathBuf, apex_core::CheckoutWriteGate>>,
@@ -1117,6 +1117,7 @@ impl Host {
     }
 
     pub(crate) fn assistant_changed(&self, workspace_id: &str) {
+        self.forget_settled_starts();
         let _ = self.reconcile_delegation_results();
         self.emit(HostEvent::AssistantTasksChanged {
             workspace_id: workspace_id.into(),

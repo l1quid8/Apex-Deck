@@ -298,7 +298,6 @@ fn dispatch_behind_another_writer(f: &Fixture, mode: TaskMode) -> (AssistantTask
     let gate = project_checkout_gate(f);
     let blocker = f._runtime.block_on(gate.acquire("test-blocker", Default::default())).unwrap();
     let mut input = f.input.clone();
-    input.mode = mode;
     // Delegation never prepares an in-place job, so save that choice afterwards.
     input.mode = TaskMode::Isolated;
     let receipt = f.host.prepare_personal_delegation(input).unwrap();
@@ -541,4 +540,45 @@ fn queued_job_without_a_destination_says_why_it_cannot_start() {
     queued.destination = None;
     assert_eq!(f.host.dispatch_queued(&queued), Err("This job has no destination chat to start in.".into()));
     assert!(f.host.assistant_runs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_baseline_that_cannot_be_used_is_captured_again() {
+    for case in ["unreadable", "commit gone"] {
+        let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+        let receipt = f.host.prepare_personal_delegation(f.input.clone()).unwrap();
+        let queued = task(&f, &receipt);
+        let mut data = queued.result_data.clone().unwrap();
+        let gone = "0".repeat(40);
+        data["baselineSnapshot"] = if case == "unreadable" {
+            json!("junk")
+        } else {
+            let mut snapshot = serde_json::to_value(crate::assistant_git::capture(f.host.data_dir(), std::path::Path::new(&f.input.project.cwd), &queued.id, "baseline").unwrap()).unwrap();
+            snapshot["commit"] = json!(gone);
+            snapshot
+        };
+        let queued = f.host.assistant_tasks.set_result_data(&queued.id, queued.revision, &queued.owner, Some(data)).unwrap();
+        f.host.dispatch_queued(&queued).unwrap();
+        let finished = wait_for(&f, &queued.id);
+        assert_eq!(finished.status, TaskStatus::ReadyForReview, "{case}: {:?}", finished.result);
+        let commit = saved_baseline_commit(&finished);
+        assert!(commit.as_str().is_some_and(|commit| commit != gone), "{case}: {commit}");
+    }
+}
+
+#[test]
+fn a_spend_limit_saved_during_setup_survives() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let (queued, release) = dispatch_and_hold_worktree_setup(&f);
+    let current = f.host.assistant_tasks.get(&queued.id).unwrap().unwrap();
+    f._runtime.block_on(f.host.assistant_task_action(crate::assistant_service::AssistantActionInput {
+        task_id: current.id.clone(), revision: current.revision, owner: current.owner.clone(),
+        action: "set_budget".into(), mode: None, text: None, destination: None,
+        new_worker_profiles: vec![], checks: None, spend_limit_micros: Some(5_000_000),
+    })).unwrap();
+    std::fs::write(release, "").unwrap();
+    let finished = wait_for(&f, &queued.id);
+    assert_eq!(finished.status, TaskStatus::ReadyForReview, "{:?}", finished.result);
+    assert_eq!(finished.attempts.len(), 1);
+    assert_eq!(finished.result_data.as_ref().unwrap()["spendLimitMicros"], 5_000_000);
 }

@@ -729,3 +729,124 @@ fn a_job_saved_during_its_cancellation_does_not_stop_the_other_jobs() {
     assert_eq!(status(&first.id), TaskStatus::Cancelled);
     assert_eq!(status(&second.id), TaskStatus::Cancelled);
 }
+
+/// Waits for something the retry timer does.
+fn soon(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Holds the host in an update's sealed window, once nothing else is admitted.
+fn seal_for_update(f: &Fixture) {
+    soon("an idle host", || {
+        let now = crate::maintenance::now_ms();
+        f.host.maintenance.try_begin("update".into(), now + 60_000, now, || Ok(())).is_ok()
+    });
+}
+
+/// Takes the standing authority away, so the next pass cancels the job.
+fn take_full_access_away(f: &Fixture) {
+    f.host.change_assistant(&f.input.assistant_id, |a| { a.profile.as_mut().unwrap().access = Access::Ask; Ok(()) }).unwrap();
+}
+
+#[test]
+fn a_retry_due_during_maintenance_waits_until_it_ends() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let queued = queued_job(&f, TaskMode::Isolated);
+    take_full_access_away(&f);
+    seal_for_update(&f);
+    f.host.retry_moved_start(queued.id.clone());
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(f.host.assistant_tasks.get(&queued.id).unwrap().unwrap(), queued);
+    assert!(reports(&f, &queued.id).is_empty());
+    f.host.maintenance.cancel("update").unwrap();
+    soon("the retry after maintenance", || f.host.assistant_tasks.get(&queued.id).unwrap().unwrap().status == TaskStatus::Cancelled);
+}
+
+#[test]
+fn a_job_that_is_no_longer_waiting_has_no_retry_count() {
+    for case in ["cancelled", "failed", "needs you", "purged", "timer finds nothing"] {
+        let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+        match case {
+            "failed" => std::fs::remove_dir_all(std::path::Path::new(&f.input.project.cwd).join(".git")).unwrap(),
+            "needs you" => commit_files(&f, &[("package.json", r#"{"name":"held","version":"1.0.0"}"#), ("yarn.lock", "")]),
+            _ => {}
+        }
+        let queued = queued_job(&f, TaskMode::Isolated);
+        f.host.retry_moved_start(queued.id.clone());
+        let ledger = &f.host.assistant_tasks;
+        let cancel = || ledger.transition(&queued.id, queued.revision, &queued.owner, TaskStatus::Cancelled, None).unwrap();
+        match case {
+            "cancelled" => {
+                owner_cancel(&f, &queued);
+                assert_eq!(f.host.moved_start_tries(&queued.id), None, "{case}");
+            }
+            "purged" => {
+                let cancelled = cancel();
+                ledger.purge_exact(&[(queued.id.clone(), cancelled.revision, queued.owner.clone())], None).unwrap();
+                f.host.assistant_changed("workspace");
+                assert_eq!(f.host.moved_start_tries(&queued.id), None, "{case}");
+            }
+            "timer finds nothing" => { cancel(); }
+            _ => {}
+        }
+        soon(case, || f.host.moved_start_tries(&queued.id).is_none());
+    }
+}
+
+fn owner_cancel(f: &Fixture, task: &AssistantTask) {
+    f._runtime.block_on(f.host.assistant_task_action(crate::assistant_service::AssistantActionInput {
+        task_id: task.id.clone(), revision: task.revision, owner: task.owner.clone(),
+        action: "cancel".into(), mode: None, text: None, destination: None,
+        new_worker_profiles: vec![], checks: None, spend_limit_micros: None,
+    })).unwrap();
+}
+
+#[test]
+fn one_job_has_one_retry_timer() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let queued = queued_job(&f, TaskMode::Isolated);
+    seal_for_update(&f);
+    f.host.retry_moved_start(queued.id.clone());
+    f.host.retry_moved_start(queued.id.clone());
+    assert_eq!(f.host.moved_start_tries(&queued.id), Some(1));
+    f.host.maintenance.cancel("update").unwrap();
+    assert_eq!(wait_for(&f, &queued.id).status, TaskStatus::ReadyForReview);
+}
+
+fn started_lines(f: &Fixture) -> usize {
+    f.host.room_state("worker-chat".into()).unwrap()["snapshot"]["transcript"].as_array().unwrap().iter()
+        .filter(|message| message["text"].as_str().is_some_and(|text| text.starts_with("Task started:")))
+        .count()
+}
+
+#[test]
+fn a_retried_job_posts_its_started_line_once() {
+    for step in ["bound", "beginning"] {
+        for mode in [TaskMode::Isolated, TaskMode::InPlace] {
+            let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+            let queued = queued_job(&f, mode);
+            let (host, id) = (f.host.clone(), queued.id.clone());
+            at_step(&f.host, step, move || save_note(&host, &id));
+            f.host.dispatch_queued(&queued).unwrap();
+            assert_finishes_with_the_note(&f, &queued.id, &format!("{step} {mode:?}"));
+            soon("the line", || started_lines(&f) > 0 || !f.host.assistant_runs.lock().unwrap().contains_key(&queued.id));
+            assert_eq!(started_lines(&f), 1, "{step} {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_job_whose_started_line_was_claimed_does_not_post_it_again() {
+    let f = fixture(Access::Full, ProjectTools::Full, Some(4));
+    let queued = queued_job(&f, TaskMode::Isolated);
+    let mut data = queued.result_data.clone().unwrap();
+    data["sourceLinkPosted"] = json!(true);
+    let queued = f.host.assistant_tasks.set_result_data(&queued.id, queued.revision, &queued.owner, Some(data)).unwrap();
+    f.host.dispatch_queued(&queued).unwrap();
+    assert_eq!(wait_for(&f, &queued.id).status, TaskStatus::ReadyForReview);
+    assert_eq!(started_lines(&f), 0);
+}

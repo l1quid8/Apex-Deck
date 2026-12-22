@@ -37,6 +37,16 @@ pub(crate) fn moved_start_pause(tries: u32) -> std::time::Duration {
     std::time::Duration::from_millis(100 << tries.saturating_sub(1).min(9))
 }
 
+/// The quick retries of one job whose start lost to another save.
+#[derive(Default)]
+pub(crate) struct MovedStart {
+    /// How often in a row.
+    tries: u32,
+    /// Names the one timer waiting to try again. A timer whose name is gone
+    /// does nothing.
+    timer: Option<Arc<()>>,
+}
+
 pub(crate) const NO_DESTINATION: &str = "This job has no destination chat to start in.";
 
 /// Lets a test act between two steps of a dispatch, once, for one data folder.
@@ -955,14 +965,7 @@ impl Host {
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bind");
         task = self.fresh_queued_task(&task.id)?;
-        let mut baseline_data = task.result_data.clone().unwrap_or(baseline_data);
-        // The source thread gets one short line, only on the task's first start.
-        let post_source_line = !parent_id.is_empty()
-            && !already_bound
-            && baseline_data["sourceLinkPosted"] != json!(true);
-        if post_source_line {
-            baseline_data["sourceLinkPosted"] = json!(true);
-        }
+        let baseline_data = task.result_data.clone().unwrap_or(baseline_data);
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bound");
         task = self
@@ -1005,7 +1008,10 @@ impl Host {
         run.began.store(true, Ordering::SeqCst);
         self.assistant_moved_starts.lock().unwrap().remove(&task.id);
         *self.handle(&child_id)?.task_run_id.lock().unwrap() = Some(run_id.clone());
-        if post_source_line {
+        // The source thread gets one short line, on the first attempt. It is
+        // claimed before it is posted: a crash between loses the line rather
+        // than repeating it.
+        if !parent_id.is_empty() && matches!(self.assistant_tasks.claim_source_line(&task.id), Ok(true)) {
             self.append_assistant_note(&parent_id, task_started_line(&task.original_request, &self.agent_names(&child_id, &workers)))
                 .await?;
         }
@@ -1210,14 +1216,7 @@ impl Host {
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bind");
         task = self.fresh_queued_task(&task.id)?;
-        let mut result_data = task.result_data.clone().unwrap_or(result_data);
-        // The source thread gets one short line, only on the task's first start.
-        let post_source_line = !parent_id.is_empty()
-            && task.execution_thread_id.is_none()
-            && result_data["sourceLinkPosted"] != json!(true);
-        if post_source_line {
-            result_data["sourceLinkPosted"] = json!(true);
-        }
+        let result_data = task.result_data.clone().unwrap_or(result_data);
         #[cfg(test)]
         dispatch_step(self.data_dir(), "bound");
         task = self
@@ -1249,7 +1248,10 @@ impl Host {
         run.began.store(true, Ordering::SeqCst);
         self.assistant_moved_starts.lock().unwrap().remove(&task.id);
         *self.handle(&child_id)?.task_run_id.lock().unwrap() = Some(run_id.clone());
-        if post_source_line {
+        // The source thread gets one short line, on the first attempt. It is
+        // claimed before it is posted: a crash between loses the line rather
+        // than repeating it.
+        if !parent_id.is_empty() && matches!(self.assistant_tasks.claim_source_line(&task.id), Ok(true)) {
             self.append_assistant_note(&parent_id, task_started_line(&task.original_request, &self.agent_names(&child_id, &workers)))
                 .await?;
         }
@@ -1282,44 +1284,92 @@ impl Host {
             if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
                 continue;
             }
-            saved |= self.redispatch_queued(&task)?;
+            saved |= self.redispatch_queued(&task)?.0;
         }
+        self.forget_settled_starts();
         if saved {
             self.reconcile_delegation_results()?;
         }
         Ok(())
     }
 
-    /// Start one queued job, or deal with the refusal. Says whether it saved
-    /// something the person should be told.
-    fn redispatch_queued(self: &Arc<Self>, task: &AssistantTask) -> Result<bool, String> {
-        let Err(reason) = self.dispatch_queued(task) else { return Ok(false) };
-        Ok(self.cancel_invalid_standing_queue(task, &reason)? || self.save_start_refusal(task, &reason)?)
-    }
-
     /// Try again soon a start that lost to another save, waiting longer each
     /// time so a save that keeps failing cannot spin. It does not wait for the
     /// personal worker, whose next pass can be a minute away.
-    fn retry_moved_start(self: &Arc<Self>, id: String) {
-        let tries = {
+    pub(crate) fn retry_moved_start(self: &Arc<Self>, id: String) {
+        let (mut wait, timer) = {
             let mut moved = self.assistant_moved_starts.lock().unwrap();
-            let tries = moved.entry(id.clone()).or_insert(0);
-            *tries += 1;
-            *tries
-        };
-        let wait = moved_start_pause(tries);
-        let host = Arc::clone(self);
-        self.runtime().spawn(async move {
-            tokio::time::sleep(wait).await;
-            let Ok(Some(task)) = host.assistant_tasks.get(&id) else { return };
-            if task.status != TaskStatus::Queued || !task.attempts.is_empty() {
+            let entry = moved.entry(id.clone()).or_default();
+            if entry.timer.is_some() {
                 return;
             }
-            let told = host.redispatch_queued(&task).and_then(|saved| if saved { host.reconcile_delegation_results() } else { Ok(()) });
-            if let Err(error) = told {
-                eprintln!("Personal assistant delegated work: {error}");
+            let timer = Arc::new(());
+            entry.timer = Some(timer.clone());
+            entry.tries += 1;
+            (moved_start_pause(entry.tries), timer)
+        };
+        let host = Arc::downgrade(self);
+        self.runtime().spawn(async move {
+            loop {
+                tokio::time::sleep(wait).await;
+                let Some(host) = host.upgrade() else { return };
+                // The personal worker's permit, so nothing is saved inside an
+                // update's sealed window.
+                let Ok(_maintenance) = host.maintenance.enter() else {
+                    wait = std::time::Duration::from_millis(250);
+                    continue;
+                };
+                host.run_moved_start(&id, &timer);
+                return;
             }
         });
+    }
+
+    /// What a retry timer does when it is due.
+    fn run_moved_start(self: &Arc<Self>, id: &str, timer: &Arc<()>) {
+        {
+            let mut moved = self.assistant_moved_starts.lock().unwrap();
+            let Some(entry) = moved.get_mut(id).filter(|entry| entry.timer.as_ref().is_some_and(|waiting| Arc::ptr_eq(waiting, timer))) else { return };
+            entry.timer = None;
+        }
+        let waiting = self.assistant_tasks.get(id).ok().flatten().filter(|task| task.status == TaskStatus::Queued && task.attempts.is_empty());
+        let Some(task) = waiting else {
+            self.assistant_moved_starts.lock().unwrap().remove(id);
+            return;
+        };
+        let told = self.redispatch_queued(&task).and_then(|(saved, refused)| {
+            // A refused job has nothing to retry until something changes.
+            if refused {
+                self.assistant_moved_starts.lock().unwrap().remove(id);
+            }
+            if saved { self.reconcile_delegation_results() } else { Ok(()) }
+        });
+        if let Err(error) = told {
+            eprintln!("Personal assistant delegated work: {error}");
+        }
+    }
+
+    /// Drop the retry counts of jobs no longer waiting to start.
+    pub(crate) fn forget_settled_starts(&self) {
+        self.assistant_moved_starts.lock().unwrap().retain(|id, _| {
+            self.assistant_tasks.get(id).ok().flatten().is_some_and(|task| {
+                task.status == TaskStatus::Queued
+                    && task.attempts.is_empty()
+                    && task.control.desired_state != crate::assistant_tasks::DesiredState::Cancelled
+            })
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn moved_start_tries(&self, id: &str) -> Option<u32> {
+        self.assistant_moved_starts.lock().unwrap().get(id).map(|entry| entry.tries)
+    }
+
+    /// Start one queued job, or deal with the refusal. Says whether it saved
+    /// something the person should be told, and whether the job was refused.
+    fn redispatch_queued(self: &Arc<Self>, task: &AssistantTask) -> Result<(bool, bool), String> {
+        let Err(reason) = self.dispatch_queued(task) else { return Ok((false, false)) };
+        Ok((self.cancel_invalid_standing_queue(task, &reason)? || self.save_start_refusal(task, &reason)?, true))
     }
 
     /// Start one queued job. Fails with the reason when the job cannot start

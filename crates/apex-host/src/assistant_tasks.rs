@@ -1040,6 +1040,23 @@ impl AssistantTasks {
         Ok(result)
     }
 
+    /// Claim the one "Task started" line a task posts to its source thread.
+    /// Says yes once.
+    pub(crate) fn claim_source_line(&self, task_id: &str) -> Result<bool, TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let task = document.tasks.get_mut(task_id).ok_or_else(|| TaskError::new(TaskErrorKind::NotFound, "Task not found."))?;
+        let data = task.result_data.get_or_insert_with(|| serde_json::json!({}));
+        if data["sourceLinkPosted"] == true {
+            return Ok(false);
+        }
+        data["sourceLinkPosted"] = serde_json::json!(true);
+        task.updated_at_ms = now_ms();
+        task.revision += 1;
+        save_mutation(&self.inner, &mut document, before)?;
+        Ok(true)
+    }
+
     /// Track an approval wait on the same run without making an in-flight user action stale.
     pub fn set_run_waiting(
         &self,

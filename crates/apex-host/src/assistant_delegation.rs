@@ -431,14 +431,6 @@ impl crate::host::Host {
         Ok(())
     }
 
-    pub(crate) fn validate_delegated_source(&self, task:&crate::assistant_tasks::AssistantTask) -> Result<(),String> {
-        let Some(lineage)=&task.lineage else {return Ok(())};
-        self.change_personal(|assistants| {
-            let assistant=assistants.iter().find(|assistant|assistant.id==lineage.assistant.assistant_id && assistant.host_id==lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
-            check_handoff_source(assistant,task)
-        })
-    }
-
     pub(crate) fn validate_delegated_task(&self, lineage: &AssistantLineage, require_running: bool) -> Result<(), String> {
         self.change_personal(|assistants| {
             let assistant = assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
