@@ -328,6 +328,44 @@ struct ProposedFact {
     expires_in_days: Option<f64>,
 }
 
+/// Why an action in a reply that followed a tool step is left out.
+#[derive(Clone, Copy)]
+enum DropReason {
+    /// Others' words were in front of him, so they may have set it.
+    ReadOthersText,
+    /// He already changed something, so it could repeat the same work.
+    AlreadyActed,
+}
+
+/// How every notice ends. A saved reply opens with its notices, so this also
+/// finds them again when failed jobs replace the rest of that reply.
+const DROPPED_ASK: &str = "Ask me for just that and I'll do it.";
+
+fn dropped_notices(reply: &str) -> impl Iterator<Item = &str> {
+    reply.split("\n\n").take_while(|part| part.starts_with("I didn't ") && part.ends_with(DROPPED_ASK))
+}
+
+/// Take out the actions `why` rules out, and return the notice that says so.
+fn drop_unreviewed_actions(reply: &mut ModelReply, why: DropReason) -> Option<String> {
+    let mut items = Vec::new();
+    if reply.task.take().is_some() { items.push("run the command"); }
+    if matches!(why, DropReason::ReadOthersText) && reply.schedule.take().is_some() { items.push("save the schedule"); }
+    if !std::mem::take(&mut reply.helpers).is_empty() { items.push("start the helpers"); }
+    // After others' text a job isn't dropped: it waits for Start. After a change,
+    // even one Deck couldn't read goes, or your own words would start it again.
+    if matches!(why, DropReason::AlreadyActed) {
+        let jobs = !std::mem::take(&mut reply.delegations).is_empty() | reply.handoff_draft.take().is_some() | (std::mem::take(&mut reply.bad_delegations) > 0);
+        reply.bad_delegation_reasons.clear();
+        if jobs { items.push("hand off the job"); }
+    }
+    if items.is_empty() { return None; }
+    let because = match why {
+        DropReason::ReadOthersText => "I'd just read text written by others",
+        DropReason::AlreadyActed => "I'd already made a change in this reply",
+    };
+    Some(format!("I didn't {}, because {because}. {DROPPED_ASK}", items.join(" or ")))
+}
+
 fn reply_stopped(assistant:&PersonalAssistant,event_id:&str)->bool {
     let stop=format!("reply-stop:{event_id}");
     assistant.events.iter().any(|event|matches!(&event.source,EventSource::Internal {what} if what==&stop))
@@ -956,6 +994,15 @@ impl Host {
                     wants_next_steps && !admin_acted && !out.computer_used && !out.text_only_computer,
                 );
                 let mut reply = computer::settle_reply(raw, &out, crate::personal::permissions::full_access(&snapshot));
+                // Only a reply that followed a tool step is held back here.
+                let others_text = turn.read_outside || turn_outside;
+                let reasons = [
+                    (others_text || turn.read_titles).then_some(DropReason::ReadOthersText),
+                    (turn.tried_change && !others_text).then_some(DropReason::AlreadyActed),
+                ];
+                let notices = reasons.into_iter().flatten().filter(|_| admin_acted)
+                    .filter_map(|why| drop_unreviewed_actions(&mut reply, why)).collect::<Vec<_>>();
+                let dropped_notice = (!notices.is_empty()).then(|| notices.join("\n\n"));
                 if let Some(proposed)=reply.task.as_ref() {
                     if let Some(tool)=proposed.tool.as_deref() {
                         if let Some(prompt)=self.propose_model_handoff_control(&snapshot.id,&event.id,tool,&proposed.argv)? {
@@ -970,6 +1017,7 @@ impl Host {
                     next_steps,
                     read_outside,
                     tried_change: turn.tried_change,
+                    dropped_notice,
                 };
                 self.commit_reply(tools, &snapshot.id, &event.id, &text, reply, cost, seen, out.computer_used, details)
             }
@@ -1161,7 +1209,7 @@ impl Host {
                 Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't set that up: {error}");}
             }
         } else if !wants_work && human_turn && reply.task.is_none() && reply.schedule.is_none()
-            && reply.helpers.is_empty() && !screen && !details.tried_change {
+            && reply.helpers.is_empty() && !screen && !details.tried_change && details.dropped_notice.is_none() {
             // Alfred asked his own question about a job you clearly asked for:
             // Deck keeps the job so your answer can finish it. If he already
             // acted (made the thread, sent the message, used the computer),
@@ -1221,6 +1269,7 @@ impl Host {
             if frozen.is_empty() {handoff_failed=true;text=format!("I couldn't start that job: {}",reasons.join(" "));}
             else {text=format!("{text}\nI couldn't prepare one of the jobs: {}",reasons.join(" "));}
         }
+        if let Some(notice)=&details.dropped_notice {text=format!("{notice}\n\n{text}").trim_end().to_owned();}
         let step_count = details.steps.filter(|steps| !steps.steps.is_empty())
             .and_then(|steps| self.append_personal_steps(assistant_id, event_id, steps).ok().map(|()| steps.steps.len()));
         let prepared=crate::personal::PreparedPersonalReply {
@@ -1317,7 +1366,7 @@ impl Host {
             let at=now();
             if recovered_control {a.post("system","update","The worker is still waiting. Use its explicit Stop or Continue control.".into(),None,Some(event_id.into()),at);}
             if prepared.cost.purpose!="handoff" {a.add_cost(prepared.cost.clone());}
-            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {failures.join("\n")} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
+            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {dropped_notices(&prepared.reply).chain([failures.join("\n").as_str()]).collect::<Vec<_>>().join("\n\n")} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
             // The publication referenced by gates always has a real message id.
             let text=if text.trim().is_empty() {"The project work is ready.".into()} else {text};
             // The model wrote its reply expecting the task to start. If the app
