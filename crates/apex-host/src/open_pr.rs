@@ -197,6 +197,26 @@ async fn push_from_empty_bare(
     Ok(())
 }
 
+/// Result of checking GitHub for an existing pull request on `(branch, target)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExistingPr {
+    None,
+    Open(String),
+    Finished { state: String, url: String },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedPr {
+    state: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    head_ref_oid: String,
+    #[serde(default)]
+    is_cross_repository: bool,
+}
+
 pub(crate) fn list_pr_args(repo: &str, branch: &str, target: &str) -> Vec<String> {
     vec![
         "pr".into(),
@@ -208,12 +228,31 @@ pub(crate) fn list_pr_args(repo: &str, branch: &str, target: &str) -> Vec<String
         "--base".into(),
         target.into(),
         "--state".into(),
-        "open".into(),
+        "all".into(),
         "--json".into(),
-        "url".into(),
-        "--jq".into(),
-        ".[0].url // empty".into(),
+        "state,url,headRefOid,isCrossRepository".into(),
     ]
+}
+
+/// Interpret `gh pr list --state all --json state,url,headRefOid,isCrossRepository`.
+/// An open PR wins; a merged or closed PR only matches when its exact head SHA matches `head`.
+pub(crate) fn classify_existing_prs(raw: &str, head: &str) -> Result<ExistingPr, String> {
+    let items: Vec<ListedPr> =
+        serde_json::from_str(raw).map_err(|e| format!("Could not read pull request list from GitHub: {e}"))?;
+    let ours = items.iter().filter(|pr| !pr.is_cross_repository);
+    if let Some(open) = ours.clone().find(|pr| pr.state.eq_ignore_ascii_case("OPEN")) {
+        return Ok(ExistingPr::Open(open.url.clone()));
+    }
+    if let Some(done) = ours
+        .filter(|pr| !pr.state.eq_ignore_ascii_case("OPEN"))
+        .find(|pr| pr.head_ref_oid == head)
+    {
+        return Ok(ExistingPr::Finished {
+            state: done.state.to_ascii_lowercase(),
+            url: done.url.clone(),
+        });
+    }
+    Ok(ExistingPr::None)
 }
 
 pub(crate) fn create_pr_args(
@@ -260,13 +299,24 @@ pub(crate) async fn open_pull_request(
     // Verify GitHub CLI login outside the sandbox before pushing any commit.
     crate::project_process::signed_in_gh(data, &["auth".into(), "status".into()]).await?;
 
+    // Check for an existing open PR or a finished (merged/closed) PR for this exact commit
+    // before pushing anything.
+    let list_args = list_pr_args(repo, branch, target);
+    let raw_list = crate::project_process::signed_in_gh(data, &list_args).await?;
+    match classify_existing_prs(&raw_list, head)? {
+        ExistingPr::Open(url) => return Ok(format!("PR: {url}")),
+        ExistingPr::Finished { state, url } => {
+            return Err(format!("Commit {} already belongs to a {state} pull request ({url}).", &head[..8]));
+        }
+        ExistingPr::None => {}
+    }
+
     let remote_url = format!("https://github.com/{repo}.git");
     push_from_empty_bare(data, &info.objects_dir, &remote_url, head, branch, true).await?;
 
-    let list_args = list_pr_args(repo, branch, target);
-    let existing = crate::project_process::signed_in_gh(data, &list_args).await?;
-    if !existing.is_empty() {
-        return Ok(format!("PR: {existing}"));
+    let raw_after = crate::project_process::signed_in_gh(data, &list_args).await?;
+    if let ExistingPr::Open(url) = classify_existing_prs(&raw_after, head)? {
+        return Ok(format!("PR: {url}"));
     }
 
     let create_args = create_pr_args(repo, branch, target, &info.title, &info.body);
@@ -301,11 +351,41 @@ mod tests {
         assert!(list.contains(&"github.com/owner/repo".into()));
         assert!(list.contains(&"--head".into()));
         assert!(list.contains(&"--base".into()));
+        assert!(list.contains(&"all".into()));
 
         let create = create_pr_args("owner/repo", "feat/a", "main", "-dash-title", "--body-flag");
         assert!(!create.iter().any(|a| a == "--fill"));
         assert!(create.iter().any(|a| a == "--title=-dash-title"));
         assert!(create.iter().any(|a| a == "--body=--body-flag"));
+    }
+
+    #[test]
+    fn classify_existing_prs_handles_open_merged_and_closed_commits() {
+        let head = "a".repeat(40);
+        let other = "b".repeat(40);
+        let merged = serde_json::json!([
+            {"state": "MERGED", "url": "https://github.com/o/r/pull/10", "headRefOid": head, "isCrossRepository": false}
+        ]);
+        assert_eq!(
+            classify_existing_prs(&merged.to_string(), &head).unwrap(),
+            ExistingPr::Finished { state: "merged".into(), url: "https://github.com/o/r/pull/10".into() }
+        );
+        // A merged PR from an older commit on the same branch does not block a new commit.
+        assert_eq!(classify_existing_prs(&merged.to_string(), &other).unwrap(), ExistingPr::None);
+
+        let open = serde_json::json!([
+            {"state": "MERGED", "url": "https://github.com/o/r/pull/10", "headRefOid": head, "isCrossRepository": false},
+            {"state": "OPEN", "url": "https://github.com/o/r/pull/11", "headRefOid": other, "isCrossRepository": false}
+        ]);
+        assert_eq!(
+            classify_existing_prs(&open.to_string(), &head).unwrap(),
+            ExistingPr::Open("https://github.com/o/r/pull/11".into())
+        );
+
+        let fork = serde_json::json!([
+            {"state": "OPEN", "url": "https://github.com/o/r/pull/99", "headRefOid": head, "isCrossRepository": true}
+        ]);
+        assert_eq!(classify_existing_prs(&fork.to_string(), &head).unwrap(), ExistingPr::None);
     }
 
     #[tokio::test]
@@ -346,10 +426,11 @@ mod tests {
         let head = git(&project, &["rev-parse", "HEAD"]);
 
         // Plant hostile config and pre-push hook in the project repo.
+        let remote_url = format!("file://{}", remote.display());
         let trap = format!("!touch {}", marker.display());
         git(&project, &["config", "credential.helper", &trap]);
         git(&project, &["config", "core.sshCommand", &format!("touch {}", marker.display())]);
-        git(&project, &["config", "url.https://evil.example/.insteadOf", &remote.display().to_string()]);
+        git(&project, &["config", "url.https://evil.example/.insteadOf", &remote_url]);
         let hook = project.join(".git/hooks/pre-push");
         std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display())).unwrap();
         #[cfg(unix)]
@@ -360,7 +441,21 @@ mod tests {
             std::fs::set_permissions(&hook, perms).unwrap();
         }
 
-        let remote_url = format!("file://{}", remote.display());
+        // Verify Deck's clean bare repo does not see any of the project's config settings.
+        let inspect = BareDir::create(&data.join("pr-config-check")).unwrap();
+        let mut init = clean_git_command(&inspect.0);
+        init.args(["init", "--bare", "--quiet"]);
+        assert!(init.output().unwrap().status.success());
+        let mut cfg = clean_git_command(&inspect.0);
+        cfg.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", project.join(".git/objects"));
+        cfg.args(["config", "--list"]);
+        let cfg_out = cfg.output().unwrap();
+        assert!(cfg_out.status.success());
+        let listed = String::from_utf8_lossy(&cfg_out.stdout);
+        for key in ["credential.helper", "core.sshcommand", "evil.example"] {
+            assert!(!listed.to_ascii_lowercase().contains(key), "project config leaked {key}: {listed}");
+        }
+
         push_from_empty_bare(
             &data,
             &project.join(".git/objects"),

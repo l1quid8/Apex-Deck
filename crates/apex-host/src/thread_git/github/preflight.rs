@@ -92,6 +92,15 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ListedPr {
+    number: u64,
+    state: String,
+    head_ref_oid: String,
+    is_cross_repository: bool,
+}
+
 pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Result<Readiness, String> {
     let root = Path::new(&w.root);
     let gh_repo = format!("github.com/{}", w.repo);
@@ -104,16 +113,26 @@ pub(crate) async fn read(shell: &impl Shell, w: &Workflow, data: &Path) -> Resul
                     root,
                     "gh",
                     &[
-                        "pr", "list", "--repo", &gh_repo, "--base", "main", "--head", &w.branch, "--state", "open",
-                        "--json", "number,isCrossRepository",
-                        "--jq", "[.[] | select(.isCrossRepository == false)][0].number // empty",
+                        "pr", "list", "--repo", &gh_repo, "--base", "main", "--head", &w.branch, "--state", "all",
+                        "--json", "number,state,headRefOid,isCrossRepository",
                     ],
                 )
                 .await?;
-            match list.trim().parse::<u64>() {
-                Ok(number) => number,
-                Err(_) if list.trim().is_empty() => return Ok(Readiness::no_pr()),
+            let items: Vec<ListedPr> = match serde_json::from_str(list.trim()) {
+                Ok(items) => items,
                 Err(_) => return Ok(Readiness::unknown("Could not read pull request number from GitHub.")),
+            };
+            let ours = items.iter().filter(|pr| !pr.is_cross_repository);
+            if let Some(open) = ours.clone().find(|pr| pr.state.eq_ignore_ascii_case("OPEN")) {
+                open.number
+            } else if let Some(done) = ours
+                .filter(|pr| !pr.state.eq_ignore_ascii_case("OPEN"))
+                .find(|pr| pr.head_ref_oid == w.head)
+            {
+                let verb = done.state.to_ascii_lowercase();
+                return Ok(Readiness::unknown(format!("PR #{} is already {verb}.", done.number)));
+            } else {
+                return Ok(Readiness::no_pr());
             }
         }
     };
@@ -222,8 +241,8 @@ mod tests {
     struct Github {
         pull: serde_json::Value,
         policy: serde_json::Value,
-        /// Whether the branch has an open pull request to list.
-        listed: bool,
+        /// Exact JSON answer for `gh pr list`.
+        listed_json: serde_json::Value,
         asked: std::sync::Mutex<Vec<String>>,
     }
     impl Shell for Github {
@@ -231,7 +250,7 @@ mod tests {
             assert_eq!(program, "gh", "a reading never runs git: {args:?}");
             self.asked.lock().unwrap().push(args[..2].join(" "));
             match &args[..2] {
-                ["pr", "list"] => Ok(if self.listed { "84".into() } else { String::new() }),
+                ["pr", "list"] => Ok(self.listed_json.to_string()),
                 ["pr", "view"] => Ok(self.pull.to_string()),
                 ["api", "graphql"] => Ok(self.policy.to_string()),
                 _ => panic!("a reading changes nothing on GitHub: {args:?}"),
@@ -256,7 +275,12 @@ mod tests {
         json!({"data":{"repository":{"ref":{"refUpdateRule":{"requiredStatusCheckContexts":required}}}}})
     }
     async fn reading_with_policy(pull: serde_json::Value, policy: serde_json::Value) -> Readiness {
-        let github = Github { pull, policy, listed: true, asked: Default::default() };
+        let github = Github {
+            pull,
+            policy,
+            listed_json: json!([{"number": 84, "state": "OPEN", "headRefOid": HEAD, "isCrossRepository": false}]),
+            asked: Default::default(),
+        };
         read(&github, &workflow(), Path::new("/data")).await.unwrap()
     }
     async fn reading(pull: serde_json::Value, required: &[&'static str]) -> Readiness {
@@ -355,10 +379,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_branch_without_a_pull_request_or_with_a_newer_commit_has_no_card() {
-        let none = Github { pull: pull(|_| {}), policy: branch_protection(&["test"]), listed: false, asked: Default::default() };
+        let none = Github { pull: pull(|_| {}), policy: branch_protection(&["test"]), listed_json: json!([]), asked: Default::default() };
         let ready = read(&none, &workflow(), Path::new("/data")).await.unwrap();
-        assert_eq!((ready.pr, ready.blocker.as_deref()), (None, Some("This branch has no open pull request.")));
+        assert_eq!((ready.pr, ready.blocker.as_deref(), ready.no_pr), (None, Some("This branch has no open pull request."), true));
         assert_eq!(*none.asked.lock().unwrap(), vec!["pr list"], "nothing else is asked");
+
+        // A merged PR for this exact commit must not offer the Pull Request button.
+        let merged = Github {
+            pull: pull(|_| {}),
+            policy: branch_protection(&["test"]),
+            listed_json: json!([{"number": 84, "state": "MERGED", "headRefOid": HEAD, "isCrossRepository": false}]),
+            asked: Default::default(),
+        };
+        let ready_merged = read(&merged, &workflow(), Path::new("/data")).await.unwrap();
+        assert_eq!((ready_merged.pr, ready_merged.no_pr, ready_merged.blocker.as_deref()), (None, false, Some("PR #84 is already merged.")));
 
         let moved = reading(pull(|pull| pull["headRefOid"] = json!("b".repeat(40))), &["test"]).await;
         assert_eq!(moved.checks, Checks::Unknown("The pull request changed. Review the new commit.".into()));

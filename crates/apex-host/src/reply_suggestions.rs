@@ -310,8 +310,10 @@ pub fn ask(text: &str) -> Option<Ask> {
     let tokens: Vec<&str> = words.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let borrows = tokens
         .iter()
-        .any(|word| *word == "pr" || HOST_ACTIONS.iter().any(|action| word.starts_with(action)))
-        || tokens.windows(2).any(|pair| pair == ["pull", "request"]);
+        .any(|word| *word == "pr" || *word == "prs" || HOST_ACTIONS.iter().any(|action| word.starts_with(action)))
+        || tokens
+            .windows(2)
+            .any(|pair| pair[0] == "pull" && matches!(pair[1], "request" | "requests"));
     ((8..=160).contains(&question.chars().count())
         && question.contains('?')
         && (2..=40).contains(&label.chars().count())
@@ -741,6 +743,10 @@ mod tests {
             "Deck asks: Publish the branch for review? | Push it",
             "Deck asks: Stop the merge that is running? | Cancel merge",
             "Deck asks: Apply the review fixes to both? | Merging both",
+            "Deck asks: Let agents handle this? | Open pull request",
+            "Deck asks: Let agents handle this? | Open pull requests",
+            "Deck asks: Let agents handle this? | Open PR",
+            "Deck asks: Let agents handle this? | Open PRs",
             "Deck asks: No question mark here | Yes",
             "Deck asks: Short? | Yes",
             "Deck asks: Add diagnostic logging to the path? | ",

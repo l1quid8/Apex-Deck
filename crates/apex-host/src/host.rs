@@ -8491,6 +8491,9 @@ impl Host {
                 }
                 match &action {
                     Action::OpenPullRequest { .. } => {
+                        if w.pending() || w.phase == crate::thread_git::Phase::Merged {
+                            return Err("This branch already has a merge in progress or is already merged.".into());
+                        }
                         let out = open_pr::open_pull_request(
                             data,
                             &root,
