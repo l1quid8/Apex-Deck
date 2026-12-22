@@ -700,8 +700,8 @@ impl Store {
         })
     }
 
-    /// An edit by the Assistant: only what was sent changes, inside `backend`
-    /// and `media` too. Returns the session and the profile as it was before.
+    /// An edit by the Assistant: only what was sent changes, inside `backend`,
+    /// `media` and `appearance` too. Returns the session and the profile as it was before.
     pub(crate) fn patch_admin_agent_profile(
         &self, patch: serde_json::Value, clear: &[crate::personal_admin::AgentField],
     ) -> Result<(serde_json::Value, serde_json::Value), String> {
@@ -713,22 +713,39 @@ impl Store {
             let before = profiles[index].clone();
             let mut next = before.clone();
             let fields = next.as_object_mut().ok_or("Saved agent is malformed")?;
+            // A misspelled nested key would be saved and silently ignored.
+            let unknown = |name: &str, known: &serde_json::Value| {
+                match patch[name].as_object().and_then(|sent| sent.keys().find(|key| known.get(key.as_str()).is_none())) {
+                    Some(key) => Err(format!("Unknown {name} field: {key}")),
+                    None => Ok(()),
+                }
+            };
+            unknown("media", &serde_json::json!(schemars::schema_for!(apex_core::MediaSettings))["properties"])?;
+            unknown("appearance", &serde_json::json!(schemars::schema_for!(apex_core::AgentAppearance))["properties"])?;
             for (key, value) in patch.as_object().ok_or("Missing profile")? {
                 if key == "id" || value.is_null() { continue; }
                 let mut value = value.clone();
-                if key == "backend" || key == "media" {
+                if matches!(key.as_str(), "backend" | "media" | "appearance") {
                     let sent = value.as_object_mut().ok_or_else(|| format!("Invalid agent {key}"))?;
                     sent.retain(|_, v| !v.is_null());
-                    if key == "media" && sent.is_empty() { continue; }
+                    if key != "backend" && sent.is_empty() { continue; }
                     // The saved settings stay unless sent. A backend of another
                     // kind or tool is replaced; unsent kind and tool are inherited.
-                    let same = |saved: &&serde_json::Map<String, serde_json::Value>| key == "media"
+                    let same = |saved: &&serde_json::Map<String, serde_json::Value>| key != "backend"
                         || ["kind", "tool"].iter().all(|k| sent.get(*k).is_none_or(|v| saved.get(*k) == Some(v)));
                     if let Some(saved) = fields.get(key).and_then(|saved| saved.as_object()).filter(same) {
                         let mut merged = saved.clone();
                         merged.append(sent);
                         value = merged.into();
                     }
+                }
+                // With none saved, the app draws the handle's pattern, so a new
+                // color keeps it. Its default color is known only to the app.
+                if key == "appearance" {
+                    if value.get("color").is_none() {
+                        return Err("Send a color with the new pattern.".into());
+                    }
+                    if value.get("seed").is_none() { value["seed"] = before["id"].clone(); }
                 }
                 fields.insert(key.clone(), value);
             }
@@ -760,14 +777,8 @@ impl Store {
             }
             let parsed: apex_core::ParticipantConfig = serde_json::from_value(next.clone())
                 .map_err(|err| format!("Invalid agent profile: {err}"))?;
-            // A misspelled nested key would be saved and silently ignored.
-            let backend = serde_json::to_value(&parsed.backend).map_err(|err| err.to_string())?;
-            let media = serde_json::json!(schemars::schema_for!(apex_core::MediaSettings));
-            for (name, known) in [("backend", &backend), ("media", &media["properties"])] {
-                if let Some(key) = patch[name].as_object().and_then(|sent| sent.keys().find(|key| known.get(key.as_str()).is_none())) {
-                    return Err(format!("Unknown {name} field: {key}"));
-                }
-            }
+            // Which backend keys exist depends on the resulting kind.
+            unknown("backend", &serde_json::to_value(&parsed.backend).map_err(|err| err.to_string())?)?;
             let saved = serde_json::from_value::<apex_core::ParticipantConfig>(before.clone()).ok();
             if saved.as_ref() == Some(&parsed) {
                 return Err("Nothing changed. To empty a field, list it in clear.".into());
@@ -2786,6 +2797,36 @@ mod tests {
         let mut expected = saved.clone();
         expected.as_object_mut().unwrap().remove("media");
         assert_eq!(patch_agent(&saved, json!({"id":"art"}), &["media"]), Ok(expected));
+    }
+
+    #[test]
+    fn admin_agent_patch_merges_appearance() {
+        use serde_json::json;
+        let mut saved = coder("full");
+        saved["appearance"] = json!({"seed":"pattern-1","color":"#60a5fa","later":1});
+        let edited = |saved: &serde_json::Value, appearance: serde_json::Value| patch_agent(saved, json!({"id":saved["id"],"appearance":appearance}), &[]);
+        for (sent, key, value) in [(json!({"color":"#a3e635"}), "color", "#a3e635"), (json!({"seed":"pattern-2","color":null}), "seed", "pattern-2")] {
+            let mut expected = saved.clone();
+            expected["appearance"][key] = json!(value);
+            assert_eq!(edited(&saved, sent), Ok(expected));
+        }
+        for empty in [json!({}), json!({"seed":null})] {
+            assert_eq!(edited(&saved, empty.clone()), Err(NOTHING_CHANGED.into()));
+            assert_eq!(edited(&coder("full"), empty), Err(NOTHING_CHANGED.into()));
+        }
+        // With none saved the app draws the handle's pattern, so a color keeps it.
+        for none in [coder("full"), { let mut p = coder("full"); p["appearance"] = json!(null); p }] {
+            let mut expected = none.clone();
+            expected["appearance"] = json!({"seed":"opus","color":"#a3e635"});
+            assert_eq!(patch_agent(&none, json!({"id":"OPUS","appearance":{"color":"#a3e635"}}), &[]), Ok(expected));
+            assert_eq!(edited(&none, json!({"seed":"pattern-2"})), Err("Send a color with the new pattern.".into()));
+        }
+        for start in [&saved, &coder("full")] {
+            assert_eq!(edited(start, json!({"colour":"#a3e635"})), Err("Unknown appearance field: colour".into()));
+        }
+        let mut expected = saved.clone();
+        expected.as_object_mut().unwrap().remove("appearance");
+        assert_eq!(patch_agent(&saved, json!({"id":"opus"}), &["appearance"]), Ok(expected));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::*;
 use crate::personal::FactKind;
 use crate::personal_workspace::ProjectRef;
-use apex_core::{Access, AgentAppearance, MediaSettings, ParticipantConfig, RoomKind, RoomOptions, Speed};
+use apex_core::{Access, MediaSettings, ParticipantConfig, RoomKind, RoomOptions, Speed};
 
 macro_rules! arguments {
     ($name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
@@ -32,9 +32,16 @@ struct AgentPatch {
     can_read_images: Option<bool>,
     effort: Option<String>,
     speed: Option<Speed>,
-    appearance: Option<AgentAppearance>,
+    appearance: Option<AppearancePatch>,
     media: Option<MediaSettings>,
     voice: Option<String>,
+}
+/// An edit may send either half of an appearance.
+#[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct AppearancePatch {
+    seed: Option<String>,
+    color: Option<String>,
 }
 /// A field an agent edit can empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]

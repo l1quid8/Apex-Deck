@@ -6,7 +6,7 @@ use apex_core::work_steps::{cut_detail, cut_output, StepKind, StepStatus, WorkSt
 use serde_json::{json, Value};
 
 const MAX_STEP_LABEL: usize = 120;
-const AGENT_UPDATE_HELP: &str = "app.agent.update changes only the profile fields you send. profile needs id and may hold display_name, backend, persona, access, can_read_images, effort, speed, appearance, media, voice. To empty a field, list it in clear: persona, model, effort, speed, appearance, media, voice.";
+const AGENT_UPDATE_HELP: &str = "app.agent.update changes only the profile fields you send. A new model goes in backend.model, not a top-level model. profile needs id and may hold display_name, backend, persona, access, can_read_images, effort, speed, appearance, media, voice. To empty a field, list it in clear: persona, model, effort, speed, appearance, media, voice.";
 
 fn cap_label(text: &str) -> String {
     let text = text.trim();
@@ -772,6 +772,8 @@ mod tests {
         let (_, rest) = AGENT_UPDATE_HELP.split_once("may hold ").unwrap();
         let (fields, rest) = rest.split_once(". To empty a field, list it in clear: ").unwrap();
         let accepted = |args: Value| crate::personal_admin::validate_call(&AdminToolCall { tool: "app.agent.update".into(), args });
+        assert!(AGENT_UPDATE_HELP.contains("backend.model"), "say where a new model goes");
+        assert!(accepted(json!({"profile":{"id":"a","model":"m"}})).is_err());
         for name in fields.split(", ") {
             let value = match name {
                 "display_name" | "persona" | "effort" | "voice" => json!("x"),

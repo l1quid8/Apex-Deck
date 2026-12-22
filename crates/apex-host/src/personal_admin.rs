@@ -967,6 +967,7 @@ mod tests {
         let (host, root) = fixture("agent-rename");
         let original = json!({"id":"opus","display_name":"Opussy","persona":"Always write tests first.","access":"full",
             "effort":"high","voice":"bf_emma","future":42,
+            "appearance":{"seed":"pattern-1","color":"#60a5fa","later":1},"media":{"quality":"high","later":true},
             "backend":{"kind":"agent","tool":"claude_code","model":"opus"}});
         // Seeded directly: only the native editor may save a Full access agent.
         host.store().save_session(&json!({"version":1,"profiles":[original]})).unwrap();
@@ -984,6 +985,17 @@ mod tests {
         assert!(saved().get("voice").is_none() && saved().get("effort").is_none());
         host.personal_admin_undo("a", &cleared.receipt.id).await.unwrap();
         assert_eq!(saved(), original);
+        for (name, key, value) in [("appearance", "color", "#a3e635"), ("media", "quality", "low")] {
+            let mut profile = json!({"id":"opus"});
+            profile[name][key] = json!(value);
+            let edited = call(&host, "app.agent.update", json!({"profile":profile})).await;
+            assert!(edited.ok, "{:?}", edited.receipt.error);
+            let mut expected = original.clone();
+            expected[name][key] = json!(value);
+            assert_eq!(saved(), expected);
+            host.personal_admin_undo("a", &edited.receipt.id).await.unwrap();
+            assert_eq!(saved(), original);
+        }
         for args in [
             json!({"profile":{"id":"opus","future":1}}),
             json!({"profile":{"id":"opus"},"clear":["access"]}),
