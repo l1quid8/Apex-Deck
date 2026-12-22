@@ -34,9 +34,10 @@ test('desktop keeps one particle through every working state', { timeout: 200000
         glyphs:line.querySelectorAll('.thinking-glyph').length,
         old:line.querySelectorAll('.lc-mover,.working-dots').length,
         words:label?.textContent,
-        color:getComputedStyle(line.querySelector('.lc')??line).getPropertyValue('--lc-shine-base'),
+        amber:!!label&&getComputedStyle(label).getPropertyValue('--lc-shine-base')===getComputedStyle(label).getPropertyValue('--warn'),
         statuses:[...line.parentElement.querySelectorAll('.working-line[role=status],.working-line [role=status]')].map(node=>node.textContent),
-        time:box('.working-time').left,stop:box('.bubble-stop').left,
+        // The right edge: a tenth second adds a digit, which grows to the left.
+        time:box('.working-time').right,stop:box('.bubble-stop').left,
         // Without the divider that a reply above the line adds.
         height:parseFloat(getComputedStyle(line).height),
         bubble:line.closest('.bubble').getBoundingClientRect().width,
@@ -81,6 +82,7 @@ test('desktop keeps one particle through every working state', { timeout: 200000
             assert.equal(now.sameGlyph,true,width+'px '+label+': the same canvas stays on screen');
             assert.equal(now.glyphs,1,label);
             assert.equal(now.old,0,label+': no v1 companion or dots');
+            assert.equal(now.amber,label==='Waiting for you',label+': only waiting on a person turns amber');
             assert.deepEqual(now.statuses,[label],label+': announced once, with the real label');
             for(const edge of edges)assert.ok(Math.abs(now[edge]-start[edge])<0.5,width+'px '+label+' moved '+edge+': '+start[edge]+' -> '+now[edge]);
             await shot(width+'-'+label.toLowerCase().replace(/[^a-z]+/g,'-'));
