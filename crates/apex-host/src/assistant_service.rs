@@ -5244,7 +5244,10 @@ mod tests {
         std::fs::write(f.root.join("tracked.txt"), "completed edit\n").unwrap();
         std::fs::write(f.root.join(".git/review-reply"), "reply").unwrap();
         let handle = f.host.handle(task.execution_thread_id.as_deref().unwrap()).unwrap();
-        for _ in 0..1_000 {
+        // Starting Git and its shell filter can pass 10 s on a loaded Windows
+        // runner. The filter holds for at least 50 s, so 40 s still fails first.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while std::time::Instant::now() < deadline {
             if f.root.join(".git/review-filter-entered").exists() && !handle.runtime.busy() { return }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
