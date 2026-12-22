@@ -4372,7 +4372,7 @@ button.mod-status:hover { color: var(--text); }
 .qform-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
 .qform-chips { display: flex; flex: 1; min-width: 0; gap: 6px; overflow-x: auto; scrollbar-width: none; }
 .qform-chips button { flex: none; min-height: 0; padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--text); white-space: nowrap; }
-.qform-chips button.on, .qform-options button.on { border-color: color-mix(in srgb, var(--text) 45%, var(--line)); }
+.qform-chips button.on, .qform-option.on { border-color: color-mix(in srgb, var(--text) 45%, var(--line)); }
 .qform kbd { margin-right: 6px; color: var(--muted); font: inherit; }
 .qform-x { flex: none; margin-left: auto; min-height: 0; padding: 2px 6px; border: 0; background: transparent; color: var(--muted); }
 .qform-x:hover { color: var(--text); }
@@ -4381,14 +4381,39 @@ button.mod-status:hover { color: var(--text); }
 .qform-count, .qform-tag { color: var(--muted); font-size: 11px; }
 .qform-q { margin: 2px 0 8px; }
 .qform-options { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
-.qform-options button { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; width: 100%; min-height: 0; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text); text-align: left; }
-.qform-options button:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
-.qform-options button.picked { border-color: var(--line); background: color-mix(in srgb, var(--text) 6%, transparent); }
+.qform-option { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; width: 100%; min-height: 0; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text); text-align: left; }
+.qform-option:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.qform-option.picked { border-color: var(--line); background: color-mix(in srgb, var(--text) 6%, transparent); }
 .qform-desc { grid-column: 2; color: var(--muted); font-size: 12px; }
 .qform-other input { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--text); font: inherit; }
 .qform-foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .qform-so-far { color: var(--muted); font-size: 12px; }
 .qform-answered { margin: 4px 0; color: var(--muted); font-size: 12px; }
+/* The question form: the question is the headline, one answer is a round mark, several are boxes. */
+.qform-ask .qform-head { flex-wrap: wrap; }
+.qform-ask .qform-tag { padding: 1px 6px; border: 1px solid var(--line); border-radius: 999px; }
+.qform-ask .qform-q { margin: 2px 0 10px; font-size: 14px; font-weight: 600; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.qform-ask .qform-q:hover, .qform-ask .qform-q:focus-within { -webkit-line-clamp: unset; }
+.qform-dots { display: inline-flex; gap: 4px; align-items: center; }
+.qform-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--line); }
+.qform-dots i.done { background: color-mix(in srgb, var(--text) 45%, var(--line)); }
+.qform-dots i.now { width: 14px; border-radius: 3px; background: var(--agent-color, var(--accent, #4c8bf5)); }
+.qform-skip { flex: none; margin-left: auto; min-height: 0; padding: 2px 8px; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
+.qform-skip:hover { color: var(--text); }
+.qform-ask .qform-option { align-items: center; padding: 8px 10px; border-color: var(--line); }
+.qform-ask .qform-option.on { border-color: color-mix(in srgb, var(--text) 45%, var(--line)); }
+.qform-mark { display: inline-grid; place-items: center; width: 18px; height: 18px; border: 1.5px solid color-mix(in srgb, var(--text) 35%, var(--line)); border-radius: 50%; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.qform-options.multi .qform-mark { border-radius: 4px; }
+.qform-option.picked .qform-mark { border-color: var(--accent, #4c8bf5); background: var(--accent, #4c8bf5); color: #fff; }
+.qform-options.multi .qform-option.picked .qform-mark::before { content: "✓"; font-size: 12px; }
+.qform-options.single .qform-option.picked .qform-mark { box-shadow: inset 0 0 0 3px var(--panel-2, #fff); }
+.qform-rec { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--ok, #2e9e5b) 16%, transparent); color: var(--ok, #2e9e5b); font-size: 11px; font-weight: 600; vertical-align: 1px; }
+.qform-ask .qform-desc { grid-column: 2; }
+.qform-ask .qform-other { display: flex; gap: 6px; align-items: center; }
+.qform-ask .qform-other input { flex: 1; min-width: 0; border-style: dashed; }
+.qform-other button { flex: none; }
+.qform-ask .qform-other.typing input { border-style: solid; }
+.qform-ask .qform-foot .qform-so-far { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Plan: a steady cyan box and a small chip first in the bot row, the TL;DR pill's size. */
 .composer.plan:not(.tldr) .composer-box { border-color: color-mix(in srgb, var(--brand-cyan) 70%, transparent); }

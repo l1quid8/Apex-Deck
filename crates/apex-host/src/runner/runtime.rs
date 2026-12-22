@@ -175,7 +175,7 @@ impl Host {
         });
     }
 
-    async fn runner_tick(&self, room: &str, time: u64) -> Result<bool, String> {
+    pub(crate) async fn runner_tick(&self, room: &str, time: u64) -> Result<bool, String> {
         // Sleeping workers retry after maintenance; admitted ticks retain their
         // permit through provider work, state writes and cancellation cleanup.
         let Ok(_maintenance) = self.maintenance.enter() else {
@@ -187,6 +187,17 @@ impl Host {
             return Ok(false);
         };
         if snapshot.is_terminal() {
+            return Ok(false);
+        }
+        // An archive in progress may yet fail: leave the runner as it is.
+        if self.is_archiving(room) {
+            return Ok(true);
+        }
+        // A start that raced an archive can save a runner after archive removed
+        // them; it must never dispatch once the chat is opened to be read.
+        if self.refuse_archived_task_thread(room).is_err() {
+            self.runner_service.lock().unwrap().remove(room)?;
+            self.runner_changed(room);
             return Ok(false);
         }
         // A paused runner with nothing in flight is parked on the human. Do not
@@ -304,6 +315,15 @@ impl Host {
             .begin_turn(vec![ParticipantId::new(worker)], Some(0))
             .await?
             .with_runner_context(context, false);
+        // Again, now the turn holds the room: see `mark_archiving`.
+        if self.refuse_archived_task_thread(room).is_err() {
+            drop(batch);
+            self.runner_service
+                .lock()
+                .unwrap()
+                .pause_reason(room, RunnerReason::Human, time)?;
+            return Ok(true);
+        }
         let current = self.runner_service.lock().unwrap().state(room)?;
         if !current.is_some_and(|s| {
             s.id == dispatch.key.runner_id

@@ -45,6 +45,10 @@ impl Host {
             let _guard = gate.lock().await;
             return self.finish_closed_pr(room, w).await;
         }
+        // Nobody can be woken in an archived task's chat, so don't ask GitHub.
+        if self.refuse_archived_task_thread(room).is_err() {
+            return Ok(());
+        }
         if w.pending()
             || matches!(w.phase, Phase::Merged | Phase::Blocked)
             || !self.merges_from_task_folder(room, &w)
@@ -264,7 +268,12 @@ impl Host {
         agent: &ParticipantId,
         note: String,
     ) -> Result<(), String> {
+        self.refuse_archived_task_thread(room)?;
         self.refuse_moved_chat(room)?;
+        #[cfg(test)]
+        if let Some(hook) = self.wake_hook.lock().unwrap().take() {
+            hook();
+        }
         if !self.rooms.lock().unwrap().contains_key(room) {
             self.room_open(room.to_owned(), vec![], RoomOptions::default(), None, true)?;
         }
@@ -279,6 +288,8 @@ impl Host {
                 Some(vec![agent.clone()]),
                 true,
                 &|snapshot| {
+                    // Again, now the handle exists: see `mark_archiving`.
+                    self.refuse_archived_task_thread(room)?;
                     self.refuse_moved_chat(room)?;
                     if handle.runtime.busy() || self.active_runner(room)? {
                         return Err("Wait for the current work to finish.".into());

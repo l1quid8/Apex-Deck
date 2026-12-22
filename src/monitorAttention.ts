@@ -1,7 +1,7 @@
 import type { Signal } from './attention.ts';
 import type { ProjectMonitor } from './apexAgentModel.ts';
 import type { Workspace } from './types.ts';
-import type { AssistantTask, AssistantTaskOwner } from './assistantTaskModel.ts';
+import { isArchivedTask, type AssistantTask, type AssistantTaskOwner } from './assistantTaskModel.ts';
 import { ASSISTANT_FALLBACK_NAME } from './assistantName.ts';
 
 /** Durable monitor attention, indexed by its host route, workspace, and folder. */
@@ -50,6 +50,11 @@ export function monitorAttentionSignal(monitor: ProjectMonitor | null, now: numb
 }
 
 /** Derive project attention from tasks owned by the current monitor assignment. */
+/** How many of a project's tasks are waiting on the user. An archived one is finished, however it ended. */
+export function assistantTaskAttentionCount(tasks: readonly AssistantTask[]): number {
+  return tasks.filter((task) => !isArchivedTask(task) && ['proposed', 'needs_clarification', 'needs_you', 'ready_for_review', 'failed', 'interrupted'].includes(task.status)).length;
+}
+
 export function assistantTaskAttentionSignal(tasks: AssistantTask[], owner: AssistantTaskOwner): Signal | null {
   for (const task of tasks) {
     if (task.workspaceId !== owner.workspaceId || task.owner.workspaceId !== owner.workspaceId
@@ -63,7 +68,7 @@ export function assistantTaskAttentionSignal(tasks: AssistantTask[], owner: Assi
     kind: 'needs_input', note: `${needsYou.length} assistant task${needsYou.length === 1 ? '' : 's'} need you`,
     at: Math.min(...needsYou.map((task) => task.updatedAtMs || task.createdAtMs)), blocking: true,
   };
-  const failed = current.filter((task) => task.status === 'failed' || task.status === 'interrupted');
+  const failed = current.filter((task) => !isArchivedTask(task) && (task.status === 'failed' || task.status === 'interrupted'));
   if (failed.length) return {
     kind: 'failed', note: `${failed.length} assistant task${failed.length === 1 ? '' : 's'} failed or stopped`,
     at: Math.min(...failed.map((task) => task.updatedAtMs || task.createdAtMs)),

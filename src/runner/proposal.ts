@@ -107,6 +107,19 @@ function cleanLabel(raw: string): string {
 }
 
 /**
+ * The task to hand over when a proposal is started: the message without "start a loop"
+ * and without its cadence, which the schedule already carries. Longer messages stay as
+ * written, so nothing the person typed is lost. Empty when no task has been named yet.
+ */
+export function proposalObjective(text: string, proposal: RunnerProposal): string {
+  const raw = text.trim();
+  if (raw.includes('\n')) return raw;
+  if (proposal.kind === 'goal') return cleanLabel(raw);
+  const task = cleanLabel(raw.replace(CADENCE, ' '));
+  return /^(?:run|do it|do this|repeat)?$/i.test(task) ? '' : task;
+}
+
+/**
  * Decide whether a chat message is asking for a goal or a loop.
  * Returns null for ordinary chat, questions, past-tense references and anything too short.
  */

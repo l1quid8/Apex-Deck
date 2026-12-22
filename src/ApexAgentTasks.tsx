@@ -6,7 +6,7 @@ import { TaskViewContext, projectTaskGroup, projectTaskKey, type TaskSummary } f
 import type { Pane, ParticipantConfig, Question } from './types.ts';
 import type { ProjectMonitor } from './apexAgentModel.ts';
 import { assistantDisplayName } from './assistantName.ts';
-import { archivedTaskIds, assistantMessageArgs, assistantTaskActionArgs, assistantTasksForOwner, taskBelongsToAssistant, canReconcileTask, clearPendingRequest, isTaskOwnedBy, isTerminalTask, loadPendingRequest, shouldSuggestArchive, taskDisplayStatus, taskThreadLinks, taskUsageLabel, taskWorkerChoices, type AssistantTask, type AssistantTaskDestination, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest } from './assistantTaskModel.ts';
+import { archivedTaskIds, assistantMessageArgs, assistantTaskActionArgs, assistantTasksForOwner, taskBelongsToAssistant, canReconcileTask, clearPendingRequest, isArchivedTask, isTaskOwnedBy, isTerminalTask, loadPendingRequest, shouldSuggestArchive, taskDisplayStatus, taskThreadLinks, taskUsageLabel, taskWorkerChoices, type AssistantTask, type AssistantTaskDestination, type AssistantTaskOwner, type AssistantTaskSnapshot, type PendingAssistantRequest } from './assistantTaskModel.ts';
 import { LegacyBadge } from './LegacyImportScreen';
 import { Markdown } from './Markdown';
 import { subscribeToImports } from './legacyImportRefresh.ts';
@@ -530,8 +530,8 @@ export function ApexAgentTasks({ backend, owner, panes, profiles, onMonitorUpdat
         {taskFinal(task.status) && <p className="assistant-task-muted">{task.resultData?.dismissedAtMs ? 'You dismissed this proposal, so nothing ran.' : <>This task is {task.status}{task.status === 'cancelled' && task.mode === 'in_place' ? '; existing checkout edits remain.' : '.'}</>}</p>}
         </div>
         {task.status === 'ready_for_review' && <div className="assistant-task-actions assistant-task-decision-actions"><button type="button" disabled={busy || !currentReviewVisible || (task.reviewCriteria.length > 0 && reviewChecks.length !== task.reviewCriteria.length)} onClick={() => void act(task, task.mode === 'read_only' ? 'review' : 'accept')}>{task.mode === 'read_only' ? 'Mark reviewed' : task.mode === 'isolated' ? 'Accept changes' : 'Accept and mark done'}</button></div>}
-        {task.desiredState === 'paused' && task.status === 'interrupted' && <p className="assistant-task-warning">This worker stopped without a checkpoint. Resume enables Retry; Retry starts a new attempt and keeps the earlier work.</p>}
-        {!['done', 'cancelled', 'applying'].includes(task.status) && <div className="assistant-task-controls">
+        {task.desiredState === 'paused' && task.status === 'interrupted' && !isArchivedTask(task) && <p className="assistant-task-warning">This worker stopped without a checkpoint. Resume enables Retry; Retry starts a new attempt and keeps the earlier work.</p>}
+        {!['done', 'cancelled', 'applying'].includes(task.status) && !isArchivedTask(task) && <div className="assistant-task-controls">
           {task.desiredState === 'paused'
             ? <button type="button" disabled={busy || taskDisplayStatus(task) === 'Pausing'} onClick={() => void act(task, 'resume')}>Resume task</button>
             : ['proposed', 'needs_clarification', 'queued', 'running', 'needs_you'].includes(task.status) && <button type="button" disabled={busy} onClick={() => void act(task, 'pause')}>Pause task</button>}
@@ -546,9 +546,9 @@ export function ApexAgentTasks({ backend, owner, panes, profiles, onMonitorUpdat
             : <><p className="assistant-task-warning">{noChatNote(task)}</p><button type="button" disabled={busy} onClick={() => void act(task, 'dismiss')}>Dismiss</button></>)}
           {task.status === 'needs_you' && <><button type="button" disabled={!task.executionThreadId} onClick={() => task.executionThreadId && onOpenThread?.(task.executionThreadId)}>Open worker thread</button>{task.mode === 'isolated' && task.attempts.length === 0 && <button type="button" disabled={busy} onClick={() => void act(task, 'retry')}>Retry worker startup</button>}<button type="button" disabled={busy} onClick={() => void act(task, 'cancel')}>Cancel task</button></>}
           {(task.status === 'queued' || task.status === 'running' || task.status === 'applying') && !canReconcileTask(task) && <button type="button" disabled={busy} onClick={() => void act(task, 'cancel')}>Cancel task</button>}
-          {task.legacy && (task.status === 'failed' || task.status === 'interrupted' || task.status === 'needs_you')
+          {task.legacy && !isArchivedTask(task) && (task.status === 'failed' || task.status === 'interrupted' || task.status === 'needs_you')
             && <p className="assistant-task-warning">Came from an older copy. It was saved for <span className="mono">{task.owner.cwd}</span> — check that folder exists here before you retry it.</p>}
-          {(task.status === 'failed' || task.status === 'interrupted') && !canReconcileTask(task) && <><button type="button" disabled={busy || task.desiredState === 'paused'} onClick={() => void act(task, 'retry')}>Retry task</button><button type="button" disabled={busy} onClick={() => void act(task, 'cancel')}>Cancel task</button></>}
+          {(task.status === 'failed' || task.status === 'interrupted') && !isArchivedTask(task) && !canReconcileTask(task) && <><button type="button" disabled={busy || task.desiredState === 'paused'} onClick={() => void act(task, 'retry')}>Retry task</button><button type="button" disabled={busy} onClick={() => void act(task, 'cancel')}>Cancel task</button></>}
           {canReconcileTask(task) && <button type="button" disabled={busy} onClick={() => void act(task, 'reconcile')}>Recover interrupted integration</button>}
         </div>}
       </article>;

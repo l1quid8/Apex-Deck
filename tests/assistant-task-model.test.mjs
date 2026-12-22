@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assistantProfileChoices, taskWorkerChoices, isTaskOwnedBy, taskStatusLabel, taskUsageLabel, retainRequestForRetry, taskThreadLinks, isSnapshotForOwner, assistantTasksForOwner, assistantMessageArgs, pendingRequestStorageKey, loadPendingRequest, savePendingRequest, clearPendingRequest, archivedTaskIds, canReconcileTask, shouldSuggestArchive } from '../src/assistantTaskModel.ts';
+import { taskChatRemovalBlock, assistantProfileChoices, taskWorkerChoices, isTaskOwnedBy, taskStatusLabel, taskUsageLabel, retainRequestForRetry, taskThreadLinks, isSnapshotForOwner, assistantTasksForOwner, assistantMessageArgs, pendingRequestStorageKey, loadPendingRequest, savePendingRequest, clearPendingRequest, archivedTaskIds, canReconcileTask, shouldSuggestArchive } from '../src/assistantTaskModel.ts';
 
 const profiles = [
   { id: 'http', backend: { kind: 'open_ai_compatible' }, media: null },
@@ -134,4 +134,19 @@ test('handoff retries retain the exact payload and reject another assignment', a
   const child = { payload: { requestId: 'batch:0', batchId: 'batch', owner, revision: 3, originalRequest: 'Ask Null', brief: 'Fix login', destination: { threadId: 'chat', workers: ['null'], newThread: false }, mode: 'isolated', reviewCriteria: [] } };
   assert.equal(handoffPreparationArgs(child, owner), child.payload);
   for (const changed of [{ workspaceId: 'b' }, { cwd: '/b' }, { hostId: 'remote' }, { conversationId: 'two' }]) assert.throws(() => handoffPreparationArgs(child, { ...owner, ...changed }), /assignment changed/);
+});
+
+test('a worker chat can be deleted once its task is finished, or archived so it can never continue', () => {
+  const block = (status, resultData = null) => taskChatRemovalBlock({ status, resultData });
+  for (const status of ['done', 'cancelled']) assert.equal(block(status), null, status);
+  for (const status of ['failed', 'interrupted']) {
+    assert.equal(block(status, { archivedAtMs: 1 }), null, `archived ${status}`);
+    assert.equal(block(status), 'This task can still continue. Finish or cancel it in Tasks first.', status);
+    assert.equal(block(status, { archivedAtMs: 1, deletedAtMs: 2 }), null, `archived and deleted ${status}`);
+    // The host has to cancel this one first, and refuses to until it is restored.
+    assert.equal(block(status, { deletedAtMs: 2 }), 'Restore this deleted task in Tasks first.');
+  }
+  for (const status of ['proposed', 'needs_clarification', 'queued', 'running', 'needs_you', 'ready_for_review', 'applying'])
+    assert.equal(block(status), 'This task is still going. Stop it in Tasks first.', status);
+  assert.equal(taskChatRemovalBlock(undefined), "Still loading this task's status.");
 });

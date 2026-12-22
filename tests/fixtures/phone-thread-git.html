@@ -22,12 +22,13 @@ const decisions = {
   merging: {question:'Waiting for checks', turns:0, cancellable:true},
   fix_checks: {question:'Send the Windows failure to the agent?', primary:'Ask agent to fix', detail:'expected 0 alerts', turns:1, dismissible:true},
   question: {question:'Add diagnostic logging?', primary:'Add logging', to:'builder', prompt:'Add diagnostic logging.', turns:1, dismissible:true},
+  pick: {question:'Which layout should the phone card use?', primary:'Stacked rows (Recommended)', to:'builder', prompt:'Stacked rows (Recommended)', choices:['Stacked rows (Recommended)','Add diagnostic logging.'], turns:1, dismissible:true},
 };
 function currentOffer() {
   const card = decisions[decisionKind];
   const visible = card && (mode !== 'off' || decisionKind === 'merging');
   // With receipts, reply 2 is newest but Deck accepted reply 1's receipt.
-  return {mode, checkout, replySeq:receipt ? 2 : 1, ...(receipt ? {decisionSeq:1} : {}), decision:visible ? {...card, kind:decisionKind, head:'abc', key:'phone-room/1/'+decisionKind} : null};
+  return {mode, checkout, replySeq:receipt ? 2 : 1, ...(receipt ? {decisionSeq:1} : {}), decision:visible ? {...card, kind:decisionKind === 'pick' ? 'question' : decisionKind, head:'abc', key:'phone-room/1/'+decisionKind} : null};
 }
 const transcript = [
   {seq:0, speaker:{kind:'human'}, text:'Fix the sticky alert.'},
@@ -210,6 +211,22 @@ async function runSuggestions() {
   await reopen('question');
   await click('Add logging');
   await wait(() => !card());
+  // Several answers: the question form's look, with thumb-sized rows. Not yet sends nothing; a tap sends one answer.
+  const ask = () => document.querySelector('[data-seq="1"] .reply-question.phone');
+  await reopen('pick');
+  await wait(ask);
+  const rows = [...ask().querySelectorAll('[role=radio]')];
+  if (card() || rows.length !== 2 || ask().querySelectorAll('.qform-rec').length !== 1) throw Error('Expected the question form look');
+  for (const el of [...rows, ask().querySelector('input'), ask().querySelector('.qform-skip')])
+    if (el.getBoundingClientRect().height < 44) throw Error('Small tap target: ' + el.outerHTML);
+  if (ask().scrollWidth > ask().clientWidth) throw Error('Question overflows the phone');
+  if (params.has('question')) return;
+  await click('Not yet');
+  await wait(() => !ask());
+  await reopen('pick');
+  await wait(ask);
+  ask().querySelectorAll('[role=radio]')[1].click();
+  await wait(() => !ask());
   async function selectMode(next) {
     await leave();
     document.querySelector('button[aria-label="Settings"]').click();
@@ -238,7 +255,7 @@ async function runSuggestions() {
   if (list()) throw Error('Off showed a next steps list');
   await click('Cancel');
   await wait(() => !card() && !list());
-  if (writes.join(',') !== 'merge_ready,cancel_merge,fix_checks,room_post_to,cancel_merge') throw Error('Unexpected writes '+writes);
+  if (writes.join(',') !== 'merge_ready,cancel_merge,fix_checks,room_post_to,room_post_to,cancel_merge') throw Error('Unexpected writes '+writes);
 }
 async function runReceipt() {
   root.render(React.createElement(PhoneApp));
