@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { transform } = require('sucrase');
 import { subscribeToImports, announceImport } from '../src/legacyImportRefresh.ts';
+import { isPushAvailable } from '../src/phone/capabilities.ts';
 import { PersonalAssistantsCollection } from '../src/usePersonalAssistants.ts';
 const source = fs.readFileSync(new URL('../src/usePersonalAssistants.ts', import.meta.url), 'utf8').split('export function usePersonalAssistants')[1];
 const compiled = transform('function usePersonalAssistants' + source, { transforms: ['typescript'] }).code;
@@ -29,7 +30,7 @@ function harness(args) {
     const changed = !prev || !deps || deps.some((dep, k) => !Object.is(dep, prev.deps[k]));
     if (changed) { prev?.cleanup?.(); effects[i] = { deps, cleanup: effect() }; }
   };
-  const hook = new Function('useState', 'useRef', 'useCallback', 'useEffect', 'PersonalAssistantsCollection', 'subscribeToImports', `${compiled}\nreturn usePersonalAssistants;`)(useState, useRef, useCallback, useEffect, PersonalAssistantsCollection, subscribeToImports);
+  const hook = new Function('useState', 'useRef', 'useCallback', 'useEffect', 'PersonalAssistantsCollection', 'subscribeToImports', 'isPushAvailable', `${compiled}\nreturn usePersonalAssistants;`)(useState, useRef, useCallback, useEffect, PersonalAssistantsCollection, subscribeToImports, isPushAvailable);
   return { render() { cursor = 0; return hook(args); }, unmount() { for (const effect of effects) effect?.cleanup?.(); } };
 }
 

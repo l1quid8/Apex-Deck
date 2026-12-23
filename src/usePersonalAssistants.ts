@@ -1,3 +1,4 @@
+import { isPushAvailable } from "./phone/capabilities.ts";
 import { readAlfredQuestion, readNotificationChoice } from "./phone/alfredQuestion.ts";
 import { stageDesignContext, type CapturedDesign } from "./designContext.ts";
 import { completeCommand, type BoundCommandArgs, type HostCommandArgs } from "./daemon/requests.ts";
@@ -458,6 +459,7 @@ export class PersonalAssistantsCollection {
     return this.pushTopicPromise;
   }
   registerPushToken = async (token: string) => {
+    if (!isPushAvailable()) return;
     this.token = token;
     const topic = await this.pushTopic();
     if (topic === null) return;
@@ -542,7 +544,7 @@ export function usePersonalAssistants(options: PersonalAssistantsOptions) {
   const snapshot = collection.snapshot();
   const pushStarted = useRef(false);
   useEffect(() => {
-    if (options.device !== "phone") return;
+    if (options.device !== "phone" || !isPushAvailable()) return;
     const plugin = (globalThis as unknown as { Capacitor?: { Plugins?: { PushNotifications?: PushPlugin } } }).Capacitor?.Plugins?.PushNotifications;
     if (!plugin) return;
     const handles = [plugin.addListener("registration", data => {
@@ -551,7 +553,7 @@ export function usePersonalAssistants(options: PersonalAssistantsOptions) {
     return () => { for (const handle of handles) void handle.then(h => h.remove()).catch(() => undefined); };
   }, [collection, options.device]);
   useEffect(() => {
-    if (options.device !== "phone" || !snapshot.assistants.length || pushStarted.current) return;
+    if (options.device !== "phone" || !snapshot.assistants.length || pushStarted.current || !isPushAvailable()) return;
     const plugin = (globalThis as unknown as { Capacitor?: { Plugins?: { PushNotifications?: PushPlugin } } }).Capacitor?.Plugins?.PushNotifications;
     if (!plugin) return;
     pushStarted.current = true;
