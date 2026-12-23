@@ -45,17 +45,51 @@ final class LiveProjector {
     kAXTitleAttribute, kAXDescriptionAttribute,
   ] as [CFString] as CFArray
 
-  static func displayMetadataSpec(role: String, subrole: String) -> (keys: CFArray, count: Int, includesValue: Bool) {
-    Policy.protectedRole(role, subrole)
-      ? (protectedDisplayMetadataKeys, 2, false)
-      : (displayMetadataKeys, 3, true)
+  /// Convert a batched subrole slot into an optional string.
+  /// `.absent` means genuinely no subrole (`""`); `.failed` or a non-string `.present`
+  /// value returns `nil` so callers treat it as protected rather than ordinary.
+  static func decodeSubrole(_ value: CFTypeRef?, slot: BatchSlot) -> String? {
+    switch slot {
+    case .absent: return ""
+    case .present: return value as? String
+    case .failed: return nil
+    }
   }
 
-  /// Never request `kAXValueAttribute` for protected roles/subroles, on either the batched
-  /// read path or the per-attribute fallback path.
+  /// Convert a direct `kAXSubroleAttribute` AX read into an optional string.
+  /// Only `.attributeUnsupported` / `.noValue` mean "no subrole"; failures and
+  /// non-string `.success` values return `nil` so callers treat them as protected.
+  static func decodeSubrole(status: AXError, value: CFTypeRef?) -> String? {
+    switch status {
+    case .success: return value as? String
+    case .attributeUnsupported, .noValue: return ""
+    default: return nil
+    }
+  }
+
+  private static func readSubrole(_ e: AXUIElement) -> String? {
+    if let deadline = Thread.current.threadDictionary["axDeadline"] as? Double,
+      ProcessInfo.processInfo.systemUptime >= deadline
+    {
+      return nil
+    }
+    AXUIElementSetMessagingTimeout(e, 0.1)
+    var out: CFTypeRef?
+    return decodeSubrole(status: AXUIElementCopyAttributeValue(e, kAXSubroleAttribute as CFString, &out), value: out)
+  }
+
+  static func displayMetadataSpec(role: String, subrole: String?) -> (keys: CFArray, count: Int, includesValue: Bool) {
+    guard let subrole, !Policy.protectedRole(role, subrole) else {
+      return (protectedDisplayMetadataKeys, 2, false)
+    }
+    return (displayMetadataKeys, 3, true)
+  }
+
+  /// Never request `kAXValueAttribute` for protected roles/subroles or unreadable
+  /// (`nil`) subroles, on either the batched read path or the per-attribute fallback path.
   static func readDisplayMetadata(
     role: String,
-    subrole: String,
+    subrole: String?,
     batch: (_ keys: CFArray, _ count: Int) -> [CFTypeRef?]?,
     valueFallback: () -> String?,
     titleFallback: () -> String?,
@@ -100,11 +134,11 @@ final class LiveProjector {
 
   /// Some web inputs expose their only name in AXPlaceholderValue.
   /// Use the same precedence for observation and every later proof.
-  static func label(role: String, subrole: String, title: String?, description: String?,
+  static func label(role: String, subrole: String?, title: String?, description: String?,
     placeholder: () -> String?) -> String {
     if let title, !title.isEmpty { return title }
     if let description, !description.isEmpty { return description }
-    guard ActionCheck.textRoles.contains(role), !Policy.protectedRole(role, subrole),
+    guard let subrole, ActionCheck.textRoles.contains(role), !Policy.protectedRole(role, subrole),
       subrole != "AXSecureTextField" else { return "" }
     return placeholder() ?? ""
   }
@@ -243,9 +277,14 @@ final class LiveProjector {
         guard let batch = imageBatch(e, Self.imageNodeKeys, count: 3) else { return }
         role = batch[0].0 as? String ?? ""
         let roleReadable = batch[0].1 != .failed
-        subrole = batch[1].0 as? String
+        subrole = Self.decodeSubrole(batch[1].0, slot: batch[1].1)
         if roleReadable {
-          scan.visit(role, subrole ?? "")
+          if let subrole {
+            scan.visit(role, subrole)
+          } else {
+            if Policy.protectedRole(role, "") { scan.visit(role, "") }
+            scan.incomplete(.incompleteAX)
+          }
         } else if Policy.protectedRole("AXGroup", subrole ?? "") {
           scan.visit("AXGroup", subrole ?? "")
         }
@@ -271,7 +310,7 @@ final class LiveProjector {
         let geom = optionalBatch(e, Self.geometryEnabledKeys, count: 3)
         let frameOpt = geom.flatMap { Self.unpackRect($0[0], $0[1]) } ?? (geom == nil ? rect(e) : nil)
         if let f = frameOpt, f.intersects(frame) {
-          let actualSubrole = checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? "")
+          let actualSubrole: String? = checkImage ? subrole : Self.readSubrole(e)
           let enabledRead = geom != nil ? (geom![2] as? Bool) : (attr(e, kAXEnabledAttribute) as? Bool)
           let value: String?
           let title: String?
@@ -297,7 +336,7 @@ final class LiveProjector {
           } else {
             value = nil; title = nil; description = nil; label = ""; nodeActions = []
           }
-          var node = LiveNode(role: role, subrole: actualSubrole, label: label,
+          var node = LiveNode(role: role, subrole: actualSubrole ?? "", label: label,
                               value: value, enabled: enabledRead ?? true, frame: f, actions: nodeActions, handle: e,
                               zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
           node.enabledRead = enabledRead

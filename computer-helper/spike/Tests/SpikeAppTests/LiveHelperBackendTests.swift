@@ -607,11 +607,13 @@ final class LiveHelperBackendTests: XCTestCase {
   }
 
   func testDisplayMetadataNeverRequestsValueForProtectedFields() {
-    let protectedCases: [(String, String)] = [
+    let protectedCases: [(String, String?)] = [
       ("AXSecureTextField", ""),
       ("AXTextField", "AXSecureTextField"),
       ("AXTextField", "password"),
+      ("AXTextField", nil),
       ("", ""),
+      ("", nil),
     ]
     for (role, subrole) in protectedCases {
       // Batched path: kAXValueAttribute must not be requested at all.
@@ -629,7 +631,7 @@ final class LiveHelperBackendTests: XCTestCase {
         titleFallback: { XCTFail("unexpected title fallback"); return nil },
         descriptionFallback: { XCTFail("unexpected description fallback"); return nil }
       )
-      XCTAssertFalse(requestedKeys.contains(kAXValueAttribute as String), "\(role)/\(subrole)")
+      XCTAssertFalse(requestedKeys.contains(kAXValueAttribute as String), "\(role)/\(String(describing: subrole))")
       XCTAssertEqual(requestedKeys, [kAXTitleAttribute as String, kAXDescriptionAttribute as String])
       XCTAssertNil(batched.value)
       XCTAssertEqual(batched.title, "Field Title")
@@ -643,7 +645,7 @@ final class LiveHelperBackendTests: XCTestCase {
         subrole: subrole,
         batch: { keys, _ in
           let names = (keys as? [String]) ?? []
-          XCTAssertFalse(names.contains(kAXValueAttribute as String), "\(role)/\(subrole)")
+          XCTAssertFalse(names.contains(kAXValueAttribute as String), "\(role)/\(String(describing: subrole))")
           return nil
         },
         valueFallback: { fallbackValueCalled = true; return "secret" },
@@ -656,11 +658,53 @@ final class LiveHelperBackendTests: XCTestCase {
       XCTAssertFalse(fallbackValueCalled)
     }
 
+    // Unreadable subroles on either path decode to nil (protected), never "".
+    XCTAssertNil(LiveProjector.decodeSubrole(nil, slot: .failed))
+    XCTAssertNil(LiveProjector.decodeSubrole(NSNumber(value: 1), slot: .present))
+    XCTAssertEqual(LiveProjector.decodeSubrole(nil, slot: .absent), "")
+    XCTAssertEqual(LiveProjector.decodeSubrole("AXSearchField" as CFString, slot: .present), "AXSearchField")
+    XCTAssertNil(LiveProjector.decodeSubrole(status: .cannotComplete, value: nil))
+    XCTAssertNil(LiveProjector.decodeSubrole(status: .failure, value: nil))
+    XCTAssertNil(LiveProjector.decodeSubrole(status: .success, value: NSNumber(value: 1)))
+    XCTAssertEqual(LiveProjector.decodeSubrole(status: .attributeUnsupported, value: nil), "")
+    XCTAssertEqual(LiveProjector.decodeSubrole(status: .noValue, value: nil), "")
+    XCTAssertEqual(LiveProjector.decodeSubrole(status: .success, value: "AXSecureTextField" as CFString), "AXSecureTextField")
+
+    // Unreadable subrole also suppresses placeholder reads on ordinary-looking text fields.
+    var placeholderCalled = false
+    let unreadableLabel = LiveProjector.label(
+      role: "AXTextField",
+      subrole: LiveProjector.decodeSubrole(nil, slot: .failed),
+      title: nil,
+      description: nil,
+      placeholder: { placeholderCalled = true; return "Password" }
+    )
+    XCTAssertEqual(unreadableLabel, "")
+    XCTAssertFalse(placeholderCalled)
+
+    // Failed subrole fed directly into readDisplayMetadata must not request kAXValueAttribute.
+    var failedSubroleKeys: [String] = []
+    var failedSubroleValueFallback = false
+    let unreadableMeta = LiveProjector.readDisplayMetadata(
+      role: "AXTextField",
+      subrole: LiveProjector.decodeSubrole(status: .cannotComplete, value: nil),
+      batch: { keys, _ in
+        failedSubroleKeys = (keys as? [String]) ?? []
+        return ["Field" as CFString, "" as CFString]
+      },
+      valueFallback: { failedSubroleValueFallback = true; return "secret" },
+      titleFallback: { nil },
+      descriptionFallback: { nil }
+    )
+    XCTAssertEqual(failedSubroleKeys, [kAXTitleAttribute as String, kAXDescriptionAttribute as String])
+    XCTAssertNil(unreadableMeta.value)
+    XCTAssertFalse(failedSubroleValueFallback)
+
     // Normal text fields continue to request value, title, and description together.
     var normalKeys: [String] = []
     let normal = LiveProjector.readDisplayMetadata(
       role: "AXTextField",
-      subrole: "",
+      subrole: LiveProjector.decodeSubrole(nil, slot: .absent),
       batch: { keys, count in
         normalKeys = (keys as? [String]) ?? []
         XCTAssertEqual(count, 3)
