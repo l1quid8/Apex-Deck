@@ -151,7 +151,7 @@ pub fn command_needs(command: &Command) -> Need {
         MonitorProfileUpdate { .. } | MonitorAssign { .. } | MonitorConnect { .. } | MonitorWatchSave { .. } | MonitorWatchStop { .. } | MonitorSourcesUpdate { .. } | MonitorSuggestSources { .. } | MonitorMessage { .. } | MonitorReact { .. } | MonitorPause { .. } | MonitorCheckNow { .. } | MonitorResolve { .. } => Need::Paired,
         SettingsLoad {} => Need::Paired,
         SettingsSave { .. } => Need::Paired,
-        SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsTelemetryLayerSet { .. } | SettingsAgentsOpenPullRequestsSet { .. } | SettingsAgentCopiesSet { .. } => Need::Paired,
+        SettingsCodeModeSet { .. } | SettingsReplySuggestionsSet { .. } | SettingsTelemetryLayerSet { .. } | SettingsAgentsOpenPullRequestsSet { .. } | SettingsAutoCompactSet { .. } | SettingsAgentCopiesSet { .. } => Need::Paired,
         ReadAttachment { .. } => Need::Paired,
         CopyAttachment { .. } => Need::Paired,
         ImportReplyImage { .. } => Need::Paired,
@@ -459,6 +459,8 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         SettingsTelemetryLayerSet { .. } => None,
         // Whether Full-access agents are told to open pull requests: instructions only, never an access level.
         SettingsAgentsOpenPullRequestsSet { .. } => None,
+        // Whether Deck compacts overflowing context mid-turn: never an access level.
+        SettingsAutoCompactSet { .. } => None,
         RoomThreadGitAction { .. } | RoomGitAction { .. } => None,
         // A pull request's card in an assistant's conversation and its Ship it tap: a merge, never an access level.
         PersonalAdminTrustSet { .. } | PersonalAdminExecute { .. } | PersonalAdminUndo { .. } => Raises,
@@ -842,6 +844,7 @@ pub(crate) mod tests {
             ("settings_reply_suggestions_set", true, json!({ "mode": "off" })),
             ("settings_telemetry_layer_set", true, json!({ "mode": "off" })),
             ("settings_agents_open_pull_requests_set", true, json!({ "enabled": false })),
+            ("settings_auto_compact_set", true, json!({ "enabled": false })),
             ("settings_agent_copies_set", true, json!({ "enabled": false, "maxPerAgent": 2 })),
             ("read_attachment", true, json!({ "path": "/etc/passwd" })),
             ("copy_attachment", true, json!({ "room": "mine", "path": "/etc/passwd" })),

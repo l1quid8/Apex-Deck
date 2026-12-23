@@ -48,6 +48,7 @@
 .apex-agent-all-composer { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line); }
 .apex-agent-all-composer textarea { resize: none; width: 100%; box-sizing: border-box; }
 .apex-agent-all-composer > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.apex-agent-all-composer > .attachments { justify-content: flex-start; flex-wrap: wrap; margin: 0 0 2px; }
 .apex-agent-all-composer { position: relative; z-index: 2; }
 .apex-agent-all-composer[hidden] { display: none !important; }
 .apex-agent-all-compose-box { position: relative; display: flex; align-items: flex-end; justify-content: flex-start; gap: 8px; min-width: 0; }

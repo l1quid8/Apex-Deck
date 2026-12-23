@@ -476,6 +476,15 @@ pub struct AgentAppearance {
     pub color: String,
 }
 
+/// A participant that was removed from a room, remembered so remaining agents
+/// know they left and do not keep `@mention`ing them.
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormerParticipant {
+    pub id: ParticipantId,
+    pub display_name: String,
+    pub mention: String,
+}
+
 #[cfg(test)]
 mod turn_setting_update_tests {
     use super::*;

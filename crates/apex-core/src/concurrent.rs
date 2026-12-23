@@ -130,6 +130,7 @@ pub struct TurnBatch {
     reply_decisions: bool,
     telemetry_layer: crate::telemetry_layer::TelemetryLayerMode,
     agents_open_pull_requests: bool,
+    auto_compact: bool,
     runner_context: Option<(String, bool)>,
     /// A sole human request may get one private follow-up if the reply
     /// explicitly leaves work unfinished. Kept separate from runner context.
@@ -186,6 +187,11 @@ impl TurnBatch {
         self.agents_open_pull_requests = enabled;
         self
     }
+    /// Whether to automatically compact overflowing context and retry once mid-turn.
+    pub fn with_auto_compact(mut self, enabled: bool) -> Self {
+        self.auto_compact = enabled;
+        self
+    }
     /// Private host-supplied continuation context, bound to this batch only.
     pub fn with_runner_context(mut self, context: String, read_only: bool) -> Self {
         self.runner_context = Some((context, read_only));
@@ -234,6 +240,10 @@ pub trait TurnLifecycleHook: Send + Sync {
     fn on_retired(&self, _id: &ParticipantId) {}
     fn start<'a>(&'a self, id: &'a ParticipantId, request: &'a mut TurnRequest, access: Access) -> BoxFuture<'a, Option<Box<dyn Send>>>;
 }
+/// Supplies read-only summarizer candidates when auto-compact triggers mid-turn.
+pub trait AutoCompactHook: Send + Sync {
+    fn summarizers(&self, room: &Room) -> Vec<Arc<dyn Participant>>;
+}
 /// Where an agent's turn runs instead of the shared folder: its copy, or its
 /// task folder when `task_branch` names the branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +272,7 @@ pub struct ConcurrentRoom {
     cleanup_holds: Arc<Mutex<HashMap<ParticipantId, (String, bool)>>>,
     turn_start: Option<Arc<dyn TurnStartHook>>,
     turn_lifecycle: Option<Arc<dyn TurnLifecycleHook>>,
+    auto_compact_hook: Option<Arc<dyn AutoCompactHook>>,
     copies: Option<Arc<dyn CopyProvider>>,
     delegations: Delegations,
     command_turns: CommandTurns,
@@ -294,6 +305,7 @@ impl ConcurrentRoom {
             cleanup_holds: Arc::default(),
             turn_start: None,
             turn_lifecycle: None,
+            auto_compact_hook: None,
             copies: None,
             delegations: Delegations::default(),
             command_turns: CommandTurns::default(),
@@ -316,6 +328,10 @@ impl ConcurrentRoom {
     }
     pub fn with_turn_lifecycle(mut self, hook: Arc<dyn TurnLifecycleHook>) -> Self {
         self.turn_lifecycle = Some(hook);
+        self
+    }
+    pub fn with_auto_compact_hook(mut self, hook: Arc<dyn AutoCompactHook>) -> Self {
+        self.auto_compact_hook = Some(hook);
         self
     }
     /// Attach the host's checkout-wide gate. `owner` is a stable task id;
@@ -907,6 +923,7 @@ impl ConcurrentRoom {
             reply_decisions: false,
             telemetry_layer: crate::telemetry_layer::TelemetryLayerMode::Off,
             agents_open_pull_requests: false,
+            auto_compact: false,
             runner_context: None,
             direct_request: None,
             access_override: None,
@@ -1598,7 +1615,85 @@ impl ConcurrentRoom {
         } else {
             &interactive
         };
+        request.auto_compact = batch.auto_compact;
+        let overflow_retry = batch.auto_compact.then(|| (
+            request.system.clone(),
+            request.notes.clone(),
+            request.cwd.clone(),
+            request.access,
+            request.computer.clone(),
+            request.delegation_turn.clone(),
+            request.command_turn.clone(),
+            request.effort_override.clone(),
+            request.plan,
+            request.room_reply,
+        ));
         let mut outcome = Room::interruptible(participant.as_ref(), request, request_stop.clone(), &progress, approver).await;
+        if let (Some((system, notes, cwd, access, computer, delegation_turn, command_turn, effort_override, plan, room_reply)), Err(crate::ParticipantError::Failed(error))) = (overflow_retry, &outcome) {
+            if crate::auto_compact::is_context_overflow(error)
+                && !request_stop.load(Ordering::SeqCst)
+                && !self.retirement_pending(&ticket.id)
+                && self.auto_compact_hook.is_some()
+            {
+                let hook = self.auto_compact_hook.as_ref().unwrap();
+                let mut room = self.room.lock().await;
+                let mut compacted = false;
+                let mut cleanup_fail = None;
+                if room.has_uncompacted() {
+                    sink(RoomEvent::Activity {
+                        id: ticket.id.clone(),
+                        text: "Context limit reached — auto-compacting…".into(),
+                    });
+                    let mut candidates = hook.summarizers(&room);
+                    // Prefer a different participant so the overflowing model doesn't summarize itself first.
+                    candidates.sort_by_key(|p| usize::from(p.config().id == ticket.id));
+                    for summarizer in candidates {
+                        match room.compact(summarizer.as_ref(), sink).await {
+                            Ok(()) => {
+                                compacted = !request_stop.load(Ordering::SeqCst);
+                                break;
+                            }
+                            Err(err) if err.starts_with("worker cleanup incomplete:") => {
+                                cleanup_fail = Some(err);
+                                break;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                let rebuilt = if compacted && cleanup_fail.is_none() {
+                    batch.request_for(&room, &ticket.id).map(|(_, mut next, _)| {
+                        next.system = system;
+                        if saw_operation.load(Ordering::Relaxed) || saw_edit.load(Ordering::Relaxed) {
+                            next.system.push_str("\n\n[Auto-compact] Your previous attempt hit the context limit after running tools. Check the current state before repeating any action.\n");
+                        }
+                        next.notes = notes;
+                        next.cwd = cwd;
+                        next.access = access;
+                        next.computer = computer;
+                        next.delegation_turn = delegation_turn;
+                        next.command_turn = command_turn;
+                        next.effort_override = effort_override;
+                        next.plan = plan;
+                        next.room_reply = room_reply;
+                        next.auto_compact = true;
+                        next
+                    })
+                } else {
+                    None
+                };
+                drop(room);
+                if let Some(err) = cleanup_fail {
+                    outcome = Err(crate::ParticipantError::CleanupIncomplete(err));
+                } else if let Some(retry_req) = rebuilt {
+                    sink(RoomEvent::Activity {
+                        id: ticket.id.clone(),
+                        text: "Auto-compacted context — retrying…".into(),
+                    });
+                    outcome = Room::interruptible(participant.as_ref(), retry_req, request_stop.clone(), &progress, approver).await;
+                }
+            }
+        }
         let assigned = delegation.map(|guard| guard.finish()).unwrap_or_default();
         if let (Some((_, original, source_seq)), Some(mut retry), Ok(first)) = (direct, retry_request, &outcome) {
             let step = crate::continuation::unfinished_step(original, &first.text);

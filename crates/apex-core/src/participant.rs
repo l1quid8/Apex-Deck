@@ -48,6 +48,8 @@ pub struct TurnRequest {
     /// Working folder override for this turn. When absent, adapters use the
     /// room's default workspace folder.
     pub cwd: Option<std::path::PathBuf>,
+    /// Automatically trim/compact overflowing context mid-turn instead of failing.
+    pub auto_compact: bool,
 }
 
 impl TurnRequest {

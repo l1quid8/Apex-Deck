@@ -296,6 +296,7 @@ These are decorative, not progress reports. Never claim results or actual tool u
         cwd: None,
         delegation_turn: None,
         command_turn: None,
+        auto_compact: false,
     }
 }
 

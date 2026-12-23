@@ -203,6 +203,8 @@ mod agent_instances;
 mod telemetry_layer;
 #[path = "git_settings.rs"]
 mod git_settings;
+#[path = "auto_compact.rs"]
+mod auto_compact;
 #[path = "open_pr.rs"]
 mod open_pr;
 
@@ -295,6 +297,7 @@ pub struct Host {
     pub(crate) agent_instances: agent_instances::AgentInstances,
     pub(crate) telemetry_layer: telemetry_layer::TelemetryLayer,
     pub(crate) git_settings: git_settings::GitSettings,
+    pub(crate) auto_compact: auto_compact::AutoCompact,
     pub(crate) skills: crate::skills::SkillsSubsystem,
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
@@ -485,6 +488,7 @@ impl Host {
         let agent_instances = agent_instances::AgentInstances::new(store.settings().ok().flatten().as_ref());
         let telemetry_layer = telemetry_layer::TelemetryLayer::new(store.settings().ok().flatten().as_ref());
         let git_settings = git_settings::GitSettings::new(store.settings().ok().flatten().as_ref());
+        let auto_compact = auto_compact::AutoCompact::new(store.settings().ok().flatten().as_ref());
         let skills = crate::skills::SkillsSubsystem::open(&paths.data, store.settings().ok().flatten().as_ref());
         store.interrupt_client_messages()?;
         store.settle_promotes()?;
@@ -611,7 +615,7 @@ impl Host {
             steps: Default::default(),
             phone,
             fold_queue,
-            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer, git_settings, skills,
+            runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer, git_settings, auto_compact, skills,
             finance,
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
@@ -2835,13 +2839,18 @@ impl Host {
             snapshot: snapshot.clone(),
         }));
         let mut runtime =
-            ConcurrentRoom::new(room).with_turn_lifecycle(Arc::new(crate::computer::TurnHook {
-                host: Arc::downgrade(self),
-                computer: Arc::clone(&self.computer),
-                thread: id.clone(),
-                work_room: !kind.is_chat(),
-                ended: None,
-            }));
+            ConcurrentRoom::new(room)
+                .with_turn_lifecycle(Arc::new(crate::computer::TurnHook {
+                    host: Arc::downgrade(self),
+                    computer: Arc::clone(&self.computer),
+                    thread: id.clone(),
+                    work_room: !kind.is_chat(),
+                    ended: None,
+                }))
+                .with_auto_compact_hook(Arc::new(auto_compact::RoomCompactHook {
+                    host: Arc::downgrade(self),
+                    thread: id.clone(),
+                }));
         if let Some(cwd) = &context.cwd {
             runtime = runtime.with_turn_start(Arc::new(StartCheckpoint {
                 snapshots: Arc::clone(&self.snapshots),
@@ -4132,7 +4141,8 @@ impl Host {
         let error = Mutex::new(None);
         let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off)
             .with_telemetry_layer(self.telemetry_layer.mode())
-            .with_agents_open_pull_requests(self.git_settings.agents_open_pull_requests());
+            .with_agents_open_pull_requests(self.git_settings.agents_open_pull_requests())
+            .with_auto_compact(self.auto_compact.enabled());
         // Unattended Read turns may emit ordinary text only. The saved profile
         // can be Full and must never lend its Git authority to a print reply.
         let allow_receipts = batch.access_override().is_none()
@@ -7364,7 +7374,7 @@ impl Host {
     pub fn settings_save(&self, mut settings: serde_json::Value) -> Result<(), String> {
         let _write = self.settings_write.lock().unwrap();
         // Machine preferences an older client does not know are kept, not dropped.
-        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING, apex_core::git_settings::SETTING, crate::skills::SETTING] {
+        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING, apex_core::git_settings::SETTING, apex_core::auto_compact::SETTING, crate::skills::SETTING] {
             if settings.is_object() && settings.get(key).is_none() {
                 if let Some(kept) = self.settings_load()?.and_then(|s| s.get(key).cloned()) {
                     settings[key] = kept;
@@ -7425,6 +7435,7 @@ impl Host {
         self.agent_instances.follow_settings(&settings);
         self.telemetry_layer.follow_settings(&settings);
         self.git_settings.follow_settings(&settings);
+        self.auto_compact.follow_settings(&settings);
         self.skills.follow_settings(&settings);
         apex_adapters::set_code_mode_enabled(&self.paths.data, settings["apexCodeMode"].as_str() != Some("off"));
         apply_user_identity(&settings);

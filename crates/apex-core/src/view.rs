@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::mention::mention_for;
-use crate::types::{Access, AgentTool, Backend, Message, ParticipantConfig, ParticipantId, Speaker};
+use crate::types::{Access, AgentTool, Backend, FormerParticipant, Message, ParticipantConfig, ParticipantId, Speaker};
 
 /// A bot replies with exactly this when it has nothing to add. The room
 /// drops the reply instead of adding it to the transcript.
@@ -13,7 +13,7 @@ const SUMMARY_LABEL: &str = "[Summary of the earlier conversation]";
 /// Instructions for the turn that summarizes a chat for `/compact`.
 pub const COMPACT_SYSTEM: &str = "You summarize a group chat between a human and several AI models. \
 Your summary replaces the older messages for every model in the chat, so keep what is needed to carry on: \
-what the user wants, decisions and who made them, work done (files, commands, results), open questions \
+what the user wants, decisions and who made them, who left or was removed from the room, work done (files, commands, results), open questions \
 and next steps. Keep names, @handles, file paths and exact values. Leave out greetings and small talk. \
 Write compact plain notes. Do not use tools, do not address anyone, and do not add a preamble.";
 
@@ -35,11 +35,22 @@ pub struct ViewTurn {
 }
 
 pub(crate) fn display_name<'a>(id: &ParticipantId, roster: &'a [ParticipantConfig]) -> std::borrow::Cow<'a, str> {
+    display_name_with_former(id, roster, &[])
+}
+
+pub(crate) fn display_name_with_former<'a>(
+    id: &ParticipantId,
+    roster: &'a [ParticipantConfig],
+    former: &[FormerParticipant],
+) -> std::borrow::Cow<'a, str> {
     if id.as_str() == "deck" {
         return "Deck".into();
     }
     if let Some(c) = roster.iter().find(|c| &c.id == id) {
         return c.display_name.as_str().into();
+    }
+    if let Some(gone) = former.iter().find(|f| &f.id == id) {
+        return format!("{} (no longer in room)", gone.display_name).into();
     }
     // A copy that left is still "Negron 2" while Negron is here (src/copyNames.ts agentLabel).
     let copy = crate::agent_copies::original_in_copy_id(id.as_str()).and_then(|original| {
@@ -152,6 +163,18 @@ pub fn system_prompt(me: &ParticipantConfig, roster: &[ParticipantConfig]) -> St
 /// Full system prompt for one participant. `status_emojis` is the thread's
 /// own saved RoomOptions flag, so old threads stay exactly as they were.
 pub fn system_prompt_with_status(me: &ParticipantConfig, roster: &[ParticipantConfig], status_emojis: bool) -> String {
+    system_prompt_with_former(me, roster, status_emojis, &[], false)
+}
+
+/// Full system prompt for one participant, also listing any agents that were
+/// removed so the model does not `@mention` them.
+pub fn system_prompt_with_former(
+    me: &ParticipantConfig,
+    roster: &[ParticipantConfig],
+    status_emojis: bool,
+    former: &[FormerParticipant],
+    has_unknown_former: bool,
+) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "You are {} (@{}), one of several AI models in a group chat with a human.\n",
@@ -168,6 +191,27 @@ pub fn system_prompt_with_status(me: &ParticipantConfig, roster: &[ParticipantCo
         out.push_str("You are the only model in the room right now.\n");
     } else {
         out.push_str(&format!("The other models are: {}.\n", others.join(", ")));
+    }
+    let gone: Vec<String> = former
+        .iter()
+        .filter(|f| !roster.iter().any(|c| c.id == f.id))
+        .map(|f| {
+            if f.mention.is_empty() {
+                f.display_name.clone()
+            } else {
+                format!("{} (@{})", f.display_name, f.mention)
+            }
+        })
+        .collect();
+    if !gone.is_empty() {
+        out.push_str(&format!(
+            "No longer in the room (do not @mention them): {}.\n",
+            gone.join(", ")
+        ));
+    } else if has_unknown_former {
+        out.push_str(
+            "Some earlier messages are from former participants who are no longer in the room. Only @mention models listed above as currently in the room.\n",
+        );
     }
 
     out.push_str(&user_identity());
@@ -404,6 +448,18 @@ pub fn render_view_hiding(
     me: &ParticipantId,
     roster: &[ParticipantConfig],
 ) -> Vec<ViewTurn> {
+    render_view_with_former(preface, summary, transcript, hidden, me, roster, &[])
+}
+
+pub fn render_view_with_former(
+    preface: Option<&str>,
+    summary: Option<&str>,
+    transcript: &[Message],
+    hidden: &[[usize; 2]],
+    me: &ParticipantId,
+    roster: &[ParticipantConfig],
+    former: &[FormerParticipant],
+) -> Vec<ViewTurn> {
     let mut turns: Vec<ViewTurn> = Vec::new();
     let opening: Vec<String> = preface
         .map(str::to_owned)
@@ -435,7 +491,7 @@ pub fn render_view_hiding(
                 Speaker::Bot(id) if id == me => (Role::Assistant, message.text.clone()),
                 Speaker::Bot(id) => (
                     Role::User,
-                    format!("[{}]: {}", display_name(id, roster), message.text),
+                    format!("[{}]: {}", display_name_with_former(id, roster, former), message.text),
                 ),
                 Speaker::Human => (Role::User, format!("[User]: {}", message.text)),
             }
@@ -812,5 +868,25 @@ mod tests {
         assert!(off.contains("This Deck setting wins over repository files such as AGENTS.md that tell you to open a pull request."));
         assert!(off.contains("Deck built <full commit SHA>, and the person can open a pull request or merge with one tap."));
         assert!(!off.contains("then commit, push, open a pull request, ask another agent to review it"));
+    }
+
+    #[test]
+    fn system_prompt_and_transcript_name_former_participants_so_models_do_not_mention_them() {
+        let me = cfg("helius", "Helius");
+        let former = vec![FormerParticipant {
+            id: ParticipantId::new("null"),
+            display_name: "Null".into(),
+            mention: "null".into(),
+        }];
+        let prompt = system_prompt_with_former(&me, &[me.clone()], false, &former, false);
+        assert!(prompt.contains("No longer in the room (do not @mention them): Null (@null)."), "{prompt}");
+
+        let m = msg(1, Speaker::Bot(ParticipantId::new("null")), "Earlier reply");
+        let turns = render_view_with_former(None, None, &[m], &[], &me.id, &[me.clone()], &former);
+        assert_eq!(turns[0].content, "[Null (no longer in room)]: Earlier reply");
+
+        let unknown_prompt = system_prompt_with_former(&me, &[me.clone()], false, &[], true);
+        assert!(unknown_prompt.contains("former participants who are no longer in the room"), "{unknown_prompt}");
+        assert!(unknown_prompt.contains("Only @mention models listed above"), "{unknown_prompt}");
     }
 }

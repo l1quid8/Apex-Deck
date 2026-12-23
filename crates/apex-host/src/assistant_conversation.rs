@@ -41,7 +41,7 @@ mod tests {
                 snapshot: RoomSnapshot {
                     next_origin_seq: 0, client_messages: Default::default(), participant_holds: Default::default(), import_move_id: None, import_skipped: vec![], import_profiles: Default::default(),
                     kind: apex_core::RoomKind::Work,
-                    participants: profiles, agent_copies: Default::default(),
+                    participants: profiles, former_participants: vec![], agent_copies: Default::default(),
                     transcript: vec![],
                     options: RoomOptions::default(),
                     cursors: Default::default(),
@@ -699,7 +699,7 @@ mod tests {
             snapshot: RoomSnapshot {
                 next_origin_seq: 0, client_messages: Default::default(), participant_holds: Default::default(), import_move_id: None, import_skipped: vec![], import_profiles: Default::default(),
                 kind: apex_core::RoomKind::Work,
-                participants: vec![], agent_copies: Default::default(),
+                participants: vec![], former_participants: vec![], agent_copies: Default::default(),
                 transcript: messages
                     .into_iter()
                     .enumerate()
