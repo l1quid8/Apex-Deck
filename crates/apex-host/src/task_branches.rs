@@ -351,14 +351,22 @@ impl TaskBranches {
                 return Err("Invalid saved task branch name.".into());
             }
             let data = self.path.parent().expect("task ledger has a parent");
-            let expected = crate::bot_copies::worktrees_dir(data, &folder.root).join(folder.branch.replace('/', "-"));
-            let expected = crate::assistant_git::external_path(&expected);
-            if crate::assistant_git::external_path(&folder.path) != expected {
+            let name = folder.branch.replace('/', "-");
+            if folder.path.file_name() != Some(std::ffi::OsStr::new(&name)) {
                 return Err("Saved task folder is outside its expected location.".into());
             }
             if folder.path.try_exists().map_err(|e| e.to_string())? {
                 if !folder.path.is_dir() || folder.path.canonicalize().map_err(|e| e.to_string())? != folder.path {
                     return Err("Saved task folder is no longer its original directory.".into());
+                }
+                // Roots can change. Verify the saved location against the owning
+                // repository instead of trusting an arbitrary path from the ledger.
+                let raw = git(data, &folder.root, &[], &[], &["worktree", "list", "--porcelain", "-z"])?;
+                if !crate::worktrees::parse_list(&raw, &data.join("apex-agent/tasks")).iter().any(|row| {
+                    !row.main && !row.prunable && !row.task && row.branch.as_deref() == Some(folder.branch.as_str())
+                        && crate::worktrees::same_path(Path::new(&row.path), &folder.path)
+                }) {
+                    return Err("Saved task folder is outside its expected location.".into());
                 }
                 return Ok(Some(folders[at].clone()));
             }
@@ -488,7 +496,7 @@ impl TaskBranches {
         };
         let push = git(data, &top, &[], &[], &["remote", "get-url", "--push", "origin"]).map_err(|_| NOT_GITHUB.to_string())?;
         let repo = crate::thread_git::repository(&push).map_err(|_| NOT_GITHUB.to_string())?;
-        let parent = crate::bot_copies::worktrees_dir(data, &top);
+        let parent = crate::bot_copies::worktrees_dir(data, &top)?;
         let name = branch.replace('/', "-");
         let path = parent.join(&name);
         if std::fs::symlink_metadata(&path).is_ok() {
@@ -506,7 +514,7 @@ impl TaskBranches {
         git_remote(data, &top, &["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"])?;
         // `git worktree add` fills an empty folder, and the jail can only show
         // one that already exists, so the folder is made first.
-        std::fs::create_dir_all(&path).map_err(|e| format!("Could not create {}: {e}", path.display()))?;
+        crate::worktrees::reserve_folder(&path)?;
         let made = (|| -> Result<Started, String> {
             let external = crate::assistant_git::external_path(&path);
             let folder_arg = external.to_str().ok_or("The folder's path is not valid UTF-8.")?;
@@ -618,9 +626,9 @@ pub(crate) mod fixture {
         }
         pub(crate) fn parent(&self) -> &Path { self.parent.path() }
         pub(crate) fn root(&self, name: &str) -> PathBuf { std::fs::canonicalize(self.parent.path().join(name)).unwrap() }
-        /// Where Deck puts this checkout's task folders, beside it.
+        /// Where Deck puts this checkout's task folders.
         pub(crate) fn worktrees(&self, name: &str) -> PathBuf {
-            std::fs::canonicalize(self.parent.path()).unwrap().join(format!("{name}-worktrees"))
+            self.parent.path().canonicalize().unwrap().join(".deck").join("worktrees").join(name)
         }
         pub(crate) fn start(&self, name: Option<&str>, agent: &str, branch: &str) -> Result<Started, String> {
             self.store.start(self.data.path(), self.parent(), None, "t", agent, branch, name)
@@ -661,7 +669,7 @@ pub(crate) mod fixture {
         /// Where Deck puts this checkout's copies and task folders.
         pub(crate) fn parent(&self) -> PathBuf {
             let root = std::fs::canonicalize(self.root()).unwrap();
-            root.with_file_name(format!("{}-worktrees", root.file_name().unwrap().to_string_lossy()))
+            root.parent().unwrap().join(".deck").join("worktrees").join(root.file_name().unwrap())
         }
         pub(crate) fn copy(&self, agent: &str) -> BotCopy {
             crate::bot_copies::create_copy(self.root(), self.data.path(), "t", agent).unwrap()
@@ -703,6 +711,32 @@ mod tests {
         for name in ["MERGE_MSG", "AUTO_MERGE", "CHERRY_PICK_HEAD"] {
             assert!(!git_dir.join(name).exists(), "{name} left in {}", git_dir.display());
         }
+    }
+
+    #[test]
+    fn configured_root_is_shared_and_changing_it_preserves_active_tasks() {
+        let repo = Repo::new();
+        let data = repo.data.path();
+        let store = crate::storage::Store::new(data.join("saved-chats-v1"));
+        let custom_dir = crate::project_process::TestDataDir::new();
+        let custom = custom_dir.path().canonicalize().unwrap();
+        let prefs = serde_json::json!({"worktrees":{
+            "root":"~/global",
+            "environments":[{"project":repo.root(),"root":custom}]
+        }});
+        store.save_settings(&prefs).unwrap();
+        let parent = custom.join(repo.root().file_name().unwrap());
+        let copy = repo.copy("a");
+        assert_eq!(copy.work, parent.join("agent-worktrees").join("agent-a-t"));
+        assert!(crate::bot_copies::is_copy_work(data, &copy));
+        let started = repo.start(None, "b", "fix/example").unwrap();
+        assert_eq!(started.folder.path, parent.join("fix-example"));
+        store.save_settings(&serde_json::json!({"worktrees":{"root":"~/next"}})).unwrap();
+        assert_eq!(repo.store.get("t", "b").unwrap(), Some(started.folder));
+        assert!(crate::bot_copies::is_copy_work(data, &copy));
+        let next = crate::bot_copies::worktrees_dir(data, repo.root()).unwrap();
+        let root = std::fs::canonicalize(repo.root()).unwrap();
+        assert_eq!(next, root.parent().unwrap().join("next").join(root.file_name().unwrap()));
     }
 
     #[test]
@@ -773,7 +807,7 @@ mod tests {
         std::fs::create_dir_all(repo.parent().join("fix-taken")).unwrap();
         // The folder is named as git reports it, which on Windows mixes slashes.
         let taken = repo.start(None, "a", "fix/taken").unwrap_err();
-        assert!(taken.starts_with("A folder named fix-taken already exists in ") && taken.ends_with("-worktrees. Pick another name."), "{taken}");
+        assert!(taken.starts_with("A folder named fix-taken already exists in ") && taken.ends_with(". Pick another name."), "{taken}");
         assert_eq!(repo.store.get("t", "a").unwrap(), None, "nothing was started");
         // The type is part of the folder's name, so these two don't collide.
         let feat = repo.start(None, "a", "feat/paste-images").unwrap();

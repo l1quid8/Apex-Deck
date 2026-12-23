@@ -397,25 +397,28 @@ fn copy_folder_name(thread: &str, bot: &str) -> String {
     format!("agent-{bot}-{thread}")
 }
 
-/// Where an agent's copy goes: `<main>-worktrees/agent-<bot>-<thread>`, the same
-/// folder the Worktrees tab adds the user's own worktrees to. Its state stays in
-/// `<data>/bot-copies/<thread>/<bot>/copy.json`.
-fn copy_work_dir(data: &Path, root: &Path, thread: &str, bot: &str) -> PathBuf {
-    worktrees_dir(data, root).join(copy_folder_name(thread, bot))
+/// Keep temporary copies separate from branch names. The -worktrees suffix
+/// is also used to restrict writable copy paths and command destinations.
+fn copy_work_dir(data: &Path, root: &Path, thread: &str, bot: &str) -> Result<PathBuf, String> {
+    Ok(worktrees_dir(data, root)?.join("agent-worktrees").join(copy_folder_name(thread, bot)))
 }
 
-/// `<main>-worktrees` beside the main checkout: where the Worktrees tab adds
-/// the user's own worktrees, and Deck its agents' copies and task folders.
-pub(crate) fn worktrees_dir(data: &Path, root: &Path) -> PathBuf {
+pub(crate) fn worktrees_dir(data: &Path, root: &Path) -> Result<PathBuf, String> {
     let main = run_git(data, root, &[], &["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .ok()
         .map(PathBuf::from)
         .filter(|common| common.file_name() == Some(std::ffi::OsStr::new(".git")))
         .and_then(|common| common.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| root.to_path_buf());
-    let parent = main.parent().unwrap_or(&main);
-    let name = main.file_name().unwrap_or_default().to_string_lossy();
-    parent.join(format!("{name}-worktrees"))
+    #[cfg(test)]
+    let home = main
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| main.parent().map(Path::to_path_buf));
+    #[cfg(not(test))]
+    let home = std::env::home_dir();
+    crate::worktrees::repository_folder(data, &main, home.as_deref())
 }
 
 /// True when `copy.work` is where Deck puts this agent's copy: beside the
@@ -442,7 +445,7 @@ pub fn create_copy(root: &Path, data: &Path, thread: &str, bot: &str) -> Result<
     let root = verify_git_repo(data, root)?;
 
     let copy_dir = data.join("bot-copies").join(thread).join(bot);
-    let work = copy_work_dir(data, &root, thread, bot);
+    let work = copy_work_dir(data, &root, thread, bot)?;
     let copy_json = copy_dir.join("copy.json");
 
     if copy_json.exists() {
@@ -456,13 +459,10 @@ pub fn create_copy(root: &Path, data: &Path, thread: &str, bot: &str) -> Result<
 
     let ref_name = format!("refs/apex-copies/{thread}/{bot}/base");
 
+    std::fs::create_dir_all(&copy_dir)
+        .map_err(|e| format!("Could not create agent copy directory: {e}"))?;
+    crate::worktrees::reserve_folder(&work)?;
     let res = (|| -> Result<BotCopy, String> {
-        std::fs::create_dir_all(&copy_dir)
-            .map_err(|e| format!("Could not create agent copy directory: {e}"))?;
-        // `git worktree add` reuses an empty folder, and the jail can only expose
-        // a folder that already exists: make the work tree here, on the real disk.
-        std::fs::create_dir_all(&work)
-            .map_err(|e| format!("Could not create agent copy work tree: {e}"))?;
 
         run_git(data, &root, &[], &["update-ref", &ref_name, &base])?;
 
@@ -2765,7 +2765,7 @@ mod tests {
         assert_eq!(dir, copy.work.join("crates").join("app"), "the agent starts in the thread's folder");
         assert_eq!(
             fs::canonicalize(&copy.work).unwrap(),
-            fs::canonicalize(&root).unwrap().parent().unwrap().join("repo-worktrees").join("agent-bot1-thread-sub"),
+            fs::canonicalize(&root).unwrap().parent().unwrap().join(".deck").join("worktrees").join("repo").join("agent-worktrees").join("agent-bot1-thread-sub"),
             "the copy sits beside the user's worktrees"
         );
         assert!(!data.join("bot-copies/thread-sub/bot1/work").exists());

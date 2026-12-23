@@ -1,3 +1,4 @@
+import { useWorktreePreferences } from '../src/worktreePreferences.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -7,7 +8,7 @@ import { transform } from 'sucrase';
 
 const source = await fs.readFile(new URL('../src/RightWorktrees.tsx', import.meta.url), 'utf8');
 const code = transform(source.replace(/^import .*;\n/gm, '').replace(/export function/g, 'function'), { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
-const { RightWorktreesTab, WorktreeRow, worktreeErrorMessage, worktreeHome } = new Function('React', 'useEffect', 'useRef', 'useState', code + '; return { RightWorktreesTab, WorktreeRow, worktreeErrorMessage, worktreeHome };')(React, React.useEffect, React.useRef, React.useState);
+const { RightWorktreesTab, WorktreeRow, worktreeErrorMessage, worktreeHome } = new Function('useWorktreePreferences', 'React', 'useEffect', 'useRef', 'useState', code + '; return { RightWorktreesTab, WorktreeRow, worktreeErrorMessage, worktreeHome };')(useWorktreePreferences, React, React.useEffect, React.useRef, React.useState);
 const render = (node) => renderToStaticMarkup(node);
 const row = (overrides = {}) => ({ path: '/repo', head: '12345678abcdef', branch: 'main', main: false, locked: false, prunable: false, changes: 0, task: false, ...overrides });
 

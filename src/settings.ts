@@ -1,3 +1,4 @@
+import { readWorktrees, type WorktreePreferences } from "./worktreePreferences.ts";
 import { readVoiceSettings } from './voice/settings.ts';
 import type { VoiceSettings } from './voice/types.ts';
 // App-wide settings, saved in settings.json beside the session file.
@@ -62,6 +63,7 @@ export interface AppSettings {
   /** Appearance work not applied yet. Deck paints from the keys it would replace, never from this. */
   appearanceDraft?: AppearanceDraft;
   /** Saved only after a user changes the landing texture; older settings files omit it. */
+  worktrees?: WorktreePreferences;
   landingTexture?: LandingTextureSettings;
   version: 1;
   /** Tools hidden from the add menus and bot form. */
@@ -177,6 +179,7 @@ export function readSettings(raw: unknown, legacyDisabled?: unknown): AppSetting
     thinkingIndicator: readThinkingIndicator(saved.thinkingIndicator),
     ...(appearance ? { appearance } : {}),
     ...(appearanceDraft ? { appearanceDraft } : {}),
+    ...(saved.worktrees ? { worktrees: readWorktrees(saved.worktrees) } : {}),
     ...(saved.landingTexture !== null && typeof saved.landingTexture === "object" && !Array.isArray(saved.landingTexture) ? { landingTexture: readLandingTexture(saved.landingTexture) } : {}),
   };
 }

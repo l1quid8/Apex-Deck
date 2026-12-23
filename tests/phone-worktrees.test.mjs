@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 
 // The phone's Worktrees pane and its ↓ button. These run the rules that decide what each row says,
 // what its sheet offers, and how many replies the ↓ counts.
-const { newBelow, newWorktreeFolder, projectTop, shortPath, startFrom, worktreeActions, worktreeRow } = await import(new URL('../src/phone/worktrees.ts', import.meta.url).href);
+import { preferredFolder, readWorktrees } from "../src/worktreePreferences.ts";
+const newWorktreeFolder = (root, branch) => preferredFolder(readWorktrees(null), root, branch);
+const { newBelow, projectTop, shortPath, startFrom, worktreeActions, worktreeRow } = await import(new URL('../src/phone/worktrees.ts', import.meta.url).href);
 
 const tree = (over = {}) => ({ path: '/Users/you/Downloads/apex-deck-worktrees/feat-x', head: 'abcdef1234', branch: 'feat/x', main: false, locked: false, prunable: false, changes: 0, task: false, copy: null, ...over });
 const copy = (over = {}) => tree({ branch: null, copy: { bot: 'Jigga', thread: 't1', threadTitle: 'Phone polish', state: 'working', reason: null, ...over }, changes: 3 });
@@ -48,27 +50,27 @@ test('a row\'s sheet offers what the Mac\'s ⋯ menu does, minus Open folder', (
   assert.equal(worktreeActions(copy({ state: 'needs_you' }), '/x').discard, true);
 });
 
-test('New worktree fills the folder in beside the project, and starts from its branch', () => {
-  assert.equal(newWorktreeFolder('/Users/you/Downloads/apex-deck/', 'feat/jump-to-bottom'), '/Users/you/Downloads/apex-deck-worktrees/feat-jump-to-bottom');
+test('New worktree uses the central root, and starts from its branch', () => {
+  assert.equal(newWorktreeFolder('/Users/you/Downloads/apex-deck/', 'feat/jump-to-bottom'), '~/.deck/worktrees/apex-deck/feat-jump-to-bottom');
   assert.equal(startFrom([tree(), tree({ main: true, branch: 'main' })]), 'main');
   assert.equal(startFrom([tree({ main: true, branch: null })]), 'HEAD');
 });
 
-test('a thread in a subfolder still puts a new worktree beside the whole project, as the Mac\'s tab does', () => {
+test('a thread in a subfolder still uses the main project name, as the Mac\'s tab does', () => {
   // The Mac's list names the project's top folder; the thread here works in its crates folder.
   const top = projectTop({ root: '/Users/you/Downloads/apex-deck', items: [] }, '/Users/you/Downloads/apex-deck/crates');
-  assert.equal(newWorktreeFolder(top, 'feat/x'), '/Users/you/Downloads/apex-deck-worktrees/feat-x');
+  assert.equal(newWorktreeFolder(top, 'feat/x'), '~/.deck/worktrees/apex-deck/feat-x');
   // Before the Mac has answered, the thread's own folder is all the phone knows.
   assert.equal(projectTop(null, '/Users/you/Downloads/apex-deck/crates'), '/Users/you/Downloads/apex-deck/crates');
 });
 
-test('a thread in another worktree still puts a new worktree beside the main project', () => {
+test('a thread in another worktree still uses the main project name', () => {
   // The Mac lists from the thread's own worktree, so its root is that worktree; the main checkout is marked.
   const listing = { root: '/Users/you/Downloads/apex-deck-worktrees/windows-desktop-parity', items: [
     tree({ path: '/Users/you/Downloads/apex-deck', main: true, branch: 'main' }),
     tree({ path: '/Users/you/Downloads/apex-deck-worktrees/windows-desktop-parity', branch: 'feat/windows-desktop-parity' }),
   ] };
-  assert.equal(newWorktreeFolder(projectTop(listing, listing.root), 'fix/x'), '/Users/you/Downloads/apex-deck-worktrees/fix-x');
+  assert.equal(newWorktreeFolder(projectTop(listing, listing.root), 'fix/x'), '~/.deck/worktrees/apex-deck/fix-x');
 });
 
 test('paths shorten to ~ and cut from the left', () => {
