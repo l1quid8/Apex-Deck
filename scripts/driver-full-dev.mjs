@@ -17,6 +17,7 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
+import { createInterface } from 'node:readline/promises'
 import {
   watch, mkdirSync, mkdtempSync, copyFileSync, writeFileSync, readFileSync, openSync, closeSync, rmSync, existsSync, chmodSync, lstatSync,
 } from 'node:fs'
@@ -610,6 +611,114 @@ export function createTrioSupervisor({
   }
 }
 
+export const SETUP_PRESETS = [
+  {
+    id: 'codex-sub',
+    label: 'Codex subscription (no API key needed)',
+    displayName: 'Codex',
+    backend: { kind: 'agent', tool: 'codex', model: null },
+    keyName: null,
+  },
+  {
+    id: 'claude-sub',
+    label: 'Claude Code subscription (no API key needed)',
+    displayName: 'Claude',
+    backend: { kind: 'agent', tool: 'claude_code', model: null },
+    keyName: null,
+  },
+  {
+    id: 'gemini-sub',
+    label: 'Gemini subscription (no API key needed)',
+    displayName: 'Gemini',
+    backend: { kind: 'agent', tool: 'gemini', model: null },
+    keyName: null,
+  },
+  {
+    id: 'openai-api',
+    label: 'OpenAI API (requires OPENAI_API_KEY)',
+    displayName: 'OpenAI',
+    backend: { kind: 'open_ai_compatible', base_url: 'https://api.openai.com/v1', model: 'gpt-4.1', api_key_env: 'OPENAI_API_KEY' },
+    keyName: 'OPENAI_API_KEY',
+  },
+  {
+    id: 'venice-api',
+    label: 'Venice API (requires VENICE_API_KEY)',
+    displayName: 'Venice',
+    backend: { kind: 'open_ai_compatible', base_url: 'https://api.venice.ai/api/v1', model: 'deepseek-v3.2', api_key_env: 'VENICE_API_KEY' },
+    keyName: 'VENICE_API_KEY',
+  },
+]
+
+export function buildAgentConfig(presetId, { displayName, model } = {}) {
+  const preset = SETUP_PRESETS.find(p => p.id === presetId)
+  if (!preset) throw new Error(`Unknown preset: ${presetId}`)
+  const backend = { ...preset.backend }
+  if (typeof model === 'string' && model.trim()) backend.model = model.trim()
+  return {
+    id: preset.id,
+    display_name: (displayName || preset.displayName).trim(),
+    backend,
+    persona: '',
+    access: 'read_only',
+    can_read_images: true,
+    effort: null,
+  }
+}
+
+export function isValidPid(pid) {
+  return Number.isInteger(pid) && pid > 0
+}
+
+function runWithStdin(file, args, input) {
+  const res = spawnSync(file, args, {
+    cwd: root,
+    env: environment(),
+    input,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'inherit'],
+  })
+  if (res.status !== 0) throw new Error(`${file} ${args.join(' ')} failed (${res.status}).`)
+  return res.stdout ?? ''
+}
+
+function readProviderInfo() {
+  const raw = runWithStdin(HOST_BIN_PATH, ['--init-providers'], '')
+  try { return JSON.parse(raw) } catch { return { agentCount: 0 } }
+}
+
+export async function runSetupWizard() {
+  if (!existsSync(HOST_BIN_PATH)) {
+    throw new Error('Build Full Dev first: node scripts/driver-full-dev.mjs --build-only')
+  }
+  const info = readProviderInfo()
+  console.log(`[Full Dev Setup] Data dir: ${FULL_DEV_DATA_DIR}`)
+  console.log(`[Full Dev Setup] Currently configured agents: ${info.agentCount ?? 0}`)
+  console.log('\nChoose a model route to add to Full Dev (isolated from Stable):')
+  SETUP_PRESETS.forEach((preset, idx) => console.log(`  ${idx + 1}) ${preset.label}`))
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  try {
+    const choiceRaw = (await rl.question('\nSelection [1]: ')).trim() || '1'
+    const index = Number.parseInt(choiceRaw, 10) - 1
+    if (!Number.isInteger(index) || index < 0 || index >= SETUP_PRESETS.length) {
+      throw new Error(`Invalid selection: ${choiceRaw}`)
+    }
+    const preset = SETUP_PRESETS[index]
+    const defaultModel = preset.backend.model ?? ''
+    const modelInput = (await rl.question(`Model (${defaultModel || 'default'}): `)).trim()
+    const config = buildAgentConfig(preset.id, { model: modelInput || undefined })
+    if (preset.keyName) {
+      const key = (await rl.question(`${preset.keyName} (stored in 0600 Full Dev store, never printed): `)).trim()
+      if (!key) throw new Error(`${preset.keyName} cannot be empty.`)
+      runWithStdin(HOST_BIN_PATH, ['--set-key', preset.keyName], key + '\n')
+    }
+    const out = runWithStdin(HOST_BIN_PATH, ['--add-agent'], JSON.stringify(config))
+    if (out.trim()) console.log(out.trim())
+    console.log('\n[Full Dev Setup] Done. Launch ApexDriver Full Dev.command to start.')
+  } finally {
+    rl.close()
+  }
+}
+
 export async function startFullDev() {
   if (process.platform !== 'darwin') throw new Error('ApexDriver Full Dev requires macOS.')
   const identity = resolveSigningIdentity()
@@ -630,10 +739,15 @@ export async function startFullDev() {
           ? HOST_BIN_PATH
           : join(scratch, 'ApexDriver Full Dev.app/Contents/MacOS/ApexDriverApp')
       if (name === 'island') {
+        const hostPid = group?.host?.pid
+        const helperPid = group?.helper?.pid
+        if (!isValidPid(hostPid) || !isValidPid(helperPid)) {
+          throw new Error('Refusing Island launch without valid supervised Host and Helper PIDs.')
+        }
         const islandEnv = {
           ...env,
-          APEX_DRIVER_EXPECTED_HOST_PID: String(group?.host?.pid ?? ''),
-          APEX_DRIVER_EXPECTED_HELPER_PID: String(group?.helper?.pid ?? ''),
+          APEX_DRIVER_EXPECTED_HOST_PID: String(hostPid),
+          APEX_DRIVER_EXPECTED_HELPER_PID: String(helperPid),
         }
         const child = spawn(bin, componentArgs(name), { cwd: root, stdio: ['ignore', 'pipe', 'inherit'], env: islandEnv })
         child.stdout?.pipe(process.stdout, { end: false })
@@ -656,7 +770,10 @@ export async function startFullDev() {
     async current => {
       if (!current()) return
       if (supervisor.active) throw new Error('Refusing launch while previous trio is still active.')
-      await run(HOST_BIN_PATH, ['--init-providers'])
+      const info = readProviderInfo()
+      if ((info.agentCount ?? 0) === 0) {
+        console.log('[Full Dev] No models configured yet. Run: node scripts/driver-full-dev.mjs --setup')
+      }
       const group = await supervisor.launch(current, lastRevision)
       if (group) {
         console.log(`[Full Dev] Data dir: ${FULL_DEV_DATA_DIR}`)
@@ -691,10 +808,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } else if (args.length === 1 && args[0] === '--check-isolation') {
     if (!existsSync(HOST_BIN_PATH)) throw new Error('Run --build-only first.')
     await run(HOST_BIN_PATH, ['--check-isolation'])
+  } else if (args.length === 1 && args[0] === '--setup') {
+    await runSetupWizard()
   } else if (args.length === 0) {
     const stop = await startFullDev()
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => void stop())
   } else {
-    throw new Error('Usage: node scripts/driver-full-dev.mjs [--build-only | --check-isolation]')
+    throw new Error('Usage: node scripts/driver-full-dev.mjs [--build-only | --check-isolation | --setup]')
   }
 }

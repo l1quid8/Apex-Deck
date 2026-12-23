@@ -36,27 +36,32 @@ enum FullDevRuntime {
         home.appendingPathComponent("Library/Application Support/\(helperFolder)/control.sock")
     }
 
-    static func expectedPID(envKey: String) -> pid_t? {
-        guard let raw = ProcessInfo.processInfo.environment[envKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
+    static func parseExactPID(_ raw: String?) -> pid_t? {
+        guard let raw, !raw.isEmpty,
+              !raw.hasPrefix("0"),
+              raw.utf8.allSatisfy({ (48...57).contains($0) }),
               let value = Int32(raw), value > 0
         else { return nil }
         return pid_t(value)
+    }
+
+    static func expectedPID(envKey: String) -> pid_t? {
+        parseExactPID(ProcessInfo.processInfo.environment[envKey])
     }
 
     static var expectedHostPID: pid_t? { expectedPID(envKey: "APEX_DRIVER_EXPECTED_HOST_PID") }
     static var expectedHelperPID: pid_t? { expectedPID(envKey: "APEX_DRIVER_EXPECTED_HELPER_PID") }
 
     @discardableResult
-    static func verifyPeer(_ fd: Int32, identifier: String, expectedPID: pid_t? = nil) throws -> pid_t {
+    static func verifyPeer(_ fd: Int32, identifier: String, expectedPID: pid_t) throws -> pid_t {
+        guard expectedPID > 0 else { throw InstalledRuntime.Failure.untrusted }
         var token = audit_token_t()
         var size = socklen_t(MemoryLayout.size(ofValue: token))
         guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
               size == MemoryLayout.size(ofValue: token), token.val.1 == geteuid()
         else { throw InstalledRuntime.Failure.untrusted }
         let peerPID = pid_t(bitPattern: token.val.5)
-        guard peerPID > 0 else { throw InstalledRuntime.Failure.untrusted }
-        if let expectedPID, peerPID != expectedPID {
+        guard peerPID > 0, peerPID == expectedPID else {
             throw InstalledRuntime.Failure.untrusted
         }
         let attributes = [kSecGuestAttributeAudit: withUnsafeBytes(of: token) { Data($0) }]
@@ -87,8 +92,9 @@ enum FullDevRuntime {
 
     static let connections = InstalledRuntime.Connections(
         service: {
-            try RuntimeSocket.connect(serviceSocket()) {
-                _ = try verifyPeer($0, identifier: hostID, expectedPID: expectedHostPID)
+            guard let expected = expectedHostPID else { throw InstalledRuntime.Failure.untrusted }
+            return try RuntimeSocket.connect(serviceSocket()) {
+                _ = try verifyPeer($0, identifier: hostID, expectedPID: expected)
             }
         },
         activate: {
@@ -96,8 +102,9 @@ enum FullDevRuntime {
             throw InstalledRuntime.Failure.unavailable
         },
         helper: {
-            try RuntimeSocket.connect(helperSocket()) {
-                _ = try verifyPeer($0, identifier: helperID, expectedPID: expectedHelperPID)
+            guard let expected = expectedHelperPID else { throw InstalledRuntime.Failure.untrusted }
+            return try RuntimeSocket.connect(helperSocket()) {
+                _ = try verifyPeer($0, identifier: helperID, expectedPID: expected)
             }
         }
     )
@@ -107,14 +114,17 @@ enum FullDevRuntime {
         return IslandController(connections: connections, defaults: defaults)
     }
 
-    /// Performs authenticated Developer ID peer handshakes, verifies the kernel
-    /// peer PIDs match the launcher-supervised Host and Helper when provided,
+    /// Performs authenticated Developer ID peer handshakes, requires the kernel
+    /// peer PIDs to exactly match the launcher-supervised Host and Helper,
     /// and validates protocol replies (using `nextLine()` so profile payloads
     /// larger than 4 KB succeed) before the launcher reports ready.
     static func verifyPeerHandshakes(timeout: Duration = .seconds(3)) throws -> (hostPID: pid_t, helperPID: pid_t) {
+        guard let wantHost = expectedHostPID, let wantHelper = expectedHelperPID else {
+            throw InstalledRuntime.Failure.untrusted
+        }
         var hostPID: pid_t = 0
         let host = try RuntimeSocket.connect(serviceSocket()) {
-            hostPID = try verifyPeer($0, identifier: hostID, expectedPID: expectedHostPID)
+            hostPID = try verifyPeer($0, identifier: hostID, expectedPID: wantHost)
         }
         defer { host.interrupt() }
         let hostRequest = try JSONSerialization.data(withJSONObject: ["version": 1, "op": "profiles"]) + [10]
@@ -128,7 +138,7 @@ enum FullDevRuntime {
 
         var helperPID: pid_t = 0
         let helper = try RuntimeSocket.connect(helperSocket()) {
-            helperPID = try verifyPeer($0, identifier: helperID, expectedPID: expectedHelperPID)
+            helperPID = try verifyPeer($0, identifier: helperID, expectedPID: wantHelper)
         }
         defer { helper.interrupt() }
         let helperRequest = try JSONSerialization.data(withJSONObject: [

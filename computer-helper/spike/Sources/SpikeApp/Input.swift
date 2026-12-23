@@ -2,6 +2,70 @@ import AppKit
 import ApplicationServices
 import SpikeCore
 
+/// Tracks any in-flight global mouse button press so shutdown or signal termination
+/// waits for the normal mouse-up (or posts one itself if the action stalls).
+final class InputPressTracker {
+  struct HeldPress {
+    let upType: CGEventType
+    let button: CGMouseButton
+    let point: CGPoint
+    let clickState: Int64
+  }
+  static let shared = InputPressTracker()
+  private let lock = NSLock()
+  private let cond = NSCondition()
+  private var active: HeldPress?
+  private var counter = 0
+
+  func markDown(upType: CGEventType, button: CGMouseButton, point: CGPoint, clickState: Int64) {
+    cond.lock()
+    active = HeldPress(upType: upType, button: button, point: point, clickState: clickState)
+    counter += 1
+    cond.unlock()
+  }
+
+  func markUp() {
+    cond.lock()
+    active = nil
+    counter = max(0, counter - 1)
+    if counter == 0 { cond.broadcast() }
+    cond.unlock()
+  }
+
+  var isHeld: Bool {
+    cond.lock(); defer { cond.unlock() }
+    return counter > 0
+  }
+
+  /// Waits up to `timeout` seconds for any active press to release normally.
+  /// If a press is still held when the deadline expires, takes ownership of it
+  /// and calls `poster` once to emit the matching mouse-up event.
+  @discardableResult
+  func drainAndRelease(timeout: TimeInterval = 0.5, poster: ((HeldPress) -> Void)? = nil) -> Bool {
+    let deadline = Date().addingTimeInterval(max(0, timeout))
+    cond.lock()
+    while counter > 0 {
+      if !cond.wait(until: deadline) { break }
+    }
+    guard let remaining = active else {
+      cond.unlock()
+      return true
+    }
+    active = nil
+    counter = 0
+    cond.broadcast()
+    cond.unlock()
+    if let poster {
+      poster(remaining)
+    } else if let up = CGEvent(mouseEventSource: nil, mouseType: remaining.upType,
+      mouseCursorPosition: remaining.point, mouseButton: remaining.button) {
+      up.setIntegerValueField(.mouseEventClickState, value: remaining.clickState)
+      up.post(tap: .cghidEventTap)
+    }
+    return false
+  }
+}
+
 final class ActivityTap {
   #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
   var onEscape: (() -> Void)?
@@ -364,6 +428,16 @@ final class Input {
       let gestureID = SkyLight.nextGestureID()
       let steps = SkyLight.backgroundClickPlan(screen: point, windowOrigin: target.frame.origin,
         buttonNumber: buttonNumber, count: count)
+      var heldBackground: (eventType: CGEventType, button: CGMouseButton, step: SkyLight.ClickStep)?
+      defer {
+        if let held = heldBackground,
+          let upEv = mouseEvent(held.eventType, held.step.screenPoint, held.button) {
+          SkyLight.stampMouseEvent(upEv, pid: pid, windowID: target.windowID, windowLocation: held.step.windowLocation,
+            gestureID: gestureID, phase: 3, clickState: held.step.clickState,
+            buttonNumber: held.step.buttonNumber, subtype: held.step.subtype)
+          try? postBackground(upEv, pid: pid, attachAuth: false)
+        }
+      }
       for step in steps {
         try latch.check(id)
         let (eventType, cgButton): (CGEventType, CGMouseButton)
@@ -380,6 +454,12 @@ final class Input {
           buttonNumber: step.buttonNumber, subtype: step.subtype)
         if case .down = step.kind { try willPress() }
         try postBackground(ev, pid: pid, attachAuth: false)
+        switch step.kind {
+        case .primerDown: heldBackground = (.leftMouseUp, .left, step)
+        case .down: heldBackground = (up, mouse, step)
+        case .primerUp, .up: heldBackground = nil
+        case .move: break
+        }
         if let trace {
           // Primer marks stay separate so the real button down isn't read ~116 ms early.
           switch step.kind {
@@ -413,10 +493,17 @@ final class Input {
         if keepPointer || keepFocus {
           try Self.commitPointer(idle:{ Self.idlePointer(point) },finalCheck:finalCheck,willSend:willPress)
         } else { try willPress() }
-        try postGlobal(d)
+        InputPressTracker.shared.markDown(upType: up, button: mouse, point: point, clickState: Int64(i))
+        do {
+          try postGlobal(d)
+        } catch {
+          InputPressTracker.shared.markUp()
+          throw error
+        }
         trace?.mark(.pointerDown, n: i)
       },
       release: { i in
+        defer { InputPressTracker.shared.markUp() }
         let u = mouseEvent(up, point, mouse)
         u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         try postGlobal(u)
@@ -469,29 +556,57 @@ final class Input {
       try send(.leftMouseUp, at: offScreen, phase: 2, clickState: 1, subtype: 3)
       pause(0.100)
       try latch.check(id)
+      var bgPressed = false
+      var lastPoint = from
+      defer {
+        if bgPressed { try? send(.leftMouseUp, at: lastPoint, phase: 3, clickState: 1, subtype: 0) }
+      }
       try send(.leftMouseDown, at: from, phase: 3, clickState: 1, subtype: 0)
+      bgPressed = true
       pause(0.030)
       for step in 1...steps {
         try latch.check(id)
         let t = Double(step) / Double(steps)
         let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+        lastPoint = p
         try send(.leftMouseDragged, at: p, phase: 3, clickState: 1, subtype: 0)
         pause(step == steps ? 0.050 : 0.015)
       }
+      lastPoint = to
       try send(.leftMouseUp, at: to, phase: 3, clickState: 1, subtype: 0)
+      bgPressed = false
       return
     }
     try postGlobal(mouseEvent(.mouseMoved, from, .left))
     pause(0.02)
-    try postGlobal(mouseEvent(.leftMouseDown, from, .left))
+    var fgPressed = false
+    var fgPoint = from
+    defer {
+      if fgPressed {
+        try? postGlobal(mouseEvent(.leftMouseUp, fgPoint, .left))
+        InputPressTracker.shared.markUp()
+      }
+    }
+    InputPressTracker.shared.markDown(upType: .leftMouseUp, button: .left, point: from, clickState: 1)
+    do {
+      try postGlobal(mouseEvent(.leftMouseDown, from, .left))
+      fgPressed = true
+    } catch {
+      InputPressTracker.shared.markUp()
+      throw error
+    }
     for step in 1...steps {
       try latch.check(id)
       let t = Double(step) / Double(steps)
       let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+      fgPoint = p
       pause(0.015)
       try postGlobal(mouseEvent(.leftMouseDragged, p, .left))
     }
+    fgPoint = to
     try postGlobal(mouseEvent(.leftMouseUp, to, .left))
+    fgPressed = false
+    InputPressTracker.shared.markUp()
   }
 
   /// `beforePost` (ApexDriver Live) runs immediately before the pointer move and before every wheel event; it throws

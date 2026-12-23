@@ -84,6 +84,8 @@ final class Server {
     activity.stopAll()
     lease.releaseAll()
     electron.releaseAll()
+    // Ensure any in-flight click/drag finishes its mouse-up (or emits one) before shutdown returns.
+    InputPressTracker.shared.drainAndRelease(timeout: 0.5)
     for turn in stopped {
       guard let fd = turn["control"] as? Int32, fd >= 0, let params = turn["params"] as? [String: Any] else { continue }
       DispatchQueue.global().async { self.send(["jsonrpc": "2.0", "method": "unified/stop", "params": params], fd); close(fd) }

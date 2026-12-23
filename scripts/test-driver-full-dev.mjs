@@ -7,9 +7,11 @@ import { join } from 'node:path'
 import {
   acquireLauncherLock,
   affected,
+  buildAgentConfig,
   componentArgs,
   createTrioSupervisor,
   findDeveloperIDIdentity,
+  isValidPid,
   reloader,
   waitForAuthHandshake,
 } from './driver-full-dev.mjs'
@@ -324,4 +326,29 @@ test('acquireLauncherLock enforces race-free mutual exclusion with lockf', async
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('isValidPid rejects missing, zero, negative, and non-integer PIDs', () => {
+  assert.equal(isValidPid(1234), true)
+  assert.equal(isValidPid(0), false)
+  assert.equal(isValidPid(-5), false)
+  assert.equal(isValidPid(12.5), false)
+  assert.equal(isValidPid('1234'), false)
+  assert.equal(isValidPid(undefined), false)
+})
+
+test('buildAgentConfig produces valid subscription and API configs without embedding keys', () => {
+  const codex = buildAgentConfig('codex-sub')
+  assert.equal(codex.id, 'codex-sub')
+  assert.equal(codex.backend.kind, 'agent')
+  assert.equal(codex.backend.tool, 'codex')
+  assert.equal(codex.access, 'read_only')
+
+  const openai = buildAgentConfig('openai-api', { model: 'gpt-4.1-mini' })
+  assert.equal(openai.backend.kind, 'open_ai_compatible')
+  assert.equal(openai.backend.model, 'gpt-4.1-mini')
+  assert.equal(openai.backend.api_key_env, 'OPENAI_API_KEY')
+  assert.equal('api_key' in openai.backend, false)
+
+  assert.throws(() => buildAgentConfig('unknown-preset'), /Unknown preset/)
 })

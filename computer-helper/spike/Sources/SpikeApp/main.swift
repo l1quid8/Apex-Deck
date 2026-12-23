@@ -13,7 +13,19 @@ final class Delegate: NSObject, NSApplicationDelegate {
   var setupPanel: SetupPanel?
   var cursorOverlayItem: NSMenuItem!
   var awayItem: NSMenuItem!
+  var signalSources: [DispatchSourceSignal] = []
   func applicationDidFinishLaunching(_ notification: Notification) {
+    // Handle SIGTERM/SIGINT so shutdown releases any in-flight click/drag before exit.
+    for sig in [SIGTERM, SIGINT] {
+      signal(sig, SIG_IGN)
+      let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+      source.setEventHandler { [weak self] in
+        self?.server.stopIsolatedRun()
+        app.terminate(nil)
+      }
+      source.resume()
+      signalSources.append(source)
+    }
     item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     if let button = item.button { StatusBarIcon.apply(StatusBarIcon.load(), to: button) }
     let menu = NSMenu()
