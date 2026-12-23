@@ -723,6 +723,108 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(normal.description, "Search field")
   }
 
+  func testLiveReadAndLiveStateBlockProtectedAndUnreadableSubroleValues() {
+    let protectedCases: [(String, String?)] = [
+      ("AXSecureTextField", ""),
+      ("AXTextField", "AXSecureTextField"),
+      ("AXTextField", "password"),
+      ("AXTextField", nil),
+      ("", ""),
+      ("", nil),
+    ]
+    let ordinary = LiveExact(role: "AXTextField", subrole: "", label: "Field", value: "hello", enabled: true,
+      title: "Field", description: nil)
+
+    for (role, subrole) in protectedCases {
+      var readValueCalled = false
+      var readPlaceholderCalled = false
+      let read = LiveHelperBackend.buildLiveRead(
+        readRole: role,
+        subrole: subrole,
+        enabledRead: true,
+        readTitle: { nil },
+        readDescription: { nil },
+        readPlaceholder: { readPlaceholderCalled = true; return "Password" },
+        readValue: { readValueCalled = true; return "secret" }
+      )
+      XCTAssertFalse(readValueCalled, "liveRead must not read value for \(role)/\(String(describing: subrole))")
+      XCTAssertFalse(readPlaceholderCalled, "liveRead must not read placeholder for \(role)/\(String(describing: subrole))")
+      XCTAssertNil(read.exact.value, "\(role)/\(String(describing: subrole))")
+      if subrole == nil {
+        XCTAssertFalse(read.subroleReadable)
+        XCTAssertTrue(read.secure)
+        XCTAssertFalse(read.exact.subroleReadable)
+        XCTAssertFalse(LiveHelperBackend.exactHolds(read.exact, read.exact))
+        XCTAssertFalse(LiveHelperBackend.exactHolds(ordinary, read.exact))
+        XCTAssertFalse(LiveHelperBackend.exactHolds(read.exact, ordinary))
+      }
+
+      var stateValueCalled = false
+      let state = LiveHelperBackend.buildLiveState(
+        readRole: role,
+        subrole: subrole,
+        readTitle: { "Title" },
+        readDescription: { nil },
+        readValue: { stateValueCalled = true; return "secret" },
+        readEnabled: { true }
+      )
+      XCTAssertFalse(stateValueCalled, "liveState must not read value for \(role)/\(String(describing: subrole))")
+      if role.isEmpty || subrole == nil {
+        XCTAssertNil(state)
+      } else {
+        XCTAssertEqual(state?.count, 6)
+        XCTAssertNil(state?[4])
+      }
+    }
+
+    // Nil role also fails closed in liveState without reading value.
+    var nilRoleValueCalled = false
+    XCTAssertNil(LiveHelperBackend.buildLiveState(
+      readRole: nil,
+      subrole: "",
+      readTitle: { nil },
+      readDescription: { nil },
+      readValue: { nilRoleValueCalled = true; return "secret" },
+      readEnabled: { true }
+    ))
+    XCTAssertFalse(nilRoleValueCalled)
+
+    // Genuinely absent subrole ("") still works for normal fields and preserves nil slot 1 in liveState.
+    let normalRead = LiveHelperBackend.buildLiveRead(
+      readRole: "AXTextField",
+      subrole: LiveProjector.decodeSubrole(status: .noValue, value: nil),
+      enabledRead: true,
+      readTitle: { "Field" },
+      readDescription: { nil },
+      readPlaceholder: { "Enter text" },
+      readValue: { "hello" }
+    )
+    XCTAssertTrue(normalRead.subroleReadable)
+    XCTAssertFalse(normalRead.secure)
+    XCTAssertEqual(normalRead.exact.value, Array("hello".utf16))
+    XCTAssertTrue(LiveHelperBackend.exactHolds(normalRead.exact, normalRead.exact))
+
+    let normalButtonState = LiveHelperBackend.buildLiveState(
+      readRole: "AXButton",
+      subrole: LiveProjector.decodeSubrole(status: .attributeUnsupported, value: nil),
+      readTitle: { "OK" },
+      readDescription: { nil },
+      readValue: { "1" },
+      readEnabled: { true }
+    )
+    XCTAssertEqual(normalButtonState, ["AXButton", nil, "OK", nil, "1", "1"])
+
+    let searchState = LiveHelperBackend.buildLiveState(
+      readRole: "AXTextField",
+      subrole: LiveProjector.decodeSubrole(status: .success, value: "AXSearchField" as CFString),
+      readTitle: { "Find" },
+      readDescription: { nil },
+      readValue: { "abc" },
+      readEnabled: { true }
+    )
+    XCTAssertEqual(searchState, ["AXTextField", "AXSearchField", "Find", nil, "abc", "1"])
+  }
+
   func testCaptureSizeRoundsSoItNeverFallsShortOfTheGeometry() throws {
     var checked = 0
     for w in stride(from: 301.0, through: 977.0, by: 23.7) {

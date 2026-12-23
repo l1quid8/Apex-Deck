@@ -71,7 +71,8 @@ struct LiveSearchForm<H: Equatable>: Equatable {
       actions = node.actions
       focused = node.focused
       exact = LiveExact(role:node.role,subrole:node.subrole,label:node.label,value:node.value,
-        enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead)
+        enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead,
+        subroleReadable:node.subroleReadable)
     }
   }
   let field, button: Control

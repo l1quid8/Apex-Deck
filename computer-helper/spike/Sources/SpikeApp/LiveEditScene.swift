@@ -468,7 +468,7 @@ struct LiveEditScene<H> {
       nodes.count == other.nodes.count else { return false }
     func exact(_ n: LiveNode<H>) -> LiveExact {
       LiveExact(role:n.role, subrole:n.subrole, label:n.label, value:n.value, enabled:n.enabledRead,
-        title:n.titleRead, description:n.descriptionRead)
+        title:n.titleRead, description:n.descriptionRead, subroleReadable:n.subroleReadable)
     }
     return zip(nodes,other.nodes).allSatisfy { a,b in
       same(a.handle,b.handle) && a.frame == b.frame && (afterFocusing || a.focused == b.focused) && a.enabled == b.enabled

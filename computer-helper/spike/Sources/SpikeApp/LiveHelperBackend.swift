@@ -636,7 +636,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       focusUnchanged(focus,before), focusUnchanged(responder,initial), same(focusedElement(t),responder),
       before.exact == LiveExact(role:scene.field.role, subrole:scene.field.subrole, label:scene.field.label,
         value:scene.field.value, enabled:scene.field.enabledRead, title:scene.field.titleRead,
-        description:scene.field.descriptionRead) else { return nil }
+        description:scene.field.descriptionRead, subroleReadable:scene.field.subroleReadable) else { return nil }
     if kind == "newline" && !canReturn(scene,in:t) { return nil }
     if kind == "selection" {
       guard scene.document != nil, let value = scene.field.value,
@@ -1110,41 +1110,82 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   /// became empty values and an assumed "enabled", and that difference passed as a click's effect).
   /// `exact` is the whole read (`LiveExact`), the enabled state as read and never assumed (primitive review of the
   /// ab9f59fb candidate); `enabled` keeps the projection's display default.
-  static func liveRead(_ e: AXUIElement) -> (role: String, rawRole: String, subrole: String, enabled: Bool, secure: Bool,
+  static func buildLiveRead(
+    readRole: String?,
+    subrole: String?,
+    enabledRead: Bool?,
+    readTitle: () -> String?,
+    readDescription: () -> String?,
+    readPlaceholder: () -> String?,
+    readValue: () -> String?
+  ) -> (role: String, rawRole: String, subrole: String, subroleReadable: Bool, enabled: Bool, secure: Bool,
     signature: String, readable: Bool, exact: LiveExact) {
-    let subrole = string(e, kAXSubroleAttribute) ?? ""
-    let readRole = string(e, kAXRoleAttribute)
     let rawRole = readRole ?? ""
-    let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
+    let subroleReadable = subrole != nil
+    let subroleValue = subrole ?? ""
     let enabled = enabledRead ?? true
-    let secure = subrole == "AXSecureTextField" || rawRole == "AXSecureTextField"
-    let title = string(e, kAXTitleAttribute), description = string(e, kAXDescriptionAttribute)
-    let label = LiveProjector.label(role:rawRole,subrole:subrole,title:title,description:description) {
-      string(e,kAXPlaceholderValueAttribute)
-    }
-    let value = secure ? nil : LiveProjector.valueText(e)
+    let secure = subrole == "AXSecureTextField" || rawRole == "AXSecureTextField" || !subroleReadable
+    let protected = !subroleReadable || Policy.protectedRole(rawRole, subroleValue)
+    let title = readTitle(), description = readDescription()
+    let label = LiveProjector.label(role: rawRole, subrole: subrole, title: title, description: description,
+      placeholder: readPlaceholder)
+    let value = protected ? nil : readValue()
     let signature = LiveEntry<AXUIElement>.signature(label: label, value: value, enabled: enabled, secure: secure)
-    return (rawRole == "AXSecureTextField" ? "AXTextField" : rawRole, rawRole, subrole, enabled, secure, signature,
-      readRole.map { !$0.isEmpty } ?? false,
-      LiveExact(role: rawRole, subrole: subrole, label: label, value: value, enabled: enabledRead, title: title,
-        description: description))
+    return (rawRole == "AXSecureTextField" ? "AXTextField" : rawRole, rawRole, subroleValue, subroleReadable,
+      enabled, secure, signature, readRole.map { !$0.isEmpty } ?? false,
+      LiveExact(role: rawRole, subrole: subroleValue, label: label, value: value, enabled: enabledRead,
+        title: title, description: description, subroleReadable: subroleReadable))
+  }
+
+  static func liveRead(_ e: AXUIElement) -> (role: String, rawRole: String, subrole: String, subroleReadable: Bool,
+    enabled: Bool, secure: Bool, signature: String, readable: Bool, exact: LiveExact) {
+    let subrole = LiveProjector.readSubrole(e)
+    let readRole = string(e, kAXRoleAttribute)
+    let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
+    return buildLiveRead(
+      readRole: readRole,
+      subrole: subrole,
+      enabledRead: enabledRead,
+      readTitle: { string(e, kAXTitleAttribute) },
+      readDescription: { string(e, kAXDescriptionAttribute) },
+      readPlaceholder: { string(e, kAXPlaceholderValueAttribute) },
+      readValue: { LiveProjector.valueText(e) }
+    )
   }
 
   /// The element reads now exactly as it was approved (`LiveExact`), its role readable and not disabled. Nothing
   /// approved, or nothing readable now, never holds.
   static func exactHolds(_ approved: LiveExact?, _ now: LiveExact?) -> Bool {
-    guard let approved, let now, !now.role.isEmpty else { return false }
+    guard let approved, let now, !now.role.isEmpty, approved.subroleReadable, now.subroleReadable else { return false }
     return now == approved && LiveExact.enabledHolds(approved.enabled, now.enabled)
   }
 
+  static func buildLiveState(
+    readRole: String?,
+    subrole: String?,
+    readTitle: () -> String?,
+    readDescription: () -> String?,
+    readValue: () -> String?,
+    readEnabled: () -> Bool?
+  ) -> [String?]? {
+    guard let role = readRole, !role.isEmpty, let subrole else { return nil }
+    let protected = Policy.protectedRole(role, subrole)
+    let value = protected ? nil : readValue()
+    let enabled = readEnabled().map { $0 ? "1" : "0" }
+    return [role, subrole.isEmpty ? nil : subrole, readTitle(), readDescription(), value, enabled]
+  }
+
   /// The element's own attributes for a click's proof (`ActionCheck.targetChanged`), one reading each: role, subrole,
-  /// title, description, value (whole, never cleaned or cut) and enabled. nil when its role can't be read.
+  /// title, description, value (whole, never cleaned or cut) and enabled. nil when its role or subrole can't be read.
   static func liveState(_ e: AXUIElement) -> [String?]? {
-    guard let role = string(e, kAXRoleAttribute), !role.isEmpty else { return nil }
-    let secure = role == "AXSecureTextField" || string(e, kAXSubroleAttribute) == "AXSecureTextField"
-    let enabled = (attr(e, kAXEnabledAttribute) as? Bool).map { $0 ? "1" : "0" }
-    return [role, string(e, kAXSubroleAttribute), string(e, kAXTitleAttribute), string(e, kAXDescriptionAttribute),
-      secure ? nil : LiveProjector.valueText(e), enabled]
+    buildLiveState(
+      readRole: string(e, kAXRoleAttribute),
+      subrole: LiveProjector.readSubrole(e),
+      readTitle: { string(e, kAXTitleAttribute) },
+      readDescription: { string(e, kAXDescriptionAttribute) },
+      readValue: { LiveProjector.valueText(e) },
+      readEnabled: { attr(e, kAXEnabledAttribute) as? Bool }
+    )
   }
 
   /// The element's whole value, UTF-16 unit by unit (as `LiveEntry.value`), or nil if it can't be read.
@@ -1642,7 +1683,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try revalidateEditor(view:view,window:t,exempt:exempt)
     let entry = try table.resolve(ref: ref, view: view)
     let live = Self.liveRead(entry.handle)
-    guard !Policy.protectedRole(live.rawRole, live.subrole) else { throw Refusal("protected_field") }
+    guard !live.secure, !Policy.protectedRole(live.rawRole, live.subrole) else { throw Refusal("protected_field") }
     let read = LiveElementRead(handle: entry.handle, role: live.role, enabled: live.enabled, frame: rect(entry.handle),
       windowFrame: windowFrame, signature: live.signature)
     switch LiveVerifier.revalidate(entry, live: read, exempt: exempt, same: Self.identical) {
@@ -3273,7 +3314,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       pid(button.handle) == owner, belongs(button.handle,to:t.window), rect(button.handle) == button.frame,
       fieldHolds(field,approved,value:true) else { return nil }
     let expected = LiveExact(role:button.role, subrole:button.subrole, label:button.label, value:button.value,
-      enabled:button.enabledRead, title:button.titleRead, description:button.descriptionRead)
+      enabled:button.enabledRead, title:button.titleRead, description:button.descriptionRead,
+      subroleReadable:button.subroleReadable)
     let old = Self.liveRead(button.handle)
     guard old.readable, !old.secure, !Policy.protectedRole(old.rawRole,old.subrole),
       Self.exactHolds(expected,old.exact), let responder = focusedElement(t) else { return nil }

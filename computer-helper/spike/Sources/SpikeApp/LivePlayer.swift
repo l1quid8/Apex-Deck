@@ -290,7 +290,8 @@ extension LivePlayer where H == AXUIElement {
     return (Self(window:window,frame:read.ax.frame,document:doc.area,page:doc.page,bounds:doc.bounds,
       focus:focus,epoch:epoch,button:button.handle,buttonFrame:buttonFrame,
       control:LivePlayerButton(exact:LiveExact(role:button.role,subrole:button.subrole,label:button.label,
-        value:button.value,enabled:button.enabledRead,title:button.titleRead,description:button.descriptionRead),
+        value:button.value,enabled:button.enabledRead,title:button.titleRead,description:button.descriptionRead,
+        subroleReadable:button.subroleReadable),
         actions:button.actions),slider:seek.handle,sliderFrame:sliderFrame,
       groups:groups,playerFrame:box,playerName:Array(name.utf16),duration:duration,position:position),button)
   }

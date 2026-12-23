@@ -54,7 +54,8 @@ struct LiveTabLink<H: Equatable>: Equatable {
     self.frame = frame
     actions = node.actions
     exact = LiveExact(role:node.role,subrole:node.subrole,label:node.label,value:node.value,
-      enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead)
+      enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead,
+      subroleReadable:node.subroleReadable)
     address = Array(target.address.utf8)
     title = link.title.map { Array($0.utf16) }
   }

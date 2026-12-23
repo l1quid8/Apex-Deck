@@ -24,7 +24,8 @@ struct LiveWebOrigin<H: Equatable>: Equatable {
     self.groups = groups
     self.actions = node.actions
     self.exact = LiveExact(role:node.role,subrole:node.subrole,label:node.label,value:node.value,
-      enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead)
+      enabled:node.enabledRead,title:node.titleRead,description:node.descriptionRead,
+      subroleReadable:node.subroleReadable)
   }
 }
 

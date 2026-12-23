@@ -67,7 +67,7 @@ final class LiveProjector {
     }
   }
 
-  private static func readSubrole(_ e: AXUIElement) -> String? {
+  static func readSubrole(_ e: AXUIElement) -> String? {
     if let deadline = Thread.current.threadDictionary["axDeadline"] as? Double,
       ProcessInfo.processInfo.systemUptime >= deadline
     {
@@ -339,6 +339,7 @@ final class LiveProjector {
           var node = LiveNode(role: role, subrole: actualSubrole ?? "", label: label,
                               value: value, enabled: enabledRead ?? true, frame: f, actions: nodeActions, handle: e,
                               zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
+          node.subroleReadable = actualSubrole != nil
           node.enabledRead = enabledRead
           node.titleRead = title; node.descriptionRead = description
           if includeMetadata, LiveArea<AXUIElement>.recorded.contains(role) { node.area = area }
