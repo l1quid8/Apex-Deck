@@ -1,3 +1,6 @@
+#[path = "managed_worktrees.rs"]
+pub mod managed;
+
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -248,6 +251,10 @@ pub(crate) fn list_except(project_data: &Path, project: &Path, task_dir: &Path, 
     Ok(WorktreeList { root, items, check_command: None })
 }
 pub fn add(project_data: &Path, project: &Path, req: AddRequest) -> Result<Worktree, String> {
+    add_configured(project_data, project, req, false)
+}
+
+pub fn add_configured(project_data: &Path, project: &Path, req: AddRequest, fetch: bool) -> Result<Worktree, String> {
     let branch = req.branch.trim();
     if branch.is_empty()
         || !git(project_data,
@@ -274,6 +281,9 @@ pub fn add(project_data: &Path, project: &Path, req: AddRequest) -> Result<Workt
     let folder = req.folder.map(PathBuf::from).unwrap_or(default);
     if std::fs::symlink_metadata(&folder).is_ok() {
         return Err("That folder already exists.".into());
+    }
+    if fetch && !git(project_data, project, &["remote".into()])?.trim().is_empty() {
+        git(project_data, project, &["fetch".into()]).map_err(|_| "Could not fetch before creating the worktree.".to_string())?;
     }
     // Made empty first, so the jail can be handed it; Git fills an empty folder.
     std::fs::create_dir_all(&folder).map_err(|e| format!("Could not create the worktree folder: {e}"))?;
@@ -337,6 +347,10 @@ pub fn add(project_data: &Path, project: &Path, req: AddRequest) -> Result<Workt
         .into_iter()
         .find(|w| fs_canonical(Path::new(&w.path)) == fs_canonical(&folder))
         .ok_or("Git added the worktree but did not report it.")?;
+    // Registration failure must never turn a successful checkout into a retry.
+    if managed::register(project_data, main_path, &row).is_err() {
+        eprintln!("Worktree created but unavailable for automatic cleanup");
+    }
     row.changes = Some(0);
     Ok(row)
 }
@@ -517,6 +531,77 @@ mod tests {
         let tasks = temp.path().join("agent-data");
         (temp, root, tasks)
     }
+    #[test]
+    fn managed_cleanup_only_retires_idle_clean_owned_copies() {
+        let data = crate::project_process::TestDataDir::new();
+        let data = data.path();
+        let (temp, root, _) = repo();
+        let create = |name: &str| {
+            let folder = temp.path().join(name);
+            add(data, &root, branch_at(name, folder.clone())).unwrap();
+            folder
+        };
+        let mounted = create("mounted");
+        let dirty = create("dirty");
+        fs::write(dirty.join("seed"), "changed").unwrap();
+        let ignored = create("ignored");
+        fs::write(root.join(".git/info/exclude"), "local.txt").unwrap();
+        fs::write(ignored.join("local.txt"), "local").unwrap();
+        let hidden = create("hidden");
+        git(data, &hidden, &["update-index".into(), "--assume-unchanged".into(), "seed".into()]).unwrap();
+        fs::write(hidden.join("seed"), "hidden edit").unwrap();
+        let clean = create("clean");
+        let latest = create("latest");
+        assert_eq!(managed::list(data).unwrap().len(), 6);
+        managed::cleanup(data, 1, &latest, |p| same_path(p, &mounted));
+        assert!(!clean.exists());
+        for path in [mounted, dirty, ignored, hidden, latest] { assert!(path.exists()); }
+        let refs = git(data, &root, &["for-each-ref".into(), "refs/apex/recovery".into()]).unwrap();
+        assert_eq!(refs.lines().count(), 1);
+    }
+
+    #[test]
+    fn failed_fetch_stops_creation_unless_disabled() {
+        let data = crate::project_process::TestDataDir::new();
+        let data = data.path();
+        let (temp, root, _) = repo();
+        let folder = temp.path().join("topic");
+        git(data, &root, &["remote".into(), "add".into(), "origin".into(), arg(temp.path().join("unavailable"))]).unwrap();
+        let request = branch_at("topic", folder.clone());
+        let error = add_configured(data, &root, request.clone(), true).unwrap_err();
+        assert!(error.contains("Could not fetch"));
+        assert!(!folder.exists());
+        add_configured(data, &root, request, false).unwrap();
+        assert!(folder.join("seed").exists());
+    }
+
+    #[test]
+    fn failed_snapshot_preserves_checkout() {
+        let data = crate::project_process::TestDataDir::new();
+        let data = data.path();
+        let (temp, root, _) = repo();
+        let path = temp.path().join("preserve");
+        add(data, &root, branch_at("preserve", path.clone())).unwrap();
+        // A parent ref prevents creation of any recovery ref below it.
+        git(data, &root, &["update-ref".into(), "refs/apex/recovery".into(), "HEAD".into()]).unwrap();
+        let latest = temp.path().join("latest");
+        add(data, &root, branch_at("latest", latest.clone())).unwrap();
+        managed::cleanup(data, 1, &latest, |_| false);
+        assert!(path.join("seed").exists());
+    }
+
+    #[test]
+    fn reused_path_is_not_managed() {
+        let data = crate::project_process::TestDataDir::new();
+        let data = data.path();
+        let (temp, root, tasks) = repo();
+        let path = temp.path().join("reuse");
+        add(data, &root, branch_at("reuse", path.clone())).unwrap();
+        remove(data, &root, &path, false, &tasks).unwrap();
+        git(data, &root, &["worktree".into(), "add".into(), arg(&path), "reuse".into()]).unwrap();
+        assert!(managed::list(data).unwrap().is_empty());
+    }
+
     #[test]
     fn list_and_add_new_and_existing_branch() {
         let project_data = crate::project_process::TestDataDir::new();

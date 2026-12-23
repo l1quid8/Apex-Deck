@@ -1073,7 +1073,7 @@ impl Store {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             if path.extension().is_none_or(|ext| ext != "json") || stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
             let Some(saved): Option<SavedRoom> = self.read(&path)? else { continue; };
-            if saved.cwd.as_ref().is_some_and(|cwd| Path::new(cwd).canonicalize().unwrap_or_else(|_| PathBuf::from(cwd)) == target) { return Ok(true); }
+            if saved.cwd.as_ref().is_some_and(|cwd| Path::new(cwd).canonicalize().unwrap_or_else(|_| PathBuf::from(cwd)).starts_with(&target)) { return Ok(true); }
         }
         Ok(false)
     }

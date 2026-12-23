@@ -7279,13 +7279,39 @@ impl Host {
         let _ = no_reboot;
         Ok(serde_json::json!({ "trusted": true, "epoch": epoch, "trusted_at_ms": now_ms }))
     }
+    pub async fn worktree_managed(&self) -> Result<Vec<worktrees::managed::Managed>, String> {
+        let data = self.paths.data.clone();
+        tokio::task::spawn_blocking(move || worktrees::managed::list(&data))
+            .await.map_err(|e| e.to_string())?
+    }
+
     pub async fn worktree_add(
-        &self,
+        self: &Arc<Self>,
         path: String,
         request: worktrees::AddRequest,
     ) -> Result<worktrees::Worktree, String> {
         let data = self.paths.data.clone();
-        tokio::task::spawn_blocking(move || worktrees::add(&data, Path::new(&path), request))
+        let host = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let settings = host.store.settings()?.unwrap_or_default();
+            let prefs = &settings["worktrees"];
+            let fetch = prefs["fetch"].as_bool().unwrap_or(false);
+            let row = worktrees::add_configured(&data, Path::new(&path), request, fetch)?;
+            if prefs["cleanup"].as_bool().unwrap_or(true) {
+                let keep = prefs["keep"].as_u64().filter(|n| (1..=9999).contains(n)).unwrap_or(15);
+                let _lifecycle = host.room_lifecycle.lock().unwrap();
+                worktrees::managed::cleanup(&data, keep as usize, Path::new(&row.path), |target| {
+                    let Ok(target) = target.canonicalize() else { return true; };
+                    let inside = |cwd: &str| Path::new(cwd).canonicalize()
+                        .map(|p| p.starts_with(&target)).unwrap_or(true);
+                    inside(&path) || host.store.checkout_in_use(&target).unwrap_or(true)
+                        || host.pty_list(None).iter().any(|pty| {
+                            pty.state == "running" && pty.cwd.as_deref().is_none_or(inside)
+                        })
+                });
+            }
+            Ok(row)
+        })
             .await
             .map_err(|e| e.to_string())?
     }
@@ -7374,7 +7400,7 @@ impl Host {
     pub fn settings_save(&self, mut settings: serde_json::Value) -> Result<(), String> {
         let _write = self.settings_write.lock().unwrap();
         // Machine preferences an older client does not know are kept, not dropped.
-        for key in ["apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING, apex_core::git_settings::SETTING, apex_core::auto_compact::SETTING, crate::skills::SETTING] {
+        for key in ["worktrees", "apexCodeMode", crate::reply_suggestions::SETTING, agent_instances::SETTING, apex_core::telemetry_layer::SETTING, apex_core::git_settings::SETTING, apex_core::auto_compact::SETTING, crate::skills::SETTING] {
             if settings.is_object() && settings.get(key).is_none() {
                 if let Some(kept) = self.settings_load()?.and_then(|s| s.get(key).cloned()) {
                     settings[key] = kept;

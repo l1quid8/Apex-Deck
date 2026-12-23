@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Backend } from "./backend";
 import { pathBase, pathDir, trimTrailingSlash } from "./paths";
 import type { Worktree, WorktreeAdd, WorktreeList } from "./types";
+import { preferredFolder, useWorktreePreferences } from "./worktreePreferences";
 import { copyText } from "./copyText";
 
 const shorten = (path: string) => path.length > 48 ? `…${path.slice(-47)}` : path;
@@ -11,6 +12,7 @@ const GENERIC_ERROR = "Couldn't manage worktrees. Check the service and try agai
 
 export function worktreeErrorMessage(reason: unknown): string {
   const message = String((reason as Error)?.message ?? reason);
+  if (message.includes("Could not fetch before creating")) return "Couldn’t fetch from the remote. Check the connection and try again.";
   if (message.includes("worktree is mounted")) return "This worktree is mounted in a chat. Mount another worktree before removing it.";
   return /unknown variant [`'\"]?worktree_(?:list|add|remove|forget|prune)|unknown command.*worktree_(?:list|add|remove|forget|prune)|unsupported.*worktree_(?:list|add|remove|forget|prune)/i.test(message)
     ? OLD_SERVICE
@@ -22,6 +24,7 @@ interface MountProps {
   onMount?: (path: string) => void; onCancelMount?: () => void;
 }
 export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pendingMount, busyTurn, onMount, onCancelMount }: { root: string | null; backend: Backend | null; visible: boolean; onOpen: (path: string) => void } & MountProps) {
+  const prefs = useWorktreePreferences(backend, visible);
   const [listing, setListing] = useState<WorktreeList | null>(null);
   const [error, setError] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
@@ -59,7 +62,7 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
   const doAdd = async () => {
     if (!root || !backend) return;
     setBusy("add"); setError("");
-    try { await backend.worktreeAdd(root, request); setAdding(false); setRequest(initialRequest()); await load(); }
+    try { await backend.worktreeAdd(root, { ...request, folder }); setAdding(false); setRequest(initialRequest()); await load(); }
     catch (reason) { const message = worktreeErrorMessage(reason); setError(message); if (message === OLD_SERVICE) setAdding(false); }
     finally { setBusy(""); }
   };
@@ -72,6 +75,7 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
   };
   const doRemove = async (path: string, force = false) => {
     if (!root || !backend) return;
+    if (!force && prefs.ask && !listing?.items.find(item => item.path === path)?.copy && !window.confirm("Delete this worktree?\n" + path)) return;
     setBusy(path); setError(""); setConfirm(null);
     try { await backend.worktreeRemove(root, path, force); await load(); }
     catch (reason) { const message = String((reason as Error)?.message ?? reason); if (message.startsWith("has-changes:")) setConfirm({ path, action: "remove" }); else { const safe = worktreeErrorMessage(reason); setError(safe); if (safe === OLD_SERVICE) setAdding(false); } }
@@ -84,14 +88,13 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
     catch (reason) { const message = worktreeErrorMessage(reason); setError(message); if (message === OLD_SERVICE) setAdding(false); }
     finally { setBusy(""); }
   };
-  const branchChanged = (branch: string) => {
-    const rootPath = trimTrailingSlash(worktreeHome(listing, root)).replaceAll("\\", "/");
-    const parent = pathDir(rootPath);
-    const name = pathBase(rootPath);
-    setRequest((current) => ({ ...current, branch, folder: `${parent}/${name}-worktrees/${branch.replaceAll("/", "-")}` }));
-  };
   if (!root) return <p className="muted right-panel-empty">This project has no folder.</p>;
   if (!backend) return <p className="muted right-panel-empty">This project machine is unavailable.</p>;
+  const rootPath = trimTrailingSlash(worktreeHome(listing, root)).replaceAll("\\", "/");
+  const folder = request.folder ?? (request.branch
+    ? preferredFolder(prefs, rootPath, request.branch)
+      ?? [pathDir(rootPath), pathBase(rootPath) + "-worktrees", request.branch.replaceAll("/", "-")].join("/")
+    : "");
   return <section className="right-worktrees" aria-label="Git worktrees">
     <header className="right-worktrees-toolbar">
       {error !== OLD_SERVICE && <button type="button" onClick={() => { setAdding((value) => !value); setError(""); }} disabled={!!busy}>{adding ? "Cancel" : "New worktree"}</button>}
@@ -99,7 +102,7 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
       <button type="button" aria-label="Refresh worktrees" title="Refresh" onClick={() => void load()} disabled={!!busy}>↻</button>
     </header>
     {adding && error !== OLD_SERVICE && <form className="right-worktrees-form" onSubmit={(event) => { event.preventDefault(); void doAdd(); }}>
-      <label>Branch<input autoFocus value={request.branch} onChange={(event) => branchChanged(event.target.value)} required /></label>
+      <label>Branch<input autoFocus value={request.branch} onChange={(event) => setRequest({ ...request, branch: event.target.value })} required /></label>
       <div className="right-worktrees-switch" role="group" aria-label="Branch source">
         <button type="button" aria-pressed={request.newBranch} onClick={() => setRequest((value) => ({ ...value, newBranch: true }))}>New branch</button>
         <button type="button" aria-pressed={!request.newBranch} onClick={() => setRequest((value) => ({ ...value, newBranch: false, base: null }))}>Existing branch</button>
@@ -108,7 +111,7 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
       <div className="right-worktrees-field">
         <label htmlFor="right-worktrees-folder">Folder</label>
         <div className="right-worktrees-folder-row">
-          <input id="right-worktrees-folder" value={request.folder ?? ""} onChange={(event) => setRequest((value) => ({ ...value, folder: event.target.value || null }))} required />
+          <input id="right-worktrees-folder" value={folder} onChange={(event) => setRequest((value) => ({ ...value, folder: event.target.value }))} required />
           {typeof backend.pickPath === "function" && (
             <button type="button" disabled={!!busy} onClick={() => void backend.pickPath("directory", "Choose a worktree folder").then((picked) => { if (picked) setRequest((value) => ({ ...value, folder: picked })); }).catch((cause) => setError(worktreeErrorMessage(cause)))}>Browse…</button>
           )}

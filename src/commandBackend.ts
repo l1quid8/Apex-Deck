@@ -154,6 +154,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     fileDuplicate: (root, path) => call<string>("file_duplicate", { root, path }),
     fileTrash: (root, path) => call<void>("file_trash", { root, path }),
     botCopiesSetCheck: (root, cmd) => call("bot_copies_set_check", { root, cmd }),
+    worktreeManaged: () => call<{ project: string; path: string; branch: string }[]>("worktree_managed"),
     worktreeList: (path) => call<WorktreeList>("worktree_list", { path }),
     worktreeAdd: (path, request) => call<Worktree>("worktree_add", { path, ...request }),
     worktreeRemove: (path, worktree, force) => call("worktree_remove", { path, worktree, force }),

@@ -1444,6 +1444,7 @@ pub enum Command {
         root: String,
         path: String,
     },
+    WorktreeManaged {},
     WorktreeList {
         path: String,
     },
@@ -1838,6 +1839,7 @@ impl Command {
             | FileRename { .. }
             | FileDuplicate { .. }
             | FileTrash { .. }
+            | WorktreeManaged {}
             | WorktreeList { .. }
             | BotCopiesSetCheck { .. }
             | WorktreeAdd { .. }
@@ -3611,6 +3613,7 @@ impl Host {
             FileDuplicate { root, path } => reply(self.file_duplicate(root, path).await?),
             FileTrash { root, path } => reply(self.file_trash(root, path).await?),
             BotCopiesSetCheck { root, cmd } => reply(self.bot_copies_set_check(root, cmd).await?),
+            WorktreeManaged {} => reply(self.worktree_managed().await?),
             WorktreeList { path } => reply(self.worktree_list(path).await?),
             WorktreeAdd {
                 path,

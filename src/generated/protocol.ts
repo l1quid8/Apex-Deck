@@ -3551,6 +3551,9 @@ export type Command = {
   };
   cmd: "file_trash";
 } | {
+  args: Record<string, never>;
+  cmd: "worktree_managed";
+} | {
   args: {
     path: string;
   };
@@ -5719,6 +5722,7 @@ export interface Commands {
   worktree_list: {
     path: string;
   };
+  worktree_managed: Record<string, never>;
   worktree_prune: {
     path: string;
   };
