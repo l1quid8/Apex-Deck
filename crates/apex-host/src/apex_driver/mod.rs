@@ -69,6 +69,10 @@ async fn authenticate(channel: Channel, helper: bool) -> Option<Channel> {
 }
 
 async fn connect_helper(activity: &Activity) -> Option<Channel> {
+    #[cfg_attr(
+        all(debug_assertions, feature = "driver-full-dev"),
+        allow(unused_variables)
+    )]
     let bundle = match helper_channel::verified_bundle().await {
         Ok(bundle) => bundle,
         Err(_) => {
@@ -79,15 +83,28 @@ async fn connect_helper(activity: &Activity) -> Option<Channel> {
     let channel = match helper_channel::connect().await {
         Ok(stream) => stream,
         Err(_) => {
-            if helper_channel::launch(&bundle, false).await.is_err() {
-                activity.log("helper", json!({"step":"launch","ok":false}));
+            #[cfg(all(debug_assertions, feature = "driver-full-dev"))]
+            {
+                // The Full Dev watcher owns Helper lifecycle and pins its PID;
+                // never spawn a detached helper via LaunchServices.
+                activity.log(
+                    "helper",
+                    json!({"step":"launch","ok":false,"reason":"watcher_owned"}),
+                );
                 return None;
             }
-            activity.log("helper", json!({"step":"launch","ok":true}));
-            loop {
-                sleep(Duration::from_millis(50)).await;
-                if let Ok(stream) = helper_channel::connect().await {
-                    break stream;
+            #[cfg(not(all(debug_assertions, feature = "driver-full-dev")))]
+            {
+                if helper_channel::launch(&bundle, false).await.is_err() {
+                    activity.log("helper", json!({"step":"launch","ok":false}));
+                    return None;
+                }
+                activity.log("helper", json!({"step":"launch","ok":true}));
+                loop {
+                    sleep(Duration::from_millis(50)).await;
+                    if let Ok(stream) = helper_channel::connect().await {
+                        break stream;
+                    }
                 }
             }
         }

@@ -16,8 +16,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
   var signalSources: [DispatchSourceSignal] = []
   private var terminationPending = false
   func applicationDidFinishLaunching(_ notification: Notification) {
-    // Handle SIGTERM/SIGINT so shutdown releases any in-flight click/drag/key before exit.
-    for sig in [SIGTERM, SIGINT] {
+    // Handle shutdown signals (including SIGHUP when Terminal closes in Full Dev)
+    // so shutdown releases any in-flight click/drag/key before exit.
+    #if APEX_DRIVER_FULL_DEV
+    let shutdownSignals = [SIGTERM, SIGINT, SIGHUP]
+    #else
+    let shutdownSignals = [SIGTERM, SIGINT]
+    #endif
+    for sig in shutdownSignals {
       signal(sig, SIG_IGN)
       let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
       source.setEventHandler { [weak self] in

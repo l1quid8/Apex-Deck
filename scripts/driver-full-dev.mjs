@@ -502,14 +502,69 @@ export function waitForAuthHandshake(label, child, marker, isCurrent, timeoutMs 
   })
 }
 
-async function waitForSocketReady(label, child, socketPath, isCurrent, timeoutMs = 10000) {
+export function parseLsofPids(stdout) {
+  const pids = []
+  for (const line of String(stdout).split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (!/^[1-9]\d*$/.test(trimmed)) {
+      throw new Error(`Unexpected lsof PID output: ${trimmed}`)
+    }
+    const pid = Number.parseInt(trimmed, 10)
+    if (!isValidPid(pid)) throw new Error(`Invalid lsof PID: ${trimmed}`)
+    if (!pids.includes(pid)) pids.push(pid)
+  }
+  return pids.sort((a, b) => a - b)
+}
+
+export function socketOwnerPids(socketPath) {
+  if (!isSocketFile(socketPath)) return []
+  const res = spawnSync('/usr/sbin/lsof', ['-t', '--', socketPath], { encoding: 'utf8' })
+  if (res.error) {
+    throw new Error(`Unable to inspect socket owner for ${socketPath}: ${res.error.message}`)
+  }
+  if (res.status === 0) return parseLsofPids(res.stdout)
+  if (res.status === 1 && !String(res.stdout).trim()) return []
+  throw new Error(`Unable to inspect socket owner for ${socketPath} (lsof exit ${res.status}).`)
+}
+
+export function prepareSocketForLaunch(label, socketPath, {
+  isSocket = isSocketFile,
+  getOwners = socketOwnerPids,
+  unlink = path => rmSync(path, { force: true }),
+} = {}) {
+  if (!isSocket(socketPath)) return
+  const owners = getOwners(socketPath)
+  if (owners.length > 0) {
+    const list = owners.join(' ')
+    throw new Error(
+      `${label} socket at ${socketPath} is already held by live process ${list}. Stop it first (kill ${list}), then relaunch.`,
+    )
+  }
+  unlink(socketPath)
+}
+
+export async function waitForSocketReady(label, child, socketPath, isCurrent, timeoutMs = 10000, {
+  isSocket = isSocketFile,
+  getOwners = socketOwnerPids,
+} = {}) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (!isCurrent()) return false
     if (child.exitCode !== null || child.signalCode) {
       throw new Error(`${label} exited before becoming ready (code=${child.exitCode}, signal=${child.signalCode}).`)
     }
-    if (isSocketFile(socketPath)) return true
+    if (isSocket(socketPath)) {
+      const owners = getOwners(socketPath)
+      if (owners.includes(child.pid)) return true
+      const foreign = owners.filter(pid => pid !== child.pid)
+      if (foreign.length > 0) {
+        const list = foreign.join(' ')
+        throw new Error(
+          `${label} socket at ${socketPath} is owned by unexpected PID ${list} (expected ${child.pid}). Stop it first (kill ${list}), then relaunch.`,
+        )
+      }
+    }
     await new Promise(resolve => setTimeout(resolve, 50))
   }
   throw new Error(`Timed out waiting for ${label} socket at ${socketPath}.`)
@@ -844,9 +899,18 @@ export async function startFullDev() {
   let lastRevision = revisionLabel()
   const helperSocket = join(HELPER_INSTALL_DIR, 'control.sock')
   const driverSocket = join(FULL_DEV_DATA_DIR, 'driver.sock')
+  try {
+    prepareSocketForLaunch('Helper', helperSocket)
+    prepareSocketForLaunch('Host', driverSocket)
+  } catch (err) {
+    await releaseLock().catch(() => {})
+    throw err
+  }
   const supervisor = createTrioSupervisor({
     spawnComponent: (name, group) => {
       const env = environment()
+      if (name === 'helper') prepareSocketForLaunch('Helper', helperSocket)
+      if (name === 'host') prepareSocketForLaunch('Host', driverSocket)
       const bin = name === 'helper'
         ? join(HELPER_APP_PATH, 'Contents/MacOS/SpikeApp')
         : name === 'host'
@@ -926,7 +990,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     await runSetupWizard()
   } else if (args.length === 0) {
     const stop = await startFullDev()
-    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => void stop())
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      process.once(signal, () => {
+        void stop().then(() => process.exit(0), err => {
+          try { console.error('[Full Dev]', err?.message ?? err) } catch {}
+          process.exit(1)
+        })
+      })
+    }
   } else {
     throw new Error('Usage: node scripts/driver-full-dev.mjs [--build-only | --check-isolation | --setup]')
   }

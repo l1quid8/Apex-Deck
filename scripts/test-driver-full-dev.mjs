@@ -15,9 +15,12 @@ import {
   findDeveloperIDIdentity,
   isValidPid,
   matchesAuthHandshake,
+  parseLsofPids,
+  prepareSocketForLaunch,
   reloader,
   terminateProcess,
   waitForAuthHandshake,
+  waitForSocketReady,
 } from './driver-full-dev.mjs'
 
 test('affected routes Swift, Helper, and Rust changes accurately', () => {
@@ -425,4 +428,58 @@ test('terminateProcess never sends SIGKILL when a process waits on pending input
   )
   assert.deepEqual(child.signals, ['SIGTERM'])
   assert.ok(!child.signals.includes('SIGKILL'), 'must never send SIGKILL during graceful shutdown')
+})
+
+test('parseLsofPids parses, deduplicates, sorts, and rejects bad output', () => {
+  assert.deepEqual(parseLsofPids('58008\n1234\n58008\n\n'), [1234, 58008])
+  assert.deepEqual(parseLsofPids(''), [])
+  assert.throws(() => parseLsofPids('58008\nnot-a-pid\n'), /Unexpected lsof PID/)
+  assert.throws(() => parseLsofPids('0\n'), /Unexpected lsof PID/)
+})
+
+test('prepareSocketForLaunch refuses live owners and removes dead sockets', () => {
+  let unlinked = []
+  assert.throws(
+    () => prepareSocketForLaunch('Helper', '/tmp/control.sock', {
+      isSocket: () => true,
+      getOwners: () => [58008],
+      unlink: path => unlinked.push(path),
+    }),
+    /already held by live process 58008.*kill 58008/,
+  )
+  assert.deepEqual(unlinked, [])
+
+  prepareSocketForLaunch('Helper', '/tmp/control.sock', {
+    isSocket: () => true,
+    getOwners: () => [],
+    unlink: path => unlinked.push(path),
+  })
+  assert.deepEqual(unlinked, ['/tmp/control.sock'])
+
+  unlinked = []
+  prepareSocketForLaunch('Helper', '/tmp/control.sock', {
+    isSocket: () => false,
+    getOwners: () => { throw new Error('must not inspect missing socket') },
+    unlink: path => unlinked.push(path),
+  })
+  assert.deepEqual(unlinked, [])
+})
+
+test('waitForSocketReady requires the spawned PID to own the socket', async () => {
+  const child = mockChild(58712)
+  await assert.rejects(
+    () => waitForSocketReady('Helper', child, '/tmp/control.sock', () => true, 200, {
+      isSocket: () => true,
+      getOwners: () => [58008],
+    }),
+    /owned by unexpected PID 58008 \(expected 58712\).*kill 58008/,
+  )
+
+  let polls = 0
+  const ok = await waitForSocketReady('Helper', child, '/tmp/control.sock', () => true, 500, {
+    isSocket: () => true,
+    getOwners: () => (++polls < 2 ? [] : [58712]),
+  })
+  assert.equal(ok, true)
+  assert.equal(polls, 2)
 })
