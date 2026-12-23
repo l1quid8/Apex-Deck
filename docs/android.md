@@ -68,8 +68,30 @@ seconds. Wait for `device` plus `sys.boot_completed=1` before installing.
 ## Parity and verification
 
 See the [Android build specification](android-parity.md) for the release
-criteria, platform gaps and test journeys. After npm ci, run
-`node --test tests/android-parity.test.mjs` to check native declarations.
-Plugin presence alone does not establish runtime support. For example,
-push requires Firebase configuration and Android delivery on the host.
+criteria, platform gaps and test journeys. After npm ci, run:
+
+```sh
+node scripts/android-preflight.mjs --native
+node --test tests/android-parity.test.mjs tests/android-preflight.test.mjs tests/android-smoke.test.mjs tests/android-verify-apk.test.mjs tests/ci-changes-android.test.mjs
+```
+
+`tests/android-parity.test.mjs` checks native declarations and registrations.
+Plugin presence alone does not establish runtime support. For example, push
+requires Firebase configuration and Android delivery on the host.
+
+After assembling a debug APK, verify its package name, debuggable flag, minimum
+SDK, bundled web entry (`assets/public/index.html`), both native ABI libraries
+(`lib/arm64-v8a/libapex_remote.so` and `lib/x86_64/libapex_remote.so`),
+`assets/capacitor.plugins.json`, and local plugin classes in `classes*.dex`:
+
+```sh
+node scripts/android-verify-apk.mjs android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+On GitHub, `.github/workflows/android-build.yml` runs on relevant pull
+requests, pushes to `main`, and manual runs using JDK 21, SDK 36, Build Tools
+35.0.0, pinned NDK `28.1.13356709`, and pinned `cargo-ndk` `4.1.2`. It requires
+no signing keys or secrets and uploads an unsigned debug APK artifact for
+internal testing only.
+
 Use [the emulator smoke test](android-smoke.md) for startup only.

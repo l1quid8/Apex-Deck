@@ -1,0 +1,103 @@
+name: Android build
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Always run `changes` so unrelated PRs report a skipped status cleanly.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      conflicted: ${{ steps.filter.outputs.conflicted }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci-changes.mjs --workflow android --github-output "$GITHUB_OUTPUT"
+
+  android:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANDROID_NDK_VERSION: 28.1.13356709
+      CARGO_NDK_VERSION: 4.1.2
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;35.0.0 platform-tools ndk;28.1.13356709"
+      - name: Configure ANDROID_NDK_HOME
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/iroh-mobile
+          key: android-ndk-${{ env.ANDROID_NDK_VERSION }}-api26
+      - name: Cache and install cargo-ndk
+        uses: actions/cache@v4
+        id: cargo-ndk-cache
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ runner.os }}-${{ env.CARGO_NDK_VERSION }}
+      - name: Install pinned cargo-ndk
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: node scripts/android-preflight.mjs --native
+      - run: >-
+          node --test
+          tests/android-parity.test.mjs
+          tests/android-preflight.test.mjs
+          tests/android-smoke.test.mjs
+          tests/android-verify-apk.test.mjs
+          tests/ci-changes-android.test.mjs
+      - run: npm run android:sync
+      - run: sh scripts/build-iroh-mobile-android.sh --check
+      - name: Test, lint and assemble debug APK
+        working-directory: android
+        run: sh gradlew testDebugUnitTest lintDebug assembleDebug
+      - name: Verify packaged debug APK contents
+        run: node scripts/android-verify-apk.mjs android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload internal test debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apex-deck-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
+          if-no-files-found: error
