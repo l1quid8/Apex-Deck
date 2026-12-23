@@ -565,7 +565,12 @@ export function launchHelperViaOpen(appPath, socketPath, {
               `Refusing Helper socket owner ${pid}: multiple new Helper PIDs (${list}) appeared, so launcher ownership is ambiguous. Stop any stray process first (kill ${list}), then relaunch.`,
             )
           }
-          if (newPids.length === 1 && newPids[0] !== pid) {
+          if (newPids.length === 0) {
+            throw new Error(
+              `Refusing Helper socket owner ${pid}: process check found no matching newly launched Helper PID. Stop it first (kill ${pid}), then relaunch.`,
+            )
+          }
+          if (newPids[0] !== pid) {
             throw new Error(
               `Refusing Helper socket owner ${pid}: expected newly launched Helper PID ${newPids[0]}. Stop them first (kill ${pid} ${newPids[0]}), then relaunch.`,
             )
@@ -602,15 +607,23 @@ export function launchHelperViaOpen(appPath, socketPath, {
             `Shutdown requested before Helper socket at ${socketPath} bound; multiple new Helper PIDs (${list}) appeared, so refusing to terminate them automatically. Stop any stray process first (kill ${list}), then relaunch.`,
           )
         }
-        if (Array.isArray(newPids) && newPids.length === 1 && discoveredPid !== null && newPids[0] !== discoveredPid) {
+        if (newPids === null) {
+          throw new Error(
+            `Shutdown requested before Helper socket at ${socketPath} bound; could not inspect running Helper processes to verify unique ownership.`,
+          )
+        }
+        if (newPids.length === 1 && discoveredPid !== null && newPids[0] !== discoveredPid) {
           const list = formatAmbiguousList(newPids)
           throw new Error(
             `Shutdown requested before Helper socket at ${socketPath} bound; Helper PID changed from ${discoveredPid} to ${newPids[0]}, so refusing to terminate it automatically. Stop any stray process first (kill ${list}), then relaunch.`,
           )
         }
-        const targetPid = Array.isArray(newPids) && newPids.length === 1
-          ? newPids[0]
-          : (Array.isArray(newPids) && newPids.length === 0 ? discoveredPid : null)
+        if (newPids.length === 0 && discoveredPid !== null) {
+          throw new Error(
+            `Shutdown requested before Helper socket at ${socketPath} bound; Helper PID ${discoveredPid} is no longer present in the latest process check, so refusing to claim or terminate it automatically.`,
+          )
+        }
+        const targetPid = newPids.length === 1 ? newPids[0] : null
         if (targetPid !== null) {
           handle.pid = targetPid
           sendSignal(targetPid, pendingSignal || 'SIGTERM')
@@ -681,7 +694,12 @@ export function launchHelperViaOpen(appPath, socketPath, {
         `Timed out waiting for LaunchServices Helper socket at ${socketPath}; Helper PID changed from ${discoveredPid} to ${newPids[0]}, so refusing to terminate it automatically. Stop any stray process first (kill ${list}), then relaunch.`,
       )
     }
-    const targetPid = newPids.length === 1 ? newPids[0] : discoveredPid
+    if (newPids.length === 0 && discoveredPid !== null) {
+      throw new Error(
+        `Timed out waiting for LaunchServices Helper socket at ${socketPath}; Helper PID ${discoveredPid} is no longer present in the latest process check, so refusing to claim or terminate it automatically.`,
+      )
+    }
+    const targetPid = newPids.length === 1 ? newPids[0] : null
     if (targetPid !== null) {
       handle.pid = targetPid
       if (!alive(targetPid)) {

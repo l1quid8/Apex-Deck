@@ -527,14 +527,19 @@ test('launchHelperViaOpen binds launchd-owned Helper PID and stops it cleanly', 
   const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
   const expected = `${appPath}/Contents/MacOS/SpikeApp`
   const sent = []
+  let opened = false
   let isAlive = true
   let polls = 0
 
   const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
-    openCmd: () => mockOpener(),
+    openCmd: () => {
+      opened = true
+      return mockOpener()
+    },
     isSocket: () => ++polls >= 2,
     getOwners: () => [71001],
     getInfo: pid => (pid === 71001 ? { ppid: 1, comm: expected } : null),
+    listPids: () => (opened ? [71001] : []),
     alive: () => isAlive,
     killPid: (pid, sig) => {
       sent.push([pid, sig])
@@ -608,14 +613,19 @@ test('launchHelperViaOpen stops a newly launched Helper if shutdown arrives befo
   const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
   const expected = `${appPath}/Contents/MacOS/SpikeApp`
   const sent = []
+  let opened = false
   let isAlive = true
   let polls = 0
 
   const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
-    openCmd: () => mockOpener(),
+    openCmd: () => {
+      opened = true
+      return mockOpener()
+    },
     isSocket: () => ++polls >= 3,
     getOwners: () => [71004],
     getInfo: () => ({ ppid: 1, comm: expected }),
+    listPids: () => (opened ? [71004] : []),
     alive: () => isAlive,
     killPid: (pid, sig) => {
       sent.push([pid, sig])
@@ -750,12 +760,16 @@ test('launchHelperViaOpen rejects instead of hanging when Helper exits before re
   const expected = `${appPath}/Contents/MacOS/SpikeApp`
 
   // Case 1: Helper bound the socket, then died before readiness check.
+  let openedAfterBind = false
   const diedAfterBind = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
-    openCmd: () => mockOpener(),
+    openCmd: () => {
+      openedAfterBind = true
+      return mockOpener()
+    },
     isSocket: () => true,
     getOwners: () => [71008],
     getInfo: () => ({ ppid: 1, comm: expected }),
-    listPids: () => [],
+    listPids: () => (openedAfterBind ? [71008] : []),
     alive: () => false,
     pollMs: 5,
     timeoutMs: 500,
@@ -804,12 +818,16 @@ test('launchHelperViaOpen rejects instead of hanging when Helper exits before re
 test('launchHelperViaOpen rejects instead of hanging when shutdown SIGTERM throws non-ESRCH', async () => {
   const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
   const expected = `${appPath}/Contents/MacOS/SpikeApp`
+  let opened = false
   const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
-    openCmd: () => mockOpener(),
+    openCmd: () => {
+      opened = true
+      return mockOpener()
+    },
     isSocket: () => true,
     getOwners: () => [71010],
     getInfo: () => ({ ppid: 1, comm: expected }),
-    listPids: () => [],
+    listPids: () => (opened ? [71010] : []),
     alive: () => true,
     killPid: () => {
       const err = new Error('operation not permitted')
@@ -1083,5 +1101,115 @@ test('launchHelperViaOpen refuses when tracked helper PID changes before binding
     /71032.*71033/,
   )
   assert.equal(changedOnStop.pid, undefined)
+  assert.deepEqual(sent, [])
+})
+
+test('launchHelperViaOpen refuses to claim or terminate helper when latest process check is empty', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const expected = `${appPath}/Contents/MacOS/SpikeApp`
+  const sent = []
+
+  // Case 1: Socket owner matches launchd/path, but latest process check returns empty (even on shutdown).
+  const emptySocketOwner = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => true,
+    getOwners: () => [71040],
+    getInfo: () => ({ ppid: 1, comm: expected }),
+    listPids: () => [],
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  emptySocketOwner.kill('SIGTERM')
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      emptySocketOwner.once('spawn', resolve)
+      emptySocketOwner.once('error', reject)
+    }),
+    /Refusing Helper socket owner 71040: process check found no matching newly launched Helper PID.*kill 71040/,
+  )
+  assert.equal(emptySocketOwner.pid, undefined)
+  assert.deepEqual(sent, [])
+
+  // Case 2: Helper discovered on poll 1, then disappears on early shutdown.
+  let listCalls2 = 0
+  const emptyOnStop = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => false,
+    listPids: () => {
+      listCalls2++
+      if (listCalls2 === 2) {
+        queueMicrotask(() => emptyOnStop.kill('SIGTERM'))
+        return [71041]
+      }
+      return []
+    },
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 500,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      emptyOnStop.once('spawn', resolve)
+      emptyOnStop.once('error', reject)
+    }),
+    /Shutdown requested.*71041.*no longer present in the latest process check.*refusing to claim or terminate/,
+  )
+  assert.equal(emptyOnStop.pid, undefined)
+  assert.deepEqual(sent, [])
+
+  // Case 3: Helper discovered on poll 1, then process check fails (returns null) on early shutdown.
+  let listCalls3 = 0
+  const nullOnStop = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => false,
+    listPids: () => {
+      listCalls3++
+      if (listCalls3 === 1) return []
+      if (listCalls3 === 2) {
+        queueMicrotask(() => nullOnStop.kill('SIGTERM'))
+        return [71042]
+      }
+      return null
+    },
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 500,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      nullOnStop.once('spawn', resolve)
+      nullOnStop.once('error', reject)
+    }),
+    /Shutdown requested.*could not inspect running Helper processes/,
+  )
+  assert.equal(nullOnStop.pid, undefined)
+  assert.deepEqual(sent, [])
+
+  // Case 4: Helper discovered on poll 1, then disappears by timeout.
+  let listCalls4 = 0
+  const emptyOnTimeout = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => false,
+    listPids: () => {
+      listCalls4++
+      return listCalls4 === 2 ? [71043] : []
+    },
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 10,
+    timeoutMs: 30,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      emptyOnTimeout.once('spawn', resolve)
+      emptyOnTimeout.once('error', reject)
+    }),
+    /Timed out.*71043.*no longer present in the latest process check.*refusing to claim or terminate/,
+  )
+  assert.equal(emptyOnTimeout.pid, undefined)
   assert.deepEqual(sent, [])
 })
