@@ -34,7 +34,12 @@ export function WorktreeSettings({ backend, settings, onChange }: {
       if (sequence.current === id) setBusy(false);
     }
   }
-  useEffect(() => { setRows([]); void refresh(); return () => { sequence.current++; }; }, [backend]);
+  useEffect(() => {
+    if (!general) return;
+    setRows([]);
+    void refresh();
+    return () => { sequence.current++; };
+  }, [backend, general]);
   const toggle = (key: "fetch" | "cleanup" | "ask", label: string, note: string) =>
     <Row label={label} note={note}><input type="checkbox" role="switch" aria-label={label} checked={prefs[key]}
       onChange={e => save({ [key]: e.target.checked })} /></Row>;
@@ -65,7 +70,7 @@ export function WorktreeSettings({ backend, settings, onChange }: {
       <h3>Worktrees on this machine <button aria-label="Refresh worktrees" disabled={busy} onClick={() => void refresh()}>↻</button></h3>
       <p className="muted">Deck finds worktrees in known projects. Discovered copies stay in place and are excluded from automatic cleanup.</p>
       <div className="settings-card">
-        {(message || busy || !rows.length) && <div role="status" className="settings-row muted">{message || (busy ? "Loading…" : "No worktrees yet")}</div>}
+        {(message || busy || !rows.length) && <div role="status" className="settings-row muted">{message || (busy ? "Loading…" : "No linked worktrees found. Add a project in the sidebar or enter its path in Environments.")}</div>}
         {rows.map(row => <div className="settings-row" key={row.path}>
           <div className="settings-label"><strong>{row.branch}</strong><small>{row.managed ? "Managed by Deck" : "Discovered"}</small><small className="mono">{row.path}</small></div>
           <button onClick={async () => setMessage(await copyText(row.path) ? "Path copied" : "Clipboard unavailable")}>Copy path</button>

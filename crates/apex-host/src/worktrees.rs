@@ -250,17 +250,47 @@ pub(crate) fn list_except(project_data: &Path, project: &Path, task_dir: &Path, 
     let items = repos.into_iter().flat_map(|repo| repo.items).collect();
     Ok(WorktreeList { root, items, check_command: None })
 }
-fn checkout_folder(home: Option<&Path>, main: &Path, branch: &str, folder: Option<&str>) -> Result<PathBuf, String> {
-    let path = match folder.filter(|s| !s.trim().is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => PathBuf::from("~/.deck/worktrees")
-            .join(main.file_name().ok_or("Missing repository name")?)
-            .join(branch.replace('/', "-")),
-    };
+/// Only the creator of the final directory may run rollback on it. Different
+/// repositories can have the same basename under a shared worktree root.
+pub(crate) fn reserve_folder(path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or("Worktree folder has no parent.")?;
+    std::fs::create_dir_all(parent)
+        .and_then(|_| std::fs::create_dir(path))
+        .map_err(|e| format!("Cannot create {}: {e}", path.display()))
+}
+
+/// The repository root is resolved on the machine that owns the checkout.
+pub(crate) fn repository_folder(data: &Path, main: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
+    let settings = crate::storage::Store::new(data.join("saved-chats-v1")).settings()?.unwrap_or_default();
+    let prefs = &settings["worktrees"];
+    let custom = prefs["environments"].as_array().into_iter().flatten()
+        .filter(|env| env["project"].as_str().is_some_and(|s| !s.trim().is_empty() && same_path(Path::new(s.trim()), main)))
+        .filter_map(|env| env["root"].as_str()).map(str::trim).find(|s| !s.is_empty())
+        .or_else(|| prefs["root"].as_str().map(str::trim).filter(|s| !s.is_empty()));
+    let root = Path::new(custom.unwrap_or("~/.deck/worktrees"));
+    let base = expand_home(home, root)?;
+    if !base.is_absolute() { return Err("Worktree root must be an absolute path or start with ~/.".into()); }
+    Ok(base.join(main.file_name().ok_or("Missing repository name")?))
+}
+
+fn expand_home(home: Option<&Path>, path: &Path) -> Result<PathBuf, String> {
     if let Ok(relative) = path.strip_prefix("~") {
         return Ok(home.ok_or("Cannot locate the project host's home folder.")?.join(relative));
     }
-    Ok(path)
+    Ok(path.to_owned())
+}
+
+fn checkout_folder(data: &Path, home: Option<&Path>, main: &Path, branch: &str, folder: Option<&str>) -> Result<PathBuf, String> {
+    match folder.filter(|s| !s.trim().is_empty()) {
+        Some(path) => {
+            let path = expand_home(home, Path::new(path))?;
+            if !path.is_absolute() {
+                return Err("Worktree folder must be an absolute path or start with ~/.".into());
+            }
+            Ok(path)
+        }
+        None => Ok(repository_folder(data, main, home)?.join(branch.replace('/', "-"))),
+    }
 }
 
 pub fn add(project_data: &Path, project: &Path, req: AddRequest) -> Result<Worktree, String> {
@@ -291,7 +321,7 @@ fn add_in_home(project_data: &Path, project: &Path, req: AddRequest, fetch: bool
         .ok_or("Git did not report a main worktree.")?;
     let main_path = Path::new(&main.path);
     // Resolve ~ on the project host, which can differ from the phone or desktop.
-    let folder = checkout_folder(home, main_path, branch, req.folder.as_deref())?;
+    let folder = checkout_folder(project_data, home, main_path, branch, req.folder.as_deref())?;
     if std::fs::symlink_metadata(&folder).is_ok() {
         return Err("That folder already exists.".into());
     }
@@ -299,7 +329,7 @@ fn add_in_home(project_data: &Path, project: &Path, req: AddRequest, fetch: bool
         git(project_data, project, &["fetch".into()]).map_err(|_| "Could not fetch before creating the worktree.".to_string())?;
     }
     // Made empty first, so the jail can be handed it; Git fills an empty folder.
-    std::fs::create_dir_all(&folder).map_err(|e| format!("Could not create the worktree folder: {e}"))?;
+    reserve_folder(&folder)?;
     let made = folder.clone();
     let undo = |error: String| { let _ = std::fs::remove_dir(&made); error };
     let folder_arg = arg(&folder);
@@ -536,16 +566,20 @@ mod tests {
             git_writing(data, &root, Some(path), &["worktree".into(), "add".into(), "-b".into(), branch.into(), arg(path)]).unwrap();
         }
         fs::write(old.join("local"), "untouched").unwrap();
-        let projects = [json!({"path": root}), json!({"path": other, "hostId":"local"}), json!({"path":temp.path().join("missing")})];
-        assert!(managed::inventory(data, &[json!({"path":root, "hostId":"remote"})]).unwrap().is_empty());
-        let rows = managed::inventory(data, &projects).unwrap();
+        let store = crate::storage::Store::new(data.join("saved-chats-v1"));
+        store.save_session_snapshot(&json!({"workspaces":[{"path":root,"hostId":"remote"}]})).unwrap();
+        assert!(managed::inventory(data, &store).unwrap().is_empty());
+        store.change_project(arg(&root), Some("Repo".into()), "add").unwrap();
+        assert_eq!(managed::inventory(data, &store).unwrap().len(), 2, "catalog project absent from layout");
+        store.save_settings(&json!({"worktrees":{"environments":[{"project":other},{"project":temp.path().join("missing")}]}})).unwrap();
+        let rows = managed::inventory(data, &store).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| !row.managed));
         assert!(managed::list(data).unwrap().is_empty());
 
         let new = add(data, &root, AddRequest { branch:"feat/new".into(), new_branch:true, base:None, folder:None }).unwrap();
         assert!(same_path(Path::new(&new.path), &temp.path().join(".deck/worktrees/repo/feat-new")));
-        let rows = managed::inventory(data, &projects).unwrap();
+        let rows = managed::inventory(data, &store).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows.iter().filter(|row| row.managed).count(), 1);
         managed::cleanup(data, 1, Path::new(&new.path), |_| false);
@@ -554,13 +588,27 @@ mod tests {
     }
 
     #[test]
+    fn only_one_checkout_can_reserve_a_shared_destination() {
+        let home = Temp::new();
+        let dest = home.path().join("repo").join("topic");
+        reserve_folder(&dest).unwrap();
+        assert!(reserve_folder(&dest).is_err());
+        assert!(dest.is_dir());
+    }
+
+    #[test]
     fn host_expands_tilde_and_preserves_explicit_paths() {
         let home = Temp::new();
         let root = home.path().join("repo");
-        let folder = |value| checkout_folder(Some(home.path()), &root, "feat/topic", value).unwrap();
+        let folder = |value| checkout_folder(home.path(), Some(home.path()), &root, "feat/topic", value).unwrap();
+        assert!(checkout_folder(home.path(), Some(home.path()), &root, "feature", Some("relative/path")).is_err());
         assert_eq!(folder(None), home.path().join(".deck/worktrees/repo/feat-topic"));
         assert_eq!(folder(Some("~/.deck/worktrees/repo/feat-topic")), folder(None));
         assert_eq!(folder(Some("~/custom/folder")), home.path().join("custom/folder"));
+        assert_eq!(folder(root.to_str()), root);
+        let store = crate::storage::Store::new(home.path().join("saved-chats-v1"));
+        store.save_settings(&serde_json::json!({"worktrees":{"root":"~/custom"}})).unwrap();
+        assert_eq!(folder(None), home.path().join("custom/repo/feat-topic"));
         assert_eq!(folder(root.to_str()), root);
     }
 

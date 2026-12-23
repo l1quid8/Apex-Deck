@@ -71,9 +71,9 @@ pub struct Summary {
     pub managed: bool,
 }
 
-pub fn inventory(data: &Path, workspaces: &[serde_json::Value]) -> Result<Vec<Summary>, String> {
+pub fn inventory(data: &Path, store: &crate::storage::Store) -> Result<Vec<Summary>, String> {
     use std::collections::{BTreeMap, BTreeSet};
-    let mut projects = BTreeSet::new();
+    let mut projects: BTreeSet<_> = store.worktree_projects()?.into_iter().collect();
     let mut rows = BTreeMap::new();
     for item in list(data)? {
         projects.insert(item.project.clone());
@@ -87,11 +87,9 @@ pub fn inventory(data: &Path, workspaces: &[serde_json::Value]) -> Result<Vec<Su
             },
         );
     }
-    for workspace in workspaces {
-        if workspace["hostId"].as_str().is_some_and(|id| id != "local") {
-            continue;
-        }
-        if let Some(path) = workspace["path"].as_str().filter(|s| !s.is_empty()) {
+    let settings = store.settings()?.unwrap_or_default();
+    for env in settings["worktrees"]["environments"].as_array().into_iter().flatten() {
+        if let Some(path) = env["project"].as_str().map(str::trim).filter(|s| Path::new(s).is_absolute()) {
             projects.insert(PathBuf::from(path));
         }
     }

@@ -99,6 +99,13 @@ impl Store {
     pub(crate) fn projects_on_record(&self) -> Result<Vec<ProjectEntry>, String> {
         Ok(self.lifecycle()?.projects.into_values().collect())
     }
+    /// Use the same local catalog as the sidebar without persisting a migration on refresh.
+    pub(crate) fn worktree_projects(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        let _guard = self.writes.lock().unwrap();
+        let state = self.seeded_lifecycle(&self.chat_list()?)?;
+        Ok(state.projects.into_values().filter(|p| !p.removed && !p.path.is_empty())
+            .map(|p| std::path::PathBuf::from(p.path)).collect())
+    }
     pub fn project_list(&self) -> Result<Vec<ProjectEntry>, String> {
         self.project_list_with_rooms(&self.chat_list()?)
     }
