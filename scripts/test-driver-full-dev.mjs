@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import test from 'node:test'
-import { affected, createTrioSupervisor, findDeveloperIDIdentity, reloader } from './driver-full-dev.mjs'
+import { affected, componentArgs, createTrioSupervisor, findDeveloperIDIdentity, reloader } from './driver-full-dev.mjs'
 
 test('affected routes Swift, Helper, and Rust changes accurately', () => {
   assert.equal(affected('apex-driver/Sources/ApexDriverApp/FullDevRuntime.swift'), 'island')
@@ -150,5 +150,65 @@ test('createTrioSupervisor serializes shutdown with no duplicate termination sig
   assert.deepEqual(spawned.island.signals, ['SIGTERM'])
   assert.deepEqual(spawned.host.signals, ['SIGTERM'])
   assert.deepEqual(spawned.helper.signals, ['SIGTERM'])
+  assert.equal(supervisor.active, null)
+})
+
+test('componentArgs launches Island in background mode', () => {
+  assert.deepEqual(componentArgs('island'), ['--background'])
+  assert.deepEqual(componentArgs('host'), [])
+  assert.deepEqual(componentArgs('helper'), [])
+})
+
+test('createTrioSupervisor fails closed if host or helper exits during startup', async () => {
+  const logs = []
+  const terminated = []
+  const supervisor = createTrioSupervisor({
+    spawnComponent: name => {
+      const pid = name === 'helper' ? 301 : 302
+      const child = mockChild(pid)
+      if (name === 'host') {
+        child.exitCode = 1
+      }
+      return child
+    },
+    waitForSpawn: async () => {},
+    terminate: async (child, label) => {
+      terminated.push(label)
+      child.kill('SIGTERM')
+    },
+    log: msg => logs.push(msg),
+  })
+
+  await assert.rejects(() => supervisor.launch(() => true, 'testrev'), /Host exited immediately/)
+  assert.ok(!logs.some(line => line.includes('Idle launch ready')), 'must never report ready after exit')
+  assert.deepEqual(terminated, ['Host', 'Helper'])
+  assert.equal(supervisor.active, null)
+})
+
+test('createTrioSupervisor retires entire trio when helper exits unexpectedly after launch', async () => {
+  const spawned = {}
+  const terminated = []
+  const logs = []
+  const supervisor = createTrioSupervisor({
+    spawnComponent: name => {
+      const pid = name === 'helper' ? 401 : name === 'host' ? 402 : 403
+      spawned[name] = mockChild(pid)
+      return spawned[name]
+    },
+    waitForSpawn: async () => {},
+    terminate: async (child, label) => {
+      terminated.push(label)
+      child.kill('SIGTERM')
+    },
+    log: msg => logs.push(msg),
+  })
+
+  await supervisor.launch(() => true, 'testrev')
+  assert.ok(logs.some(line => line.includes('Idle launch ready')))
+
+  spawned.helper.exitCode = 1
+  spawned.helper.emit('exit', 1, null)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(terminated, ['Island', 'Host', 'Helper'])
   assert.equal(supervisor.active, null)
 })

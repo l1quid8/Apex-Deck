@@ -18,7 +18,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import {
-  watch, mkdirSync, mkdtempSync, copyFileSync, writeFileSync, rmSync, existsSync, chmodSync,
+  watch, mkdirSync, mkdtempSync, copyFileSync, writeFileSync, rmSync, existsSync, chmodSync, lstatSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -379,10 +379,53 @@ async function terminateProcess(child, label) {
   }
 }
 
+export function componentArgs(name) {
+  return name === 'island' ? ['--background'] : []
+}
+
+function isSocketFile(path) {
+  try {
+    return lstatSync(path).isSocket()
+  } catch {
+    return false
+  }
+}
+
+async function waitForSocketReady(label, child, socketPath, isCurrent, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!isCurrent()) return false
+    if (child.exitCode !== null || child.signalCode) {
+      throw new Error(`${label} exited before becoming ready (code=${child.exitCode}, signal=${child.signalCode}).`)
+    }
+    if (isSocketFile(socketPath)) return true
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  throw new Error(`Timed out waiting for ${label} socket at ${socketPath}.`)
+}
+
+async function waitForStableChild(label, child, isCurrent, stableMs = 500) {
+  const deadline = Date.now() + stableMs
+  while (Date.now() < deadline) {
+    if (!isCurrent()) return false
+    if (child.exitCode !== null || child.signalCode) {
+      throw new Error(`${label} exited during startup (code=${child.exitCode}, signal=${child.signalCode}).`)
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  return true
+}
+
 export function createTrioSupervisor({
   spawnComponent,
   terminate = terminateProcess,
   waitForSpawn = child => once(child, 'spawn'),
+  waitForReady = async (_name, child) => {
+    if (child.exitCode !== null || child.signalCode) {
+      throw new Error(`Component exited before ready (code=${child.exitCode}, signal=${child.signalCode}).`)
+    }
+    return true
+  },
   log = msg => console.log(msg),
 }) {
   let active = null
@@ -415,43 +458,64 @@ export function createTrioSupervisor({
     return retiring
   }
 
+  function watchExit(group, name, label, child) {
+    child.on('exit', (code, signal) => {
+      if (!retiring && active === group && group[name] === child) {
+        log(`[Full Dev] ${label} exited (code=${code}, signal=${signal}). Stopping trio; save to relaunch.`)
+        void retire()
+      }
+    })
+  }
+
+  async function startOne(group, name, label, isCurrent) {
+    const child = spawnComponent(name)
+    group[name] = child
+    watchExit(group, name, label, child)
+    await waitForSpawn(child)
+    if (child.exitCode !== null || child.signalCode) {
+      throw new Error(`${label} exited immediately (code=${child.exitCode}, signal=${child.signalCode}).`)
+    }
+    if (!isCurrent()) return null
+    const ready = await waitForReady(name, child, isCurrent)
+    if (!ready || !isCurrent()) return null
+    if (child.exitCode !== null || child.signalCode) {
+      throw new Error(`${label} exited before trio was ready (code=${child.exitCode}, signal=${child.signalCode}).`)
+    }
+    return child
+  }
+
   async function launch(isCurrent, revision) {
     if (!isCurrent()) return null
     if (active) throw new Error('Refusing launch while previous trio is still active.')
     const group = { helper: undefined, host: undefined, island: undefined }
     active = group
     try {
-      const helper = spawnComponent('helper')
-      group.helper = helper
-      await waitForSpawn(helper)
-      if (!isCurrent()) {
+      const helper = await startOne(group, 'helper', 'Helper', isCurrent)
+      if (!helper) {
         await retire()
         return null
       }
 
-      const host = spawnComponent('host')
-      group.host = host
-      await waitForSpawn(host)
-      if (!isCurrent()) {
+      const host = await startOne(group, 'host', 'Host', isCurrent)
+      if (!host) {
         await retire()
         return null
       }
 
-      const island = spawnComponent('island')
-      group.island = island
-      await waitForSpawn(island)
-      if (!isCurrent()) {
+      const island = await startOne(group, 'island', 'Island', isCurrent)
+      if (!island) {
         await retire()
         return null
+      }
+
+      for (const [name, label] of [['helper', 'Helper'], ['host', 'Host'], ['island', 'Island']]) {
+        const proc = group[name]
+        if (!proc || proc.exitCode !== null || proc.signalCode) {
+          throw new Error(`${label} exited before trio was ready.`)
+        }
       }
 
       log(`[Full Dev] Idle launch ready (rev ${revision}) — helper=${helper.pid} host=${host.pid} island=${island.pid}`)
-      island.on('exit', code => {
-        if (!retiring && active === group && group.island === island) {
-          log(`[Full Dev] Island exited (${code}). Stopping trio; save to relaunch.`)
-          void retire()
-        }
-      })
       return group
     } catch (error) {
       await retire().catch(() => {})
@@ -474,6 +538,8 @@ export function startFullDev() {
   chmodSync(FULL_DEV_DATA_DIR, 0o700)
 
   let lastRevision = revisionLabel()
+  const helperSocket = join(HELPER_INSTALL_DIR, 'control.sock')
+  const driverSocket = join(FULL_DEV_DATA_DIR, 'driver.sock')
   const supervisor = createTrioSupervisor({
     spawnComponent: name => {
       const env = environment()
@@ -482,7 +548,12 @@ export function startFullDev() {
         : name === 'host'
           ? HOST_BIN_PATH
           : join(scratch, 'ApexDriver Full Dev.app/Contents/MacOS/ApexDriverApp')
-      return spawn(bin, [], { cwd: root, stdio: 'inherit', env })
+      return spawn(bin, componentArgs(name), { cwd: root, stdio: 'inherit', env })
+    },
+    waitForReady: (name, child, isCurrent) => {
+      if (name === 'helper') return waitForSocketReady('Helper', child, helperSocket, isCurrent)
+      if (name === 'host') return waitForSocketReady('Host', child, driverSocket, isCurrent)
+      return waitForStableChild('Island', child, isCurrent)
     },
   })
 
