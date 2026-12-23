@@ -1,5 +1,10 @@
 package dev.apexdeck.phone;
 
+import android.content.SharedPreferences;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+
+import androidx.fragment.app.FragmentActivity;
+
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -24,15 +29,24 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.util.Base64;
-import java.util.HashMap;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import javax.crypto.Cipher;
+
 /**
- * SSH sessions and saved sign-ins.
+ * SSH sessions and device-lock-protected saved sign-ins.
  *
  * Mirrors iphone/ApexRemote/Sources/ApexRemote/ApexSshPlugin.swift: the same
  * call names, the same failure stages ("reach", "signin", "key"), and the
@@ -44,19 +58,36 @@ public class ApexSshPlugin extends Plugin {
 
     private static final String PREFS = "dev.apexdeck.ssh";
     private static final int CONNECT_TIMEOUT_MS = 20_000;
+    private static final int SOCKET_TIMEOUT_MS = 30_000;
+    private static final long READER_JOIN_TIMEOUT_MS = 2_000L;
 
     private final ExecutorService work = Executors.newCachedThreadPool();
+    private final ScheduledExecutorService timers = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "apex-ssh-timer");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final DeviceAuthHelper auth = new DeviceAuthHelper();
     private final Map<Integer, SSHClient> clients = new ConcurrentHashMap<>();
+    private final Set<SSHClient> connecting = ConcurrentHashMap.newKeySet();
     private final Map<Integer, Session> sessions = new ConcurrentHashMap<>();
     private final Map<Integer, OutputStream> inputs = new ConcurrentHashMap<>();
+    private final Set<Integer> closedStreams = ConcurrentHashMap.newKeySet();
     private final AtomicInteger next = new AtomicInteger(1);
+    private volatile boolean destroyed;
 
     @Override
     protected void handleOnDestroy() {
-        for (SSHClient client : clients.values()) closeQuietly(client);
-        clients.clear();
+        destroyed = true;
+        auth.destroy();
+        for (SSHClient client : connecting) closeQuietly(client);
+        connecting.clear();
+        for (Session session : sessions.values()) closeQuietly(session);
         sessions.clear();
         inputs.clear();
+        for (SSHClient client : clients.values()) closeQuietly(client);
+        clients.clear();
+        timers.shutdownNow();
         work.shutdownNow();
         super.handleOnDestroy();
     }
@@ -72,16 +103,39 @@ public class ApexSshPlugin extends Plugin {
             return;
         }
         Integer port = call.getInt("port", 22);
+        if (!SshExecSupport.isValidPort(port)) {
+            call.reject("Port must be between 1 and 65535.", "reach");
+            return;
+        }
         String known = call.getString("known");
         String password = call.getString("password");
         String key = call.getString("key");
         String passphrase = call.getString("passphrase");
+
         work.execute(() -> {
+            if (destroyed) {
+                call.reject("SSH was cancelled.");
+                return;
+            }
+            // Validate/parse the private key BEFORE connecting so bad keys or
+            // wrong passphrases fail locally and nothing is sent to the server.
+            KeyProvider provider = null;
+            if (key != null && !key.isEmpty()) {
+                try {
+                    provider = keyProvider(key, passphrase);
+                } catch (Exception e) {
+                    reject(call, e);
+                    return;
+                }
+            }
+
             Seen check = new Seen(known);
             SSHClient client = new SSHClient();
+            connecting.add(client);
             try {
                 client.addHostKeyVerifier(check);
                 client.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                client.setTimeout(SOCKET_TIMEOUT_MS);
                 try {
                     client.connect(host, port);
                 } catch (Exception e) {
@@ -90,22 +144,35 @@ public class ApexSshPlugin extends Plugin {
                     if (check.seen.isEmpty()) throw new SshError("reach", "No answer on port " + port + ".");
                     throw new SshError("signin", "The server didn't accept this sign-in.", check.seen);
                 }
+                if (destroyed) {
+                    throw new SshError("reach", "SSH was cancelled.");
+                }
                 try {
-                    if (key == null || key.isEmpty()) {
+                    if (provider == null) {
                         client.authPassword(user, password == null ? "" : password);
                     } else {
-                        client.authPublickey(user, keyProvider(key, passphrase));
+                        client.authPublickey(user, provider);
                     }
                 } catch (Exception e) {
                     throw new SshError("signin", "The server didn't accept this sign-in.", check.seen);
                 }
+                if (destroyed) {
+                    throw new SshError("reach", "SSH was cancelled.");
+                }
                 int handle = next.getAndIncrement();
                 clients.put(handle, client);
+                connecting.remove(client);
+                if (destroyed) {
+                    clients.remove(handle);
+                    closeQuietly(client);
+                    throw new SshError("reach", "SSH was cancelled.");
+                }
                 JSObject out = new JSObject();
                 out.put("handle", handle);
                 out.put("fingerprint", check.seen);
                 call.resolve(out);
             } catch (Exception e) {
+                connecting.remove(client);
                 closeQuietly(client);
                 reject(call, e);
             }
@@ -127,8 +194,14 @@ public class ApexSshPlugin extends Plugin {
                 return false;
             }
         };
-        // No separate public-key text: the private key file carries it.
-        provider.init(new StringReader(text), null, finder);
+        try {
+            // No separate public-key text: the private key file carries it.
+            provider.init(new StringReader(text), null, finder);
+        } catch (Exception e) {
+            throw new SshError("signin", pass == null
+                    ? "This key couldn't be read."
+                    : "The key didn't unlock. Check the passphrase. Nothing was sent.");
+        }
         KeyType type = provider.getType();
         if (type != KeyType.ED25519 && type != KeyType.RSA) {
             throw new SshError("signin", "This key type won't work here. Use an ed25519 or RSA key.");
@@ -148,7 +221,7 @@ public class ApexSshPlugin extends Plugin {
             return;
         }
         String stdin = call.getString("stdin");
-        Integer timeout = call.getInt("timeoutS", 60);
+        int timeoutS = SshExecSupport.clampTimeoutSeconds(call.getInt("timeoutS", SshExecSupport.DEFAULT_TIMEOUT_S));
         work.execute(() -> {
             SSHClient client = clients.get(handle);
             if (client == null) {
@@ -157,29 +230,56 @@ public class ApexSshPlugin extends Plugin {
             }
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             ByteArrayOutputStream err = new ByteArrayOutputStream();
-            int code = 0;
-            try (Session session = client.startSession()) {
-                Session.Command run = session.exec(command);
+            AtomicBoolean timedOut = new AtomicBoolean(false);
+            boolean failed = false;
+            Integer exitStatus = null;
+            Session session = null;
+            Session.Command run = null;
+            ScheduledFuture<?> timer = null;
+            Future<?> outTask = null;
+            Future<?> errTask = null;
+            try {
+                session = client.startSession();
+                run = session.exec(command);
+                Session.Command activeRun = run;
+                Session activeSession = session;
+                timer = timers.schedule(() -> {
+                    timedOut.set(true);
+                    closeQuietly(activeRun);
+                    closeQuietly(activeSession);
+                }, timeoutS, TimeUnit.SECONDS);
+
                 if (stdin != null) {
                     try (OutputStream in = run.getOutputStream()) {
                         in.write(stdin.getBytes(StandardCharsets.UTF_8));
                         in.flush();
                     }
                 }
-                Thread clock = timeoutOut(run, timeout);
-                copy(run.getInputStream(), out);
-                copy(run.getErrorStream(), err);
-                run.join();
-                clock.interrupt();
-                Integer status = run.getExitStatus();
-                if (status != null) code = status;
+
+                InputStream stdoutStream = run.getInputStream();
+                InputStream stderrStream = run.getErrorStream();
+                outTask = work.submit(() -> SshExecSupport.drainBounded(stdoutStream, out, SshExecSupport.MAX_EXEC_OUTPUT_BYTES));
+                errTask = work.submit(() -> SshExecSupport.drainBounded(stderrStream, err, SshExecSupport.MAX_EXEC_OUTPUT_BYTES));
+
+                awaitQuietly(outTask, timeoutS * 1000L + READER_JOIN_TIMEOUT_MS);
+                awaitQuietly(errTask, READER_JOIN_TIMEOUT_MS);
+                run.join(READER_JOIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                exitStatus = run.getExitStatus();
             } catch (Exception e) {
-                code = -1;
+                failed = true;
+            } finally {
+                if (timer != null) timer.cancel(false);
+                if (run != null) closeQuietly(run);
+                if (session != null) closeQuietly(session);
+                if (outTask != null) awaitQuietly(outTask, READER_JOIN_TIMEOUT_MS);
+                if (errTask != null) awaitQuietly(errTask, READER_JOIN_TIMEOUT_MS);
             }
+
+            int code = SshExecSupport.resolveExitCode(timedOut.get(), failed, exitStatus);
             JSObject result = new JSObject();
             result.put("code", code);
-            result.put("stdout", out.toString(StandardCharsets.UTF_8));
-            result.put("stderr", err.toString(StandardCharsets.UTF_8));
+            result.put("stdout", SshExecSupport.toUtf8(out));
+            result.put("stderr", SshExecSupport.toUtf8(err));
             call.resolve(result);
         });
     }
@@ -200,30 +300,72 @@ public class ApexSshPlugin extends Plugin {
         }
         int stream = next.getAndIncrement();
         work.execute(() -> {
-            int code = 0;
+            AtomicBoolean resolved = new AtomicBoolean(false);
+            AtomicBoolean ended = new AtomicBoolean(false);
+            boolean failed = false;
+            Integer exitStatus = null;
+            Session session = null;
+            Session.Command run = null;
+            Future<?> errTask = null;
             try {
-                Session session = client.startSession();
-                Session.Command run = session.exec(command);
+                if (destroyed || closedStreams.contains(stream)) {
+                    throw new IllegalStateException("That command was stopped.");
+                }
+                session = client.startSession();
+                run = session.exec(command);
+                if (destroyed || closedStreams.contains(stream)) {
+                    throw new IllegalStateException("That command was stopped.");
+                }
                 sessions.put(stream, session);
                 inputs.put(stream, run.getOutputStream());
+                if (destroyed || closedStreams.contains(stream)) {
+                    sessions.remove(stream);
+                    inputs.remove(stream);
+                    throw new IllegalStateException("That command was stopped.");
+                }
                 // Resolve before any output: the app subscribes to the stream first.
                 JSObject out = new JSObject();
                 out.put("stream", stream);
+                resolved.set(true);
                 call.resolve(out);
-                readLines(run.getInputStream(), stream);
-                run.join();
-                Integer status = run.getExitStatus();
-                if (status != null) code = status;
-                session.close();
+
+                InputStream stderrStream = run.getErrorStream();
+                errTask = work.submit(() -> SshExecSupport.drainDiscard(stderrStream));
+                SshExecSupport.readLinesUtf8(run.getInputStream(), SshExecSupport.MAX_STREAM_LINE_BYTES, line -> {
+                    JSObject note = new JSObject();
+                    note.put("stream", stream);
+                    note.put("line", line);
+                    notify("ssh", note);
+                });
+                run.join(READER_JOIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                exitStatus = run.getExitStatus();
             } catch (Exception e) {
-                code = -1;
+                failed = true;
+                if (!resolved.get()) {
+                    sessions.remove(stream);
+                    inputs.remove(stream);
+                    closedStreams.remove(stream);
+                    if (run != null) closeQuietly(run);
+                    if (session != null) closeQuietly(session);
+                    reject(call, e);
+                    return;
+                }
+            } finally {
+                sessions.remove(stream);
+                inputs.remove(stream);
+                closedStreams.remove(stream);
+                if (run != null) closeQuietly(run);
+                if (session != null) closeQuietly(session);
+                if (errTask != null) awaitQuietly(errTask, READER_JOIN_TIMEOUT_MS);
             }
-            sessions.remove(stream);
-            inputs.remove(stream);
-            JSObject end = new JSObject();
-            end.put("stream", stream);
-            end.put("end", code);
-            notify("ssh", end);
+
+            if (resolved.get() && ended.compareAndSet(false, true)) {
+                int code = SshExecSupport.resolveExitCode(false, failed, exitStatus);
+                JSObject end = new JSObject();
+                end.put("stream", stream);
+                end.put("end", code);
+                notify("ssh", end);
+            }
         });
     }
 
@@ -257,6 +399,7 @@ public class ApexSshPlugin extends Plugin {
     public void closeStream(PluginCall call) {
         Integer stream = call.getInt("stream");
         if (stream != null) {
+            closedStreams.add(stream);
             Session session = sessions.remove(stream);
             inputs.remove(stream);
             if (session != null) closeQuietly(session);
@@ -284,15 +427,48 @@ public class ApexSshPlugin extends Plugin {
             call.reject("Missing sign-in.");
             return;
         }
-        String sealed;
-        try {
-            sealed = Sealed.seal(text);
-        } catch (Exception e) {
-            call.reject("This phone's Keystore wouldn't seal the sign-in.");
+        FragmentActivity activity = getActivity();
+        String unavailable = DeviceAuthHelper.availabilityError(activity);
+        if (unavailable != null) {
+            call.reject(unavailable, "signin");
             return;
         }
-        prefs().edit().putString(id, sealed).apply();
-        call.resolve();
+        Cipher cipher;
+        try {
+            cipher = Sealed.prepareEncryptCipher();
+        } catch (Exception e) {
+            call.reject("This phone's Keystore couldn't protect the sign-in. Enter it manually instead.", "signin");
+            return;
+        }
+        auth.authenticateCrypto(
+                activity,
+                "Save SSH sign-in",
+                "Confirm your identity to protect this sign-in on this phone",
+                cipher,
+                new DeviceAuthHelper.CryptoCallback() {
+                    @Override
+                    public void onSucceeded(Cipher authenticatedCipher) {
+                        work.execute(() -> {
+                            try {
+                                String sealed = Sealed.finishEncrypt(authenticatedCipher, text);
+                                boolean saved = prefs().edit().putString(id, sealed).commit();
+                                if (!saved) {
+                                    call.reject("The sign-in couldn't be saved to this phone.", "signin");
+                                    return;
+                                }
+                                call.resolve();
+                            } catch (Exception e) {
+                                call.reject("This phone's Keystore wouldn't seal the sign-in.", "signin");
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onError(String message, boolean cancelled) {
+                        call.reject(message, "signin");
+                    }
+                }
+        );
     }
 
     /** {id} -> {text} */
@@ -305,19 +481,56 @@ public class ApexSshPlugin extends Plugin {
         }
         String sealed = prefs().getString(id, null);
         if (sealed == null) {
-            call.reject("Nothing saved for this machine.");
+            call.reject("Nothing saved for this machine.", "signin");
             return;
         }
-        String text;
+        // Reject legacy unprotected blobs immediately without showing a prompt.
+        if (!Sealed.isProtectedBlob(sealed)) {
+            call.reject("This saved sign-in predates device-lock protection. Forget it and save it again, or enter it manually.", "signin");
+            return;
+        }
+        FragmentActivity activity = getActivity();
+        String unavailable = DeviceAuthHelper.availabilityError(activity);
+        if (unavailable != null) {
+            call.reject(unavailable, "signin");
+            return;
+        }
+        Cipher cipher;
         try {
-            text = Sealed.open(sealed);
+            cipher = Sealed.prepareDecryptCipher(sealed);
+        } catch (KeyPermanentlyInvalidatedException e) {
+            call.reject("Your device lock or biometrics changed, so this saved sign-in can't be opened. Forget it and save it again, or enter it manually.", "signin");
+            return;
         } catch (Exception e) {
-            call.reject("This sign-in can't be read on this phone. Save it again.");
+            call.reject("This sign-in can't be read on this phone. Forget it and save it again.", "signin");
             return;
         }
-        JSObject out = new JSObject();
-        out.put("text", text);
-        call.resolve(out);
+        auth.authenticateCrypto(
+                activity,
+                "Use saved SSH sign-in",
+                "Confirm your identity to unlock the saved sign-in",
+                cipher,
+                new DeviceAuthHelper.CryptoCallback() {
+                    @Override
+                    public void onSucceeded(Cipher authenticatedCipher) {
+                        work.execute(() -> {
+                            try {
+                                String text = Sealed.finishDecrypt(authenticatedCipher, sealed);
+                                JSObject out = new JSObject();
+                                out.put("text", text);
+                                call.resolve(out);
+                            } catch (Exception e) {
+                                call.reject("This sign-in can't be read on this phone. Forget it and save it again.", "signin");
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onError(String message, boolean cancelled) {
+                        call.reject(message, "signin");
+                    }
+                }
+        );
     }
 
     /** {id} -> {} */
@@ -330,61 +543,21 @@ public class ApexSshPlugin extends Plugin {
 
     // ---- Helpers -----------------------------------------------------------
 
-    private android.content.SharedPreferences prefs() {
+    private SharedPreferences prefs() {
         return getContext().getSharedPreferences(PREFS, 0);
     }
 
     private void notify(String name, JSObject data) {
+        if (destroyed || getBridge() == null) return;
         getBridge().executeOnMainThread(() -> notifyListeners(name, data));
     }
 
-    private static void copy(InputStream from, ByteArrayOutputStream to) {
-        byte[] buffer = new byte[8192];
+    private static void awaitQuietly(Future<?> future, long timeoutMs) {
         try {
-            int read;
-            while ((read = from.read(buffer)) > 0) to.write(buffer, 0, read);
+            future.get(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (Exception ignored) {
-            // The channel closed; whatever arrived is the output.
+            future.cancel(true);
         }
-    }
-
-    /** Splits the output on newlines and reports each line as an event. */
-    private void readLines(InputStream from, int stream) {
-        StringBuilder held = new StringBuilder();
-        byte[] buffer = new byte[8192];
-        try {
-            int read;
-            while ((read = from.read(buffer)) > 0) {
-                held.append(new String(buffer, 0, read, StandardCharsets.UTF_8));
-                int end;
-                while ((end = held.indexOf("\n")) >= 0) {
-                    JSObject note = new JSObject();
-                    note.put("stream", stream);
-                    note.put("line", held.substring(0, end));
-                    notify("ssh", note);
-                    held.delete(0, end + 1);
-                }
-            }
-        } catch (Exception ignored) {
-            // Ended or cancelled; the "end" event follows.
-        }
-    }
-
-    private static Thread timeoutOut(Session.Command run, int seconds) {
-        Thread clock = new Thread(() -> {
-            try {
-                Thread.sleep(seconds * 1000L);
-                // Closing the channel ends a command that ran too long.
-                run.close();
-            } catch (InterruptedException ignored) {
-                // Finished in time.
-            } catch (Exception ignored) {
-                // The channel was already gone.
-            }
-        }, "apex-ssh-timeout");
-        clock.setDaemon(true);
-        clock.start();
-        return clock;
     }
 
     private static void closeQuietly(AutoCloseable closeable) {
@@ -448,8 +621,8 @@ public class ApexSshPlugin extends Plugin {
         }
 
         @Override
-        public java.util.List<String> findExistingAlgorithms(String hostname, int port) {
-            return java.util.Collections.emptyList();
+        public List<String> findExistingAlgorithms(String hostname, int port) {
+            return Collections.emptyList();
         }
 
         /**

@@ -2,10 +2,7 @@
   "ApexRemote": { "ios": "ApexRemotePlugin.swift", "methods": ["identity", "setMode", "connect", "send", "close", "pair", "pairCancel", "shutdown"] },
   "ApexScanner": { "ios": "ApexScannerPlugin.swift", "methods": ["scan"] },
   "ApexSsh": { "ios": "ApexSshPlugin.swift", "methods": ["connect", "exec", "open", "write", "closeStream", "disconnect", "saveSignIn", "readSignIn", "forgetSignIn"] },
-  "ApexAppInfo": {
-    "ios": "SceneDelegate.swift", "methods": ["getInfo"],
-    "exception": { "owner": "Identity and SSH", "target": "07", "reason": "No native package identity bridge", "fallback": "Refuse unverified SSH bootstrap" }
-  },
+  "ApexAppInfo": { "ios": "SceneDelegate.swift", "methods": ["getInfo"] },
   "ApexLock": {
     "ios": "AppLock.swift", "methods": ["status", "setEnabled", "unlock"],
     "exception": { "owner": "Identity and SSH", "target": "09", "reason": "No native privacy cover", "fallback": "Hide the lock switch" }

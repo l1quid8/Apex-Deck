@@ -495,7 +495,10 @@ export function runSetup(request: SshRequest, deps: SetupDeps, emit: (event: Set
     const kept = request.keep;
     wipe();
     if (completed && !cancelled) {
-      emit({ kind: "step", id: "signout", text: kept ? "Signed out; sign-in kept with Face ID" : "Signed out and sign-in wiped" });
+      const keptLabel = (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor?.getPlatform?.() === "android"
+        ? "Signed out; sign-in kept with device lock"
+        : "Signed out; sign-in kept with Face ID";
+      emit({ kind: "step", id: "signout", text: kept ? keptLabel : "Signed out and sign-in wiped" });
       emit(completed);
       return;
     }

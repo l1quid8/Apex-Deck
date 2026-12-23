@@ -11,6 +11,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ApexRemotePlugin.class);
         registerPlugin(ApexScannerPlugin.class);
         registerPlugin(ApexSshPlugin.class);
+        registerPlugin(ApexAppInfoPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }
