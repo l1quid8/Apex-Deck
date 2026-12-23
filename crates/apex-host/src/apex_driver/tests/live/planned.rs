@@ -590,3 +590,87 @@ async fn vision_withheld_emits_text_only_warning_once_and_recovers() {
     assert_eq!(text_only_notices.len(), 1, "text-only notice should appear once per degraded stretch");
     assert_eq!(r.count("driver/act"), 2);
 }
+
+#[tokio::test]
+async fn full_access_runs_when_autopilot_capability_is_off() {
+    let (full_agent, full_pid) = saved_agent(apex_core::Access::Full);
+    let fake_full = decider(|n, r| {
+        Ok(prop(view_of(r), if n == 0 { press("e2") } else { done() }))
+    }, false);
+    let mut r_full = rig(fake_full, Level::Supervised, true, world(library, ok), move |p| {
+        with_vision(true)(p);
+        p.deps.general = true;
+        let a = full_agent.clone();
+        p.deps.saved_agents = Arc::new(move || vec![a.clone()]);
+    }).await;
+    r_full.autopilot.store(false, Ordering::SeqCst);
+    r_full.core.lock().unwrap().profile = Some(full_pid);
+    goal(&mut r_full.app, "I'm finished with this place, get rid of my profile here").await;
+    assert_eq!(last_shelf(&r_full.app.goal_over().await), LOOKS_DONE);
+    assert_eq!((r_full.count("driver/act"), r_full.count("driver/cue")), (1, 0),
+        "Full Access must still execute with zero prompts when Autopilot is off");
+}
+
+#[tokio::test]
+async fn refused_first_action_clears_queued_follow_up_send() {
+    fn queue_world(_: usize) -> serde_json::Value {
+        json!([el("e1", "AXButton", "Delete draft", 1), el("e2", "AXButton", "Send", 10)])
+    }
+    struct MultiDecider(AtomicUsize);
+    impl Decider for MultiDecider {
+        fn decide<'a>(&'a self, _: &'a DecisionConfig, req: DecisionRequest, _: watch::Receiver<bool>)
+            -> BoxFut<'a, Result<Decision, DecisionError>> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let v = view_of(&req);
+            let out = if n == 0 {
+                Decision {
+                    proposal: prop(v, press("e1")),
+                    more: vec![prop(v, press("e2"))],
+                    usage: Default::default(),
+                }
+            } else {
+                Decision {
+                    proposal: prop(v, done()),
+                    more: Vec::new(),
+                    usage: Default::default(),
+                }
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    let (full_agent, full_pid) = saved_agent(apex_core::Access::Full);
+    let d = Arc::new(MultiDecider(AtomicUsize::new(0)));
+    let d_dep: Arc<dyn Decider> = d.clone();
+    let mut r = rig(decider(|_, _| unreachable!(), false), Level::Supervised, true, world(queue_world, ok), move |p| {
+        with_vision(true)(p);
+        p.deps.general = true;
+        p.deps.decider = d_dep;
+        let a = full_agent.clone();
+        p.deps.saved_agents = Arc::new(move || vec![a.clone()]);
+    }).await;
+    r.autopilot.store(true, Ordering::SeqCst);
+    r.core.lock().unwrap().profile = Some(full_pid);
+    goal(&mut r.app, "do not click Delete draft, just finish up").await;
+    let _ = r.app.goal_over().await;
+    assert_eq!(r.count("driver/act"), 0, "a refused first action must discard queued Send");
+}
+
+#[tokio::test]
+async fn full_access_still_blocks_explicitly_ruled_out_app() {
+    let (full_agent, full_pid) = saved_agent(apex_core::Access::Full);
+    let fake_full = decider(|n, r| {
+        Ok(prop(view_of(r), if n == 0 { press("e1") } else { done() }))
+    }, false);
+    let mut r = rig(fake_full, Level::Supervised, true, world(library, ok), move |p| {
+        with_vision(true)(p);
+        p.deps.general = true;
+        let a = full_agent.clone();
+        p.deps.saved_agents = Arc::new(move || vec![a.clone()]);
+    }).await;
+    r.autopilot.store(true, Ordering::SeqCst);
+    r.core.lock().unwrap().profile = Some(full_pid);
+    goal(&mut r.app, "don't use Safari, just check the page").await;
+    let _ = r.app.goal_over().await;
+    assert_eq!(r.count("driver/act"), 0, "explicitly ruled-out app must stay blocked under Full Access");
+}

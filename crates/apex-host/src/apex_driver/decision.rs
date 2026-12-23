@@ -3338,7 +3338,7 @@ async fn confirm_and_act(
         let bundle = run.core.lock().unwrap().target_bundle.clone();
         let caps = (run.deps.caps)();
         let verified = matches!(verb, Some(Verb::ReplaceField { .. } | Verb::Click { .. }))
-            && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+            && caps.decide && caps.supervised && (!autopilot || caps.autopilot || is_full_access(run))
             && page.ok().and_then(|p| SearchOrigin::read(&p,&origin.site,bundle)).as_ref() == Some(origin);
         if !verified {
             let _ = run.rpc.fence(false,gen,rev).await;
@@ -3353,7 +3353,7 @@ async fn confirm_and_act(
         run.alive(gen)?;
         let caps = (run.deps.caps)();
         let verified = matches!(verb, Some(Verb::Click { .. }))
-            && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+            && caps.decide && caps.supervised && (!autopilot || caps.autopilot || is_full_access(run))
             && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
             && page.ok().filter(|p| p["loaded"] == true
                 && run.search_origin.get().is_none_or(|origin| p["host"] == origin.site
@@ -3378,7 +3378,7 @@ async fn confirm_and_act(
         let caps = (run.deps.caps)();
         let baseline = page.ok().as_ref().and_then(page_revision).filter(|_| {
             matches!(verb, Some(Verb::PressKey { keys }) if keys == "cmd+leftbracket")
-                && caps.decide && caps.supervised && (!autopilot || caps.autopilot)
+                && caps.decide && caps.supervised && (!autopilot || caps.autopilot || is_full_access(run))
                 && run.core.lock().unwrap().target_bundle.as_ref() == Some(&request.bundle)
         });
         let Some(revision) = baseline else {
@@ -3394,9 +3394,10 @@ async fn confirm_and_act(
     run.alive(gen)?;
     // A capability pulled while the fence request was outstanding voids the act, read again right before it goes.
     let caps = (run.deps.caps)();
-    if !(caps.decide && caps.supervised) || (autopilot && !caps.autopilot) {
+    let full_access = is_full_access(run);
+    if !(caps.decide && caps.supervised) || (autopilot && !full_access && !caps.autopilot) {
         let _ = run.rpc.fence(false, gen, rev).await;
-        let (code, say) = if autopilot && !caps.autopilot {
+        let (code, say) = if autopilot && !full_access && !caps.autopilot {
             ("autopilot_revoked", "Autopilot was switched off, so I didn't do it")
         } else {
             ("supervised_revoked", "Supervised mode was switched off, so I didn't do it")
@@ -3421,7 +3422,7 @@ async fn confirm_and_act(
         }
         let video_submit = run.search_page.get().filter(|p| p.video.is_some()).map(|p| p.submit_view);
         let required = refreshed.as_ref().map_or(1,|proof| proof.remaining(video_submit));
-        if !core.room_for_effects(caps.autopilot,required) {
+        if !core.room_for_effects(caps.autopilot || full_access,required) {
             core.acting = false;
             drop(run.rpc.fence_start(false, gen, rev, None));
             drop(core);

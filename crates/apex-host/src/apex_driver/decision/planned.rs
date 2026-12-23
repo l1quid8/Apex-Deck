@@ -981,9 +981,13 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             let typed = run.core.lock().unwrap().plan.typed;
             risk = risk.worst(said.worst(|r| r.escape(&observation, &caret, typed)));
         }
-        // An app the person never named, or ruled out, is worked in only with ⌘↵ for each step.
+        // An app the person explicitly ruled out is never acted in; an unnamed app needs ⌘↵ outside Full Access.
         let here = bundle.as_deref().is_some_and(|b| known(run, &said, b, &observation.app));
-        if !here || said.rules.iter().any(|r| r.rules_out(&observation.app)) { risk = risk.worst(Risk::Ask) }
+        if said.rules.iter().any(|r| r.rules_out(&observation.app)) {
+            risk = risk.worst(Risk::Never("the person said not to do that"));
+        } else if !here {
+            risk = risk.worst(Risk::Ask);
+        }
         let mut pressed = None;
         // A row or group is pressed at its middle, where a control of its own may sit: that one counts too.
         if let (Verb::Click { .. }, Some(e)) = (&step.verb, &step.target) {
@@ -1003,6 +1007,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             continue;
         }
         if let Risk::Never(why) = risk {
+            queue.clear();
             refuse(&format!("Not allowed: {why}. Nothing was done."), "ruled_out");
             rejected += 1;
             continue;
@@ -1012,6 +1017,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         // An act whose outcome was never proven is not sent again: a consequential one ever, text that could go in
         // twice ever, any other until the window shows something new.
         if run.core.lock().unwrap().plan.too_late(&id, &name, screen, risk == Risk::Ask, typed) {
+            queue.clear();
             refuse("That was already tried once and couldn't be confirmed, so it wasn't done again.", "not_repeated");
             rejected += 1;
             continue;
@@ -1023,6 +1029,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         let again = if matches!(step.verb, Verb::PressKey { .. } | Verb::Scroll { .. }) { SAME_KEY } else { SAME_CLICK };
         if run.core.lock().unwrap().plan.sent_acts.iter().filter(|(act, on)| *act == id && *on == screen).count() >= again {
+            queue.clear();
             refuse("That was already done more than once here without getting further, so it wasn't done again.", "circling");
             rejected += 1;
             continue;
@@ -1036,6 +1043,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         let ready_step = Proposal { view, verb: step.verb.clone(), note: None };
         let Some(bound) = admission::Bound::planned(&ready_step, &observation) else {
+            queue.clear();
             refuse("That target isn't clear enough to act on, so nothing was done.", "step_unbound");
             rejected += 1;
             continue;
