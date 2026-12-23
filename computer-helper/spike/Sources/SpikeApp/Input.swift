@@ -42,6 +42,7 @@ final class InputPressTracker {
   private let cond = NSCondition()
   private var nextToken: UInt64 = 1
   private var active = [UInt64: Entry]()
+  private var claimed = [UInt64: Entry]()
   private var inFlight = 0
 
   @discardableResult
@@ -94,6 +95,23 @@ final class InputPressTracker {
     return true
   }
 
+  /// Atomically updates the latest mouse point and executes `body` while holding
+  /// the tracker lock, so `drainAndRelease` cannot emit mouse-up between checking
+  /// ownership, creating the drag event, and posting it.
+  @discardableResult
+  func withActiveMousePoint<T>(_ token: UInt64, point: CGPoint, _ body: () throws -> T) rethrows -> T? {
+    cond.lock()
+    guard var entry = active[token], case var .mouse(press) = entry.event else {
+      cond.unlock()
+      return nil
+    }
+    press.point = point
+    entry.event = .mouse(press)
+    active[token] = entry
+    defer { cond.unlock() }
+    return try body()
+  }
+
   @discardableResult
   func beginKeyDown(keyCode: CGKeyCode, flags: CGEventFlags, unicode: [UniChar]? = nil, pid: pid_t? = nil, attachAuth: Bool = false, prebuiltUp: CGEvent? = nil, downPosted: Bool = true) -> UInt64 {
     cond.lock(); defer { cond.unlock() }
@@ -120,22 +138,28 @@ final class InputPressTracker {
   /// the caller must NOT emit a duplicate mouse-up or key-up in that case.
   func claimRelease(_ token: UInt64) -> Bool {
     cond.lock(); defer { cond.unlock() }
-    return active.removeValue(forKey: token) != nil
+    guard let entry = active.removeValue(forKey: token) else { return false }
+    claimed[token] = entry
+    return true
   }
 
   /// Marks a claimed normal release as finished so `drainAndRelease` may return.
   func finishRelease(_ token: UInt64) {
     cond.lock()
+    claimed.removeValue(forKey: token)
     inFlight = max(0, inFlight - 1)
     if inFlight == 0 { cond.broadcast() }
     cond.unlock()
   }
 
   /// Records that a claimed release failed to create or post its up event.
-  /// Keeps `inFlight` elevated so `isHeld` remains true and `drainAndRelease`
-  /// never reports a clean shutdown with a button or key still held.
+  /// Restores the entry to `active` and keeps `inFlight` elevated so `isHeld`
+  /// remains true and a subsequent `drainAndRelease` can retry releasing it.
   func failRelease(_ token: UInt64) {
     cond.lock()
+    if let entry = claimed.removeValue(forKey: token) {
+      active[token] = entry
+    }
     cond.broadcast()
     cond.unlock()
   }
@@ -233,20 +257,33 @@ final class InputPressTracker {
     // been posted. Pending down events stay tracked (keeping `isHeld == true` and
     // returning `false`) so a fallback up can never fire before its down event.
     let postedKeys = active.filter { $0.value.posted }.keys.sorted()
-    let remaining = postedKeys.compactMap { active.removeValue(forKey: $0)?.event }
+    let postedEntries = postedKeys.compactMap { key -> (UInt64, Entry)? in
+      guard let entry = active.removeValue(forKey: key) else { return nil }
+      return (key, entry)
+    }
     cond.unlock()
 
     var releasedCount = 0
-    for item in remaining {
+    var failedEntries = [(UInt64, Entry)]()
+    for (key, entry) in postedEntries {
+      let ok: Bool
       if let poster {
-        poster(item)
+        poster(entry.event)
+        ok = true
+      } else {
+        ok = Self.postFallback(entry.event)
+      }
+      if ok {
         releasedCount += 1
-      } else if Self.postFallback(item) {
-        releasedCount += 1
+      } else {
+        failedEntries.append((key, entry))
       }
     }
 
     cond.lock()
+    for (key, entry) in failedEntries {
+      active[key] = entry
+    }
     inFlight = max(0, inFlight - releasedCount)
     if inFlight == 0 { cond.broadcast() }
     cond.unlock()
@@ -926,11 +963,13 @@ final class Input {
       let t = Double(step) / Double(steps)
       let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
       lastPoint = p
-      guard tracker.updateMousePoint(dToken, point: p) else {
+      let posted = try tracker.withActiveMousePoint(dToken, point: p) {
+        try send(.leftMouseDragged, at: p, phase: 3, clickState: 1, subtype: 0)
+      }
+      guard posted != nil else {
         dragToken = nil
         return
       }
-      try send(.leftMouseDragged, at: p, phase: 3, clickState: 1, subtype: 0)
       pause(step == steps ? 0.050 : 0.015)
     }
     lastPoint = to
@@ -1017,11 +1056,13 @@ final class Input {
       let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
       fgPoint = p
       pause(0.015)
-      guard InputPressTracker.shared.updateMousePoint(token, point: p) else {
+      let posted = try InputPressTracker.shared.withActiveMousePoint(token, point: p) {
+        try postGlobal(mouseEvent(.leftMouseDragged, p, .left))
+      }
+      guard posted != nil else {
         fgToken = nil
         return
       }
-      try postGlobal(mouseEvent(.leftMouseDragged, p, .left))
     }
     fgPoint = to
     if let token = fgToken {
