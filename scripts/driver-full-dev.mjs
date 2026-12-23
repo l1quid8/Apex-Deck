@@ -548,7 +548,7 @@ export function createTrioSupervisor({
   }
 
   async function startOne(group, name, label, isCurrent) {
-    const child = spawnComponent(name)
+    const child = spawnComponent(name, group)
     group[name] = child
     watchExit(group, name, label, child)
     await waitForSpawn(child)
@@ -556,7 +556,7 @@ export function createTrioSupervisor({
       throw new Error(`${label} exited immediately (code=${child.exitCode}, signal=${child.signalCode}).`)
     }
     if (!isCurrent()) return null
-    const ready = await waitForReady(name, child, isCurrent)
+    const ready = await waitForReady(name, child, isCurrent, group)
     if (!ready || !isCurrent()) return null
     if (child.exitCode !== null || child.signalCode) {
       throw new Error(`${label} exited before trio was ready (code=${child.exitCode}, signal=${child.signalCode}).`)
@@ -622,7 +622,7 @@ export async function startFullDev() {
   const helperSocket = join(HELPER_INSTALL_DIR, 'control.sock')
   const driverSocket = join(FULL_DEV_DATA_DIR, 'driver.sock')
   const supervisor = createTrioSupervisor({
-    spawnComponent: name => {
+    spawnComponent: (name, group) => {
       const env = environment()
       const bin = name === 'helper'
         ? join(HELPER_APP_PATH, 'Contents/MacOS/SpikeApp')
@@ -630,16 +630,22 @@ export async function startFullDev() {
           ? HOST_BIN_PATH
           : join(scratch, 'ApexDriver Full Dev.app/Contents/MacOS/ApexDriverApp')
       if (name === 'island') {
-        const child = spawn(bin, componentArgs(name), { cwd: root, stdio: ['ignore', 'pipe', 'inherit'], env })
+        const islandEnv = {
+          ...env,
+          APEX_DRIVER_EXPECTED_HOST_PID: String(group?.host?.pid ?? ''),
+          APEX_DRIVER_EXPECTED_HELPER_PID: String(group?.helper?.pid ?? ''),
+        }
+        const child = spawn(bin, componentArgs(name), { cwd: root, stdio: ['ignore', 'pipe', 'inherit'], env: islandEnv })
         child.stdout?.pipe(process.stdout, { end: false })
         return child
       }
       return spawn(bin, componentArgs(name), { cwd: root, stdio: 'inherit', env })
     },
-    waitForReady: (name, child, isCurrent) => {
+    waitForReady: (name, child, isCurrent, group) => {
       if (name === 'helper') return waitForSocketReady('Helper', child, helperSocket, isCurrent)
       if (name === 'host') return waitForSocketReady('Host', child, driverSocket, isCurrent)
-      return waitForAuthHandshake('Island', child, '[Full Dev Island] ready auth=host,helper', isCurrent)
+      const marker = `[Full Dev Island] ready auth=host,helper host_pid=${group?.host?.pid} helper_pid=${group?.helper?.pid}`
+      return waitForAuthHandshake('Island', child, marker, isCurrent)
     },
   })
 

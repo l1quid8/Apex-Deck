@@ -250,20 +250,58 @@ test('createTrioSupervisor still stops host and helper when island shutdown time
   assert.ok(supervisor.active, 'must remain active so reload fails closed while Island is unstopped')
 })
 
-test('waitForAuthHandshake requires explicit authenticated handshake marker', async () => {
+test('waitForAuthHandshake requires explicit authenticated handshake marker with supervised PIDs', async () => {
   const child = mockChild(601)
   child.stdout = new EventEmitter()
-  const okPromise = waitForAuthHandshake('Island', child, '[Full Dev Island] ready auth=host,helper', () => true, 200)
+  const marker = '[Full Dev Island] ready auth=host,helper host_pid=502 helper_pid=501'
+  const okPromise = waitForAuthHandshake('Island', child, marker, () => true, 200)
   child.stdout.emit('data', Buffer.from('[Full Dev Island] starting\n'))
-  child.stdout.emit('data', Buffer.from('[Full Dev Island] ready auth=host,helper rev=abc1234\n'))
+  child.stdout.emit('data', Buffer.from('[Full Dev Island] ready auth=host,helper host_pid=502 helper_pid=501 rev=abc1234\n'))
   assert.equal(await okPromise, true)
+
+  const stale = mockChild(603)
+  stale.stdout = new EventEmitter()
+  const stalePromise = waitForAuthHandshake('Island', stale, marker, () => true, 80)
+  stale.stdout.emit('data', Buffer.from('[Full Dev Island] ready auth=host,helper host_pid=502 helper_pid=999 rev=abc1234\n'))
+  await assert.rejects(
+    () => stalePromise,
+    /Timed out waiting for Island authenticated handshake/,
+  )
 
   const silent = mockChild(602)
   silent.stdout = new EventEmitter()
   await assert.rejects(
-    () => waitForAuthHandshake('Island', silent, '[Full Dev Island] ready auth=host,helper', () => true, 60),
+    () => waitForAuthHandshake('Island', silent, marker, () => true, 60),
     /Timed out waiting for Island authenticated handshake/,
   )
+})
+
+test('createTrioSupervisor passes supervised host and helper PIDs to island spawn and ready check', async () => {
+  let seenAtSpawn = null
+  let seenAtReady = null
+  const supervisor = createTrioSupervisor({
+    spawnComponent: (name, group) => {
+      const pid = name === 'helper' ? 701 : name === 'host' ? 702 : 703
+      if (name === 'island') {
+        seenAtSpawn = { host: group?.host?.pid, helper: group?.helper?.pid }
+      }
+      return mockChild(pid)
+    },
+    waitForSpawn: async () => {},
+    waitForReady: async (name, _child, _isCurrent, group) => {
+      if (name === 'island') {
+        seenAtReady = { host: group?.host?.pid, helper: group?.helper?.pid }
+      }
+      return true
+    },
+    terminate: async child => { child.kill('SIGTERM') },
+    log: () => {},
+  })
+
+  await supervisor.launch(() => true, 'testrev')
+  assert.deepEqual(seenAtSpawn, { host: 702, helper: 701 })
+  assert.deepEqual(seenAtReady, { host: 702, helper: 701 })
+  await supervisor.retire()
 })
 
 test('acquireLauncherLock enforces race-free mutual exclusion with lockf', async () => {

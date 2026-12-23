@@ -176,8 +176,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         #if APEX_DRIVER_FULL_DEV
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                try FullDevRuntime.verifyPeerHandshakes()
-                print("[Full Dev Island] ready auth=host,helper rev=\(FullDevRuntime.revision)")
+                let peers = try FullDevRuntime.verifyPeerHandshakes()
+                print("[Full Dev Island] ready auth=host,helper host_pid=\(peers.hostPID) helper_pid=\(peers.helperPID) rev=\(FullDevRuntime.revision)")
                 fflush(stdout)
             } catch {
                 fputs("[Full Dev Island] auth-failed: \(error)\n", stderr)
