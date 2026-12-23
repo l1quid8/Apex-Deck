@@ -47,6 +47,18 @@ async fn main() {
         }
         return;
     }
+    if args.as_slice() == [std::ffi::OsString::from("--validate-agent")] {
+        match apex_host::full_dev_validate_agent() {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("[Full Dev Host] {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.as_slice() == [std::ffi::OsString::from("--list-agents")] {
         match apex_host::full_dev_list_agents() {
             Ok(json) => {
@@ -60,7 +72,7 @@ async fn main() {
         }
     }
     if !args.is_empty() {
-        eprintln!("Usage: apexdriver-fulldev [--check-isolation | --init-providers | --set-key <NAME> | --add-agent | --list-agents]");
+        eprintln!("Usage: apexdriver-fulldev [--check-isolation | --init-providers | --set-key <NAME> | --add-agent | --validate-agent | --list-agents]");
         std::process::exit(2);
     }
     if let Err(err) = apex_host::serve_full_dev().await {

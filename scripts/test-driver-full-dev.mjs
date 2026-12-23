@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import test from 'node:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  SETUP_PRESETS,
   acquireLauncherLock,
   affected,
   buildAgentConfig,
@@ -12,6 +14,7 @@ import {
   createTrioSupervisor,
   findDeveloperIDIdentity,
   isValidPid,
+  matchesAuthHandshake,
   reloader,
   waitForAuthHandshake,
 } from './driver-full-dev.mjs'
@@ -337,18 +340,69 @@ test('isValidPid rejects missing, zero, negative, and non-integer PIDs', () => {
   assert.equal(isValidPid(undefined), false)
 })
 
+test('waitForAuthHandshake requires exact supervised PID match (rejects prefix match like 123 vs 1234)', async () => {
+  const marker = '[Full Dev Island] ready auth=host,helper host_pid=12 helper_pid=123'
+  assert.equal(matchesAuthHandshake(marker, marker), true)
+  assert.equal(matchesAuthHandshake(`${marker} rev=abc1234`, marker), true)
+  assert.equal(matchesAuthHandshake(`${marker}4`, marker), false)
+  assert.equal(matchesAuthHandshake(`${marker}4 rev=abc1234`, marker), false)
+
+  const prefixChild = mockChild(604)
+  prefixChild.stdout = new EventEmitter()
+  const prefixPromise = waitForAuthHandshake('Island', prefixChild, marker, () => true, 80)
+  prefixChild.stdout.emit('data', Buffer.from('[Full Dev Island] ready auth=host,helper host_pid=12 helper_pid=1234 rev=abc1234\n'))
+  await assert.rejects(
+    () => prefixPromise,
+    /Timed out waiting for Island authenticated handshake/,
+  )
+
+  const exactChild = mockChild(605)
+  exactChild.stdout = new EventEmitter()
+  const exactPromise = waitForAuthHandshake('Island', exactChild, marker, () => true, 200)
+  exactChild.stdout.emit('data', Buffer.from('[Full Dev Island] ready auth=host,helper host_pid=12 helper_pid=123 rev=abc1234\n'))
+  assert.equal(await exactPromise, true)
+})
+
 test('buildAgentConfig produces valid subscription and API configs without embedding keys', () => {
   const codex = buildAgentConfig('codex-sub')
   assert.equal(codex.id, 'codex-sub')
   assert.equal(codex.backend.kind, 'agent')
   assert.equal(codex.backend.tool, 'codex')
-  assert.equal(codex.access, 'read_only')
+  assert.equal(codex.backend.model, 'gpt-5.3-codex')
+  assert.equal(codex.access, 'ask')
 
-  const openai = buildAgentConfig('openai-api', { model: 'gpt-4.1-mini' })
+  const full = buildAgentConfig('claude-sub', { access: 'full' })
+  assert.equal(full.access, 'full')
+  assert.equal(full.backend.model, 'claude-sonnet-4-5')
+
+  const openai = buildAgentConfig('openai-api', { model: 'gpt-4.1-mini', access: 'full' })
   assert.equal(openai.backend.kind, 'open_ai_compatible')
   assert.equal(openai.backend.model, 'gpt-4.1-mini')
   assert.equal(openai.backend.api_key_env, 'OPENAI_API_KEY')
   assert.equal('api_key' in openai.backend, false)
 
+  assert.throws(() => buildAgentConfig('codex-sub', { access: 'read_only' }), /Invalid access/)
+  assert.throws(() => buildAgentConfig('codex-sub', { model: 'default' }), /concrete model/)
   assert.throws(() => buildAgentConfig('unknown-preset'), /Unknown preset/)
+})
+
+test('all SETUP_PRESETS pass the real Rust ParticipantConfig parser when Host binary is built', t => {
+  const hostBin = join(process.cwd(), 'target/driver-full-dev/ApexDriver Full Dev Host.app/Contents/MacOS/apexdriver-fulldev')
+  if (!existsSync(hostBin)) {
+    t.skip('Full Dev Host binary not built yet')
+    return
+  }
+  for (const preset of SETUP_PRESETS) {
+    for (const access of ['ask', 'full']) {
+      const cfg = buildAgentConfig(preset.id, { access })
+      const res = spawnSync(hostBin, ['--validate-agent'], {
+        input: JSON.stringify(cfg),
+        encoding: 'utf8',
+      })
+      assert.equal(res.status, 0, `Rust rejected preset ${preset.id} (${access}): ${res.stderr}`)
+      const parsed = JSON.parse(res.stdout)
+      assert.equal(parsed.id, preset.id)
+      assert.equal(parsed.access, access)
+    }
+  }
 })

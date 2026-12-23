@@ -433,6 +433,11 @@ export function acquireLauncherLock(lockPath) {
   })
 }
 
+export function matchesAuthHandshake(line, marker) {
+  const trimmed = line.replace(/\r$/, '')
+  return trimmed === marker || trimmed.startsWith(marker + ' ')
+}
+
 export function waitForAuthHandshake(label, child, marker, isCurrent, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     if (!isCurrent()) return resolve(false)
@@ -452,12 +457,23 @@ export function waitForAuthHandshake(label, child, marker, isCurrent, timeoutMs 
       else resolve(ok)
     }
     const onData = chunk => {
-      const text = String(chunk)
-      buf += text
-      if (buf.includes(marker)) finish(null, true)
+      buf += String(chunk)
+      let nl
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl)
+        buf = buf.slice(nl + 1)
+        if (matchesAuthHandshake(line, marker)) {
+          finish(null, true)
+          return
+        }
+      }
       if (buf.length > 16384) buf = buf.slice(-4096)
     }
     const onExit = (code, signal) => {
+      if (buf && matchesAuthHandshake(buf, marker)) {
+        finish(null, true)
+        return
+      }
       finish(new Error(`${label} exited before authenticated handshake (code=${code}, signal=${signal}).`))
     }
     const poll = setInterval(() => {
@@ -611,26 +627,28 @@ export function createTrioSupervisor({
   }
 }
 
+export const VALID_ACCESS = ['read', 'ask', 'edits', 'full']
+
 export const SETUP_PRESETS = [
   {
     id: 'codex-sub',
     label: 'Codex subscription (no API key needed)',
     displayName: 'Codex',
-    backend: { kind: 'agent', tool: 'codex', model: null },
+    backend: { kind: 'agent', tool: 'codex', model: 'gpt-5.3-codex' },
     keyName: null,
   },
   {
     id: 'claude-sub',
     label: 'Claude Code subscription (no API key needed)',
     displayName: 'Claude',
-    backend: { kind: 'agent', tool: 'claude_code', model: null },
+    backend: { kind: 'agent', tool: 'claude_code', model: 'claude-sonnet-4-5' },
     keyName: null,
   },
   {
     id: 'gemini-sub',
     label: 'Gemini subscription (no API key needed)',
     displayName: 'Gemini',
-    backend: { kind: 'agent', tool: 'gemini', model: null },
+    backend: { kind: 'agent', tool: 'gemini', model: 'gemini-2.5-pro' },
     keyName: null,
   },
   {
@@ -649,20 +667,86 @@ export const SETUP_PRESETS = [
   },
 ]
 
-export function buildAgentConfig(presetId, { displayName, model } = {}) {
+export function buildAgentConfig(presetId, { displayName, model, access = 'ask' } = {}) {
   const preset = SETUP_PRESETS.find(p => p.id === presetId)
   if (!preset) throw new Error(`Unknown preset: ${presetId}`)
+  if (!VALID_ACCESS.includes(access)) {
+    throw new Error(`Invalid access level "${access}". Expected one of: ${VALID_ACCESS.join(', ')}`)
+  }
   const backend = { ...preset.backend }
   if (typeof model === 'string' && model.trim()) backend.model = model.trim()
+  if (backend.kind === 'agent') {
+    const trimmed = typeof backend.model === 'string' ? backend.model.trim() : ''
+    if (!trimmed || trimmed.toLowerCase() === 'default') {
+      throw new Error(`Preset "${presetId}" requires a concrete model name.`)
+    }
+    backend.model = trimmed
+  }
   return {
     id: preset.id,
     display_name: (displayName || preset.displayName).trim(),
     backend,
     persona: '',
-    access: 'read_only',
+    access,
     can_read_images: true,
     effort: null,
   }
+}
+
+export function readHidden(prompt) {
+  return new Promise((resolve, reject) => {
+    const stdin = process.stdin
+    const stdout = process.stdout
+    stdout.write(prompt)
+    if (!stdin.isTTY) {
+      let data = ''
+      const onData = chunk => { data += String(chunk) }
+      const onEnd = () => {
+        stdin.off('data', onData)
+        stdin.pause()
+        stdout.write('\n')
+        resolve(data.split(/\r?\n/, 1)[0].trim())
+      }
+      stdin.setEncoding('utf8')
+      stdin.resume()
+      stdin.on('data', onData)
+      stdin.once('end', onEnd)
+      return
+    }
+    const wasRaw = Boolean(stdin.isRaw)
+    let value = ''
+    const cleanup = () => {
+      stdin.off('data', onData)
+      stdin.setRawMode(wasRaw)
+      stdin.pause()
+    }
+    const onData = chunk => {
+      const text = String(chunk)
+      for (const ch of text) {
+        if (ch === '\r' || ch === '\n') {
+          cleanup()
+          stdout.write('\n')
+          resolve(value.trim())
+          return
+        }
+        if (ch === '\u0003') {
+          cleanup()
+          stdout.write('\n')
+          reject(new Error('Setup cancelled.'))
+          return
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          value = value.slice(0, -1)
+        } else if (ch >= ' ') {
+          value += ch
+        }
+      }
+    }
+    stdin.setEncoding('utf8')
+    stdin.setRawMode(true)
+    stdin.resume()
+    stdin.on('data', onData)
+  })
 }
 
 export function isValidPid(pid) {
@@ -696,27 +780,42 @@ export async function runSetupWizard() {
   console.log('\nChoose a model route to add to Full Dev (isolated from Stable):')
   SETUP_PRESETS.forEach((preset, idx) => console.log(`  ${idx + 1}) ${preset.label}`))
   const rl = createInterface({ input: process.stdin, output: process.stdout })
+  let preset, modelInput, access
   try {
     const choiceRaw = (await rl.question('\nSelection [1]: ')).trim() || '1'
     const index = Number.parseInt(choiceRaw, 10) - 1
     if (!Number.isInteger(index) || index < 0 || index >= SETUP_PRESETS.length) {
       throw new Error(`Invalid selection: ${choiceRaw}`)
     }
-    const preset = SETUP_PRESETS[index]
-    const defaultModel = preset.backend.model ?? ''
-    const modelInput = (await rl.question(`Model (${defaultModel || 'default'}): `)).trim()
-    const config = buildAgentConfig(preset.id, { model: modelInput || undefined })
-    if (preset.keyName) {
-      const key = (await rl.question(`${preset.keyName} (stored in 0600 Full Dev store, never printed): `)).trim()
-      if (!key) throw new Error(`${preset.keyName} cannot be empty.`)
-      runWithStdin(HOST_BIN_PATH, ['--set-key', preset.keyName], key + '\n')
+    preset = SETUP_PRESETS[index]
+    const defaultModel = preset.backend.model
+    modelInput = (await rl.question(`Model [${defaultModel}]: `)).trim() || defaultModel
+    console.log('\nAccess level:')
+    console.log('  1) read  — observe only')
+    console.log('  2) ask   — confirm actions (default)')
+    console.log('  3) edits — edit without prompt where allowed')
+    console.log('  4) full  — Full Access (skips per-action prompts)')
+    const accessRaw = (await rl.question('Access [2]: ')).trim() || '2'
+    const accessIndex = Number.parseInt(accessRaw, 10) - 1
+    if (Number.isInteger(accessIndex) && accessIndex >= 0 && accessIndex < VALID_ACCESS.length) {
+      access = VALID_ACCESS[accessIndex]
+    } else if (VALID_ACCESS.includes(accessRaw)) {
+      access = accessRaw
+    } else {
+      throw new Error(`Invalid access selection: ${accessRaw}`)
     }
-    const out = runWithStdin(HOST_BIN_PATH, ['--add-agent'], JSON.stringify(config))
-    if (out.trim()) console.log(out.trim())
-    console.log('\n[Full Dev Setup] Done. Launch ApexDriver Full Dev.command to start.')
   } finally {
     rl.close()
   }
+  const config = buildAgentConfig(preset.id, { model: modelInput, access })
+  if (preset.keyName) {
+    const key = await readHidden(`${preset.keyName} (hidden input, stored in 0600 Full Dev store): `)
+    if (!key) throw new Error(`${preset.keyName} cannot be empty.`)
+    runWithStdin(HOST_BIN_PATH, ['--set-key', preset.keyName], key + '\n')
+  }
+  const out = runWithStdin(HOST_BIN_PATH, ['--add-agent'], JSON.stringify(config))
+  if (out.trim()) console.log(out.trim())
+  console.log('\n[Full Dev Setup] Done. Launch ApexDriver Full Dev.command to start.')
 }
 
 export async function startFullDev() {

@@ -156,4 +156,5 @@ pub use apex_driver::full_dev::{
     list_agents as full_dev_list_agents,
     serve_full_dev,
     set_key_from_stdin as full_dev_set_key,
+    validate_agent_from_stdin as full_dev_validate_agent,
 };

@@ -293,6 +293,43 @@ pub fn set_key_from_stdin(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_agent_json(raw: &str) -> Result<apex_core::ParticipantConfig, String> {
+    let agent: apex_core::ParticipantConfig = serde_json::from_str(raw)
+        .map_err(|e| format!("Invalid ParticipantConfig JSON: {e}"))?;
+    if let apex_core::Backend::Agent { ref model, .. } = agent.backend {
+        let trimmed = model.as_deref().unwrap_or("").trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            return Err("Subscription agent requires a concrete model name.".into());
+        }
+    }
+    Ok(agent)
+}
+
+pub fn validate_agent_from_stdin() -> Result<String, String> {
+    use std::io::Read;
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Failed to read agent JSON from stdin: {e}"))?;
+    let agent = validate_agent_json(&raw)?;
+    let (backend_kind, model) = match &agent.backend {
+        apex_core::Backend::Agent { tool, model } => (format!("agent:{tool}"), model.clone()),
+        apex_core::Backend::OpenAiCompatible { model, .. } => {
+            ("open_ai_compatible".to_string(), Some(model.clone()))
+        }
+        apex_core::Backend::Cli { program, .. } => (format!("cli:{program}"), None),
+        apex_core::Backend::Scripted { .. } => ("scripted".to_string(), None),
+    };
+    serde_json::to_string_pretty(&serde_json::json!({
+        "id": agent.id,
+        "displayName": agent.display_name,
+        "access": agent.access,
+        "backendKind": backend_kind,
+        "model": model,
+    }))
+    .map_err(|e| e.to_string())
+}
+
 pub fn add_agent_from_stdin() -> Result<(), String> {
     use std::io::Read;
     let data = ensure_data_dir()?;
@@ -301,8 +338,7 @@ pub fn add_agent_from_stdin() -> Result<(), String> {
     std::io::stdin()
         .read_to_string(&mut raw)
         .map_err(|e| format!("Failed to read agent JSON from stdin: {e}"))?;
-    let agent: apex_core::ParticipantConfig = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid ParticipantConfig JSON: {e}"))?;
+    let agent = validate_agent_json(&raw)?;
     let id = agent.id.clone();
     let count = upsert_agent(&data, agent)?;
     println!("Saved agent {id} ({count} total in {})", data.join(AGENTS_FILE).display());
@@ -467,5 +503,41 @@ mod tests {
         drop(first);
         let third = acquire_instance_lock(dir.path());
         assert!(third.is_ok(), "lock must be re-acquirable after release");
+    }
+
+    #[test]
+    fn validate_agent_json_accepts_valid_presets_and_rejects_bad_access_or_default_model() {
+        let good_sub = serde_json::json!({
+            "id": "codex-sub",
+            "display_name": "Codex",
+            "backend": { "kind": "agent", "tool": "codex", "model": "gpt-5.3-codex" },
+            "persona": "",
+            "access": "full",
+            "can_read_images": true,
+            "effort": null
+        });
+        assert!(validate_agent_json(&good_sub.to_string()).is_ok());
+
+        let bad_access = serde_json::json!({
+            "id": "codex-sub",
+            "display_name": "Codex",
+            "backend": { "kind": "agent", "tool": "codex", "model": "gpt-5.3-codex" },
+            "persona": "",
+            "access": "read_only",
+            "can_read_images": true,
+            "effort": null
+        });
+        assert!(validate_agent_json(&bad_access.to_string()).is_err());
+
+        let default_model = serde_json::json!({
+            "id": "codex-sub",
+            "display_name": "Codex",
+            "backend": { "kind": "agent", "tool": "codex", "model": "default" },
+            "persona": "",
+            "access": "ask",
+            "can_read_images": true,
+            "effort": null
+        });
+        assert!(validate_agent_json(&default_model.to_string()).is_err());
     }
 }

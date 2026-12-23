@@ -2,8 +2,9 @@ import AppKit
 import ApplicationServices
 import SpikeCore
 
-/// Tracks any in-flight global mouse button press so shutdown or signal termination
-/// waits for the normal mouse-up (or posts one itself if the action stalls).
+/// Tracks any in-flight global mouse button press or keyboard press so shutdown or
+/// signal termination waits for the normal release (or posts one itself if the action
+/// stalls), while guaranteeing exactly one release event is ever emitted per press.
 final class InputPressTracker {
   struct HeldPress {
     let upType: CGEventType
@@ -11,57 +12,130 @@ final class InputPressTracker {
     let point: CGPoint
     let clickState: Int64
   }
-  static let shared = InputPressTracker()
-  private let lock = NSLock()
-  private let cond = NSCondition()
-  private var active: HeldPress?
-  private var counter = 0
+  struct HeldKey {
+    let keyCode: CGKeyCode
+    let flags: CGEventFlags
+    let unicode: [UniChar]?
+    let pid: pid_t?
+    let attachAuth: Bool
+  }
+  enum HeldEvent {
+    case mouse(HeldPress)
+    case key(HeldKey)
+  }
 
-  func markDown(upType: CGEventType, button: CGMouseButton, point: CGPoint, clickState: Int64) {
+  static let shared = InputPressTracker()
+  private let cond = NSCondition()
+  private var nextToken: UInt64 = 1
+  private var active = [UInt64: HeldEvent]()
+  private var inFlight = 0
+
+  @discardableResult
+  func beginMouseDown(upType: CGEventType, button: CGMouseButton, point: CGPoint, clickState: Int64) -> UInt64 {
+    cond.lock(); defer { cond.unlock() }
+    let token = nextToken
+    nextToken += 1
+    active[token] = .mouse(HeldPress(upType: upType, button: button, point: point, clickState: clickState))
+    inFlight += 1
+    return token
+  }
+
+  @discardableResult
+  func beginKeyDown(keyCode: CGKeyCode, flags: CGEventFlags, unicode: [UniChar]? = nil, pid: pid_t? = nil, attachAuth: Bool = false) -> UInt64 {
+    cond.lock(); defer { cond.unlock() }
+    let token = nextToken
+    nextToken += 1
+    active[token] = .key(HeldKey(keyCode: keyCode, flags: flags, unicode: unicode, pid: pid, attachAuth: attachAuth))
+    inFlight += 1
+    return token
+  }
+
+  /// Claims ownership of a still-active press so the caller emits the release event.
+  /// Returns `false` if `drainAndRelease` already claimed and released this press;
+  /// the caller must NOT emit a duplicate mouse-up or key-up in that case.
+  func claimRelease(_ token: UInt64) -> Bool {
+    cond.lock(); defer { cond.unlock() }
+    return active.removeValue(forKey: token) != nil
+  }
+
+  /// Marks a claimed normal release as finished so `drainAndRelease` may return.
+  func finishRelease(_ token: UInt64) {
     cond.lock()
-    active = HeldPress(upType: upType, button: button, point: point, clickState: clickState)
-    counter += 1
+    inFlight = max(0, inFlight - 1)
+    if inFlight == 0 { cond.broadcast() }
     cond.unlock()
   }
 
-  func markUp() {
+  /// Removes a press whose down event failed to post before reaching the system.
+  func cancelBeforePost(_ token: UInt64) {
     cond.lock()
-    active = nil
-    counter = max(0, counter - 1)
-    if counter == 0 { cond.broadcast() }
+    if active.removeValue(forKey: token) != nil {
+      inFlight = max(0, inFlight - 1)
+      if inFlight == 0 { cond.broadcast() }
+    }
     cond.unlock()
   }
 
   var isHeld: Bool {
     cond.lock(); defer { cond.unlock() }
-    return counter > 0
+    return inFlight > 0
   }
 
-  /// Waits up to `timeout` seconds for any active press to release normally.
-  /// If a press is still held when the deadline expires, takes ownership of it
-  /// and calls `poster` once to emit the matching mouse-up event.
+  private static func postFallback(_ event: HeldEvent) {
+    switch event {
+    case .mouse(let press):
+      guard let up = CGEvent(mouseEventSource: nil, mouseType: press.upType,
+        mouseCursorPosition: press.point, mouseButton: press.button) else { return }
+      up.setIntegerValueField(.mouseEventClickState, value: press.clickState)
+      up.post(tap: .cghidEventTap)
+    case .key(let key):
+      guard let up = CGEvent(keyboardEventSource: nil, virtualKey: key.keyCode, keyDown: false) else { return }
+      up.flags = key.flags
+      if let unicode = key.unicode, !unicode.isEmpty {
+        up.keyboardSetUnicodeString(stringLength: unicode.count, unicodeString: unicode)
+      }
+      if let pid = key.pid {
+        if !SkyLight.postToPid(pid, event: up, attachAuth: key.attachAuth) {
+          up.postToPid(pid)
+        }
+      } else {
+        up.post(tap: .cghidEventTap)
+      }
+    }
+  }
+
+  /// Waits up to `timeout` seconds for any active press (mouse or keyboard) and any
+  /// in-progress normal release to finish. If any presses are still active when the
+  /// deadline expires, atomically claims them so the stalled caller skips its own up
+  /// event, emits each matching fallback release once, and returns `false`.
   @discardableResult
-  func drainAndRelease(timeout: TimeInterval = 0.5, poster: ((HeldPress) -> Void)? = nil) -> Bool {
+  func drainAndRelease(timeout: TimeInterval = 0.5, poster: ((HeldEvent) -> Void)? = nil) -> Bool {
     let deadline = Date().addingTimeInterval(max(0, timeout))
     cond.lock()
-    while counter > 0 {
+    while inFlight > 0 {
       if !cond.wait(until: deadline) { break }
     }
-    guard let remaining = active else {
+    if active.isEmpty {
+      let clean = inFlight == 0
       cond.unlock()
-      return true
+      return clean
     }
-    active = nil
-    counter = 0
-    cond.broadcast()
+    let remaining = active.sorted(by: { $0.key < $1.key }).map { $0.value }
+    active.removeAll()
     cond.unlock()
-    if let poster {
-      poster(remaining)
-    } else if let up = CGEvent(mouseEventSource: nil, mouseType: remaining.upType,
-      mouseCursorPosition: remaining.point, mouseButton: remaining.button) {
-      up.setIntegerValueField(.mouseEventClickState, value: remaining.clickState)
-      up.post(tap: .cghidEventTap)
+
+    for item in remaining {
+      if let poster {
+        poster(item)
+      } else {
+        Self.postFallback(item)
+      }
     }
+
+    cond.lock()
+    inFlight = max(0, inFlight - remaining.count)
+    if inFlight == 0 { cond.broadcast() }
+    cond.unlock()
     return false
   }
 }
@@ -474,6 +548,7 @@ final class Input {
       }
       return
     }
+    var activeClickToken: UInt64?
     try Self.pointerClick(count: count,
       move: {
         if keepPointer {
@@ -493,17 +568,21 @@ final class Input {
         if keepPointer || keepFocus {
           try Self.commitPointer(idle:{ Self.idlePointer(point) },finalCheck:finalCheck,willSend:willPress)
         } else { try willPress() }
-        InputPressTracker.shared.markDown(upType: up, button: mouse, point: point, clickState: Int64(i))
+        let token = InputPressTracker.shared.beginMouseDown(upType: up, button: mouse, point: point, clickState: Int64(i))
         do {
           try postGlobal(d)
+          activeClickToken = token
         } catch {
-          InputPressTracker.shared.markUp()
+          InputPressTracker.shared.cancelBeforePost(token)
           throw error
         }
         trace?.mark(.pointerDown, n: i)
       },
       release: { i in
-        defer { InputPressTracker.shared.markUp() }
+        guard let token = activeClickToken else { return }
+        activeClickToken = nil
+        guard InputPressTracker.shared.claimRelease(token) else { return }
+        defer { InputPressTracker.shared.finishRelease(token) }
         let u = mouseEvent(up, point, mouse)
         u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         try postGlobal(u)
@@ -579,20 +658,23 @@ final class Input {
     }
     try postGlobal(mouseEvent(.mouseMoved, from, .left))
     pause(0.02)
-    var fgPressed = false
+    var fgToken: UInt64?
     var fgPoint = from
     defer {
-      if fgPressed {
-        try? postGlobal(mouseEvent(.leftMouseUp, fgPoint, .left))
-        InputPressTracker.shared.markUp()
+      if let token = fgToken {
+        fgToken = nil
+        if InputPressTracker.shared.claimRelease(token) {
+          defer { InputPressTracker.shared.finishRelease(token) }
+          try? postGlobal(mouseEvent(.leftMouseUp, fgPoint, .left))
+        }
       }
     }
-    InputPressTracker.shared.markDown(upType: .leftMouseUp, button: .left, point: from, clickState: 1)
+    let token = InputPressTracker.shared.beginMouseDown(upType: .leftMouseUp, button: .left, point: from, clickState: 1)
     do {
       try postGlobal(mouseEvent(.leftMouseDown, from, .left))
-      fgPressed = true
+      fgToken = token
     } catch {
-      InputPressTracker.shared.markUp()
+      InputPressTracker.shared.cancelBeforePost(token)
       throw error
     }
     for step in 1...steps {
@@ -604,9 +686,13 @@ final class Input {
       try postGlobal(mouseEvent(.leftMouseDragged, p, .left))
     }
     fgPoint = to
-    try postGlobal(mouseEvent(.leftMouseUp, to, .left))
-    fgPressed = false
-    InputPressTracker.shared.markUp()
+    if let token = fgToken {
+      fgToken = nil
+      if InputPressTracker.shared.claimRelease(token) {
+        defer { InputPressTracker.shared.finishRelease(token) }
+        try postGlobal(mouseEvent(.leftMouseUp, to, .left))
+      }
+    }
   }
 
   /// `beforePost` (ApexDriver Live) runs immediately before the pointer move and before every wheel event; it throws
@@ -700,11 +786,32 @@ final class Input {
   private func press(code: UInt16, flags: CGEventFlags = [], pid: pid_t, mode: DeliveryMode,
     beforePost: () throws -> Void = {}, finalCheck: () throws -> Void = {}) throws {
     let (down,up) = try Self.keyPair(code:code,flags:flags,source:source,mode:mode)
+    let upFlags = up.flags
     if mode == .background {
       try beforePost()
-      try postBackground(down, pid: pid, attachAuth: true)
+      let token = InputPressTracker.shared.beginKeyDown(keyCode: code, flags: upFlags, pid: pid, attachAuth: true)
+      var posted = false
+      defer {
+        if posted, InputPressTracker.shared.claimRelease(token) {
+          defer { InputPressTracker.shared.finishRelease(token) }
+          try? postBackground(up, pid: pid, attachAuth: true)
+        }
+      }
+      do {
+        try postBackground(down, pid: pid, attachAuth: true)
+        posted = true
+      } catch {
+        InputPressTracker.shared.cancelBeforePost(token)
+        throw error
+      }
       pause(0.012)
-      try postBackground(up, pid: pid, attachAuth: true)
+      if InputPressTracker.shared.claimRelease(token) {
+        defer { InputPressTracker.shared.finishRelease(token) }
+        posted = false
+        try postBackground(up, pid: pid, attachAuth: true)
+      } else {
+        posted = false
+      }
       return
     }
     if !flags.isEmpty {
@@ -717,9 +824,29 @@ final class Input {
       #endif
     }
     try beforePost()
-    try postGlobal(down)
+    let token = InputPressTracker.shared.beginKeyDown(keyCode: code, flags: upFlags)
+    var posted = false
+    defer {
+      if posted, InputPressTracker.shared.claimRelease(token) {
+        defer { InputPressTracker.shared.finishRelease(token) }
+        try? postGlobal(up)
+      }
+    }
+    do {
+      try postGlobal(down)
+      posted = true
+    } catch {
+      InputPressTracker.shared.cancelBeforePost(token)
+      throw error
+    }
     pause(0.03) // Chromium can drop a key whose up arrives with its down.
-    try postGlobal(up)
+    if InputPressTracker.shared.claimRelease(token) {
+      defer { InputPressTracker.shared.finishRelease(token) }
+      posted = false
+      try postGlobal(up)
+    } else {
+      posted = false
+    }
   }
 
   /// Route once. Focus recovery is allowed only before selection or typing.
@@ -858,12 +985,52 @@ final class Input {
       down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
       up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
       if mode == .background {
-        try postBackground(down, pid: pid, attachAuth: true)
+        let token = InputPressTracker.shared.beginKeyDown(keyCode: 0, flags: [], unicode: chunk, pid: pid, attachAuth: true)
+        var posted = false
+        defer {
+          if posted, InputPressTracker.shared.claimRelease(token) {
+            defer { InputPressTracker.shared.finishRelease(token) }
+            try? postBackground(up, pid: pid, attachAuth: true)
+          }
+        }
+        do {
+          try postBackground(down, pid: pid, attachAuth: true)
+          posted = true
+        } catch {
+          InputPressTracker.shared.cancelBeforePost(token)
+          throw error
+        }
         pause(0.008)
-        try postBackground(up, pid: pid, attachAuth: true)
+        if InputPressTracker.shared.claimRelease(token) {
+          defer { InputPressTracker.shared.finishRelease(token) }
+          posted = false
+          try postBackground(up, pid: pid, attachAuth: true)
+        } else {
+          posted = false
+        }
       } else {
-        try postGlobal(down)
-        try postGlobal(up)
+        let token = InputPressTracker.shared.beginKeyDown(keyCode: 0, flags: [], unicode: chunk)
+        var posted = false
+        defer {
+          if posted, InputPressTracker.shared.claimRelease(token) {
+            defer { InputPressTracker.shared.finishRelease(token) }
+            try? postGlobal(up)
+          }
+        }
+        do {
+          try postGlobal(down)
+          posted = true
+        } catch {
+          InputPressTracker.shared.cancelBeforePost(token)
+          throw error
+        }
+        if InputPressTracker.shared.claimRelease(token) {
+          defer { InputPressTracker.shared.finishRelease(token) }
+          posted = false
+          try postGlobal(up)
+        } else {
+          posted = false
+        }
       }
       chunk.removeAll(keepingCapacity: true)
       pause(0.008)
