@@ -257,6 +257,14 @@
 .ph-tl-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; line-height: 1.4; letter-spacing: -0.35px; }
 .ph-tl-name.unread { font-weight: 600; }
 .ph-tl-age { flex: none; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+/* A pull request, right of the title. Its row gives ages one width, so the marks line up and the tap target,
+   which reaches from the age back past the longest number, sits over each. */
+.ph-tl-row { position: relative; }
+.ph-tl-row .ph-tl-l1 { gap: 10px; }
+.ph-tl-row .pull-mark { align-self: center; font-size: 14px; }
+.ph-tl-row .ph-tl-age { min-width: 30px; text-align: right; }
+.ph-tl-pull.ph-tl-pull { position: absolute; top: 0; right: 50px; width: 72px; height: 44px; max-height: 100%; min-height: 0; padding: 0; border: 0; border-radius: 10px; background: transparent; }
+.ph-tl-pull:active { background: color-mix(in srgb, var(--text) 10%, transparent) !important; }
 .ph-tl-l2 { display: flex; align-items: center; gap: 5px; margin-top: 1px; font-size: 14px; line-height: 1.4; color: var(--muted); white-space: nowrap; overflow: hidden; }
 .ph-tl-l2 > span { flex: none; }
 .ph-tl-l2 > .ph-tl-where { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }

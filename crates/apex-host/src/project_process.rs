@@ -191,12 +191,16 @@ pub fn tokio_command_in(data: &Path, program: &str, folder: &Path) -> Result<Pro
 /// holds project code. `args` must name the repository and be checked by the
 /// caller; `gh` runs in an empty folder of Deck's, so no checkout configures it.
 pub(crate) async fn signed_in_gh(data: &Path, args: &[String]) -> Result<String, String> {
-    let cmd = signed_in_command(data, args)?;
-    let out = command::host_output(cmd, std::time::Duration::from_secs(60)).await.map_err(|e| format!("gh: {e}"))?;
+    let out = signed_in_gh_output(data, args).await?;
     if !out.status.success() {
         return Err(format!("gh failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+/// The same, whatever its exit code: a GraphQL answer can be part data, part error.
+pub(crate) async fn signed_in_gh_output(data: &Path, args: &[String]) -> Result<std::process::Output, String> {
+    let cmd = signed_in_command(data, args)?;
+    command::host_output(cmd, std::time::Duration::from_secs(60)).await.map_err(|e| format!("gh: {e}"))
 }
 fn signed_in_command(data: &Path, args: &[String]) -> Result<Command, String> {
     let folder = data.join("github-queries");

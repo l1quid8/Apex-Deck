@@ -176,9 +176,9 @@ pub struct ChatRoomMeta {
     /// Written once, with the same value as the room's `SubThreadSeed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_origin_seq: Option<usize>,
-    /// True once a pull request has been opened or linked for this thread.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pr_sent: bool,
+    /// The pull requests this thread has sent, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<crate::thread_pulls::ThreadPull>,
 }
 
 /// The Work room a chat is being moved into, saved before that room exists.
@@ -245,9 +245,9 @@ pub struct ChatListEntry {
     /// The parent reply it was started from, as `ChatRoomMeta::branch_origin_seq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_origin_seq: Option<usize>,
-    /// True once a pull request has been sent from this thread.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub has_pr: bool,
+    /// The newest pull request sent from this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<crate::thread_pulls::ThreadPull>,
 }
 
 /// The folders a paired phone may turn a chat into a Work thread inside. Only
@@ -1805,6 +1805,45 @@ impl Store {
         Ok(Some(meta))
     }
 
+    /// Fold pull request notes into their threads in one write. Returns whether
+    /// anything changed. `metadata_revision` stays: it guards the person's own
+    /// edits (undoing a rename, a delete they are confirming), and GitHub moving
+    /// a pull request along is not one of those.
+    pub(crate) fn note_thread_pulls(&self, notes: &[crate::thread_pulls::Note]) -> Result<bool, String> {
+        if notes.is_empty() {
+            return Ok(false);
+        }
+        let _guard = self.writes.lock().unwrap();
+        let mut metas = self.chat_metas_held()?;
+        let mut changed = false;
+        for note in notes {
+            let mut pulls = metas.get(&note.room).map(|meta| meta.pulls.clone()).unwrap_or_default();
+            if crate::thread_pulls::fold(&mut pulls, &note.pull)
+                && self.room_path(&note.room).is_file()
+                && !self.room_deleted(&note.room)?
+            {
+                metas.entry(note.room.clone()).or_default().pulls = pulls;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_held(&self.root.join("chat-meta-v1.json"), &metas)?;
+        }
+        Ok(changed)
+    }
+
+    /// The pull request each thread shows, where it could still change. Threads
+    /// put away in the archive or the trash wait until they are back.
+    pub(crate) fn unmerged_pulls(&self) -> Result<Vec<crate::thread_pulls::Note>, String> {
+        Ok(self
+            .chat_metas_held()?
+            .into_iter()
+            .filter(|(_, meta)| !meta.archived && meta.trashed_at.is_none())
+            .filter_map(|(room, mut meta)| Some(crate::thread_pulls::Note { room, pull: meta.pulls.pop()? }))
+            .filter(|note| note.pull.state != Some(crate::thread_pulls::PullState::Merged))
+            .collect())
+    }
+
     pub(crate) fn update_chat_meta_checked(
         &self, id: &str, expected: Option<u64>, expected_created_room: Option<&str>, f: impl FnOnce(&mut ChatRoomMeta),
     ) -> Result<ChatRoomMeta, String> {
@@ -1976,7 +2015,7 @@ impl Store {
                 profiles,
                 branch_origin_seq: parent_id.as_ref().and(meta.branch_origin_seq),
                 parent_id,
-                has_pr: meta.pr_sent,
+                pr: meta.pulls.last().cloned(),
             });
         }
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));

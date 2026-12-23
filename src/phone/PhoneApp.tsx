@@ -98,6 +98,7 @@ import { chooseOutcome, pickerMatches, pickerRows, workInRows, type PickerRow } 
 import { buildNotice, dotState, helperNotice } from "../hostFacts";
 import type { HostConnection } from "../hostConnections";
 import { workspaceFamily, workspaceHost } from "../hostSession";
+import { PullMark } from "../PullMark";
 import { openPhoneHost, type PhoneHost } from "../phoneBackend";
 import { PhoneTerminal } from "./PhoneTerminal";
 import { phoneShell } from "../phoneShell";
@@ -128,7 +129,7 @@ import { PairSheet } from "./PairSheet";
 import { PhoneLibrary } from "./PhoneLibrary";
 import { ComposerPanel, type ComposerAttachment } from "./ComposerPanel";
 import { composerPlanDisabledReason, readCapturedFiles, readClipboardFiles, setPlanBeforeContinuation } from "./composerPanelModel";
-import { ThreadList } from "./ThreadList";
+import { ThreadList, WithPull } from "./ThreadList";
 import { chatOutboxRows, chatRights, chatRoute, machineThreadKey, pickOpenPane, projectChats, threadKey, type ChatRights } from "./chatRoutes";
 import { parseAbandon, promoteHolds, promoteKey, promoteRequest, readPromoteTickets, settleForPromote, withoutTicket, writePromoteTickets } from "../chatPromote.ts";
 import { CHAT_CATALOG_KEY, LEGACY_GATEWAY_KEY, LEGACY_HISTORY_KEY, botNames, chatRows, chatTitle, findRoom, legacyChats, legacyEntries, newChatStart, parseChatEntry, parseChatList, parseChatProfiles, promotedWork, readCatalog, rememberLast, withListedChatResponse, withoutHosts, withRoom, type ChatCatalog, type ChatEntry, type ChatProfile, type LegacyChat } from "../chatCatalog";
@@ -3642,11 +3643,11 @@ export function PhoneApp() {
     rows: promotedWork(chatView, hostId)
       .filter(row => !panes.some(pane => pane.id === row.id && sessionHost(pane) === hostId))
       .map((row) => (
-      <button key={row.id} type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
+      <WithPull key={row.id} pull={row.pr}><button type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
         onContextMenu={(event) => { event.preventDefault(); setChatSheet({ kind: "work-menu", hostId: row.hostId, id: row.id }); }}>
-        <span className="ph-tl-l1"><span className="ph-tl-name">{row.title}</span><span className="ph-tl-age">{row.updatedAt ? ageWords(Date.now() - row.updatedAt) : "New"}</span></span>
+        <span className="ph-tl-l1"><span className="ph-tl-name">{row.title}</span>{row.pr && <PullMark pull={row.pr} />}<span className="ph-tl-age">{row.updatedAt ? ageWords(Date.now() - row.updatedAt) : "New"}</span></span>
         <span className="ph-tl-l2"><span className="ph-tl-where">{row.promotedFrom ? "From a chat · " : "Work · "}{row.folderName ?? row.cwd}</span></span>
-      </button>
+      </button></WithPull>
     )),
   })).filter((item) => item.rows.length > 0);
   /** The chat a sheet acts on: the one it was opened for from the list, else the open chat. */

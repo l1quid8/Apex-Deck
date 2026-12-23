@@ -16,6 +16,8 @@ import { MenuList, type MenuAnchor, type MenuEntry } from "./Menu";
 import { HoverCard, ProjectCard, ThreadCard, useHoverCard } from "./HoverCards";
 import { Glyph, ProjectFolder } from "./SidebarIcons";
 import { DeckIcon } from "./DeckIcon";
+import { PullMark } from "./PullMark";
+import { pullWords, type ThreadPull } from "./pullRequest.ts";
 import { ThreadName } from "./ThreadName";
 import { WorkspaceHostMenu } from "./WorkspaceHostMenu";
 import { shortcutList } from "./shortcuts";
@@ -58,6 +60,7 @@ export interface ProjectSidebarProps {
   projectMenu(workspace: Workspace): MenuEntry[];
   onOpenPane(pane: Pane): void;
   onTogglePin(pane: Pane): void;
+  onOpenPull(pull: ThreadPull): void;
   onRenamePane(id: string, title: string): void;
   onRenameWorkspace(id: string, name: string): void;
   onProjectClick(workspace: Workspace): void;
@@ -268,18 +271,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
             <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
           </svg>
         )}
-        {pane.kind === "chat" && pane.hasPr ? (
-          <span
-            className={`pane-row-pr ${sub?.folded && sub?.hasChildAttention && status === "idle" ? "needs" : status}`}
-            role="img"
-            aria-label={status === "idle" ? "Pull request" : `Pull request · ${status}`}
-            title={status === "idle" ? "Pull request sent from this thread" : `Pull request · ${status}`}
-          >
-            <DeckIcon name="pull-request" size={13} />
-          </span>
-        ) : (
-          <span className={`dot ${sub?.folded && sub?.hasChildAttention && status === "idle" ? "needs" : status}`} title={status} />
-        )}
+        <span className={`dot ${sub?.folded && sub?.hasChildAttention && status === "idle" ? "needs" : status}`} title={status} />
         {/* Pinned and Recents: a sub-thread sits away from its parent, so its ↳ goes between the dot and the title. */}
         {flat && !sub && pane.parentId && (
           <svg className="sub-thread-mark inline" aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
@@ -288,6 +280,12 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
         )}
         {pane.kind === "chat" ? <span className="pane-row-clip">{title}</span> : title}
         {program && <span className="program-title">· {program}</span>}
+        {pane.kind === "chat" && pane.pr && (
+          <button type="button" className="pane-row-pull" title={`${pullWords(pane.pr)}. Click to open it on GitHub.`} aria-label={`Open ${pullWords(pane.pr)}`}
+            onClick={(event) => { event.stopPropagation(); props.onOpenPull(pane.pr!); }} onKeyDown={(event) => event.stopPropagation()}>
+            <PullMark pull={pane.pr} />
+          </button>
+        )}
         {flag && <span className={`flag ${flag.kind}`} title={flag.note}>{flagLabel(flag.kind)}</span>}
         {pane.unread && <span className="unread-mark" role="img" aria-label="Unread" title="Unread" />}
         {flat && hostId !== "local" && <span className="globe-end" title={hostName(hostId)} style={{ color: tints.get(hostId) }}><Glyph name="globe" size={14} /></span>}

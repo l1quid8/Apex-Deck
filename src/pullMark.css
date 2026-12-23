@@ -1,0 +1,11 @@
+/* A pull request's state, in GitHub's own colours (Primer's --fgColor-open, -draft, -done and -closed),
+   so an icon here means what it means there. Grey without a state yet. */
+:root { --pull-open: #3fb950; --pull-draft: #9198a1; --pull-merged: #ab7df8; --pull-closed: #f85149; }
+:root[data-deck-light="true"] { --pull-open: #1a7f37; --pull-draft: #59636e; --pull-merged: #8250df; --pull-closed: #d1242f; }
+
+.pull-mark { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pull-mark svg { width: 1.1em; height: 1.1em; flex: none; }
+.pull-mark.open svg { color: var(--pull-open); }
+.pull-mark.draft svg { color: var(--pull-draft); }
+.pull-mark.merged svg { color: var(--pull-merged); }
+.pull-mark.closed svg { color: var(--pull-closed); }

@@ -472,38 +472,10 @@ html[data-platform="windows"] .titlebar {
   background: transparent;
   border: 1px solid var(--muted);
 }
-.pane-row-pr {
-  width: 13px;
-  height: 13px;
-  margin-inline: -3px;
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--muted);
-}
-.pane-row.focused .pane-row-pr.idle,
-.pane-row.on-canvas .pane-row-pr.idle {
-  color: color-mix(in srgb, var(--text) 72%, var(--muted));
-}
-.pane-row-pr.working {
-  color: var(--accent);
-}
-.pane-row-pr.needs,
-.pane-row-pr.needs_input {
-  color: var(--warn);
-  animation: pr-needs-you 1.6s ease-in-out infinite;
-}
-.pane-row-pr.failed {
-  color: var(--danger);
-}
-.pane-row-pr.done {
-  color: var(--brand-cyan);
-}
-@keyframes pr-needs-you {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.45; }
-}
+/* A thread's pull request, right of its title. The dot on the left stays the agents' own. */
+.pane-row > .pane-row-pull { display: inline-flex; flex: none; min-height: 0; margin: -5px -4px; padding: 5px 4px; border: 0; background: transparent; }
+.pane-row > .pane-row-pull .pull-mark { font-size: 11px; }
+.pane-row > .pane-row-pull:hover .pull-mark { color: var(--text); }
 
 .canvas {
   flex: 1;
@@ -2323,7 +2295,7 @@ button.icon.small { min-width: 26px; min-height: 26px; }
   white-space: nowrap;
 }
 @media (prefers-reduced-motion: reduce) {
-  .dot.needs_input, .pane-row-pr.needs, .pane-row-pr.needs_input { animation: none; }
+  .dot.needs_input { animation: none; }
 }
 
 /* Anchor message menus to completed responses. */
