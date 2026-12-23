@@ -1006,8 +1006,14 @@ html[data-platform="windows"] .titlebar {
   padding: 24px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
   scroll-padding: 24px;
+}
+.transcript-content {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
 }
 .empty {
   margin: auto;
@@ -4667,7 +4673,7 @@ button.mod-status:hover { color: var(--text); }
   scroll-padding-bottom: 24px;
 }
 
-.thread-chat.thread-landing .transcript > .empty {
+.thread-chat.thread-landing .transcript-content > .empty {
   flex-shrink: 0;
 }
 
