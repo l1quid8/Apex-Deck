@@ -662,6 +662,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     // neither consume the whole step budget nor cause unbounded model calls. Live keeps its original limits.
     let mut repaint_retries = 0;
     let mut text_only_noticed = false;
+    let mut prev_unverified = false;
     let (mut step_no, mut voided) = (0usize, 0u8);
     for _ in 0..ROUND_LIMIT {
         run.alive(gen)?;
@@ -809,6 +810,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 return run.end(gen, "warn", "view_changed", "The screen changed before I could act");
             }
             // Only plain acts follow in one answer, and Return only as the very last of them.
+            prev_unverified = false;
             let list: Vec<&Verb> = std::iter::once(&decision.proposal.verb).chain(decision.more.iter().map(|p| &p.verb)).collect();
             let returns = |v: &Verb| matches!(v, Verb::PressKey { keys } if is_return(keys) || submits(keys).is_some());
             if !list[..list.len() - 1].iter().any(|v| returns(v)) {
@@ -1000,9 +1002,11 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             }
         }
         run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Ask => "ask", Risk::Never(_) => "never" },"full_access":full_access}));
-        if extra && risk != Risk::Routine && !(full_access && risk == Risk::Ask) {
-            // A step that needs a decision is never carried along behind another one.
+        if extra && risk != Risk::Routine && (prev_unverified || !(full_access && risk == Risk::Ask)) {
+            // A step that needs a decision is never carried along behind another one,
+            // and a consequential queued step requires verified prerequisite results.
             queue.clear();
+            prev_unverified = false;
             run.core.lock().unwrap().plan.note("The rest of your last answer was not done. Choose the next step from what is there now.".into());
             continue;
         }
@@ -1095,8 +1099,12 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         match receipt.status {
             _ if confirmed => (stuck, moved, waits) = (0, 0, 0),
-            // Clicks and keys are seldom proven. What follows in the same answer still has to find its own control.
-            ReceiptStatus::NotChecked if receipt.effects >= 1 && !queue.is_empty() && same_place(&observation, &queue[0].seen) => (moved, waits) = (0, 0),
+            // Clicks and keys are seldom proven. What follows in the same answer still has to find its own control,
+            // and consequential queued actions still require verified prerequisites.
+            ReceiptStatus::NotChecked if receipt.effects >= 1 && !queue.is_empty() && same_place(&observation, &queue[0].seen) => {
+                prev_unverified = true;
+                (moved, waits) = (0, 0);
+            }
             // Delivery may be partial: pause for the person, never go on by itself.
             ReceiptStatus::Uncertain => return held(run, gen),
             ReceiptStatus::Refused if receipt.detail.starts_with("fence_closed") || receipt.detail.starts_with("not_approved") =>
