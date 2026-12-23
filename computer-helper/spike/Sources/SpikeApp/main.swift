@@ -14,14 +14,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
   var cursorOverlayItem: NSMenuItem!
   var awayItem: NSMenuItem!
   var signalSources: [DispatchSourceSignal] = []
+  private var terminationPending = false
   func applicationDidFinishLaunching(_ notification: Notification) {
-    // Handle SIGTERM/SIGINT so shutdown releases any in-flight click/drag before exit.
+    // Handle SIGTERM/SIGINT so shutdown releases any in-flight click/drag/key before exit.
     for sig in [SIGTERM, SIGINT] {
       signal(sig, SIG_IGN)
       let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
       source.setEventHandler { [weak self] in
-        self?.server.stopIsolatedRun()
-        app.terminate(nil)
+        self?.requestTermination()
       }
       source.resume()
       signalSources.append(source)
@@ -99,8 +99,43 @@ final class Delegate: NSObject, NSApplicationDelegate {
     }) }
     setupPanel?.show()
   }
+  private func requestTermination() {
+    server.stopIsolatedRun()
+    if !InputPressTracker.shared.isHeld {
+      app.terminate(nil)
+      return
+    }
+    guard !terminationPending else { return }
+    terminationPending = true
+    DispatchQueue.global(qos: .userInitiated).async {
+      while InputPressTracker.shared.isHeld {
+        InputPressTracker.shared.drainAndRelease(timeout: 0.2)
+      }
+      DispatchQueue.main.async {
+        self.terminationPending = false
+        app.terminate(nil)
+      }
+    }
+  }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    server.stopIsolatedRun()
+    guard InputPressTracker.shared.isHeld else { return .terminateNow }
+    if !terminationPending {
+      terminationPending = true
+      DispatchQueue.global(qos: .userInitiated).async {
+        while InputPressTracker.shared.isHeld {
+          InputPressTracker.shared.drainAndRelease(timeout: 0.2)
+        }
+        DispatchQueue.main.async {
+          self.terminationPending = false
+          sender.reply(toApplicationShouldTerminate: true)
+        }
+      }
+    }
+    return .terminateLater
+  }
   func applicationWillTerminate(_ notification: Notification) { server.stopIsolatedRun() }
-  @objc func quit() { server.stopIsolatedRun(); app.terminate(nil) }
+  @objc func quit() { requestTermination() }
 }
 let delegate = Delegate(); app.delegate = delegate; app.run()
 #endif

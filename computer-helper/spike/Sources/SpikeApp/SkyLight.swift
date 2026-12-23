@@ -265,10 +265,20 @@ enum SkyLight {
   /// Once the primary key is down, only its matching release goes to
   /// this same process, including when a hold ends in cancellation.
   static func deliverPair(_ pid: pid_t, down: CGEvent, up: CGEvent, check: () throws -> Void,
-    post: (pid_t,CGEvent) -> Void, hold: () throws -> Void) throws {
+    post: (pid_t,CGEvent) -> Void, hold: () throws -> Void,
+    tracker: InputPressTracker = .shared) throws {
     try check()
+    let keyCode = CGKeyCode(down.getIntegerValueField(.keyboardEventKeycode))
+    let token = tracker.beginKeyDown(keyCode: keyCode, flags: up.flags, pid: pid, attachAuth: true, prebuiltUp: up)
+    var posted = false
+    defer {
+      if posted, tracker.claimRelease(token) {
+        defer { tracker.finishRelease(token) }
+        post(pid, up)
+      }
+    }
     post(pid, down)
-    defer { post(pid, up) }
+    posted = true
     try hold()
   }
 

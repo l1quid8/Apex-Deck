@@ -18,6 +18,7 @@ final class InputPressTracker {
     let unicode: [UniChar]?
     let pid: pid_t?
     let attachAuth: Bool
+    let prebuiltUp: CGEvent?
   }
   enum HeldEvent {
     case mouse(HeldPress)
@@ -41,11 +42,11 @@ final class InputPressTracker {
   }
 
   @discardableResult
-  func beginKeyDown(keyCode: CGKeyCode, flags: CGEventFlags, unicode: [UniChar]? = nil, pid: pid_t? = nil, attachAuth: Bool = false) -> UInt64 {
+  func beginKeyDown(keyCode: CGKeyCode, flags: CGEventFlags, unicode: [UniChar]? = nil, pid: pid_t? = nil, attachAuth: Bool = false, prebuiltUp: CGEvent? = nil) -> UInt64 {
     cond.lock(); defer { cond.unlock() }
     let token = nextToken
     nextToken += 1
-    active[token] = .key(HeldKey(keyCode: keyCode, flags: flags, unicode: unicode, pid: pid, attachAuth: attachAuth))
+    active[token] = .key(HeldKey(keyCode: keyCode, flags: flags, unicode: unicode, pid: pid, attachAuth: attachAuth, prebuiltUp: prebuiltUp))
     inFlight += 1
     return token
   }
@@ -89,13 +90,21 @@ final class InputPressTracker {
       up.setIntegerValueField(.mouseEventClickState, value: press.clickState)
       up.post(tap: .cghidEventTap)
     case .key(let key):
-      guard let up = CGEvent(keyboardEventSource: nil, virtualKey: key.keyCode, keyDown: false) else { return }
-      up.flags = key.flags
-      if let unicode = key.unicode, !unicode.isEmpty {
-        up.keyboardSetUnicodeString(stringLength: unicode.count, unicodeString: unicode)
+      let up: CGEvent
+      if let prebuiltUp = key.prebuiltUp {
+        up = prebuiltUp
+      } else {
+        guard let created = CGEvent(keyboardEventSource: nil, virtualKey: key.keyCode, keyDown: false) else { return }
+        created.flags = key.flags
+        if let unicode = key.unicode, !unicode.isEmpty {
+          created.keyboardSetUnicodeString(stringLength: unicode.count, unicodeString: unicode)
+        }
+        up = created
       }
       if let pid = key.pid {
-        if !SkyLight.postToPid(pid, event: up, attachAuth: key.attachAuth) {
+        // Prebuilt up events from postKeyPair are already authenticated; don't re-auth.
+        let needsAuth = key.prebuiltUp == nil && key.attachAuth
+        if !SkyLight.postToPid(pid, event: up, attachAuth: needsAuth) {
           up.postToPid(pid)
         }
       } else {
@@ -1130,17 +1139,37 @@ final class Input {
   /// Live replace_field only (foreground). Posts one Unicode key event pair with the real keyboard;
   /// callers keep `units` ≤ 16 UTF-16 units. Additive: no existing signature or behaviour changed.
   func postForegroundText(_ units: [UInt16]) throws {
-    try postTextPair(units) { try postGlobal($0) }
+    try postTextPair(units, pid: nil, attachAuth: false) { try postGlobal($0) }
   }
   #if APEX_DRIVER_PRACTICE
   func postPracticeText(_ units: [UInt16], pid: pid_t) throws {
-    try postTextPair(units) { try postBackground($0, pid: pid, attachAuth: true) }
+    try postTextPair(units, pid: pid, attachAuth: true) { try postBackground($0, pid: pid, attachAuth: true) }
   }
   #endif
-  private func postTextPair(_ units: [UInt16], post: (CGEvent) throws -> Void) throws {
+  private func postTextPair(_ units: [UInt16], pid: pid_t?, attachAuth: Bool, post: (CGEvent) throws -> Void) throws {
     let (down,up) = try Self.textPair(units,source:source)
-    try post(down)
-    try post(up)
+    let token = InputPressTracker.shared.beginKeyDown(keyCode: 0, flags: [], unicode: units, pid: pid, attachAuth: attachAuth, prebuiltUp: up)
+    var posted = false
+    defer {
+      if posted, InputPressTracker.shared.claimRelease(token) {
+        defer { InputPressTracker.shared.finishRelease(token) }
+        try? post(up)
+      }
+    }
+    do {
+      try post(down)
+      posted = true
+    } catch {
+      InputPressTracker.shared.cancelBeforePost(token)
+      throw error
+    }
+    if InputPressTracker.shared.claimRelease(token) {
+      defer { InputPressTracker.shared.finishRelease(token) }
+      posted = false
+      try post(up)
+    } else {
+      posted = false
+    }
   }
 
   private static func textPair(_ units: [UInt16], source: CGEventSource?) throws -> (CGEvent,CGEvent) {

@@ -73,4 +73,69 @@ final class InputPressTrackerTests: XCTestCase {
     XCTAssertFalse(tracker.isHeld)
     XCTAssertFalse(tracker.claimRelease(token))
   }
+
+  func testDeliverPairIsTrackedByDrainAndNeverDuplicatesKeyUp() throws {
+    let tracker = InputPressTracker()
+    let down = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true))
+    let up = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false))
+    let enteredHold = DispatchSemaphore(value: 0)
+    let releaseHold = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    var events = [String]()
+    let lock = NSLock()
+
+    DispatchQueue.global().async {
+      try? SkyLight.deliverPair(4242, down: down, up: up, check: {}, post: { _, event in
+        lock.lock(); events.append(event.type == .keyDown ? "down" : "up"); lock.unlock()
+      }, hold: {
+        enteredHold.signal()
+        releaseHold.wait()
+      }, tracker: tracker)
+      done.signal()
+    }
+
+    XCTAssertEqual(enteredHold.wait(timeout: .now() + 1.0), .success)
+    XCTAssertTrue(tracker.isHeld, "deliverPair must be tracked between key-down and key-up")
+
+    var fallbackCount = 0
+    let clean = tracker.drainAndRelease(timeout: 0.05) { event in
+      fallbackCount += 1
+      if case let .key(held) = event {
+        XCTAssertEqual(held.keyCode, 36)
+        XCTAssertEqual(held.pid, 4242)
+        XCTAssertNotNil(held.prebuiltUp)
+      } else {
+        XCTFail("Expected key release event from deliverPair")
+      }
+    }
+    XCTAssertFalse(clean, "Shutdown must not report clean between key-down and key-up in deliverPair")
+    XCTAssertEqual(fallbackCount, 1)
+    XCTAssertFalse(tracker.isHeld)
+
+    releaseHold.signal()
+    XCTAssertEqual(done.wait(timeout: .now() + 1.0), .success)
+    lock.lock()
+    XCTAssertEqual(events, ["down"], "Stalled deliverPair must not post a duplicate key-up after drain released it")
+    lock.unlock()
+  }
+
+  func testDrainReturnsNotCleanWhileClaimedReleaseIsUnfinished() {
+    let tracker = InputPressTracker()
+    let token = tracker.beginKeyDown(keyCode: 36, flags: [])
+    XCTAssertTrue(tracker.claimRelease(token))
+    XCTAssertTrue(tracker.isHeld, "Claimed release not yet finished must keep isHeld true")
+
+    var fallbackCount = 0
+    let clean = tracker.drainAndRelease(timeout: 0.05) { _ in
+      fallbackCount += 1
+    }
+    XCTAssertFalse(clean, "Shutdown must not report clean while a claimed release is unfinished")
+    XCTAssertEqual(fallbackCount, 0, "Must not emit duplicate fallback while caller owns release")
+    XCTAssertTrue(tracker.isHeld)
+
+    tracker.finishRelease(token)
+    XCTAssertFalse(tracker.isHeld)
+    XCTAssertTrue(tracker.drainAndRelease(timeout: 0.05) { _ in fallbackCount += 1 })
+    XCTAssertEqual(fallbackCount, 0)
+  }
 }

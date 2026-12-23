@@ -72,7 +72,9 @@ final class Server {
   }
   func startIsolatedRun() -> Bool { false } // Session authority always comes from the signed daemon.
   /// `takeover` also holds new turns back until the away-mode lock is confirmed.
-  func stopIsolatedRun(takeover: Bool = false, screenLocked: Bool = false) {
+  /// Returns `true` when no tracked mouse/keyboard press or claimed release remains in flight.
+  @discardableResult
+  func stopIsolatedRun(takeover: Bool = false, screenLocked: Bool = false) -> Bool {
     #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
     driver.stop(reason: takeover || screenLocked ? .screenLockOrAway : .sessionEnded)
     #endif
@@ -84,12 +86,13 @@ final class Server {
     activity.stopAll()
     lease.releaseAll()
     electron.releaseAll()
-    // Ensure any in-flight click/drag finishes its mouse-up (or emits one) before shutdown returns.
-    InputPressTracker.shared.drainAndRelease(timeout: 0.5)
+    // Ensure any in-flight click/drag/key finishes its release (or emits one) before shutdown returns.
+    let released = InputPressTracker.shared.drainAndRelease(timeout: 0.5)
     for turn in stopped {
       guard let fd = turn["control"] as? Int32, fd >= 0, let params = turn["params"] as? [String: Any] else { continue }
       DispatchQueue.global().async { self.send(["jsonrpc": "2.0", "method": "unified/stop", "params": params], fd); close(fd) }
     }
+    return released && !InputPressTracker.shared.isHeld
   }
   /// A failed reply closes the bot's connection, so only Stop or cancellation may fail one.
   func replyCheck(_ state: ClientSession, _ request: String) throws {
