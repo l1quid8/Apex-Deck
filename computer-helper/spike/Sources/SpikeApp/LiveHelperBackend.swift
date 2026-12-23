@@ -932,7 +932,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       // A toolbar alone cannot rule out a password field on our page.
       let needsPage = wantImage && ElectronAccess.bundled(t.app)
       read = projector.read(window: t.window, windowID: t.windowID, frame: frame,
-        checkImage: wantImage, requireWebArea: needsPage)
+        budget: wantImage ? 3.0 : 1.5, checkImage: wantImage, requireWebArea: needsPage)
       axTimedOut = read.timedOut
       if read.ax.elements.count != lastElementCount, lastElementCount >= 0 { capture.noteScene(.axStructure) }
       lastElementCount = read.ax.elements.count
@@ -958,7 +958,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         } else if #available(macOS 14.0, *) {
           if let image = freshWindow() {
             let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
-              checkImage: true, requireWebArea: needsPage)
+              budget: 2.0, checkImage: true, requireWebArea: needsPage, includeMetadata: false)
             if after.timedOut { axTimedOut = true }
             withheld = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: state.bounds ?? frame,
               after: after.ax, same: Self.identical)

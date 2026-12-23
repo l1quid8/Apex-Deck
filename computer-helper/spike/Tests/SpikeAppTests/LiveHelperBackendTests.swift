@@ -583,6 +583,29 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertEqual(axFailed.skipReason(requireWebArea: false), .incompleteAX)
   }
 
+  func testProjectorBatchValueClassificationAndNodeCap() {
+    XCTAssertGreaterThanOrEqual(LiveProjector.maxNodes, 40_000)
+    XCTAssertEqual(LiveProjector.classifyBatchValue("AXButton" as CFString), .present)
+    var point = CGPoint(x: 10, y: 20)
+    let pointValue = AXValueCreate(.cgPoint, &point)!
+    XCTAssertEqual(LiveProjector.classifyBatchValue(pointValue), .present)
+
+    for absentError in [AXError.noValue, AXError.attributeUnsupported] {
+      var err = absentError
+      let axErr = AXValueCreate(.axError, &err)!
+      XCTAssertEqual(LiveProjector.classifyBatchValue(axErr), .absent)
+    }
+    for failedError in [AXError.cannotComplete, AXError.invalidUIElement, AXError.failure] {
+      var err = failedError
+      let axErr = AXValueCreate(.axError, &err)!
+      XCTAssertEqual(LiveProjector.classifyBatchValue(axErr), .failed)
+    }
+
+    XCTAssertEqual(LiveProjector.decodeValueText("hello" as CFString), "hello")
+    XCTAssertEqual(LiveProjector.decodeValueText(NSNumber(value: 42)), "42")
+    XCTAssertNil(LiveProjector.decodeValueText(nil))
+  }
+
   func testCaptureSizeRoundsSoItNeverFallsShortOfTheGeometry() throws {
     var checked = 0
     for w in stride(from: 301.0, through: 977.0, by: 23.7) {

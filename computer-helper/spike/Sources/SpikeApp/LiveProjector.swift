@@ -8,8 +8,51 @@ import UniformTypeIdentifiers
 /// Reads the bound window's AX tree (read-only, bounded) and builds the §3.2 projection.
 /// The only SpikeApp piece of h4; every decision lives in SpikeCore and is tested there.
 final class LiveProjector {
-  static let maxDepth = 24, maxNodes = 8000, maxJPEGBytes = 1_500_000
+  /// Rich Electron and browser windows routinely exceed 8,000 AX nodes.
+  /// Raise the safety-scan cap while still walking every node to preserve protected-field checks.
+  static let maxDepth = 24, maxNodes = 40_000, maxJPEGBytes = 1_500_000
   static let longEdge = 1280.0
+
+  enum BatchSlot: Equatable {
+    case present
+    case absent
+    case failed
+  }
+
+  /// Distinguish missing AX attributes (normal on leaves) from real read errors.
+  static func classifyBatchValue(_ value: AnyObject) -> BatchSlot {
+    let cf = value as CFTypeRef
+    guard CFGetTypeID(cf) == AXValueGetTypeID(),
+      AXValueGetType(cf as! AXValue) == .axError else { return .present }
+    var error = AXError.failure
+    if AXValueGetValue(cf as! AXValue, .axError, &error),
+      error == .attributeUnsupported || error == .noValue {
+      return .absent
+    }
+    return .failed
+  }
+
+  private static let imageNodeKeys: CFArray = [
+    kAXRoleAttribute, kAXSubroleAttribute, kAXChildrenAttribute,
+  ] as [CFString] as CFArray
+  private static let geometryEnabledKeys: CFArray = [
+    kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute,
+  ] as [CFString] as CFArray
+  private static let displayMetadataKeys: CFArray = [
+    kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+  ] as [CFString] as CFArray
+
+  private static func unpackRect(_ position: CFTypeRef?, _ size: CFTypeRef?) -> CGRect? {
+    guard let p = position, let s = size,
+      CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID()
+    else { return nil }
+    var point = CGPoint.zero
+    var cgSize = CGSize.zero
+    guard AXValueGetValue(p as! AXValue, .cgPoint, &point),
+      AXValueGetValue(s as! AXValue, .cgSize, &cgSize)
+    else { return nil }
+    return CGRect(origin: point, size: cgSize)
+  }
 
   static func deadline(now: Double, budget: Double, outer: Double?) -> Double {
     min(now + budget,outer ?? .infinity)
@@ -87,8 +130,11 @@ final class LiveProjector {
   }
 
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
+  /// Pass `includeMetadata: false` for coherence re-reads that discard `nodes` and only verify
+  /// privacy safety, window structure, and prioritized element identities.
   func read(window: AXUIElement, windowID: CGWindowID, frame: CGRect, budget: Double = 1.5, checkImage: Bool = false,
-    requireWebArea: Bool = false, forEdit: Bool = false, identify: Bool = false) -> Read {
+    requireWebArea: Bool = false, forEdit: Bool = false, identify: Bool = false,
+    includeMetadata: Bool = true) -> Read {
     var nodes: [LiveNode<AXUIElement>] = []
     var editTree: LiveEditScene<AXUIElement>.Tree = []
     var remainingUnits = 200_000
@@ -109,13 +155,45 @@ final class LiveProjector {
     // Leaf nodes commonly lack these attributes. An AX timeout or failed read
     // must not be mistaken for a leaf or a non-secure subrole.
     func imageAttribute(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
-      guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(.timeout); return nil }
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      guard remaining > 0 else { scan.incomplete(.timeout); return nil }
+      AXUIElementSetMessagingTimeout(e, Float(min(remaining, 0.1)))
       var result: CFTypeRef?
       switch AXUIElementCopyAttributeValue(e, key as CFString, &result) {
       case .success: return result
       case .attributeUnsupported, .noValue: return nil
-      default: scan.incomplete(.incompleteAX); return nil
+      default: scan.incomplete(ProcessInfo.processInfo.systemUptime >= deadline ? .timeout : .incompleteAX); return nil
       }
+    }
+    func imageBatch(_ e: AXUIElement, _ keys: CFArray, count: Int) -> [(CFTypeRef?, BatchSlot)]? {
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      guard remaining > 0 else { scan.incomplete(.timeout); return nil }
+      AXUIElementSetMessagingTimeout(e, Float(min(remaining, 0.1)))
+      var raw: CFArray?
+      guard AXUIElementCopyMultipleAttributeValues(e, keys, [], &raw) == .success,
+        let values = raw as? [AnyObject], values.count == count else {
+        scan.incomplete(ProcessInfo.processInfo.systemUptime >= deadline ? .timeout : .incompleteAX)
+        return nil
+      }
+      var out: [(CFTypeRef?, BatchSlot)] = []
+      out.reserveCapacity(count)
+      for item in values {
+        let slot = Self.classifyBatchValue(item)
+        if slot == .failed {
+          scan.incomplete(ProcessInfo.processInfo.systemUptime >= deadline ? .timeout : .incompleteAX)
+        }
+        out.append((slot == .present ? item as CFTypeRef : nil, slot))
+      }
+      return out
+    }
+    func optionalBatch(_ e: AXUIElement, _ keys: CFArray, count: Int) -> [CFTypeRef?]? {
+      let remaining = deadline - ProcessInfo.processInfo.systemUptime
+      guard remaining > 0 else { return nil }
+      AXUIElementSetMessagingTimeout(e, Float(min(remaining, 0.1)))
+      var raw: CFArray?
+      guard AXUIElementCopyMultipleAttributeValues(e, keys, [], &raw) == .success,
+        let values = raw as? [AnyObject], values.count == count else { return nil }
+      return values.map { Self.classifyBatchValue($0) == .present ? $0 as CFTypeRef : nil }
     }
     // `area`: the nearest scroll area above `e` (`LiveArea`), carried down so a list records the one it sits in.
     func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>) {
@@ -123,39 +201,76 @@ final class LiveProjector {
       guard visited < Self.maxNodes else { scan.incomplete(.nodeLimit); return }
       guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(.timeout); return }
       visited += 1
-      let role = string(e, kAXRoleAttribute) ?? ""
-      let subrole = checkImage ? imageAttribute(e, kAXSubroleAttribute) as? String : nil
-      if checkImage { scan.visit(role, subrole ?? "") }
+      let role: String
+      let subrole: String?
+      let rawChildren: CFTypeRef?
+      if checkImage {
+        guard let batch = imageBatch(e, Self.imageNodeKeys, count: 3) else { return }
+        role = batch[0].0 as? String ?? ""
+        let roleReadable = batch[0].1 != .failed
+        subrole = batch[1].0 as? String
+        if roleReadable {
+          scan.visit(role, subrole ?? "")
+        } else if Policy.protectedRole("AXGroup", subrole ?? "") {
+          scan.visit("AXGroup", subrole ?? "")
+        }
+        if practiceTables && role == "AXTable" {
+          rawChildren = imageAttribute(e, kAXVisibleRowsAttribute)
+        } else {
+          rawChildren = batch[2].0
+        }
+      } else {
+        role = string(e, kAXRoleAttribute) ?? ""
+        subrole = nil
+        let childrenKey = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
+        rawChildren = attr(e, childrenKey)
+      }
       if forEdit {
         guard scan.safe, !role.isEmpty, visited <= LiveObservationBuilder.maxElements,
           let attributes = LiveEditAttributes.read(e,remaining:&remainingUnits,identify:identify)
         else { scan.incomplete(.incompleteAX); return }
         editTree.append((e, role, subrole ?? "", depth, attributes))
       }
-      let zone = Self.zone(role: role, inherited: inherited, element: e)
-      if depth > 0, LiveObservationBuilder.allowedRoles.contains(role) || role == "AXSecureTextField",
-        let f = rect(e), f.intersects(frame) {
-        let actualSubrole = checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? "")
-        let value = Policy.protectedRole(role, actualSubrole) ? nil : Self.valueText(e)
-        let title = string(e, kAXTitleAttribute), description = string(e, kAXDescriptionAttribute)
-        let label = Self.label(role:role,subrole:actualSubrole,title:title,description:description) {
-          string(e,kAXPlaceholderValueAttribute)
+      let zone = Self.zone(role: role, inherited: inherited, element: e, subrole: subrole)
+      if depth > 0, LiveObservationBuilder.allowedRoles.contains(role) || role == "AXSecureTextField" {
+        let geom = optionalBatch(e, Self.geometryEnabledKeys, count: 3)
+        let frameOpt = geom.flatMap { Self.unpackRect($0[0], $0[1]) } ?? (geom == nil ? rect(e) : nil)
+        if let f = frameOpt, f.intersects(frame) {
+          let actualSubrole = checkImage ? (subrole ?? "") : (string(e, kAXSubroleAttribute) ?? "")
+          let enabledRead = geom != nil ? (geom![2] as? Bool) : (attr(e, kAXEnabledAttribute) as? Bool)
+          let value: String?
+          let title: String?
+          let description: String?
+          let label: String
+          let nodeActions: [String]
+          if includeMetadata {
+            let meta = optionalBatch(e, Self.displayMetadataKeys, count: 3)
+            value = Policy.protectedRole(role, actualSubrole) ? nil :
+              (meta != nil ? Self.decodeValueText(meta![0]) : Self.valueText(e))
+            title = meta != nil ? (meta![1] as? String) : string(e, kAXTitleAttribute)
+            description = meta != nil ? (meta![2] as? String) : string(e, kAXDescriptionAttribute)
+            label = Self.label(role:role,subrole:actualSubrole,title:title,description:description) {
+              string(e,kAXPlaceholderValueAttribute)
+            }
+            nodeActions = actions(e)
+          } else {
+            value = nil; title = nil; description = nil; label = ""; nodeActions = []
+          }
+          var node = LiveNode(role: role, subrole: actualSubrole, label: label,
+                              value: value, enabled: enabledRead ?? true, frame: f, actions: nodeActions, handle: e,
+                              zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
+          node.enabledRead = enabledRead
+          node.titleRead = title; node.descriptionRead = description
+          if includeMetadata, LiveArea<AXUIElement>.recorded.contains(role) { node.area = area }
+          nodes.append(node)
         }
-        let enabledRead = attr(e, kAXEnabledAttribute) as? Bool
-        var node = LiveNode(role: role, subrole: actualSubrole, label: label,
-                            value: value, enabled: enabledRead ?? true, frame: f, actions: actions(e), handle: e,
-                            zone: zone, focused: focusedElement.map { CFEqual($0, e) } ?? false)
-        node.enabledRead = enabledRead
-        node.titleRead = title; node.descriptionRead = description
-        if LiveArea<AXUIElement>.recorded.contains(role) { node.area = area }
-        nodes.append(node)
       }
-      let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
-      let raw = checkImage ? imageAttribute(e, children) : attr(e, children)
-      if let raw, !(raw is [AXUIElement]) { scan.incomplete(.incompleteAX) }
+      if checkImage, let rawChildren, !(rawChildren is [AXUIElement]) { scan.incomplete(.incompleteAX) }
       // Read exactly as every check before a wheel event reads it, so the two compare like for like.
-      let inner = area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
-      for kid in (raw as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1, zone: zone, area: inner) }
+      let inner = includeMetadata
+        ? area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
+        : .outside
+      for kid in (rawChildren as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1, zone: zone, area: inner) }
     }
     walk(window, depth: 0, zone: .body, area: .outside)
     // At most `maxElements`, most useful first (focus, sheets, toolbar, sidebar, enabled controls), in reading order.
@@ -178,13 +293,13 @@ final class LiveProjector {
   }
 
   /// Which region of the window `e` starts, so its descendants rank accordingly. A sheet stays a sheet.
-  static func zone(role: String, inherited: LiveZone, element e: AXUIElement) -> LiveZone {
+  static func zone(role: String, inherited: LiveZone, element e: AXUIElement, subrole: String? = nil) -> LiveZone {
     if inherited == .sheet { return .sheet }
     switch role {
     case "AXSheet", "AXDrawer", "AXPopover": return .sheet
     case "AXToolbar": return .toolbar
     case "AXOutline", "AXList", "AXScrollArea", "AXSplitGroup", "AXGroup":
-      let sub = string(e, kAXSubroleAttribute) ?? ""
+      let sub = subrole ?? string(e, kAXSubroleAttribute) ?? ""
       if sub == "AXSourceList" || sub == "AXSidebar" { return .sidebar }
     default: break
     }
@@ -199,11 +314,15 @@ final class LiveProjector {
     }.count
   }
 
-  static func valueText(_ e: AXUIElement) -> String? {
-    guard let v = attr(e, kAXValueAttribute) else { return nil }
+  static func decodeValueText(_ v: CFTypeRef?) -> String? {
+    guard let v else { return nil }
     if let s = v as? String { return s }
     if let n = v as? NSNumber { return "\(n)" }
     return nil
+  }
+
+  static func valueText(_ e: AXUIElement) -> String? {
+    decodeValueText(attr(e, kAXValueAttribute))
   }
 
   /// Builds the observation, installs the table (latest view only) and returns the projection.
