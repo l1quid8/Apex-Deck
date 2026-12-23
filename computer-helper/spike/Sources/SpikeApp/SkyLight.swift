@@ -269,7 +269,7 @@ enum SkyLight {
     tracker: InputPressTracker = .shared) throws {
     try check()
     let keyCode = CGKeyCode(down.getIntegerValueField(.keyboardEventKeycode))
-    let token = tracker.beginKeyDown(keyCode: keyCode, flags: up.flags, pid: pid, attachAuth: true, prebuiltUp: up)
+    let token = tracker.beginKeyDown(keyCode: keyCode, flags: up.flags, pid: pid, attachAuth: true, prebuiltUp: up, downPosted: false)
     var posted = false
     defer {
       if posted, tracker.claimRelease(token) {
@@ -278,6 +278,7 @@ enum SkyLight {
       }
     }
     post(pid, down)
+    tracker.markDownPosted(token)
     posted = true
     try hold()
   }

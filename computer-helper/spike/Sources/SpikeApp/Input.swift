@@ -25,30 +25,46 @@ final class InputPressTracker {
     case key(HeldKey)
   }
 
+  private struct Entry {
+    let event: HeldEvent
+    var posted: Bool
+  }
+
   static let shared = InputPressTracker()
   private let cond = NSCondition()
   private var nextToken: UInt64 = 1
-  private var active = [UInt64: HeldEvent]()
+  private var active = [UInt64: Entry]()
   private var inFlight = 0
 
   @discardableResult
-  func beginMouseDown(upType: CGEventType, button: CGMouseButton, point: CGPoint, clickState: Int64) -> UInt64 {
+  func beginMouseDown(upType: CGEventType, button: CGMouseButton, point: CGPoint, clickState: Int64, downPosted: Bool = true) -> UInt64 {
     cond.lock(); defer { cond.unlock() }
     let token = nextToken
     nextToken += 1
-    active[token] = .mouse(HeldPress(upType: upType, button: button, point: point, clickState: clickState))
+    active[token] = Entry(event: .mouse(HeldPress(upType: upType, button: button, point: point, clickState: clickState)), posted: downPosted)
     inFlight += 1
     return token
   }
 
   @discardableResult
-  func beginKeyDown(keyCode: CGKeyCode, flags: CGEventFlags, unicode: [UniChar]? = nil, pid: pid_t? = nil, attachAuth: Bool = false, prebuiltUp: CGEvent? = nil) -> UInt64 {
+  func beginKeyDown(keyCode: CGKeyCode, flags: CGEventFlags, unicode: [UniChar]? = nil, pid: pid_t? = nil, attachAuth: Bool = false, prebuiltUp: CGEvent? = nil, downPosted: Bool = true) -> UInt64 {
     cond.lock(); defer { cond.unlock() }
     let token = nextToken
     nextToken += 1
-    active[token] = .key(HeldKey(keyCode: keyCode, flags: flags, unicode: unicode, pid: pid, attachAuth: attachAuth, prebuiltUp: prebuiltUp))
+    active[token] = Entry(event: .key(HeldKey(keyCode: keyCode, flags: flags, unicode: unicode, pid: pid, attachAuth: attachAuth, prebuiltUp: prebuiltUp)), posted: downPosted)
     inFlight += 1
     return token
+  }
+
+  /// Marks a previously registered pending down event as actually posted so
+  /// `drainAndRelease` knows a matching fallback release is now safe and ordered.
+  func markDownPosted(_ token: UInt64) {
+    cond.lock()
+    if active[token] != nil {
+      active[token]?.posted = true
+      cond.broadcast()
+    }
+    cond.unlock()
   }
 
   /// Claims ownership of a still-active press so the caller emits the release event.
@@ -129,8 +145,11 @@ final class InputPressTracker {
       cond.unlock()
       return clean
     }
-    let remaining = active.sorted(by: { $0.key < $1.key }).map { $0.value }
-    active.removeAll()
+    // Only emit fallback release events for presses whose down event has already
+    // been posted. Pending down events stay tracked (keeping `isHeld == true` and
+    // returning `false`) so a fallback up can never fire before its down event.
+    let postedKeys = active.filter { $0.value.posted }.keys.sorted()
+    let remaining = postedKeys.compactMap { active.removeValue(forKey: $0)?.event }
     cond.unlock()
 
     for item in remaining {
@@ -577,9 +596,10 @@ final class Input {
         if keepPointer || keepFocus {
           try Self.commitPointer(idle:{ Self.idlePointer(point) },finalCheck:finalCheck,willSend:willPress)
         } else { try willPress() }
-        let token = InputPressTracker.shared.beginMouseDown(upType: up, button: mouse, point: point, clickState: Int64(i))
+        let token = InputPressTracker.shared.beginMouseDown(upType: up, button: mouse, point: point, clickState: Int64(i), downPosted: false)
         do {
           try postGlobal(d)
+          InputPressTracker.shared.markDownPosted(token)
           activeClickToken = token
         } catch {
           InputPressTracker.shared.cancelBeforePost(token)
@@ -678,9 +698,10 @@ final class Input {
         }
       }
     }
-    let token = InputPressTracker.shared.beginMouseDown(upType: .leftMouseUp, button: .left, point: from, clickState: 1)
+    let token = InputPressTracker.shared.beginMouseDown(upType: .leftMouseUp, button: .left, point: from, clickState: 1, downPosted: false)
     do {
       try postGlobal(mouseEvent(.leftMouseDown, from, .left))
+      InputPressTracker.shared.markDownPosted(token)
       fgToken = token
     } catch {
       InputPressTracker.shared.cancelBeforePost(token)
@@ -798,7 +819,7 @@ final class Input {
     let upFlags = up.flags
     if mode == .background {
       try beforePost()
-      let token = InputPressTracker.shared.beginKeyDown(keyCode: code, flags: upFlags, pid: pid, attachAuth: true)
+      let token = InputPressTracker.shared.beginKeyDown(keyCode: code, flags: upFlags, pid: pid, attachAuth: true, downPosted: false)
       var posted = false
       defer {
         if posted, InputPressTracker.shared.claimRelease(token) {
@@ -808,6 +829,7 @@ final class Input {
       }
       do {
         try postBackground(down, pid: pid, attachAuth: true)
+        InputPressTracker.shared.markDownPosted(token)
         posted = true
       } catch {
         InputPressTracker.shared.cancelBeforePost(token)
@@ -833,7 +855,7 @@ final class Input {
       #endif
     }
     try beforePost()
-    let token = InputPressTracker.shared.beginKeyDown(keyCode: code, flags: upFlags)
+    let token = InputPressTracker.shared.beginKeyDown(keyCode: code, flags: upFlags, downPosted: false)
     var posted = false
     defer {
       if posted, InputPressTracker.shared.claimRelease(token) {
@@ -843,6 +865,7 @@ final class Input {
     }
     do {
       try postGlobal(down)
+      InputPressTracker.shared.markDownPosted(token)
       posted = true
     } catch {
       InputPressTracker.shared.cancelBeforePost(token)
@@ -994,7 +1017,7 @@ final class Input {
       down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
       up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
       if mode == .background {
-        let token = InputPressTracker.shared.beginKeyDown(keyCode: 0, flags: [], unicode: chunk, pid: pid, attachAuth: true)
+        let token = InputPressTracker.shared.beginKeyDown(keyCode: 0, flags: [], unicode: chunk, pid: pid, attachAuth: true, downPosted: false)
         var posted = false
         defer {
           if posted, InputPressTracker.shared.claimRelease(token) {
@@ -1004,6 +1027,7 @@ final class Input {
         }
         do {
           try postBackground(down, pid: pid, attachAuth: true)
+          InputPressTracker.shared.markDownPosted(token)
           posted = true
         } catch {
           InputPressTracker.shared.cancelBeforePost(token)
@@ -1018,7 +1042,7 @@ final class Input {
           posted = false
         }
       } else {
-        let token = InputPressTracker.shared.beginKeyDown(keyCode: 0, flags: [], unicode: chunk)
+        let token = InputPressTracker.shared.beginKeyDown(keyCode: 0, flags: [], unicode: chunk, downPosted: false)
         var posted = false
         defer {
           if posted, InputPressTracker.shared.claimRelease(token) {
@@ -1028,6 +1052,7 @@ final class Input {
         }
         do {
           try postGlobal(down)
+          InputPressTracker.shared.markDownPosted(token)
           posted = true
         } catch {
           InputPressTracker.shared.cancelBeforePost(token)
@@ -1148,7 +1173,7 @@ final class Input {
   #endif
   private func postTextPair(_ units: [UInt16], pid: pid_t?, attachAuth: Bool, post: (CGEvent) throws -> Void) throws {
     let (down,up) = try Self.textPair(units,source:source)
-    let token = InputPressTracker.shared.beginKeyDown(keyCode: 0, flags: [], unicode: units, pid: pid, attachAuth: attachAuth, prebuiltUp: up)
+    let token = InputPressTracker.shared.beginKeyDown(keyCode: 0, flags: [], unicode: units, pid: pid, attachAuth: attachAuth, prebuiltUp: up, downPosted: false)
     var posted = false
     defer {
       if posted, InputPressTracker.shared.claimRelease(token) {
@@ -1158,6 +1183,7 @@ final class Input {
     }
     do {
       try post(down)
+      InputPressTracker.shared.markDownPosted(token)
       posted = true
     } catch {
       InputPressTracker.shared.cancelBeforePost(token)

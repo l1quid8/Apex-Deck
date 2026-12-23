@@ -350,22 +350,37 @@ function isPidAlive(pid) {
 
 const terminating = new WeakMap()
 
-async function terminateProcess(child, label) {
+export async function terminateProcess(child, label, { timeoutMs = 4000, allowForceKill = false } = {}) {
   if (!child?.pid || child.exitCode !== null || child.signalCode) return
   if (terminating.has(child)) return terminating.get(child)
   const runStop = (async () => {
     const done = once(child, 'exit')
     child.kill('SIGTERM')
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL') } catch {}
-    }, 2000)
+    let forceTimer
+    let timeoutTimer
     try {
+      if (allowForceKill) {
+        forceTimer = setTimeout(() => {
+          try { child.kill('SIGKILL') } catch {}
+        }, Math.max(0, Math.floor(timeoutMs / 2)))
+        forceTimer.unref?.()
+      }
       await Promise.race([
         done,
-        new Promise((_, reject) => setTimeout(() => reject(new Error(`Timed out stopping ${label} (pid=${child.pid})`)), 4000)),
+        new Promise((_, reject) => {
+          timeoutTimer = setTimeout(() => {
+            reject(new Error(
+              allowForceKill
+                ? `Timed out stopping ${label} (pid=${child.pid})`
+                : `Timed out stopping ${label} (pid=${child.pid}) gracefully; refusing force-kill while input release may be pending.`,
+            ))
+          }, timeoutMs)
+          timeoutTimer.unref?.()
+        }),
       ])
     } finally {
-      clearTimeout(timer)
+      if (forceTimer) clearTimeout(forceTimer)
+      if (timeoutTimer) clearTimeout(timeoutTimer)
     }
     if (isPidAlive(child.pid)) {
       throw new Error(`Refusing reload: ${label} (pid=${child.pid}) is still alive after shutdown.`)

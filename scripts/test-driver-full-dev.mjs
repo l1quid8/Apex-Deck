@@ -16,6 +16,7 @@ import {
   isValidPid,
   matchesAuthHandshake,
   reloader,
+  terminateProcess,
   waitForAuthHandshake,
 } from './driver-full-dev.mjs'
 
@@ -405,4 +406,23 @@ test('all SETUP_PRESETS pass the real Rust ParticipantConfig parser when Host bi
       assert.equal(parsed.access, access)
     }
   }
+})
+
+test('terminateProcess never sends SIGKILL when a process waits on pending input release', async () => {
+  const child = new EventEmitter()
+  child.pid = 999999
+  child.exitCode = null
+  child.signalCode = null
+  child.signals = []
+  child.kill = sig => {
+    child.signals.push(sig)
+    // Intentionally ignore SIGTERM to simulate a helper waiting to finish input release.
+  }
+
+  await assert.rejects(
+    () => terminateProcess(child, 'Helper', { timeoutMs: 60 }),
+    /refusing force-kill while input release may be pending/,
+  )
+  assert.deepEqual(child.signals, ['SIGTERM'])
+  assert.ok(!child.signals.includes('SIGKILL'), 'must never send SIGKILL during graceful shutdown')
 })

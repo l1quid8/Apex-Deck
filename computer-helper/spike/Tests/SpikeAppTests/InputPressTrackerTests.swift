@@ -138,4 +138,63 @@ final class InputPressTrackerTests: XCTestCase {
     XCTAssertTrue(tracker.drainAndRelease(timeout: 0.05) { _ in fallbackCount += 1 })
     XCTAssertEqual(fallbackCount, 0)
   }
+
+  func testDrainNeverFiresFallbackUpBeforeDownInDeliverPair() throws {
+    let tracker = InputPressTracker()
+    let down = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true))
+    let up = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false))
+    let enteredDownPost = DispatchSemaphore(value: 0)
+    let allowDownFinish = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    var events = [String]()
+    let lock = NSLock()
+
+    DispatchQueue.global().async {
+      try? SkyLight.deliverPair(4242, down: down, up: up, check: {}, post: { _, event in
+        if event.type == .keyDown {
+          enteredDownPost.signal()
+          allowDownFinish.wait()
+          lock.lock(); events.append("down"); lock.unlock()
+        } else {
+          lock.lock(); events.append("up"); lock.unlock()
+        }
+      }, hold: {}, tracker: tracker)
+      done.signal()
+    }
+
+    XCTAssertEqual(enteredDownPost.wait(timeout: .now() + 1.0), .success)
+    XCTAssertTrue(tracker.isHeld, "Pending down must keep isHeld true")
+
+    var fallbackCount = 0
+    let clean = tracker.drainAndRelease(timeout: 0.05) { _ in
+      fallbackCount += 1
+      lock.lock(); events.append("fallback_up"); lock.unlock()
+    }
+    XCTAssertFalse(clean, "Shutdown must not report clean while key-down is still pending")
+    XCTAssertEqual(fallbackCount, 0, "Fallback key-up must NEVER fire before key-down")
+    XCTAssertTrue(tracker.isHeld, "Pending down must remain held after drain timeout")
+
+    allowDownFinish.signal()
+    XCTAssertEqual(done.wait(timeout: .now() + 1.0), .success)
+    XCTAssertFalse(tracker.isHeld)
+    lock.lock()
+    XCTAssertEqual(events, ["down", "up"], "Events must be strictly ordered down then up with zero duplicates")
+    lock.unlock()
+  }
+
+  func testPendingKeyDownStaysHeldUntilMarkedPosted() {
+    let tracker = InputPressTracker()
+    let token = tracker.beginKeyDown(keyCode: 36, flags: [], downPosted: false)
+    XCTAssertTrue(tracker.isHeld)
+
+    var fallbackCount = 0
+    XCTAssertFalse(tracker.drainAndRelease(timeout: 0.05) { _ in fallbackCount += 1 })
+    XCTAssertEqual(fallbackCount, 0, "Must not emit fallback up before down is marked posted")
+    XCTAssertTrue(tracker.isHeld)
+
+    tracker.markDownPosted(token)
+    XCTAssertFalse(tracker.drainAndRelease(timeout: 0.05) { _ in fallbackCount += 1 })
+    XCTAssertEqual(fallbackCount, 1, "Fallback up should fire once after down is marked posted")
+    XCTAssertFalse(tracker.isHeld)
+  }
 }
