@@ -86,6 +86,11 @@ export function pairFailure(code: number, reason: string): string {
   }
 }
 
+/** Display name sent to the host during pairing approval. */
+export function pairingDeviceLabel(platform: string = "ios"): string {
+  return platform === "android" ? "Android phone" : "iPhone";
+}
+
 /**
  * Start one pairing attempt. `onState` hears every step; after "done" or
  * "failed" it hears nothing more. `cancel` stops the attempt at any point,

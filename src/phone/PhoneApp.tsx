@@ -166,7 +166,8 @@ import { removeProjectFrom, removeProjectWords, restoreProjectTo, type RemovedPr
 import { serialEdits, stopProjectPanes } from "./sessionEdits";
 import { UNDO_MS } from "../closing";
 import type { PhoneLibraryMachine } from "./libraryMachines";
-import { identityFor, parsePairingLink, scansAtLaunch, startPairing, withPairedMachine, type Paired } from "./pairing";
+import { identityFor, pairingDeviceLabel, parsePairingLink, scansAtLaunch, startPairing, withPairedMachine, type Paired } from "./pairing";
+import { resolveBackAction } from "./androidNavigation";
 import { createPairingGate, openIncomingLinks, reserveLocal, routePairingLink, settlePairing, shouldAutoScan, takeScan, type LinkOutcome, type PairingGate } from "./incomingLinks";
 import { ScanCodeButton } from "./ScanCodeButton";
 import { qrScanner } from "./remotePlugin";
@@ -557,6 +558,7 @@ export function PhoneApp() {
     automaticReady.current = startAutomatic(plugin);
   }
   const ready = automaticReady.current;
+  const deviceLabel = useMemo(() => pairingDeviceLabel(Capacitor.getPlatform()), []);
   const ssh = useMemo(() => sshPlugin(), []);
   /** Add a machine over SSH. Lives here so the run outlasts the sheet it started in. */
   const sshRuns = useMemo<SetupRuns | null>(() => (ssh && plugin ? setupRuns(() => ({
@@ -572,7 +574,7 @@ export function PhoneApp() {
       let stopped = false;
       ready.then(() => {
         if (stopped) return;
-        attempt = startPairing(plugin, link, "iPhone", (state) => {
+        attempt = startPairing(plugin, link, deviceLabel, (state) => {
           if (state.kind === "code") onCode(state.code).catch((error: Error) => { attempt?.cancel(); settle.reject(error); });
           else if (state.kind === "done") settle.resolve(state.paired);
           else if (state.kind === "failed") settle.reject(new Error(state.message));
@@ -867,7 +869,7 @@ export function PhoneApp() {
   useEffect(() => {
     const linkTo = (machine: Machine): Connect => {
       if (!isPaired(machine)) return webSocketConnect(machine.url);
-      if (!plugin) return () => Promise.reject(new FinalError(`${machine.name} was paired by QR code. Open it from the Apex Deck iPhone app.`));
+      if (!plugin) return () => Promise.reject(new FinalError(`${machine.name} was paired by QR code. Open it from the Apex Deck mobile app.`));
       const target = () => {
         const saved = machinesRef.current.find((item) => item.id === machine.id);
         return saved && isPaired(saved) ? saved : machine;
@@ -3587,6 +3589,86 @@ export function PhoneApp() {
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
   const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
   const covered = showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  const backHandlerRef = useRef<() => void>(() => {});
+  backHandlerRef.current = () => {
+    const action = resolveBackAction({
+      keyboardOpen: typeof document !== "undefined" && document.documentElement.hasAttribute("data-keyboard"),
+      pairingOpen: pairing !== null,
+      runnerDiffOpen: runnerDiff !== null,
+      composerOpen,
+      assistantWorkspaceOpen: assistantWorkspaceId !== null,
+      showQuestionSheet,
+      handoffDetailOpen: Boolean(handoffDetail),
+      alfredEditorOpen: alfredEditor !== null,
+      subThreadPickOpen: subThreadPick !== null,
+      worktreesOpen,
+      agentSheetOpen: agentSheet !== null,
+      botSheetOpen: botSheet !== null,
+      botPanelOpen: botPanel !== null,
+      browseOpen: browse !== null,
+      chatSheetOpen: chatSheet !== null,
+      menuOpen: menu !== null,
+      sheetOpen: sheet !== null,
+      skillsOpen: skillsOn !== null,
+      askOpen: ask !== null,
+      inChat,
+      tab,
+      terminalViewing,
+      financePage,
+      hasSelectedMachine: Boolean(selectedMachine),
+    });
+    switch (action) {
+      case "dismiss-keyboard":
+        (document.activeElement as HTMLElement | null)?.blur?.();
+        return;
+      case "cancel-pairing": endLink("cancelled"); return;
+      case "close-runner-diff": setRunnerDiff(null); return;
+      case "close-composer": setComposerOpen(false); return;
+      case "close-assistant-workspace": setAssistantWorkspaceId(null); return;
+      case "close-question-sheet": setQuestionLink(null); return;
+      case "close-handoff-detail": setHandoffDetailKey(null); return;
+      case "close-alfred-editor": setAlfredEditor(null); return;
+      case "close-sub-thread-pick": setSubThreadPick(null); return;
+      case "close-worktrees": setWorktreesOpen(false); return;
+      case "close-agent-sheet": setAgentSheet(null); return;
+      case "close-bot-sheet":
+      case "close-bot-panel": setBotPanel(null); return;
+      case "close-browse": setBrowse(null); return;
+      case "close-chat-sheet": setChatSheet(null); return;
+      case "close-menu": setMenu(null); return;
+      case "close-sheet": setSheet(null); return;
+      case "close-skills": setSkillsOn(null); return;
+      case "cancel-ask": setAsk(null); return;
+      case "close-chat": {
+        const returnToAlfred = fromAlfred;
+        setOpenId(null);
+        setSheet(null);
+        setQuestionLink(null);
+        threadFromAlfred.current = null;
+        if (returnToAlfred) {
+          if (questionLink) personalCollection.select(questionLink.assistant);
+          setTab("alfred");
+        }
+        return;
+      }
+      case "tab-computer": setTab("computer"); return;
+      case "tab-machine-or-machines": setTab(selectedMachine ? "machine" : "machines"); return;
+      case "tab-machines": setTab("machines"); return;
+      case "tab-settings": setTab("settings"); return;
+      case "tab-settings-return": setTab(settingsReturn.current); return;
+      case "tab-machines-return": setOpenId(null); setSheet(null); setTab(machinesReturn.current); return;
+      case "terminal-home": setTerminalHomeSignal((n) => n + 1); return;
+      case "tab-tasks-return": setTab(tasksReturn.current); return;
+      case "finance-home": setFinancePage("home"); return;
+      case "tab-more": setTab("more"); return;
+      case "minimize": void App.minimizeApp().catch(() => {}); return;
+    }
+  };
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== "android") return;
+    const handle = App.addListener("backButton", () => backHandlerRef.current());
+    return () => { void handle.then((listener) => listener.remove()).catch(() => {}); };
+  }, []);
   const cardHostId = openRoom && cardHost && cardConnection?.status.kind === "connected"
     && !openChat?.movedTo && !openChat?.promotedTo && !openChat?.trashedAt && !openChat?.archived
     ? JSON.stringify([isPaired(cardHost.machine) ? cardHost.machine.hostEndpointId : cardHost.machine.id, cardConnection.status.hostId]) : undefined;
@@ -4419,7 +4501,7 @@ export function PhoneApp() {
           /></div>)}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
-            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label="iPhone" ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
+            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
               const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now() };
               setMachines((list) => { try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; } });
               settle("paired", false);
@@ -6460,7 +6542,7 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
           {machines.length > 0 && <button type="button" className="ph-plain ph-wide" onClick={() => setAdding(false)}>Cancel</button>}
         </form>
       )}
-      <p className="ph-foot">{how === "address" ? "The token works like a password. It stays on this phone." : "Pairing keys stay in this phone's Keychain."}</p>
+      <p className="ph-foot">{how === "address" ? "The token works like a password. It stays on this phone." : `Pairing keys stay in this phone's ${Capacitor.getPlatform() === "android" ? "Keystore" : "Keychain"}.`}</p>
     </main>
   );
 }
