@@ -258,12 +258,14 @@
 .ph-tl-name.unread { font-weight: 600; }
 .ph-tl-age { flex: none; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
 /* A pull request, right of the title. Its row gives ages one width, so the marks line up and the tap target,
-   which reaches from the age back past the longest number, sits over each. */
+   which reaches from beside the age back past the longest number, sits over each. The number and the age are
+   both small and grey, so they share a baseline and keep 18px apart at the widest age. */
 .ph-tl-row { position: relative; }
 .ph-tl-row .ph-tl-l1 { gap: 10px; }
-.ph-tl-row .pull-mark { align-self: center; font-size: 14px; }
+.ph-tl-row .pull-mark { align-items: baseline; margin-right: 8px; font-size: 14px; }
+.ph-tl-row .pull-mark svg { align-self: center; margin-block: -1px; } /* taller than the line it centres on */
 .ph-tl-row .ph-tl-age { min-width: 30px; text-align: right; }
-.ph-tl-pull.ph-tl-pull { position: absolute; top: 0; right: 50px; width: 72px; height: 44px; max-height: 100%; min-height: 0; padding: 0; border: 0; border-radius: 10px; background: transparent; }
+.ph-tl-pull.ph-tl-pull { position: absolute; top: 0; right: 58px; width: 72px; height: 44px; max-height: 100%; min-height: 0; padding: 0; border: 0; border-radius: 10px; background: transparent; }
 .ph-tl-pull.ph-tl-pull:hover:not(:active) { background: transparent; } /* iOS keeps a tapped button hovered */
 .ph-tl-pull:active { background: color-mix(in srgb, var(--text) 10%, transparent) !important; }
 .ph-tl-l2 { display: flex; align-items: center; gap: 5px; margin-top: 1px; font-size: 14px; line-height: 1.4; color: var(--muted); white-space: nowrap; overflow: hidden; }

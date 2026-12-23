@@ -156,7 +156,7 @@ test('desktop and phone show a pull request in GitHub\'s colours, right of the t
         for (const width of [393, 320]) {
           win.setContentSize(width, 1100);
           await wait((width) => innerWidth === width, width);
-          const list = await run('() => { ' + box + ' return [...document.querySelectorAll(".ph-tl-thread")].map((row) => { const mark = row.querySelector(".pull-mark"), tap = row.parentElement.querySelector(":scope > .ph-tl-pull"); return { title: row.querySelector(".ph-tl-name").textContent, name: box(row.querySelector(".ph-tl-name")), age: box(row.querySelector(".ph-tl-age")), row: box(row), mark: mark && box(mark), tap: tap && box(tap), said: tap && tap.getAttribute("aria-label") }; }); }');
+          const list = await run('() => { ' + box + ' const words = (el) => { const r = document.createRange(), t = [...el.childNodes].filter((n) => n.nodeType === 3); r.setStartBefore(t[0]); r.setEndAfter(t.at(-1)); return box(r); }; return [...document.querySelectorAll(".ph-tl-thread")].map((row) => { const mark = row.querySelector(".pull-mark"), tap = row.parentElement.querySelector(":scope > .ph-tl-pull"); return { title: row.querySelector(".ph-tl-name").textContent, name: box(row.querySelector(".ph-tl-name")), age: box(row.querySelector(".ph-tl-age")), row: box(row), mark: mark && box(mark), number: mark && words(mark), time: words(row.querySelector(".ph-tl-age")), tap: tap && box(tap), said: tap && tap.getAttribute("aria-label") }; }); }');
           assert.ok(list.filter((r) => r.mark).length >= 8, 'in Pinned, Recent and the project');
           const right = list.find((r) => !r.mark).age.r;
           for (const r of list) {
@@ -164,6 +164,10 @@ test('desktop and phone show a pull request in GitHub\'s colours, right of the t
             assert.equal(!!r.mark, !!r.tap, r.title);
             if (!r.mark) continue;
             assert.ok(r.mark.l >= r.name.r + 8 && r.mark.r <= r.age.l - 8, r.title + ' overlaps ' + JSON.stringify(r));
+            // The number and the time are both small and grey: they need room, the widest time included, and one baseline.
+            assert.ok(r.time.l - r.number.r >= 18, r.title + ' number crowds the time ' + JSON.stringify(r));
+            assert.ok(Math.abs(r.number.b - r.time.b) <= 0.5, r.title + ' number sits off the line of the time ' + JSON.stringify(r));
+            assert.ok(Math.abs(r.time.r - right) <= 1, r.title + ' time leaves the right edge ' + JSON.stringify(r));
             assert.ok(r.tap.l <= r.mark.l && r.tap.r >= r.mark.r && r.tap.t <= r.mark.t && r.tap.b >= r.mark.b, r.title + ' tap misses the mark ' + JSON.stringify(r));
             assert.ok(r.tap.w >= 44 && r.tap.b <= r.row.b + 0.5 && r.tap.r <= r.age.l + 2, r.title + ' tap ' + JSON.stringify(r));
           }
