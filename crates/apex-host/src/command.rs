@@ -4346,8 +4346,9 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 317);
+        assert_eq!(names.len(), 318);
         for name in [
+            "worktree_managed",
             "folder_create",
             "settings_telemetry_layer_set",
             "settings_agents_open_pull_requests_set",

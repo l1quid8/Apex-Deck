@@ -532,7 +532,8 @@ mod tests {
         let old = temp.path().join("repo-worktrees").join("old");
         let other = temp.path().join("elsewhere");
         for (branch, path) in [("old", &old), ("other", &other)] {
-            git(data, &root, &["worktree".into(), "add".into(), "-b".into(), branch.into(), arg(path)]).unwrap();
+            fs::create_dir_all(path).unwrap();
+            git_writing(data, &root, Some(path), &["worktree".into(), "add".into(), "-b".into(), branch.into(), arg(path)]).unwrap();
         }
         fs::write(old.join("local"), "untouched").unwrap();
         let projects = [json!({"path": root}), json!({"path": other, "hostId":"local"}), json!({"path":temp.path().join("missing")})];
