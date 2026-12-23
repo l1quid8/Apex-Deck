@@ -990,6 +990,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         } else if !here {
             risk = risk.worst(Risk::Ask);
         }
+        let mut needs_prereq = super::risk::requires_verified_prereq(&step.verb, step.target.as_ref());
         let mut pressed = None;
         // A row or group is pressed at its middle, where a control of its own may sit: that one counts too.
         if let (Verb::Click { .. }, Some(e)) = (&step.verb, &step.target) {
@@ -998,13 +999,15 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             if let Some(inner) = admission::innermost(&observation, middle).filter(|i| i.element_ref != e.element_ref) {
                 let inside = said.worst(|r| r.judge(&step.verb, Some(inner), bundle.as_deref(), &caret));
                 risk = risk.worst(inside);
+                needs_prereq |= super::risk::requires_verified_prereq(&step.verb, Some(inner));
                 pressed = Some(inner.label.trim().to_string());
             }
         }
-        run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Ask => "ask", Risk::Never(_) => "never" },"full_access":full_access}));
-        if extra && risk != Risk::Routine && (prev_unverified || !(full_access && risk == Risk::Ask)) {
+        run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Ask => "ask", Risk::Never(_) => "never" },"full_access":full_access,"needs_prereq":needs_prereq}));
+        if extra && ((prev_unverified && needs_prereq) || (risk != Risk::Routine && !(full_access && risk == Risk::Ask))) {
             // A step that needs a decision is never carried along behind another one,
-            // and a consequential queued step requires verified prerequisite results.
+            // and a state-changing queued step requires verified prerequisite results
+            // regardless of approval classification or Full Access.
             queue.clear();
             prev_unverified = false;
             run.core.lock().unwrap().plan.note("The rest of your last answer was not done. Choose the next step from what is there now.".into());

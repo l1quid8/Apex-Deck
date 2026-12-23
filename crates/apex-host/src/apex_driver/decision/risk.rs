@@ -468,6 +468,36 @@ impl Rules {
     }
 }
 
+/// Whether a queued follow-up step can have a side effect that requires any
+/// earlier queued step to have a verified outcome first. This is intentionally
+/// independent of approval classification (`Risk`) and whether the person named
+/// the action in their request.
+pub(super) fn requires_verified_prereq(verb: &Verb, target: Option<&Element>) -> bool {
+    match (verb, target) {
+        (Verb::Scroll { .. } | Verb::ScrollAt { .. }, _) => false,
+        (Verb::Click { .. } | Verb::ClickAt { .. }, Some(e)) => {
+            if is_text_box(e) { return false }
+            let role = e.role.as_str();
+            let words = label_words(&e.label);
+            if heavy(role, &e.label) || acts(&words) || SWITCHES.contains(&role) || DIALS.contains(&role) {
+                return true;
+            }
+            if OPENERS.contains(&role) || SELECTS.contains(&role) || looks_only(&words) {
+                return false;
+            }
+            !CONTENT.contains(&role)
+        }
+        (Verb::PressKey { keys }, _) => {
+            if submits(keys).is_some() || is_return(keys) { return true }
+            let bare = keys.rsplit('+').next().unwrap_or(keys);
+            if matches!(bare, "delete" | "forwarddelete") { return true }
+            !matches!(keys.as_str(), "pageup" | "pagedown" | "escape" | "cmd+f" | "cmd+a" | "ctrl+tab" | "ctrl+shift+tab")
+        }
+        (Verb::TypeText { target: Some(_), .. } | Verb::ReplaceField { .. }, _) => false,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,5 +784,31 @@ mod tests {
         assert_eq!(rules.escape(&empty, &Caret::Unknown, true), Risk::Ask);
         assert_eq!(rules.escape(&empty, &Caret::Text("x".into()), false), Risk::Ask);
         assert_eq!(rules.escape(&look(vec![el("AXTextArea", "Note", Some("draft"))]), &Caret::Unknown, false), Risk::Ask);
+    }
+
+    #[test]
+    fn prerequisite_verification_is_separate_from_approval_classification() {
+        let upload = el("AXButton", "Upload", None);
+        // Approval classification calls an explicitly requested Upload routine.
+        assert_eq!(click("choose Shared Folder and upload the file", "AXButton", "Upload"), Risk::Routine);
+        // Prerequisite verification still blocks it after an unverified step.
+        assert!(requires_verified_prereq(&Verb::Click { target: "e2".into() }, Some(&upload)));
+        for (role, label, expected) in [
+            ("AXButton", "Save", true),
+            ("AXButton", "Move", true),
+            ("AXButton", "Send", true),
+            ("AXCheckBox", "Public", true),
+            ("AXRow", "Shared Folder", false),
+            ("AXPopUpButton", "Sort by", false),
+            ("AXButton", "Next page", false),
+            ("AXTextField", "Search", false),
+        ] {
+            let e = el(role, label, None);
+            assert_eq!(requires_verified_prereq(&Verb::Click { target: "e1".into() }, Some(&e)), expected, "{role} {label}");
+        }
+        assert!(!requires_verified_prereq(&Verb::Scroll { target: "e1".into(), direction: super::super::Direction::Down, steps: 1 }, None));
+        assert!(requires_verified_prereq(&Verb::PressKey { keys: "return".into() }, None));
+        assert!(requires_verified_prereq(&Verb::TypeText { target: None, value: "hi".into() }, None));
+        assert!(!requires_verified_prereq(&Verb::PressKey { keys: "escape".into() }, None));
     }
 }

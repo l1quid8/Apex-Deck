@@ -722,3 +722,51 @@ async fn full_access_drops_queued_send_after_unverified_recipient_click() {
     assert_eq!(r.count("driver/cue"), 0, "Full Access must still emit zero approval prompts");
     assert_eq!(d.0.load(Ordering::SeqCst), 2, "planner must replan after dropping queued Send");
 }
+
+#[tokio::test]
+async fn full_access_drops_queued_upload_after_unverified_destination_click() {
+    fn unchanged_destination(_: usize) -> serde_json::Value {
+        json!([el("e1", "AXRow", "Shared Folder", 1), el("e2", "AXButton", "Upload", 10)])
+    }
+    fn not_checked(_: usize) -> (&'static str, u32, &'static str) { ("not_checked", 1, "") }
+    struct MultiDecider(AtomicUsize);
+    impl Decider for MultiDecider {
+        fn decide<'a>(&'a self, _: &'a DecisionConfig, req: DecisionRequest, _: watch::Receiver<bool>)
+            -> BoxFut<'a, Result<Decision, DecisionError>> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let v = view_of(&req);
+            let out = if n == 0 {
+                Decision {
+                    proposal: prop(v, press("e1")),
+                    more: vec![prop(v, press("e2"))],
+                    usage: Default::default(),
+                }
+            } else {
+                Decision {
+                    proposal: prop(v, done()),
+                    more: Vec::new(),
+                    usage: Default::default(),
+                }
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    let (full_agent, full_pid) = saved_agent(apex_core::Access::Full);
+    let d = Arc::new(MultiDecider(AtomicUsize::new(0)));
+    let d_dep: Arc<dyn Decider> = d.clone();
+    let mut r = rig(decider(|_, _| unreachable!(), false), Level::Supervised, true, world(unchanged_destination, not_checked), move |p| {
+        with_vision(true)(p);
+        p.deps.general = true;
+        p.deps.decider = d_dep;
+        let a = full_agent.clone();
+        p.deps.saved_agents = Arc::new(move || vec![a.clone()]);
+    }).await;
+    r.autopilot.store(true, Ordering::SeqCst);
+    r.core.lock().unwrap().profile = Some(full_pid);
+    goal(&mut r.app, "I want to pick Shared Folder and upload the file").await;
+    let _ = r.app.goal_over().await;
+    assert_eq!(r.count("driver/act"), 1, "unverified destination click must not allow queued Upload");
+    assert_eq!(r.count("driver/cue"), 0, "Full Access must still emit zero approval prompts");
+    assert_eq!(d.0.load(Ordering::SeqCst), 2, "planner must replan after dropping queued Upload");
+}
