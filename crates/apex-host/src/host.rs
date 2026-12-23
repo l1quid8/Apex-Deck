@@ -1962,7 +1962,41 @@ impl Host {
 
     /// Every saved chat room or promoted work room with an entry in `chat-meta-v1.json`.
     pub fn chat_list(&self) -> Result<serde_json::Value, String> {
-        self.store.chat_catalog()
+        let mut catalog = self.store.chat_catalog()?;
+        if let Ok(pr_rooms) = self.thread_git.rooms_with_pr() {
+            if !pr_rooms.is_empty() {
+                if let Some(rooms) = catalog.get_mut("rooms").and_then(|v| v.as_array_mut()) {
+                    for room in rooms {
+                        if room
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|id| pr_rooms.contains(id))
+                        {
+                            if let Some(obj) = room.as_object_mut() {
+                                obj.insert("hasPr".into(), serde_json::Value::Bool(true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(catalog)
+    }
+
+    /// Persist that a pull request was sent from `room` and notify sidebar clients once.
+    pub(crate) fn mark_thread_pr_sent(&self, room: &str) {
+        if matches!(
+            self.store.try_update_chat_meta(room, |meta| {
+                if meta.pr_sent {
+                    return false;
+                }
+                meta.pr_sent = true;
+                true
+            }),
+            Ok(Some(_))
+        ) {
+            self.emit(HostEvent::ThreadCatalogChanged {});
+        }
     }
 
     pub(crate) fn project_change(
@@ -3232,6 +3266,9 @@ impl Host {
                 {
                     let seq = handle.checkpoint.lock().unwrap().snapshot.transcript.len();
                     self.snapshots.note_command(id, seq, bot, &step.detail);
+                }
+                if open_pr::step_sent_pr(step) {
+                    self.mark_thread_pr_sent(id);
                 }
             }
             if let RoomEvent::ToolServers { id: agent, servers } = &mut event {
@@ -8269,11 +8306,20 @@ impl Host {
             }
         };
         let (pr, branch, asked) = (job.pr, job.branch.clone(), job.clone());
-        if let Some(why) = self
+        let poll_outcome = self
             .thread_git
             .poll(&room, job, &self.paths.data, cwd.as_deref())
-            .await
+            .await;
+        if self
+            .thread_git
+            .get(&room)
+            .ok()
+            .flatten()
+            .is_some_and(|w| w.pr.is_some())
         {
+            self.mark_thread_pr_sent(&room);
+        }
+        if let Some(why) = poll_outcome {
             let text = match pr {
                 Some(pr) => crate::thread_git::ship::blocked_note(&format!("PR #{pr}"), &why),
                 None => crate::thread_git::ship::blocked_note(&branch, &why),
@@ -8550,7 +8596,12 @@ impl Host {
             .acquire(format!("git-menu:{id}"), Arc::new(AtomicBool::new(false)))
             .await
             .map_err(|e| format!("Could not reserve the checkout: {e:?}"))?;
-        crate::git_changes::perform(&self.paths.data, cwd, action).await
+        let is_pr = matches!(action, crate::git_changes::Action::Pr { .. });
+        let outcome = crate::git_changes::perform(&self.paths.data, cwd, action).await?;
+        if is_pr {
+            self.mark_thread_pr_sent(&id);
+        }
+        Ok(outcome)
     }
 
     pub async fn room_thread_git_action(
@@ -8719,7 +8770,11 @@ impl Host {
                         .await?;
                         // Refresh readiness in place so the card updates cleanly.
                         let ready = crate::thread_git::readiness(data, &w).await;
+                        if let Some(pr) = ready.pr.or_else(|| open_pr::output_pr_number(&out)) {
+                            let _ = self.thread_git.set_pr(&id, &w, pr);
+                        }
                         self.reply_suggestions.observe(&id, &w.head, ready);
+                        self.mark_thread_pr_sent(&id);
                         out
                     }
                     Action::MergeReady { .. } => {
@@ -8762,13 +8817,15 @@ impl Host {
                         }
                         // Asked while checks were still running: the merge waits for them.
                         if let Some(pr) = selected_pr {
-                            self.thread_git.admit_reviewed(
+                            let detail = self.thread_git.admit_reviewed(
                                 &id,
                                 expected,
                                 !wait,
                                 pr,
                                 relay.map(|(_, assistant, _)| assistant),
-                            )?
+                            )?;
+                            self.mark_thread_pr_sent(&id);
+                            detail
                         } else if wait {
                             self.thread_git.admit_waiting(&id, expected)?
                         } else {
@@ -8904,6 +8961,9 @@ impl Host {
             return answer;
         }
         let answer = crate::thread_git::readiness(&self.paths.data, w).await;
+        if answer.pr.is_some() {
+            self.mark_thread_pr_sent(room);
+        }
         self.reply_suggestions
             .observe(room, &w.head, answer.clone());
         answer
@@ -21437,6 +21497,70 @@ mod assistant_permission_delivery_tests {
         host.room_set_trashed("child-1".into(), true).unwrap();
         let revoked_out = parent_reader.query("child-1", "reuse after rotation").unwrap();
         assert!(revoked_out.contains("Source unavailable."));
+
+        host.shutdown();
+        drop(host);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn chat_list_reports_has_pr_from_meta_and_existing_thread_git_workflows() {
+        let (host, runtime, data) = sub_thread_test_host("chat-list-has-pr");
+        let proj = data.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let cwd = proj.to_string_lossy().into_owned();
+        let bot: ParticipantConfig = serde_json::from_value(serde_json::json!({
+            "id": "bot-a",
+            "display_name": "Bot A",
+            "backend": { "kind": "scripted", "reply": "ok" }
+        })).unwrap();
+        for id in ["plain", "marked", "legacy-pr", "no-pr-wf"] {
+            host.room_create(id.into(), vec![bot.clone()], RoomOptions::default(), Some(cwd.clone())).unwrap();
+        }
+        // Pre-existing workflow with a PR number shows hasPr without needing a meta migration.
+        let mut with_pr = crate::thread_git::Workflow::draft(
+            cwd.clone(), "feat/legacy".into(), "org/repo".into(), "a".repeat(40), "bot-a".into(),
+        );
+        with_pr.pr = Some(42);
+        host.thread_git.put("legacy-pr", with_pr).unwrap();
+
+        let without_pr = crate::thread_git::Workflow::draft(
+            cwd.clone(), "feat/pending".into(), "org/repo".into(), "b".repeat(40), "bot-a".into(),
+        );
+        host.thread_git.put("no-pr-wf", without_pr).unwrap();
+
+        let mut events = host.events.subscribe();
+        host.mark_thread_pr_sent("marked");
+        let rev_after_first = host.store.chat_list().unwrap().into_iter().find(|r| r.id == "marked").unwrap().metadata_revision;
+        // Repeat mark is idempotent: no extra revision bump or catalog event.
+        host.mark_thread_pr_sent("marked");
+        let rev_after_second = host.store.chat_list().unwrap().into_iter().find(|r| r.id == "marked").unwrap().metadata_revision;
+        assert_eq!(rev_after_first, rev_after_second);
+
+        let mut catalog_events = 0;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev.event, HostEvent::ThreadCatalogChanged {}) {
+                catalog_events += 1;
+            }
+        }
+        assert_eq!(catalog_events, 1);
+
+        let listed = host.chat_list().unwrap();
+        let has_pr = |id: &str| {
+            listed["rooms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap()
+                .get("hasPr")
+                .and_then(|v| v.as_bool())
+        };
+        assert_eq!(has_pr("plain"), None);
+        assert_eq!(has_pr("no-pr-wf"), None);
+        assert_eq!(has_pr("marked"), Some(true));
+        assert_eq!(has_pr("legacy-pr"), Some(true));
 
         host.shutdown();
         drop(host);

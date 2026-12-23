@@ -450,6 +450,9 @@
   background: var(--deck-accent-text);
   box-shadow: 0 0 0 3px var(--deck-accent-soft);
 }
+:root[data-deck-theme="clay"] .pane-row-pr.working {
+  color: var(--deck-accent-text);
+}
 :root[data-deck-theme="clay"] .dot.needs_input { border-radius: 1px; transform: rotate(45deg) scale(.92); }
 :root[data-deck-theme="clay"] .dot.failed { border-radius: 1px; }
 

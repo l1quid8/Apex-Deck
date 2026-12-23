@@ -313,6 +313,8 @@ export interface Pane {
   lastSeenSeq?: number;
   /** Explicit one-level parent thread ID (omitted for top-level roots). */
   parentId?: string;
+  /** True once a pull request has been sent from this thread. */
+  hasPr?: true;
   /** A thread put away: closed, and listed only under Archived. */
   archived?: true;
   /** Marked unread; cleared when the thread is opened. */

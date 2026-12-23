@@ -68,6 +68,7 @@ impl Host {
                     return Ok(());
                 };
                 w = self.thread_git.set_pr(room, &w, pr)?;
+                self.mark_thread_pr_sent(room);
             }
             thread_git::observe_pr(&self.paths.data, &w).await?
         };
