@@ -338,7 +338,7 @@
 .ph-loading button { margin-top: 8px; }
 .ph-stale { position: sticky; top: 0; z-index: 2; width: fit-content; max-width: 100%; padding: 4px 12px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); font-size: 12px; text-align: center; animation: ph-show-late 0s linear 0.6s both; }
 .ph-stale.failed { animation: none; }
-.ph-chat > .ph-stale { margin: 0 auto 8px; }
+.ph-chat .ph-stale { margin: 0 auto 8px; }
 .ph-stale button { margin: 0 0 0 6px; padding: 0; border: 0; background: none; color: var(--accent, var(--text)); font: inherit; text-decoration: underline; }
 @keyframes ph-show-late { from { visibility: hidden; } to { visibility: visible; } }
 
