@@ -493,7 +493,6 @@ pub(super) fn requires_verified_prereq(verb: &Verb, target: Option<&Element>) ->
             if matches!(bare, "delete" | "forwarddelete") { return true }
             !matches!(keys.as_str(), "pageup" | "pagedown" | "escape" | "cmd+f" | "cmd+a" | "ctrl+tab" | "ctrl+shift+tab")
         }
-        (Verb::TypeText { target: Some(_), .. } | Verb::ReplaceField { .. }, _) => false,
         _ => true,
     }
 }
@@ -809,6 +808,8 @@ mod tests {
         assert!(!requires_verified_prereq(&Verb::Scroll { target: "e1".into(), direction: super::super::Direction::Down, steps: 1 }, None));
         assert!(requires_verified_prereq(&Verb::PressKey { keys: "return".into() }, None));
         assert!(requires_verified_prereq(&Verb::TypeText { target: None, value: "hi".into() }, None));
+        assert!(requires_verified_prereq(&Verb::TypeText { target: Some("e1".into()), value: "hi".into() }, None));
+        assert!(requires_verified_prereq(&Verb::ReplaceField { target: "e1".into(), value: "hi".into() }, None));
         assert!(!requires_verified_prereq(&Verb::PressKey { keys: "escape".into() }, None));
     }
 }
