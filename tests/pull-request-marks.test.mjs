@@ -99,6 +99,26 @@ test('desktop and phone show a pull request in GitHub\'s colours, right of the t
         })), scope);
         const box = 'const box = (el) => { const b = el.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom, w: b.width, h: b.height }; };';
 
+        // The number stays plain text under the pointer, and after a tap: iOS leaves the last button touched
+        // hovered, and every theme fills a hovered button.
+        const debug = win.webContents.debugger;
+        debug.attach();
+        await debug.sendCommand('DOM.enable');
+        await debug.sendCommand('CSS.enable');
+        const hovered = async (selector) => {
+          const { root } = await debug.sendCommand('DOM.getDocument');
+          const { nodeId } = await debug.sendCommand('DOM.querySelector', { nodeId: root.nodeId, selector });
+          const force = (forcedPseudoClasses) => debug.sendCommand('CSS.forcePseudoState', { nodeId, forcedPseudoClasses });
+          await force(['hover']);
+          assert.ok(await run((s) => document.querySelector(s).matches(':hover'), selector), selector + ' is not hovered');
+          for (const theme of ['classic', 'glass', 'clay']) {
+            await run((theme) => { document.documentElement.dataset.deckTheme = theme; }, theme);
+            await new Promise((r) => setTimeout(r, 250));
+            assert.deepEqual(await run((s) => { const c = getComputedStyle(document.querySelector(s)); return [c.backgroundColor, c.borderTopWidth, c.boxShadow]; }, selector), ['rgba(0, 0, 0, 0)', '0px', 'none'], selector + ' in ' + theme);
+          }
+          await force([]);
+        };
+
         // Desktop.
         await wait(() => !!document.querySelector('[data-pane-row="merged"] .pull-mark'));
         for (const theme of ['classic', 'glass', 'clay']) {
@@ -120,6 +140,7 @@ test('desktop and phone show a pull request in GitHub\'s colours, right of the t
           if (r.mark) assert.ok(Math.abs((r.mark.t + r.mark.b) - (r.title.t + r.title.b)) <= 2.5, r.id + ' mark sits off the title line ' + JSON.stringify(r));
           assert.ok(Math.abs(r.row.h - rows.find((o) => o.id === 'plain').row.h) <= 1, r.id + ' row grew ' + JSON.stringify(r));
         }
+        await hovered('[data-pane-row="merged"] .pane-row-pull');
         await run(() => document.querySelector('[data-pane-row="merged"] .pane-row-pull').click());
         assert.deepEqual(await run(() => [fixture.opened, fixture.links]), [[], ['org/repo#388']], 'the link leaves the thread alone');
         await run(() => document.querySelector('[data-pane-row="merged"]').click());
@@ -149,6 +170,10 @@ test('desktop and phone show a pull request in GitHub\'s colours, right of the t
         }
         assert.equal(await run(() => document.documentElement.scrollWidth <= innerWidth), true);
         assert.ok(await run(() => !!document.querySelector('.ph-tl-in .ph-tl-dot.work')), 'the dot still says an agent is working');
+        await debug.sendCommand('Emulation.setDeviceMetricsOverride', { width: 393, height: 852, deviceScaleFactor: 1, mobile: true });
+        await debug.sendCommand('Emulation.setTouchEmulationEnabled', { enabled: true });
+        assert.ok(await run(() => matchMedia('(hover: none)').matches), 'a touch screen');
+        await hovered('.ph-tl-pull');
         await run(() => document.querySelector('.ph-tl-pull[aria-label="Open Pull request #388, merged"]').click());
         assert.deepEqual(await run(() => [fixture.opened, fixture.links]), [[], ['https://github.com/org/repo/pull/388']]);
         app.exit(0);

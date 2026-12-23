@@ -74,19 +74,19 @@ pub(crate) fn unfinished(pull: &ThreadPull) -> bool {
 const BATCH: usize = 50;
 
 /// One query for the whole batch: each pull request under its place in the list.
-fn query(batch: &[ThreadPull]) -> String {
-    let mut query = String::from("query{");
+/// None when there is nothing in it to ask, which GitHub would refuse.
+fn query(batch: &[ThreadPull]) -> Option<String> {
+    let mut asks = String::new();
     for (at, pull) in batch.iter().enumerate() {
         // Saved names go inside the query text, so check them again here.
         if let Some((owner, name)) = pull.repo.split_once('/').filter(|_| crate::merged_task_folders::valid_repo(&pull.repo)) {
-            query.push_str(&format!(
+            asks.push_str(&format!(
                 "p{at}:repository(owner:\"{owner}\",name:\"{name}\"){{pullRequest(number:{}){{state isDraft}}}}",
                 pull.number
             ));
         }
     }
-    query.push('}');
-    query
+    (!asks.is_empty()).then(|| format!("query{{{asks}}}"))
 }
 
 /// GitHub's answer, one per pull request it could show. One that is gone, or that
@@ -124,7 +124,8 @@ pub(crate) async fn ask(_: &Path, pulls: &[ThreadPull]) -> Result<Vec<ThreadPull
 pub(crate) async fn ask(data: &Path, pulls: &[ThreadPull]) -> Result<Vec<ThreadPull>, String> {
     let mut found = Vec::new();
     for batch in pulls.chunks(BATCH) {
-        let args = ["api", "graphql", "--hostname", "github.com", "-f", &format!("query={}", query(batch))].map(String::from);
+        let Some(query) = query(batch) else { continue };
+        let args = ["api", "graphql", "--hostname", "github.com", "-f", &format!("query={query}")].map(String::from);
         let out = crate::project_process::signed_in_gh_output(data, &args).await?;
         // `gh` fails when any one of them is missing, and still prints the rest.
         found.extend(answers(batch, &String::from_utf8_lossy(&out.stdout)).map_err(|why| {
@@ -189,10 +190,11 @@ mod tests {
     fn one_query_asks_for_all_and_never_carries_an_unsafe_name() {
         let hostile = ThreadPull { repo: "org/x\"){viewer{login}}#".into(), number: 3, state: None };
         assert_eq!(
-            query(&[pull(1, None), hostile, pull(2, None)]),
+            query(&[pull(1, None), hostile.clone(), pull(2, None)]).unwrap(),
             "query{p0:repository(owner:\"org\",name:\"repo\"){pullRequest(number:1){state isDraft}}\
              p2:repository(owner:\"org\",name:\"repo\"){pullRequest(number:2){state isDraft}}}"
         );
+        assert_eq!(query(&[hostile]), None, "nothing left to ask");
     }
 
     #[test]

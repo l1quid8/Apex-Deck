@@ -21569,9 +21569,16 @@ mod assistant_permission_delivery_tests {
         assert_eq!(pr("sent"), shown(2, "closed"));
         github(2, PullState::Open);
         assert!(!round(false), "nothing unfinished is left to ask about");
+        // Another thread's open one gets its quiet round, and the closed one still waits for a full one.
+        host.note_thread_pull("plain", "org/pull-states".into(), 5, Some(PullState::Open));
+        github(5, PullState::Draft);
+        assert!(round(false));
+        assert_eq!(pr("plain"), shown(5, "draft"));
+        assert_eq!(pr("sent"), shown(2, "closed"));
         assert!(round(true));
         assert_eq!(pr("sent"), shown(2, "open"));
         github(2, PullState::Merged);
+        github(5, PullState::Merged);
         assert!(round(false));
         assert_eq!(pr("sent"), shown(2, "merged"));
 

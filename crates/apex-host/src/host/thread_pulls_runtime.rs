@@ -8,23 +8,26 @@ use std::time::{Duration, Instant};
 const EVERY: Duration = Duration::from_secs(60);
 /// After GitHub couldn't be asked: offline, or no `gh` signed in here.
 const AFTER_FAILURE: Duration = Duration::from_secs(600);
-/// How often to ask when only closed ones are left, which someone may reopen.
+/// How often to ask about closed ones too, which someone may reopen. They only
+/// pile up, so the rounds in between leave them out.
 const CLOSED_EVERY: Duration = Duration::from_secs(3600);
 
 impl Host {
     pub(super) fn start_thread_pulls(self: &Arc<Self>) {
         let (weak, wake) = (Arc::downgrade(self), self.thread_pulls_wake.clone());
         self.runtime.spawn(async move {
-            let mut asked: Option<Instant> = None;
+            // The last round that asked about closed ones too.
+            let mut full: Option<Instant> = None;
             loop {
                 let Some(host) = weak.upgrade() else { break };
-                let closed_too = asked.is_none_or(|at| at.elapsed() >= CLOSED_EVERY);
+                let closed_too = full.is_none_or(|at| at.elapsed() >= CLOSED_EVERY);
                 let wait = match host.refresh_thread_pulls(closed_too).await {
-                    Ok(true) => {
-                        asked = Some(Instant::now());
+                    Ok(asked) => {
+                        if asked && closed_too {
+                            full = Some(Instant::now());
+                        }
                         EVERY
                     }
-                    Ok(false) => EVERY,
                     Err(why) => {
                         eprintln!("[apex-deck] could not read pull request states: {why}");
                         AFTER_FAILURE
@@ -73,13 +76,14 @@ impl Host {
     /// One round. Returns whether GitHub was asked. An update to this machine may
     /// start while it is, so only the saving needs the maintenance permit.
     pub(super) async fn refresh_thread_pulls(&self, closed_too: bool) -> Result<bool, String> {
-        let shown = {
+        let mut shown = {
             let Ok(_maintenance) = self.maintenance.enter() else { return Ok(false) };
             // Threads whose pull request was sent before this was kept, or found by the merge worker.
             self.save_pull_notes(&self.thread_git.pulls()?);
             self.store.unmerged_pulls()?
         };
-        if shown.is_empty() || !(closed_too || shown.iter().any(|note| thread_pulls::unfinished(&note.pull))) {
+        shown.retain(|note| closed_too || thread_pulls::unfinished(&note.pull));
+        if shown.is_empty() {
             return Ok(false);
         }
         let mut pulls: Vec<ThreadPull> = shown.iter().map(|note| ThreadPull { state: None, ..note.pull.clone() }).collect();

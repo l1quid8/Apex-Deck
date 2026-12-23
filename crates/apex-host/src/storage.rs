@@ -1814,13 +1814,14 @@ impl Store {
             return Ok(false);
         }
         let _guard = self.writes.lock().unwrap();
+        let deleted = self.deleted_threads()?;
         let mut metas = self.chat_metas_held()?;
         let mut changed = false;
         for note in notes {
             let mut pulls = metas.get(&note.room).map(|meta| meta.pulls.clone()).unwrap_or_default();
             if crate::thread_pulls::fold(&mut pulls, &note.pull)
                 && self.room_path(&note.room).is_file()
-                && !self.room_deleted(&note.room)?
+                && !deleted.contains(&note.room)
             {
                 metas.entry(note.room.clone()).or_default().pulls = pulls;
                 changed = true;

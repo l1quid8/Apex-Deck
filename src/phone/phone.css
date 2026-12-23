@@ -264,6 +264,7 @@
 .ph-tl-row .pull-mark { align-self: center; font-size: 14px; }
 .ph-tl-row .ph-tl-age { min-width: 30px; text-align: right; }
 .ph-tl-pull.ph-tl-pull { position: absolute; top: 0; right: 50px; width: 72px; height: 44px; max-height: 100%; min-height: 0; padding: 0; border: 0; border-radius: 10px; background: transparent; }
+.ph-tl-pull.ph-tl-pull:hover:not(:active) { background: transparent; } /* iOS keeps a tapped button hovered */
 .ph-tl-pull:active { background: color-mix(in srgb, var(--text) 10%, transparent) !important; }
 .ph-tl-l2 { display: flex; align-items: center; gap: 5px; margin-top: 1px; font-size: 14px; line-height: 1.4; color: var(--muted); white-space: nowrap; overflow: hidden; }
 .ph-tl-l2 > span { flex: none; }
