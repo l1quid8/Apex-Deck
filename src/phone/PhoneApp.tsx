@@ -170,7 +170,7 @@ import { identityFor, parsePairingLink, scansAtLaunch, startPairing, withPairedM
 import { createPairingGate, openIncomingLinks, reserveLocal, routePairingLink, settlePairing, shouldAutoScan, takeScan, type LinkOutcome, type PairingGate } from "./incomingLinks";
 import { ScanCodeButton } from "./ScanCodeButton";
 import { qrScanner } from "./remotePlugin";
-import { createRoomRecovery, createRoomTotalsRefresh, loadRoomState, logMessageCollision, messageCollision, representedRoomEvent, trackShownNumbers } from "../roomRecovery";
+import { createRoomRecovery, createRoomTotalsRefresh, loadRoomState, logMessageCollision, messageCollision, representedRoomEvent, roomDeletedForGood, trackShownNumbers } from "../roomRecovery";
 import { phoneTrace, roughKb } from "./phoneTrace";
 import { copyAge, createThreadCopies, loadRetryDelay, RESUME_CHECK_MS, SLOW_LOAD_MS, whenSlow } from "./threadCopies";
 import { ConnectionLog } from "./ConnectionLog";
@@ -2546,7 +2546,8 @@ export function PhoneApp() {
         if (!admission.ok) { setNotice(admission.reason); return; }
         if (!pendingAgents.length) { setNotice("Choose an agent before sending this thread's first message."); setMenu({ kind: "draft-bots" }); return; }
         const previous = pendingRoomIds.current[pending.id];
-        let made: Pane = previous?.workspaceId === pending.workspaceId ? previous : { id: `pane-${crypto.randomUUID()}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" };
+        const fresh = (): Pane => ({ id: `pane-${crypto.randomUUID()}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" });
+        let made: Pane = previous?.workspaceId === pending.workspaceId ? previous : fresh();
         pendingRoomIds.current[pending.id] = made;
         // Open the room before saving or showing it, so a second open keeps the chosen agents.
         const useHostProfiles = profileHostId && host.supports("work_profile_ids_v1");
@@ -2554,11 +2555,19 @@ export function PhoneApp() {
           throw new Error("Update the VPS helper to start a Work thread with a saved API agent. Your draft is still here.");
         }
         const newThread = await machineNewThread(host.backend);
-        const snapshot = useHostProfiles
+        const open = async (id: string) => useHostProfiles
           ? await host.backend.call<RoomSnapshot>("room_create", {
-              id: made.id, participants: { profiles: pendingAgents.map(agent => agent.id) }, options: newThread, cwd: openWorkspace.path,
+              id, participants: { profiles: pendingAgents.map(agent => agent.id) }, options: newThread, cwd: openWorkspace.path,
             })
-          : (await loadRoomState(host.backend, made.id, pendingAgents, newThread, openWorkspace.path)).snapshot;
+          : (await loadRoomState(host.backend, id, pendingAgents, newThread, openWorkspace.path)).snapshot;
+        let snapshot: RoomSnapshot;
+        try { snapshot = await open(made.id); }
+        catch (error) {
+          // An earlier Send's empty thread was removed, but the answer never got here: start again under a new id.
+          if (made !== previous || !roomDeletedForGood(error)) throw error;
+          pendingRoomIds.current[pending.id] = made = fresh();
+          snapshot = await open(made.id);
+        }
         // Opened in its project, then mounted, as the Worktrees pane does: opened straight in the worktree, its
         // machine would list that folder as another project.
         if (pending.tree || made.mount) {

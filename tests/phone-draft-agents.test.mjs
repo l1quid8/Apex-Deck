@@ -85,10 +85,14 @@ test('the first Send creates the room with the chosen agents and an empty select
 
 test('a new Work thread can choose its agents and its worktree before its first message', { timeout: 120000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-draft-agents-'));
-  const html = `<div id="root"></div><script type="module">
+  const html = `<style>*{transition:none!important}</style><div class="ph-app"><div id="root" class="phone-frame"></div></div><script type="module">
     import React from 'react';
     import {createRoot} from 'react-dom/client';
+    import '/src/styles.css';
+    import '/src/glass-theme.css';
+    import '/src/clay-theme.css';
     import {ThreadView} from '/src/phone/PhoneApp.tsx';
+    import {WorktreeSheet} from '/src/phone/WorktreesPane.tsx';
     import '/src/phone/phone.css';
     window.opens = 0;
     const root = createRoot(document.getElementById('root'));
@@ -103,6 +107,10 @@ test('a new Work thread can choose its agents and its worktree before its first 
       onDraft(){}, onResized(){}, onScrolled(){}, places:new Map(), onBots(){window.opens++;}, onSheet(kind){window.sheet=kind;}, ...more
     }));
     window.render([]);
+    const list = createRoot(document.body.appendChild(Object.assign(document.createElement('div'), {id:'list'})));
+    window.renderList = (listing, error = '') => list.render(React.createElement(WorktreeSheet, {
+      state:{listing, error, mounted:'', async load(){}, mountedTo(){}}, choices:[], current:'/p', project:'/p', query:'', onQuery(){}, onPick(){}
+    }));
   </script>`;
   const server = await createServer({ cacheDir:path.join(temp,'cache'), server:{port:0}, logLevel:'error', plugins:[{
     name:'phone-draft-agents-fixture', enforce:'pre',
@@ -136,11 +144,30 @@ test('a new Work thread can choose its agents and its worktree before its first 
         assert.deepEqual([box.border,box.fill],['0px','rgba(0, 0, 0, 0)'],'plain text, not a chip');
         await run('document.querySelector(".ph-empty-tree").click()');
         assert.equal(await run('window.sheet'),'worktree','tap opens the worktree list');
+        // iOS leaves the last button touched hovered, and the themes fill a hovered button.
+        const debug=win.webContents.debugger; debug.attach();
+        await debug.sendCommand('Emulation.setDeviceMetricsOverride',{width:393,height:852,deviceScaleFactor:1,mobile:true});
+        await debug.sendCommand('Emulation.setTouchEmulationEnabled',{enabled:true});
+        assert.equal(await run('matchMedia("(hover: none)").matches'),true,'a touch screen');
+        await debug.sendCommand('DOM.enable'); await debug.sendCommand('CSS.enable');
+        const {root:page}=await debug.sendCommand('DOM.getDocument');
+        const {nodeId}=await debug.sendCommand('DOM.querySelector',{nodeId:page.nodeId,selector:'.ph-empty-tree'});
+        await debug.sendCommand('CSS.forcePseudoState',{nodeId,forcedPseudoClasses:['hover']});
+        for(const theme of ['flat','clay','glass']){
+          await run('document.documentElement.dataset.deckTheme='+JSON.stringify(theme)); await new Promise(r=>setTimeout(r,250));
+          assert.equal(await run('getComputedStyle(document.querySelector(".ph-empty-tree")).backgroundColor'),'rgba(0, 0, 0, 0)',theme+': no box stays behind after a tap');
+        }
+        debug.detach();
+        await run('delete document.documentElement.dataset.deckTheme');
         await run('window.render([],{startIn:"main",sending:true})'); await paint();
         assert.equal(await run('document.querySelector(".ph-empty-tree").disabled'),true,'fixed once the first message is on its way');
         await run('window.render([],{draftThread:false,title:"Scroll",worktree:"fix/scroll"})'); await paint();
         assert.equal(await run('document.querySelector(".ph-context").textContent'),'Project· Mac· scroll','an existing thread names its worktree');
         assert.equal(await run('!!document.querySelector(".ph-empty-tree")'),false,'and no longer offers a choice');
+        const listed=async(...args)=>{await run('window.renderList(...'+JSON.stringify(args)+')');await paint();return run('document.querySelector("#list").textContent');};
+        assert.equal(await listed(null),'Loading worktrees…');
+        assert.equal(await listed({root:'/p',items:[]}),'No worktrees found.','an empty answer is not still loading');
+        assert.equal(await listed(null,'The Mac is offline.'),'The Mac is offline.');
         win.destroy(); app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);

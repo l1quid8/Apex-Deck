@@ -76,7 +76,7 @@ export function WorktreeSheet({ state, choices, current, project, query, onQuery
     <>
       {choices.length > 8 && <input className="ph-search" type="search" placeholder="Search worktrees…" value={query} onChange={(event) => onQuery(event.target.value)} aria-label="Search worktrees" />}
       {state.error && <p className="ph-sheet-text ph-amber" role="status">{state.error}</p>}
-      {shown.length === 0 && !state.error && <p className="ph-sheet-text">{choices.length ? "No worktrees match." : "Loading worktrees…"}</p>}
+      {shown.length === 0 && !state.error && <p className="ph-sheet-text">{choices.length ? "No worktrees match." : state.listing ? "No worktrees found." : "Loading worktrees…"}</p>}
       {shown.map((item) => {
         const own = samePath(item.path, project), on = samePath(item.path, current);
         return (

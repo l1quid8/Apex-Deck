@@ -326,7 +326,7 @@
 /* iOS keeps :hover on the last button touched, and the Mac themes fill a hovered button, so a tapped tab, row or
    heading stayed grey. Touch has no hover, so these keep their own background (a press still shows). */
 @media (hover: none) {
-  .ph-app :is(.ph-list > button, .ph-assistant-row > button, .ph-group > .ph-srow, .ph-tl-thread, .ph-tl-fold, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
+  .ph-app :is(.ph-list > button, .ph-assistant-row > button, .ph-group > .ph-srow, .ph-tl-thread, .ph-tl-fold, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-empty-tree, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
 }
 
 .ph-empty { padding: 44px 10px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 4px; }
