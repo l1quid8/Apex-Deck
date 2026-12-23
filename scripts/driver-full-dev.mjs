@@ -1,9 +1,9 @@
 // Full-access debug-only ApexDriver Dev-HMR watcher and launcher.
 //
 // Builds and Developer ID signs the isolated trio:
-//   * apexdriver-fulldev       (dev.apexdeck.driver.fulldev.host)
-//   * ApexDriver Full Dev.app  (dev.apexdeck.driver.fulldev, ApexDriverFullDev=1)
-//   * Unified Computer Use Dev.app (dev.apexdeck.unified-computer-use.dev, ApexDriverFullDev=1)
+//   * ApexDriver Full Dev Host.app  (dev.apexdeck.driver.fulldev.host, ApexDriverFullDev=1)
+//   * ApexDriver Full Dev.app       (dev.apexdeck.driver.fulldev, ApexDriverFullDev=1)
+//   * Unified Computer Use Full Dev.app (dev.apexdeck.unified-computer-use.fulldev, ApexDriverFullDev=1)
 //
 // On any save under apex-driver/, computer-helper/spike/, or crates/, immediately
 // stops all running Dev processes (input & media halt before compilation),
@@ -28,10 +28,12 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const scratch = join(root, 'target/driver-full-dev')
 const TEAM_ID = '75N5HW62JH'
 const HOST_ID = 'dev.apexdeck.driver.fulldev.host'
+const HOST_APP_PATH = join(scratch, 'ApexDriver Full Dev Host.app')
+const HOST_BIN_PATH = join(HOST_APP_PATH, 'Contents/MacOS/apexdriver-fulldev')
 const ISLAND_ID = 'dev.apexdeck.driver.fulldev'
-const HELPER_ID = 'dev.apexdeck.unified-computer-use.dev'
-const HELPER_INSTALL_DIR = join(homedir(), 'Library/Application Support/Apex Unified Computer Use Dev')
-const HELPER_APP_PATH = join(HELPER_INSTALL_DIR, 'Unified Computer Use Dev.app')
+const HELPER_ID = 'dev.apexdeck.unified-computer-use.fulldev'
+const HELPER_INSTALL_DIR = join(homedir(), 'Library/Application Support/Apex Driver Full Dev Helper')
+const HELPER_APP_PATH = join(HELPER_INSTALL_DIR, 'Unified Computer Use Full Dev.app')
 const FULL_DEV_DATA_DIR = join(homedir(), 'Library/Application Support/dev.apexdeck.driver.fulldev')
 
 const swift = {
@@ -53,18 +55,33 @@ export function affected(file) {
 }
 
 // Stop-first reloader: closes active Island/Host/Helper on the first save before
-// compilation starts. Failed components stay dirty until they build cleanly.
-// Never launches a partially updated trio.
+// compilation starts. If shutdown fails, fails closed: never builds or launches
+// until a subsequent retry cleanly retires the running processes.
+// Failed components stay dirty until they build cleanly.
 export function reloader(build, launch, report, retire, debounce = 250) {
   const dirty = new Set()
   let timer, running, stopped = false
   let retiring = Promise.resolve()
+  let retireError = null
   function invalidate() {
-    retiring = retiring.then(retire).catch(report)
+    const next = retiring
+      .catch(() => {})
+      .then(async () => {
+        await retire()
+        retireError = null
+      })
+      .catch(error => {
+        retireError = error
+        report(error)
+        throw error
+      })
+    // Prevent unhandled rejection when no update() is awaiting right now.
+    next.catch(() => {})
+    retiring = next
   }
   function change(name) {
     if (stopped || !name) return
-    if (!dirty.size) invalidate()
+    if (!dirty.size || retireError) invalidate()
     dirty.add(name)
     if (running) return
     clearTimeout(timer)
@@ -75,6 +92,7 @@ export function reloader(build, launch, report, retire, debounce = 250) {
     dirty.clear()
     try {
       await retiring
+      if (retireError) throw retireError
       if (stopped) return
       await build(batch)
       if (!stopped && !dirty.size) await launch(() => !stopped && !dirty.size)
@@ -95,7 +113,7 @@ export function reloader(build, launch, report, retire, debounce = 250) {
       stopped = true
       clearTimeout(timer)
       invalidate()
-      await retiring
+      try { await retiring } catch {}
       await running
     },
   }
@@ -157,7 +175,7 @@ ${body}
 `)
 }
 
-async function buildHost(identity) {
+async function buildHost(identity, revision) {
   await run('cargo', [
     'build', '--offline', '--locked',
     '-p', 'apex-host',
@@ -165,15 +183,36 @@ async function buildHost(identity) {
     '--bin', 'apexdriver-fulldev',
     '--target-dir', join(root, 'target'),
   ])
-  const bin = join(root, 'target/debug/apexdriver-fulldev')
-  await run('/usr/bin/codesign', [
-    '--force', '--options', 'runtime', '--timestamp=none',
-    '--identifier', HOST_ID,
-    '--sign', identity, bin,
-  ])
-  const req = `anchor apple generic and identifier "${HOST_ID}" and certificate leaf[subject.OU] = "${TEAM_ID}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists`
-  await run('/usr/bin/codesign', ['--verify', '--strict', `-R=${req}`, bin])
-  return bin
+  const rawBin = join(root, 'target/debug/apexdriver-fulldev')
+  const staging = mkdtempSync(join(scratch, 'host-bundle-'))
+  try {
+    const app = join(staging, 'ApexDriver Full Dev Host.app')
+    mkdirSync(join(app, 'Contents/MacOS'), { recursive: true })
+    copyFileSync(rawBin, join(app, 'Contents/MacOS/apexdriver-fulldev'))
+    chmodSync(join(app, 'Contents/MacOS/apexdriver-fulldev'), 0o755)
+    writeInfoPlist(join(app, 'Contents/Info.plist'), {
+      ApexDriverFullDev: '1',
+      ApexDriverDevRevision: revision,
+      CFBundleIdentifier: HOST_ID,
+      CFBundleName: 'ApexDriver Full Dev Host',
+      CFBundleExecutable: 'apexdriver-fulldev',
+      CFBundlePackageType: 'APPL',
+      CFBundleVersion: '1',
+      LSUIElement: true,
+    })
+    await run('/usr/bin/plutil', ['-lint', join(app, 'Contents/Info.plist')])
+    await run('/usr/bin/codesign', [
+      '--force', '--options', 'runtime', '--timestamp=none',
+      '--sign', identity, app,
+    ])
+    const req = `anchor apple generic and identifier "${HOST_ID}" and certificate leaf[subject.OU] = "${TEAM_ID}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverFullDev] = "1"`
+    await run('/usr/bin/codesign', ['--verify', '--strict', `-R=${req}`, app])
+    rmSync(HOST_APP_PATH, { recursive: true, force: true })
+    await run('/bin/cp', ['-R', app, HOST_APP_PATH])
+  } finally {
+    rmSync(staging, { recursive: true, force: true })
+  }
+  return HOST_BIN_PATH
 }
 
 async function buildHelper(identity, revision) {
@@ -185,23 +224,34 @@ async function buildHelper(identity, revision) {
     '-Xswiftc', '-DAPEXDRIVER_PREVIEW',
     '-Xswiftc', '-DAPEX_DRIVER_FULL_DEV',
   ])
+  await run('swift', [
+    'build', '--package-path', dir,
+    '--scratch-path', join(scratch, 'helper'),
+    '--product', 'SpikeMCP',
+    '-Xswiftc', '-DAPEXDRIVER_PREVIEW',
+    '-Xswiftc', '-DAPEX_DRIVER_FULL_DEV',
+  ])
+  const mcpSrc = join(scratch, 'helper/debug/SpikeMCP')
+  if (!existsSync(mcpSrc)) {
+    throw new Error('SpikeMCP relay binary missing after build; refusing incomplete helper bundle.')
+  }
   mkdirSync(HELPER_INSTALL_DIR, { recursive: true, mode: 0o700 })
   chmodSync(HELPER_INSTALL_DIR, 0o700)
   const staging = mkdtempSync(join(scratch, 'helper-bundle-'))
   try {
-    const app = join(staging, 'Unified Computer Use Dev.app')
+    const app = join(staging, 'Unified Computer Use Full Dev.app')
     mkdirSync(join(app, 'Contents/MacOS'), { recursive: true })
     mkdirSync(join(app, 'Contents/Helpers'), { recursive: true })
     copyFileSync(join(scratch, 'helper/debug/SpikeApp'), join(app, 'Contents/MacOS/SpikeApp'))
-    const mcpSrc = join(scratch, 'helper/debug/SpikeMCP')
-    if (existsSync(mcpSrc)) {
-      copyFileSync(mcpSrc, join(app, 'Contents/Helpers/SpikeMCP'))
-    }
+    chmodSync(join(app, 'Contents/MacOS/SpikeApp'), 0o755)
+    const mcpDst = join(app, 'Contents/Helpers/SpikeMCP')
+    copyFileSync(mcpSrc, mcpDst)
+    chmodSync(mcpDst, 0o755)
     writeInfoPlist(join(app, 'Contents/Info.plist'), {
       ApexDriverFullDev: '1',
       ApexDriverDevRevision: revision,
       CFBundleIdentifier: HELPER_ID,
-      CFBundleName: 'Unified Computer Use Dev',
+      CFBundleName: 'Unified Computer Use Full Dev',
       CFBundleExecutable: 'SpikeApp',
       CFBundlePackageType: 'APPL',
       CFBundleVersion: '1',
@@ -211,10 +261,14 @@ async function buildHelper(identity, revision) {
     await run('/usr/bin/plutil', ['-lint', join(app, 'Contents/Info.plist')])
     await run('/usr/bin/codesign', [
       '--force', '--options', 'runtime', '--timestamp=none',
+      '--sign', identity, mcpDst,
+    ])
+    await run('/usr/bin/codesign', [
+      '--force', '--options', 'runtime', '--timestamp=none',
       '--sign', identity, app,
     ])
     const req = `anchor apple generic and identifier "${HELPER_ID}" and certificate leaf[subject.OU] = "${TEAM_ID}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverFullDev] = "1"`
-    await run('/usr/bin/codesign', ['--verify', '--strict', `-R=${req}`, app])
+    await run('/usr/bin/codesign', ['--verify', '--strict', '--deep', `-R=${req}`, app])
     rmSync(HELPER_APP_PATH, { recursive: true, force: true })
     await run('/bin/cp', ['-R', app, HELPER_APP_PATH])
   } finally {
@@ -277,22 +331,139 @@ async function buildBatch(batch, identity) {
   const revision = revisionLabel()
   console.log(`[Full Dev] Building ${batch.join(', ')} (rev ${revision})`)
   for (const name of batch) {
-    if (name === 'host') await buildHost(identity)
+    if (name === 'host') await buildHost(identity, revision)
     else if (name === 'helper') await buildHelper(identity, revision)
     else if (name === 'island') await buildIsland(identity, revision)
   }
   return revision
 }
 
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
+  }
+}
+
+const terminating = new WeakMap()
+
 async function terminateProcess(child, label) {
   if (!child?.pid || child.exitCode !== null || child.signalCode) return
-  const done = once(child, 'exit')
-  child.kill('SIGTERM')
-  const timer = setTimeout(() => {
-    try { child.kill('SIGKILL') } catch {}
-  }, 2000)
-  try { await done } finally { clearTimeout(timer) }
-  console.log(`[Full Dev] Stopped ${label} (pid=${child.pid})`)
+  if (terminating.has(child)) return terminating.get(child)
+  const runStop = (async () => {
+    const done = once(child, 'exit')
+    child.kill('SIGTERM')
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch {}
+    }, 2000)
+    try {
+      await Promise.race([
+        done,
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`Timed out stopping ${label} (pid=${child.pid})`)), 4000)),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+    if (isPidAlive(child.pid)) {
+      throw new Error(`Refusing reload: ${label} (pid=${child.pid}) is still alive after shutdown.`)
+    }
+    console.log(`[Full Dev] Stopped ${label} (pid=${child.pid})`)
+  })()
+  terminating.set(child, runStop)
+  try {
+    await runStop
+  } finally {
+    terminating.delete(child)
+  }
+}
+
+export function createTrioSupervisor({
+  spawnComponent,
+  terminate = terminateProcess,
+  waitForSpawn = child => once(child, 'spawn'),
+  log = msg => console.log(msg),
+}) {
+  let active = null
+  let retiring = null
+
+  function retire() {
+    if (retiring) return retiring
+    if (!active) return Promise.resolve()
+    const current = active
+    const work = (async () => {
+      // Stop Island first (so it sends its authenticated driver/stop fence with
+      // session + version), then Host, then Helper so input & media halt cleanly.
+      // Clear each slot only after it exits so a failed shutdown leaves it tracked
+      // and reload fails closed.
+      if (current.island) {
+        await terminate(current.island, 'Island')
+        current.island = undefined
+      }
+      if (current.host) {
+        await terminate(current.host, 'Host')
+        current.host = undefined
+      }
+      if (current.helper) {
+        await terminate(current.helper, 'Helper')
+        current.helper = undefined
+      }
+      if (active === current) active = null
+    })()
+    retiring = work.finally(() => { retiring = null })
+    return retiring
+  }
+
+  async function launch(isCurrent, revision) {
+    if (!isCurrent()) return null
+    if (active) throw new Error('Refusing launch while previous trio is still active.')
+    const group = { helper: undefined, host: undefined, island: undefined }
+    active = group
+    try {
+      const helper = spawnComponent('helper')
+      group.helper = helper
+      await waitForSpawn(helper)
+      if (!isCurrent()) {
+        await retire()
+        return null
+      }
+
+      const host = spawnComponent('host')
+      group.host = host
+      await waitForSpawn(host)
+      if (!isCurrent()) {
+        await retire()
+        return null
+      }
+
+      const island = spawnComponent('island')
+      group.island = island
+      await waitForSpawn(island)
+      if (!isCurrent()) {
+        await retire()
+        return null
+      }
+
+      log(`[Full Dev] Idle launch ready (rev ${revision}) — helper=${helper.pid} host=${host.pid} island=${island.pid}`)
+      island.on('exit', code => {
+        if (!retiring && active === group && group.island === island) {
+          log(`[Full Dev] Island exited (${code}). Stopping trio; save to relaunch.`)
+          void retire()
+        }
+      })
+      return group
+    } catch (error) {
+      await retire().catch(() => {})
+      throw error
+    }
+  }
+
+  return {
+    get active() { return active },
+    retire,
+    launch,
+  }
 }
 
 export function startFullDev() {
@@ -302,18 +473,18 @@ export function startFullDev() {
   mkdirSync(FULL_DEV_DATA_DIR, { recursive: true, mode: 0o700 })
   chmodSync(FULL_DEV_DATA_DIR, 0o700)
 
-  let active
   let lastRevision = revisionLabel()
-
-  async function retire() {
-    if (!active) return
-    const { island, host, helper } = active
-    active = undefined
-    // Stop Island first, then Host, then Helper so input & media halt immediately.
-    await terminateProcess(island, 'Island')
-    await terminateProcess(host, 'Host')
-    await terminateProcess(helper, 'Helper')
-  }
+  const supervisor = createTrioSupervisor({
+    spawnComponent: name => {
+      const env = environment()
+      const bin = name === 'helper'
+        ? join(HELPER_APP_PATH, 'Contents/MacOS/SpikeApp')
+        : name === 'host'
+          ? HOST_BIN_PATH
+          : join(scratch, 'ApexDriver Full Dev.app/Contents/MacOS/ApexDriverApp')
+      return spawn(bin, [], { cwd: root, stdio: 'inherit', env })
+    },
+  })
 
   const loop = reloader(
     async batch => {
@@ -321,28 +492,16 @@ export function startFullDev() {
     },
     async current => {
       if (!current()) return
-      const env = environment()
-      const helper = spawn(join(HELPER_APP_PATH, 'Contents/MacOS/SpikeApp'), [], { cwd: root, stdio: 'inherit', env })
-      await once(helper, 'spawn')
-      if (!current()) { await terminateProcess(helper, 'Helper'); return }
-      const host = spawn(join(root, 'target/debug/apexdriver-fulldev'), [], { cwd: root, stdio: 'inherit', env })
-      await once(host, 'spawn')
-      if (!current()) { await terminateProcess(host, 'Host'); await terminateProcess(helper, 'Helper'); return }
-      const island = spawn(join(scratch, 'ApexDriver Full Dev.app/Contents/MacOS/ApexDriverApp'), [], { cwd: root, stdio: 'inherit', env })
-      await once(island, 'spawn')
-      active = { helper, host, island }
-      console.log(`[Full Dev] Idle launch ready (rev ${lastRevision}) — helper=${helper.pid} host=${host.pid} island=${island.pid}`)
-      console.log(`[Full Dev] Data dir: ${FULL_DEV_DATA_DIR}`)
-      console.log('[Full Dev] Save a native file in apex-driver/, computer-helper/spike/, or crates/ to stop, rebuild, and relaunch idle.')
-      island.on('exit', code => {
-        if (active?.island === island) {
-          console.log(`[Full Dev] Island exited (${code}). Stopping trio; save to relaunch.`)
-          void retire()
-        }
-      })
+      if (supervisor.active) throw new Error('Refusing launch while previous trio is still active.')
+      await run(HOST_BIN_PATH, ['--init-providers'])
+      const group = await supervisor.launch(current, lastRevision)
+      if (group) {
+        console.log(`[Full Dev] Data dir: ${FULL_DEV_DATA_DIR}`)
+        console.log('[Full Dev] Save a native file in apex-driver/, computer-helper/spike/, or crates/ to stop, rebuild, and relaunch idle.')
+      }
     },
     error => console.error('[Full Dev]', error.message),
-    retire,
+    () => supervisor.retire(),
   )
 
   const watchers = ['apex-driver', 'computer-helper/spike', 'crates', '.'].map(dir =>
@@ -367,9 +526,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     mkdirSync(scratch, { recursive: true })
     await buildBatch(components, identity)
   } else if (args.length === 1 && args[0] === '--check-isolation') {
-    const bin = join(root, 'target/debug/apexdriver-fulldev')
-    if (!existsSync(bin)) throw new Error('Run --build-only first.')
-    await run(bin, ['--check-isolation'])
+    if (!existsSync(HOST_BIN_PATH)) throw new Error('Run --build-only first.')
+    await run(HOST_BIN_PATH, ['--check-isolation'])
   } else if (args.length === 0) {
     const stop = startFullDev()
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => void stop())

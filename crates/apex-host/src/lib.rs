@@ -149,4 +149,11 @@ pub fn write_device_registry(data: &std::path::Path, bytes: &[u8]) -> std::io::R
 pub use apex_driver::practice::serve_practice;
 
 #[cfg(all(target_os = "macos", debug_assertions, feature = "driver-full-dev", not(feature = "dev-computer-use")))]
-pub use apex_driver::full_dev::{check_isolation as full_dev_check_isolation, serve_full_dev};
+pub use apex_driver::full_dev::{
+    add_agent_from_stdin as full_dev_add_agent,
+    check_isolation as full_dev_check_isolation,
+    init_providers as full_dev_init_providers,
+    list_agents as full_dev_list_agents,
+    serve_full_dev,
+    set_key_from_stdin as full_dev_set_key,
+};

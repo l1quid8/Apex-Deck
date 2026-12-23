@@ -94,7 +94,7 @@ int apex_driver_full_dev_peer(int fd, int helper) {
     uint32_t uid = UINT32_MAX;
     if (stat("/dev/console", &console) || console.st_uid != geteuid() || !geteuid()) return 0;
     const char *rule = helper
-        ? "anchor apple generic and identifier \"dev.apexdeck.unified-computer-use.dev\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverFullDev] = \"1\""
+        ? "anchor apple generic and identifier \"dev.apexdeck.unified-computer-use.fulldev\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverFullDev] = \"1\""
         : "anchor apple generic and identifier \"dev.apexdeck.driver.fulldev\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverFullDev] = \"1\"";
     // Require a valid signed code object with hardened runtime and no debug
     // entitlements, while allowing the bundle to live in the dev build folder.

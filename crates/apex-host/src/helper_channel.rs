@@ -5,11 +5,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 pub(crate) const POLICY_DEADLINE: Duration = Duration::from_secs(2);
-#[cfg(any(feature = "dev-computer-use", all(debug_assertions, feature = "driver-full-dev")))]
+#[cfg(all(debug_assertions, feature = "driver-full-dev"))]
+pub(crate) const HELPER_ID: &str = "dev.apexdeck.unified-computer-use.fulldev";
+#[cfg(all(not(all(debug_assertions, feature = "driver-full-dev")), feature = "dev-computer-use"))]
 pub(crate) const HELPER_ID: &str = "dev.apexdeck.unified-computer-use.dev";
 #[cfg(not(any(feature = "dev-computer-use", all(debug_assertions, feature = "driver-full-dev"))))]
 pub(crate) const HELPER_ID: &str = apex_provenance::channel::HELPER_ID;
-#[cfg(any(feature = "dev-computer-use", all(debug_assertions, feature = "driver-full-dev")))]
+#[cfg(all(debug_assertions, feature = "driver-full-dev"))]
+const HELPER_FOLDER: &str = "Apex Driver Full Dev Helper";
+#[cfg(all(not(all(debug_assertions, feature = "driver-full-dev")), feature = "dev-computer-use"))]
 const HELPER_FOLDER: &str = "Apex Unified Computer Use Dev";
 #[cfg(not(any(feature = "dev-computer-use", all(debug_assertions, feature = "driver-full-dev"))))]
 const HELPER_FOLDER: &str = apex_provenance::channel::HELPER_FOLDER;
@@ -20,29 +24,44 @@ pub(crate) fn bundle() -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let mut ancestor = exe.parent();
-    while let Some(dir) = ancestor {
-        if dir.file_name().is_some_and(|n| n == "Contents") {
-            let helper = dir.join("Resources/Unified Computer Use.app");
-            return helper
-                .join("Contents/Helpers/SpikeMCP")
-                .is_file()
-                .then_some(helper);
-        }
-        ancestor = dir.parent();
-    }
-    #[cfg(any(feature = "dev-computer-use", all(debug_assertions, feature = "driver-full-dev")))]
-    if let Some(home) = std::env::var_os("HOME") {
+    #[cfg(all(debug_assertions, feature = "driver-full-dev"))]
+    {
+        let home = std::env::var_os("HOME")?;
         let helper = PathBuf::from(home)
             .join("Library/Application Support")
             .join(HELPER_FOLDER)
-            .join("Unified Computer Use Dev.app");
-        if helper.join("Contents/Helpers/SpikeMCP").is_file() {
-            return Some(helper);
-        }
+            .join("Unified Computer Use Full Dev.app");
+        return helper
+            .join("Contents/Helpers/SpikeMCP")
+            .is_file()
+            .then_some(helper);
     }
-    None
+    #[cfg(not(all(debug_assertions, feature = "driver-full-dev")))]
+    {
+        let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+        let mut ancestor = exe.parent();
+        while let Some(dir) = ancestor {
+            if dir.file_name().is_some_and(|n| n == "Contents") {
+                let helper = dir.join("Resources/Unified Computer Use.app");
+                return helper
+                    .join("Contents/Helpers/SpikeMCP")
+                    .is_file()
+                    .then_some(helper);
+            }
+            ancestor = dir.parent();
+        }
+        #[cfg(feature = "dev-computer-use")]
+        if let Some(home) = std::env::var_os("HOME") {
+            let helper = PathBuf::from(home)
+                .join("Library/Application Support")
+                .join(HELPER_FOLDER)
+                .join("Unified Computer Use Dev.app");
+            if helper.join("Contents/Helpers/SpikeMCP").is_file() {
+                return Some(helper);
+            }
+        }
+        None
+    }
 }
 /// Cheap identity of the helper bundle's signed contents: one entry per file
 /// (path, mtime ns, ctime ns, len, inode). Metadata only; no process spawn.

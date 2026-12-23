@@ -105,6 +105,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
     #elseif APEX_DRIVER_FULL_DEV
     private let controller = FullDevRuntime.controller()
+    private var termSource: DispatchSourceSignal?
     #else
     private let controller = IslandController()
     #endif
@@ -148,6 +149,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         _ = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
             if getppid() != parent { exit(0) }
         }
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.stop()
+                self?.registrar.unregister()
+                exit(0)
+            }
+        }
+        source.resume()
+        termSource = source
         #endif
         var voiceParts = VoiceEngineParts()
         voiceParts.makeCloudRoute = { [weak controller] in

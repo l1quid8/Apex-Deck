@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import test from 'node:test'
-import { affected, findDeveloperIDIdentity, reloader } from './driver-full-dev.mjs'
+import { affected, createTrioSupervisor, findDeveloperIDIdentity, reloader } from './driver-full-dev.mjs'
 
 test('affected routes Swift, Helper, and Rust changes accurately', () => {
   assert.equal(affected('apex-driver/Sources/ApexDriverApp/FullDevRuntime.swift'), 'island')
@@ -53,4 +54,101 @@ test('reloader retires before build, keeps failed components dirty, and fails cl
   assert.deepEqual(loop.dirty, [])
   await loop.close()
   assert.equal(events.at(-1), 'retire')
+})
+
+test('reloader refuses to build or launch when shutdown fails, then recovers on retry', async () => {
+  const events = []
+  let failRetire = true
+  const loop = reloader(
+    async batch => { events.push('build:' + batch.join(',')) },
+    async () => { events.push('launch') },
+    err => { events.push('error:' + err.message) },
+    async () => {
+      events.push('retire')
+      if (failRetire) throw new Error('shutdown refused')
+    },
+    10,
+  )
+  loop.change('helper')
+  await new Promise(r => setTimeout(r, 40))
+  assert.ok(!events.some(e => e.startsWith('build:')), 'must not build after failed shutdown')
+  assert.ok(!events.includes('launch'), 'must not launch after failed shutdown')
+  assert.ok(events.includes('error:shutdown refused'))
+  assert.deepEqual(loop.dirty, ['helper'])
+
+  // Once shutdown succeeds again, the next save must retry retire, build, and launch.
+  failRetire = false
+  loop.change('helper')
+  await new Promise(r => setTimeout(r, 40))
+  assert.deepEqual(events.slice(-3), ['retire', 'build:helper', 'launch'])
+  assert.deepEqual(loop.dirty, [])
+  await loop.close()
+})
+
+function mockChild(pid) {
+  const child = new EventEmitter()
+  child.pid = pid
+  child.exitCode = null
+  child.signalCode = null
+  child.signals = []
+  child.kill = sig => {
+    child.signals.push(sig)
+    child.signalCode = sig
+    queueMicrotask(() => child.emit('exit', null, sig))
+  }
+  return child
+}
+
+test('createTrioSupervisor retires host and helper when island startup fails', async () => {
+  const spawned = {}
+  const terminated = []
+  const supervisor = createTrioSupervisor({
+    spawnComponent: name => {
+      const pid = name === 'helper' ? 101 : name === 'host' ? 102 : 103
+      spawned[name] = mockChild(pid)
+      return spawned[name]
+    },
+    waitForSpawn: async child => {
+      if (child.pid === 103) throw new Error('island failed to spawn')
+    },
+    terminate: async (child, label) => {
+      terminated.push(label)
+      child.kill('SIGTERM')
+    },
+    log: () => {},
+  })
+
+  await assert.rejects(() => supervisor.launch(() => true, 'testrev'), /island failed to spawn/)
+  assert.deepEqual(terminated, ['Island', 'Host', 'Helper'])
+  assert.equal(supervisor.active, null)
+  assert.deepEqual(spawned.helper.signals, ['SIGTERM'])
+  assert.deepEqual(spawned.host.signals, ['SIGTERM'])
+  assert.deepEqual(spawned.island.signals, ['SIGTERM'])
+})
+
+test('createTrioSupervisor serializes shutdown with no duplicate termination signals', async () => {
+  const spawned = {}
+  const terminated = []
+  const supervisor = createTrioSupervisor({
+    spawnComponent: name => {
+      const pid = name === 'helper' ? 201 : name === 'host' ? 202 : 203
+      spawned[name] = mockChild(pid)
+      return spawned[name]
+    },
+    waitForSpawn: async () => {},
+    terminate: async (child, label) => {
+      terminated.push(label)
+      child.kill('SIGTERM')
+      await new Promise(resolve => setTimeout(resolve, 10))
+    },
+    log: () => {},
+  })
+
+  await supervisor.launch(() => true, 'testrev')
+  await Promise.all([supervisor.retire(), supervisor.retire()])
+  assert.deepEqual(terminated, ['Island', 'Host', 'Helper'])
+  assert.deepEqual(spawned.island.signals, ['SIGTERM'])
+  assert.deepEqual(spawned.host.signals, ['SIGTERM'])
+  assert.deepEqual(spawned.helper.signals, ['SIGTERM'])
+  assert.equal(supervisor.active, null)
 })

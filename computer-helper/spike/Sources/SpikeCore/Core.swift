@@ -42,10 +42,10 @@ public enum HelperChannel {
   #elseif APEX_DRIVER_FULL_DEV
   public static let nightly = false
   public static let dev = true
-  public static let helperId = "dev.apexdeck.unified-computer-use.dev"
-  public static let parentAppId = "dev.apexdeck.app.dev"
-  public static let helperFolder = "Apex Unified Computer Use Dev"
-  public static let cursorFolder = "Apex Deck Dev"
+  public static let helperId = "dev.apexdeck.unified-computer-use.fulldev"
+  public static let parentAppId = "dev.apexdeck.driver.fulldev"
+  public static let helperFolder = "Apex Driver Full Dev Helper"
+  public static let cursorFolder = "Apex Driver Full Dev"
   #else
   public static let nightly = false
   public static let dev = false
@@ -88,10 +88,11 @@ public enum Policy {
   /// Format checks only. The helper's own bundle is refused unless the turn has full access.
   public static func target(_ s: String, fullAccess: Bool = false) -> Bool {
     let lower = s.lowercased()
-    if lower == "dev.apexdeck.driver" { return false }
+    if lower == "dev.apexdeck.driver" || lower == "dev.apexdeck.driver.fulldev" { return false }
     if !fullAccess && (lower == "dev.apexdeck.unified-computer-use"
       || lower == "dev.apexdeck.unified-computer-use.nightly"
-      || lower == "dev.apexdeck.unified-computer-use.dev") { return false }
+      || lower == "dev.apexdeck.unified-computer-use.dev"
+      || lower == "dev.apexdeck.unified-computer-use.fulldev") { return false }
     return s.count <= 255 && s.contains(".") && !s.hasSuffix(".")
       && s.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_").contains($0) }
   }

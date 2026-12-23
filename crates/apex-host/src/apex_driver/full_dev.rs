@@ -19,6 +19,8 @@ use tokio::task::JoinSet;
 
 const DATA_FOLDER: &str = "dev.apexdeck.driver.fulldev";
 const SOCKET_NAME: &str = "driver.sock";
+const AGENTS_FILE: &str = "agents.json";
+const KEY_FILE: &str = "api-keys.json";
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
@@ -118,12 +120,69 @@ pub fn socket_path(data: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("Failed to sync {}: {e}", tmp.display()))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("Failed to chmod {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("Failed to replace {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Ensures isolated `api-keys.json` and `agents.json` exist with owner-only
+/// permissions (0600) and points `apex_adapters::keys` strictly at this folder.
+/// Never touches Stable's Keychain or Stable's agent store.
+fn ensure_provider_files(data: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let keys_path = data.join(KEY_FILE);
+    if !keys_path.exists() {
+        write_private_file(&keys_path, b"{}\n")?;
+    } else {
+        std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to chmod {}: {e}", keys_path.display()))?;
+    }
+    let agents_path = data.join(AGENTS_FILE);
+    if !agents_path.exists() {
+        write_private_file(&agents_path, b"[]\n")?;
+    } else {
+        std::fs::set_permissions(&agents_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to chmod {}: {e}", agents_path.display()))?;
+    }
+    apex_adapters::keys::use_file(data);
+    Ok((keys_path, agents_path))
+}
+
 fn load_dev_agents(data: &Path) -> Vec<apex_core::ParticipantConfig> {
-    let path = data.join("agents.json");
+    let path = data.join(AGENTS_FILE);
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
     serde_json::from_slice::<Vec<apex_core::ParticipantConfig>>(&bytes).unwrap_or_default()
+}
+
+fn upsert_agent(data: &Path, agent: apex_core::ParticipantConfig) -> Result<usize, String> {
+    let mut agents = load_dev_agents(data);
+    if let Some(pos) = agents.iter().position(|a| a.id == agent.id) {
+        agents[pos] = agent;
+    } else {
+        agents.push(agent);
+    }
+    let bytes = serde_json::to_vec_pretty(&agents)
+        .map_err(|e| format!("Failed to serialize agents: {e}"))?;
+    write_private_file(&data.join(AGENTS_FILE), &bytes)?;
+    Ok(agents.len())
 }
 
 fn bind_listener(path: &Path) -> Result<UnixListener, String> {
@@ -154,16 +213,87 @@ impl Drop for SocketGuard {
 pub fn check_isolation() -> Result<String, String> {
     let data = ensure_data_dir()?;
     let sock = socket_path(&data)?;
+    let (keys_path, agents_path) = ensure_provider_files(&data)?;
     let helper_socket = crate::helper_channel::socket_path()
         .ok_or_else(|| "Helper socket path unavailable".to_string())?;
+    let helper_bundle = crate::helper_channel::bundle();
+    let agent_count = load_dev_agents(&data).len();
     let info = serde_json::json!({
         "mode": "driver-full-dev",
         "dataDir": data,
         "driverSocket": sock,
         "helperId": crate::helper_channel::HELPER_ID,
         "helperSocket": helper_socket,
+        "helperBundle": helper_bundle,
+        "keyStore": keys_path,
+        "agentsFile": agents_path,
+        "agentCount": agent_count,
     });
     serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
+}
+
+pub fn init_providers() -> Result<String, String> {
+    let data = ensure_data_dir()?;
+    let (keys_path, agents_path) = ensure_provider_files(&data)?;
+    let agent_count = load_dev_agents(&data).len();
+    let info = serde_json::json!({
+        "keyStore": keys_path,
+        "agentsFile": agents_path,
+        "agentCount": agent_count,
+    });
+    serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
+}
+
+pub fn set_key_from_stdin(name: &str) -> Result<(), String> {
+    use std::io::Read;
+    if !apex_adapters::keys::valid_name(name) {
+        return Err(format!("Invalid key name: {name}"));
+    }
+    let data = ensure_data_dir()?;
+    ensure_provider_files(&data)?;
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Failed to read key from stdin: {e}"))?;
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err("Key value from stdin is empty.".into());
+    }
+    apex_adapters::keys::save(name, value)?;
+    println!("Saved key {name} to {}", data.join(KEY_FILE).display());
+    Ok(())
+}
+
+pub fn add_agent_from_stdin() -> Result<(), String> {
+    use std::io::Read;
+    let data = ensure_data_dir()?;
+    ensure_provider_files(&data)?;
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Failed to read agent JSON from stdin: {e}"))?;
+    let agent: apex_core::ParticipantConfig = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid ParticipantConfig JSON: {e}"))?;
+    let id = agent.id.clone();
+    let count = upsert_agent(&data, agent)?;
+    println!("Saved agent {id} ({count} total in {})", data.join(AGENTS_FILE).display());
+    Ok(())
+}
+
+pub fn list_agents() -> Result<String, String> {
+    let data = ensure_data_dir()?;
+    ensure_provider_files(&data)?;
+    let agents: Vec<serde_json::Value> = load_dev_agents(&data)
+        .into_iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "displayName": a.display_name,
+                "access": format!("{:?}", a.access),
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&agents).map_err(|e| e.to_string())
 }
 
 static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -184,6 +314,7 @@ pub async fn serve_full_dev() -> Result<(), String> {
     install_stop_handlers();
     let data = ensure_data_dir()?;
     register_root(data.clone());
+    let (keys_path, agents_path) = ensure_provider_files(&data)?;
     let sock = socket_path(&data)?;
     let listener = bind_listener(&sock)?;
     let _guard = SocketGuard(sock.clone());
@@ -194,9 +325,11 @@ pub async fn serve_full_dev() -> Result<(), String> {
     let coordinator = LiveSessionCoordinator::new_with_agents(&data, saved_agents);
 
     eprintln!(
-        "[Full Dev Host] Listening on {} (data={})",
+        "[Full Dev Host] Listening on {} (data={}, keys={}, agents={})",
         sock.display(),
-        data.display()
+        data.display(),
+        keys_path.display(),
+        agents_path.display()
     );
 
     let parent_pid = unsafe { libc::getppid() };
@@ -269,5 +402,29 @@ mod tests {
         assert!(load_dev_agents(dir.path()).is_empty());
         std::fs::write(dir.path().join("agents.json"), b"{bad json").unwrap();
         assert!(load_dev_agents(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn ensure_provider_files_creates_owner_only_store_without_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let (keys, agents) = ensure_provider_files(dir.path()).unwrap();
+        assert!(keys.exists() && agents.exists());
+        assert_eq!(std::fs::metadata(&keys).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&agents).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::write(&keys, b"{\"TEST\": \"keep\"}\n").unwrap();
+        let _ = ensure_provider_files(dir.path()).unwrap();
+        assert!(std::fs::read_to_string(&keys).unwrap().contains("keep"));
+    }
+
+    #[test]
+    fn full_dev_helper_id_is_distinct_from_dev_hmr() {
+        assert_eq!(
+            crate::helper_channel::HELPER_ID,
+            "dev.apexdeck.unified-computer-use.fulldev"
+        );
+        assert_ne!(
+            crate::helper_channel::HELPER_ID,
+            "dev.apexdeck.unified-computer-use.dev"
+        );
     }
 }

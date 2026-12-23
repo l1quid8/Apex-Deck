@@ -9,15 +9,15 @@ import Security
 
 /// Debug-only isolated runtime for full-access ApexDriver Dev-HMR.
 /// Connects strictly to `dev.apexdeck.driver.fulldev.host` and
-/// `dev.apexdeck.unified-computer-use.dev` using Developer ID mutual peer auth
+/// `dev.apexdeck.unified-computer-use.fulldev` using Developer ID mutual peer auth
 /// (team 75N5HW62JH, hardened runtime, ApexDriverFullDev=1).
 /// Never touches installed Stable sockets, UserDefaults, or daemon launchd jobs.
 enum FullDevRuntime {
     static let bundleID = "dev.apexdeck.driver.fulldev"
     static let hostID = "dev.apexdeck.driver.fulldev.host"
-    static let helperID = "dev.apexdeck.unified-computer-use.dev"
+    static let helperID = "dev.apexdeck.unified-computer-use.fulldev"
     static let dataFolder = "dev.apexdeck.driver.fulldev"
-    static let helperFolder = "Apex Unified Computer Use Dev"
+    static let helperFolder = "Apex Driver Full Dev Helper"
 
     static var revision: String {
         let raw = Bundle.main.infoDictionary?["ApexDriverDevRevision"] as? String ?? "dev"

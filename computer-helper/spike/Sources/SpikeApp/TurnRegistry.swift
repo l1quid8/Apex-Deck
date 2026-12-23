@@ -262,7 +262,7 @@ final class TurnRegistry {
     guard status == 0, size == 32, audit[1] == geteuid(), audit[5] > 0, audit[5] <= UInt32(Int32.max) else { return false }
     let auditData = audit.withUnsafeBytes { Data($0) }
     let rule = """
-    anchor apple generic and identifier "dev.apexdeck.driver.fulldev.host" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists
+    anchor apple generic and identifier "dev.apexdeck.driver.fulldev.host" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverFullDev] = "1"
     """
     var req: SecRequirement?
     var code: SecCode?
