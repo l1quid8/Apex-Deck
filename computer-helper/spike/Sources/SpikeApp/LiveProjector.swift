@@ -41,6 +41,41 @@ final class LiveProjector {
   private static let displayMetadataKeys: CFArray = [
     kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
   ] as [CFString] as CFArray
+  private static let protectedDisplayMetadataKeys: CFArray = [
+    kAXTitleAttribute, kAXDescriptionAttribute,
+  ] as [CFString] as CFArray
+
+  static func displayMetadataSpec(role: String, subrole: String) -> (keys: CFArray, count: Int, includesValue: Bool) {
+    Policy.protectedRole(role, subrole)
+      ? (protectedDisplayMetadataKeys, 2, false)
+      : (displayMetadataKeys, 3, true)
+  }
+
+  /// Never request `kAXValueAttribute` for protected roles/subroles, on either the batched
+  /// read path or the per-attribute fallback path.
+  static func readDisplayMetadata(
+    role: String,
+    subrole: String,
+    batch: (_ keys: CFArray, _ count: Int) -> [CFTypeRef?]?,
+    valueFallback: () -> String?,
+    titleFallback: () -> String?,
+    descriptionFallback: () -> String?
+  ) -> (value: String?, title: String?, description: String?) {
+    let spec = displayMetadataSpec(role: role, subrole: subrole)
+    let meta = batch(spec.keys, spec.count)
+    if spec.includesValue {
+      return (
+        meta != nil ? decodeValueText(meta![0]) : valueFallback(),
+        meta != nil ? (meta![1] as? String) : titleFallback(),
+        meta != nil ? (meta![2] as? String) : descriptionFallback()
+      )
+    }
+    return (
+      nil,
+      meta != nil ? (meta![0] as? String) : titleFallback(),
+      meta != nil ? (meta![1] as? String) : descriptionFallback()
+    )
+  }
 
   private static func unpackRect(_ position: CFTypeRef?, _ size: CFTypeRef?) -> CGRect? {
     guard let p = position, let s = size,
@@ -244,11 +279,17 @@ final class LiveProjector {
           let label: String
           let nodeActions: [String]
           if includeMetadata {
-            let meta = optionalBatch(e, Self.displayMetadataKeys, count: 3)
-            value = Policy.protectedRole(role, actualSubrole) ? nil :
-              (meta != nil ? Self.decodeValueText(meta![0]) : Self.valueText(e))
-            title = meta != nil ? (meta![1] as? String) : string(e, kAXTitleAttribute)
-            description = meta != nil ? (meta![2] as? String) : string(e, kAXDescriptionAttribute)
+            let meta = Self.readDisplayMetadata(
+              role: role,
+              subrole: actualSubrole,
+              batch: { optionalBatch(e, $0, count: $1) },
+              valueFallback: { Self.valueText(e) },
+              titleFallback: { string(e, kAXTitleAttribute) },
+              descriptionFallback: { string(e, kAXDescriptionAttribute) }
+            )
+            value = meta.value
+            title = meta.title
+            description = meta.description
             label = Self.label(role:role,subrole:actualSubrole,title:title,description:description) {
               string(e,kAXPlaceholderValueAttribute)
             }

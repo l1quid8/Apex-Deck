@@ -606,6 +606,79 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertNil(LiveProjector.decodeValueText(nil))
   }
 
+  func testDisplayMetadataNeverRequestsValueForProtectedFields() {
+    let protectedCases: [(String, String)] = [
+      ("AXSecureTextField", ""),
+      ("AXTextField", "AXSecureTextField"),
+      ("AXTextField", "password"),
+      ("", ""),
+    ]
+    for (role, subrole) in protectedCases {
+      // Batched path: kAXValueAttribute must not be requested at all.
+      var requestedKeys: [String] = []
+      var valueFallbackCalled = false
+      let batched = LiveProjector.readDisplayMetadata(
+        role: role,
+        subrole: subrole,
+        batch: { keys, count in
+          requestedKeys = (keys as? [String]) ?? []
+          XCTAssertEqual(count, requestedKeys.count)
+          return ["Field Title" as CFString, "Field Desc" as CFString]
+        },
+        valueFallback: { valueFallbackCalled = true; return "secret" },
+        titleFallback: { XCTFail("unexpected title fallback"); return nil },
+        descriptionFallback: { XCTFail("unexpected description fallback"); return nil }
+      )
+      XCTAssertFalse(requestedKeys.contains(kAXValueAttribute as String), "\(role)/\(subrole)")
+      XCTAssertEqual(requestedKeys, [kAXTitleAttribute as String, kAXDescriptionAttribute as String])
+      XCTAssertNil(batched.value)
+      XCTAssertEqual(batched.title, "Field Title")
+      XCTAssertEqual(batched.description, "Field Desc")
+      XCTAssertFalse(valueFallbackCalled)
+
+      // Fallback path when batch fails: value fallback must still never run.
+      var fallbackValueCalled = false
+      let fallback = LiveProjector.readDisplayMetadata(
+        role: role,
+        subrole: subrole,
+        batch: { keys, _ in
+          let names = (keys as? [String]) ?? []
+          XCTAssertFalse(names.contains(kAXValueAttribute as String), "\(role)/\(subrole)")
+          return nil
+        },
+        valueFallback: { fallbackValueCalled = true; return "secret" },
+        titleFallback: { "Fallback Title" },
+        descriptionFallback: { "Fallback Desc" }
+      )
+      XCTAssertNil(fallback.value)
+      XCTAssertEqual(fallback.title, "Fallback Title")
+      XCTAssertEqual(fallback.description, "Fallback Desc")
+      XCTAssertFalse(fallbackValueCalled)
+    }
+
+    // Normal text fields continue to request value, title, and description together.
+    var normalKeys: [String] = []
+    let normal = LiveProjector.readDisplayMetadata(
+      role: "AXTextField",
+      subrole: "",
+      batch: { keys, count in
+        normalKeys = (keys as? [String]) ?? []
+        XCTAssertEqual(count, 3)
+        return ["hello" as CFString, "Search" as CFString, "Search field" as CFString]
+      },
+      valueFallback: { XCTFail("unexpected value fallback"); return nil },
+      titleFallback: { XCTFail("unexpected title fallback"); return nil },
+      descriptionFallback: { XCTFail("unexpected description fallback"); return nil }
+    )
+    XCTAssertEqual(
+      normalKeys,
+      [kAXValueAttribute as String, kAXTitleAttribute as String, kAXDescriptionAttribute as String]
+    )
+    XCTAssertEqual(normal.value, "hello")
+    XCTAssertEqual(normal.title, "Search")
+    XCTAssertEqual(normal.description, "Search field")
+  }
+
   func testCaptureSizeRoundsSoItNeverFallsShortOfTheGeometry() throws {
     var checked = 0
     for w in stride(from: 301.0, through: 977.0, by: 23.7) {
