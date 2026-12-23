@@ -549,6 +549,38 @@ final class LiveHelperBackendTests: XCTestCase {
     scan.incomplete()
     XCTAssertFalse(scan.permitsImage(requireWebArea: true))
     XCTAssertFalse(scan.safe)
+    XCTAssertEqual(scan.skipReason(requireWebArea: true), .incompleteAX)
+  }
+
+  func testImageScanReportsExactSkipReasonsAndPriority() {
+    var missingPage = LiveProjector.ImageScan()
+    missingPage.visit("AXToolbar", "")
+    XCTAssertEqual(missingPage.skipReason(requireWebArea: true), .missingWebArea)
+    XCTAssertNil(missingPage.skipReason(requireWebArea: false))
+    XCTAssertEqual(missingPage.skipReason(requireWebArea: false, childSurfaces: 1), .childSurface)
+
+    var timedOut = LiveProjector.ImageScan()
+    timedOut.incomplete(.timeout)
+    XCTAssertTrue(timedOut.timedOut)
+    XCTAssertFalse(timedOut.safe)
+    XCTAssertEqual(timedOut.skipReason(requireWebArea: false), .timeout)
+    // A protected field discovered later still takes priority over an earlier limit/timeout.
+    timedOut.visit("AXSecureTextField", "")
+    XCTAssertEqual(timedOut.skipReason(requireWebArea: false), .protectedRole)
+
+    var nodeLimited = LiveProjector.ImageScan()
+    nodeLimited.incomplete(.nodeLimit)
+    XCTAssertFalse(nodeLimited.timedOut)
+    XCTAssertEqual(nodeLimited.skipReason(requireWebArea: false), .nodeLimit)
+
+    var depthLimited = LiveProjector.ImageScan()
+    depthLimited.incomplete(.depthLimit)
+    XCTAssertFalse(depthLimited.timedOut)
+    XCTAssertEqual(depthLimited.skipReason(requireWebArea: false), .depthLimit)
+
+    var axFailed = LiveProjector.ImageScan()
+    axFailed.incomplete(.incompleteAX)
+    XCTAssertEqual(axFailed.skipReason(requireWebArea: false), .incompleteAX)
   }
 
   func testCaptureSizeRoundsSoItNeverFallsShortOfTheGeometry() throws {

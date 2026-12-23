@@ -218,6 +218,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
   private var onFrame: (@Sendable (UInt64, UInt64) -> Void)?
   private var timing = LiveObservationTiming()
   func observationTiming(for view: UInt64) -> [String: Any]? { timing.fields(for: view) }
+  private var lastImageSkip: (view: UInt64, reason: LiveProjector.ImageSkipReason)?
+  func imageSkipReason(for view: UInt64) -> String? {
+    lastImageSkip?.view == view ? lastImageSkip?.reason.rawValue : nil
+  }
   private var appName = ""
   private var observedWindowFrame = CGRect.zero
   private var lastTitle = ""
@@ -903,6 +907,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     try PracticeHelper.check(t)
     #endif
     self.frozen = nil
+    lastImageSkip = nil
     let wantImage = detail == "ax+safe-image-v1"
     let state = windowState(t.windowID)
     let live = !t.app.isTerminated && windowNumber(t.window) == t.windowID && rect(t.window) != nil
@@ -910,6 +915,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     var read: LiveProjector.Read
     var frozen: FrozenSample?
     var visual: LiveObservationTiming.Input?
+    var skipReason: LiveProjector.ImageSkipReason?
+    var axTimedOut = false
     if !live || !state.onScreen {
       withheld = .targetGone
       read = LiveProjector.Read(nodes: [], ax: LiveAXRead(windowID: t.windowID, frame: observedWindowFrame, elements: [], childSurfaces: 0))
@@ -926,6 +933,7 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
       let needsPage = wantImage && ElectronAccess.bundled(t.app)
       read = projector.read(window: t.window, windowID: t.windowID, frame: frame,
         checkImage: wantImage, requireWebArea: needsPage)
+      axTimedOut = read.timedOut
       if read.ax.elements.count != lastElementCount, lastElementCount >= 0 { capture.noteScene(.axStructure) }
       lastElementCount = read.ax.elements.count
       if windowFullyCovered(t.windowID) {
@@ -941,27 +949,45 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
           visual = .window(request: requested, completion: ProcessInfo.processInfo.systemUptime)
           return image
         }
-        if #available(macOS 14.0, *), read.imageSafe, captureStarted,
-          !BackgroundSupport.isMinimized(t.window),
-          let image = freshWindow() {
-          let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
-            checkImage: true, requireWebArea: needsPage)
-          withheld = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: state.bounds ?? frame,
-            after: after.ax, same: Self.identical)
-          if withheld == nil, after.imageSafe, windowNumber(t.window) == t.windowID,
-            windowState(t.windowID).onScreen, !windowFullyCovered(t.windowID) {
-            let revisions = capture.revisions
-            frozen = FrozenSample(image: image, windowFrame: frame, scale: CGFloat(image.width) / frame.width,
-              sample: revisions.sample, scene: revisions.scene)
-            if Self.readsText {
-              read = withText(read, width: image.width, height: image.height, windowFrame: frame, window: t,
-                exempt: exempt) { LiveTextRecognizer.recognize(image, budget: 0.7) }
+        if !read.imageSafe {
+          skipReason = read.imageSkipReason ?? .incompleteAX
+        } else if !captureStarted {
+          skipReason = CGPreflightScreenCaptureAccess() ? .captureNotStarted : .screenRecordingOff
+        } else if BackgroundSupport.isMinimized(t.window) {
+          skipReason = .minimized
+        } else if #available(macOS 14.0, *) {
+          if let image = freshWindow() {
+            let after = projector.read(window: t.window, windowID: t.windowID, frame: frame,
+              checkImage: true, requireWebArea: needsPage)
+            if after.timedOut { axTimedOut = true }
+            withheld = LiveVerifier.coherence(before: read.ax, sampleWindowFrame: state.bounds ?? frame,
+              after: after.ax, same: Self.identical)
+            if withheld != nil {
+              skipReason = .coherenceFailed
+            } else if !after.imageSafe {
+              skipReason = after.imageSkipReason ?? .incompleteAX
+            } else if windowNumber(t.window) != t.windowID || !windowState(t.windowID).onScreen
+              || windowFullyCovered(t.windowID) {
+              skipReason = .windowChanged
+            } else {
+              let revisions = capture.revisions
+              frozen = FrozenSample(image: image, windowFrame: frame, scale: CGFloat(image.width) / frame.width,
+                sample: revisions.sample, scene: revisions.scene)
+              if Self.readsText {
+                read = withText(read, width: image.width, height: image.height, windowFrame: frame, window: t,
+                  exempt: exempt) { LiveTextRecognizer.recognize(image, budget: 0.7) }
+              }
             }
+          } else {
+            skipReason = .captureFailed
           }
+        } else {
+          skipReason = .osUnsupported
         }
       }
       // Words come off the stream frame whenever no image was published (a plain step, or an image withheld as unsafe).
-      if frozen == nil, withheld != .occluded, Self.readsText && captureStarted {
+      // Skip the second AX read if the first read already hit the time budget.
+      if frozen == nil, withheld != .occluded, !axTimedOut, Self.readsText && captureStarted {
         capture.noteWindow(frame: state.bounds ?? frame, visible: state.onScreen && !BackgroundSupport.isMinimized(t.window))
         if let shot = capture.freezeWithPixels() {
           // Coherence: AX before capture, the frozen sample, and an AX re-read after it.
@@ -983,6 +1009,10 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let scene = capture.revisions.scene
     let observation = try projector.project(view: view, scene: scene, app: appName, title: LiveText.clean(t.title), read: read,
       frozen: frozen, wantImage: wantImage, withheld: withheld, table: &table)
+    if wantImage, observation.withheld == nil, observation.image == nil {
+      let resolvedReason = skipReason ?? (frozen != nil ? .jpegEncodeFailed : .incompleteAX)
+      lastImageSkip = (view, resolvedReason)
+    }
     searchBinding = LiveSearchBinding(observation)
     if observation.withheld == nil { webView = observeWeb(t,view:view,read:read) }
     resolved = nil
@@ -1038,7 +1068,8 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
         nodes.append(node)
       }
     }
-    return LiveProjector.Read(nodes: nodes, ax: read.ax, imageSafe: read.imageSafe)
+    return LiveProjector.Read(nodes: nodes, ax: read.ax, imageSafe: read.imageSafe,
+      imageSkipReason: read.imageSkipReason, timedOut: read.timedOut)
   }
 
   /// The element under the line's centre, when it belongs to the bound window, holds that point, and is

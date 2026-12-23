@@ -826,3 +826,63 @@ async fn full_access_drops_queued_text_mutation_after_unverified_record_click() 
         assert_eq!(d.calls.load(Ordering::SeqCst), 2, "planner must replan after dropping queued {follow_up:?}");
     }
 }
+
+#[tokio::test]
+async fn image_skip_reason_logs_exact_code_and_avoids_false_screen_recording_warning() {
+    for (wire_reason, expected_log, expected_warning, forbid_sr) in [
+        ("timeout", "timeout", "timed out", true),
+        ("protected_role", "protected_role", "protected field", true),
+        ("missing_web_area", "missing_web_area", "page content not visible", true),
+        ("screen_recording_off", "screen_recording_off", "Screen Recording", false),
+        ("MUST_STAY_OUT", "capture_unavailable_or_withheld", "Screenshots unavailable", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.jsonl");
+        let reason_str = wire_reason.to_string();
+        let reply: Arc<Reply> = Arc::new(move |m, p| match m {
+            "driver/target" => Some(json!({"app":"Safari","window_title":"Page","bound":true,"bundle_id":"com.apple.Safari","pid":7,
+                "preserved":p["preserve_window"]==true})),
+            "driver/observe" => {
+                let mut o = observation(p["view"].as_u64().unwrap());
+                o["app"] = json!("Safari");
+                o["elements"] = library(0);
+                if p["detail"] == "ax+safe-image-v1" {
+                    o["image_skip_reason"] = json!(reason_str);
+                }
+                Some(o)
+            }
+            _ => default_reply(m, p),
+        });
+        let fake = decider(move |_, req| {
+            let body = serde_json::to_string(&req.observation).unwrap();
+            assert!(!body.contains("image_skip_reason") && !body.contains("MUST_STAY_OUT"));
+            Ok(prop(view_of(req), done()))
+        }, false);
+        let log_path = path.clone();
+        let mut r = rig(fake, Level::Supervised, true, reply, move |p| {
+            with_vision(true)(p);
+            p.deps.general = true;
+            p.deps.activity = crate::apex_driver::activity::Activity::at(log_path);
+        }).await;
+        r.autopilot.store(true, Ordering::SeqCst);
+        goal(&mut r.app, LOOK).await;
+        let seen = r.app.goal_over().await;
+        let warnings: Vec<&str> = seen.iter()
+            .filter(|e| e["event"] == "shelf" && e["message"]["kind"] == "warn")
+            .filter_map(|e| e["message"]["spans"][0]["text"].as_str())
+            .collect();
+        assert_eq!(warnings.len(), 1, "{wire_reason}: expected one warning, got {warnings:?}");
+        assert!(warnings[0].contains(expected_warning), "{wire_reason}: got {:?}", warnings[0]);
+        if forbid_sr {
+            assert!(!warnings[0].contains("Screen Recording"), "{wire_reason}: must not blame Screen Recording: {:?}", warnings[0]);
+        }
+        assert!(!warnings[0].contains("MUST_STAY_OUT"));
+        let activity = std::fs::read_to_string(&path).unwrap();
+        assert!(!activity.contains("MUST_STAY_OUT"));
+        let withheld = activity.lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|e| e["event"] == "screenshot_withheld")
+            .expect("screenshot_withheld log event");
+        assert_eq!(withheld["reason"], expected_log, "{wire_reason}");
+    }
+}

@@ -31,23 +31,59 @@ final class LiveProjector {
     return placeholder() ?? ""
   }
 
+  enum ImageSkipReason: String, Equatable {
+    case protectedRole = "protected_role"
+    case timeout = "timeout"
+    case nodeLimit = "node_limit"
+    case depthLimit = "depth_limit"
+    case incompleteAX = "incomplete_ax"
+    case missingWebArea = "missing_web_area"
+    case childSurface = "child_surface"
+    case screenRecordingOff = "screen_recording_off"
+    case captureNotStarted = "capture_not_started"
+    case minimized = "minimized"
+    case captureFailed = "capture_failed"
+    case coherenceFailed = "coherence_failed"
+    case windowChanged = "window_changed"
+    case jpegEncodeFailed = "jpeg_encode_failed"
+    case osUnsupported = "os_unsupported"
+  }
+
   struct Read {
     let nodes: [LiveNode<AXUIElement>]
     let ax: LiveAXRead<AXUIElement>
     var imageSafe = false
+    var imageSkipReason: ImageSkipReason? = nil
+    var timedOut = false
     var editTree: LiveEditScene<AXUIElement>.Tree?
   }
 
   /// Check the unfiltered tree, including nodes that won't fit the 400-element projection.
   struct ImageScan {
     private(set) var safe = true
+    private(set) var reason: ImageSkipReason?
+    private(set) var timedOut = false
     private var hasPage = false
     func permitsImage(requireWebArea: Bool) -> Bool { safe && (!requireWebArea || hasPage) }
+    func skipReason(requireWebArea: Bool, childSurfaces: Int = 0) -> ImageSkipReason? {
+      if let reason { return reason }
+      if !safe { return .incompleteAX }
+      if requireWebArea && !hasPage { return .missingWebArea }
+      if childSurfaces != 0 { return .childSurface }
+      return nil
+    }
     mutating func visit(_ role: String, _ subrole: String) {
       if role == "AXWebArea" { hasPage = true }
-      if Policy.protectedRole(role, subrole) { safe = false }
+      if Policy.protectedRole(role, subrole) {
+        safe = false
+        reason = .protectedRole
+      }
     }
-    mutating func incomplete() { safe = false }
+    mutating func incomplete(_ cause: ImageSkipReason = .incompleteAX) {
+      safe = false
+      if cause == .timeout { timedOut = true }
+      if reason == nil { reason = cause }
+    }
   }
 
   /// Depth-first read of `window`. Elements appear only if on-screen within the window frame.
@@ -73,18 +109,19 @@ final class LiveProjector {
     // Leaf nodes commonly lack these attributes. An AX timeout or failed read
     // must not be mistaken for a leaf or a non-secure subrole.
     func imageAttribute(_ e: AXUIElement, _ key: String) -> CFTypeRef? {
-      guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return nil }
+      guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(.timeout); return nil }
       var result: CFTypeRef?
       switch AXUIElementCopyAttributeValue(e, key as CFString, &result) {
       case .success: return result
       case .attributeUnsupported, .noValue: return nil
-      default: scan.incomplete(); return nil
+      default: scan.incomplete(.incompleteAX); return nil
       }
     }
     // `area`: the nearest scroll area above `e` (`LiveArea`), carried down so a list records the one it sits in.
     func walk(_ e: AXUIElement, depth: Int, zone inherited: LiveZone, area: LiveArea<AXUIElement>) {
-      guard depth <= (checkImage ? Policy.maxAncestry : Self.maxDepth), visited < Self.maxNodes,
-        ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(); return }
+      guard depth <= (checkImage ? Policy.maxAncestry : Self.maxDepth) else { scan.incomplete(.depthLimit); return }
+      guard visited < Self.maxNodes else { scan.incomplete(.nodeLimit); return }
+      guard ProcessInfo.processInfo.systemUptime < deadline else { scan.incomplete(.timeout); return }
       visited += 1
       let role = string(e, kAXRoleAttribute) ?? ""
       let subrole = checkImage ? imageAttribute(e, kAXSubroleAttribute) as? String : nil
@@ -92,7 +129,7 @@ final class LiveProjector {
       if forEdit {
         guard scan.safe, !role.isEmpty, visited <= LiveObservationBuilder.maxElements,
           let attributes = LiveEditAttributes.read(e,remaining:&remainingUnits,identify:identify)
-        else { scan.incomplete(); return }
+        else { scan.incomplete(.incompleteAX); return }
         editTree.append((e, role, subrole ?? "", depth, attributes))
       }
       let zone = Self.zone(role: role, inherited: inherited, element: e)
@@ -115,7 +152,7 @@ final class LiveProjector {
       }
       let children = practiceTables && role == "AXTable" ? kAXVisibleRowsAttribute : kAXChildrenAttribute
       let raw = checkImage ? imageAttribute(e, children) : attr(e, children)
-      if let raw, !(raw is [AXUIElement]) { scan.incomplete() }
+      if let raw, !(raw is [AXUIElement]) { scan.incomplete(.incompleteAX) }
       // Read exactly as every check before a wheel event reads it, so the two compare like for like.
       let inner = area.below(role: role, handle: e, read: { LiveHelperBackend.liveRead(e).exact })
       for kid in (raw as? [AXUIElement]) ?? [] { walk(kid, depth: depth + 1, zone: zone, area: inner) }
@@ -129,8 +166,15 @@ final class LiveProjector {
       .map { (handle: $0.handle, role: $0.role == "AXSecureTextField" ? "AXTextField" : $0.role) }
     let ax = LiveAXRead(windowID: windowID, frame: rect(window) ?? frame, elements: Array(projected),
                         childSurfaces: Self.childSurfaces(window))
-    return Read(nodes: nodes, ax: ax, imageSafe: checkImage && scan.permitsImage(requireWebArea: requireWebArea) && ax.childSurfaces == 0
-      && ProcessInfo.processInfo.systemUptime < deadline, editTree: complete ? editTree : nil)
+    let endedOnTime = ProcessInfo.processInfo.systemUptime < deadline
+    if checkImage && !endedOnTime { scan.incomplete(.timeout) }
+    let timedOut = scan.timedOut || !endedOnTime
+    let imageSafe = checkImage && scan.permitsImage(requireWebArea: requireWebArea) && ax.childSurfaces == 0 && endedOnTime
+    let skipReason: ImageSkipReason? = checkImage && !imageSafe
+      ? scan.skipReason(requireWebArea: requireWebArea, childSurfaces: ax.childSurfaces)
+      : nil
+    return Read(nodes: nodes, ax: ax, imageSafe: imageSafe, imageSkipReason: skipReason,
+      timedOut: timedOut, editTree: complete ? editTree : nil)
   }
 
   /// Which region of the window `e` starts, so its descendants rank accordingly. A sheet stays a sheet.

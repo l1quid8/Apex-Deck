@@ -551,7 +551,7 @@ fn pause(run: &Run, gen: u64, code: &str, text: &str) -> Option<()> {
     None
 }
 
-type Seen = (u64, (u64, u64), std::time::Instant, Observation);
+type Seen = (u64, (u64, u64), std::time::Instant, Observation, Option<&'static str>);
 /// Why a look showed nothing.
 enum Blind {
     /// It failed this time.
@@ -574,6 +574,7 @@ async fn look(run: &Run, gen: u64, step: usize, image: bool, level: Level, profi
     let at = std::time::Instant::now();
     run.alive(gen)?;
     if let Ok(raw) = observed.as_mut() { let _ = take_visual_timing(raw, view, image); }
+    let image_skip = observed.as_mut().ok().and_then(|raw| take_image_skip_reason(raw, view, image));
     let rpc = match &observed { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) };
     let closed = matches!(&observed, Err(RpcError::Closed));
     let observation = observed.ok().and_then(|v| parse_observation(v, view));
@@ -596,13 +597,13 @@ async fn look(run: &Run, gen: u64, step: usize, image: bool, level: Level, profi
             return None;
         }
         if !observation.image.as_ref().is_some_and(|i| i.format == "jpeg" && !i.base64.is_empty() && i.base64.len() <= 2_000_000) {
-            run.deps.activity.log("screenshot_withheld", json!({"step":step,"reason":"capture_unavailable_or_withheld"}));
+            run.deps.activity.log("screenshot_withheld", json!({"step":step,"reason":image_skip.unwrap_or("capture_unavailable_or_withheld")}));
             observation.image = None;
         } else {
             run.deps.activity.log("screenshot_delivered", json!({"step":step,"view":view}));
         }
     }
-    Some(Ok((view, frame, at, observation)))
+    Some(Ok((view, frame, at, observation, image_skip)))
 }
 
 /// What there is to see while no window is bound: nothing. Only the list of windows says anything.
@@ -613,7 +614,7 @@ fn nowhere(run: &Run, gen: u64) -> Option<Seen> {
     core.next_view += 1;
     let nothing = Observation { view, scene: 0, app: String::new(), window_title: String::new(), image_size: [1, 1],
         elements: vec![], image: None, withheld: None };
-    Some((view, run.rpc.frame(), std::time::Instant::now(), nothing))
+    Some((view, run.rpc.frame(), std::time::Instant::now(), nothing, None))
 }
 
 /// A step the model already chose, and the look it chose it on.
@@ -661,7 +662,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     // Give same-window screenshot cancellations a separate, non-renewing allowance. A busy window must
     // neither consume the whole step budget nor cause unbounded model calls. Live keeps its original limits.
     let mut repaint_retries = 0;
-    let mut text_only_noticed = false;
+    let mut text_only_notice: Option<&'static str> = None;
     let mut prev_unverified = false;
     let (mut step_no, mut voided) = (0usize, 0u8);
     for _ in 0..ROUND_LIMIT {
@@ -705,7 +706,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         let picture = vision && !ax_only && (queue.is_empty() || matches!(queue[0].verb, Verb::ClickAt { .. }));
         let looked = if windowless { Ok(nowhere(run, gen)?) } else { look(run, gen, step_no, picture, level, profile.as_deref()).await? };
-        let (mut view, mut frame_before, observed_at, mut observation) = match looked {
+        let (mut view, mut frame_before, observed_at, mut observation, image_skip) = match looked {
             Ok(seen) => seen,
             Err(Blind::Covered(app)) => {
                 queue.clear();
@@ -731,11 +732,14 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         let allow_image = observation.image.is_some();
         if picture && !windowless {
-            if !allow_image && !text_only_noticed {
-                run.emit(shelf_event("warn", "Screenshots unavailable — running text-only. Enable Screen Recording in System Settings"));
-                text_only_noticed = true;
-            } else if allow_image {
-                text_only_noticed = false;
+            if !allow_image {
+                let notice_key = image_skip.unwrap_or("unknown");
+                if text_only_notice != Some(notice_key) {
+                    run.emit(shelf_event("warn", image_skip_sentence(image_skip)));
+                    text_only_notice = Some(notice_key);
+                }
+            } else {
+                text_only_notice = None;
             }
         }
         let screen = fingerprint(&observation);
@@ -862,7 +866,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 // No act follows a finish, so it cannot rely on the act path's fresh target check.
                 // Ignore pixel-only motion, but never claim completion from a superseded AX view.
                 if ax_only && frame_before != run.rpc.frame() {
-                    let Ok((_, frame, _, fresh)) = look(run, gen, step_no, false, level, profile.as_deref()).await? else { continue };
+                    let Ok((_, frame, _, fresh, _)) = look(run, gen, step_no, false, level, profile.as_deref()).await? else { continue };
                     if frame_before.0 != frame.0 || frame != run.rpc.frame() || fingerprint(&fresh) != screen {
                         queue.clear();
                         continue;
@@ -952,7 +956,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         if let Some(old) = seen.take() {
             let picture = allow_image && matches!(verb, Verb::ClickAt { .. } | Verb::ScrollAt { .. } | Verb::TypeTextAt { .. });
-            let Ok((v, f, _, fresh)) = look(run, gen, step_no, picture, level, profile.as_deref()).await? else { queue.clear(); continue };
+            let Ok((v, f, _, fresh, _)) = look(run, gen, step_no, picture, level, profile.as_deref()).await? else { queue.clear(); continue };
             let current = run.rpc.frame();
             let still = frame_before == f && f == current;
             let rebound = frame_before.0 != f.0 || f.0 != current.0;

@@ -85,6 +85,55 @@ fn take_visual_timing(raw: &mut Value, view: u64, requested_image: bool) -> Opti
     }
 }
 
+/// Optional non-sensitive reason why a requested screenshot was omitted.
+/// Stripped before strict `Observation` decoding; only allowlisted codes pass.
+fn take_image_skip_reason(raw: &mut Value, view: u64, requested_image: bool) -> Option<&'static str> {
+    if raw.get("native_kind").is_some() { return None; }
+    let value = raw.as_object_mut()?.remove("image_skip_reason")?;
+    if !requested_image || raw["view"].as_u64()? != view || !raw["withheld"].is_null() || !raw["image"].is_null() {
+        return None;
+    }
+    match value.as_str()? {
+        "screen_recording_off" => Some("screen_recording_off"),
+        "protected_role" => Some("protected_role"),
+        "timeout" => Some("timeout"),
+        "node_limit" => Some("node_limit"),
+        "depth_limit" => Some("depth_limit"),
+        "incomplete_ax" => Some("incomplete_ax"),
+        "missing_web_area" => Some("missing_web_area"),
+        "child_surface" => Some("child_surface"),
+        "capture_not_started" => Some("capture_not_started"),
+        "minimized" => Some("minimized"),
+        "capture_failed" => Some("capture_failed"),
+        "coherence_failed" => Some("coherence_failed"),
+        "window_changed" => Some("window_changed"),
+        "jpeg_encode_failed" => Some("jpeg_encode_failed"),
+        "os_unsupported" => Some("os_unsupported"),
+        _ => None,
+    }
+}
+
+pub(super) fn image_skip_sentence(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("screen_recording_off") => "Screenshots unavailable — running text-only. Enable Screen Recording in System Settings",
+        Some("protected_role") => "Screenshot withheld for privacy (protected field in window) — running text-only",
+        Some("timeout") => "Screenshot skipped (window check timed out) — running text-only",
+        Some("node_limit") => "Screenshot skipped (window has too many elements to check) — running text-only",
+        Some("depth_limit") => "Screenshot skipped (window layout too deep to check) — running text-only",
+        Some("incomplete_ax") => "Screenshot skipped (could not finish checking window controls) — running text-only",
+        Some("missing_web_area") => "Screenshot skipped (page content not visible to accessibility yet) — running text-only",
+        Some("child_surface") => "Screenshot withheld (sheet or popover attached) — running text-only",
+        Some("capture_not_started") => "Screenshot unavailable (capture did not start) — running text-only",
+        Some("minimized") => "Screenshot unavailable (window is minimized) — running text-only",
+        Some("capture_failed") => "Screenshot unavailable (capture failed) — running text-only",
+        Some("coherence_failed") => "Screenshot withheld (window changed during safety check) — running text-only",
+        Some("window_changed") => "Screenshot skipped (window changed during capture) — running text-only",
+        Some("jpeg_encode_failed") => "Screenshot unavailable (image encoding failed) — running text-only",
+        Some("os_unsupported") => "Screenshot unavailable (requires macOS 14 or later) — running text-only",
+        _ => "Screenshots unavailable — running text-only",
+    }
+}
+
 fn find_element<'a>(o: &'a Observation, target: &str) -> Option<&'a apex_core::computer_live::Element> {
     o.elements.iter().find(|e| e.element_ref == target)
 }
@@ -1775,6 +1824,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         let observed_at = std::time::Instant::now();
         run.alive(gen)?;
         let timing = observed.as_mut().ok().and_then(|raw| take_visual_timing(raw, view, allow_image));
+        let image_skip = observed.as_mut().ok().and_then(|raw| take_image_skip_reason(raw, view, allow_image));
         let observed_code = match &observed {
             Ok(_) => "ok".to_string(),
             Err(e) => rpc_code(e),
@@ -1953,7 +2003,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             if !observation.image.as_ref().is_some_and(|i| i.format == "jpeg" && !i.base64.is_empty() && i.base64.len() <= 2_000_000) {
                 // The helper withheld the picture (a password field, a sheet, anything unsafe): this
                 // step is planned from the text list alone, and `at` is not allowed in it.
-                run.deps.activity.log("screenshot_withheld", json!({"step":step}));
+                run.deps.activity.log("screenshot_withheld", json!({"step":step,"reason":image_skip.unwrap_or("capture_unavailable_or_withheld")}));
                 observation.image = None;
                 allow_image = false;
             }
