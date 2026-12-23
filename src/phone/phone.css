@@ -332,6 +332,11 @@
 .ph-empty { padding: 44px 10px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .ph-empty h3 { color: var(--text); margin: 10px 0 4px; }
 .ph-empty p { font-size: 13px; }
+/* Where a new thread starts: plain text under the question, tall enough to tap. */
+.ph-empty-tree.ph-empty-tree { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; min-height: 44px; margin-top: 2px; padding: 0 12px; border: 0; background: transparent; color: var(--text); font-size: 15px; font-weight: 500; }
+.ph-empty-tree span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-empty-tree svg { flex: none; color: var(--muted); }
+.ph-empty-tree:active, .ph-empty-tree:disabled { opacity: .6; }
 /* A thread on its way. Both lines wait a moment before showing, so a quick load never flickers them. */
 .ph-loading { animation: ph-show-late 0s linear 0.35s both; }
 .ph-loading.failed { animation: none; }
@@ -363,6 +368,8 @@
 /* The project never shrinks (a name longer than the whole line ends in …, leaving room for the two icons);
    the machine takes what's left. ThreadView drops the machine when less than 5.5em is left. */
 .ph-context-project { flex: none; max-width: calc(100% - 36px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-context-tree { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-context:has(.ph-context-tree) .ph-context-machine { flex: none; }
 .ph-context-machine { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Where this thread sits among the open ones: one dot each, the one on screen lit. Dots instead of
    "3 of 9", and nothing to tap — a swipe is what moves you. They shrink towards a 2px floor as the

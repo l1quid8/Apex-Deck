@@ -70,6 +70,24 @@ export function worktreeActions(item: Worktree, mounted: string) {
   };
 }
 
+/** A worktree's name on its own: its branch, or its folder when it has none checked out. */
+export function worktreeName(item: Pick<Worktree, "branch" | "path">): string {
+  return item.branch ?? folderOf(item.path);
+}
+
+const folderOf = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+
+/** Where a new thread can start: `project` is its project's folder, `tree` the worktree chosen instead. */
+export function draftWorktrees(items: Worktree[], project: string, tree: string | undefined): { choices: Worktree[]; current: string; label: string | null } {
+  const choices = items.filter((item) => worktreeActions(item, "").mount);
+  const current = tree ?? project;
+  const now = choices.find((item) => samePath(item.path, current));
+  // Shown once there is something to choose between. A chosen worktree that has since gone keeps its name,
+  // so it can still be changed for another.
+  const label = tree || (now && choices.length > 1) ? (now ? worktreeName(now) : folderOf(current)) : null;
+  return { choices, current, label };
+}
+
 /** Use the main checkout name even when the thread is in a subfolder or another worktree. */
 export function projectTop(listing: Pick<WorktreeList, "root" | "items"> | null, threadFolder: string): string {
   return listing?.items.find((item) => item.main)?.path || listing?.root || threadFolder;

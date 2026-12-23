@@ -36,7 +36,7 @@ test('the first Send creates the room with the chosen agents and an empty select
     const { profileHostId, profiles: draftProfiles } = agentEdit.resolveDraftRoster(hostId, cachedMac, { hostId, profiles });
     const opened = [];
     const env = {
-      openWorkspace:{id:"ws"}, canStartOn:()=>({ok:true}), viewingPending:true, pending:{id:'draft',workspaceId:'ws',agents:picked},
+      openWorkspace:{id:"ws",path:"/project"}, canStartOn:()=>({ok:true}), viewingPending:true, pending:{id:'draft',workspaceId:'ws',agents:picked},
       pendingAgents:agentEdit.draftAgents(draftProfiles,picked), pendingRoomIds:{current:{}},
       pane:null, participants:[], transcriptLength:0, serverCatalog:machine === 'vps', profileHostId,
       host:{supports:cap => machine === 'vps' && cap === 'work_profile_ids_v1', backend:{call:async (method,args)=>{
@@ -48,7 +48,7 @@ test('the first Send creates the room with the chosen agents and an empty select
         }
         assert.equal(method,'chat_update_meta'); env.registered=args;
       }},machine:{id:machine}},
-      NEW_THREAD:{}, async machineNewThread() { return { ...env.NEW_THREAD }; }, openPath:'/project', pendingDraftPlans:{}, movedRef:{current:{}},
+      NEW_THREAD:{}, async machineNewThread() { return { ...env.NEW_THREAD }; }, pendingDraftPlans:{}, movedRef:{current:{}},
       draft:{text:'hello',files:[]}, saved:{panes:[]}, drafts:{draft:{text:'hello',files:[]}},
       async loadRoomState(_backend,id,agents) { opened.push(agents); return {snapshot:{participants:agents,transcript:[]}}; },
       async setPlanBeforeContinuation(_id,_enabled,_set,save) { await save(); },
@@ -83,14 +83,16 @@ test('the first Send creates the room with the chosen agents and an empty select
   }
 });
 
-test('a new Work thread can open agent selection before its first message, including with no agents', { timeout: 120000 }, async () => {
+test('a new Work thread can choose its agents and its worktree before its first message', { timeout: 120000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-draft-agents-'));
   const html = `<div id="root"></div><script type="module">
     import React from 'react';
     import {createRoot} from 'react-dom/client';
     import {ThreadView} from '/src/phone/PhoneApp.tsx';
+    import '/src/phone/phone.css';
     window.opens = 0;
-    window.render = participants => createRoot(document.getElementById('root')).render(React.createElement(ThreadView, {
+    const root = createRoot(document.getElementById('root'));
+    window.render = (participants, more = {}) => root.render(React.createElement(ThreadView, {
       paneId:'draft', link:{id:'mac',status:'online'}, messages:[], draft:{text:'hello',files:[]},
       title:'New thread', project:'Project', machine:'Mac', path:'', kind:'mac', started:false, draftThread:true,
       callSlot:{live:false,look:'pill',hint:''}, participants, crewShut:false,
@@ -98,7 +100,7 @@ test('a new Work thread can open agent selection before its first message, inclu
       gate:{enabled:true,reason:''}, endRef:{current:null}, runner:null,
       swipe:{next:null,previous:null,position:''}, onSwipe(){},
       steps:null, pictures:{read:async()=>new ArrayBuffer(0),blocked:null},
-      onDraft(){}, onResized(){}, onScrolled(){}, places:new Map(), onBots(){window.opens++;}
+      onDraft(){}, onResized(){}, onScrolled(){}, places:new Map(), onBots(){window.opens++;}, onSheet(kind){window.sheet=kind;}, ...more
     }));
     window.render([]);
   </script>`;
@@ -123,6 +125,22 @@ test('a new Work thread can open agent selection before its first message, inclu
         assert.equal(await run('document.querySelector(".ph-crew-add").closest("[inert]") === null'),true,'draft picker is usable');
         await run('document.querySelector(".ph-crew-add").click()');
         assert.equal(await run('window.opens'),1,'tap opens agent selection');
+        assert.equal(await run('!!document.querySelector(".ph-empty-tree")'),false,'one folder: no worktree to choose');
+        const paint=()=>new Promise(r=>setTimeout(r,60));
+        const long='fix/a-worktree-name-far-too-long-to-fit-across-one-iphone-screen';
+        await run('window.render([],{startIn:'+JSON.stringify(long)+'})'); await paint();
+        const box=await run('(()=>{const b=document.querySelector(".ph-empty .ph-empty-tree"),r=b.getBoundingClientRect(),s=getComputedStyle(b);return{label:b.getAttribute("aria-label"),height:r.height,left:r.left,right:r.right,wide:innerWidth,border:s.borderTopWidth,fill:s.backgroundColor}})()');
+        assert.equal(box.label,'Worktree '+long+'. Choose another');
+        assert.ok(box.height>=44,'tall enough to tap: '+box.height);
+        assert.ok(box.left>=0&&box.right<=box.wide,'a long name stays on the screen: '+JSON.stringify(box));
+        assert.deepEqual([box.border,box.fill],['0px','rgba(0, 0, 0, 0)'],'plain text, not a chip');
+        await run('document.querySelector(".ph-empty-tree").click()');
+        assert.equal(await run('window.sheet'),'worktree','tap opens the worktree list');
+        await run('window.render([],{startIn:"main",sending:true})'); await paint();
+        assert.equal(await run('document.querySelector(".ph-empty-tree").disabled'),true,'fixed once the first message is on its way');
+        await run('window.render([],{draftThread:false,title:"Scroll",worktree:"fix/scroll"})'); await paint();
+        assert.equal(await run('document.querySelector(".ph-context").textContent'),'Project· Mac· scroll','an existing thread names its worktree');
+        assert.equal(await run('!!document.querySelector(".ph-empty-tree")'),false,'and no longer offers a choice');
         win.destroy(); app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);

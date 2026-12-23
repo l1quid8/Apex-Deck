@@ -3,14 +3,14 @@
 // worktrees, each with the phone's bottom sheet for what you can do with it. The commands are the ones the
 // Mac's Worktrees tab sends, so both always agree.
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { ChevronRight, Plus, RefreshCw, X } from "./icons";
+import { Check, ChevronRight, Folder, GitBranch, Plus, RefreshCw, X } from "./icons";
 import type { Backend } from "../backend";
 import type { RoomOptions, Worktree, WorktreeAdd, WorktreeList } from "../types";
 import { worktreeErrorMessage } from "../RightWorktrees";
 import { mountWorktree } from "../worktreeMount";
 import { copyText } from "../copyText";
 import { folderOverride, preferredFolder, useWorktreePreferences } from "../worktreePreferences";
-import { hasChanges, projectTop, shortPath, startFrom, worktreeActions, worktreeRow } from "./worktrees";
+import { hasChanges, projectTop, samePath, shortPath, startFrom, tailPath, worktreeActions, worktreeName, worktreeRow } from "./worktrees";
 
 export interface WorktreesState {
   listing: WorktreeList | null; mounted: string; error: string; load(): Promise<void>;
@@ -60,6 +60,39 @@ export function useWorktrees(backend: Backend | null, root: string, thread: stri
 
 /** Some agent copy of this project is stuck and needs a person: the amber dot on the title bar's icon. */
 export const copyNeedsYou = (listing: WorktreeList | null) => Boolean(listing?.items.some((item) => item.copy?.state === "needs_you"));
+
+/** Where a new thread starts, drawn like the Project sheet's rows. It only chooses: adding, removing and mounting stay in the pane below. */
+export function WorktreeSheet({ state, choices, current, project, query, onQuery, onPick }: {
+  state: WorktreesState; choices: Worktree[]; current: string;
+  /** The project's own folder, which a new thread uses unless a worktree is chosen. */
+  project: string;
+  query: string; onQuery(value: string): void; onPick(item: Worktree): void;
+}) {
+  // Read again each time the sheet opens, as the pane does.
+  useEffect(() => { void state.load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
+  const wanted = query.trim().toLowerCase();
+  const shown = choices.filter((item) => `${worktreeName(item)} ${item.path}`.toLowerCase().includes(wanted));
+  return (
+    <>
+      {choices.length > 8 && <input className="ph-search" type="search" placeholder="Search worktrees…" value={query} onChange={(event) => onQuery(event.target.value)} aria-label="Search worktrees" />}
+      {state.error && <p className="ph-sheet-text ph-amber" role="status">{state.error}</p>}
+      {shown.length === 0 && !state.error && <p className="ph-sheet-text">{choices.length ? "No worktrees match." : "Loading worktrees…"}</p>}
+      {shown.map((item) => {
+        const own = samePath(item.path, project), on = samePath(item.path, current);
+        return (
+          <button key={item.path} type="button" className="ph-srow" aria-current={on ? "true" : undefined} onClick={() => onPick(item)}>
+            <span className="ph-srow-icon">{own ? <Folder size={18} /> : <GitBranch size={18} />}</span>
+            <span className="ph-grow">
+              <strong>{worktreeName(item)}</strong>
+              <small>{own ? `Project folder · ${shortPath(item.path)}` : tailPath(item.path)}{item.changes ? ` · ${item.changes} ${item.changes === 1 ? "change" : "changes"}` : ""}</small>
+            </span>
+            {on && <span className="ph-srow-icon"><Check size={18} /></span>}
+          </button>
+        );
+      })}
+    </>
+  );
+}
 
 type Ask =
   | { kind: "row"; item: Worktree }
