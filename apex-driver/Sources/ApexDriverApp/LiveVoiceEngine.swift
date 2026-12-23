@@ -57,6 +57,7 @@ final class LiveVoiceEngine: VoiceEngine {
 
     init(parts: VoiceEngineParts = VoiceEngineParts()) { self.parts = parts }
 
+    private var live = false
     private var running = false
     var isRunning: Bool { running }
 
@@ -68,7 +69,7 @@ final class LiveVoiceEngine: VoiceEngine {
         case .local:
             let local = parts.makeLocalRoute
             makeRoute = { local() }
-        case .cloud:
+        case .cloud, .live:
             guard let make = parts.makeCloudRoute else { throw VoiceEngineError.cloudUnavailable }
             makeRoute = make
         }
@@ -77,6 +78,7 @@ final class LiveVoiceEngine: VoiceEngine {
         generation += 1
         let mine = generation
         self.gate = gate
+        live = mode == .live
         running = true
         self.output = output
         self.continuation = continuation
@@ -87,7 +89,7 @@ final class LiveVoiceEngine: VoiceEngine {
         }
         let parts = self.parts
         setup = Task { [weak self] in
-            if mode == .local, await parts.authorizeSpeech() == false {
+            if mode == .local || mode == .live, await parts.authorizeSpeech() == false {
                 self?.failed(generation: mine); return
             }
             guard let self, self.generation == mine else { return }
@@ -110,8 +112,8 @@ final class LiveVoiceEngine: VoiceEngine {
         setup?.cancel(); setup = nil
         pump?.cancel(); pump = nil
         continuation?.finish(); continuation = nil
-        mic?.stop(); mic = nil
         route?.stop(); route = nil
+        mic?.stop(); mic = nil
         running = false
         gate = nil
         output = nil
@@ -151,12 +153,14 @@ final class LiveVoiceEngine: VoiceEngine {
     private func consume(_ event: VoiceEvent, generation mine: Int) {
         guard generation == mine, let gate else { return }
         steering.setEpoch(gate.epoch) // events from an older epoch are dropped by the controller
+        if live, case .routeLost = event { failed(generation: mine); return }
         for out in steering.handle(event) { output?(out) }
     }
 
     private func failed(generation mine: Int) {
         guard generation == mine else { return }
         let output = self.output
+        if live { output?(.sendStop); stop(); return }
         stop()
         output?(.shelf(ShelfMessage(.warn, "Voice isn’t available · You can still type")))
     }

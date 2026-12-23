@@ -330,6 +330,17 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertTrue(backend.delivered.isEmpty)
   }
 
+  func testClickRejectsProducerChangeBeforeRepaintNotification() {
+    ready()
+    backend.beforeEffect = { [weak backend] in
+      guard let stamp = backend?.captureFrame else { return }
+      backend?.captureFrame = .init(stream:stamp.stream,generation:stamp.generation,
+        revision:stamp.revision+1,continuity:stamp.continuity)
+    }
+    expectFrameStale(act(click))
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
   func testFrameGuardCatchesARepaintDuringDeliveryBeforeTheFirstPost() {
     ready()
     approve(action1)
@@ -841,6 +852,14 @@ final class LiveSessionTests: XCTestCase {
     let r = act(click)
     XCTAssertEqual(r["status"] as? String, "stale"); XCTAssertEqual(r["effects"] as? Int, 0)
     XCTAssertTrue(backend.delivered.isEmpty); XCTAssertFalse(live.isFenceOpen)
+  }
+
+  /// A box that can't be proven isn't a window that changed: "stale" had the same step tried twelve times (2026-12-21).
+  func testABoxThatCantBeReadIsRefusedOnce() {
+    ready(); backend.revalidateError = Refusal("field_not_readable")
+    let r = act(["verb": "replace_field", "view": 1, "ref": "e2", "value": "v1"], value: "hello")
+    XCTAssertEqual(r["status"] as? String, "refused"); XCTAssertEqual(r["detail"] as? String, "field_not_readable")
+    XCTAssertEqual(r["effects"] as? Int, 0); XCTAssertTrue(backend.delivered.isEmpty)
   }
 
   // MARK: screenshot pixels bound to a projected recipient

@@ -315,6 +315,9 @@ async fn disabled_never_starts_helper_and_cutoff_drops_stalled_session_before_sa
 
 // ───────────────────────── session loop: fake app + fake helper ─────────────
 mod live {
+    mod planned;
+    mod planned_desktop;
+    mod planned_safety;
     use super::*;
     use crate::apex_driver::decision::{
         BoxFut, Capabilities, Decider, Decision, DecisionConfig, DecisionError, DecisionRequest,
@@ -368,6 +371,27 @@ mod live {
                            {"ref":"e2","role":"AXTextField","label":"Note","enabled":true,"frame":[1,9,5,5],"value":null,"actions":[]}]})
     }
 
+    /// With `APEX_DRIVER_TEST_AUDIT=<file>`, one line per act the host sent: its fence, its target as last shown, and
+    /// the test. For reading what a handover does across every scenario here, not an assertion.
+    fn audit(method: &str, params: &serde_json::Value, result: &serde_json::Value) {
+        thread_local!(static SEEN: std::cell::RefCell<(serde_json::Value, bool)> = Default::default());
+        let Some(path) = std::env::var_os("APEX_DRIVER_TEST_AUDIT") else { return };
+        SEEN.with_borrow_mut(|(shown, auto)| match method {
+            "driver/observe" => *shown = result["elements"].clone(),
+            "driver/fence" => *auto = params["autopilot"] == true,
+            "driver/act" => {
+                let p = &params["proposal"];
+                let id = if p["ref"].is_null() { &p["at_ref"] } else { &p["ref"] };
+                let target = shown.as_array().and_then(|l| l.iter().find(|e| &e["ref"] == id)).cloned();
+                let line = json!({"test":std::thread::current().name(),"autopilot":*auto,"act":p,"value":params["value"],"target":target});
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+                file.write_all(format!("{line}\n").as_bytes()).unwrap();
+            }
+            _ => {}
+        });
+    }
+
     fn default_reply(method: &str, p: &serde_json::Value) -> Option<serde_json::Value> {
         Some(match method {
             "driver/target" if p["preserve_window"] == true =>
@@ -410,6 +434,7 @@ mod live {
                         let mut params = req["params"].clone();
                         params["__id"] = req["id"].clone();
                         if let Some(result) = reply(&method, &params) {
+                            audit(&method, &params, &result);
                             // `{"__error": "<code>"}` stands for the helper refusing with that code.
                             let answer = match result["__error"].as_str() {
                                 Some(code) => json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":code}}),
@@ -455,7 +480,7 @@ mod live {
                     self.cancelled.store(true, Ordering::SeqCst);
                     return Err(DecisionError::Cancelled);
                 }
-                (self.script)(n, &request).map(|proposal| Decision { proposal, usage: Default::default() })
+                (self.script)(n, &request).map(|proposal| Decision { proposal, more: Vec::new(), usage: Default::default() })
             })
         }
     }
@@ -597,12 +622,15 @@ mod live {
             caps: Arc::new(move || Capabilities { decide: decide_read.load(Ordering::SeqCst), supervised: flag.load(Ordering::SeqCst), autopilot: autopilot_read.load(Ordering::SeqCst), voice_cloud: true, voice_local, ..Default::default() }),
             profile: Arc::new(move |_| Some((DecisionConfig { base_url: "http://x".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None }, level, false))),
             mint: Arc::new(|route| Box::pin(async move {
-                if route == "openai" || route == "gemini" {
+                if matches!(route.as_str(), "openai" | "gemini" | "gemini_live") {
                     Ok(crate::apex_driver::voice_token::Minted { token: "ek_test_token".into(), expires_at: 1_800_000_000, model: "gpt-4o-transcribe".into() })
                 } else { Err("unavailable") }
             })),
             saved_agents: Arc::new(Vec::new),
             activity: crate::apex_driver::activity::Activity::off(),
+            // Exact commands are proved by themselves here. `tests/live/planned.rs` turns this on; the variable runs
+            // every exact test with planning on, to see what a handover changes.
+            general: std::env::var_os("APEX_DRIVER_TEST_GENERAL").is_some(),
         };
         prep(&mut preview);
         let core = preview.core.clone();
@@ -7604,6 +7632,16 @@ mod live {
     }
 
     /// A credential is minted only for a session that consented to the cloud route.
+    #[tokio::test]
+    async fn live_token_needs_separate_screen_consent() {
+        for (voice, allowed) in [("cloud",false), ("live",true)] {
+            let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, voice, false).await;
+            r.app.send("voice_token", json!({"route":"gemini_live"})).await;
+            let v = r.app.next().await;
+            assert_eq!(v.get("token").is_some(), allowed);
+        }
+    }
+
     #[tokio::test]
     async fn a_voice_token_is_minted_only_for_a_cloud_consent() {
         let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "local", true).await;

@@ -39,7 +39,7 @@ fn request() -> DecisionRequest {
         "view": 3, "scene": 1, "app": "A", "window_title": "A", "image_size": [100, 100],
         "elements": [], "image": {"format":"jpeg","base64":"QUJD"}, "withheld": null
     })).unwrap();
-    DecisionRequest { goal: "do it".into(), intent_revision: 4, last_receipt: None, observation, allow_image: true }
+    DecisionRequest { goal: "do it".into(), intent_revision: 4, last_receipt: None, observation, allow_image: true, planned: None, desktop: None, desktop_image: None }
 }
 fn chat(args: &str) -> Vec<u8> {
     json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"type":"function","function":{"name":"propose","arguments":args}}]}}],
@@ -61,6 +61,19 @@ async fn happy_path_posts_once_with_key_and_image() {
     assert!(body.contains("data:image/jpeg;base64,QUJD"));
     // The pixels appear once (as the image part), never in the text copy.
     assert_eq!(body.matches("QUJD").count(), 1);
+}
+
+#[tokio::test]
+async fn a_planned_reply_splits_into_the_first_step_and_the_rest() {
+    let (_tx, rx) = watch::channel(false);
+    let t = Fake::new(200, chat(r#"{"view":3,"steps":[{"verb":"click","ref":"e1"},{"verb":"press_key","keys":"return"}]}"#));
+    let mut r = request();
+    r.planned = Some(vec![]);
+    let d = decide_with(&ChatCompletionsCodec, &t, &config(Route::ChatCompletions), r, rx.clone(), None).await.unwrap();
+    assert_eq!((d.proposal.view, d.more.len()), (3, 1));
+    // An exact command never takes a list.
+    let e = decide_with(&ChatCompletionsCodec, &t, &config(Route::ChatCompletions), request(), rx, None).await.err().unwrap();
+    assert!(matches!(e, DecisionError::Proposal(_)));
 }
 
 #[tokio::test]

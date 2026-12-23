@@ -4,6 +4,7 @@ import Foundation
 /// the lifetime, the voice path, whether any text leaves the Mac and for where, and what may act.
 enum ConsentCopy {
     static let sessionMinutes = 10
+    static let alwaysAsks = "sending, deleting, paying, installing, signing in or out, granting access, pasting or anything unclear"
 
     static func text(voice: VoiceMode, provider: CloudProvider, modelName: String?,
                      decide: Bool, supervised: Bool, screenshots: Bool = false, autopilot: Bool = false) -> String {
@@ -11,20 +12,31 @@ enum ConsentCopy {
         switch voice {
         case .off: lines.append("The microphone stays off.")
         case .local: lines.append("The microphone listens and is turned into text on this Mac.")
+        case .live:
+            lines.append("Google Gemini Live receives continuous microphone audio, including background sounds, and video of eligible windows on your main display, including newly opened ones. Private content may be visible. Google API charges and data policies apply. ApexDriver does not save this feed.")
+            lines.append("Speak to interrupt and give a correction. This Mac recognizes the words. Gemini can stop actions but cannot approve them. Mute, pause or takeover ends Live.")
         case .cloud:
             let name = provider == .openai ? "OpenAI" : "Google Gemini"
             lines.append("The microphone is on, and your speech leaves this Mac for \(name) to be turned into text.")
         }
         if decide, let modelName, !modelName.isEmpty {
-            lines.append("The words in the window you are using, and what you ask, are sent to \(modelName) to decide each step.")
-            if screenshots { lines.append("Each step also sends a screenshot of that window to \(modelName). It may contain private information.") }
+            // The planner sees one display, not one window: say exactly what goes, and what is left out.
+            lines.append("To decide each step, what you ask, the words in the window it is working in, the names of your open apps and the names and titles of the windows on that display are sent to \(modelName).")
+            if screenshots { lines.append("It also sends \(modelName) pictures of that window and of the other windows on that display. They may contain private information.") }
+            lines.append("Password managers, security windows and ApexDriver itself are left out of the app list, window list and pictures.")
         } else {
             lines.append("No model is used, and no window text leaves this Mac.")
         }
         // Autopilot ("Act without asking") is the person's own switch; the sheet says what it really means.
-        lines.append(!(decide && supervised) ? "It cannot click or type; it can only point."
-            : autopilot ? "Autopilot is on: it clicks and types without asking. Move the mouse or press Stop to end it."
-            : "It can click and type, but only after you press ⌘↵ for each action.")
+        if !(decide && supervised) {
+            lines.append("It cannot click or type; it can only point.")
+        } else {
+            lines.append(autopilot
+                ? "Autopilot is on: it clicks, types, switches apps and restores minimized windows without asking. When it works out the steps itself, it still waits for ⌘↵ before \(alwaysAsks)."
+                : "It can click, type, switch apps and restore minimized windows. You press ⌘↵ before each action, including \(alwaysAsks).")
+            lines.append("It never types passwords, codes or payment details.")
+            if voice != .live { lines.append("Using the mouse or keyboard pauses it, and it may carry on a few seconds after you stop. Escape holds it until you tell it to go on. Stop ends it.") }
+        }
         return lines.joined(separator: " ")
     }
 
@@ -35,10 +47,11 @@ enum ConsentCopy {
         switch voice {
         case .off: mic = "Microphone off"
         case .local: mic = "Microphone on this Mac"
+        case .live: mic = "Screen and mic to Gemini Live"
         case .cloud: mic = "Microphone to the cloud"
         }
         let model = decide && modelName?.isEmpty == false
-            ? (screenshots ? "Window screenshots to \(modelName ?? "the model")" : "Model decides") : "No model"
+            ? (screenshots ? "Window pictures to \(modelName ?? "the model")" : "Model decides") : "No model"
         let acts = !(decide && supervised) ? "Points only" : autopilot ? "Autopilot: acts without asking" : "Clicks need ⌘↵"
         return [mic, model, acts].joined(separator: " · ")
     }

@@ -34,7 +34,8 @@ Refs stay: they are a hint that helps the model aim, and the only option when no
   `vision: true`. Text-only models still qualify and just never get screenshots or `at`.
 - A step sends a screenshot iff the profile's record says `vision` and the helper says the image is safe
   (Asstra's `imageSafe`: no secure field, page tree read, fresh one-shot capture of the bound window only,
-  AX coherence before/after). The consent sheet says "a screenshot of that window" goes to the model.
+  AX coherence before/after). The consent sheet says pictures of that window, and of the other windows on the same
+  display (planned tasks only), go to the model.
 - Keep Asstra's `Gate` revocation idea for Stop/decide-off cancelling an in-flight image request.
 
 ### Host (`decision.rs`)

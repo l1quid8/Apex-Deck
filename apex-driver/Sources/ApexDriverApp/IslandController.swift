@@ -48,7 +48,13 @@ final class IslandController {
         engine: voiceEngine,
         send: { [weak self] in self?.auxiliary($0) },
         steer: { [weak self] in self?.model.showSteer($0.words); self?.refresh() },
-        stopSession: { [weak self] in self?.stop() })
+        stopSession: { [weak self] in
+            self?.stop()
+            if self?.liveMedia == true {
+                self?.model.showNotice("Live ended · Check screen, mic, speech access and Gemini connection.")
+                self?.refresh()
+            }
+        })
     @ObservationIgnored var voiceEngine: VoiceEngine?
     /// Legacy settings reader kept optional so existing tests assigning `controller.readSettings` work unchanged.
     @ObservationIgnored var readSettings: (() async throws -> ([RuntimeSession.Profile], RuntimeSession.Capabilities?))?
@@ -88,7 +94,7 @@ final class IslandController {
     }
 
     func chooseAgent(_ id: String) {
-        guard !id.isEmpty else { return }
+        guard !id.isEmpty, !liveMedia || runtime == nil else { return }
         guard AgentSelectionPolicy.canSwitch(in: model.phase) else {
             model.showNotice("Pause to switch drivers.")
             refresh()
@@ -173,6 +179,7 @@ final class IslandController {
     }
 
     func chooseVoice(_ mode: VoiceMode, provider: CloudProvider? = nil) {
+        guard runtime == nil else { return }
         voiceMode = mode
         defaults.set(mode.rawValue, forKey: "driverVoice")
         if let provider {
@@ -181,11 +188,18 @@ final class IslandController {
         }
     }
 
-    /// The engine's cloud route: an ephemeral credential from the host (only while `voice_cloud` is on),
-    /// then the chosen provider's transcription codec over a real WebSocket. Audio is sent only between
-    /// local speech onset and end. Throws when there is no live session or the host refuses.
+    /// Transcription sends speech only. Live has a separate session consent,
+    /// credential and socket for continuous audio and screen input.
     func makeCloudRoute() async throws -> VoiceRoute {
         guard let runtime else { throw InstalledRuntime.Failure.unavailable }
+        if voiceMode == .live {
+            guard #available(macOS 14.2, *), CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess(),
+                  self.runtime === runtime else { throw InstalledRuntime.Failure.unavailable }
+            let minted = try await runtime.voiceToken(.geminiLive)
+            guard self.runtime === runtime, minted.model == GeminiObserver.model,
+                  minted.expiresAt > UInt64(Date().timeIntervalSince1970) else { throw InstalledRuntime.Failure.unavailable }
+            return LiveMediaRoute(token: minted.token)
+        }
         let provider = cloudProvider
         let minted = try await runtime.voiceToken(provider)
         let codec: any CloudVoiceCodec = provider == .openai ? OpenAIRealtimeCodec() : GeminiLiveCodec()
@@ -273,6 +287,7 @@ final class IslandController {
         switch voiceMode {
         case .off: return .off
         case .local: return capabilities["voice_local"] == true ? .local : .off
+        case .live: return .live
         case .cloud: return capabilities["voice_cloud"] == true ? .cloud : .off
         }
     }
@@ -290,7 +305,8 @@ final class IslandController {
     var draft: String { model.draft }
     var muted: Bool { model.muted }
     var paused: Bool { model.phase == .paused }
-    var audioLabel: String { model.audioLabel }
+    var liveMedia: Bool { voiceMode == .live }
+    var audioLabel: String { liveMedia ? "Screen and microphone to Gemini Live" : model.audioLabel }
     #if APEX_DRIVER_PRACTICE
     var target: String { "Dev" }
     #else
@@ -355,6 +371,7 @@ final class IslandController {
         case .confirm(let id, let message): model.confirmRequested(actionID: id, message: message)
         case .confirmCleared(let id, let outcome): model.confirmCleared(actionID: id, outcome: outcome)
         case .takeover(let reason):
+            if liveMedia { stop(); return }
             speechGeneration &+= 1
             model.tookOver(reason)
             voice.tookOver()
@@ -366,11 +383,12 @@ final class IslandController {
         refresh()
     }
 
-    func continueDriving() { if !busy { apply(model.continueDriving()) } }
+    func continueDriving() { if !liveMedia && !busy { apply(model.continueDriving()) } }
 
     /// Dials are fire-and-forget on their own ordered chain: a drag must never
     /// wait on, or be refused by, the one-command `busy` gate.
     func dial(_ output: DialGesture.Output, for state: DialState) {
+        guard !liveMedia else { return }
         guard model.canAdjust || output == .revert || output == .end else { return }
         let op: RuntimeSession.DialOp
         var value: Double?
@@ -444,11 +462,22 @@ final class IslandController {
             }
         }
         let id = attempt
+        if case .onset = command { speechGeneration &+= 1 }
         let previous = auxiliaryChain
         let generation = speechGeneration
         let revision = panelRevision
         let barrier = runtime.textFence(observedEvents: observedEvents)
-        auxiliaryChain = Task { [weak self] in
+        // A stalled earlier socket operation must not indefinitely delay an
+        // interruption. Stop uses the independent helper channel.
+        var deadline: Task<Void, Never>?
+        if liveMedia, case .onset = command {
+            deadline = Task.detached {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                if !Task.isCancelled { runtime.interruptionTimedOut() }
+            }
+        }
+        auxiliaryChain = Task { [weak self, deadline] in
+            defer { deadline?.cancel() }
             await previous?.value
             guard !Task.isCancelled, self?.attempt == id else { return }
             switch command {
@@ -486,6 +515,7 @@ final class IslandController {
     /// The audio gate closes first, at the capture boundary, whatever the host is doing; the host is
     /// told afterwards (and right after any command still in flight). Unmuting waits for the host.
     func toggleMute() {
+        if liveMedia && model.isLive { stop(); return }
         approvedPanelID = nil
         runtime?.invalidateQueuedText()
         cancelPendingText()
@@ -502,6 +532,7 @@ final class IslandController {
     }
     @ObservationIgnored private var deferredMute = false
     func togglePause() {
+        if liveMedia && model.isLive { stop(); return }
         approvedPanelID = nil
         runtime?.invalidateQueuedText()
         cancelPendingText()
@@ -510,7 +541,7 @@ final class IslandController {
         apply(model.togglePause())
     }
     func openText() {
-        guard !busy, model.canOpenText else { return }
+        guard !liveMedia, !busy, model.canOpenText else { return }
         #if DEBUG
         // An explicit tap on the Dev keyboard can bring back its practice
         // window. Never reclaim focus on submission or replay a blocked draft.
@@ -542,6 +573,7 @@ final class IslandController {
     private func beginTyping() {
         speechGeneration &+= 1
         voice.textBegan()
+        if [.held, .thinking, .acting].contains(model.phase) { auxiliary(.typing) }
         apply(model.openText())
     }
     #if DEBUG
@@ -736,7 +768,8 @@ final class IslandController {
         guard let shelf, model.phase == .ready || model.phase == .ended || model.phase == .paused else { return }
         // A draggable word stays until Esc, a new goal, takeover, pause or Stop clears it.
         // Auto-hiding it would also revert a drag in progress (the word's onDisappear cancels).
-        guard shelf.dials.isEmpty else { return }
+        // A question waits for its answer.
+        guard shelf.dials.isEmpty, shelf != model.question else { return }
         retract = Task { [weak self] in
             try? await Task.sleep(for: .seconds(shelf.kind == .warn ? 7 : 3))
             guard !Task.isCancelled, let self, self.model.shelf == shelf else { return }
@@ -819,7 +852,13 @@ final class IslandController {
                     let profileConfirmed = self.selectedProfile.map { pid in
                         self.profiles.contains { $0.id == pid }
                     } ?? false
-                    if profileConfirmed,
+                    if self.liveMedia && (!profileConfirmed || self.capabilities["voice_cloud"] != true || self.capabilities["decide"] != true) {
+                        self.stop()
+                        self.model.showNotice("Live needs cloud voice, model decisions and a tested model.")
+                        self.refresh()
+                        return
+                    }
+                    if !self.liveMedia, profileConfirmed,
                        AgentSelectionPolicy.shouldSkipConsent(
                            selectedAgentID: self.selectedAgentID,
                            activeAgent: self.activeAgent,
@@ -842,7 +881,13 @@ final class IslandController {
                     }
                     // The host refuses a voice route whose protected switch is off; then voice stays off.
                     let route: VoiceMode = runtime.lastRefusal == nil ? self.voiceMode : .off
-                    self.model.setAudio(cloud: route == .cloud)
+                    self.model.setAudio(cloud: route == .cloud || route == .live)
+                    if self.liveMedia {
+                        guard route == .live, self.voice.begin(.live) else { self.stop(); return }
+                        self.model.showNotice("Connecting screen and microphone…", kind: .status)
+                        self.refresh()
+                        return
+                    }
                     if route != .off, !self.voice.begin(route) {
                         self.model.showNotice("Voice isn’t available. Typing still works.")
                     } else if self.voiceMode != .off, route == .off {

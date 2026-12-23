@@ -871,6 +871,35 @@ final class LiveHelperBackendTests: XCTestCase {
     XCTAssertNil(code(hinted([row(13)], LiveTargetHint(pid: 13, bundle: "com.apple.finder", windowID: nil), bundles)))
   }
 
+  /// Live on 2026-12-21: an address bar was refused as "stale" on every try, because only boxes in a page counted.
+  func testABrowsersOwnBoxIsNeverOneInAPage() {
+    // 0 window, 1 toolbar, 2 address bar, 3 page, 4 box in the page, 5 unreadable group, 6 box in it, 7 button, 8 loose box
+    let roles: [Int: String] = [0: "AXWindow", 1: "AXToolbar", 2: "AXTextField", 3: "AXWebArea", 4: "AXTextField", 6: "AXTextField", 7: "AXButton", 8: "AXTextField"]
+    let parents = [1: 0, 2: 1, 3: 0, 4: 3, 5: 0, 6: 5, 7: 1]
+    func own(_ box: Int) -> Bool {
+      LiveHelperBackend.outsidePage(box, window: 0, role: { roles[$0] }, parent: { parents[$0] }, same: ==)
+    }
+    XCTAssertTrue(own(2))
+    XCTAssertFalse(own(4), "a box in a page")
+    XCTAssertFalse(own(6), "a parent that doesn't read")
+    XCTAssertFalse(own(7), "not a text box")
+    XCTAssertFalse(own(8), "never reaches the window")
+    XCTAssertFalse(LiveHelperBackend.outsidePage(9, window: 0, role: { _ in "AXTextField" }, parent: { _ in 9 }, same: ==), "a cycle")
+  }
+
+  func testOnlyASelectedRestAfterOurWordsIsACompletion() {
+    func shown(_ value: String, _ at: Int, _ length: Int) -> LiveHelperBackend.Filled {
+      .read(ApexDriver.State(value: value, selection: NSRange(location: at, length: length)), "you")
+    }
+    XCTAssertEqual(shown("you", 3, 0), .exact)
+    XCTAssertEqual(shown("youtube.com", 3, 8), .completed)
+    XCTAssertEqual(shown("youtube.com", 11, 0), .other, "nothing selected: not ours to delete")
+    XCTAssertEqual(shown("youtube.com", 0, 11), .other)
+    XCTAssertEqual(shown("You", 3, 0), .other)
+    XCTAssertEqual(shown("you", 0, 3), .other)
+    XCTAssertEqual(shown("", 0, 0), .other)
+  }
+
   func testTargetErrorsAndDialAreRefusedBeforeBinding() {
     let backend = LiveHelperBackend(activity: nil)
     XCTAssertThrowsError(try backend.observe(view: 1, detail: "ax", crop: nil, exempt: []))

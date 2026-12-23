@@ -370,7 +370,18 @@ struct Ctx {
     task: Option<JoinHandle<()>>,
     cancel: Option<watch::Sender<bool>>,
     rebind: Arc<dyn Fn() + Send + Sync>,
+    rebind_to: Arc<dyn Fn(TargetHint) + Send + Sync>,
+    /// The timer that goes on with a planned task once the person leaves the Mac alone, and where it reports.
+    resume: Option<JoinHandle<()>>,
+    resume_tx: mpsc::UnboundedSender<(u64, u64)>,
+    /// Counts timers and cancellations, so a report already on its way when it was cancelled is ignored.
+    resume_id: u64,
 }
+
+/// How long the Mac must be left alone, how often that is asked, and how many times in a row without a confirmed act.
+const RESUME_IDLE_MS: u64 = 2500;
+const RESUME_POLL: Duration = Duration::from_millis(500);
+const MAX_RESUMES: u32 = 5;
 
 impl Ctx {
     fn say(&self, value: Value) {
@@ -385,6 +396,7 @@ impl Ctx {
     /// lock as act admission. Aborting a task alone cannot stop a running
     /// poll on another worker. The helper already fenced a local takeover.
     fn invalidate(&mut self, close_fence: bool) {
+        self.cancel_resume();
         let (cleared, published) = {
             let mut core = self.core.lock().unwrap();
             if close_fence {
@@ -414,6 +426,7 @@ impl Ctx {
             deps: deps.clone(),
             target: target.clone(),
             rebind: self.rebind.clone(),
+            rebind_to: self.rebind_to.clone(),
             back: Default::default(),
             search_origin: Default::default(),
             search_page: Default::default(),
@@ -421,6 +434,59 @@ impl Ctx {
         let receiver = cancel.subscribe();
         self.cancel = Some(cancel);
         self.task = Some(tokio::spawn(run_goal(run, gen, receiver)));
+    }
+
+    fn cancel_resume(&mut self) {
+        self.resume_id += 1;
+        if let Some(timer) = self.resume.take() {
+            timer.abort();
+        }
+    }
+
+    /// After a pointer or keyboard takeover of a planned task: waits for the person to stop, then reports the
+    /// takeover's generation. No idle answer, or another app in front once they stop, leaves the task held.
+    fn arm_resume(&mut self) {
+        self.cancel_resume();
+        let gen = {
+            let core = self.core.lock().unwrap();
+            if !core.plan.unfinished() || core.resumes >= MAX_RESUMES {
+                return;
+            }
+            core.planning_generation
+        };
+        let (rpc, core, tx, id) = (self.rpc.clone(), self.core.clone(), self.resume_tx.clone(), self.resume_id);
+        self.resume = Some(tokio::spawn(async move {
+            loop {
+                sleep(RESUME_POLL).await;
+                if core.lock().unwrap().planning_generation != gen {
+                    return;
+                }
+                let Some(idle) = rpc.idle().await else { return };
+                // Escape means stop, whenever it was pressed.
+                if idle.escaped { return }
+                if idle.ms < RESUME_IDLE_MS {
+                    continue;
+                }
+                if idle.front {
+                    let _ = tx.send((id, gen));
+                }
+                return;
+            }
+        }));
+    }
+
+    /// Goes on with the kept goal: the person's Continue, or the timer above.
+    fn go_on(&mut self, deps: &Deps, target: &watch::Receiver<Option<bool>>) {
+        self.invalidate(true);
+        let (gen, has_goal) = {
+            let core = self.core.lock().unwrap();
+            (core.planning_generation, core.goal.is_some())
+        };
+        if has_goal {
+            self.start_goal(deps, target, gen, watch::channel(false).0);
+        } else {
+            self.say(phase_event("ready"));
+        }
     }
 
     /// `driver/confirmed`: honoured only for the cue that is pending right now.
@@ -507,6 +573,8 @@ fn bind_target(
         let mut c = core.lock().unwrap();
         c.target_failure = None;
         c.target_bundle = None;
+        c.target_window = None;
+        c.target_pid = None;
         drop(c);
         tx.send_replace(None);
         (order.latest, order.tail.replace(wait))
@@ -534,6 +602,9 @@ fn bind_target(
                 c.target_failure = Some(log_code(code));
             }
             c.target_bundle = reply.as_ref().ok().and_then(|v| v["bundle_id"].as_str()).map(str::to_string);
+            let number = |key: &str| reply.as_ref().ok().and_then(|v| v[key].as_u64()).and_then(|n| u32::try_from(n).ok());
+            c.target_window = number("window");
+            c.target_pid = number("pid");
             drop(c);
             tx.send_replace(Some(bound));
         }
@@ -573,6 +644,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     let target_tx = Arc::new(target_tx);
     let bind_latest = Arc::new(std::sync::Mutex::new(BindOrder::default()));
     let deps = state.deps.clone();
+    let (resume_tx, mut resumes) = mpsc::unbounded_channel::<(u64, u64)>();
     let mut ctx = Ctx {
         core: state.core.clone(),
         rpc: rpc.clone(),
@@ -583,6 +655,13 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
             let (deps, core, rpc, tx, latest) = (deps.clone(), state.core.clone(), rpc.clone(), target_tx.clone(), bind_latest.clone());
             Arc::new(move || bind_target(&deps, &core, &rpc, &tx, &latest, None, false))
         },
+        rebind_to: {
+            let (deps, core, rpc, tx, latest) = (deps.clone(), state.core.clone(), rpc.clone(), target_tx.clone(), bind_latest.clone());
+            Arc::new(move |hint| bind_target(&deps, &core, &rpc, &tx, &latest, Some(hint), false))
+        },
+        resume: None,
+        resume_tx,
+        resume_id: 0,
     };
     let session = state.session.clone();
     let activity = deps.activity.clone();
@@ -590,11 +669,22 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     let mut reason = "closed";
     let deadline = sleep(state.total);
     tokio::pin!(deadline);
+    let mut streaming = false;
+    let mut check_stream = tokio::time::interval(Duration::from_millis(500));
+    check_stream.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ctx.say(state_line("reserved", Some(&session), None));
 
     let finished = 'session: loop {
         tokio::select! {
             biased;
+            _ = check_stream.tick(), if streaming => {
+                let caps = (deps.caps)();
+                if !caps.voice_cloud || !caps.decide {
+                    ctx.invalidate(true);
+                    reason = "live_revoked";
+                    break 'session None;
+                }
+            }
             note = notes.recv() => match note {
                 None => { reason = "helper_closed"; break 'session None }
                 Some(Note::Ended(cause)) => {
@@ -609,10 +699,18 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                 Some(Note::Takeover(why)) => {
                     activity.log("note", json!({"kind":"takeover","reason":log_code(&why)}));
                     let reason = why;
+                    // Only work that was running, or already waiting to resume, may go on by itself. So after
+                    // Escape (or any other cause) a later touch of the mouse arms nothing.
+                    let may_resume = !streaming && state.phase == Phase::Ready
+                        && matches!(reason.as_str(), "pointer" | "keyboard")
+                        && (ctx.resume.is_some() || ctx.task.as_ref().is_some_and(|t| !t.is_finished()));
                     // The helper closed the fence itself; drop everything pending.
                     ctx.interrupt();
                     ctx.say(event("takeover", json!({"reason":reason})));
                     ctx.say(phase_event("held"));
+                    if may_resume {
+                        ctx.arm_resume();
+                    }
                 }
                 Some(Note::Confirmed { action_id, approved }) => ctx.confirmed(&action_id, approved),
                 Some(Note::Frame { generation, revision }) => {
@@ -644,6 +742,10 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                 activity.log("command", json!({"name":log_code(name)}));
                 let seq = state.next - 1;
                 let effect = state.effect.take();
+                // Anything the person asked for ends the wait. The app's own panel and token traffic does not.
+                if !matches!(effect, Some(Effect::Rects(_) | Effect::PanelReadback { .. } | Effect::VoiceToken(_))) {
+                    ctx.cancel_resume();
+                }
                 if state.phase == Phase::Ended {
                     ctx.interrupt();
                     // Best effort: the helper ends the reservation on stop.
@@ -663,6 +765,10 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         let allowed = match core.voice.as_str() {
                             "local" => caps.voice_local,
                             "cloud" => caps.voice_cloud,
+                            "live" => {
+                                streaming = caps.voice_cloud && caps.decide;
+                                streaming
+                            }
                             _ => true,
                         };
                         if !allowed {
@@ -689,8 +795,16 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, None, false)
                     }
                     Some(Effect::Goal { text, app }) => {
+                        // New words for an unfinished planned task join it. They start from the window in front: the
+                        // person may have gone elsewhere to answer, and the planner can switch from there.
+                        let unfinished = {
+                            let mut core = ctx.core.lock().unwrap();
+                            core.resumes_reset();
+                            core.plan.unfinished()
+                        };
                         ctx.invalidate(true);
-                        let preserve = app.is_none();
+                        let app = app.filter(|_| !unfinished);
+                        let preserve = app.is_none() && !unfinished;
                         bind_target(&deps, &ctx.core, &rpc, &target_tx, &bind_latest, app, preserve);
                         let (gen, cancel) = new_goal(&ctx.core, &text);
                         {
@@ -702,20 +816,19 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         ctx.start_goal(&deps, &target_rx, gen, cancel);
                     }
                     Some(Effect::Continue) => {
-                        ctx.invalidate(true);
-                        let (gen, has_goal) = {
-                            let core = ctx.core.lock().unwrap();
-                            (core.planning_generation, core.goal.is_some())
-                        };
-                        if has_goal {
-                            ctx.start_goal(&deps, &target_rx, gen, watch::channel(false).0);
-                        } else {
-                            ctx.say(phase_event("ready"));
-                        }
+                        ctx.core.lock().unwrap().resumes_reset();
+                        ctx.go_on(&deps, &target_rx)
                     }
                     Some(Effect::Onset) => {
                         ctx.invalidate(true);
                         ctx.say(phase_event("listening"));
+                    }
+                    Some(Effect::Typing) => {
+                        // Nothing goes on under a correction being written. An idle or held session stays as it is.
+                        if ctx.task.as_ref().is_some_and(|t| !t.is_finished()) {
+                            ctx.invalidate(true);
+                            ctx.say(phase_event("held"));
+                        }
                     }
                     Some(Effect::Interrupt) => {
                         ctx.invalidate(true);
@@ -800,6 +913,19 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         });
                     }
                     None => {}
+                }
+            }
+            Some((id, gen)) = resumes.recv() => {
+                let due = {
+                    let mut core = ctx.core.lock().unwrap();
+                    let due = state.phase == Phase::Ready && ctx.resume_id == id && core.planning_generation == gen && core.cue.is_none()
+                        && core.plan.unfinished();
+                    core.resumes += u32::from(due);
+                    due
+                };
+                if due {
+                    activity.log("resume", json!({"after":"takeover"}));
+                    ctx.go_on(&deps, &target_rx);
                 }
             }
         }

@@ -1,0 +1,1117 @@
+//! A planned task: a request the Host has no exact command for. The model works out the steps; the Host judges every
+//! step by what it does (`risk`), not by how the request was worded, and looks again after each one.
+//!
+//! Exact commands stay the fast path. When one can't read a request or can't prove its own target, and this goal has
+//! sent nothing yet, the request comes here instead of ending ([`Plan::takes_over`]).
+//!
+//! The planner sees which windows are on one display and picks the one to work in; each act still lands in the one
+//! bound window. A repaint while the model thinks doesn't matter: the chosen step is aimed again at a fresh look
+//! (`carry`) and judged on what is there now, or dropped and planned afresh. That never ends the task.
+//!
+//! What never changes: only the bound window, only listed elements, the helper's own live checks, ⌘↵ for anything
+//! consequential or unclear (Autopilot included), only the person's own text is typed, one act at a time, and no act
+//! whose outcome is unproven is sent again.
+use super::carry::{carry, same_place};
+use super::desk::Desk;
+use super::risk::{box_key, Caret, Risk, Rules};
+use super::*;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+
+/// Steps in a row that left the window as it was before the task stops.
+const STUCK_LIMIT: u8 = 4;
+/// Answers in a row that couldn't be used at all before the task stops, whatever the window did meanwhile.
+const REJECT_LIMIT: u8 = 4;
+/// Times in a row one step is aimed again at a fresh look before the model is asked afresh.
+const AIM_LIMIT: u8 = 3;
+/// Times in a row the window may move under a step before the task pauses. It never ends for that.
+const MOVED_LIMIT: u8 = 20;
+/// Times in a row the window may change under a step the person just approved before the task pauses.
+const VOIDED_LIMIT: u8 = 3;
+const ROUND_LIMIT: usize = 300;
+/// What a step the model chose for something that is gone counts toward `MOVED_LIMIT`.
+const MISSED: u8 = 3;
+/// Looks in a row that may fail before the task stops.
+const LOOK_LIMIT: u8 = 5;
+/// Times in a row a covered window is brought forward before the task says something is in the way.
+const COVERED_LIMIT: u8 = 2;
+/// Keeps the person's messages apart while quoted text is masked. Never typed by anyone.
+const BREAK: char = '\u{1e}';
+const WAIT_LIMIT: u8 = 4;
+/// Times one act may go on a window that looks the same each time: a click, and a key or scroll, which may
+/// rightly repeat ("press down" through a list whose selection the window doesn't report).
+const SAME_CLICK: usize = 2;
+const SAME_KEY: usize = 6;
+/// Oldest steps are dropped from the planner's history past this many.
+const HISTORY: usize = 24;
+
+/// Refusals that only mean "an exact command can't do this": the wording, or the proof an exact command needs. A
+/// changed page, a prohibition still in force, a refused app, lost access and every limit are not here.
+const HANDOVER: &[&str] = &[
+    "free_request", "no_window", "target_missing", "no_goal", "request_unclear", "submit_forbidden", "tail_unclear", "document_unclear", "action_unbound", "action_skipped",
+    "step_skipped", "step_mismatch", "click_mismatch", "edit_mismatch", "target_unlisted", "web_source_unconfirmed",
+    "source_unsupported", "bad_navigation", "search_site_unclear", "search_unavailable", "search_missing",
+    "search_ambiguous", "search_mismatch", "query_unverifiable", "results_unavailable", "results_unclear",
+    "selection_missing", "selection_mismatch", "scroll_mismatch", "field_not_found", "player_missing",
+    "player_medium_unknown", "playback_unclear",
+    // The planner brings a covered window forward.
+    "withheld_occluded",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in super::super) enum Stage {
+    /// An exact command has the request.
+    #[default]
+    Exact,
+    /// Handed over, not started.
+    Queued,
+    /// Planned from here on, Continue included.
+    Active,
+}
+
+/// The planned side of one goal. Kept in `Core` across Continue; only a new goal replaces it.
+#[derive(Clone, Debug, Default)]
+pub(in super::super) struct Plan {
+    request: String,
+    stage: Stage,
+    /// Acts this session had sent when the goal started, or when its last host-verified handoff finished.
+    sent: u32,
+    /// What happened so far, in the Host's own words with labels quoted. The planner's only memory.
+    history: Vec<String>,
+    /// The act about to be sent: what it is, the screen it was chosen on, and its history line.
+    pending: Option<(Sent, String)>,
+    /// Acts sent without proof of an effect. Entered the moment an act goes, so one whose receipt never came (a
+    /// takeover, Stop, a timeout) is here too.
+    unproven: Vec<Sent>,
+    /// Every act sent, with the screen it was chosen on: a planner going round in circles stops here even when each
+    /// step seems to work.
+    sent_acts: Vec<(String, u64)>,
+    /// Where the keyboard is, from the last act the helper confirmed.
+    caret: Caret,
+    /// Something in this task was done and confirmed.
+    worked: bool,
+    /// What the person said after the request, and whether it answered a question of the planner's.
+    told: Vec<(String, bool)>,
+    /// The question the person is being asked. The task waits for the answer.
+    question: Option<String>,
+    /// Apps this task may work in without asking: the one it started in, and those the person approved.
+    apps: Vec<String>,
+    /// This task typed something that may not be saved or sent yet.
+    typed: bool,
+    /// The task ended: finished, stopped, declined or failed.
+    over: bool,
+}
+
+/// One act that went out.
+#[derive(Clone, Debug)]
+struct Sent {
+    /// The same act on the same thing in the same place.
+    id: String,
+    /// The same act on a thing with the same name, wherever it is now.
+    name: String,
+    /// The screen it was chosen on.
+    screen: u64,
+    /// Nothing says whether it went in: no receipt came, or the helper wasn't sure.
+    lost: bool,
+}
+
+impl Plan {
+    pub(in super::super) fn new(request: &str, sent: u32) -> Self {
+        Self { request: request.replace(BREAK, " ").trim().to_string(), sent, ..Default::default() }
+    }
+
+    /// Whether this refusal becomes a planned task instead of an ending. Only when the goal sent nothing the Host
+    /// didn't verify itself, so nothing is ever done twice.
+    pub(in super::super) fn takes_over(&mut self, why: &str, sent: u32) -> bool {
+        let yes = self.stage == Stage::Exact && self.sent == sent && !self.request.is_empty() && HANDOVER.contains(&why);
+        if yes { self.stage = Stage::Queued }
+        yes
+    }
+
+    /// Running, paused or waiting for an answer: what the person says next belongs to it.
+    pub(in super::super) fn unfinished(&self) -> bool { self.planned() && !self.over }
+
+    /// The task ended.
+    pub(in super::super) fn close(&mut self) { self.over = true; self.question = None; }
+
+    /// The person's newer words join the same task. What was done and what is unproven stay on record.
+    pub(in super::super) fn follow_up(&mut self, text: &str) {
+        let text = text.replace(BREAK, " ").trim().to_string();
+        let answer = self.question.take();
+        self.note(match &answer {
+            Some(asked) => question::answered(asked, &text),
+            None => "The person added newer words. Where they differ from the older ones, the newer ones count.".into(),
+        });
+        self.told.push((text, answer.is_some()));
+        // The person has had the keyboard, and the window may be another one now.
+        self.caret = Caret::Unknown;
+        self.stage = Stage::Queued;
+    }
+
+    /// Handed over or already planning.
+    pub(in super::super) fn planned(&self) -> bool { self.stage != Stage::Exact }
+
+    /// What Continue after a takeover restarts: the whole request, never one exact piece of it.
+    pub(in super::super) fn goal(&self) -> Goal {
+        Goal { guarded: None, field_state: None, text: self.request.clone(), handles: HashMap::new(), field: None, then: None }
+    }
+
+    /// The pending act is going to the helper now.
+    pub(in super::super) fn spend(&mut self) {
+        self.caret = Caret::Unknown;
+        if let Some((sent, line)) = self.pending.take() {
+            self.sent_acts.push((sent.id.clone(), sent.screen));
+            self.unproven.push(sent);
+            self.note(format!("{line}. It isn't confirmed: check the window for its effect, and don't repeat it."));
+        }
+    }
+
+    /// The receipt of the act just spent. `proven`: it had its effect, or the helper says nothing was sent. `lost`: the
+    /// helper couldn't tell whether it went in. `unsent`: nothing was sent.
+    fn settle(&mut self, proven: bool, lost: bool, unsent: bool, line: Option<String>) {
+        // It never reached the helper, so what is on record last is an earlier act. That stays.
+        if self.pending.take().is_some() {
+            if let Some(line) = line { self.note(line) }
+            return;
+        }
+        if unsent { self.sent_acts.pop(); }
+        if proven { self.unproven.pop(); } else if let Some(last) = self.unproven.last_mut() { last.lost = lost }
+        if let Some(line) = line {
+            self.history.pop();
+            self.note(line);
+        }
+    }
+
+    /// An exact part of this request finished and was verified ("Opened Notes."): a later handover knows about it.
+    pub(in super::super) fn did(&mut self, what: String, sent: u32) {
+        self.note(what);
+        self.worked = true;
+        self.sent = sent;
+    }
+
+    /// Whether an earlier unproven act means this one must not go. `typed`: it adds text to a box that isn't known to
+    /// be empty, so a second time could double it.
+    fn too_late(&self, id: &str, name: &str, screen: u64, asks: bool, typed: bool) -> bool {
+        self.unproven.iter().any(|u| u.id == id && (asks || u.screen == screen) || u.name == name && (asks && u.lost || typed))
+    }
+
+    fn note(&mut self, what: String) {
+        if self.history.len() == HISTORY { self.history.remove(0); }
+        self.history.push(what);
+    }
+}
+
+/// `words` as the person wrote them: a run of whole words in the request outside quotes, compared without case or the
+/// punctuation around them. The person's spelling is returned, never the model's. `None` when they never said it.
+fn said(masked: &str, words: &str) -> Option<String> {
+    fn tokens(text: &str) -> Vec<(usize, usize, String)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for raw in text.split_whitespace() {
+            let start = at + text[at..].find(raw).unwrap_or(0);
+            at = start + raw.len();
+            let folded = raw.replace(['‘', '’'], "'").to_lowercase();
+            let core = folded.trim_matches(|c: char| !c.is_alphanumeric());
+            out.push((start, at, if core.is_empty() { folded } else { core.to_string() }));
+        }
+        out
+    }
+    let (have, want) = (tokens(masked), tokens(words));
+    if want.is_empty() || want.len() > have.len() { return None }
+    let at = have.windows(want.len()).position(|run| run.iter().zip(&want).all(|(a, b)| a.2 == b.2))?;
+    let slice = &masked[have[at].0..have[at + want.len() - 1].1];
+    // Punctuation at the ends is the sentence's unless the planner copied it too.
+    let edge = |c: char| !c.is_alphanumeric() && !matches!(c, '$' | '€' | '£' | '#' | '@' | '+' | '%');
+    let mut slice = if words.trim().starts_with(edge) { slice } else { slice.trim_start_matches(edge) };
+    if !words.trim().ends_with(edge) { slice = slice.trim_end_matches(edge) }
+    (!slice.is_empty()).then(|| slice.to_string())
+}
+
+/// What the window shows, without pixels: progress is judged on this and nothing the model says.
+fn fingerprint(obs: &Observation) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&obs.app, &obs.window_title).hash(&mut h);
+    for e in &obs.elements {
+        (&e.role, &e.label, &e.value, e.enabled, e.frame).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// A screen label quoted for the planner: one short line, never able to close its own quote.
+fn quoted(label: &str) -> String {
+    let clean: String = label.chars().filter(|c| !c.is_control() && !matches!(c, '“' | '”' | '"')).take(60).collect();
+    format!("“{}”", clean.trim())
+}
+
+/// One step ready to go: what it is, what to say, and what it lands on.
+struct Step {
+    verb: Verb,
+    target: Option<Element>,
+    literal: Option<String>,
+    doing: String,
+    ask: String,
+    /// Past tense, for the history.
+    done: String,
+}
+
+/// Turns the model's step into one the helper can prove: a pixel becomes the listed element under it, and `words`
+/// become a value of the person's own. `Err` is what to tell the planner; nothing was sent.
+fn resolve(verb: Verb, obs: &Observation, said: &Said) -> Result<Step, String> {
+    let handles = &said.handles;
+    let listed = |id: &str| -> Result<Element, String> {
+        let mut found = obs.elements.iter().filter(|e| e.element_ref == id);
+        match (found.next(), found.next()) {
+            (Some(e), None) if !e.enabled => Err(format!("{} is disabled right now, so nothing was done.", quoted(&e.label))),
+            (Some(e), None) => Ok(e.clone()),
+            _ => Err("That ref isn't in the current list, so nothing was done.".into()),
+        }
+    };
+    let under = |at: [u32; 2]| admission::innermost(obs, at)
+        .ok_or_else(|| "Nothing listed is at that spot, so nothing was done.".to_string())
+        .and_then(|e| listed(&e.element_ref));
+    let name = |e: &Element| plain_label(&e.label);
+    let mut literal = None;
+    let (verb, target) = match verb {
+        Verb::Click { target } => { let e = listed(&target)?; (Verb::Click { target }, Some(e)) }
+        Verb::ClickAt { at } => (Verb::ClickAt { at }, Some(under(at)?)),
+        Verb::Scroll { target, direction, steps } => {
+            let e = listed(&target)?;
+            (Verb::Scroll { target, direction, steps }, Some(e))
+        }
+        Verb::ScrollAt { at, direction, steps } => {
+            let e = admission::scroller(obs, at).ok_or("Nothing at that spot scrolls, so nothing was done.")?.clone();
+            (Verb::Scroll { target: e.element_ref.clone(), direction, steps }, Some(e))
+        }
+        Verb::TypeWords { target, words, replace } => {
+            // The goal as the planner reads it holds v1 for quoted text. That stand-in is not something the person said.
+            if words.split(|c: char| !c.is_alphanumeric()).any(|w| handles.contains_key(&w.to_lowercase())) {
+                return Err("v1 and the like stand for quoted text: give them as value, not words. Nothing was typed.".into());
+            }
+            literal = Some(said.quote(&words)
+                .ok_or("Those words aren't in the person's request, so nothing was typed. Copy the text exactly from the goal.")?);
+            // Outside every handle the request can hold, so it never collides with quoted text.
+            let value = "v999".to_string();
+            match (target, replace) {
+                (Some(target), true) => { let e = listed(&target)?; (Verb::ReplaceField { target, value }, Some(e)) }
+                (target, _) => {
+                    let e = target.as_deref().map(listed).transpose()?;
+                    (Verb::TypeText { target, value }, e)
+                }
+            }
+        }
+        Verb::TypeTextAt { at, value } => {
+            let e = under(at)?;
+            (Verb::TypeText { target: Some(e.element_ref.clone()), value }, Some(e))
+        }
+        Verb::ReplaceField { target, value } => { let e = listed(&target)?; (Verb::ReplaceField { target, value }, Some(e)) }
+        Verb::TypeText { target, value } => {
+            let e = target.as_deref().map(listed).transpose()?;
+            (Verb::TypeText { target, value }, e)
+        }
+        other => (other, None),
+    };
+    if let Verb::TypeText { value, .. } | Verb::ReplaceField { value, .. } = &verb {
+        if literal.is_none() {
+            literal = Some(handles.get(value).cloned().ok_or("There is no such value in the goal, so nothing was typed.")?);
+        }
+        let single = matches!(verb, Verb::ReplaceField { .. });
+        if !literal.as_ref().is_some_and(|v| type_text_literal_ok(v) && (!single || v.encode_utf16().count() <= 512)) {
+            return Err("That text can't be typed, so nothing was done.".into());
+        }
+        if target.as_ref().is_some_and(|e| if single { !is_text_box(e) } else { NOT_TEXT_ROLES.contains(&e.role.as_str()) }) {
+            return Err("That isn't a box that takes text, so nothing was typed.".into());
+        }
+    }
+    let shown = target.as_ref().and_then(name);
+    let seen = target.as_ref().map(|e| quoted(&e.label)).unwrap_or_default();
+    let place = |fallback: &str| shown.as_ref().map_or(fallback.to_string(), |l| format!("“{l}”"));
+    let (doing, ask, done) = match &verb {
+        Verb::Click { .. } | Verb::ClickAt { .. } => {
+            // An approval must say so when the control's name can't be shown.
+            let role = target.as_ref().map_or("AXButton", |e| e.role.as_str());
+            let kind = match role { "AXLink" => "a link", "AXButton" => "a button", "AXImage" => "a picture", _ => "something" };
+            (format!("Clicking {}", place("that")), match &shown {
+                Some(l) => format!("Click “{l}”?"),
+                None => format!("Click {kind} whose name I can't show?"),
+            }, format!("Clicked {} {seen}", role.trim_start_matches("AX")))
+        }
+        Verb::Scroll { direction, .. } => {
+            let way = if *direction == Direction::Down { "down" } else { "up" };
+            (format!("Scrolling {way}"), format!("Scroll {way}?"), format!("Scrolled {way} in {seen}"))
+        }
+        Verb::ReplaceField { .. } | Verb::TypeText { .. } => {
+            let text = type_preview(literal.as_deref().unwrap_or_default());
+            let over = matches!(verb, Verb::ReplaceField { .. })
+                && target.as_ref().is_some_and(|e| e.value.as_deref() != Some(""));
+            let what = literal.as_deref().map(quoted).unwrap_or_default();
+            let into = if target.is_some() { format!(" into {}", place("that box")) } else { String::new() };
+            let went = if target.is_some() { format!("into {seen}") } else { "at the cursor".into() };
+            (format!("Typing “{text}”"),
+             if over { format!("Replace what's in {} with “{text}”?", place("that box")) } else { format!("Type “{text}”{into}?") },
+             format!("Typed {what} {went}"))
+        }
+        Verb::PressKey { keys } => {
+            let key = key_label(keys);
+            (format!("Pressing {key}"), format!("Press {key}?"), format!("Pressed {keys}"))
+        }
+        _ => return Err("That isn't a step this task can take, so nothing was done.".into()),
+    };
+    Ok(Step { verb, target, literal, doing, ask, done })
+}
+
+/// The same act on the same thing, however it was aimed: in the same place, and by name alone.
+fn act_id(step: &Step) -> (String, String) {
+    let what = match &step.verb {
+        Verb::Click { .. } | Verb::ClickAt { .. } => "click".to_string(),
+        Verb::Scroll { direction, .. } => format!("scroll {direction:?}"),
+        Verb::PressKey { keys } => format!("key {keys}"),
+        _ => format!("type {}", step.literal.as_deref().unwrap_or_default()),
+    };
+    let name = format!("{what}\u{1f}{}", step.target.as_ref().map(box_key).unwrap_or_default());
+    (format!("{name}\u{1f}{:?}", step.target.as_ref().map(|e| e.frame)), name)
+}
+
+/// Everything the person said in this task, read for what it asks for and rules out.
+struct Said {
+    /// Each message with quoted text as handles, in order.
+    messages: Vec<String>,
+    /// The request and its answers, then one entry per correction. A step is judged by the strictest of them, so a
+    /// correction never keeps a permission it took back.
+    rules: Vec<Rules>,
+    handles: HashMap<String, String>,
+}
+
+impl Said {
+    fn read(plan: &Plan) -> Self {
+        let mut all = plan.request.clone();
+        for (text, _) in &plan.told { all.push(BREAK); all.push_str(text); }
+        let (masked, values) = super::super::protocol::extract_literals(&all);
+        let messages: Vec<String> = masked.split(BREAK).map(|m| m.trim().to_string()).collect();
+        // Read by itself, so a quote left open can't pull a correction's words into what the request allows.
+        let (own, quoted) = super::super::protocol::extract_literals(&plan.request);
+        let mut rules = vec![Rules::read(&own, &quoted)];
+        // A quote left open can swallow the break. Then the lot is read as one correction too: only ever stricter.
+        if messages.len() != plan.told.len() + 1 { rules.push(Rules::read(&masked, &values)); }
+        for (message, (_, answer)) in messages.iter().skip(1).zip(&plan.told) {
+            let later = Rules::read(message, &values);
+            rules[0].forbid(&later);
+            if !*answer || later.declines() { rules.push(later) }
+        }
+        let handles = values.into_iter().enumerate().map(|(i, v)| (format!("v{}", i + 1), v)).collect();
+        Self { messages, rules, handles }
+    }
+    fn goal(&self) -> String { self.messages.join("\nThen the person said: ") }
+    fn worst(&self, judge: impl Fn(&Rules) -> Risk) -> Risk {
+        self.rules.iter().map(judge).reduce(Risk::worst).unwrap_or(Risk::Ask)
+    }
+    /// Only the request itself names an app to work in. A correction may name one to stay out of it.
+    fn names(&self, app: &str) -> bool { self.rules[0].names(app) }
+    /// The person's own words, from one message: never glued together across two.
+    fn quote(&self, words: &str) -> Option<String> { self.messages.iter().rev().find_map(|m| said(m, words)) }
+}
+
+/// Whether an app may be worked in without asking: named by the person, there from the start, or approved before.
+fn known(run: &Run, said: &Said, bundle: &str, app: &str) -> bool {
+    said.names(app) || run.core.lock().unwrap().plan.apps.iter().any(|b| b.eq_ignore_ascii_case(bundle))
+}
+
+/// The window now bound belongs to this app. `Some(false)`: nothing usable is bound yet.
+async fn settled(run: &Run, gen: u64, bundle: &str) -> Option<bool> {
+    let mut target = run.target.clone();
+    let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
+        .await.ok().and_then(|r| r.ok().map(|v| *v == Some(true))).unwrap_or(false);
+    run.alive(gen)?;
+    Some(bound && run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(bundle)))
+}
+
+/// Open an app, or bring it forward. `Some(Err)` is what to tell the planner; `None` means the goal ended.
+async fn open_app(run: &Run, gen: u64, said: &Said, asked: &str) -> Option<Result<String, String>> {
+    let quoted_name = said.handles.values().find(|v| v.trim().eq_ignore_ascii_case(asked.trim())).cloned();
+    let name = quoted_name.or_else(|| said.quote(asked)).unwrap_or_else(|| asked.trim().to_string());
+    const NO: &str = "Not allowed: the person said not to use that app. It wasn't opened.";
+    if said.rules.iter().any(|r| r.rules_out(&name)) { return Some(Err(NO.into())) }
+    let resolved = run.rpc.resolve_app(&name.to_ascii_lowercase()).await;
+    run.alive(gen)?;
+    let (bundle, app) = match &resolved {
+        Ok(v) => match (v["bundle_id"].as_str(), v["app"].as_str().and_then(plain_label)) {
+            (Some(b), Some(n)) if !b.is_empty() && b.len() <= 255 => (b.to_string(), n),
+            _ => return Some(Err("That app couldn't be verified, so it wasn't opened.".into())),
+        },
+        Err(RpcError::Refused(c)) if c == "target_refused" => return Some(Err("That app is off limits. It wasn't opened.".into())),
+        Err(RpcError::Refused(c)) if c == "app_ambiguous" => return Some(Err("More than one app has that name, so none was opened.".into())),
+        Err(RpcError::Closed) => return None,
+        Err(_) => return Some(Err("No installed app has that name.".into())),
+    };
+    if run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&bundle))
+        && *run.target.borrow() == Some(true) {
+        return Some(Err(format!("{app} is already the app in front.")));
+    }
+    // The app that opens decides, not the name the planner gave.
+    let ok = known(run, said, &bundle, &app);
+    let risk = said.worst(|r| r.open_app(&app, ok));
+    if let Risk::Never(_) = risk { return Some(Err(NO.into())) }
+    match handoff(run, gen, json!({"app_bundle":bundle}), &format!("Open {app}?"), "launch", risk == Risk::Ask).await? {
+        Handoff::Front => {}
+        Handoff::Refused => return Some(Err(format!("{app} couldn't be opened."))),
+        _ => return Some(Err(format!("{app} was asked to open but isn't in front. Look at the windows before trying again."))),
+    }
+    run.core.lock().unwrap().plan.apps.push(bundle.clone());
+    (run.rebind)();
+    if settled(run, gen, &bundle).await? { Some(Ok(format!("Opened {app}."))) }
+    else { Some(Err(format!("{app} was opened, but its window couldn't be used yet."))) }
+}
+
+/// Bring one listed window forward and work in it. The window is found again right before, by what it is.
+async fn switch_window(run: &Run, gen: u64, said: &Said, desk: Option<&Desk>, id: &str) -> Option<Result<String, String>> {
+    let Some((desk, shown)) = desk.and_then(|d| d.find(id).map(|w| (d, w.clone()))) else {
+        return Some(Err("That window isn't in the list, so nothing was done.".into()));
+    };
+    if shown.bound && !shown.minimized { return Some(Err("That is already the window you are shown.".into())) }
+    let Some(app) = plain_label(&shown.app) else { return Some(Err("That window's app has no usable name, so nothing was done.".into())) };
+    let ok = known(run, said, &shown.bundle, &app);
+    let risk = said.worst(|r| r.switch_window(&app, ok));
+    if let Risk::Never(_) = risk { return Some(Err("Not allowed: the person said not to use that app.".into())) }
+    let now = run.rpc.desktop(false).await;
+    run.alive(gen)?;
+    let Some(win) = now.ok().as_ref().and_then(Desk::parse).and_then(|now| desk.same(&now, id)) else {
+        return Some(Err("That window is gone or changed, so nothing was done.".into()));
+    };
+    if let Err(why) = bring(run, gen, &win.bundle, &app, win.pid, win.window, risk == Risk::Ask).await? { return Some(Err(why)) }
+    Some(Ok(format!("Switched to {app}, window {}.", quoted(&win.title))))
+}
+
+/// Brings one window forward and binds it. `Some(Err)` is what to tell the planner.
+async fn bring(run: &Run, gen: u64, bundle: &str, app: &str, pid: u32, window: u32, ask: bool) -> Option<Result<(), String>> {
+    if !forward_window(run, gen, bundle, app, pid, window, ask).await? {
+        return Some(Err(format!("{app}'s window couldn't be brought forward.")));
+    }
+    run.core.lock().unwrap().plan.apps.push(bundle.to_string());
+    let hint = super::super::session::TargetHint { pid, bundle: bundle.to_string(), window: Some(window), exact: true };
+    if !bind_window(run, gen, hint).await? {
+        // Something must be bound to look at. The planner is told it isn't that window.
+        (run.rebind)();
+        return Some(Err(format!("{app}'s window came forward, but it couldn't be used.")));
+    }
+    Some(Ok(()))
+}
+
+/// The window being worked in is entirely behind others: brought forward under the same rules as switching to it.
+/// `Some(false)`: it couldn't be, or the person ruled its app out.
+async fn uncover(run: &Run, gen: u64, said: &Said, app: &str) -> Option<bool> {
+    let (bundle, pid, window) = {
+        let core = run.core.lock().unwrap();
+        (core.target_bundle.clone(), core.target_pid, core.target_window)
+    };
+    let (Some(bundle), Some(pid), Some(window), Some(app)) = (bundle, pid, window, plain_label(app)) else { return Some(false) };
+    let risk = said.worst(|r| r.switch_window(&app, known(run, said, &bundle, &app)));
+    if let Risk::Never(_) = risk { return Some(false) }
+    Some(bring(run, gen, &bundle, &app, pid, window, risk == Risk::Ask).await?.is_ok())
+}
+
+/// Shows the question and waits: the next thing the person says is the answer. Nothing runs meanwhile.
+fn ask_person(run: &Run, gen: u64, text: &str) -> Option<()> {
+    let text = question::question(text);
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return None }
+        core.plan.question = Some(text.clone());
+        drop(run.rpc.fence_start(false, gen, core.intent_revision, None));
+    }
+    run.deps.activity.log("goal_end", json!({"kind":"steer","code":"question"}));
+    run.emit(phase_event("ready"));
+    run.emit(shelf_event("steer", &text));
+    None
+}
+
+/// The task pauses with a reason and keeps its place.
+fn pause(run: &Run, gen: u64, code: &str, text: &str) -> Option<()> {
+    run.alive(gen)?;
+    run.deps.activity.log("goal_end", json!({"kind":"warn","code":code}));
+    run.emit(shelf_event("warn", text));
+    run.emit(phase_event("held"));
+    None
+}
+
+type Seen = (u64, (u64, u64), std::time::Instant, Observation);
+/// Why a look showed nothing.
+enum Blind {
+    /// It failed this time.
+    Failed,
+    /// The window is entirely behind others. Its app's name.
+    Covered(String),
+}
+
+/// One look at the bound window.
+async fn look(run: &Run, gen: u64, step: usize, image: bool, level: Level, profile: Option<&str>) -> Option<Result<Seen, Blind>> {
+    let (view, frame) = {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return None }
+        let view = core.next_view;
+        core.next_view += 1;
+        (view, run.rpc.frame())
+    };
+    let started = std::time::Instant::now();
+    let mut observed = run.rpc.observe_for_action(view, image, gen, None, true, None).await;
+    let at = std::time::Instant::now();
+    run.alive(gen)?;
+    if let Ok(raw) = observed.as_mut() { let _ = take_visual_timing(raw, view, image); }
+    let rpc = match &observed { Ok(_) => "ok".to_string(), Err(e) => rpc_code(e) };
+    let closed = matches!(&observed, Err(RpcError::Closed));
+    let observation = observed.ok().and_then(|v| parse_observation(v, view));
+    run.deps.activity.log("observe", json!({"view":view,"rpc":rpc,"parsed":observation.is_some(),"planned":true,
+        "observe_ms":at.duration_since(started).as_millis() as u64,
+        "elements":observation.as_ref().map(|o| o.elements.len()),
+        "withheld":observation.as_ref().and_then(|o| o.withheld).map(withheld_code)}));
+    if closed { run.end(gen, "warn", "observe_failed", "I lost sight of the window"); return None }
+    let Some(mut observation) = observation else { return Some(Err(Blind::Failed)) };
+    if observation.withheld == Some(Withheld::Occluded) { return Some(Err(Blind::Covered(observation.app))) }
+    if let Some(reason) = observation.withheld {
+        run.end(gen, "warn", withheld_code(reason), withheld_sentence(reason));
+        return None;
+    }
+    if !image {
+        observation.image = None;
+    } else {
+        if !(run.deps.profile)(profile).is_some_and(|(_, now, sees)| now == level && sees) {
+            run.end(gen, "warn", "screenshots_off", "Window sharing changed. Please try again");
+            return None;
+        }
+        if !observation.image.as_ref().is_some_and(|i| i.format == "jpeg" && !i.base64.is_empty() && i.base64.len() <= 2_000_000) {
+            run.deps.activity.log("screenshot_withheld", json!({"step":step}));
+            observation.image = None;
+        }
+    }
+    Some(Ok((view, frame, at, observation)))
+}
+
+/// What there is to see while no window is bound: nothing. Only the list of windows says anything.
+fn nowhere(run: &Run, gen: u64) -> Option<Seen> {
+    let mut core = run.core.lock().unwrap();
+    if core.planning_generation != gen { return None }
+    let view = core.next_view;
+    core.next_view += 1;
+    let nothing = Observation { view, scene: 0, app: String::new(), window_title: String::new(), image_size: [1, 1],
+        elements: vec![], image: None, withheld: None };
+    Some((view, run.rpc.frame(), std::time::Instant::now(), nothing))
+}
+
+/// A step the model already chose, and the look it chose it on.
+struct Next { verb: Verb, seen: Observation, frame: (u64, u64), tries: u8, extra: bool }
+
+pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()> {
+    let request = {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen { return None }
+        core.plan.stage = Stage::Active;
+        // An act from before a takeover whose receipt never came stays unproven.
+        core.fold_sent();
+        // The person may have moved the cursor anywhere since.
+        core.plan.caret = Caret::Unknown;
+        // Kept while the task runs, so Continue after a takeover comes back here.
+        core.goal = Some(core.plan.goal());
+        // A question nobody answered: Continue looks again, and the planner may ask again.
+        core.plan.question = None;
+        if core.plan.apps.is_empty() {
+            if let Some(bundle) = core.target_bundle.clone() { core.plan.apps.push(bundle) }
+        }
+        Said::read(&core.plan)
+    };
+    run.deps.activity.log("planned", json!({}));
+    let said = request;
+    let goal = said.goal();
+    let mut queue: VecDeque<Next> = VecDeque::new();
+    let mut desk: Option<Desk> = None;
+    // The display picture is for choosing a window: sent at the start and after the window changes.
+    let mut show_display = true;
+    let mut last_receipt: Option<Receipt> = None;
+    let mut before: Option<u64> = None;
+    let (mut stuck, mut rejected, mut moved, mut waits, mut blind, mut covered) = (0u8, 0u8, 0u8, 0u8, 0u8, 0u8);
+    let mut acted = false;
+    // Work this task did before a takeover, or a handoff the Host verified.
+    let resumed = { let core = run.core.lock().unwrap(); !core.plan.sent_acts.is_empty() || core.plan.worked };
+
+    // Only answers from the model count as steps. Looks that failed and steps that found the window moved have limits
+    // of their own; `ROUND_LIMIT` is a backstop.
+    let (mut step_no, mut voided) = (0usize, 0u8);
+    for _ in 0..ROUND_LIMIT {
+        run.alive(gen)?;
+        if step_no >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break }
+        run.emit(phase_event("thinking"));
+        let windowless = {
+            let mut target = run.target.clone();
+            let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some())).await.ok().and_then(|r| r.ok().map(|v| *v));
+            run.alive(gen)?;
+            bound == Some(Some(false))
+        };
+        // No window to work in yet (all minimized, or the one in front is off limits). The list may still have one.
+        let (config, level, vision, profile) = if windowless { model_ready(run, gen)? } else { ready(run, gen, step_no).await? };
+        {
+            let mut core = run.core.lock().unwrap();
+            if core.plan.apps.is_empty() {
+                if let Some(bundle) = core.target_bundle.clone() { core.plan.apps.push(bundle) }
+            }
+        }
+        if queue.is_empty() {
+            let listed = run.rpc.desktop(vision && show_display).await;
+            run.alive(gen)?;
+            // A helper that can't list the windows leaves the planner with the one it is bound to.
+            desk = listed.ok().as_ref().and_then(Desk::parse);
+            run.deps.activity.log("desktop", json!({"windows":desk.as_ref().map(|d| d.windows.len()),
+                "picture":desk.as_ref().is_some_and(|d| d.image.is_some())}));
+        }
+        let thinking_since = std::time::Instant::now();
+        if windowless && desk.as_ref().is_none_or(|d| d.windows.is_empty() && d.apps.is_empty()) {
+            // Says why there is no window, and ends.
+            ready(run, gen, step_no).await?;
+            continue;
+        }
+        let picture = vision && (queue.is_empty() || matches!(queue[0].verb, Verb::ClickAt { .. }));
+        let looked = if windowless { Ok(nowhere(run, gen)?) } else { look(run, gen, step_no, picture, level, profile.as_deref()).await? };
+        let (mut view, mut frame_before, observed_at, mut observation) = match looked {
+            Ok(seen) => seen,
+            Err(Blind::Covered(app)) => {
+                queue.clear();
+                show_display = true;
+                covered += 1;
+                if covered > COVERED_LIMIT || !uncover(run, gen, &said, &app).await? {
+                    return run.end(gen, "warn", withheld_code(Withheld::Occluded), withheld_sentence(Withheld::Occluded));
+                }
+                continue;
+            }
+            Err(Blind::Failed) => {
+                blind += 1;
+                if blind >= LOOK_LIMIT { return run.end(gen, "warn", "observe_failed", "I lost sight of the window") }
+                queue.clear();
+                tokio::time::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 300 })).await;
+                continue;
+            }
+        };
+        (blind, covered) = (0, 0);
+        let allow_image = observation.image.is_some();
+        let screen = fingerprint(&observation);
+        if before.replace(screen).is_some_and(|old| old != screen) { stuck = 0 }
+        if stuck >= STUCK_LIMIT || rejected >= REJECT_LIMIT {
+            return run.end(gen, "steer", "no_progress", "I'm not getting any further with this, so I stopped. Tell me the next step");
+        }
+
+        let live = run.core.lock().unwrap().voice == "live";
+        let (verb, mut seen, tries, extra) = if let Some(next) = queue.pop_front() {
+            // Chosen before, on an earlier look. It goes only if its control is still the one it was chosen for.
+            if live && next.frame != run.rpc.frame() {
+                queue.clear();
+                continue;
+            }
+            let Some(verb) = carry(&next.verb, &next.seen, &observation, next.frame == run.rpc.frame()) else {
+                queue.clear();
+                run.core.lock().unwrap().plan.note("The window changed, so a planned step was dropped. Nothing was done for it.".into());
+                continue;
+            };
+            (verb, None, next.tries, next.extra)
+        } else {
+            let history = run.core.lock().unwrap().plan.history.clone();
+            let rev = run.core.lock().unwrap().intent_revision;
+            // Live steering and image decisions must never outlive their scene.
+            let native = !allow_image && run.core.lock().unwrap().voice != "live";
+            let asked = Asked { step: step_no, view, allow_image, frame_before, observed_at, native, kept: usize::from(moved) };
+            let decided = ask_model(run, gen, &config, DecisionRequest {
+                goal: goal.clone(),
+                intent_revision: rev,
+                last_receipt: last_receipt.take(),
+                observation: observation.clone(),
+                allow_image,
+                planned: Some(history),
+                desktop: desk.as_ref().map(Desk::for_model),
+                desktop_image: desk.as_mut().and_then(|d| d.image.take()).filter(|_| allow_image),
+            }, asked, cancel.clone()).await?;
+            show_display = false;
+            step_no += 1;
+            let Some(decided) = decided else {
+                moved += 1;
+                if moved > MOVED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
+                run.core.lock().unwrap().plan.note("The window changed while you were choosing, so nothing was done.".into());
+                show_display = true;
+                continue;
+            };
+            let decision = match decided {
+                Ok(decision) => decision,
+                // One malformed answer is not the end of a long task: nothing was accepted, so ask again from a fresh look.
+                Err(DecisionError::Proposal(code)) if rejected + 1 < REJECT_LIMIT => {
+                    eprintln!("[apex-driver] model answer unusable: {code}");
+                    run.core.lock().unwrap().plan.note("Your last answer wasn't a valid step, so nothing was done.".into());
+                    rejected += 1;
+                    continue;
+                }
+                Err(error) => {
+                    if let DecisionError::Proposal(code) = &error { eprintln!("[apex-driver] model answer unusable: {code}"); }
+                    return match error_sentence(&error, acted) {
+                        Some(text) => run.end(gen, "warn", "model_error", text),
+                        None => None,
+                    };
+                }
+            };
+            if decision.proposal.view != view || decision.more.iter().any(|p| p.view != view) {
+                return run.end(gen, "warn", "view_changed", "The screen changed before I could act");
+            }
+            // Only plain acts follow in one answer, and Return only as the very last of them.
+            let list: Vec<&Verb> = std::iter::once(&decision.proposal.verb).chain(decision.more.iter().map(|p| &p.verb)).collect();
+            let returns = |v: &Verb| matches!(v, Verb::PressKey { keys } if is_return(keys) || submits(keys).is_some());
+            if !list[..list.len() - 1].iter().any(|v| returns(v)) {
+                queue.extend(decision.more.iter().map(|p| Next { verb: p.verb.clone(), seen: observation.clone(), frame: frame_before, tries: 0, extra: true }));
+            }
+            (decision.proposal.verb, Some(observation.clone()), 0, false)
+        };
+        let proposal = Proposal { view, verb, note: None };
+        {
+            let (verb, role, enabled) = verb_facts(&proposal.verb, &observation);
+            let key = if let Verb::PressKey { keys } = &proposal.verb { Some(keys.as_str()) } else { None };
+            run.deps.activity.log("decision", json!({"verb":verb,"role":role,"enabled":enabled,"key":key,"planned":true,"extra":extra}));
+        }
+        // Tells the planner why nothing was sent and lets it choose again, a bounded number of times.
+        let refuse = |why: &str, code: &str| {
+            run.deps.activity.log("notice", json!({"code":code}));
+            run.core.lock().unwrap().plan.note(why.to_string());
+        };
+        if let Some(at) = at_of(&proposal.verb) {
+            let inside = at[0] < observation.image_size[0] && at[1] < observation.image_size[1];
+            if !(allow_image && observation.image.is_some() && inside) {
+                refuse("There was no picture of that spot, so nothing was done.", "at_without_screenshot");
+                rejected += 1;
+                continue;
+            }
+        }
+        if windowless {
+            // The helper watches for the person's input around a window. With none, ask it before doing anything.
+            let idle = run.rpc.idle().await;
+            run.alive(gen)?;
+            if idle.is_none_or(|i| i.escaped || u128::from(i.ms) < thinking_since.elapsed().as_millis()) {
+                return pause(run, gen, "held_input", "Paused while you work · Type to continue");
+            }
+            if matches!(proposal.verb, Verb::Finish { .. }) && !acted && !resumed {
+                refuse("There is no window to see whether that is done. Switch to one from the list or open an app.", "no_window");
+                rejected += 1;
+                continue;
+            }
+        }
+        match &proposal.verb {
+            Verb::Finish { .. } => {
+                return if run.core.lock().unwrap().unproven {
+                    run.end(gen, "warn", "finish_unconfirmed", "That looks done, but I couldn't confirm every step. Give it a quick look")
+                } else if !acted && !resumed {
+                    // Never a claim of work: the planner only says the window already shows it.
+                    run.end(gen, "status", "finish_unchanged", "That already looks done, so I didn't change anything")
+                } else {
+                    run.end(gen, "status", "finish", "All done")
+                };
+            }
+            Verb::Ask { reason, .. } => return ask_person(run, gen, ask_sentence(*reason)),
+            Verb::AskPerson { question } => return ask_person(run, gen, question),
+            Verb::NotFound { what } => {
+                let place = plain_label(&observation.window_title).or_else(|| plain_label(&observation.app)).unwrap_or_else(|| "that window".into());
+                return run.end(gen, "steer", "not_found", &question::missing(&said.messages.join(" "), what, &place));
+            }
+            Verb::Stop { reason } => return run.end(gen, "status", "stop", stop_sentence(*reason)),
+            Verb::Point { target } => return run.end(gen, "status", "point", &point_sentence(target, &observation)),
+            Verb::Wait { seconds, .. } => {
+                waits += 1;
+                if waits > WAIT_LIMIT { rejected = REJECT_LIMIT }
+                tokio::time::sleep(Duration::from_secs(u64::from(*seconds).clamp(1, 10))).await;
+                continue;
+            }
+            Verb::Inspect { target } => {
+                if inspect(run, gen, view, &observation, target, level).await? { return None }
+                refuse("That can't be adjusted by dragging.", "not_adjustable");
+                rejected += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !((run.deps.caps)().supervised && level == Level::Supervised) {
+            return run.end(gen, "warn", "needs_supervised", "I can show you where, but clicking needs supervised mode");
+        }
+        if let Verb::OpenApp { .. } | Verb::SwitchWindow { .. } = &proposal.verb {
+            let went = match &proposal.verb {
+                Verb::SwitchWindow { window } => switch_window(run, gen, &said, desk.as_ref(), window).await?,
+                Verb::OpenApp { name } => open_app(run, gen, &said, name).await?,
+                _ => return None,
+            };
+            queue.clear();
+            show_display = true;
+            match went {
+                Ok(opened) => {
+                    let mut core = run.core.lock().unwrap();
+                    if core.planning_generation != gen { return None }
+                    core.plan.note(opened);
+                    core.plan.caret = Caret::Unknown;
+                    core.plan.worked = true;
+                    acted = true;
+                    (stuck, rejected) = (0, 0);
+                    before = None;
+                }
+                Err(why) => {
+                    // Another window may have come forward, or be the one bound now.
+                    run.core.lock().unwrap().plan.caret = Caret::Unknown;
+                    before = None;
+                    refuse(&why, "app_not_opened");
+                    rejected += 1;
+                }
+            }
+            continue;
+        }
+
+        if windowless {
+            queue.clear();
+            refuse("There is no window to do that in yet. Switch to one from the list or open an app.", "no_window");
+            rejected += 1;
+            continue;
+        }
+        // The model took seconds. Aim its step at what is there now, and judge that.
+        let mut verb = proposal.verb;
+        // An answer that never made sense for what the model was shown isn't a window that changed.
+        if seen.is_some() {
+            if let Err(why) = resolve(verb.clone(), &observation, &said) {
+                queue.clear();
+                refuse(&why, "step_unusable");
+                rejected += 1;
+                continue;
+            }
+        }
+        if let Some(old) = seen.take() {
+            let picture = allow_image && matches!(verb, Verb::ClickAt { .. } | Verb::ScrollAt { .. } | Verb::TypeTextAt { .. });
+            let Ok((v, f, _, fresh)) = look(run, gen, step_no, picture, level, profile.as_deref()).await? else { queue.clear(); continue };
+            let still = frame_before == f && f == run.rpc.frame();
+            let aimed = if !still && (live || picture) { None } else { carry(&verb, &old, &fresh, still) };
+            let Some(aimed) = aimed else {
+                // Each of these cost an answer from the model, so fewer are allowed than plain repaints.
+                moved += MISSED;
+                queue.clear();
+                if moved > MOVED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
+                refuse("The window changed before that step, so nothing was done. Choose again from what is there now.", "moved");
+                continue;
+            };
+            (view, frame_before, observation, verb) = (v, f, fresh, aimed);
+        }
+        let screen = fingerprint(&observation);
+        let wanted = verb.clone();
+        let mut step = match resolve(verb, &observation, &said) {
+            Ok(step) => step,
+            Err(why) => { queue.clear(); refuse(&why, "step_unusable"); rejected += 1; continue }
+        };
+        let (bundle, caret) = {
+            let core = run.core.lock().unwrap();
+            (core.target_bundle.clone(), core.plan.caret.clone())
+        };
+        let mut risk = said.worst(|r| r.judge(&step.verb, step.target.as_ref(), bundle.as_deref(), &caret));
+        if matches!(&step.verb, Verb::PressKey { keys } if keys.split('+').any(|k| k == "escape")) {
+            let typed = run.core.lock().unwrap().plan.typed;
+            risk = risk.worst(said.worst(|r| r.escape(&observation, &caret, typed)));
+        }
+        // An app the person never named, or ruled out, is worked in only with ⌘↵ for each step.
+        let here = bundle.as_deref().is_some_and(|b| known(run, &said, b, &observation.app));
+        if !here || said.rules.iter().any(|r| r.rules_out(&observation.app)) { risk = risk.worst(Risk::Ask) }
+        let mut pressed = None;
+        // A row or group is pressed at its middle, where a control of its own may sit: that one counts too.
+        if let (Verb::Click { .. }, Some(e)) = (&step.verb, &step.target) {
+            let [x, y, w, h] = e.frame;
+            let middle = [x + w / 2, y + h / 2].map(|v| u32::try_from(v).unwrap_or(0));
+            if let Some(inner) = admission::innermost(&observation, middle).filter(|i| i.element_ref != e.element_ref) {
+                let inside = said.worst(|r| r.judge(&step.verb, Some(inner), bundle.as_deref(), &caret));
+                risk = risk.worst(inside);
+                pressed = Some(inner.label.trim().to_string());
+            }
+        }
+        run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Ask => "ask", Risk::Never(_) => "never" }}));
+        if extra && risk != Risk::Routine {
+            // A step that needs a decision is never carried along behind another one.
+            queue.clear();
+            run.core.lock().unwrap().plan.note("The rest of your last answer was not done. Choose the next step from what is there now.".into());
+            continue;
+        }
+        if let Risk::Never(why) = risk {
+            refuse(&format!("Not allowed: {why}. Nothing was done."), "ruled_out");
+            rejected += 1;
+            continue;
+        }
+        let (id, name) = act_id(&step);
+        let typed = matches!(step.verb, Verb::TypeText { .. }) && step.target.as_ref().is_none_or(|e| e.value.as_deref() != Some(""));
+        // An act whose outcome was never proven is not sent again: a consequential one ever, text that could go in
+        // twice ever, any other until the window shows something new.
+        if run.core.lock().unwrap().plan.too_late(&id, &name, screen, risk == Risk::Ask, typed) {
+            refuse("That was already tried once and couldn't be confirmed, so it wasn't done again.", "not_repeated");
+            rejected += 1;
+            continue;
+        }
+        // The person asked for it once, and the first click may well have worked, wherever the control is now.
+        if let (Verb::Click { .. } | Verb::ClickAt { .. }, Some(e)) = (&step.verb, &step.target) {
+            let before = format!("{name}\u{1f}");
+            if run.core.lock().unwrap().plan.sent_acts.iter().any(|(act, _)| act.starts_with(&before)) { risk = risk.worst(said.worst(|r| r.repeat(e))) }
+        }
+        let again = if matches!(step.verb, Verb::PressKey { .. } | Verb::Scroll { .. }) { SAME_KEY } else { SAME_CLICK };
+        if run.core.lock().unwrap().plan.sent_acts.iter().filter(|(act, on)| *act == id && *on == screen).count() >= again {
+            refuse("That was already done more than once here without getting further, so it wasn't done again.", "circling");
+            rejected += 1;
+            continue;
+        }
+        if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot, 1) {
+            run.alive(gen)?;
+            run.deps.activity.log("goal_end", json!({"kind":"status","code":"budget_limit"}));
+            run.emit(shelf_event("status", "That's my limit for this session"));
+            run.emit(ended_event("finished"));
+            return None;
+        }
+        let ready_step = Proposal { view, verb: step.verb.clone(), note: None };
+        let Some(bound) = admission::Bound::planned(&ready_step, &observation) else {
+            refuse("That target isn't clear enough to act on, so nothing was done.", "step_unbound");
+            rejected += 1;
+            continue;
+        };
+        // The person approves what is really pressed, by its own name.
+        if let Some(name) = pressed.filter(|_| risk == Risk::Ask) {
+            step.ask = if name.is_empty() {
+                format!("Click the control in {}?", quoted(step.target.as_ref().map_or("", |e| &e.label)))
+            } else { format!("Click {}?", quoted(&name)) };
+        }
+        let scroll = matches!(step.verb, Verb::Scroll { .. });
+        {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen { return None }
+            core.pending_scroll = scroll;
+            core.plan.pending = Some((Sent { id, name, screen, lost: true }, step.done.clone()));
+        }
+        let receipt = confirm_and_act(run, gen, view, Dispatch::Planned(bound, risk == Risk::Ask), &step.doing, &step.ask,
+            step.literal.as_deref(), None, false, frame_before, None).await;
+        let receipt = receipt?;
+        let confirmed = receipt.status == ReceiptStatus::Verified && receipt.effects >= 1;
+        let shifted: bool;
+        let delivered = receipt.effects >= 1 || matches!(receipt.status, ReceiptStatus::Verified | ReceiptStatus::Uncertain);
+        {
+            let mut core = run.core.lock().unwrap();
+            if core.planning_generation != gen { return None }
+            core.settle_sent(scroll, confirmed, delivered);
+            if delivered || confirmed { acted = true }
+            if delivered && matches!(step.verb, Verb::TypeText { .. } | Verb::ReplaceField { .. })
+                && !step.target.as_ref().is_some_and(super::risk::lookup_box) { core.plan.typed = true }
+            if confirmed {
+                core.resumes_reset();
+                core.plan.worked = true;
+                core.plan.caret = caret.after(&step.verb, step.target.as_ref());
+            }
+            // `spend` already recorded it as sent and unconfirmed; the receipt settles it.
+            let nothing_sent = !delivered && matches!(receipt.status, ReceiptStatus::Stale | ReceiptStatus::Refused);
+            shifted = nothing_sent && (receipt.status == ReceiptStatus::Stale || super::explain::retryable(&receipt.detail));
+            core.plan.settle(confirmed || nothing_sent, receipt.status == ReceiptStatus::Uncertain, nothing_sent, match receipt.status {
+                _ if confirmed => Some(format!("{}.", step.done)),
+                ReceiptStatus::Stale if nothing_sent => Some("The window changed before the last step, so nothing was done.".into()),
+                ReceiptStatus::Refused if nothing_sent => Some(format!("This couldn't be done, and nothing was sent: {}.{}", step.done,
+                    super::explain::explain(&receipt.detail).map(|why| format!(" {why}")).unwrap_or_default())),
+                _ => None,
+            });
+            if nothing_sent { rejected += u8::from(!shifted) } else { rejected = 0 }
+        }
+        match receipt.status {
+            _ if confirmed => (stuck, moved, waits) = (0, 0, 0),
+            // Clicks and keys are seldom proven. What follows in the same answer still has to find its own control.
+            ReceiptStatus::NotChecked if receipt.effects >= 1 && !queue.is_empty() && same_place(&observation, &queue[0].seen) => (moved, waits) = (0, 0),
+            // Delivery may be partial: pause for the person, never go on by itself.
+            ReceiptStatus::Uncertain => return held(run, gen),
+            ReceiptStatus::Refused if receipt.detail.starts_with("fence_closed") || receipt.detail.starts_with("not_approved") =>
+                return run.end(gen, "warn", "act_refused", "I wasn't able to do that"),
+            // Nothing was sent. The same step is aimed again a few times, then the model chooses afresh. What the
+            // person approved is never aimed anywhere else: it is asked again.
+            _ if shifted => {
+                moved += 1;
+                queue.clear();
+                if moved > MOVED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
+                if risk == Risk::Ask {
+                    voided += 1;
+                    if voided >= VOIDED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
+                }
+                if risk == Risk::Routine && tries < AIM_LIMIT {
+                    queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: tries + 1, extra: false });
+                }
+            }
+            _ => { queue.clear(); stuck += 1 }
+        }
+        if delivered { moved = 0 }
+        if !shifted { voided = 0 }
+        last_receipt = Some(receipt);
+    }
+    run.end(gen, "steer", "step_limit", "I've taken a lot of steps — tell me what to do next")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_persons_own_words_can_be_typed() {
+        let request = "Search YouTube for Jazz Piano trio, then open the second one";
+        assert_eq!(said(request, "jazz piano trio").as_deref(), Some("Jazz Piano trio"), "their spelling, not the model's");
+        assert_eq!(said(request, "Jazz Piano trio,").as_deref(), Some("Jazz Piano trio,"));
+        assert_eq!(said("tip them $20 now", "$20").as_deref(), Some("$20"));
+        assert_eq!(said("write it's raining", "it’s raining").as_deref(), Some("it's raining"));
+        for never_said in ["jazz piano", "jazz piano trios", "piano jazz", "rm -rf", "", " ", "jazz trio", "iano trio"] {
+            let want = (never_said == "jazz piano").then_some("Jazz Piano");
+            assert_eq!(said(request, never_said).as_deref(), want, "{never_said:?}");
+        }
+        assert_eq!(said("naïve café plan", "café").as_deref(), Some("café"));
+    }
+
+    #[test]
+    fn a_handover_needs_a_known_reason_and_nothing_sent() {
+        let mut plan = Plan::new("tidy up", 3);
+        assert!(!plan.takes_over("access_changed", 3));
+        assert!(!plan.takes_over("frame_stale", 3));
+        assert!(!plan.takes_over("no_goal", 4), "something was already sent");
+        assert!(plan.takes_over("no_goal", 3));
+        assert!(!plan.takes_over("no_goal", 3), "once");
+        assert!(!Plan::new("  ", 0).takes_over("no_goal", 0));
+        let mut later = Plan::new("open Notes and tidy up", 0);
+        later.did("Opened Notes.".into(), 1);
+        assert!(later.takes_over("no_goal", 1));
+        assert_eq!(later.history, ["Opened Notes."]);
+    }
+
+    #[test]
+    fn a_step_that_never_left_keeps_the_earlier_one_on_record() {
+        let act = |id: &str| Sent { id: id.into(), name: id.into(), screen: 1, lost: true };
+        let mut plan = Plan::new("tidy up", 0);
+        plan.pending = Some((act("a"), "Clicked A".into()));
+        plan.spend();
+        plan.settle(false, false, false, None);
+        // B was stopped by a repaint before the helper ever had it.
+        plan.pending = Some((act("b"), "Clicked B".into()));
+        plan.settle(true, false, true, Some("The window changed before the last step, so nothing was done.".into()));
+        assert_eq!(plan.unproven.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(plan.too_late("a", "a", 1, false, false), "A is still not repeated");
+        assert_eq!((plan.sent_acts.len(), plan.history.len()), (1, 2));
+        assert!(plan.history[0].starts_with("Clicked A"));
+        // C reached the helper, which sent nothing: it leaves no trace, and A stays.
+        plan.pending = Some((act("c"), "Clicked C".into()));
+        plan.spend();
+        plan.settle(true, false, true, Some("The window changed before the last step, so nothing was done.".into()));
+        assert_eq!((plan.unproven.len(), plan.sent_acts.len()), (1, 1));
+    }
+
+    #[test]
+    fn newer_words_only_ever_take_away() {
+        let mut plan = Plan::new("open Mail and find the invoice", 0);
+        plan.stage = Stage::Active;
+        plan.follow_up("leave Mail alone, look in Notes");
+        let said = Said::read(&plan);
+        assert!(said.names("Mail") && !said.names("Notes"), "a correction never lets an app in");
+        assert_eq!(said.rules.len(), 2);
+        plan.question = Some("Which one?".into());
+        plan.follow_up("the old one");
+        assert_eq!(Said::read(&plan).rules.len(), 2, "an answer is not a new set of words");
+        plan.question = Some("Turn it on?".into());
+        plan.follow_up("no, leave it off");
+        assert_eq!(Said::read(&plan).rules.len(), 3, "a refusal is");
+        assert!(Said::read(&plan).goal().contains("the old one"));
+    }
+
+    #[test]
+    fn a_label_never_closes_its_own_quote() {
+        assert_eq!(quoted("a” b\n\"c“"), "“a bc”");
+        assert_eq!(quoted(&"x".repeat(200)).chars().count(), 62);
+    }
+}

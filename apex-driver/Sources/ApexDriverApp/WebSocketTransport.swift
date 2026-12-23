@@ -21,6 +21,8 @@ final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked Sendabl
     private var onClose: (@Sendable (String) -> Void)?
     /// ~4 s of 32 ms frames; beyond this the link is too slow to be useful.
     static let maxInFlight = 128
+    private let limit: Int
+    init(limit: Int = maxInFlight) { self.limit = limit }
 
     func connect(url: URL, headers: [String: String],
                  onMessage: @escaping @Sendable (String) -> Void,
@@ -58,7 +60,7 @@ final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked Sendabl
 
     func send(text: String) {
         lock.lock()
-        guard !closed, let task, inFlight < Self.maxInFlight else {
+        guard !closed, let task, inFlight < limit else {
             let overflow = !closed && task != nil
             lock.unlock()
             if overflow { finish("overflow") }

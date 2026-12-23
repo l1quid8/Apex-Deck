@@ -242,6 +242,31 @@ fn at_element(obs: &Observation, at: [u32; 2]) -> Option<&Element> {
     hit.next().is_none().then_some(item)
 }
 
+/// Roles that only hold other controls: a point on one is a point on nothing.
+const HOLDERS: &[&str] = &["AXScrollArea", "AXList", "AXTable", "AXOutline", "AXTabGroup", "AXMenu"];
+const SCROLLS: &[&str] = &["AXScrollArea", "AXList", "AXTable", "AXOutline"];
+
+/// Listed elements over a point, smallest first.
+fn stack(obs: &Observation, at: [u32; 2]) -> Vec<&Element> {
+    let [x, y] = at.map(i64::from);
+    let mut hit: Vec<&Element> = obs.elements.iter().filter(|e| {
+        let [left, top, w, h] = e.frame;
+        w > 0 && h > 0 && left <= x && x < left.saturating_add(w) && top <= y && y < top.saturating_add(h)
+    }).collect();
+    hit.sort_by_key(|e| e.frame[2].saturating_mul(e.frame[3]));
+    hit
+}
+
+/// The control a point lands on. The helper proves it is the very element under the pixel before it presses.
+pub(super) fn innermost(obs: &Observation, at: [u32; 2]) -> Option<&Element> {
+    stack(obs, at).into_iter().find(|e| !HOLDERS.contains(&e.role.as_str()))
+}
+
+/// The innermost area over a point that can scroll.
+pub(super) fn scroller(obs: &Observation, at: [u32; 2]) -> Option<&Element> {
+    stack(obs, at).into_iter().find(|e| SCROLLS.contains(&e.role.as_str()))
+}
+
 /// Every model effect, in either approval mode, passes here exactly once
 /// before cue publication. A bound proposal borrows precisely what was
 /// checked, preventing edits between admission and final dispatch.
@@ -294,6 +319,23 @@ impl<'a> Bound<'a> {
             proposal: p,
             at_ref,
         })
+    }
+
+    /// A planned step (`planned`): one the request's words don't name, already judged by what it does. Its target must
+    /// still be exactly one live listed element, and a pixel carries the element it was judged as.
+    pub(super) fn planned(p: &'a Proposal, obs: &Observation) -> Option<Self> {
+        let target = match &p.verb {
+            Verb::Click { target } | Verb::Scroll { target, .. } | Verb::ReplaceField { target, .. } => Some(target.clone()),
+            Verb::TypeText { target, .. } => target.clone(),
+            Verb::ClickAt { at } => Some(innermost(obs, *at)?.element_ref.clone()),
+            Verb::PressKey { .. } => None,
+            _ => return None,
+        };
+        if p.view != obs.view { return None }
+        if let Some(id) = &target {
+            if !super::find_element(obs, id).is_some_and(|item| valid(obs, item)) { return None }
+        }
+        Some(Self { proposal: p, at_ref: super::at_of(&p.verb).and(target) })
     }
 
     pub(super) fn wire(self) -> Option<(serde_json::Value, &'a Verb)> {

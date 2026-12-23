@@ -54,6 +54,8 @@ pub(super) enum Effect {
     Interrupt,
     Resume,
     Continue,
+    /// The text field opened over a task.
+    Typing,
     Dial { view: u64, target: String, op: String, value: Option<f64> },
     Rects(Vec<[i64; 4]>),
     PanelReadback { id: String, rects: Vec<[i64; 4]> },
@@ -66,6 +68,8 @@ pub(super) struct TargetHint {
     pub pid: u32,
     pub bundle: String,
     pub window: Option<u32>,
+    /// With `window`: bind exactly that window or refuse, never another window of the app.
+    pub exact: bool,
 }
 
 pub(super) struct Cue {
@@ -861,6 +865,11 @@ pub(super) struct Core {
     pub launch: Option<LaunchPlan>,
     /// Bundle ID of the app the helper last bound (only from the newest bind).
     pub target_bundle: Option<String>,
+    /// Window number and process of that same bind.
+    pub target_window: Option<u32>,
+    pub target_pid: Option<u32>,
+    /// Automatic resumes after a takeover since the last confirmed act or the person's last go-ahead.
+    pub resumes: u32,
     pub rects: Vec<[i64; 4]>,
     pub panel: super::panel::Panel,
     pub profile: Option<String>,
@@ -889,6 +898,8 @@ pub(super) struct Core {
     /// An act was sent and its receipt not yet settled: `Some(scroll)`. Set the moment it goes, so an act whose receipt
     /// never came (a takeover, Stop or timeout meanwhile) counts as unproven in the next generation (`fold_sent`).
     pub sent: Option<bool>,
+    /// The planned side of this goal (`decision::planned`). Kept across Continue; only a new goal replaces it.
+    pub plan: super::decision::Plan,
 }
 
 impl Core {
@@ -900,6 +911,29 @@ impl Core {
         }
         self.fold_sent();
         self.sent = Some(std::mem::take(&mut self.pending_scroll));
+        self.plan.spend();
+    }
+
+    /// Something was seen to go in, or the person said to go on: automatic resume starts counting again.
+    pub(super) fn resumes_reset(&mut self) { self.resumes = 0; }
+
+    /// Every act this session sent, settled or not.
+    pub(super) fn acts_sent(&self) -> u32 { self.effects.saturating_add(self.unresolved_effects) }
+
+    /// Passes a request no exact command can finish to the planned path. Never once this goal has sent anything the
+    /// Host didn't verify itself, so nothing is done twice.
+    pub(super) fn hand_over(&mut self, why: &str) -> bool {
+        let clean = self.submit == Submit::None && self.steps_done == 0 && !self.step_tried && !self.unproven && self.sent.is_none();
+        let sent = self.acts_sent();
+        if !clean || !self.plan.takes_over(why, sent) { return false }
+        self.goal = Some(self.plan.goal());
+        true
+    }
+
+    /// A Host-verified handoff of this goal finished: a later handover starts after it.
+    pub(super) fn plan_did(&mut self, what: String) {
+        let sent = self.acts_sent();
+        self.plan.did(what, sent);
     }
 
     /// An act sent with no receipt settled for it went in as far as anyone knows, unproven.
@@ -914,6 +948,9 @@ impl Core {
     /// scroll short of one blocks every later scroll in the goal.
     pub(super) fn settle_sent(&mut self, scroll: bool, confirmed: bool, delivered: bool) {
         self.sent = None;
+        if confirmed {
+            self.resumes_reset();
+        }
         if !confirmed && delivered {
             self.unproven = true;
         }
@@ -953,6 +990,9 @@ impl Core {
             navigation: None,
             launch: None,
             target_bundle: None,
+            target_window: None,
+            target_pid: None,
+            resumes: 0,
             rects: Vec::new(),
             panel: Default::default(),
             profile: None,
@@ -967,6 +1007,7 @@ impl Core {
             blind_scroll: false,
             pending_scroll: false,
             sent: None,
+            plan: Default::default(),
         }
     }
 
@@ -1033,6 +1074,11 @@ pub(super) struct Preview {
     pub(super) next: u64,
     pub(super) phase: Phase,
     pub(super) muted: bool,
+    // One socket and one outstanding local utterance. A delayed final cannot
+    // restart an interrupted plan, even if the Island already queued it.
+    live_requested: bool,
+    live_last: Option<(u64, u64)>,
+    live_pending: bool,
     pub(super) core: Shared,
     pub(super) effect: Option<Effect>,
     pub(super) deps: Deps,
@@ -1049,6 +1095,9 @@ impl Preview {
             next: 1,
             phase: Phase::Reserved,
             muted: false,
+            live_requested: false,
+            live_last: None,
+            live_pending: false,
             core: Arc::new(Mutex::new(Core::new(session.clone()))),
             session,
             effect: None,
@@ -1069,6 +1118,25 @@ impl Preview {
             return None;
         }
         use Phase::*;
+        if self.core.lock().unwrap().voice == "live" {
+            match request.op.as_str() {
+                "voice_token" if !self.live_requested && request.route.as_deref() == Some("gemini_live") => {
+                    self.live_requested = true;
+                }
+                "onset" if self.live_requested => {
+                    let id = (request.epoch?, request.utterance?);
+                    if self.live_last.is_some_and(|old| old >= id) { return None; }
+                    self.live_last = Some(id);
+                    self.live_pending = true;
+                }
+                "goal" if self.live_pending && request.source.as_deref() == Some("speech")
+                    && self.live_last == Some((request.epoch?, request.utterance?)) => {
+                    self.live_pending = false;
+                }
+                "island_rects" | "stop" => {}
+                _ => return None,
+            }
+        }
         let mut effect = None;
         match (self.phase, request.op.as_str()) {
             (Reserved, "consent") => {
@@ -1097,6 +1165,7 @@ impl Preview {
                         pid: u32::try_from(pid).ok()?,
                         bundle,
                         window: request.app_window.map(|w| u32::try_from(w).ok()).unwrap_or(None),
+                        exact: false,
                     }),
                     _ => None,
                 };
@@ -1104,6 +1173,8 @@ impl Preview {
             }
             (Paused | Ready, "onset") => effect = Some(Effect::Onset),
             (Ready, "continue") => effect = Some(Effect::Continue),
+            // The person opened the text field over a task: it stays held until they send something.
+            (Ready, "typing") => effect = Some(Effect::Typing),
             (Ready, "dial") => {
                 effect = Some(Effect::Dial {
                     view: request.view?,
@@ -1550,6 +1621,47 @@ mod tests {
     }
 
     #[test]
+    fn live_correction_requires_the_latest_onset_once_and_cannot_resume() {
+        for invalid in ["old", "repeat", "continue", "dial", "token"] {
+            let mut s = Preview::new().unwrap();
+            let mut consent = cmd(&s, "consent");
+            consent.voice = Some("live".into());
+            assert_eq!(s.advance(consent), Some("ready"));
+            let mut token = cmd(&s,"voice_token");
+            token.route = Some("gemini_live".into());
+            assert_eq!(s.advance(token), Some("ready"));
+            for id in [1,2] {
+                let mut onset = cmd(&s,"onset");
+                onset.epoch = Some(0);
+                onset.utterance = Some(id);
+                assert_eq!(s.advance(onset), Some("ready"));
+            }
+            let speech = |s: &Preview, id| {
+                let mut goal = cmd(s, "goal");
+                goal.text = Some("change destination".into());
+                goal.source = Some("speech".into());
+                goal.epoch = Some(0);
+                goal.utterance = Some(id);
+                goal
+            };
+            let stale = match invalid {
+                "old" => speech(&s,1),
+                "repeat" => {
+                    assert_eq!(s.advance(speech(&s,2)),Some("ready"));
+                    speech(&s,2)
+                }
+                "token" => {
+                    let mut again = cmd(&s,"voice_token");
+                    again.route = Some("gemini_live".into());
+                    again
+                }
+                other => cmd(&s,other),
+            };
+            assert_eq!(s.advance(stale),None);
+        }
+    }
+
+    #[test]
     fn interrupt_bumps_generation_and_returns_the_cleared_cue() {
         let mut core = Core::new(String::new());
         let g = core.planning_generation;
@@ -1559,6 +1671,16 @@ mod tests {
         assert_eq!(core.interrupt(), Some("a".into()));
         assert!(core.cue.is_none());
         assert_eq!(core.cue_off, Some("a".into()));
+    }
+
+    #[test]
+    fn only_a_confirmed_act_restarts_the_resume_count() {
+        let mut core = Core::new(String::new());
+        core.resumes = 3;
+        core.settle_sent(false, false, true);
+        assert_eq!(core.resumes, 3);
+        core.settle_sent(false, true, true);
+        assert_eq!(core.resumes, 0);
     }
 
     #[test]

@@ -3,15 +3,22 @@
 //! Every await is followed by a planning-generation re-check; the session
 //! loop also aborts this task on any interrupt, so a stale task does nothing.
 mod admission;
+mod carry;
+mod desk;
 mod direct;
+mod explain;
 mod native_action;
+mod planned;
+pub(super) use planned::Plan;
 mod playback;
 mod progress;
+mod question;
+mod risk;
 
 use super::activity::{code, Activity};
 use super::driver_rpc::{DriverRpc, NotQueued, RpcError};
 use super::protocol::{adjust_event, adjust_message, confirm_event, ended_event, phase_event, plain_label, shelf_event};
-use super::session::{random_hex, ActCharge, Cue, Goal, Shared, Submit};
+use super::session::{random_hex, ActCharge, Cue, Goal, Shared, Submit, TargetHint};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
@@ -224,6 +231,8 @@ pub(super) struct Deps {
     pub mint: MintFn,
     pub saved_agents: Arc<dyn Fn() -> Vec<apex_core::ParticipantConfig> + Send + Sync>,
     pub activity: Activity,
+    /// Plan a request no exact command can read (`planned`). Off only where the exact path is tested by itself.
+    pub general: bool,
 }
 
 impl Deps {
@@ -236,6 +245,7 @@ impl Deps {
             mint: Arc::new(|_| Box::pin(async { Err("unavailable") })),
             saved_agents: Arc::new(Vec::new),
             activity: Activity::off(),
+            general: false,
         }
     }
 
@@ -253,6 +263,7 @@ impl Deps {
             mint: Arc::new(|route| Box::pin(async move { voice_token::mint(&route).await })),
             saved_agents: Arc::new(Vec::new),
             activity,
+            general: true,
         }
     }
 }
@@ -345,14 +356,18 @@ pub(super) fn profiles_reply_with_agents(
 }
 
 pub(super) async fn mint_token(deps: &Deps, core: &Shared, route: &str) -> Option<Minted> {
-    let caps = (deps.caps)();
-    if !caps.voice_cloud || core.lock().unwrap().voice != "cloud" {
-        return None;
-    }
-    timeout(Duration::from_secs(10), (deps.mint)(route.to_string()))
-        .await
-        .ok()?
-        .ok()
+    let permitted = || {
+        let caps = (deps.caps)();
+        let core = core.lock().unwrap();
+        caps.voice_cloud && match route {
+            "gemini_live" => core.voice == "live" && caps.decide,
+            "openai" | "gemini" => core.voice == "cloud",
+            _ => false,
+        }
+    };
+    if !permitted() { return None; }
+    let token = timeout(Duration::from_secs(10), (deps.mint)(route.to_string())).await.ok()?.ok()?;
+    permitted().then_some(token)
 }
 
 /// Send any pending cue-off to the helper (once). Safe to call repeatedly.
@@ -416,6 +431,8 @@ pub(super) struct Run {
     pub target: watch::Receiver<Option<bool>>,
     /// Re-binds the front-most window (after an app was opened); publishes through `target`.
     pub rebind: Arc<dyn Fn() + Send + Sync>,
+    /// Bind one exact window, never another of the app.
+    pub(super) rebind_to: Arc<dyn Fn(super::session::TargetHint) + Send + Sync>,
     /// Set once for an explicit Back in this generation. An ordinary shortcut
     /// in an editor must never trigger a page read.
     pub back: std::sync::OnceLock<BackRequest>,
@@ -430,16 +447,33 @@ impl Run {
     fn emit(&self, value: Value) {
         let _ = self.out.send(value);
     }
+    /// An exact command that can't read or prove this request passes it to the planned path instead of ending, with
+    /// nothing said. Only while the goal has sent nothing the Host didn't verify itself (`Core::hand_over`).
+    fn hand_over(&self, gen: u64, why: &str) -> bool {
+        {
+            let mut core = self.core.lock().unwrap();
+            if !self.deps.general || core.planning_generation != gen || !core.hand_over(why) {
+                return false;
+            }
+            drop(self.rpc.fence_start(false, gen, core.intent_revision, None));
+        }
+        self.deps.activity.log("handover", json!({"code":why}));
+        true
+    }
     /// Final sentence for this goal, then back to `ready`. The goal is over (finished,
     /// stopped, asked, declined, expired or failed), so a later `continue` must not restart
     /// it. Takeover, `held`, onset and pause never come here and keep the goal.
     fn end(&self, gen: u64, kind: &str, why: &str, text: &str) -> Option<()> {
+        if self.hand_over(gen, why) {
+            return None;
+        }
         {
             let mut core = self.core.lock().unwrap();
             if core.planning_generation != gen {
                 return None;
             }
             core.goal = None;
+            core.plan.close();
             // An edit's pending Return ends with the request (declined, expired, refused or finished): the helper
             // stops listening for it, so moving the mouse afterwards is not a takeover (review of e3d9064b).
             // Spent too (review of ca416569): `submit` spends the Return before it observes or asks, so a declined,
@@ -1211,6 +1245,11 @@ fn verb_name(verb: &Verb) -> &'static str {
         Verb::TypeText { .. } => "type_text",
         Verb::TypeTextAt { .. } => "type_text_at",
         Verb::PressKey { .. } => "press_key",
+        Verb::TypeWords { .. } => "type_words",
+        Verb::OpenApp { .. } => "open_app",
+        Verb::SwitchWindow { .. } => "switch_window",
+        Verb::AskPerson { .. } => "ask_person",
+        Verb::NotFound { .. } => "not_found",
         Verb::Wait { .. } => "wait",
         Verb::Ask { .. } => "ask",
         Verb::Finish { .. } => "finish",
@@ -1233,6 +1272,11 @@ fn verb_facts(verb: &Verb, o: &Observation) -> (&'static str, Option<String>, Op
         Verb::ReplaceField { target, .. } => ("replace_field", Some(target)),
         Verb::TypeText { target, .. } => ("type_text", target.as_ref()),
         Verb::PressKey { .. } => ("press_key", None),
+        Verb::TypeWords { target, .. } => ("type_words", target.as_ref()),
+        Verb::OpenApp { .. } => ("open_app", None),
+        Verb::SwitchWindow { .. } => ("switch_window", None),
+        Verb::AskPerson { .. } => ("ask_person", None),
+        Verb::NotFound { .. } => ("not_found", None),
         Verb::Wait { .. } => ("wait", None),
         Verb::Ask { .. } => ("ask", None),
         Verb::Finish { .. } => ("finish", None),
@@ -1264,18 +1308,41 @@ fn withheld_sentence(reason: Withheld) -> &'static str {
 
 /// Runs one goal to its end. Returns when the goal is finished, stopped,
 /// interrupted or failed; shelf/phase events are emitted on the way.
-pub(super) async fn run_goal(run: Run, gen: u64, cancel: watch::Receiver<bool>) {
-    let (navigation, launch) = {
+pub(super) async fn run_goal(mut run: Run, gen: u64, cancel: watch::Receiver<bool>) {
+    let (navigation, launch, planned, halted) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return; }
-        (core.navigation.take(), core.launch.take())
+        // `new_goal` leaves nothing at all behind a bare halt: not even the words.
+        let halted = core.goal.is_none() && core.navigation.is_none() && core.launch.is_none()
+            && !core.plan.planned() && core.plan.goal().text.is_empty();
+        (core.navigation.take(), core.launch.take(), core.plan.planned() || core.plan.unfinished(), halted)
     };
+    if halted {
+        run.end(gen, "status", "stop", stop_sentence(StopReason::UserRequested));
+        return;
+    }
+    // Continue on a planned task goes on planning; its exact reading is over.
+    if planned {
+        let _ = planned::drive(&run, gen, cancel).await;
+        return;
+    }
     if let Some(request) = navigation {
-        let _ = navigate(&run, gen, cancel, request).await;
+        let _ = navigate(&run, gen, cancel.clone(), request).await;
     } else if let Some(plan) = launch {
-        let _ = launch_app(&run, gen, cancel, plan).await;
+        let _ = launch_app(&run, gen, cancel.clone(), plan).await;
     } else {
-        let _ = drive(&run, gen, cancel).await;
+        let _ = drive(&run, gen, cancel.clone()).await;
+    }
+    let queued = {
+        let core = run.core.lock().unwrap();
+        core.planning_generation == gen && core.plan.planned()
+    };
+    if queued {
+        // Proofs an exact command pinned to its own page don't apply to the planned steps.
+        run.back = Default::default();
+        run.search_origin = Default::default();
+        run.search_page = Default::default();
+        let _ = planned::drive(&run, gen, cancel).await;
     }
 }
 
@@ -1307,6 +1374,201 @@ async fn wait_for_repaint(run: &Run, gen: u64, mut cancel: watch::Receiver<bool>
             _ = cancel.changed() => return None,
             _ = tokio::time::sleep_until(deadline.min(now + Duration::from_millis(30))) => (),
         }
+    }
+}
+
+/// What every step needs before it looks: decisions on, a bound window, no cue left over and a qualified model.
+/// Ends the goal and returns `None` when one is missing.
+async fn ready(run: &Run, gen: u64, step: usize) -> Option<(DecisionConfig, Level, bool, Option<String>)> {
+    // Checked before the target wait: with decisions off no window is ever
+    // bound, so waiting would only end in a misleading "no app" message.
+    if !(run.deps.caps)().decide {
+        { run.end(gen, "warn", "decisions_off", "Model decisions are switched off"); return None; }
+    }
+    let mut target = run.target.clone();
+    let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
+        .await
+        .ok()
+        .and_then(|r| r.ok().map(|v| *v == Some(true)))
+        .unwrap_or(false);
+    run.alive(gen)?;
+    run.deps.activity.log("target_wait", json!({"bound":bound,"step":step}));
+    if !bound {
+        // The planner may still find a window for it in the list.
+        if run.hand_over(gen, "no_window") { return None }
+        let why = run.core.lock().unwrap().target_failure.clone();
+        match why.as_deref() {
+            Some("target_refused") => run.end(gen, "warn", "no_target", "I can't work in that app"),
+            Some("target_gone") => run.end(gen, "warn", "no_target", "The app you were in has no window I can use"),
+            _ => run.end(gen, "warn", "no_target", "I couldn't find an app to work in"),
+        };
+        return None;
+    }
+    ensure_cue_clear(&run.rpc, &run.core).await;
+    model_ready(run, gen)
+}
+
+/// The rest of `ready`, which needs no window.
+fn model_ready(run: &Run, gen: u64) -> Option<(DecisionConfig, Level, bool, Option<String>)> {
+    run.alive(gen)?;
+    let caps = (run.deps.caps)();
+    if !caps.decide {
+        { run.end(gen, "warn", "decisions_off", "Model decisions are switched off"); return None; }
+    }
+    let profile = run.core.lock().unwrap().profile.clone();
+    let resolved = (run.deps.profile)(profile.as_deref());
+    run.deps.activity.log("profile", match &resolved {
+        Some((c, level, vision)) => json!({"found":true,"vision":vision,"level":format!("{level:?}").to_lowercase(),"provider":c.key_name.as_deref().map(code),
+            "model":code(&c.model),"route":format!("{:?}",c.route).to_lowercase()}),
+        None => json!({"found":false,"level":"none","why":if profile.is_none() {"none_selected"} else {"unqualified_or_stale"}}),
+    });
+    let Some((config, level, vision)) = resolved else {
+        { run.end(gen, "warn", "no_profile", "Choose a qualified model first"); return None; }
+    };
+    Some((config, level, vision, profile))
+}
+
+/// One request to the model, about one frozen picture.
+struct Asked {
+    step: usize,
+    view: u64,
+    allow_image: bool,
+    /// The window's generation and paint revision right before it was observed.
+    frame_before: (u64, u64),
+    observed_at: std::time::Instant,
+    /// A native draft carries no picture, so a repaint alone doesn't outdate it.
+    native: bool,
+    kept: usize,
+}
+
+/// Asks the model for one step. `Some(None)`: the window moved first, so any answer is unusable.
+async fn ask_model(run: &Run, gen: u64, config: &DecisionConfig, request: DecisionRequest, about: Asked,
+    cancel: watch::Receiver<bool>) -> Option<Option<Result<Decision, DecisionError>>> {
+    let Asked { step, view, allow_image, frame_before, observed_at, native, kept } = about;
+    let asked = std::time::Instant::now();
+    // The model is raced against the window: a material repaint while it thinks drops the
+    // request there and then, rather than waiting out an answer that describes a picture
+    // no longer on screen. That answer is never used, so nothing stale can act. Bounded;
+    // once the budget is spent and the window moves again, ask instead of acting on a
+    // picture already known to be out of date.
+    let current = run.rpc.frame();
+    // A qualified native draft has no screenshot or OCR. A repaint
+    // alone cannot change its input, but it still needs a new bound
+    // view before any approval. A different window always cancels.
+    let invalidated = |now: (u64, u64)| now.0 != frame_before.0
+        || (!native && now.1 != frame_before.1);
+    let decided = if invalidated(current) {
+        // An observation can itself straddle a repaint. Do not send that image.
+        run.deps.activity.log("frame_stale", json!({"step":step,"from":frame_before.1,
+            "to":current.1,"kept":kept,"dropped":true,"before_request":true}));
+        None
+    } else {
+        run.deps.activity.log("model_start", json!({"step":step,"view":view,"screenshot":allow_image,
+            "since_observe_ms":observed_at.elapsed().as_millis() as u64,
+            "frame_generation":frame_before.0,"frame_revision":frame_before.1}));
+        let watching = run.deps.decider.decide(
+            config,
+            request,
+            cancel,
+        );
+        let repainted = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let now = run.rpc.frame();
+                if invalidated(now) {
+                    return now;
+                }
+            }
+        };
+        let answer = tokio::select! {
+            answer = watching => Some(answer),
+            now = repainted => {
+                run.deps.activity.log("frame_stale", json!({"step":step,
+                    "view":view,"abandoned_after_ms":asked.elapsed().as_millis() as u64,
+                    "from":frame_before.1,"to":now.1,"kept":kept,"dropped":true}));
+                None
+            }
+        };
+        // The watcher only looks every 30 ms, so an answer landing in that gap would
+        // otherwise be used although the window already moved. Read the counter again the
+        // instant the answer is in hand: whatever changed before this read is still a
+        // stale picture (review of 2f4756d9).
+        match answer {
+            Some(answer) => {
+                let now = run.rpc.frame();
+                if invalidated(now) {
+                    run.deps.activity.log("frame_stale", json!({"step":step,
+                        "from":frame_before.1,"to":now.1,"kept":kept,"dropped":true,
+                        "view":view,"answer_after_ms":asked.elapsed().as_millis() as u64,
+                        "on_arrival":true}));
+                    None
+                } else {
+                    Some(answer)
+                }
+            }
+            None => None,
+        }
+    };
+    run.alive(gen)?;
+    if let Some(answer) = &decided {
+        run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
+            "view":view,"since_observe_ms":observed_at.elapsed().as_millis() as u64,
+            "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
+            "outcome":outcome_code(answer),"status":match answer { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
+    }
+    Some(decided)
+}
+
+/// By Feel: inspecting a slider, stepper or number field hands the control to the person's own hand. `Some(true)`:
+/// handed over, or refused with the reason said, and the goal is over. A refused or slow probe changes nothing.
+async fn inspect(run: &Run, gen: u64, view: u64, observation: &Observation, target: &Target, level: Level) -> Option<bool> {
+    let Target::Ref(target) = target else { return Some(false) };
+    if !has_ref(observation, target) { return Some(false) }
+    let Some(message) = probe_adjustable(run, gen, view, observation, target).await? else { return Some(false) };
+    // A word is draggable only when the drag would be allowed: `dial` writes need
+    // supervised (read now). Otherwise say so in plain words instead of a dead word.
+    if !((run.deps.caps)().supervised && level == Level::Supervised) {
+        run.end(gen, "warn", "adjust_needs_supervised", "I found it, but adjusting it needs supervised mode");
+        return Some(true);
+    }
+    // The goal is handed to the person's hand, so `continue` must not restart it.
+    {
+        let mut core = run.core.lock().unwrap();
+        if core.planning_generation != gen {
+            return None;
+        }
+        core.goal = None;
+        core.plan.close();
+        drop(run.rpc.fence_start(false, gen, core.intent_revision, None));
+    }
+    // `ready` first, or the app's `ready` would wipe the draggable word on arrival.
+    run.emit(phase_event("ready"));
+    run.emit(adjust_event(message));
+    Some(true)
+}
+
+fn point_sentence(target: &Target, observation: &Observation) -> String {
+    match (match target { Target::Ref(t) => Some(t.as_str()), _ => None }).and_then(|t| label(observation, t)) {
+        Some(label) => format!("Pointing at “{label}”"),
+        None => "Pointing at it on your screen".to_string(),
+    }
+}
+
+fn ask_sentence(reason: AskReason) -> &'static str {
+    match reason {
+        AskReason::AmbiguousTarget => "I found more than one match — which one do you mean?",
+        AskReason::TargetMissing => "I can't see what you're after — can you point me to it?",
+        AskReason::NeedsValue => "What should I type?",
+        AskReason::Other => "I need a little more from you",
+    }
+}
+
+fn stop_sentence(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::GoalImpossible => "I don't think that can be done here",
+        StopReason::Unsafe => "I stopped because that didn't look safe",
+        StopReason::UserRequested => "Stopped",
+        StopReason::Other => "I stopped here",
     }
 }
 
@@ -1347,46 +1609,10 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         if step >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break; }
         run.emit(phase_event("thinking"));
 
-        // Checked before the target wait: with decisions off no window is ever
-        // bound, so waiting would only end in a misleading "no app" message.
-        if !(run.deps.caps)().decide {
-            return run.end(gen, "warn", "decisions_off", "Model decisions are switched off");
-        }
-        let mut target = run.target.clone();
-        let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
-            .await
-            .ok()
-            .and_then(|r| r.ok().map(|v| *v == Some(true)))
-            .unwrap_or(false);
-        run.alive(gen)?;
-        run.deps.activity.log("target_wait", json!({"bound":bound,"step":step}));
-        if !bound {
-            let why = run.core.lock().unwrap().target_failure.clone();
-            return match why.as_deref() {
-                Some("target_refused") => run.end(gen, "warn", "no_target", "I can't work in that app"),
-                Some("target_gone") => run.end(gen, "warn", "no_target", "The app you were in has no window I can use"),
-                _ => run.end(gen, "warn", "no_target", "I couldn't find an app to work in"),
-            };
-        }
-        ensure_cue_clear(&run.rpc, &run.core).await;
-        run.alive(gen)?;
-
-        let caps = (run.deps.caps)();
-        if !caps.decide {
-            return run.end(gen, "warn", "decisions_off", "Model decisions are switched off");
-        }
-        let (profile, goal, rev) = {
+        let (config, level, vision, profile) = ready(run, gen, step).await?;
+        let (goal, rev) = {
             let core = run.core.lock().unwrap();
-            (core.profile.clone(), core.goal.clone(), core.intent_revision)
-        };
-        let resolved = (run.deps.profile)(profile.as_deref());
-        run.deps.activity.log("profile", match &resolved {
-            Some((c, level, vision)) => json!({"found":true,"vision":vision,"level":format!("{level:?}").to_lowercase(),"provider":c.key_name.as_deref().map(code),
-                "model":code(&c.model),"route":format!("{:?}",c.route).to_lowercase()}),
-            None => json!({"found":false,"level":"none","why":if profile.is_none() {"none_selected"} else {"unqualified_or_stale"}}),
-        });
-        let Some((config, level, vision)) = resolved else {
-            return run.end(gen, "warn", "no_profile", "Choose a qualified model first");
+            (core.goal.clone(), core.intent_revision)
         };
         let goal = local_goal.clone().or(goal);
         let search_request = match goal.as_ref().map(progress::search_request).transpose() {
@@ -1733,7 +1959,6 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             }
         }
         run.alive(gen)?;
-        let asked = std::time::Instant::now();
         // Reject an unprovable follow-up before editing the original field.
         if let Some(tail) = search_tail.as_deref().filter(|tail| !tail.is_empty()) {
             if !browser || progress::result_position(tail).is_none() {
@@ -1786,6 +2011,11 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
             run.deps.activity.log("search_submit", json!({"step":step}));
             Proposal { view, verb: Verb::Click { target: button.clone() }, note: None }
         } else {
+            // Nothing in this request reads as an exact command: plan it rather than ask the exact policy, which may
+            // only answer for a control the request names word for word.
+            let exact = steps.is_some() || direct_target.is_some() || selection.is_some() || search.is_some() || scrolling
+                || cursor_only || !matches!(intent, admission::Intent::Observe);
+            if !exact && run.hand_over(gen, "free_request") { return None; }
             let planner_goal = match (&search, &selection) {
                 (Some(progress::Search::Edit { field, .. }), _) =>
                     format!("{goal_text}. First use replace_field on the search field {field} with value v1. No other action yet."),
@@ -1793,76 +2023,17 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 _ if scrolling => format!("{goal_text}. If the newest message is visible, finish. Otherwise scroll down 5 steps using the ref of the active conversation's scrollable list. Never use coordinates. If you cannot identify that list, ask. Omit notes."),
                 _ => progress::draft_goal(goal_text, direct_target.map(String::as_str).filter(|_| then.is_none()), cursor_only),
             };
-            // The model is raced against the window: a material repaint while it thinks drops the
-            // request there and then, rather than waiting out an answer that describes a picture
-            // no longer on screen. That answer is never used, so nothing stale can act. Bounded;
-            // once the budget is spent and the window moves again, ask instead of acting on a
-            // picture already known to be out of date.
-            let current = run.rpc.frame();
-            // A qualified native draft has no screenshot or OCR. A repaint
-            // alone cannot change its input, but it still needs a new bound
-            // view before any approval. A different window always cancels.
-            let invalidated = |now: (u64, u64)| now.0 != frame_before.0
-                || (draft.is_none() && now.1 != frame_before.1);
-            let decided = if invalidated(current) {
-                // An observation can itself straddle a repaint. Do not send that image.
-                run.deps.activity.log("frame_stale", json!({"step":step,"from":frame_before.1,
-                    "to":current.1,"kept":stale_frames,"dropped":true,"before_request":true}));
-                None
-            } else {
-                run.deps.activity.log("model_start", json!({"step":step,"view":view,"screenshot":allow_image,
-                    "since_observe_ms":observed_at.elapsed().as_millis() as u64,
-                    "frame_generation":frame_before.0,"frame_revision":frame_before.1}));
-                let watching = run.deps.decider.decide(
-                    &config,
-                    DecisionRequest {
-                        goal: planner_goal,
-                        intent_revision: rev,
-                        last_receipt: last_receipt.clone(),
-                        observation: observation.clone(),
-                        allow_image,
-                    },
-                    cancel.clone(),
-                );
-                let repainted = async {
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(30)).await;
-                        let now = run.rpc.frame();
-                        if invalidated(now) {
-                            return now;
-                        }
-                    }
-                };
-                let answer = tokio::select! {
-                    answer = watching => Some(answer),
-                    now = repainted => {
-                        run.deps.activity.log("frame_stale", json!({"step":step,
-                            "view":view,"abandoned_after_ms":asked.elapsed().as_millis() as u64,
-                            "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true}));
-                        None
-                    }
-                };
-                // The watcher only looks every 30 ms, so an answer landing in that gap would
-                // otherwise be used although the window already moved. Read the counter again the
-                // instant the answer is in hand: whatever changed before this read is still a
-                // stale picture (review of 2f4756d9).
-                match answer {
-                    Some(answer) => {
-                        let now = run.rpc.frame();
-                        if invalidated(now) {
-                            run.deps.activity.log("frame_stale", json!({"step":step,
-                                "from":frame_before.1,"to":now.1,"kept":stale_frames,"dropped":true,
-                                "view":view,"answer_after_ms":asked.elapsed().as_millis() as u64,
-                                "on_arrival":true}));
-                            None
-                        } else {
-                            Some(answer)
-                        }
-                    }
-                    None => None,
-                }
-            };
-            run.alive(gen)?;
+            let decided = ask_model(run, gen, &config, DecisionRequest {
+                goal: planner_goal,
+                intent_revision: rev,
+                last_receipt: last_receipt.clone(),
+                observation: observation.clone(),
+                allow_image,
+                planned: None,
+                desktop: None,
+                desktop_image: None,
+            }, Asked { step, view, allow_image, frame_before, observed_at, native: draft.is_some(), kept: stale_frames },
+                cancel.clone()).await?;
             let Some(decided) = decided else {
                 if stale_frames < MAX_STALE_FRAMES && wait_for_repaint(run, gen, cancel.clone()).await? {
                     stale_frames += 1;
@@ -1872,10 +2043,6 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                     "The window kept changing while I was thinking, so I didn't act. Try again");
             };
             stale_frames = 0;
-            run.deps.activity.log("model_request", json!({"step":step,"provider":config.key_name.as_deref().map(code),
-                "view":view,"since_observe_ms":observed_at.elapsed().as_millis() as u64,
-                "model":code(&config.model),"screenshot":allow_image,"latency_ms":asked.elapsed().as_millis() as u64,
-            "outcome":outcome_code(&decided),"status":match &decided { Err(DecisionError::Http(n)) => Some(*n), _ => None }}));
             match decided {
                 Ok(decision) => {
                     last_receipt = None;
@@ -2014,30 +2181,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
         }
         let (sentence, ask, value) = match &proposal.verb {
             Verb::Inspect { target } => {
-                // By Feel: inspecting a slider, stepper or number field hands the control to the
-                // person's own hand. A refused or slow probe changes nothing: the loop goes on.
-                let Target::Ref(target) = target else { continue };
-                if !has_ref(&observation, target) { continue }
-                if let Some(message) = probe_adjustable(run, gen, view, &observation, target).await? {
-                    // A word is draggable only when the drag would be allowed: `dial` writes need
-                    // supervised (read now). Otherwise say so in plain words instead of a dead word.
-                    if !((run.deps.caps)().supervised && level == Level::Supervised) {
-                        return run.end(gen, "warn", "adjust_needs_supervised", "I found it, but adjusting it needs supervised mode");
-                    }
-                    // The goal is handed to the person's hand, so `continue` must not restart it.
-                    {
-                        let mut core = run.core.lock().unwrap();
-                        if core.planning_generation != gen {
-                            return None;
-                        }
-                        core.goal = None;
-                        drop(run.rpc.fence_start(false, gen, core.intent_revision, None));
-                    }
-                    // `ready` first, or the app's `ready` would wipe the draggable word on arrival.
-                    run.emit(phase_event("ready"));
-                    run.emit(adjust_event(message));
-                    return None;
-                }
+                if inspect(run, gen, view, &observation, target, level).await? { return None }
                 continue;
             }
             Verb::Wait { seconds, .. } => {
@@ -2045,22 +2189,17 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 run.alive(gen)?;
                 continue;
             }
-            Verb::Point { target } => {
-                let text = match (match target { Target::Ref(t) => Some(t.as_str()), _ => None }).and_then(|t| label(&observation, t)) {
-                    Some(label) => format!("Pointing at “{label}”"),
-                    None => "Pointing at it on your screen".to_string(),
-                };
-                return run.end(gen, "status", "point", &text);
-            }
+            Verb::Point { target } => return run.end(gen, "status", "point", &point_sentence(target, &observation)),
             Verb::Ask { reason, .. } => {
-                let text = match reason {
-                    AskReason::AmbiguousTarget => "I found more than one match — which one do you mean?",
-                    AskReason::TargetMissing => "I can't see what you're after — can you point me to it?",
-                    AskReason::NeedsValue => "What should I type?",
-                    AskReason::Other => "I need a little more from you",
-                };
-                return run.end(gen, "steer", "ask", text);
+                // The exact policy asks whenever nothing on screen carries the request's own words. The planner may look
+                // further before anyone is asked.
+                if *reason == AskReason::TargetMissing && run.hand_over(gen, "target_missing") { return None; }
+                return run.end(gen, "steer", "ask", ask_sentence(*reason));
             }
+            // Never decoded for an exact command (`decode_proposal`).
+            Verb::TypeWords { .. } | Verb::OpenApp { .. } | Verb::SwitchWindow { .. }
+                | Verb::AskPerson { .. } | Verb::NotFound { .. } =>
+                return run.end(gen, "steer", "action_unbound", "I couldn't match that action to your request, so I stopped"),
             Verb::Finish { .. } if run.core.lock().unwrap().unproven => {
                 return run.end(gen, "warn", "finish_unconfirmed", "I stopped there, but I couldn't confirm every step went in")
             }
@@ -2068,15 +2207,7 @@ async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()>
                 return run.end(gen, "steer", "action_skipped", "I didn't complete every requested action")
             }
             Verb::Finish { .. } => return run.end(gen, "status", "finish", "All done"),
-            Verb::Stop { reason } => {
-                let text = match reason {
-                    StopReason::GoalImpossible => "I don't think that can be done here",
-                    StopReason::Unsafe => "I stopped because that didn't look safe",
-                    StopReason::UserRequested => "Stopped",
-                    StopReason::Other => "I stopped here",
-                };
-                return run.end(gen, "status", "stop", text);
-            }
+            Verb::Stop { reason } => return run.end(gen, "status", "stop", stop_sentence(*reason)),
             Verb::Click { target } => {
                 let who = label(&observation, target);
                 let ask = who.as_ref().map_or("Click that?".into(), |l| format!("Click “{l}”?"));
@@ -2595,7 +2726,8 @@ enum Handoff {
 /// One native open: supervised access, budget, ⌘↵ (or Autopilot), the helper's prepared request,
 /// then `driver/navigate`. It neither needs a bound window nor authorizes a keystroke, and never
 /// exposes the request or any window to a model. `None` means the goal already ended.
-async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> Option<Handoff> {
+/// `must_ask`: waits for ⌘↵ even under Autopilot.
+async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str, must_ask: bool) -> Option<Handoff> {
     let initial_caps = (run.deps.caps)();
     let (profile, rev, budget) = {
         let core = run.core.lock().unwrap();
@@ -2624,7 +2756,7 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str) -> O
         run.end(gen, "warn", "navigate_prepare_failed", "I couldn't prepare that request");
         return None;
     }
-    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false).await?;
+    let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false, must_ask).await?;
     if !allowed() || (autopilot && !(run.deps.caps)().autopilot) {
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "access_changed", "Access changed, so I stopped");
@@ -2677,7 +2809,7 @@ async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: R
     }
     let ask = format!("Open {domain} in {}?", nav.browser);
     let fields = json!({"browser":nav.browser, "url":nav.url.as_str()});
-    match handoff(run, gen, fields, &ask, "navigate").await? {
+    match handoff(run, gen, fields, &ask, "navigate", false).await? {
         Handoff::Front => {}
         Handoff::Behind => return run.end(gen, "warn", "navigate_background", &format!("Opened in {}, but it's behind other windows", nav.browser)),
         Handoff::FocusUnknown => return run.end(gen, "warn", "navigate_focus_unknown", &format!("I couldn't verify that {} came forward", nav.browser)),
@@ -2730,6 +2862,7 @@ async fn navigate(run: &Run, gen: u64, cancel: watch::Receiver<bool>, request: R
     {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen { return None; }
+        core.plan_did(format!("Opened {domain} in {}.", nav.browser));
         core.goal = Some(goal);
     }
     drive(run, gen, cancel).await
@@ -2798,6 +2931,53 @@ async fn finish_back(run: &Run, gen: u64, request: &BackRequest, baseline: u32) 
     }
 }
 
+/// Bring an installed app forward (⌘↵, or Autopilot). Ends the goal and returns `None` unless it came to the front.
+async fn forward_app(run: &Run, gen: u64, bundle: &str, name: &str) -> Option<()> {
+    let fields = json!({"app_bundle":bundle});
+    match handoff(run, gen, fields, &format!("Open {name}?"), "launch", false).await? {
+        Handoff::Front => {}
+        Handoff::Behind => return run.end(gen, "warn", "launch_background", &format!("Opened {name}, but it's behind other windows")),
+        Handoff::FocusUnknown => return run.end(gen, "warn", "launch_focus_unknown", &format!("I couldn't verify that {name} came forward")),
+        Handoff::Refused => return run.end(gen, "warn", "launch_refused", &format!("I couldn't open {name}")),
+        Handoff::Unverified => return run.end(gen, "warn", "launch_unverified", &format!("I couldn't verify that {name} opened")),
+    }
+    Some(())
+}
+
+/// Bring exactly one listed window forward. `Some(false)`: it was refused, is behind, or can't be told, and the
+/// planner looks again. `None`: the goal already ended (access, budget, a declined ⌘↵).
+async fn forward_window(run: &Run, gen: u64, bundle: &str, name: &str, pid: u32, window: u32, ask: bool) -> Option<bool> {
+    let fields = json!({"app_bundle":bundle,"pid":pid,"window":window});
+    let done = handoff(run, gen, fields, &format!("Switch to {name}?"), "launch", ask).await?;
+    Some(matches!(done, Handoff::Front))
+}
+
+/// Bind the hinted window and check the helper bound that app and window. A mismatch never ends the goal.
+async fn bind_window(run: &Run, gen: u64, hint: TargetHint) -> Option<bool> {
+    (run.rebind_to)(hint.clone());
+    let mut target = run.target.clone();
+    let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
+        .await.ok().and_then(|r| r.ok().map(|v| *v == Some(true))).unwrap_or(false);
+    run.alive(gen)?;
+    let core = run.core.lock().unwrap();
+    Some(bound && core.target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&hint.bundle))
+        && hint.window.is_none_or(|w| core.target_window == Some(w)))
+}
+
+/// Bind the window now in front and check it really is the app just opened.
+async fn bind_app(run: &Run, gen: u64, bundle: &str, name: &str) -> Option<()> {
+    (run.rebind)();
+    let mut target = run.target.clone();
+    let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
+        .await.ok().and_then(|r| r.ok().map(|v| *v == Some(true))).unwrap_or(false);
+    run.alive(gen)?;
+    let same = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(bundle));
+    if !bound || !same {
+        return run.end(gen, "warn", "launch_target_mismatch", &format!("Opened {name}, but I couldn't work in its window"));
+    }
+    Some(())
+}
+
 /// "open <app> [and …]": find the installed app, bring it forward (⌘↵ or Autopilot), bind its
 /// window, then hand the rest of the goal to the planner in that app. A name that isn't an
 /// installed app is an ordinary goal ("open the second message").
@@ -2841,27 +3021,12 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
     let already = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&bundle))
         && *run.target.borrow() == Some(true);
     if !already {
-        let fields = json!({"app_bundle":bundle});
-        match handoff(run, gen, fields, &format!("Open {name}?"), "launch").await? {
-            Handoff::Front => {}
-            Handoff::Behind => return run.end(gen, "warn", "launch_background", &format!("Opened {name}, but it's behind other windows")),
-            Handoff::FocusUnknown => return run.end(gen, "warn", "launch_focus_unknown", &format!("I couldn't verify that {name} came forward")),
-            Handoff::Refused => return run.end(gen, "warn", "launch_refused", &format!("I couldn't open {name}")),
-            Handoff::Unverified => return run.end(gen, "warn", "launch_unverified", &format!("I couldn't verify that {name} opened")),
-        }
+        forward_app(run, gen, &bundle, &name).await?;
         if plan.rest.is_none() {
             return run.end(gen, "status", "launch_sent", &format!("Opened {name}"));
         }
-        // Bind the window now in front and check it really is the app just opened.
-        (run.rebind)();
-        let mut target = run.target.clone();
-        let bound = timeout(Duration::from_secs(10), target.wait_for(|t| t.is_some()))
-            .await.ok().and_then(|r| r.ok().map(|v| *v == Some(true))).unwrap_or(false);
-        run.alive(gen)?;
-        let same = run.core.lock().unwrap().target_bundle.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&bundle));
-        if !bound || !same {
-            return run.end(gen, "warn", "launch_target_mismatch", &format!("Opened {name}, but I couldn't work in its window"));
-        }
+        bind_app(run, gen, &bundle, &name).await?;
+        run.core.lock().unwrap().plan_did(format!("Opened {name}."));
     } else if plan.rest.is_none() {
         return run.end(gen, "status", "launch_already", &format!("You're already in {name}"));
     }
@@ -2874,12 +3039,15 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
     drive(run, gen, cancel).await
 }
 
+/// `must_ask`: a consequential or unclear step (`risk`) waits for ⌘↵ under Autopilot too.
 /// `typed`: this is the Return after a verified edit, so a declined or expired cue says the text stayed typed.
 async fn confirm_action(
-    run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool,
+    run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool, must_ask: bool,
 ) -> Option<(String, bool)> {
     let action_id = random_hex(16)?;
-    let autopilot = (run.deps.caps)().autopilot;
+    // The session's own limit is Autopilot's even for a step that asks.
+    let budget = (run.deps.caps)().autopilot;
+    let autopilot = budget && !must_ask;
     if !autopilot || navigation.is_some() {
         let slot = run.rpc.act_slot().await;
         let (answer, mut approval) = oneshot::channel();
@@ -2889,7 +3057,7 @@ async fn confirm_action(
                 || navigation.as_ref().is_some_and(|(_, rev)| *rev != core.intent_revision) {
                 return None;
             }
-            if !core.budget_left_for(autopilot) {
+            if !core.budget_left_for(budget) {
                 drop(core);
                 run.end(gen, "warn", "budget_limit", "That's my limit for this session");
                 return None;
@@ -3006,6 +3174,9 @@ async fn await_published_cue(run: &Run, gen: u64, action_id: &str, typed: bool,
 
 enum Dispatch<'a> {
     Model(admission::Bound<'a>),
+    /// `bool`: this step waits for ⌘↵ even under Autopilot (`risk`). An exact command never needs it: the person named
+    /// that very step, and the Host proved it.
+    Planned(admission::Bound<'a>, bool),
     Submit(&'a Proposal),
     Direct(&'a direct::Ready),
 }
@@ -3041,14 +3212,20 @@ async fn confirm_and_act(
     refreshed: Option<native_action::Refreshed>,
 ) -> Option<Receipt> {
     let local = match &dispatch { Dispatch::Direct(request) => Some(request.kind), _ => None };
+    let planned = matches!(&dispatch, Dispatch::Planned(..));
+    let must_ask = matches!(&dispatch, Dispatch::Planned(_, true));
     let (wire, verb) = match dispatch {
+        Dispatch::Planned(bound, _) if submit_into.is_none() && !arm && refreshed.is_none() => {
+            let (wire,verb) = bound.wire()?;
+            (wire,Some(verb))
+        }
         Dispatch::Model(bound) if submit_into.is_none() => {
             let (wire,verb) = bound.wire()?;
             (wire,Some(verb))
         }
         Dispatch::Submit(p) if submit_into.is_some() && value.is_none() && !arm && refreshed.is_none() =>
             (act_json(p)?,Some(&p.verb)),
-        Dispatch::Submit(_) | Dispatch::Model(_) => return None,
+        Dispatch::Submit(_) | Dispatch::Model(_) | Dispatch::Planned(..) => return None,
         Dispatch::Direct(d) if value.is_none() && !arm && submit_into.is_none() && refreshed.is_none()
             && run.search_origin.get().is_none() && run.search_page.get().is_none() && run.back.get().is_none() =>
                 (d.proposal(view)?,None),
@@ -3064,7 +3241,7 @@ async fn confirm_and_act(
     {
         return None;
     }
-    let (action_id, autopilot) = confirm_action(run, gen, ask, None, submit_into.is_some()).await?;
+    let (action_id, autopilot) = confirm_action(run, gen, ask, None, submit_into.is_some(), must_ask).await?;
     let (rev, session, panel) = {
         let mut core = run.core.lock().unwrap();
         if core.planning_generation != gen {
@@ -3072,7 +3249,8 @@ async fn confirm_and_act(
         }
         // A timeout or takeover after dispatch must not make a single edit
         // replayable via Continue, even if we never get its receipt.
-        if verb.is_none() || core.goal.as_ref().is_some_and(|goal| goal.field.is_some() || goal.cursor_only() || goal.selection_only()) {
+        // A planned task keeps its own record of what was sent (`Plan`), so it stays continuable.
+        if verb.is_none() || !planned && core.goal.as_ref().is_some_and(|goal| goal.field.is_some() || goal.cursor_only() || goal.selection_only()) {
             core.goal = None;
         }
         core.acting = true;
@@ -3226,7 +3404,7 @@ async fn confirm_and_act(
         }
         let video_submit = run.search_page.get().filter(|p| p.video.is_some()).map(|p| p.submit_view);
         let required = refreshed.as_ref().map_or(1,|proof| proof.remaining(video_submit));
-        if !core.room_for_effects(autopilot,required) {
+        if !core.room_for_effects(caps.autopilot,required) {
             core.acting = false;
             drop(run.rpc.fence_start(false, gen, rev, None));
             drop(core);
@@ -3257,6 +3435,10 @@ async fn confirm_and_act(
                 core.acting = false;
             }
             match reason {
+                // A repaint never ends a planned task: nothing went, so it looks again.
+                NotQueued::FrameChanged if planned => return Some(Receipt {
+                    action_id, view, status: ReceiptStatus::Stale, effects: 0, detail: "frame_changed".into(), next_view: None,
+                }),
                 NotQueued::FrameChanged => run.end(gen, "steer", "frame_changed_before_act", "The window changed before I could act, so I stopped"),
                 NotQueued::Unavailable => run.end(gen, "warn", "act_not_queued", "I couldn't send the action to the helper"),
             };
@@ -3368,6 +3550,26 @@ fn handoff_goal(tail: &str, bundle: Option<&str>, domain: Option<&str>) -> Optio
 }
 
 pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) {
+    {
+        // Words said while a planned task is unfinished belong to it; the exact parser never reads them.
+        let mut core = core.lock().unwrap();
+        if core.plan.unfinished() {
+            core.fold_sent();
+            if question::halts(text) {
+                core.plan = Plan::default();
+                core.goal = None;
+            } else {
+                core.plan.follow_up(text);
+                core.goal = Some(core.plan.goal());
+            }
+            core.submit = Submit::None;
+            core.pending_step = false;
+            core.navigation = None;
+            core.launch = None;
+            core.intent_revision += 1;
+            return (core.planning_generation, watch::channel(false).0);
+        }
+    }
     // An unsupported condition must not first launch an app or change pages.
     let conditional = super::session::FieldState::requested(text)
         || super::session::WebSource::requested(text)
@@ -3404,6 +3606,7 @@ pub(super) fn new_goal(core: &Shared, text: &str) -> (u64, watch::Sender<bool>) 
     });
     let mut core = core.lock().unwrap();
     core.goal = goal;
+    core.plan = Plan::new(text, core.acts_sent());
     core.submit = Submit::None;
     core.steps_done = 0;
     core.step_tried = false;

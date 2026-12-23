@@ -673,7 +673,8 @@ struct AgentPickerControllerTests {
         }
     }
 
-    @Test func fullAccessAgentSkipsConsentSheetAndEntersReadyWithEmptyShelf() async throws {
+    @Test(arguments: [true, false])
+    func fullAccessOnlySkipsConsentOutsideLive(_ live: Bool) async throws {
         let (defaults, suite) = isolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -699,12 +700,14 @@ struct AgentPickerControllerTests {
         )
         let settings = RuntimeSession.DriverSettings(
             profiles: [.init(id: "profile-full", name: "GPT-4o", level: "supervised")],
-            capabilities: .init(decide: true, supervised: true, voiceLocal: false, voiceCloud: false),
+            capabilities: .init(decide: true, supervised: true, voiceLocal: false, voiceCloud: live),
             agents: [fullAgent],
             qualifyTargets: []
         )
         ui.readDriverSettings = { settings }
-        ui.onNeedsConsent = { Issue.record("explicitly selected full-access agent must skip native consent sheet") }
+        var prompts = 0
+        ui.onNeedsConsent = { prompts += 1 }
+        if live { ui.chooseVoice(.live) }
 
         ui.loadProfiles()
         try await waitUntil { ui.agents.count == 1 }
@@ -716,8 +719,19 @@ struct AgentPickerControllerTests {
         try await waitUntil { daemon.server.hasPendingInput() }
         #expect(try daemon.request()["op"] as? String == "reserve")
         try daemon.answer("reserved")
+        if live {
+            try await waitUntil { prompts == 1 }
+            #expect(ui.model.phase == .consent)
+            #expect(!daemon.server.hasPendingInput())
+            #expect(ui.consentText().contains("Gemini Live"))
+            ui.chooseVoice(.off)
+            #expect(ui.liveMedia)
+            ui.stop()
+            return
+        }
 
         try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(prompts == 0)
         let consentRequest = try daemon.request()
         #expect(consentRequest["op"] as? String == "consent")
         #expect(consentRequest["seq"] as? Int == 1)

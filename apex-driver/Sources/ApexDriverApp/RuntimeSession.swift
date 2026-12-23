@@ -31,6 +31,8 @@ final class RuntimeSession: @unchecked Sendable {
         case goal(String, source: GoalSource, utterance: UInt64?, epoch: UInt64?)
         case onset(epoch: UInt64, utterance: UInt64)
         case continueDriving
+        /// The person opened the text field over a held task: it must not go on by itself while they write.
+        case typing
         case dial(ref: String, view: UInt64, op: DialOp, value: Double?)
         case islandRects([[Int]], panelID: String? = nil)
         /// Ask the host for an ephemeral cloud-voice credential (C3 `voice_token`).
@@ -110,6 +112,7 @@ final class RuntimeSession: @unchecked Sendable {
     /// Events we could not decode or did not know. Counted, never fatal.
     let ignoredEvents = EventTally()
     private var seq: UInt64 = 0
+    private var tokenReply: Reply?
     private var lastReply: Reply?
     private var session: String?
     private var state: State?
@@ -169,6 +172,7 @@ final class RuntimeSession: @unchecked Sendable {
     deinit { stop() }
 
     func stop() { finish(lost: false) }
+    func interruptionTimedOut() { finish(lost: true) }
 
     private func finish(lost: Bool) {
         let first = gate.withLock {
@@ -219,6 +223,7 @@ final class RuntimeSession: @unchecked Sendable {
                 queue.async {
                     do {
                         try self.process(command, textFence: textFence)
+                        if case .voiceToken = command { self.tokenReply = self.lastReply }
                         // Inspect the matching reply here, before another command can replace it.
                         if case .dial = command, self.lastReply?.refused != nil {
                             continuation.resume(throwing: DialRefused())
@@ -338,6 +343,7 @@ final class RuntimeSession: @unchecked Sendable {
             op = "onset"; expected = .paused
             extra = { $0.epoch = epoch; $0.utterance = utterance }
         case (.ready, .continueDriving): op = "continue"; expected = .ready
+        case (.ready, .typing): op = "typing"; expected = .ready
         case (.ready, .dial(let ref, let view, let dialOp, let value)):
             guard ref.wholeMatch(of: /e[1-9][0-9]{0,3}/) != nil, view >= 1,
                   (dialOp == .set) == (value != nil), value?.isFinite ?? true else { throw Failure.invalidInput }
@@ -360,7 +366,7 @@ final class RuntimeSession: @unchecked Sendable {
             }
             op = "island_rects"; expected = state ?? .ended
             extra = { $0.rects = rects; $0.panel_id = id }
-        case (.paused, .goal), (.paused, .dial):
+        case (.paused, .goal), (.paused, .dial), (.paused, .typing):
             // The host would end the session for these. Refused before sending, the session stays.
             throw Failure.invalidInput
         default: throw Failure.cancelled
@@ -433,7 +439,7 @@ final class RuntimeSession: @unchecked Sendable {
     /// C3 `voice_token`: the host mints it only while `voice_cloud` is on. A refusal throws `.unavailable`.
     func voiceToken(_ provider: CloudProvider) async throws -> VoiceToken {
         try await perform(.voiceToken(provider))
-        let reply = queue.sync { lastReply }
+        let reply = queue.sync { defer { tokenReply = nil }; return tokenReply }
         guard let reply, reply.refused == nil, let token = reply.token, !token.isEmpty, token.utf8.count <= 4096,
               let expires = reply.expires_at, let model = reply.model, !model.isEmpty, model.utf8.count <= 128
         else { throw Failure.unavailable }

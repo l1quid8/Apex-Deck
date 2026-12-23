@@ -428,7 +428,12 @@ struct IslandControllerTests {
         let ui = IslandController(connections: .init(service: { daemon.client }, activate: {
             Issue.record("unexpected launch")
         }, helper: { helper.client }), defaults: defaults)
-        ui.readSettings = { ([], settings) }
+        ui.readSettings = {
+            if defaults.string(forKey: "driverVoice") == "live" {
+                return ([.init(id: "live-test", name: "Planner", level: "supervised")], settings)
+            }
+            return ([], settings)
+        }
         var prompts = 0
         ui.onNeedsConsent = { prompts += 1 }
         ui.reveal()
@@ -1064,6 +1069,35 @@ struct IslandControllerTests {
         try await waitUntil { ui.muted }
     }
 
+    @Test(arguments: ["blocked", "takeover", "mute", "pause"])
+    func liveInterruptUsesTheIndependentStopChannel(_ reason: String) async throws {
+        let engine = MuteEngine(), defaults = voiceDefaults("live")
+        defaults.set("live-test", forKey: "driverProfile")
+        let caps = RuntimeSession.Capabilities(decide: true, supervised: true, voiceLocal: false, voiceCloud: true)
+        let (ui, daemon, helper) = try await reserve(defaults: defaults, settings: caps)
+        ui.voiceEngine = engine
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["voice"] as? String == "live")
+        try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        #expect(engine.started == [.live])
+        switch reason {
+        case "blocked":
+            ui.updateIslandRects([[10,0,416,28]])
+            try await waitUntil { daemon.server.hasPendingInput() }
+            #expect(try daemon.request()["op"] as? String == "island_rects")
+            engine.output?(.sendOnset(epoch: 0, utterance: 1))
+        case "takeover": ui.handle(.takeover(.keyboard))
+        case "mute": ui.toggleMute()
+        default: ui.togglePause()
+        }
+        try await waitUntil { helper.server.hasPendingInput() }
+        #expect(try helper.request()["method"] as? String == "driver/stop")
+        try await waitUntil { !ui.isLive }
+        #expect(!ui.voice.running)
+    }
+
     /// Speech onset while paused is accepted by the host; it must not end the session.
     @Test func speechOnsetWhilePausedKeepsTheSession() async throws {
         let engine = MuteEngine()
@@ -1084,6 +1118,24 @@ struct IslandControllerTests {
         try daemon.answer("paused")
         try await Task.sleep(for: .milliseconds(50))
         #expect(ui.isLive && ui.paused)
+    }
+
+    /// A held task can go on by itself once the Mac is quiet, but never under a correction being written.
+    @Test func openingTheTextFieldOverAHeldTaskTellsTheHost() async throws {
+        let (ui, daemon, _) = try await reserve(defaults: voiceDefaults("off"))
+        ui.consentGiven()
+        try await waitUntil { daemon.server.hasPendingInput() }
+        _ = try daemon.request(); try daemon.answer("ready")
+        try await waitUntil { ui.isLive && !ui.busy }
+        ui.handle(.takeover(.keyboard))
+        #expect(ui.model.phase == .held)
+        ui.openText()
+        #expect(ui.canBecomeKey)
+        try await waitUntil { daemon.server.hasPendingInput() }
+        #expect(try daemon.request()["op"] as? String == "typing")
+        try daemon.answer("ready")
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(ui.isLive && ui.canBecomeKey)
     }
 
     /// Review finding (Negron #3): a sentence finished while paused must not reach the host (which ends
@@ -1114,7 +1166,7 @@ struct IslandControllerTests {
         let on = RuntimeSession.Capabilities(decide: true, supervised: true, voiceLocal: false, voiceCloud: false)
         let (ui, _, _) = try await reserve(defaults: voiceDefaults("local"), settings: on)
         let text = ui.consentText()
-        #expect(text.contains("only after you press ⌘↵"))
+        #expect(text.contains("You press ⌘↵ before each action"))
         // Local voice chosen in the menu, but its switch is off: the sheet must say the mic stays off.
         #expect(text.contains("The microphone stays off."))
         ui.changeSetting(.disable)

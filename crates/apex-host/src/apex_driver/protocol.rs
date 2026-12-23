@@ -183,7 +183,7 @@ impl Command {
             "dial" => &[6, 7, 8, 9],
             "island_rects" => &[10, 15],
             "voice_token" => &[11],
-            "pause" | "resume" | "mute" | "unmute" | "stop" | "continue" => &[],
+            "pause" | "resume" | "mute" | "unmute" | "stop" | "continue" | "typing" => &[],
             _ => return false,
         };
         if has.iter().enumerate().any(|(i, set)| *set && !allowed.contains(&i)) {
@@ -223,7 +223,7 @@ impl Command {
                     && self
                         .voice
                         .as_deref()
-                        .is_none_or(|v| matches!(v, "off" | "local" | "cloud"))
+                        .is_none_or(|v| matches!(v, "off" | "local" | "cloud" | "live"))
             }
             "onset" => self.utterance.is_some() && self.epoch.is_some(),
             "dial" => {
@@ -243,7 +243,7 @@ impl Command {
                             && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                     })
             }),
-            "voice_token" => matches!(self.route.as_deref(), Some("openai" | "gemini")),
+            "voice_token" => matches!(self.route.as_deref(), Some("openai" | "gemini" | "gemini_live")),
             _ => true,
         }
     }

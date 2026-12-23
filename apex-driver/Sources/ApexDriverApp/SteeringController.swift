@@ -66,6 +66,8 @@ final class SteeringController {
 
     func handle(_ event: VoiceEvent) -> [SteeringOutput] {
         switch event {
+        case .liveReady:
+            return [.shelf(ShelfMessage(.status, "Screen and mic live · Say what to do"))]
         case .routeLost:
             guard !isStopped else { return [] }
             return [.shelf(ShelfMessage(.warn, "Voice stopped working · You can still type"))]
@@ -75,6 +77,8 @@ final class SteeringController {
             return stop()
         case .onset(let eventEpoch, let utterance):
             guard acceptable(eventEpoch, utterance), !isMuted, !isStopped else { return [] }
+            if let active = activeUtterance, utterance <= active { return [] }
+            closedThrough = max(closedThrough, utterance - 1)
             activeUtterance = utterance
             return [.sendOnset(epoch: eventEpoch, utterance: utterance),
                     .shelf(ShelfMessage(.status, "Listening · Actions paused"))]

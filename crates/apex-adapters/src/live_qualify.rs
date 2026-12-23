@@ -373,6 +373,9 @@ pub async fn qualify(
                 last_receipt: None,
                 observation: case.observation,
                 allow_image: false,
+                planned: None,
+                desktop: None,
+                desktop_image: None,
             };
             let mut proposal: Option<Value> = None;
             let outcome = match fetch(codec, transport, config, &request, cancel.clone(), key.clone()).await {
@@ -522,6 +525,9 @@ mod tests {
                     last_receipt: None,
                     observation: case.observation,
                     allow_image: false,
+                    planned: None,
+                    desktop: None,
+                    desktop_image: None,
                 }).unwrap();
                 let chat = ChatCompletionsCodec.build("m", &prompt);
                 let responses = ResponsesCodec.build("m", &prompt);

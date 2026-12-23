@@ -284,10 +284,10 @@ final class Input {
 
   /// Querying the HID and session state may take time. Check the live fence
   /// again *after* those reads, then mark only the event about to go out.
-  static func commitPointer(idle: () -> Bool, finalCheck: () throws -> Void, willSend: () -> Void) throws {
+  static func commitPointer(idle: () -> Bool, finalCheck: () throws -> Void, willSend: () throws -> Void) throws {
     guard idle() else { throw Refusal("target_changed") }
     try finalCheck()
-    willSend()
+    try willSend()
   }
 
   #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
@@ -339,7 +339,7 @@ final class Input {
   /// `willPress` records the actual down event after the move and all checks, excluding any primer.
   func click(at point: CGPoint, button: String, count: Int, target: WindowTarget, id: String, mode: DeliveryMode,
     keepPointer: Bool = false, keepFocus: Bool = false, finalCheck: () throws -> Void = { throw Refusal("target_changed") },
-    willPress: () -> Void = {}, beforePost: () throws -> Void = {}) throws {
+    willPress: () throws -> Void = {}, beforePost: () throws -> Void = {}) throws {
     guard let (down, up, mouse, buttonNumber): (CGEventType, CGEventType, CGMouseButton, Int64) = [
       "left": (.leftMouseDown, .leftMouseUp, .left, 0),
       "right": (.rightMouseDown, .rightMouseUp, .right, 1),
@@ -378,7 +378,7 @@ final class Input {
         SkyLight.stampMouseEvent(ev, pid: pid, windowID: target.windowID, windowLocation: step.windowLocation,
           gestureID: gestureID, phase: step.phase, clickState: step.clickState,
           buttonNumber: step.buttonNumber, subtype: step.subtype)
-        if case .down = step.kind { willPress() }
+        if case .down = step.kind { try willPress() }
         try postBackground(ev, pid: pid, attachAuth: false)
         if let trace {
           // Primer marks stay separate so the real button down isn't read ~116 ms early.
@@ -412,7 +412,7 @@ final class Input {
         d.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         if keepPointer || keepFocus {
           try Self.commitPointer(idle:{ Self.idlePointer(point) },finalCheck:finalCheck,willSend:willPress)
-        } else { willPress() }
+        } else { try willPress() }
         try postGlobal(d)
         trace?.mark(.pointerDown, n: i)
       },
