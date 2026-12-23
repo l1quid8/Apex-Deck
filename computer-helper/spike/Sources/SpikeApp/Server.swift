@@ -185,8 +185,23 @@ final class Server {
       #if APEXDRIVER_PREVIEW && !APEX_DEV_HMR && !APEX_NIGHTLY
       if stopOnly || method.hasPrefix("driver/") {
         guard !protocolStarted, controlToken == nil, state.token == nil,
-          object["jsonrpc"] as? String == "2.0", object["id"] as? Int == 1,
-          let session = DriverRegistry.session(params) else { shutdown(client, SHUT_RDWR); return }
+          object["jsonrpc"] as? String == "2.0", object["id"] as? Int == 1 else {
+          shutdown(client, SHUT_RDWR); return
+        }
+        #if APEX_DRIVER_FULL_DEV
+        if stopOnly, method == "driver/ping" {
+          guard params.count == 1,
+            let version = params["version"] as? NSNumber,
+            CFGetTypeID(version) != CFBooleanGetTypeID(), version == 1 else {
+            shutdown(client, SHUT_RDWR); return
+          }
+          protocolStarted = true
+          Wire.send(["jsonrpc": "2.0", "id": 1, "result": ["version": 1, "pong": true, "role": "helper"] as [String: Any]], fd: client)
+          shutdown(client, SHUT_RDWR)
+          return
+        }
+        #endif
+        guard let session = DriverRegistry.session(params) else { shutdown(client, SHUT_RDWR); return }
         protocolStarted = true
         if stopOnly, method == "driver/stop" {
           self.driver.stop(session, reason: .appStop)

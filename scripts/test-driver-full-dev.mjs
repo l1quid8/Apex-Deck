@@ -266,19 +266,23 @@ test('waitForAuthHandshake requires explicit authenticated handshake marker', as
   )
 })
 
-test('acquireLauncherLock rejects a live second launcher and replaces stale lock', () => {
+test('acquireLauncherLock enforces race-free mutual exclusion with lockf', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'full-dev-lock-'))
   try {
     const lockPath = join(dir, 'launcher.lock')
-    const release = acquireLauncherLock(lockPath, 1001, pid => pid === 1001)
-    assert.throws(
-      () => acquireLauncherLock(lockPath, 1002, pid => pid === 1001),
-      /already running \(pid=1001\)/,
+    const results = await Promise.allSettled(
+      Array.from({ length: 8 }, () => acquireLauncherLock(lockPath)),
     )
-    release()
-    writeFileSync(lockPath, JSON.stringify({ pid: 999999 }) + '\n')
-    const releaseAfterStale = acquireLauncherLock(lockPath, 1002, () => false)
-    releaseAfterStale()
+    const winners = results.filter(r => r.status === 'fulfilled')
+    const losers = results.filter(r => r.status === 'rejected')
+    assert.equal(winners.length, 1, 'exactly one concurrent launcher must acquire the lock')
+    assert.equal(losers.length, 7)
+    for (const loser of losers) {
+      assert.match(loser.reason.message, /already running/)
+    }
+    await winners[0].value()
+    const next = await acquireLauncherLock(lockPath)
+    await next()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

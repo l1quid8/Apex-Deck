@@ -85,13 +85,39 @@ enum FullDevRuntime {
         return IslandController(connections: connections, defaults: defaults)
     }
 
-    /// Performs authenticated Developer ID peer handshakes against both the
-    /// Full Dev Host and Full Dev Helper before the launcher reports ready.
-    static func verifyPeerHandshakes() throws {
+    /// Performs authenticated Developer ID peer handshakes and validates
+    /// protocol replies from both the Full Dev Host and Full Dev Helper
+    /// before the launcher reports ready.
+    static func verifyPeerHandshakes(timeout: Duration = .seconds(3)) throws {
         let host = try connections.service()
-        host.close()
+        defer { host.interrupt() }
+        let hostRequest = try JSONSerialization.data(withJSONObject: ["version": 1, "op": "profiles"]) + [10]
+        try host.sendLine(hostRequest)
+        let hostData = try host.reply(timeout: timeout)
+        guard let hostObj = (try? JSONSerialization.jsonObject(with: hostData)) as? [String: Any],
+              hostObj["version"] as? Int == 1,
+              hostObj["state"] as? String == "profiles",
+              hostObj["profiles"] is [[String: Any]]
+        else { throw InstalledRuntime.Failure.invalidReply }
+
         let helper = try connections.helper()
-        helper.close()
+        defer { helper.interrupt() }
+        let helperRequest = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "driver/ping",
+            "params": ["version": 1],
+        ] as [String: Any]) + [10]
+        try helper.sendLine(helperRequest)
+        let helperData = try helper.reply(timeout: timeout)
+        guard let helperObj = (try? JSONSerialization.jsonObject(with: helperData)) as? [String: Any],
+              helperObj["jsonrpc"] as? String == "2.0",
+              helperObj["id"] as? Int == 1,
+              let result = helperObj["result"] as? [String: Any],
+              result["version"] as? Int == 1,
+              result["pong"] as? Bool == true,
+              result["role"] as? String == "helper"
+        else { throw InstalledRuntime.Failure.invalidReply }
     }
 }
 #endif

@@ -391,38 +391,45 @@ function isSocketFile(path) {
   }
 }
 
-export function acquireLauncherLock(lockPath, pid = process.pid, alive = isPidAlive) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = openSync(lockPath, 'wx', 0o600)
-      try {
-        writeFileSync(fd, JSON.stringify({ pid }) + '\n')
-      } finally {
-        closeSync(fd)
-      }
-      return () => {
-        try {
-          const data = JSON.parse(readFileSync(lockPath, 'utf8'))
-          if (data?.pid === pid) rmSync(lockPath, { force: true })
-        } catch {}
-      }
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err
-      let existingPid = null
-      try {
-        existingPid = JSON.parse(readFileSync(lockPath, 'utf8'))?.pid
-      } catch {}
-      if (Number.isInteger(existingPid) && existingPid > 0 && alive(existingPid)) {
-        throw new Error(`Another ApexDriver Full Dev launcher is already running (pid=${existingPid}).`)
-      }
-      if (attempt === 0) {
-        rmSync(lockPath, { force: true })
-        continue
-      }
-      throw new Error(`Unable to acquire Full Dev launcher lock at ${lockPath}.`)
+export function acquireLauncherLock(lockPath) {
+  return new Promise((resolve, reject) => {
+    const holder = spawn(
+      '/usr/bin/lockf',
+      ['-k', '-s', '-t', '0', lockPath, '/bin/sh', '-c', 'echo LOCKED; cat >/dev/null'],
+      { stdio: ['pipe', 'pipe', 'ignore'] },
+    )
+    let settled = false
+    let buf = ''
+    const finish = (err, release) => {
+      if (settled) return
+      settled = true
+      if (err) reject(err)
+      else resolve(release)
     }
-  }
-  throw new Error(`Unable to acquire Full Dev launcher lock at ${lockPath}.`)
+    const release = () => {
+      if (holder.exitCode !== null || holder.signalCode) return Promise.resolve()
+      return new Promise(done => {
+        holder.once('exit', () => done())
+        try { holder.stdin.end() } catch {}
+        setTimeout(() => {
+          try { holder.kill('SIGKILL') } catch {}
+          done()
+        }, 1000).unref()
+      })
+    }
+    holder.stdout.on('data', chunk => {
+      buf += String(chunk)
+      if (buf.includes('LOCKED')) finish(null, release)
+    })
+    holder.once('error', err => finish(err))
+    holder.once('exit', (code, signal) => {
+      if (code === 75) {
+        finish(new Error('Another ApexDriver Full Dev launcher is already running.'))
+      } else {
+        finish(new Error(`Unable to acquire Full Dev launcher lock at ${lockPath} (code=${code}, signal=${signal}).`))
+      }
+    })
+  })
 }
 
 export function waitForAuthHandshake(label, child, marker, isCurrent, timeoutMs = 10000) {
@@ -603,13 +610,13 @@ export function createTrioSupervisor({
   }
 }
 
-export function startFullDev() {
+export async function startFullDev() {
   if (process.platform !== 'darwin') throw new Error('ApexDriver Full Dev requires macOS.')
   const identity = resolveSigningIdentity()
   mkdirSync(scratch, { recursive: true })
   mkdirSync(FULL_DEV_DATA_DIR, { recursive: true, mode: 0o700 })
   chmodSync(FULL_DEV_DATA_DIR, 0o700)
-  const releaseLock = acquireLauncherLock(join(FULL_DEV_DATA_DIR, 'launcher.lock'))
+  const releaseLock = await acquireLauncherLock(join(FULL_DEV_DATA_DIR, 'launcher.lock'))
 
   let lastRevision = revisionLabel()
   const helperSocket = join(HELPER_INSTALL_DIR, 'control.sock')
@@ -679,7 +686,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (!existsSync(HOST_BIN_PATH)) throw new Error('Run --build-only first.')
     await run(HOST_BIN_PATH, ['--check-isolation'])
   } else if (args.length === 0) {
-    const stop = startFullDev()
+    const stop = await startFullDev()
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => void stop())
   } else {
     throw new Error('Usage: node scripts/driver-full-dev.mjs [--build-only | --check-isolation]')
