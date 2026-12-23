@@ -275,7 +275,9 @@ pub(crate) fn repository_folder(data: &Path, main: &Path, home: Option<&Path>) -
 
 fn expand_home(home: Option<&Path>, path: &Path) -> Result<PathBuf, String> {
     if let Ok(relative) = path.strip_prefix("~") {
-        return Ok(home.ok_or("Cannot locate the project host's home folder.")?.join(relative));
+        let mut base = home.ok_or("Cannot locate the project host's home folder.")?.to_path_buf();
+        base.extend(relative.components());
+        return Ok(base);
     }
     Ok(path.to_owned())
 }

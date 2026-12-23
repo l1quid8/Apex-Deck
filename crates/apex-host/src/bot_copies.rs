@@ -411,11 +411,11 @@ pub(crate) fn worktrees_dir(data: &Path, root: &Path) -> Result<PathBuf, String>
         .and_then(|common| common.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| root.to_path_buf());
     #[cfg(test)]
-    let home = {
-        // A fresh test profile may not have saved its first copy yet.
-        std::fs::create_dir_all(data).map_err(|e| e.to_string())?;
-        Some(data.canonicalize().map_err(|e| e.to_string())?)
-    };
+    let home = main
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| main.parent().map(Path::to_path_buf));
     #[cfg(not(test))]
     let home = std::env::home_dir();
     crate::worktrees::repository_folder(data, &main, home.as_deref())
@@ -2765,7 +2765,7 @@ mod tests {
         assert_eq!(dir, copy.work.join("crates").join("app"), "the agent starts in the thread's folder");
         assert_eq!(
             fs::canonicalize(&copy.work).unwrap(),
-            fs::canonicalize(&data).unwrap().join(".deck/worktrees/repo/agent-worktrees/agent-bot1-thread-sub"),
+            fs::canonicalize(&root).unwrap().parent().unwrap().join(".deck").join("worktrees").join("repo").join("agent-worktrees").join("agent-bot1-thread-sub"),
             "the copy sits beside the user's worktrees"
         );
         assert!(!data.join("bot-copies/thread-sub/bot1/work").exists());

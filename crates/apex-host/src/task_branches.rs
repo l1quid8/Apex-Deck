@@ -628,7 +628,7 @@ pub(crate) mod fixture {
         pub(crate) fn root(&self, name: &str) -> PathBuf { std::fs::canonicalize(self.parent.path().join(name)).unwrap() }
         /// Where Deck puts this checkout's task folders.
         pub(crate) fn worktrees(&self, name: &str) -> PathBuf {
-            self.data.path().canonicalize().unwrap().join(".deck/worktrees").join(name)
+            self.parent.path().canonicalize().unwrap().join(".deck").join("worktrees").join(name)
         }
         pub(crate) fn start(&self, name: Option<&str>, agent: &str, branch: &str) -> Result<Started, String> {
             self.store.start(self.data.path(), self.parent(), None, "t", agent, branch, name)
@@ -669,7 +669,7 @@ pub(crate) mod fixture {
         /// Where Deck puts this checkout's copies and task folders.
         pub(crate) fn parent(&self) -> PathBuf {
             let root = std::fs::canonicalize(self.root()).unwrap();
-            self.data.path().canonicalize().unwrap().join(".deck/worktrees").join(root.file_name().unwrap())
+            root.parent().unwrap().join(".deck").join("worktrees").join(root.file_name().unwrap())
         }
         pub(crate) fn copy(&self, agent: &str) -> BotCopy {
             crate::bot_copies::create_copy(self.root(), self.data.path(), "t", agent).unwrap()
@@ -718,7 +718,8 @@ mod tests {
         let repo = Repo::new();
         let data = repo.data.path();
         let store = crate::storage::Store::new(data.join("saved-chats-v1"));
-        let custom = data.canonicalize().unwrap().join("custom");
+        let custom_dir = crate::project_process::TestDataDir::new();
+        let custom = custom_dir.path().canonicalize().unwrap();
         let prefs = serde_json::json!({"worktrees":{
             "root":"~/global",
             "environments":[{"project":repo.root(),"root":custom}]
@@ -734,7 +735,8 @@ mod tests {
         assert_eq!(repo.store.get("t", "b").unwrap(), Some(started.folder));
         assert!(crate::bot_copies::is_copy_work(data, &copy));
         let next = crate::bot_copies::worktrees_dir(data, repo.root()).unwrap();
-        assert_eq!(next, data.canonicalize().unwrap().join("next").join(repo.root().file_name().unwrap()));
+        let root = std::fs::canonicalize(repo.root()).unwrap();
+        assert_eq!(next, root.parent().unwrap().join("next").join(root.file_name().unwrap()));
     }
 
     #[test]
