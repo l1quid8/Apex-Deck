@@ -484,22 +484,32 @@ export function launchHelperViaOpen(appPath, socketPath, {
 
   const startup = (async () => {
     const preExisting = listPids(expectedExecutable)
-    const preExistingPids = Array.isArray(preExisting) ? new Set(preExisting) : null
-    const findNewLaunchedPids = () => {
-      if (!preExistingPids) return []
-      const current = listPids(expectedExecutable)
-      return Array.isArray(current) ? current.filter(pid => !preExistingPids.has(pid)) : []
+    if (!Array.isArray(preExisting)) {
+      throw new Error(
+        `Unable to inspect running Helper processes before launching ${appPath}; refusing LaunchServices launch.`,
+      )
     }
-    const signalUnboundPids = (pids, sig) => {
-      const failed = []
-      for (const pid of pids) {
-        try {
-          killPid(pid, sig)
-        } catch (err) {
-          if (err?.code !== 'ESRCH') failed.push(`${pid} (${err?.message ?? err})`)
-        }
+    const preExistingPids = new Set(preExisting)
+    const findNewLaunchedPids = () => {
+      const current = listPids(expectedExecutable)
+      return Array.isArray(current) ? current.filter(pid => !preExistingPids.has(pid)) : null
+    }
+    let discoveredPid = null
+    let ambiguousNewPids = false
+    const ambiguousPids = new Set()
+    const noteNewPids = newPids => {
+      if (Array.isArray(newPids) && newPids.length > 1) {
+        ambiguousNewPids = true
+        for (const pid of newPids) ambiguousPids.add(pid)
       }
-      return failed
+    }
+    const formatAmbiguousList = newPids => {
+      const ids = new Set(ambiguousPids)
+      if (Array.isArray(newPids)) {
+        for (const pid of newPids) ids.add(pid)
+      }
+      if (discoveredPid !== null) ids.add(discoveredPid)
+      return [...ids].sort((a, b) => a - b).join(' ')
     }
 
     const opener = openCmd()
@@ -519,7 +529,6 @@ export function launchHelperViaOpen(appPath, socketPath, {
       )
     }
 
-    let discoveredPid = null
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
       if (isSocket(socketPath)) {
@@ -536,6 +545,34 @@ export function launchHelperViaOpen(appPath, socketPath, {
           if (!check.ok) {
             throw new Error(
               `Refusing Helper socket owner ${pid}: ${check.reason}. Stop it first (kill ${pid}), then relaunch.`,
+            )
+          }
+          if (preExistingPids.has(pid)) {
+            throw new Error(
+              `Refusing pre-existing Helper socket owner ${pid} at ${socketPath}. Stop it first (kill ${pid}), then relaunch.`,
+            )
+          }
+          const newPids = findNewLaunchedPids()
+          noteNewPids(newPids)
+          if (newPids === null) {
+            throw new Error(
+              `Refusing Helper socket owner ${pid}: could not inspect running Helper processes to verify unique ownership. Stop it first (kill ${pid}), then relaunch.`,
+            )
+          }
+          if (ambiguousNewPids) {
+            const list = formatAmbiguousList(newPids)
+            throw new Error(
+              `Refusing Helper socket owner ${pid}: multiple new Helper PIDs (${list}) appeared, so launcher ownership is ambiguous. Stop any stray process first (kill ${list}), then relaunch.`,
+            )
+          }
+          if (newPids.length === 1 && newPids[0] !== pid) {
+            throw new Error(
+              `Refusing Helper socket owner ${pid}: expected newly launched Helper PID ${newPids[0]}. Stop them first (kill ${pid} ${newPids[0]}), then relaunch.`,
+            )
+          }
+          if (discoveredPid !== null && pid !== discoveredPid) {
+            throw new Error(
+              `Refusing Helper socket owner ${pid}: expected newly launched Helper PID ${discoveredPid}. Stop them first (kill ${pid} ${discoveredPid}), then relaunch.`,
             )
           }
           handle.pid = pid
@@ -558,21 +595,28 @@ export function launchHelperViaOpen(appPath, socketPath, {
 
       if (stopRequested) {
         const newPids = findNewLaunchedPids()
-        const targetPid = newPids.length === 1 ? newPids[0] : (newPids.length === 0 ? discoveredPid : null)
+        noteNewPids(newPids)
+        if (ambiguousNewPids) {
+          const list = formatAmbiguousList(newPids)
+          throw new Error(
+            `Shutdown requested before Helper socket at ${socketPath} bound; multiple new Helper PIDs (${list}) appeared, so refusing to terminate them automatically. Stop any stray process first (kill ${list}), then relaunch.`,
+          )
+        }
+        if (Array.isArray(newPids) && newPids.length === 1 && discoveredPid !== null && newPids[0] !== discoveredPid) {
+          const list = formatAmbiguousList(newPids)
+          throw new Error(
+            `Shutdown requested before Helper socket at ${socketPath} bound; Helper PID changed from ${discoveredPid} to ${newPids[0]}, so refusing to terminate it automatically. Stop any stray process first (kill ${list}), then relaunch.`,
+          )
+        }
+        const targetPid = Array.isArray(newPids) && newPids.length === 1
+          ? newPids[0]
+          : (Array.isArray(newPids) && newPids.length === 0 ? discoveredPid : null)
         if (targetPid !== null) {
           handle.pid = targetPid
           sendSignal(targetPid, pendingSignal || 'SIGTERM')
           startExitWatch(targetPid)
           emitSpawn()
           return
-        }
-        if (newPids.length > 1) {
-          const sig = pendingSignal || 'SIGTERM'
-          const failed = signalUnboundPids(newPids, sig)
-          const suffix = failed.length > 0 ? `; failed for ${failed.join(', ')}` : ''
-          throw new Error(
-            `Shutdown requested before Helper socket at ${socketPath} bound; sent ${sig} to Helper PIDs (${newPids.join(' ')})${suffix}.`,
-          )
         }
       } else if (discoveredPid !== null) {
         if (!alive(discoveredPid)) {
@@ -581,9 +625,29 @@ export function launchHelperViaOpen(appPath, socketPath, {
           emitError(new Error(`Helper (pid=${discoveredPid}) exited before binding ${socketPath}.`))
           return
         }
+        const newPids = findNewLaunchedPids()
+        noteNewPids(newPids)
+        if (Array.isArray(newPids) && newPids.length === 1 && newPids[0] !== discoveredPid) {
+          ambiguousNewPids = true
+          ambiguousPids.add(discoveredPid)
+          ambiguousPids.add(newPids[0])
+        }
+        if (ambiguousNewPids) {
+          const list = formatAmbiguousList(newPids)
+          throw new Error(
+            `Multiple new Helper PIDs (${list}) appeared before ${socketPath} bound; refusing to claim or terminate them automatically. Stop any stray process first (kill ${list}), then relaunch.`,
+          )
+        }
       } else {
         const newPids = findNewLaunchedPids()
-        if (newPids.length === 1) {
+        noteNewPids(newPids)
+        if (ambiguousNewPids) {
+          const list = formatAmbiguousList(newPids)
+          throw new Error(
+            `Multiple new Helper PIDs (${list}) appeared before ${socketPath} bound; refusing to claim or terminate them automatically. Stop any stray process first (kill ${list}), then relaunch.`,
+          )
+        }
+        if (Array.isArray(newPids) && newPids.length === 1) {
           discoveredPid = newPids[0]
           if (!alive(discoveredPid)) {
             handle.pid = discoveredPid
@@ -599,11 +663,22 @@ export function launchHelperViaOpen(appPath, socketPath, {
 
     const sig = pendingSignal || 'SIGTERM'
     const newPids = findNewLaunchedPids()
-    if (newPids.length > 1) {
-      const failed = signalUnboundPids(newPids, sig)
-      const suffix = failed.length > 0 ? `; failed for ${failed.join(', ')}` : ''
+    noteNewPids(newPids)
+    if (ambiguousNewPids) {
+      const list = formatAmbiguousList(newPids)
       throw new Error(
-        `Timed out waiting for LaunchServices Helper socket at ${socketPath}; sent ${sig} to Helper PIDs (${newPids.join(' ')})${suffix}.`,
+        `Timed out waiting for LaunchServices Helper socket at ${socketPath}; multiple new Helper PIDs (${list}) appeared, so refusing to terminate them automatically. Stop any stray process first (kill ${list}), then relaunch.`,
+      )
+    }
+    if (newPids === null) {
+      throw new Error(
+        `Timed out waiting for LaunchServices Helper socket at ${socketPath}; could not inspect running Helper processes to verify unique ownership.`,
+      )
+    }
+    if (newPids.length === 1 && discoveredPid !== null && newPids[0] !== discoveredPid) {
+      const list = formatAmbiguousList(newPids)
+      throw new Error(
+        `Timed out waiting for LaunchServices Helper socket at ${socketPath}; Helper PID changed from ${discoveredPid} to ${newPids[0]}, so refusing to terminate it automatically. Stop any stray process first (kill ${list}), then relaunch.`,
       )
     }
     const targetPid = newPids.length === 1 ? newPids[0] : discoveredPid

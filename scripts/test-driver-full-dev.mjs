@@ -830,3 +830,258 @@ test('launchHelperViaOpen rejects instead of hanging when shutdown SIGTERM throw
   )
   assert.equal(handle.pid, 71010)
 })
+
+test('launchHelperViaOpen refuses pre-existing socket owner without terminating it', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const expected = `${appPath}/Contents/MacOS/SpikeApp`
+  const sent = []
+
+  // Case 1: Pre-existing helper binds after open during normal startup.
+  const startupHandle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => true,
+    getOwners: () => [70010],
+    getInfo: () => ({ ppid: 1, comm: expected }),
+    listPids: () => [70010],
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      startupHandle.once('spawn', resolve)
+      startupHandle.once('error', reject)
+    }),
+    /Refusing pre-existing Helper socket owner 70010.*kill 70010/,
+  )
+  assert.equal(startupHandle.pid, undefined)
+  assert.deepEqual(sent, [])
+
+  // Case 2: Shutdown arrives before socket check completes; still must not kill pre-existing owner.
+  const stopHandle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => true,
+    getOwners: () => [70011],
+    getInfo: () => ({ ppid: 1, comm: expected }),
+    listPids: () => [70011],
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  stopHandle.kill('SIGTERM')
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      stopHandle.once('spawn', resolve)
+      stopHandle.once('error', reject)
+    }),
+    /Refusing pre-existing Helper socket owner 70011.*kill 70011/,
+  )
+  assert.equal(stopHandle.pid, undefined)
+  assert.deepEqual(sent, [])
+})
+
+test('launchHelperViaOpen fails closed when process snapshot fails before launch', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  let opened = false
+  const sent = []
+
+  const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened = true
+      return mockOpener()
+    },
+    listPids: () => null,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      handle.once('spawn', resolve)
+      handle.once('error', reject)
+    }),
+    /Unable to inspect running Helper processes before launching/,
+  )
+  assert.equal(opened, false)
+  assert.equal(handle.pid, undefined)
+  assert.deepEqual(sent, [])
+})
+
+test('launchHelperViaOpen never terminates multiple newly discovered helpers on shutdown or timeout', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const expected = `${appPath}/Contents/MacOS/SpikeApp`
+  const sent = []
+
+  // Case 1: Early shutdown while two new unbound helpers exist.
+  let opened1 = false
+  const stopMulti = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened1 = true
+      return mockOpener()
+    },
+    isSocket: () => false,
+    listPids: () => (opened1 ? [71020, 71021] : []),
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 500,
+  })
+  stopMulti.kill('SIGTERM')
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      stopMulti.once('spawn', resolve)
+      stopMulti.once('error', reject)
+    }),
+    /Shutdown requested.*multiple new Helper PIDs \(71020 71021\).*refusing to terminate them automatically.*kill 71020 71021/,
+  )
+  assert.equal(stopMulti.pid, undefined)
+  assert.deepEqual(sent, [])
+
+  // Case 2: Timeout with two new unbound helpers (even without stopRequested).
+  let opened2 = false
+  const timeoutMulti = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened2 = true
+      return mockOpener()
+    },
+    isSocket: () => false,
+    listPids: () => (opened2 ? [71022, 71023] : []),
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 40,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      timeoutMulti.once('spawn', resolve)
+      timeoutMulti.once('error', reject)
+    }),
+    /Multiple new Helper PIDs \(71022 71023\).*refusing to claim or terminate them automatically.*kill 71022 71023/,
+  )
+  assert.equal(timeoutMulti.pid, undefined)
+  assert.deepEqual(sent, [])
+
+  // Case 3: Timeout reached directly while two new helpers first appear on the final check.
+  let opened3 = false
+  let listCalls = 0
+  const finalMulti = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened3 = true
+      return mockOpener()
+    },
+    isSocket: () => false,
+    listPids: () => {
+      listCalls++
+      if (!opened3) return []
+      return listCalls >= 3 ? [71024, 71025] : []
+    },
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 2,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      finalMulti.once('spawn', resolve)
+      finalMulti.once('error', reject)
+    }),
+    /Timed out.*multiple new Helper PIDs \(71024 71025\).*refusing to terminate them automatically.*kill 71024 71025/,
+  )
+  assert.equal(finalMulti.pid, undefined)
+  assert.deepEqual(sent, [])
+
+  // Case 4: Socket bound by one helper while two new helpers exist.
+  let opened4 = false
+  const socketMulti = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened4 = true
+      return mockOpener()
+    },
+    isSocket: () => true,
+    getOwners: () => [71026],
+    getInfo: () => ({ ppid: 1, comm: expected }),
+    listPids: () => (opened4 ? [71026, 71027] : []),
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      socketMulti.once('spawn', resolve)
+      socketMulti.once('error', reject)
+    }),
+    /Refusing Helper socket owner 71026: multiple new Helper PIDs \(71026 71027\).*kill 71026 71027/,
+  )
+  assert.equal(socketMulti.pid, undefined)
+  assert.deepEqual(sent, [])
+})
+
+test('launchHelperViaOpen refuses when tracked helper PID changes before binding or owning socket', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const expected = `${appPath}/Contents/MacOS/SpikeApp`
+  const sent = []
+  let opened = false
+  let polls = 0
+
+  // Case 1: Tracked PID 71030 disappears and PID 71031 owns the socket.
+  const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened = true
+      return mockOpener()
+    },
+    isSocket: () => ++polls >= 2,
+    getOwners: () => [71031],
+    getInfo: () => ({ ppid: 1, comm: expected }),
+    listPids: () => {
+      if (!opened) return []
+      return polls === 1 ? [71030] : [71031]
+    },
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      handle.once('spawn', resolve)
+      handle.once('error', reject)
+    }),
+    /Refusing Helper socket owner 71031: expected newly launched Helper PID 71030.*kill 71031 71030/,
+  )
+  assert.equal(handle.pid, undefined)
+  assert.deepEqual(sent, [])
+
+  // Case 2: Tracked PID 71032 is replaced by 71033 before binding on early shutdown.
+  let opened2 = false
+  let listCalls = 0
+  const changedOnStop = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened2 = true
+      return mockOpener()
+    },
+    isSocket: () => false,
+    listPids: () => {
+      if (!opened2) return []
+      listCalls++
+      if (listCalls === 1) return [71032]
+      return [71033]
+    },
+    alive: () => true,
+    killPid: (pid, sig) => sent.push([pid, sig]),
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  setTimeout(() => changedOnStop.kill('SIGTERM'), 1)
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      changedOnStop.once('spawn', resolve)
+      changedOnStop.once('error', reject)
+    }),
+    /71032.*71033/,
+  )
+  assert.equal(changedOnStop.pid, undefined)
+  assert.deepEqual(sent, [])
+})
