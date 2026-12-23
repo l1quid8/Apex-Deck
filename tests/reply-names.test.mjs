@@ -83,3 +83,13 @@ test("an agent's menu on the phone shows a short status instead of raw command t
   assert.match(block, /status=\{asking \? "Waiting for you" : turn \? `\$\{room\.plan \? "Planning" : "Working"\} · \$\{elapsed\(/);
   assert.doesNotMatch(block, /toolLine\(turnWords\(/);
 });
+
+test("agent and model names sit side by side with a dot separator", () => {
+  const desktopCss = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(pane, /className="speaker-sep"[^>]*>·<\/span><small className="speaker-model">\{subtitle\}<\/small>/);
+  assert.match(phone, /className="ph-by-sep"[^>]*>·<\/span><small>\{subtitle\}<\/small>/);
+  assert.match(desktopCss, /\.speaker\s*\{[^}]*display:\s*flex;/);
+  assert.match(desktopCss, /\.speaker-model\s*\{[^}]*color:\s*var\(--muted\);/);
+  assert.match(css, /\.ph-by > span\s*\{[^}]*display:\s*flex;/);
+  assert.match(css, /\.ph-by small\s*\{[^}]*text-overflow:\s*ellipsis;/);
+});

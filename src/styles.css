@@ -1116,15 +1116,19 @@ html[data-platform="windows"] .titlebar {
   opacity: 0.8;
 }
 .speaker {
-  display: block;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 6px;
   font-size: 12px;
   font-weight: 650;
   margin-bottom: 6px;
   /* The bubble carries --agent-color; themes may mute it from here. */
   color: var(--agent-color, var(--accent));
 }
-/* The model under the agent's name, when Settings asks for both. */
-.speaker-model { display: block; margin-top: 1px; font-size: 11px; font-weight: 400; color: var(--muted); overflow-wrap: anywhere; }
+/* The model beside the agent's name, when Settings asks for both. */
+.speaker-sep { font-size: 11px; font-weight: 400; color: var(--muted); opacity: 0.65; }
+.speaker-model { min-width: 0; font-size: 11px; font-weight: 400; color: var(--muted); overflow-wrap: anywhere; }
 .typing {
   color: var(--muted);
   font-style: italic;
