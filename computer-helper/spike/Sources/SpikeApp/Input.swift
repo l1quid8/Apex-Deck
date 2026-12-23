@@ -84,13 +84,14 @@ final class InputPressTracker {
     return token
   }
 
-  func updateMousePoint(_ token: UInt64, point: CGPoint) {
-    cond.lock()
-    if case var .mouse(press) = active[token]?.event {
-      press.point = point
-      active[token]?.event = .mouse(press)
-    }
-    cond.unlock()
+  @discardableResult
+  func updateMousePoint(_ token: UInt64, point: CGPoint) -> Bool {
+    cond.lock(); defer { cond.unlock() }
+    guard var entry = active[token], case var .mouse(press) = entry.event else { return false }
+    press.point = point
+    entry.event = .mouse(press)
+    active[token] = entry
+    return true
   }
 
   @discardableResult
@@ -130,6 +131,15 @@ final class InputPressTracker {
     cond.unlock()
   }
 
+  /// Records that a claimed release failed to create or post its up event.
+  /// Keeps `inFlight` elevated so `isHeld` remains true and `drainAndRelease`
+  /// never reports a clean shutdown with a button or key still held.
+  func failRelease(_ token: UInt64) {
+    cond.lock()
+    cond.broadcast()
+    cond.unlock()
+  }
+
   /// Removes a press whose down event failed to post before reaching the system.
   func cancelBeforePost(_ token: UInt64) {
     cond.lock()
@@ -145,7 +155,7 @@ final class InputPressTracker {
     return inFlight > 0
   }
 
-  private static func postFallback(_ event: HeldEvent) {
+  private static func postFallback(_ event: HeldEvent) -> Bool {
     switch event {
     case .mouse(let press):
       let up: CGEvent
@@ -153,7 +163,7 @@ final class InputPressTracker {
         up = prebuiltUp
       } else {
         guard let created = CGEvent(mouseEventSource: nil, mouseType: press.upType,
-          mouseCursorPosition: press.point, mouseButton: press.button) else { return }
+          mouseCursorPosition: press.point, mouseButton: press.button) else { return false }
         if let pid = press.pid,
           let windowID = press.windowID,
           let windowOrigin = press.windowOrigin,
@@ -177,12 +187,13 @@ final class InputPressTracker {
       } else {
         up.post(tap: .cghidEventTap)
       }
+      return true
     case .key(let key):
       let up: CGEvent
       if let prebuiltUp = key.prebuiltUp {
         up = prebuiltUp
       } else {
-        guard let created = CGEvent(keyboardEventSource: nil, virtualKey: key.keyCode, keyDown: false) else { return }
+        guard let created = CGEvent(keyboardEventSource: nil, virtualKey: key.keyCode, keyDown: false) else { return false }
         created.flags = key.flags
         if let unicode = key.unicode, !unicode.isEmpty {
           created.keyboardSetUnicodeString(stringLength: unicode.count, unicodeString: unicode)
@@ -198,6 +209,7 @@ final class InputPressTracker {
       } else {
         up.post(tap: .cghidEventTap)
       }
+      return true
     }
   }
 
@@ -224,16 +236,18 @@ final class InputPressTracker {
     let remaining = postedKeys.compactMap { active.removeValue(forKey: $0)?.event }
     cond.unlock()
 
+    var releasedCount = 0
     for item in remaining {
       if let poster {
         poster(item)
-      } else {
-        Self.postFallback(item)
+        releasedCount += 1
+      } else if Self.postFallback(item) {
+        releasedCount += 1
       }
     }
 
     cond.lock()
-    inFlight = max(0, inFlight - remaining.count)
+    inFlight = max(0, inFlight - releasedCount)
     if inFlight == 0 { cond.broadcast() }
     cond.unlock()
     return false
@@ -664,10 +678,14 @@ final class Input {
         guard let token = activeClickToken else { return }
         activeClickToken = nil
         guard InputPressTracker.shared.claimRelease(token) else { return }
-        defer { InputPressTracker.shared.finishRelease(token) }
+        var sent = false
+        defer {
+          if sent { InputPressTracker.shared.finishRelease(token) } else { InputPressTracker.shared.failRelease(token) }
+        }
         let u = mouseEvent(up, point, mouse)
         u?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         try postGlobal(u)
+        sent = true
         trace?.mark(.pointerUp, n: i)
       },
       pause: pause)
@@ -700,12 +718,17 @@ final class Input {
         activeToken = nil
         heldMeta = nil
         if tracker.claimRelease(token) {
-          defer { tracker.finishRelease(token) }
+          var sent = false
+          defer {
+            if sent { tracker.finishRelease(token) } else { tracker.failRelease(token) }
+          }
           if let upEv = makeEvent(held.eventType, held.step.screenPoint, held.button) {
             SkyLight.stampMouseEvent(upEv, pid: pid, windowID: windowID, windowLocation: held.step.windowLocation,
               gestureID: gestureID, phase: 3, clickState: held.step.clickState,
               buttonNumber: held.step.buttonNumber, subtype: held.step.subtype)
-            try? post(upEv)
+            if (try? post(upEv)) != nil {
+              sent = true
+            }
           }
         }
       }
@@ -758,8 +781,12 @@ final class Input {
           activeToken = nil
           heldMeta = nil
           guard tracker.claimRelease(token) else { return }
-          defer { tracker.finishRelease(token) }
+          var sent = false
+          defer {
+            if sent { tracker.finishRelease(token) } else { tracker.failRelease(token) }
+          }
           try post(ev)
+          sent = true
         } else {
           try post(ev)
         }
@@ -799,8 +826,12 @@ final class Input {
       guard let current = token else { return }
       token = nil
       guard tracker.claimRelease(current) else { return }
-      defer { tracker.finishRelease(current) }
+      var sent = false
+      defer {
+        if sent { tracker.finishRelease(current) } else { tracker.failRelease(current) }
+      }
       try send(.leftMouseUp, at: p, phase: phase, clickState: 1, subtype: subtype)
+      sent = true
     }
 
     let offScreen = CGPoint(x: -1, y: -1)
@@ -813,8 +844,13 @@ final class Input {
       if let current = primerToken {
         primerToken = nil
         if tracker.claimRelease(current) {
-          defer { tracker.finishRelease(current) }
-          try? send(.leftMouseUp, at: offScreen, phase: 2, clickState: 1, subtype: 3)
+          var sent = false
+          defer {
+            if sent { tracker.finishRelease(current) } else { tracker.failRelease(current) }
+          }
+          if (try? send(.leftMouseUp, at: offScreen, phase: 2, clickState: 1, subtype: 3)) != nil {
+            sent = true
+          }
         }
       }
     }
@@ -852,8 +888,13 @@ final class Input {
       if let current = dragToken {
         dragToken = nil
         if tracker.claimRelease(current) {
-          defer { tracker.finishRelease(current) }
-          try? send(.leftMouseUp, at: lastPoint, phase: 3, clickState: 1, subtype: 0)
+          var sent = false
+          defer {
+            if sent { tracker.finishRelease(current) } else { tracker.failRelease(current) }
+          }
+          if (try? send(.leftMouseUp, at: lastPoint, phase: 3, clickState: 1, subtype: 0)) != nil {
+            sent = true
+          }
         }
       }
     }
@@ -885,12 +926,18 @@ final class Input {
       let t = Double(step) / Double(steps)
       let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
       lastPoint = p
-      tracker.updateMousePoint(dToken, point: p)
+      guard tracker.updateMousePoint(dToken, point: p) else {
+        dragToken = nil
+        return
+      }
       try send(.leftMouseDragged, at: p, phase: 3, clickState: 1, subtype: 0)
       pause(step == steps ? 0.050 : 0.015)
     }
     lastPoint = to
-    tracker.updateMousePoint(dToken, point: to)
+    guard tracker.updateMousePoint(dToken, point: to) else {
+      dragToken = nil
+      return
+    }
     try releaseTracked(&dragToken, at: to, phase: 3, subtype: 0)
   }
 
@@ -945,8 +992,13 @@ final class Input {
       if let token = fgToken {
         fgToken = nil
         if InputPressTracker.shared.claimRelease(token) {
-          defer { InputPressTracker.shared.finishRelease(token) }
-          try? postGlobal(mouseEvent(.leftMouseUp, fgPoint, .left))
+          var sent = false
+          defer {
+            if sent { InputPressTracker.shared.finishRelease(token) } else { InputPressTracker.shared.failRelease(token) }
+          }
+          if (try? postGlobal(mouseEvent(.leftMouseUp, fgPoint, .left))) != nil {
+            sent = true
+          }
         }
       }
     }
@@ -965,14 +1017,22 @@ final class Input {
       let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
       fgPoint = p
       pause(0.015)
+      guard InputPressTracker.shared.updateMousePoint(token, point: p) else {
+        fgToken = nil
+        return
+      }
       try postGlobal(mouseEvent(.leftMouseDragged, p, .left))
     }
     fgPoint = to
     if let token = fgToken {
       fgToken = nil
       if InputPressTracker.shared.claimRelease(token) {
-        defer { InputPressTracker.shared.finishRelease(token) }
+        var sent = false
+        defer {
+          if sent { InputPressTracker.shared.finishRelease(token) } else { InputPressTracker.shared.failRelease(token) }
+        }
         try postGlobal(mouseEvent(.leftMouseUp, to, .left))
+        sent = true
       }
     }
   }

@@ -392,6 +392,108 @@ final class InputPressTrackerTests: XCTestCase {
     XCTAssertEqual(done.wait(timeout: .now() + 1.0), .success)
     lock.lock()
     XCTAssertFalse(events.contains("up"), "Stalled background drag must not post a duplicate mouse-up after drain released it")
+    XCTAssertFalse(events.contains("drag_2"), "Stalled background drag must not keep dragging after drain released it")
+    XCTAssertFalse(events.contains("drag_3"), "Stalled background drag must not keep dragging after drain released it")
+    XCTAssertFalse(events.contains("drag_4"), "Stalled background drag must not keep dragging after drain released it")
     lock.unlock()
+  }
+
+  func testBackgroundDragStopsMovingAfterDrainEmitsMouseUp() throws {
+    let tracker = InputPressTracker()
+    let from = CGPoint(x: 100, y: 100)
+    let to = CGPoint(x: 200, y: 100)
+    let origin = CGPoint(x: 0, y: 0)
+    let enteredDragHold = DispatchSemaphore(value: 0)
+    let releaseDragHold = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    var events = [String]()
+    let lock = NSLock()
+    var draggedCount = 0
+
+    DispatchQueue.global().async {
+      try? Input.deliverBackgroundDrag(
+        from: from,
+        to: to,
+        steps: 4,
+        pid: 7172,
+        windowID: 89,
+        windowOrigin: origin,
+        gestureID: 124,
+        makeEvent: { type, pt, btn in
+          CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn)
+        },
+        post: { ev in
+          lock.lock()
+          if ev.type == .leftMouseDragged {
+            draggedCount += 1
+            events.append("drag_\(draggedCount)")
+          } else if ev.type == .leftMouseUp && ev.location.x != -1 {
+            events.append("up")
+          }
+          lock.unlock()
+        },
+        check: {},
+        pause: { _ in
+          lock.lock(); let count = draggedCount; lock.unlock()
+          if count == 1 {
+            enteredDragHold.signal()
+            releaseDragHold.wait()
+          }
+        },
+        tracker: tracker
+      )
+      done.signal()
+    }
+
+    XCTAssertEqual(enteredDragHold.wait(timeout: .now() + 1.0), .success)
+    var fallbackCount = 0
+    XCTAssertFalse(tracker.drainAndRelease(timeout: 0.05) { _ in fallbackCount += 1 })
+    XCTAssertEqual(fallbackCount, 1)
+
+    releaseDragHold.signal()
+    XCTAssertEqual(done.wait(timeout: .now() + 1.0), .success)
+    lock.lock()
+    XCTAssertEqual(draggedCount, 1, "Zero drag events may be posted after shutdown emitted mouse-up")
+    XCTAssertEqual(events, ["drag_1"])
+    lock.unlock()
+  }
+
+  func testBackgroundDragMouseUpCreationFailureNeverReportsCleanShutdown() throws {
+    let tracker = InputPressTracker()
+    let from = CGPoint(x: 100, y: 100)
+    let to = CGPoint(x: 200, y: 100)
+    let origin = CGPoint(x: 0, y: 0)
+    var thrown: Error?
+
+    do {
+      try Input.deliverBackgroundDrag(
+        from: from,
+        to: to,
+        steps: 2,
+        pid: 7173,
+        windowID: 90,
+        windowOrigin: origin,
+        gestureID: 125,
+        makeEvent: { type, pt, btn in
+          // Fail creation for the real drag mouse-up (not the (-1, -1) primer).
+          if type == .leftMouseUp && pt.x != -1 { return nil }
+          return CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn)
+        },
+        post: { _ in },
+        check: {},
+        pause: { _ in },
+        tracker: tracker
+      )
+    } catch {
+      thrown = error
+    }
+
+    XCTAssertNotNil(thrown, "Failed mouse-up creation must throw")
+    XCTAssertTrue(tracker.isHeld, "Tracker must stay held when mouse-up creation fails")
+    var fallbackCount = 0
+    let clean = tracker.drainAndRelease(timeout: 0.05) { _ in fallbackCount += 1 }
+    XCTAssertFalse(clean, "Shutdown must NOT report clean when mouse-up creation failed")
+    XCTAssertEqual(fallbackCount, 0, "Must not claim to have released an already-failed claim without retry")
+    XCTAssertTrue(tracker.isHeld)
   }
 }
