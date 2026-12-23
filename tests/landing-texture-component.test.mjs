@@ -15,19 +15,23 @@ test('rain receives surface clicks after mounting in a hidden thread', { timeout
     import {DEFAULT_LANDING_TEXTURE} from '/src/settings.ts';
     const h=React.createElement, root=createRoot(document.getElementById('root'));
     window.renderers=[]; window.unmount=()=>root.unmount();
-    root.render(h('div',null,
+    window.renderWithVisible=(visible)=>root.render(h('div',null,
       h('div',{className:'chat-body',style:{position:'relative',width:400,height:400}},
         h('div',{className:'empty',style:{marginLeft:100,paddingTop:100,width:100,height:100}},
-          h(LandingTexture,{settings:DEFAULT_LANDING_TEXTURE}),
+          h(LandingTexture,{settings:DEFAULT_LANDING_TEXTURE,visible}),
           h('button',{id:'hero',onPointerDown:e=>e.stopPropagation()},'Add bots'))),
       h('div',{className:'agents-empty',style:{width:400,height:100}},h(LandingTexture,{settings:DEFAULT_LANDING_TEXTURE}))));
+    window.renderWithVisible(true);
   </script>`;
   const server = await createServer({ logLevel:'error', server:{port:0}, plugins:[{
     name:'landing-pointer-fixture', enforce:'pre',
     load(id) {
       if (id.endsWith('/src/landing/renderer.ts')) return `
         export function createLandingRenderer(canvas) {
-          const r={canvas,taps:[],destroyed:false,resize(){},setSettings(){},pointerMove(){},
+          const r={canvas,taps:[],resizes:[],visibilities:[],destroyed:false,
+            resize(w,h){this.resizes.push([w,h])},
+            setVisible(v){this.visibilities.push(v)},
+            setSettings(){},pointerMove(){},
             pointerDown(x,y){this.taps.push({x,y})},pointerLeave(){},drawStatic(){},start(){},destroy(){this.destroyed=true}};
           window.renderers.push(r); return r;
         }`;
@@ -59,6 +63,17 @@ test('rain receives surface clicks after mounting in a hidden thread', { timeout
         await run("document.querySelector('.agents-empty').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0}))");
         assert.equal(await run('renderers[1].taps.length'),1,'agents surface still responds');
         assert.equal(await run('renderers[0].taps.length'),2,'agents click stays out of thread');
+        assert.deepEqual(await run('renderers[0].resizes[0]'),[0,0],'initial hidden resize reports 0x0');
+        assert.ok(await run('renderers[0].resizes.some(([w,h])=>w>0&&h>0)'),'reveal reports positive dimensions');
+        await run("document.getElementById('root').style.display='none'");
+        await run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+        assert.deepEqual(await run('renderers[0].resizes.at(-1)'),[0,0],'hiding again reports 0x0 to pause renderer');
+        await run("document.getElementById('root').style.display='block'; window.renderWithVisible(false)");
+        await run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+        assert.equal(await run('renderers[0].visibilities.at(-1)'),false,'visible=false forwards to renderer.setVisible');
+        await run('window.renderWithVisible(true)');
+        await run('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+        assert.equal(await run('renderers[0].visibilities.at(-1)'),true,'visible=true forwards to renderer.setVisible');
         await run("unmount();body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0}))");
         assert.equal(await run('renderers[0].taps.length'),2,'unmount removes listeners');
         assert.equal(await run('renderers.every(r=>r.destroyed)'),true);

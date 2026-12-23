@@ -87,6 +87,7 @@ function isSoftwareRenderer(gl: WebGL2RenderingContext): boolean {
 
 export interface LandingRenderer {
   resize(cssWidth: number, cssHeight: number): void;
+  setVisible(visible: boolean): void;
   setSettings(settings: LandingTextureSettings): void;
   pointerMove(x: number, y: number, pointerType: string): void;
   pointerDown(x: number, y: number): void;
@@ -102,6 +103,34 @@ class Renderer implements LandingRenderer {
   private canvas: HTMLCanvasElement;
   private windProg: WebGLProgram;
   private glyphProg: WebGLProgram;
+  private windLocs: {
+    uTime: WebGLUniformLocation | null;
+    uSize: WebGLUniformLocation | null;
+    uGrid: WebGLUniformLocation | null;
+    uWindDir: WebGLUniformLocation | null;
+    uWindSpeed: WebGLUniformLocation | null;
+    uWakeCount: WebGLUniformLocation | null;
+    uWakes: WebGLUniformLocation | null;
+    uWakeSegs: WebGLUniformLocation | null;
+    uTapCount: WebGLUniformLocation | null;
+    uTaps: WebGLUniformLocation | null;
+  };
+  private glyphLocs: {
+    uWind: WebGLUniformLocation | null;
+    uAtlas: WebGLUniformLocation | null;
+    uSize: WebGLUniformLocation | null;
+    uGrid: WebGLUniformLocation | null;
+    uTime: WebGLUniformLocation | null;
+    uShown: WebGLUniformLocation | null;
+    uAtlasRows: WebGLUniformLocation | null;
+    uSeq: WebGLUniformLocation | null;
+    uMode: WebGLUniformLocation | null;
+    uColor: WebGLUniformLocation | null;
+    uRainbowSpeed: WebGLUniformLocation | null;
+  };
+  private wakesBuf = new Float32Array(48 * 4);
+  private segsBuf = new Float32Array(48 * 4);
+  private tapsBuf = new Float32Array(6 * 4);
   private atlas: WebGLTexture;
   private atlasRows: number;
   private windTex: WebGLTexture | null = null;
@@ -111,7 +140,11 @@ class Renderer implements LandingRenderer {
   private state: FieldState;
   private startedAt = performance.now() / 1000;
   private raf = 0;
-  private running = false;
+  private started = false;
+  private hasArea = false;
+  private visible = true;
+  private hasWindowListeners = false;
+  private focusTarget: Window | null = null;
   private destroyed = false;
   private lastFrameAt = 0;
   private shown = 1;
@@ -129,6 +162,31 @@ class Renderer implements LandingRenderer {
     this.gl = gl;
     this.windProg = windProg;
     this.glyphProg = glyphProg;
+    this.windLocs = {
+      uTime: gl.getUniformLocation(windProg, "uTime"),
+      uSize: gl.getUniformLocation(windProg, "uSize"),
+      uGrid: gl.getUniformLocation(windProg, "uGrid"),
+      uWindDir: gl.getUniformLocation(windProg, "uWindDir"),
+      uWindSpeed: gl.getUniformLocation(windProg, "uWindSpeed"),
+      uWakeCount: gl.getUniformLocation(windProg, "uWakeCount"),
+      uWakes: gl.getUniformLocation(windProg, "uWakes[0]"),
+      uWakeSegs: gl.getUniformLocation(windProg, "uWakeSegs[0]"),
+      uTapCount: gl.getUniformLocation(windProg, "uTapCount"),
+      uTaps: gl.getUniformLocation(windProg, "uTaps[0]"),
+    };
+    this.glyphLocs = {
+      uWind: gl.getUniformLocation(glyphProg, "uWind"),
+      uAtlas: gl.getUniformLocation(glyphProg, "uAtlas"),
+      uSize: gl.getUniformLocation(glyphProg, "uSize"),
+      uGrid: gl.getUniformLocation(glyphProg, "uGrid"),
+      uTime: gl.getUniformLocation(glyphProg, "uTime"),
+      uShown: gl.getUniformLocation(glyphProg, "uShown"),
+      uAtlasRows: gl.getUniformLocation(glyphProg, "uAtlasRows"),
+      uSeq: gl.getUniformLocation(glyphProg, "uSeq[0]"),
+      uMode: gl.getUniformLocation(glyphProg, "uMode"),
+      uColor: gl.getUniformLocation(glyphProg, "uColor"),
+      uRainbowSpeed: gl.getUniformLocation(glyphProg, "uRainbowSpeed"),
+    };
     this.atlas = atlas.texture;
     this.atlasRows = atlas.rows;
     this.settings = settings;
@@ -139,20 +197,80 @@ class Renderer implements LandingRenderer {
     this.windSpeed = 42 + Math.random() * 22;
     this.seq = new Int32Array([...SEQUENCE].map((ch) => ATLAS_CHARS.indexOf(ch)));
     this.loseCtx = gl.getExtension("WEBGL_lose_context");
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function" &&
+        typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      let target: Window = window;
+      try {
+        if (window.top && typeof window.top.addEventListener === "function") target = window.top;
+      } catch { /* cross-origin parent */ }
+      this.focusTarget = target;
+      this.hasWindowListeners = true;
+      document.addEventListener("visibilitychange", this.onWindowActivity);
+      target.addEventListener("focus", this.onWindowActivity);
+      target.addEventListener("blur", this.onWindowActivity);
+    }
   }
 
   private now(): number { return performance.now() / 1000 - this.startedAt; }
 
+  private windowActive(): boolean {
+    if (typeof document === "undefined") return true;
+    if (document.hidden) return false;
+    if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
+    return true;
+  }
+
+  private canSchedule(): boolean {
+    if (!this.started || this.destroyed || !this.hasArea || !this.visible) return false;
+    if (this.hasWindowListeners && !this.windowActive()) return false;
+    return true;
+  }
+
+  private startLoop(): void {
+    if (this.raf || !this.canSchedule()) return;
+    this.lastFrameAt = 0;
+    this.raf = requestAnimationFrame(this.loop);
+  }
+
+  private stopLoop(): void {
+    if (!this.raf) return;
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
+  }
+
+  private syncLoop(): void {
+    if (this.canSchedule()) this.startLoop();
+    else this.stopLoop();
+  }
+
+  private onWindowActivity = (): void => {
+    this.syncLoop();
+  };
+
   resize(cssWidth: number, cssHeight: number): void {
-    if (this.destroyed || cssWidth <= 0 || cssHeight <= 0) return;
+    if (this.destroyed) return;
+    if (!Number.isFinite(cssWidth) || !Number.isFinite(cssHeight) || cssWidth <= 0 || cssHeight <= 0) {
+      this.hasArea = false;
+      this.stopLoop();
+      return;
+    }
+    const { cols, rows } = gridSize(cssWidth, cssHeight);
+    if (cols <= 0 || rows <= 0) {
+      this.hasArea = false;
+      this.stopLoop();
+      return;
+    }
+    this.hasArea = true;
     this.cssW = cssWidth;
     this.cssH = cssHeight;
-    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let dpr = Math.min((typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1, 2);
     while (cssWidth * dpr * cssHeight * dpr > MAX_DEVICE_PIXELS && dpr > 0.5) dpr -= 0.25;
     this.canvas.width = Math.round(cssWidth * dpr);
     this.canvas.height = Math.round(cssHeight * dpr);
-    const { cols, rows } = gridSize(cssWidth, cssHeight);
-    if (cols === this.cols && rows === this.rows && this.windTex) return;
+    if (cols === this.cols && rows === this.rows && this.windTex) {
+      this.syncLoop();
+      return;
+    }
     this.cols = cols;
     this.rows = rows;
     const gl = this.gl;
@@ -169,21 +287,30 @@ class Renderer implements LandingRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.windFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.windTex, 0);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.syncLoop();
+  }
+
+  setVisible(visible: boolean): void {
+    if (this.destroyed || this.visible === visible) return;
+    this.visible = visible;
+    this.syncLoop();
   }
 
   setSettings(settings: LandingTextureSettings): void { this.settings = settings; }
 
   pointerMove(x: number, y: number, pointerType: string): void {
     pointerMove(this.state, x, y, this.now(), pointerType);
+    if (!this.raf) this.syncLoop();
   }
   pointerDown(x: number, y: number): void {
     pointerTap(this.state, x, y, this.now(), this.settings.rippleShape);
+    if (!this.raf) this.syncLoop();
   }
   pointerLeave(): void { pointerLeave(this.state); }
 
   private draw(): void {
     const gl = this.gl;
-    if (this.destroyed || this.cols <= 0 || this.rows <= 0 || !this.windTex || !this.windFbo) return;
+    if (this.destroyed || !this.hasArea || !this.visible || this.cols <= 0 || this.rows <= 0 || !this.windTex || !this.windFbo) return;
     const t = this.now();
     prune(this.state, t);
     gl.bindVertexArray(this.vao);
@@ -192,25 +319,25 @@ class Renderer implements LandingRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.windFbo);
     gl.viewport(0, 0, this.cols, this.rows);
     gl.useProgram(this.windProg);
-    const wu = (name: string) => gl.getUniformLocation(this.windProg, name);
-    gl.uniform1f(wu("uTime"), t);
-    gl.uniform2f(wu("uSize"), this.cssW, this.cssH);
-    gl.uniform2f(wu("uGrid"), this.cols, this.rows);
-    gl.uniform2f(wu("uWindDir"), this.windDir[0], this.windDir[1]);
-    gl.uniform1f(wu("uWindSpeed"), this.windSpeed);
-    const wakes = new Float32Array(48 * 4);
-    const segs = new Float32Array(48 * 4);
+    const wl = this.windLocs;
+    gl.uniform1f(wl.uTime, t);
+    gl.uniform2f(wl.uSize, this.cssW, this.cssH);
+    gl.uniform2f(wl.uGrid, this.cols, this.rows);
+    gl.uniform2f(wl.uWindDir, this.windDir[0], this.windDir[1]);
+    gl.uniform1f(wl.uWindSpeed, this.windSpeed);
+    const wakes = this.wakesBuf;
+    const segs = this.segsBuf;
     this.state.wakes.forEach((w, i) => {
       wakes.set([w.x, w.y, w.force, t - w.at], i * 4);
       segs.set([w.dx, w.dy, w.len, 0], i * 4);
     });
-    gl.uniform1i(wu("uWakeCount"), this.state.wakes.length);
-    gl.uniform4fv(wu("uWakes[0]"), wakes);
-    gl.uniform4fv(wu("uWakeSegs[0]"), segs);
-    const taps = new Float32Array(6 * 4);
+    gl.uniform1i(wl.uWakeCount, this.state.wakes.length);
+    gl.uniform4fv(wl.uWakes, wakes);
+    gl.uniform4fv(wl.uWakeSegs, segs);
+    const taps = this.tapsBuf;
     this.state.taps.forEach((tap, i) => taps.set([tap.x, tap.y, t - tap.at, tap.shape === "diamond" ? 1 : 0], i * 4));
-    gl.uniform1i(wu("uTapCount"), this.state.taps.length);
-    gl.uniform4fv(wu("uTaps[0]"), taps);
+    gl.uniform1i(wl.uTapCount, this.state.taps.length);
+    gl.uniform4fv(wl.uTaps, taps);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // Pass 2: glyphs to the canvas.
@@ -221,34 +348,35 @@ class Renderer implements LandingRenderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.glyphProg);
-    const gu = (name: string) => gl.getUniformLocation(this.glyphProg, name);
+    const gloc = this.glyphLocs;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.windTex);
-    gl.uniform1i(gu("uWind"), 0);
+    gl.uniform1i(gloc.uWind, 0);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.atlas);
-    gl.uniform1i(gu("uAtlas"), 1);
-    gl.uniform2f(gu("uSize"), this.cssW, this.cssH);
-    gl.uniform2f(gu("uGrid"), this.cols, this.rows);
-    gl.uniform1f(gu("uTime"), t);
-    gl.uniform1f(gu("uShown"), this.shown);
-    gl.uniform1f(gu("uAtlasRows"), this.atlasRows);
-    gl.uniform1iv(gu("uSeq[0]"), this.seq);
-    gl.uniform1i(gu("uMode"), this.settings.mode === "rainbow" ? 0 : 1);
+    gl.uniform1i(gloc.uAtlas, 1);
+    gl.uniform2f(gloc.uSize, this.cssW, this.cssH);
+    gl.uniform2f(gloc.uGrid, this.cols, this.rows);
+    gl.uniform1f(gloc.uTime, t);
+    gl.uniform1f(gloc.uShown, this.shown);
+    gl.uniform1f(gloc.uAtlasRows, this.atlasRows);
+    gl.uniform1iv(gloc.uSeq, this.seq);
+    gl.uniform1i(gloc.uMode, this.settings.mode === "rainbow" ? 0 : 1);
     const rgb = hexToRgb(this.settings.color) ?? [0.24, 0.94, 0.57];
-    gl.uniform3f(gu("uColor"), rgb[0], rgb[1], rgb[2]);
-    gl.uniform1f(gu("uRainbowSpeed"), this.settings.rainbowSpeed);
+    gl.uniform3f(gloc.uColor, rgb[0], rgb[1], rgb[2]);
+    gl.uniform1f(gloc.uRainbowSpeed, this.settings.rainbowSpeed);
     gl.drawArrays(gl.TRIANGLES, 0, 6 * this.cols * this.rows);
     gl.bindVertexArray(null);
   }
 
   private loop = (): void => {
-    if (!this.running || this.destroyed) return;
+    this.raf = 0;
+    if (!this.canSchedule()) return;
     this.raf = requestAnimationFrame(this.loop);
+    if (!this.windowActive()) return;
     const nowMs = performance.now();
     const t = this.now();
-    if (document.hidden || !document.hasFocus()) return;
-    if (nowMs - this.lastFrameAt < frameIntervalMs(this.state, t)) return;
+    if (this.lastFrameAt !== 0 && nowMs - this.lastFrameAt < frameIntervalMs(this.state, t)) return;
     const dt = this.lastFrameAt ? (nowMs - this.lastFrameAt) / 1000 : 0.04;
     this.lastFrameAt = nowMs;
     const target = idleVisibility(this.state, t);
@@ -257,10 +385,9 @@ class Renderer implements LandingRenderer {
   };
 
   start(): void {
-    if (this.running || this.destroyed) return;
-    this.running = true;
-    this.lastFrameAt = 0;
-    this.raf = requestAnimationFrame(this.loop);
+    if (this.started || this.destroyed) return;
+    this.started = true;
+    this.syncLoop();
   }
 
   drawStatic(): void {
@@ -271,8 +398,15 @@ class Renderer implements LandingRenderer {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.running = false;
-    cancelAnimationFrame(this.raf);
+    this.started = false;
+    this.stopLoop();
+    if (this.hasWindowListeners) {
+      document.removeEventListener("visibilitychange", this.onWindowActivity);
+      this.focusTarget?.removeEventListener("focus", this.onWindowActivity);
+      this.focusTarget?.removeEventListener("blur", this.onWindowActivity);
+      this.focusTarget = null;
+      this.hasWindowListeners = false;
+    }
     const gl = this.gl;
     try {
       gl.deleteProgram(this.windProg);
