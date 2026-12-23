@@ -40,10 +40,32 @@ final class InputPressTracker {
 
   static let shared = InputPressTracker()
   private let cond = NSCondition()
+  /// Guarded separately from `cond` so a waiting `drainAndRelease` can immediately
+  /// signal pending shutdown even while a drag step holds `cond` across `makeEvent`/`post`.
+  private let drainLock = NSLock()
+  private var drainPendingCount = 0
   private var nextToken: UInt64 = 1
   private var active = [UInt64: Entry]()
   private var claimed = [UInt64: Entry]()
   private var inFlight = 0
+
+  private func beginDrainRequest() {
+    drainLock.lock()
+    drainPendingCount += 1
+    drainLock.unlock()
+  }
+
+  private func endDrainRequest() {
+    drainLock.lock()
+    drainPendingCount = max(0, drainPendingCount - 1)
+    drainLock.unlock()
+  }
+
+  private var isDrainPending: Bool {
+    drainLock.lock()
+    defer { drainLock.unlock() }
+    return drainPendingCount > 0
+  }
 
   @discardableResult
   func beginMouseDown(
@@ -87,8 +109,9 @@ final class InputPressTracker {
 
   @discardableResult
   func updateMousePoint(_ token: UInt64, point: CGPoint) -> Bool {
+    guard !isDrainPending else { return false }
     cond.lock(); defer { cond.unlock() }
-    guard var entry = active[token], case var .mouse(press) = entry.event else { return false }
+    guard !isDrainPending, var entry = active[token], case var .mouse(press) = entry.event else { return false }
     press.point = point
     entry.event = .mouse(press)
     active[token] = entry
@@ -97,11 +120,13 @@ final class InputPressTracker {
 
   /// Atomically updates the latest mouse point and executes `body` while holding
   /// the tracker lock, so `drainAndRelease` cannot emit mouse-up between checking
-  /// ownership, creating the drag event, and posting it.
+  /// ownership, creating the drag event, and posting it. Returns `nil` immediately
+  /// if shutdown is pending (`drainAndRelease` is waiting or has already claimed the press).
   @discardableResult
   func withActiveMousePoint<T>(_ token: UInt64, point: CGPoint, _ body: () throws -> T) rethrows -> T? {
+    guard !isDrainPending else { return nil }
     cond.lock()
-    guard var entry = active[token], case var .mouse(press) = entry.event else {
+    guard !isDrainPending, var entry = active[token], case var .mouse(press) = entry.event else {
       cond.unlock()
       return nil
     }
@@ -243,6 +268,8 @@ final class InputPressTracker {
   /// event, emits each matching fallback release once, and returns `false`.
   @discardableResult
   func drainAndRelease(timeout: TimeInterval = 0.5, poster: ((HeldEvent) -> Void)? = nil) -> Bool {
+    beginDrainRequest()
+    defer { endDrainRequest() }
     let deadline = Date().addingTimeInterval(max(0, timeout))
     cond.lock()
     while inFlight > 0 {
