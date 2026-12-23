@@ -275,6 +275,155 @@ pub(crate) fn create_pr_args(
     ]
 }
 
+/// Parse a positive GitHub PR number from a single `https://github.com/<owner>/<repo>/pull/<n>` URL.
+pub(crate) fn pr_number_in_url(text: &str) -> Option<u64> {
+    let trimmed = text
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ')' | '>' | ']' | ';' | '"'));
+    let rest = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next()? != "pull" {
+        return None;
+    }
+    if !crate::merged_task_folders::valid_repo(&format!("{owner}/{repo}")) {
+        return None;
+    }
+    let tail = parts.next()?;
+    let digits = tail.split(['?', '#']).next()?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Extract a GitHub PR number from command output (`gh pr create` or Deck's `open_pull_request`).
+pub(crate) fn output_pr_number(output: &str) -> Option<u64> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let candidate = trimmed
+            .strip_prefix("Created PR:")
+            .or_else(|| trimmed.strip_prefix("PR:"))
+            .unwrap_or(trimmed);
+        if let Some(number) = pr_number_in_url(candidate) {
+            return Some(number);
+        }
+    }
+    None
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+
+fn is_gh_binary(token: &str) -> bool {
+    let base = token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token)
+        .to_ascii_lowercase();
+    base == "gh" || base == "gh.exe"
+}
+
+/// Split a shell command into top-level segments outside quotes.
+fn shell_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let sep_len = if b == b';' || b == b'\n' || b == b'|' {
+                if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
+                    2
+                } else {
+                    1
+                }
+            } else if b == b'&' && bytes.get(i + 1) == Some(&b'&') {
+                2
+            } else {
+                0
+            };
+            if sep_len > 0 {
+                segments.push(&command[start..i]);
+                i += sep_len;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start <= command.len() {
+        segments.push(&command[start..]);
+    }
+    segments
+}
+
+/// Whether a shell command invokes `gh pr create` as an executable segment (not inside quotes).
+pub(crate) fn command_creates_pr(command: &str) -> bool {
+    shell_segments(command).into_iter().any(|segment| {
+        let mut tokens = segment.split_whitespace().peekable();
+        while let Some(&tok) = tokens.peek() {
+            if is_env_assignment(tok) || tok == "env" || tok == "command" {
+                tokens.next();
+            } else {
+                break;
+            }
+        }
+        let Some(bin) = tokens.next() else {
+            return false;
+        };
+        if !is_gh_binary(bin) {
+            return false;
+        }
+        matches!((tokens.next(), tokens.next()), (Some("pr"), Some("create")))
+    })
+}
+
+/// Whether a completed agent command step created a GitHub pull request.
+pub(crate) fn step_sent_pr(step: &apex_core::work_steps::WorkStep) -> bool {
+    use apex_core::work_steps::{StepKind, StepStatus};
+    step.kind == StepKind::Command
+        && step.status == StepStatus::Done
+        && step.exit_code.is_none_or(|code| code == 0)
+        && command_creates_pr(&step.detail)
+        && step.output.as_deref().and_then(output_pr_number).is_some()
+}
+
 /// Push `head` to `refs/heads/<branch>` and open a pull request on GitHub
 /// without ever running signed-in `git` or `gh` inside the project checkout.
 /// Returns the existing PR URL if one is already open for `(branch, target)`.
@@ -482,5 +631,43 @@ mod tests {
         assert_eq!(pushed, head);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pr_url_and_step_detection_match_real_gh_pr_create_only() {
+        use apex_core::work_steps::{StepKind, StepStatus, WorkStep};
+
+        assert_eq!(pr_number_in_url("https://github.com/org/repo/pull/42"), Some(42));
+        assert_eq!(pr_number_in_url("https://github.com/org/repo/pull/42/files"), Some(42));
+        assert_eq!(pr_number_in_url("https://github.com/org/repo/issues/42"), None);
+        assert_eq!(pr_number_in_url("https://example.com/org/repo/pull/42"), None);
+        assert_eq!(output_pr_number("Created PR: https://github.com/org/repo/pull/99\n"), Some(99));
+        assert_eq!(output_pr_number("Creating pull request...\nhttps://github.com/org/repo/pull/100\n"), Some(100));
+
+        assert!(command_creates_pr("gh pr create --title foo --body bar"));
+        assert!(command_creates_pr("cd /tmp/wt && GH_HOST=github.com /opt/homebrew/bin/gh pr create --fill"));
+        assert!(!command_creates_pr("git grep \"gh pr create\""));
+        assert!(!command_creates_pr("cargo test gh_pr_create"));
+        assert!(!command_creates_pr("echo 'foo; gh pr create'"));
+        assert!(!command_creates_pr("gh pr view 42"));
+
+        let mk = |detail: &str, output: Option<&str>, status: StepStatus, exit_code: Option<i32>| WorkStep {
+            key: "k".into(),
+            parent: None,
+            kind: StepKind::Command,
+            label: "gh pr create".into(),
+            folder: None,
+            detail: detail.into(),
+            output: output.map(str::to_owned),
+            status,
+            exit_code,
+            duration_ms: None,
+            output_cut: false,
+        };
+        assert!(step_sent_pr(&mk("gh pr create --fill", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Done, Some(0))));
+        assert!(!step_sent_pr(&mk("gh pr create --fill", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Running, None)));
+        assert!(!step_sent_pr(&mk("gh pr create --fill", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Done, Some(1))));
+        assert!(!step_sent_pr(&mk("gh pr create --help", Some("Create a pull request on GitHub\n"), StepStatus::Done, Some(0))));
+        assert!(!step_sent_pr(&mk("git grep 'gh pr create'", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Done, Some(0))));
     }
 }

@@ -34,6 +34,8 @@ export interface ChatEntry {
   profiles: Record<string, string>;
   /** Explicit one-level parent room ID (omitted for top-level roots). */
   parentId?: string;
+  /** True once a pull request has been sent from this thread. */
+  hasPr?: true;
 }
 export interface ChatCatalog {
   version: 1;
@@ -95,6 +97,7 @@ function entry(hostId: string, raw: unknown): ChatEntry | null {
     movedTo: moved,
     profiles,
     ...(parentId ? { parentId } : {}),
+    ...(raw.hasPr === true ? { hasPr: true as const } : {}),
   };
 }
 

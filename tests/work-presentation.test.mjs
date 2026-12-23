@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { workPresentation as present } from '../src/workThreadMetadata.ts';
+import { reconcileWorkPanes, workPresentation as present } from '../src/workThreadMetadata.ts';
 import { emptyCatalog, parseChatList, withListedRooms, withRoom } from '../src/chatCatalog.ts';
 import { sidebarSections } from '../src/sidebarModel.ts';
 import { canvasPanes } from '../src/canvasPanes.ts';
@@ -87,4 +87,23 @@ test('a live mounted thread keeps its project visible even when the original roo
   const view = present(saved.workspaces, saved.panes, catalog, () => true);
   assert.equal(view.workspaces, saved.workspaces);
   assert.deepEqual(view.panes.map(p => p.id), ['archived','terminal','good','mounted']);
+});
+
+test('hasPr flows from host chat_list into existing and newly discovered work panes', () => {
+  const workspaces = [{id:'live',name:'Live',path:'/live'}];
+  const panes = [
+    {id:'plain',workspaceId:'live',kind:'chat',title:'Plain thread',hostMetadataRevision:2},
+    {id:'existing-pr',workspaceId:'live',kind:'chat',title:'Sent PR',hostMetadataRevision:2},
+  ];
+  const catalog = listed(emptyCatalog(), 'local', [
+    {id:'plain',kind:'work',cwd:'/live',cwdAvailable:true,title:'Plain thread',metadataRevision:2},
+    {id:'existing-pr',kind:'work',cwd:'/live',cwdAvailable:true,title:'Sent PR',metadataRevision:2,hasPr:true},
+    {id:'discovered-pr',kind:'work',cwd:'/live',cwdAvailable:true,title:'New PR thread',metadataRevision:1,hasPr:true},
+  ]);
+  const next = reconcileWorkPanes(panes, workspaces, catalog, emptyCatalog(), () => true);
+  assert.equal(next.find(p => p.id === 'plain')?.hasPr, undefined);
+  assert.equal(next.find(p => p.id === 'existing-pr')?.hasPr, true);
+  assert.equal(next.find(p => p.id === 'discovered-pr')?.hasPr, true);
+  // Idempotent when nothing changes on the next catalog pass.
+  assert.equal(reconcileWorkPanes(next, workspaces, catalog, catalog, () => true), next);
 });

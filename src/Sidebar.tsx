@@ -268,7 +268,18 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
             <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
           </svg>
         )}
-        <span className={`dot ${sub?.folded && sub?.hasChildAttention && status === "idle" ? "needs" : status}`} title={status} />
+        {pane.kind === "chat" && pane.hasPr ? (
+          <span
+            className={`pane-row-pr ${sub?.folded && sub?.hasChildAttention && status === "idle" ? "needs" : status}`}
+            role="img"
+            aria-label={status === "idle" ? "Pull request" : `Pull request · ${status}`}
+            title={status === "idle" ? "Pull request sent from this thread" : `Pull request · ${status}`}
+          >
+            <DeckIcon name="pull-request" size={13} />
+          </span>
+        ) : (
+          <span className={`dot ${sub?.folded && sub?.hasChildAttention && status === "idle" ? "needs" : status}`} title={status} />
+        )}
         {/* Pinned and Recents: a sub-thread sits away from its parent, so its ↳ goes between the dot and the title. */}
         {flat && !sub && pane.parentId && (
           <svg className="sub-thread-mark inline" aria-hidden="true" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">

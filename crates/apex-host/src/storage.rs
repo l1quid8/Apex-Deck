@@ -176,6 +176,9 @@ pub struct ChatRoomMeta {
     /// Written once, with the same value as the room's `SubThreadSeed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_origin_seq: Option<usize>,
+    /// True once a pull request has been opened or linked for this thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pr_sent: bool,
 }
 
 /// The Work room a chat is being moved into, saved before that room exists.
@@ -242,6 +245,9 @@ pub struct ChatListEntry {
     /// The parent reply it was started from, as `ChatRoomMeta::branch_origin_seq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_origin_seq: Option<usize>,
+    /// True once a pull request has been sent from this thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_pr: bool,
 }
 
 /// The folders a paired phone may turn a chat into a Work thread inside. Only
@@ -1970,6 +1976,7 @@ impl Store {
                 profiles,
                 branch_origin_seq: parent_id.as_ref().and(meta.branch_origin_seq),
                 parent_id,
+                has_pr: meta.pr_sent,
             });
         }
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
