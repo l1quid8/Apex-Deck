@@ -1,4 +1,4 @@
-import { isPushAvailable } from "./phone/capabilities.ts";
+import { isPushAvailable, phonePlatform } from "./phone/capabilities.ts";
 import { readAlfredQuestion, readNotificationChoice } from "./phone/alfredQuestion.ts";
 import { stageDesignContext, type CapturedDesign } from "./designContext.ts";
 import { completeCommand, type BoundCommandArgs, type HostCommandArgs } from "./daemon/requests.ts";
@@ -459,7 +459,7 @@ export class PersonalAssistantsCollection {
     return this.pushTopicPromise;
   }
   registerPushToken = async (token: string) => {
-    if (!isPushAvailable()) return;
+    if (phonePlatform() === "android") return;
     this.token = token;
     const topic = await this.pushTopic();
     if (topic === null) return;
