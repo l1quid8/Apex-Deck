@@ -379,6 +379,27 @@ export function isSocketOwnedByExpectedApp(pid, expectedExecutable, { getInfo = 
   return { ok: true }
 }
 
+export function parseLaunchdAppPids(stdout, expectedExecutable) {
+  const pids = new Set()
+  for (const raw of String(stdout).split(/\r?\n/)) {
+    const match = raw.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/)
+    if (!match) continue
+    const pid = Number.parseInt(match[1], 10)
+    const ppid = Number.parseInt(match[2], 10)
+    const comm = match[3].trim()
+    if (Number.isInteger(pid) && pid > 0 && ppid === 1 && comm === expectedExecutable) {
+      pids.add(pid)
+    }
+  }
+  return [...pids].sort((a, b) => a - b)
+}
+
+export function listExpectedAppPids(expectedExecutable) {
+  const res = spawnSync('/bin/ps', ['-ww', '-axo', 'pid=,ppid=,comm='], { encoding: 'utf8' })
+  if (res.status !== 0) return null
+  return parseLaunchdAppPids(res.stdout, expectedExecutable)
+}
+
 // Launch the signed Helper app through LaunchServices (`open -n -g`) so macOS
 // attributes TCC permissions (Screen Recording, Accessibility, Input Monitoring)
 // to Unified Computer Use Full Dev.app instead of the parent Terminal window.
@@ -388,6 +409,7 @@ export function launchHelperViaOpen(appPath, socketPath, {
   isSocket = isSocketFile,
   getOwners = socketOwnerPids,
   getInfo = readProcessInfo,
+  listPids = listExpectedAppPids,
   alive = isPidAlive,
   killPid = (pid, sig) => process.kill(pid, sig),
   timeoutMs = 10000,
@@ -399,6 +421,7 @@ export function launchHelperViaOpen(appPath, socketPath, {
   handle.exitCode = null
   handle.signalCode = null
   let finished = false
+  let spawned = false
   let stopRequested = false
   let pendingSignal = null
   let sentSignal = false
@@ -416,7 +439,18 @@ export function launchHelperViaOpen(appPath, socketPath, {
     handle.emit('exit', code, signal)
   }
 
+  function emitSpawn() {
+    if (spawned) return
+    spawned = true
+    handle.emit('spawn')
+  }
+
+  function emitError(err) {
+    if (handle.listenerCount('error') > 0) handle.emit('error', err)
+  }
+
   function startExitWatch(pid) {
+    if (finished || exitTimer) return
     exitTimer = setInterval(() => {
       if (!alive(pid)) emitExit(pendingSignal ? null : 0, pendingSignal)
     }, exitPollMs)
@@ -449,6 +483,25 @@ export function launchHelperViaOpen(appPath, socketPath, {
   }
 
   const startup = (async () => {
+    const preExisting = listPids(expectedExecutable)
+    const preExistingPids = Array.isArray(preExisting) ? new Set(preExisting) : null
+    const findNewLaunchedPids = () => {
+      if (!preExistingPids) return []
+      const current = listPids(expectedExecutable)
+      return Array.isArray(current) ? current.filter(pid => !preExistingPids.has(pid)) : []
+    }
+    const signalUnboundPids = (pids, sig) => {
+      const failed = []
+      for (const pid of pids) {
+        try {
+          killPid(pid, sig)
+        } catch (err) {
+          if (err?.code !== 'ESRCH') failed.push(`${pid} (${err?.message ?? err})`)
+        }
+      }
+      return failed
+    }
+
     const opener = openCmd()
     let openStderr = ''
     opener.stderr?.on('data', chunk => {
@@ -466,6 +519,7 @@ export function launchHelperViaOpen(appPath, socketPath, {
       )
     }
 
+    let discoveredPid = null
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
       if (isSocket(socketPath)) {
@@ -488,19 +542,83 @@ export function launchHelperViaOpen(appPath, socketPath, {
           if (stopRequested) {
             sendSignal(pid, pendingSignal || 'SIGTERM')
             startExitWatch(pid)
-            handle.emit('spawn')
+            emitSpawn()
             return
           }
           if (!alive(pid)) {
             emitExit(0, null)
+            emitError(new Error(`Helper (pid=${pid}) exited before becoming ready.`))
             return
           }
           startExitWatch(pid)
-          handle.emit('spawn')
+          emitSpawn()
           return
         }
       }
+
+      if (stopRequested) {
+        const newPids = findNewLaunchedPids()
+        const targetPid = newPids.length === 1 ? newPids[0] : (newPids.length === 0 ? discoveredPid : null)
+        if (targetPid !== null) {
+          handle.pid = targetPid
+          sendSignal(targetPid, pendingSignal || 'SIGTERM')
+          startExitWatch(targetPid)
+          emitSpawn()
+          return
+        }
+        if (newPids.length > 1) {
+          const sig = pendingSignal || 'SIGTERM'
+          const failed = signalUnboundPids(newPids, sig)
+          const suffix = failed.length > 0 ? `; failed for ${failed.join(', ')}` : ''
+          throw new Error(
+            `Shutdown requested before Helper socket at ${socketPath} bound; sent ${sig} to Helper PIDs (${newPids.join(' ')})${suffix}.`,
+          )
+        }
+      } else if (discoveredPid !== null) {
+        if (!alive(discoveredPid)) {
+          handle.pid = discoveredPid
+          emitExit(0, null)
+          emitError(new Error(`Helper (pid=${discoveredPid}) exited before binding ${socketPath}.`))
+          return
+        }
+      } else {
+        const newPids = findNewLaunchedPids()
+        if (newPids.length === 1) {
+          discoveredPid = newPids[0]
+          if (!alive(discoveredPid)) {
+            handle.pid = discoveredPid
+            emitExit(0, null)
+            emitError(new Error(`Helper (pid=${discoveredPid}) exited before binding ${socketPath}.`))
+            return
+          }
+        }
+      }
+
       await new Promise(resolve => setTimeout(resolve, pollMs))
+    }
+
+    const sig = pendingSignal || 'SIGTERM'
+    const newPids = findNewLaunchedPids()
+    if (newPids.length > 1) {
+      const failed = signalUnboundPids(newPids, sig)
+      const suffix = failed.length > 0 ? `; failed for ${failed.join(', ')}` : ''
+      throw new Error(
+        `Timed out waiting for LaunchServices Helper socket at ${socketPath}; sent ${sig} to Helper PIDs (${newPids.join(' ')})${suffix}.`,
+      )
+    }
+    const targetPid = newPids.length === 1 ? newPids[0] : discoveredPid
+    if (targetPid !== null) {
+      handle.pid = targetPid
+      if (!alive(targetPid)) {
+        emitExit(0, null)
+        emitError(new Error(`Helper (pid=${targetPid}) exited before binding ${socketPath}.`))
+        return
+      }
+      sendSignal(targetPid, sig)
+      startExitWatch(targetPid)
+      throw new Error(
+        `Timed out waiting for LaunchServices Helper socket at ${socketPath}; sent ${sig} to Helper (pid=${targetPid}).`,
+      )
     }
     throw new Error(`Timed out waiting for LaunchServices Helper socket at ${socketPath}.`)
   })()
@@ -508,7 +626,9 @@ export function launchHelperViaOpen(appPath, socketPath, {
   startup.catch(err => {
     if (!handle.pid) {
       emitExit(1, null)
-      if (handle.listenerCount('error') > 0) handle.emit('error', err)
+    }
+    if (!spawned) {
+      emitError(err)
     }
   })
 

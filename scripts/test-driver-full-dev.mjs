@@ -17,6 +17,7 @@ import {
   isValidPid,
   launchHelperViaOpen,
   matchesAuthHandshake,
+  parseLaunchdAppPids,
   parseLsofPids,
   parsePsParentAndCommand,
   prepareSocketForLaunch,
@@ -628,4 +629,204 @@ test('launchHelperViaOpen stops a newly launched Helper if shutdown arrives befo
   await terminateProcess(handle, 'Helper', { timeoutMs: 300 })
   assert.equal(handle.pid, 71004)
   assert.deepEqual(sent, [[71004, 'SIGTERM']])
+})
+
+test('parseLaunchdAppPids matches only launchd-parented processes at exact path', () => {
+  const expected = '/Users/me/Library/Application Support/Apex Driver Full Dev Helper/Unified Computer Use Full Dev.app/Contents/MacOS/SpikeApp'
+  const stdout = [
+    `  100     1 /sbin/launchd`,
+    `71010     1 ${expected}`,
+    `71011 86010 ${expected}`,
+    `71012     1 /other/Unified Computer Use Full Dev.app/Contents/MacOS/SpikeApp`,
+    `71010     1 ${expected}`,
+    `71005     1 ${expected}`,
+  ].join('\n')
+  assert.deepEqual(parseLaunchdAppPids(stdout, expected), [71005, 71010])
+  assert.deepEqual(parseLaunchdAppPids('', expected), [])
+})
+
+test('launchHelperViaOpen stops newly launched Helper on delayed socket binding timeout', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const sent = []
+  let opened = false
+  let isAlive = true
+
+  const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened = true
+      return mockOpener()
+    },
+    isSocket: () => false,
+    listPids: () => (opened ? [71005] : []),
+    alive: () => isAlive,
+    killPid: (pid, sig) => {
+      sent.push([pid, sig])
+      isAlive = false
+    },
+    pollMs: 5,
+    exitPollMs: 10,
+    timeoutMs: 40,
+  })
+
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      handle.once('spawn', resolve)
+      handle.once('error', reject)
+    }),
+    /Timed out waiting for LaunchServices Helper socket.*sent SIGTERM to Helper \(pid=71005\)/,
+  )
+  assert.equal(handle.pid, 71005)
+  assert.deepEqual(sent, [[71005, 'SIGTERM']])
+  await terminateProcess(handle, 'Helper', { timeoutMs: 200 })
+  assert.equal(handle.signalCode, 'SIGTERM')
+})
+
+test('launchHelperViaOpen ignores pre-existing launchd PIDs and stops only new ones on timeout', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const sent = []
+  let opened = false
+  let isAlive = true
+
+  const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened = true
+      return mockOpener()
+    },
+    isSocket: () => false,
+    listPids: () => (opened ? [70000, 71006] : [70000]),
+    alive: () => isAlive,
+    killPid: (pid, sig) => {
+      sent.push([pid, sig])
+      isAlive = false
+    },
+    pollMs: 5,
+    exitPollMs: 10,
+    timeoutMs: 40,
+  })
+
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      handle.once('spawn', resolve)
+      handle.once('error', reject)
+    }),
+    /sent SIGTERM to Helper \(pid=71006\)/,
+  )
+  assert.deepEqual(sent, [[71006, 'SIGTERM']])
+  await terminateProcess(handle, 'Helper', { timeoutMs: 200 })
+})
+
+test('launchHelperViaOpen stops unbound Helper early when shutdown arrives during delayed socket binding', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const sent = []
+  let opened = false
+  let isAlive = true
+
+  const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened = true
+      return mockOpener()
+    },
+    isSocket: () => false,
+    listPids: () => (opened ? [71007] : []),
+    alive: () => isAlive,
+    killPid: (pid, sig) => {
+      sent.push([pid, sig])
+      isAlive = false
+    },
+    pollMs: 5,
+    exitPollMs: 10,
+    timeoutMs: 5000,
+  })
+
+  const started = Date.now()
+  await terminateProcess(handle, 'Helper', { timeoutMs: 300 })
+  assert.ok(Date.now() - started < 1000, 'should stop promptly without waiting for full socket timeout')
+  assert.equal(handle.pid, 71007)
+  assert.deepEqual(sent, [[71007, 'SIGTERM']])
+})
+
+test('launchHelperViaOpen rejects instead of hanging when Helper exits before readiness', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const expected = `${appPath}/Contents/MacOS/SpikeApp`
+
+  // Case 1: Helper bound the socket, then died before readiness check.
+  const diedAfterBind = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => true,
+    getOwners: () => [71008],
+    getInfo: () => ({ ppid: 1, comm: expected }),
+    listPids: () => [],
+    alive: () => false,
+    pollMs: 5,
+    timeoutMs: 500,
+  })
+
+  let exited = null
+  diedAfterBind.once('exit', (code, signal) => { exited = { code, signal } })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      diedAfterBind.once('spawn', resolve)
+      diedAfterBind.once('error', reject)
+    }),
+    /Helper \(pid=71008\) exited before becoming ready/,
+  )
+  assert.equal(diedAfterBind.pid, 71008)
+  assert.deepEqual(exited, { code: 0, signal: null })
+
+  // Case 2: Helper appeared in ps, then died before binding the socket.
+  let opened = false
+  let polls = 0
+  const diedBeforeBind = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => {
+      opened = true
+      return mockOpener()
+    },
+    isSocket: () => false,
+    listPids: () => (opened ? [71009] : []),
+    alive: () => ++polls < 2,
+    pollMs: 5,
+    timeoutMs: 5000,
+  })
+
+  const started = Date.now()
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      diedBeforeBind.once('spawn', resolve)
+      diedBeforeBind.once('error', reject)
+    }),
+    /Helper \(pid=71009\) exited before binding/,
+  )
+  assert.ok(Date.now() - started < 1000, 'should fail promptly instead of waiting for full socket timeout')
+  assert.equal(diedBeforeBind.pid, 71009)
+  assert.equal(diedBeforeBind.exitCode, 0)
+})
+
+test('launchHelperViaOpen rejects instead of hanging when shutdown SIGTERM throws non-ESRCH', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const expected = `${appPath}/Contents/MacOS/SpikeApp`
+  const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => true,
+    getOwners: () => [71010],
+    getInfo: () => ({ ppid: 1, comm: expected }),
+    listPids: () => [],
+    alive: () => true,
+    killPid: () => {
+      const err = new Error('operation not permitted')
+      err.code = 'EPERM'
+      throw err
+    },
+    pollMs: 5,
+    timeoutMs: 500,
+  })
+
+  handle.kill('SIGTERM')
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      handle.once('spawn', resolve)
+      handle.once('error', reject)
+    }),
+    /operation not permitted/,
+  )
+  assert.equal(handle.pid, 71010)
 })
