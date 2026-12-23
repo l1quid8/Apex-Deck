@@ -9,8 +9,16 @@ final class InputPressTracker {
   struct HeldPress {
     let upType: CGEventType
     let button: CGMouseButton
-    let point: CGPoint
+    var point: CGPoint
     let clickState: Int64
+    let pid: pid_t?
+    let windowID: CGWindowID?
+    let windowOrigin: CGPoint?
+    let gestureID: Int64?
+    let phase: Int64?
+    let buttonNumber: Int64?
+    let subtype: Int64?
+    let prebuiltUp: CGEvent?
   }
   struct HeldKey {
     let keyCode: CGKeyCode
@@ -26,7 +34,7 @@ final class InputPressTracker {
   }
 
   private struct Entry {
-    let event: HeldEvent
+    var event: HeldEvent
     var posted: Bool
   }
 
@@ -37,13 +45,52 @@ final class InputPressTracker {
   private var inFlight = 0
 
   @discardableResult
-  func beginMouseDown(upType: CGEventType, button: CGMouseButton, point: CGPoint, clickState: Int64, downPosted: Bool = true) -> UInt64 {
+  func beginMouseDown(
+    upType: CGEventType,
+    button: CGMouseButton,
+    point: CGPoint,
+    clickState: Int64,
+    pid: pid_t? = nil,
+    windowID: CGWindowID? = nil,
+    windowOrigin: CGPoint? = nil,
+    gestureID: Int64? = nil,
+    phase: Int64? = nil,
+    buttonNumber: Int64? = nil,
+    subtype: Int64? = nil,
+    prebuiltUp: CGEvent? = nil,
+    downPosted: Bool = true
+  ) -> UInt64 {
     cond.lock(); defer { cond.unlock() }
     let token = nextToken
     nextToken += 1
-    active[token] = Entry(event: .mouse(HeldPress(upType: upType, button: button, point: point, clickState: clickState)), posted: downPosted)
+    active[token] = Entry(
+      event: .mouse(HeldPress(
+        upType: upType,
+        button: button,
+        point: point,
+        clickState: clickState,
+        pid: pid,
+        windowID: windowID,
+        windowOrigin: windowOrigin,
+        gestureID: gestureID,
+        phase: phase,
+        buttonNumber: buttonNumber,
+        subtype: subtype,
+        prebuiltUp: prebuiltUp
+      )),
+      posted: downPosted
+    )
     inFlight += 1
     return token
+  }
+
+  func updateMousePoint(_ token: UInt64, point: CGPoint) {
+    cond.lock()
+    if case var .mouse(press) = active[token]?.event {
+      press.point = point
+      active[token]?.event = .mouse(press)
+    }
+    cond.unlock()
   }
 
   @discardableResult
@@ -101,10 +148,35 @@ final class InputPressTracker {
   private static func postFallback(_ event: HeldEvent) {
     switch event {
     case .mouse(let press):
-      guard let up = CGEvent(mouseEventSource: nil, mouseType: press.upType,
-        mouseCursorPosition: press.point, mouseButton: press.button) else { return }
-      up.setIntegerValueField(.mouseEventClickState, value: press.clickState)
-      up.post(tap: .cghidEventTap)
+      let up: CGEvent
+      if let prebuiltUp = press.prebuiltUp {
+        up = prebuiltUp
+      } else {
+        guard let created = CGEvent(mouseEventSource: nil, mouseType: press.upType,
+          mouseCursorPosition: press.point, mouseButton: press.button) else { return }
+        if let pid = press.pid,
+          let windowID = press.windowID,
+          let windowOrigin = press.windowOrigin,
+          let gestureID = press.gestureID,
+          let phase = press.phase,
+          let buttonNumber = press.buttonNumber,
+          let subtype = press.subtype {
+          let loc = SkyLight.stampedWindowLocation(screen: press.point, windowOrigin: windowOrigin)
+          SkyLight.stampMouseEvent(created, pid: pid, windowID: windowID, windowLocation: loc,
+            gestureID: gestureID, phase: phase, clickState: press.clickState,
+            buttonNumber: buttonNumber, subtype: subtype)
+        } else {
+          created.setIntegerValueField(.mouseEventClickState, value: press.clickState)
+        }
+        up = created
+      }
+      if let pid = press.pid {
+        if !SkyLight.postToPid(pid, event: up, attachAuth: false) {
+          up.postToPid(pid)
+        }
+      } else {
+        up.post(tap: .cghidEventTap)
+      }
     case .key(let key):
       let up: CGEvent
       if let prebuiltUp = key.prebuiltUp {
@@ -530,50 +602,31 @@ final class Input {
       let gestureID = SkyLight.nextGestureID()
       let steps = SkyLight.backgroundClickPlan(screen: point, windowOrigin: target.frame.origin,
         buttonNumber: buttonNumber, count: count)
-      var heldBackground: (eventType: CGEventType, button: CGMouseButton, step: SkyLight.ClickStep)?
-      defer {
-        if let held = heldBackground,
-          let upEv = mouseEvent(held.eventType, held.step.screenPoint, held.button) {
-          SkyLight.stampMouseEvent(upEv, pid: pid, windowID: target.windowID, windowLocation: held.step.windowLocation,
-            gestureID: gestureID, phase: 3, clickState: held.step.clickState,
-            buttonNumber: held.step.buttonNumber, subtype: held.step.subtype)
-          try? postBackground(upEv, pid: pid, attachAuth: false)
-        }
-      }
-      for step in steps {
-        try latch.check(id)
-        let (eventType, cgButton): (CGEventType, CGMouseButton)
-        switch step.kind {
-        case .move: (eventType, cgButton) = (.mouseMoved, .left)
-        case .primerDown: (eventType, cgButton) = (.leftMouseDown, .left)
-        case .primerUp: (eventType, cgButton) = (.leftMouseUp, .left)
-        case .down: (eventType, cgButton) = (down, mouse)
-        case .up: (eventType, cgButton) = (up, mouse)
-        }
-        guard let ev = mouseEvent(eventType, step.screenPoint, cgButton) else { throw Refusal("event_creation_failed") }
-        SkyLight.stampMouseEvent(ev, pid: pid, windowID: target.windowID, windowLocation: step.windowLocation,
-          gestureID: gestureID, phase: step.phase, clickState: step.clickState,
-          buttonNumber: step.buttonNumber, subtype: step.subtype)
-        if case .down = step.kind { try willPress() }
-        try postBackground(ev, pid: pid, attachAuth: false)
-        switch step.kind {
-        case .primerDown: heldBackground = (.leftMouseUp, .left, step)
-        case .down: heldBackground = (up, mouse, step)
-        case .primerUp, .up: heldBackground = nil
-        case .move: break
-        }
-        if let trace {
-          // Primer marks stay separate so the real button down isn't read ~116 ms early.
-          switch step.kind {
+      try Self.deliverBackgroundClick(
+        steps: steps,
+        downType: down,
+        upType: up,
+        mouseButton: mouse,
+        pid: pid,
+        windowID: target.windowID,
+        windowOrigin: target.frame.origin,
+        gestureID: gestureID,
+        makeEvent: { type, pt, btn in self.mouseEvent(type, pt, btn) },
+        post: { ev in try self.postBackground(ev, pid: pid, attachAuth: false) },
+        check: { try self.latch.check(id) },
+        willPress: willPress,
+        markTrace: { kind, n in
+          guard let trace = self.trace else { return }
+          switch kind {
           case .move: trace.mark(.move)
           case .primerDown: trace.mark(.primerDown)
           case .primerUp: trace.mark(.primerUp)
-          case .down: trace.mark(.pointerDown, n: Int(step.clickState))
-          case .up: trace.mark(.pointerUp, n: Int(step.clickState))
+          case .down: trace.mark(.pointerDown, n: n)
+          case .up: trace.mark(.pointerUp, n: n)
           }
-        }
-        if step.delayAfterSeconds > 0 { pause(step.delayAfterSeconds) }
-      }
+        },
+        pause: self.pause
+      )
       return
     }
     var activeClickToken: UInt64?
@@ -620,6 +673,227 @@ final class Input {
       pause: pause)
   }
 
+  /// Background click loop with full InputPressTracker ownership for both primer
+  /// and real presses so shutdown waits for or releases mouse-down once, ordered
+  /// strictly after down is posted.
+  static func deliverBackgroundClick(
+    steps: [SkyLight.ClickStep],
+    downType: CGEventType,
+    upType: CGEventType,
+    mouseButton: CGMouseButton,
+    pid: pid_t,
+    windowID: CGWindowID,
+    windowOrigin: CGPoint,
+    gestureID: Int64,
+    makeEvent: (CGEventType, CGPoint, CGMouseButton) -> CGEvent?,
+    post: (CGEvent) throws -> Void,
+    check: () throws -> Void,
+    willPress: () throws -> Void = {},
+    markTrace: (SkyLight.ClickStepKind, Int) -> Void = { _, _ in },
+    pause: (Double) -> Void,
+    tracker: InputPressTracker = .shared
+  ) throws {
+    var activeToken: UInt64?
+    var heldMeta: (eventType: CGEventType, button: CGMouseButton, step: SkyLight.ClickStep)?
+    defer {
+      if let token = activeToken, let held = heldMeta {
+        activeToken = nil
+        heldMeta = nil
+        if tracker.claimRelease(token) {
+          defer { tracker.finishRelease(token) }
+          if let upEv = makeEvent(held.eventType, held.step.screenPoint, held.button) {
+            SkyLight.stampMouseEvent(upEv, pid: pid, windowID: windowID, windowLocation: held.step.windowLocation,
+              gestureID: gestureID, phase: 3, clickState: held.step.clickState,
+              buttonNumber: held.step.buttonNumber, subtype: held.step.subtype)
+            try? post(upEv)
+          }
+        }
+      }
+    }
+    for step in steps {
+      try check()
+      let (eventType, cgButton): (CGEventType, CGMouseButton)
+      switch step.kind {
+      case .move: (eventType, cgButton) = (.mouseMoved, .left)
+      case .primerDown: (eventType, cgButton) = (.leftMouseDown, .left)
+      case .primerUp: (eventType, cgButton) = (.leftMouseUp, .left)
+      case .down: (eventType, cgButton) = (downType, mouseButton)
+      case .up: (eventType, cgButton) = (upType, mouseButton)
+      }
+      guard let ev = makeEvent(eventType, step.screenPoint, cgButton) else { throw Refusal("event_creation_failed") }
+      SkyLight.stampMouseEvent(ev, pid: pid, windowID: windowID, windowLocation: step.windowLocation,
+        gestureID: gestureID, phase: step.phase, clickState: step.clickState,
+        buttonNumber: step.buttonNumber, subtype: step.subtype)
+      switch step.kind {
+      case .primerDown, .down:
+        let isReal = step.kind == .down
+        let releaseType: CGEventType = isReal ? upType : .leftMouseUp
+        let releaseButton: CGMouseButton = isReal ? mouseButton : .left
+        if isReal { try willPress() }
+        let token = tracker.beginMouseDown(
+          upType: releaseType,
+          button: releaseButton,
+          point: step.screenPoint,
+          clickState: step.clickState,
+          pid: pid,
+          windowID: windowID,
+          windowOrigin: windowOrigin,
+          gestureID: gestureID,
+          phase: 3,
+          buttonNumber: step.buttonNumber,
+          subtype: step.subtype,
+          downPosted: false
+        )
+        do {
+          try post(ev)
+          tracker.markDownPosted(token)
+          activeToken = token
+          heldMeta = (releaseType, releaseButton, step)
+        } catch {
+          tracker.cancelBeforePost(token)
+          throw error
+        }
+      case .primerUp, .up:
+        if let token = activeToken {
+          activeToken = nil
+          heldMeta = nil
+          guard tracker.claimRelease(token) else { return }
+          defer { tracker.finishRelease(token) }
+          try post(ev)
+        } else {
+          try post(ev)
+        }
+      case .move:
+        try post(ev)
+      }
+      markTrace(step.kind, Int(step.clickState))
+      if step.delayAfterSeconds > 0 { pause(step.delayAfterSeconds) }
+    }
+  }
+
+  /// Background drag loop with full InputPressTracker ownership for both primer
+  /// and main drag presses so shutdown waits for or releases mouse-down once,
+  /// ordered strictly after down is posted.
+  static func deliverBackgroundDrag(
+    from: CGPoint,
+    to: CGPoint,
+    steps: Int = 12,
+    pid: pid_t,
+    windowID: CGWindowID,
+    windowOrigin: CGPoint,
+    gestureID: Int64,
+    makeEvent: (CGEventType, CGPoint, CGMouseButton) -> CGEvent?,
+    post: (CGEvent) throws -> Void,
+    check: () throws -> Void,
+    pause: (Double) -> Void,
+    tracker: InputPressTracker = .shared
+  ) throws {
+    func send(_ type: CGEventType, at p: CGPoint, phase: Int64, clickState: Int64, subtype: Int64) throws {
+      guard let ev = makeEvent(type, p, .left) else { throw Refusal("event_creation_failed") }
+      let loc = SkyLight.stampedWindowLocation(screen: p, windowOrigin: windowOrigin)
+      SkyLight.stampMouseEvent(ev, pid: pid, windowID: windowID, windowLocation: loc,
+        gestureID: gestureID, phase: phase, clickState: clickState, buttonNumber: 0, subtype: subtype)
+      try post(ev)
+    }
+    func releaseTracked(_ token: inout UInt64?, at p: CGPoint, phase: Int64, subtype: Int64) throws {
+      guard let current = token else { return }
+      token = nil
+      guard tracker.claimRelease(current) else { return }
+      defer { tracker.finishRelease(current) }
+      try send(.leftMouseUp, at: p, phase: phase, clickState: 1, subtype: subtype)
+    }
+
+    let offScreen = CGPoint(x: -1, y: -1)
+    try send(.mouseMoved, at: from, phase: 2, clickState: 0, subtype: 3)
+    pause(0.015)
+
+    // Primer press at (-1, -1)
+    var primerToken: UInt64?
+    defer {
+      if let current = primerToken {
+        primerToken = nil
+        if tracker.claimRelease(current) {
+          defer { tracker.finishRelease(current) }
+          try? send(.leftMouseUp, at: offScreen, phase: 2, clickState: 1, subtype: 3)
+        }
+      }
+    }
+    let pToken = tracker.beginMouseDown(
+      upType: .leftMouseUp,
+      button: .left,
+      point: offScreen,
+      clickState: 1,
+      pid: pid,
+      windowID: windowID,
+      windowOrigin: windowOrigin,
+      gestureID: gestureID,
+      phase: 2,
+      buttonNumber: 0,
+      subtype: 3,
+      downPosted: false
+    )
+    do {
+      try send(.leftMouseDown, at: offScreen, phase: 1, clickState: 1, subtype: 3)
+      tracker.markDownPosted(pToken)
+      primerToken = pToken
+    } catch {
+      tracker.cancelBeforePost(pToken)
+      throw error
+    }
+    pause(0.001)
+    try releaseTracked(&primerToken, at: offScreen, phase: 2, subtype: 3)
+    pause(0.100)
+    try check()
+
+    // Main drag press
+    var dragToken: UInt64?
+    var lastPoint = from
+    defer {
+      if let current = dragToken {
+        dragToken = nil
+        if tracker.claimRelease(current) {
+          defer { tracker.finishRelease(current) }
+          try? send(.leftMouseUp, at: lastPoint, phase: 3, clickState: 1, subtype: 0)
+        }
+      }
+    }
+    let dToken = tracker.beginMouseDown(
+      upType: .leftMouseUp,
+      button: .left,
+      point: from,
+      clickState: 1,
+      pid: pid,
+      windowID: windowID,
+      windowOrigin: windowOrigin,
+      gestureID: gestureID,
+      phase: 3,
+      buttonNumber: 0,
+      subtype: 0,
+      downPosted: false
+    )
+    do {
+      try send(.leftMouseDown, at: from, phase: 3, clickState: 1, subtype: 0)
+      tracker.markDownPosted(dToken)
+      dragToken = dToken
+    } catch {
+      tracker.cancelBeforePost(dToken)
+      throw error
+    }
+    pause(0.030)
+    for step in 1...steps {
+      try check()
+      let t = Double(step) / Double(steps)
+      let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+      lastPoint = p
+      tracker.updateMousePoint(dToken, point: p)
+      try send(.leftMouseDragged, at: p, phase: 3, clickState: 1, subtype: 0)
+      pause(step == steps ? 0.050 : 0.015)
+    }
+    lastPoint = to
+    tracker.updateMousePoint(dToken, point: to)
+    try releaseTracked(&dragToken, at: to, phase: 3, subtype: 0)
+  }
+
   /// The real-pointer half of `click`: move, let the pointer settle, then press and release `count` times.
   /// `beforePress` runs right before every press, after the pause in front of it: a global press goes to whatever
   /// is under the pointer, and another app coming forward in those 20 ms would take the click (review of 86083a27).
@@ -648,41 +922,19 @@ final class Input {
     if mode == .background {
       let pid = target.app.processIdentifier
       let gestureID = SkyLight.nextGestureID()
-      let origin = target.frame.origin
-      func send(_ type: CGEventType, at p: CGPoint, phase: Int64, clickState: Int64, subtype: Int64) throws {
-        guard let ev = mouseEvent(type, p, .left) else { throw Refusal("event_creation_failed") }
-        let loc = SkyLight.stampedWindowLocation(screen: p, windowOrigin: origin)
-        SkyLight.stampMouseEvent(ev, pid: pid, windowID: target.windowID, windowLocation: loc,
-          gestureID: gestureID, phase: phase, clickState: clickState, buttonNumber: 0, subtype: subtype)
-        try postBackground(ev, pid: pid, attachAuth: false)
-      }
-      let offScreen = CGPoint(x: -1, y: -1)
-      try send(.mouseMoved, at: from, phase: 2, clickState: 0, subtype: 3)
-      pause(0.015)
-      try send(.leftMouseDown, at: offScreen, phase: 1, clickState: 1, subtype: 3)
-      pause(0.001)
-      try send(.leftMouseUp, at: offScreen, phase: 2, clickState: 1, subtype: 3)
-      pause(0.100)
-      try latch.check(id)
-      var bgPressed = false
-      var lastPoint = from
-      defer {
-        if bgPressed { try? send(.leftMouseUp, at: lastPoint, phase: 3, clickState: 1, subtype: 0) }
-      }
-      try send(.leftMouseDown, at: from, phase: 3, clickState: 1, subtype: 0)
-      bgPressed = true
-      pause(0.030)
-      for step in 1...steps {
-        try latch.check(id)
-        let t = Double(step) / Double(steps)
-        let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-        lastPoint = p
-        try send(.leftMouseDragged, at: p, phase: 3, clickState: 1, subtype: 0)
-        pause(step == steps ? 0.050 : 0.015)
-      }
-      lastPoint = to
-      try send(.leftMouseUp, at: to, phase: 3, clickState: 1, subtype: 0)
-      bgPressed = false
+      try Self.deliverBackgroundDrag(
+        from: from,
+        to: to,
+        steps: steps,
+        pid: pid,
+        windowID: target.windowID,
+        windowOrigin: target.frame.origin,
+        gestureID: gestureID,
+        makeEvent: { type, pt, btn in self.mouseEvent(type, pt, btn) },
+        post: { ev in try self.postBackground(ev, pid: pid, attachAuth: false) },
+        check: { try self.latch.check(id) },
+        pause: self.pause
+      )
       return
     }
     try postGlobal(mouseEvent(.mouseMoved, from, .left))

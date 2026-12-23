@@ -294,10 +294,39 @@ enum SkyLight {
       stampMouseEvent(event, pid: pid, windowID: windowID, windowLocation: location,
         gestureID: gesture, phase: 3, clickState: 1, buttonNumber: 0, subtype: 3)
     }
+    try deliverWindowClick(pid, down: down, up: up, check: check, post: post, hold: { Thread.sleep(forTimeInterval: 0.028) })
+  }
+
+  /// Tracks a window-local click in `InputPressTracker` so shutdown waits for or
+  /// emits its stamped mouse-up exactly once, strictly after mouse-down posts.
+  static func deliverWindowClick(_ pid: pid_t, down: CGEvent, up: CGEvent,
+    check: () throws -> Void, post: (pid_t, CGEvent) -> Void, hold: () throws -> Void,
+    tracker: InputPressTracker = .shared) throws {
     try check()
+    let token = tracker.beginMouseDown(
+      upType: up.type,
+      button: .left,
+      point: up.location,
+      clickState: 1,
+      pid: pid,
+      prebuiltUp: up,
+      downPosted: false
+    )
+    var posted = false
+    defer {
+      if posted {
+        if tracker.claimRelease(token) {
+          defer { tracker.finishRelease(token) }
+          post(pid, up)
+        }
+      } else {
+        tracker.cancelBeforePost(token)
+      }
+    }
     post(pid, down)
-    defer { post(pid, up) }
-    Thread.sleep(forTimeInterval: 0.028)
+    tracker.markDownPosted(token)
+    posted = true
+    try hold()
   }
 
   /// Stamp `CGEventSetWindowLocation` on `event`.

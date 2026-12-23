@@ -197,4 +197,201 @@ final class InputPressTrackerTests: XCTestCase {
     XCTAssertEqual(fallbackCount, 1, "Fallback up should fire once after down is marked posted")
     XCTAssertFalse(tracker.isHeld)
   }
+
+  func testDeliverWindowClickIsTrackedByDrainAndNeverDuplicatesMouseUp() throws {
+    let tracker = InputPressTracker()
+    let point = CGPoint(x: 120, y: 240)
+    let down = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left))
+    let up = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left))
+    let enteredHold = DispatchSemaphore(value: 0)
+    let releaseHold = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    var events = [String]()
+    let lock = NSLock()
+
+    DispatchQueue.global().async {
+      try? SkyLight.deliverWindowClick(5151, down: down, up: up, check: {}, post: { _, event in
+        lock.lock(); events.append(event.type == .leftMouseDown ? "down" : "up"); lock.unlock()
+      }, hold: {
+        enteredHold.signal()
+        releaseHold.wait()
+      }, tracker: tracker)
+      done.signal()
+    }
+
+    XCTAssertEqual(enteredHold.wait(timeout: .now() + 1.0), .success)
+    XCTAssertTrue(tracker.isHeld, "deliverWindowClick must be tracked between mouse-down and mouse-up")
+
+    var fallbackCount = 0
+    let clean = tracker.drainAndRelease(timeout: 0.05) { event in
+      fallbackCount += 1
+      if case let .mouse(press) = event {
+        XCTAssertEqual(press.pid, 5151)
+        XCTAssertEqual(press.upType, .leftMouseUp)
+        XCTAssertNotNil(press.prebuiltUp)
+      } else {
+        XCTFail("Expected mouse release event from deliverWindowClick")
+      }
+    }
+    XCTAssertFalse(clean, "Shutdown must not report clean between mouse-down and mouse-up in deliverWindowClick")
+    XCTAssertEqual(fallbackCount, 1)
+    XCTAssertFalse(tracker.isHeld)
+
+    releaseHold.signal()
+    XCTAssertEqual(done.wait(timeout: .now() + 1.0), .success)
+    lock.lock()
+    XCTAssertEqual(events, ["down"], "Stalled deliverWindowClick must not post a duplicate mouse-up after drain released it")
+    lock.unlock()
+  }
+
+  func testBackgroundClickIsTrackedByDrainAndNeverDuplicatesMouseUp() throws {
+    let tracker = InputPressTracker()
+    let point = CGPoint(x: 300, y: 180)
+    let origin = CGPoint(x: 100, y: 50)
+    let steps = SkyLight.backgroundClickPlan(screen: point, windowOrigin: origin, buttonNumber: 0, count: 1, windowLocal: true)
+    let enteredRealHold = DispatchSemaphore(value: 0)
+    let releaseRealHold = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    var events = [String]()
+    let lock = NSLock()
+    var lastKind: CGEventType?
+
+    DispatchQueue.global().async {
+      try? Input.deliverBackgroundClick(
+        steps: steps,
+        downType: .leftMouseDown,
+        upType: .leftMouseUp,
+        mouseButton: .left,
+        pid: 6161,
+        windowID: 77,
+        windowOrigin: origin,
+        gestureID: 99,
+        makeEvent: { type, pt, btn in
+          CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn)
+        },
+        post: { ev in
+          lock.lock()
+          lastKind = ev.type
+          switch ev.type {
+          case .mouseMoved: events.append("move")
+          case .leftMouseDown: events.append(ev.location.x == -1 ? "primer_down" : "down")
+          case .leftMouseUp: events.append(ev.location.x == -1 ? "primer_up" : "up")
+          default: events.append("other")
+          }
+          lock.unlock()
+        },
+        check: {},
+        pause: { delay in
+          if delay == 0.028 && lastKind == .leftMouseDown {
+            enteredRealHold.signal()
+            releaseRealHold.wait()
+          }
+        },
+        tracker: tracker
+      )
+      done.signal()
+    }
+
+    XCTAssertEqual(enteredRealHold.wait(timeout: .now() + 1.0), .success)
+    XCTAssertTrue(tracker.isHeld, "Background click must be tracked between mouse-down and mouse-up")
+
+    var fallbackCount = 0
+    let clean = tracker.drainAndRelease(timeout: 0.05) { event in
+      fallbackCount += 1
+      if case let .mouse(press) = event {
+        XCTAssertEqual(press.pid, 6161)
+        XCTAssertEqual(press.windowID, 77)
+        XCTAssertEqual(press.upType, .leftMouseUp)
+        XCTAssertEqual(press.point, point)
+        XCTAssertEqual(press.clickState, 1)
+      } else {
+        XCTFail("Expected mouse release event from background click")
+      }
+    }
+    XCTAssertFalse(clean, "Shutdown must not report clean between mouse-down and mouse-up in background click")
+    XCTAssertEqual(fallbackCount, 1)
+    XCTAssertFalse(tracker.isHeld)
+
+    releaseRealHold.signal()
+    XCTAssertEqual(done.wait(timeout: .now() + 1.0), .success)
+    lock.lock()
+    XCTAssertEqual(events, ["move", "primer_down", "primer_up", "down"], "Stalled background click must not post a duplicate mouse-up after drain released it")
+    lock.unlock()
+  }
+
+  func testBackgroundDragIsTrackedByDrainUpdatesPointAndNeverDuplicatesMouseUp() throws {
+    let tracker = InputPressTracker()
+    let from = CGPoint(x: 100, y: 100)
+    let to = CGPoint(x: 200, y: 100)
+    let origin = CGPoint(x: 0, y: 0)
+    let enteredDragHold = DispatchSemaphore(value: 0)
+    let releaseDragHold = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    var events = [String]()
+    let lock = NSLock()
+    var draggedCount = 0
+
+    DispatchQueue.global().async {
+      try? Input.deliverBackgroundDrag(
+        from: from,
+        to: to,
+        steps: 4,
+        pid: 7171,
+        windowID: 88,
+        windowOrigin: origin,
+        gestureID: 123,
+        makeEvent: { type, pt, btn in
+          CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn)
+        },
+        post: { ev in
+          lock.lock()
+          switch ev.type {
+          case .mouseMoved: events.append("move")
+          case .leftMouseDown: events.append(ev.location.x == -1 ? "primer_down" : "down")
+          case .leftMouseUp: events.append(ev.location.x == -1 ? "primer_up" : "up")
+          case .leftMouseDragged:
+            draggedCount += 1
+            events.append("drag_\(draggedCount)")
+          default: events.append("other")
+          }
+          lock.unlock()
+        },
+        check: {},
+        pause: { _ in
+          lock.lock(); let count = draggedCount; lock.unlock()
+          if count == 1 {
+            enteredDragHold.signal()
+            releaseDragHold.wait()
+          }
+        },
+        tracker: tracker
+      )
+      done.signal()
+    }
+
+    XCTAssertEqual(enteredDragHold.wait(timeout: .now() + 1.0), .success)
+    XCTAssertTrue(tracker.isHeld, "Background drag must be tracked between mouse-down and mouse-up")
+
+    var fallbackCount = 0
+    let clean = tracker.drainAndRelease(timeout: 0.05) { event in
+      fallbackCount += 1
+      if case let .mouse(press) = event {
+        XCTAssertEqual(press.pid, 7171)
+        XCTAssertEqual(press.windowID, 88)
+        XCTAssertEqual(press.upType, .leftMouseUp)
+        XCTAssertEqual(press.point, CGPoint(x: 125, y: 100), "Fallback drag release should use the latest drag point")
+      } else {
+        XCTFail("Expected mouse release event from background drag")
+      }
+    }
+    XCTAssertFalse(clean, "Shutdown must not report clean between mouse-down and mouse-up in background drag")
+    XCTAssertEqual(fallbackCount, 1)
+    XCTAssertFalse(tracker.isHeld)
+
+    releaseDragHold.signal()
+    XCTAssertEqual(done.wait(timeout: .now() + 1.0), .success)
+    lock.lock()
+    XCTAssertFalse(events.contains("up"), "Stalled background drag must not post a duplicate mouse-up after drain released it")
+    lock.unlock()
+  }
 }
