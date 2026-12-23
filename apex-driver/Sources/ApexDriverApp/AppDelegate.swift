@@ -106,6 +106,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     #elseif APEX_DRIVER_FULL_DEV
     private let controller = FullDevRuntime.controller()
     private var termSource: DispatchSourceSignal?
+    private var helperScreenCaptureAccess: Bool?
     #else
     private let controller = IslandController()
     #endif
@@ -179,6 +180,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 let peers = try FullDevRuntime.verifyPeerHandshakes()
                 print("[Full Dev Island] ready auth=host,helper host_pid=\(peers.hostPID) helper_pid=\(peers.helperPID) rev=\(FullDevRuntime.revision)")
                 fflush(stdout)
+                if let perms = try? FullDevRuntime.readHelperPermissions() {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.helperScreenCaptureAccess = perms.screenCaptureAccess
+                        self?.refresh()
+                    }
+                }
             } catch {
                 fputs("[Full Dev Island] auth-failed: \(error)\n", stderr)
                 fflush(stderr)
@@ -658,6 +665,34 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             testItem.submenu = targetsMenu
         }
         menu.addItem(testItem)
+        #if APEX_DRIVER_FULL_DEV
+        menu.addItem(.separator())
+        let captureTitle: String
+        switch helperScreenCaptureAccess {
+        case true:
+            captureTitle = "Screen Recording: On (screenshots enabled)"
+        case false:
+            captureTitle = "Screen Recording off (text-only mode)"
+        case nil:
+            captureTitle = "Screen Recording: Checking…"
+        }
+        let captureStatus = menu.addItem(withTitle: captureTitle, action: nil, keyEquivalent: "")
+        captureStatus.isEnabled = false
+        if helperScreenCaptureAccess == false {
+            let openSettings = menu.addItem(
+                withTitle: "Open Screen Recording Settings…",
+                action: #selector(openScreenRecordingSettings),
+                keyEquivalent: ""
+            )
+            openSettings.target = self
+        }
+        let recheck = menu.addItem(
+            withTitle: "Recheck Screen Recording",
+            action: #selector(recheckScreenRecording),
+            keyEquivalent: ""
+        )
+        recheck.target = self
+        #endif
     }
 
     private func addAppearanceItem(to menu: NSMenu) {
@@ -710,6 +745,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             controller.setCapability("autopilot", on: true)
         }
     }
+
+    #if APEX_DRIVER_FULL_DEV
+    @objc private func openScreenRecordingSettings() {
+        _ = FullDevRuntime.openScreenRecordingSettings()
+    }
+
+    @objc private func recheckScreenRecording() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let perms = try? FullDevRuntime.readHelperPermissions()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.helperScreenCaptureAccess = perms?.screenCaptureAccess
+                if let perms {
+                    let message = perms.screenCaptureAccess
+                        ? "Screen Recording is on — screenshots are enabled"
+                        : "Screen Recording is still off for Unified Computer Use Full Dev — text-only mode"
+                    let kind: ShelfKind = perms.screenCaptureAccess ? .status : .warn
+                    self.controller.showNotice(message, kind: kind)
+                } else {
+                    self.controller.showNotice("Could not check Screen Recording status", kind: .warn)
+                }
+                self.refresh()
+            }
+        }
+    }
+    #endif
 
     @objc private func voiceOff() { controller.chooseVoice(.off) }
     @objc private func voiceLocal() {
@@ -901,7 +962,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             """)
         #else
         window.title = "Start an ApexDriver preview?"
-        let body = NSTextField(wrappingLabelWithString: controller.consentText())
+        var text = controller.consentText()
+        #if APEX_DRIVER_FULL_DEV
+        if helperScreenCaptureAccess == false {
+            text += "\n\nScreen Recording is off for Unified Computer Use Full Dev.app — running in text-only mode until you enable it in System Settings → Privacy & Security → Screen & System Audio Recording."
+        }
+        #endif
+        let body = NSTextField(wrappingLabelWithString: text)
         #endif
         body.frame = NSRect(x: 20, y: 65, width: controller.liveMedia ? 480 : 360, height: controller.liveMedia ? 455 : 340)
         let start = NSButton(title: "Start Preview", target: self, action: #selector(consentGiven))

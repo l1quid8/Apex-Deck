@@ -196,6 +196,59 @@ pub(crate) fn model_label(backend: &Backend) -> String {
     }
 }
 
+pub(crate) fn profile_has_full_access(saved: &[ParticipantConfig], target_profile_id: &str) -> bool {
+    let target = target_profile_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let mut matched = false;
+    for p in saved {
+        if p.media.is_some() || matches!(p.backend, Backend::Scripted { .. }) {
+            continue;
+        }
+        let pid = match &p.backend {
+            Backend::OpenAiCompatible {
+                base_url,
+                model: raw_model,
+                api_key_env,
+            } => {
+                let trimmed_model = clean_text(raw_model, 80);
+                if trimmed_model.is_empty() {
+                    continue;
+                }
+                let Some((_, origin)) = safe_base_url(base_url) else {
+                    continue;
+                };
+                let (_, route_str) = route_for_origin(&origin);
+                let key_name = api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or("");
+                profile_id(key_name, &origin, route_str, &trimmed_model)
+            }
+            Backend::Agent {
+                tool,
+                model: raw_model,
+            } => {
+                let Some(model_key) = concrete_subscription_model(raw_model.as_deref()) else {
+                    continue;
+                };
+                let origin = subscription_origin(*tool);
+                profile_id("", &origin, "subscription", &model_key)
+            }
+            _ => continue,
+        };
+        if pid == target {
+            if p.access != Access::Full {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
+}
+
 pub(crate) fn load_driver_agents(
     saved: &[ParticipantConfig],
     quals: &[QualRecord],

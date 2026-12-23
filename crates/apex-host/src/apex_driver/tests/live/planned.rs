@@ -413,3 +413,180 @@ async fn a_button_is_not_pressed_twice_alone() {
         assert_eq!(r.count("driver/act"), 1);
     }
 }
+
+fn saved_agent(access: apex_core::Access) -> (apex_core::ParticipantConfig, String) {
+    let mut agent: apex_core::ParticipantConfig = serde_json::from_value(json!({
+        "id": "codex-sub",
+        "display_name": "Codex",
+        "backend": { "kind": "agent", "tool": "codex", "model": "gpt-6.1-terra" },
+        "persona": "",
+        "access": access,
+    })).unwrap();
+    agent.media = None;
+    let origin = apex_adapters::live_decision::subscription_origin(apex_core::AgentTool::Codex);
+    let pid = apex_core::computer_live::profile_id("", &origin, "subscription", "gpt-6.1-terra");
+    (agent, pid)
+}
+
+#[tokio::test]
+async fn full_access_removes_all_per_action_approvals_while_ask_mode_still_prompts() {
+    // After: Full Access executes consequential steps with zero approval prompts.
+    let (full_agent, full_pid) = saved_agent(apex_core::Access::Full);
+    let fake_full = decider(|n, r| {
+        Ok(prop(view_of(r), if n == 0 { press("e2") } else { done() }))
+    }, false);
+    let mut r_full = rig(fake_full, Level::Supervised, true, world(library, ok), move |p| {
+        with_vision(true)(p);
+        p.deps.general = true;
+        let a = full_agent.clone();
+        p.deps.saved_agents = Arc::new(move || vec![a.clone()]);
+    }).await;
+    r_full.autopilot.store(true, Ordering::SeqCst);
+    r_full.core.lock().unwrap().profile = Some(full_pid);
+    goal(&mut r_full.app, "I'm finished with this place, get rid of my profile here").await;
+    assert_eq!(last_shelf(&r_full.app.goal_over().await), LOOKS_DONE);
+    assert_eq!((r_full.count("driver/act"), r_full.count("driver/cue")), (1, 0),
+        "Full Access must produce zero approval prompts even for consequential actions");
+
+    // Before / non-Full: Ask mode with Autopilot on STILL prompts for Delete account.
+    let (ask_agent, ask_pid) = saved_agent(apex_core::Access::Ask);
+    let fake_ask = decider(|n, r| {
+        Ok(prop(view_of(r), if n == 0 { press("e2") } else { done() }))
+    }, false);
+    let mut r_ask = rig(fake_ask, Level::Supervised, true, world(library, ok), move |p| {
+        with_vision(true)(p);
+        p.deps.general = true;
+        let a = ask_agent.clone();
+        p.deps.saved_agents = Arc::new(move || vec![a.clone()]);
+    }).await;
+    r_ask.autopilot.store(true, Ordering::SeqCst);
+    r_ask.core.lock().unwrap().profile = Some(ask_pid);
+    goal(&mut r_ask.app, "I'm finished with this place, get rid of my profile here").await;
+    let confirm = r_ask.app.until(is_confirm).await.pop().unwrap();
+    assert_eq!(confirm["message"]["spans"][0]["text"], "Click “Delete account”?");
+    assert_eq!((r_ask.count("driver/act"), r_ask.count("driver/cue")), (0, 1));
+}
+
+#[tokio::test]
+async fn full_access_replays_validated_queue_with_fewer_model_calls() {
+    fn queue_world(n: usize) -> serde_json::Value {
+        match n {
+            0 => json!([el("e1", "AXTextField", "Message", 1), el("e2", "AXButton", "Send", 10)]),
+            1 => json!([el("e1", "AXTextField", "Message", 1), el("e2", "AXButton", "Send", 10)]),
+            _ => json!([el("e1", "AXStaticText", "Sent", 1)]),
+        }
+    }
+    struct MultiDecider(AtomicUsize);
+    impl Decider for MultiDecider {
+        fn decide<'a>(&'a self, _: &'a DecisionConfig, req: DecisionRequest, _: watch::Receiver<bool>)
+            -> BoxFut<'a, Result<Decision, DecisionError>> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let v = view_of(&req);
+            let out = if n == 0 {
+                Decision {
+                    proposal: prop(v, words(Some("e1"), "hello", false)),
+                    more: vec![prop(v, press("e2"))],
+                    usage: Default::default(),
+                }
+            } else {
+                Decision {
+                    proposal: prop(v, done()),
+                    more: Vec::new(),
+                    usage: Default::default(),
+                }
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    // After: Full Access executes both queued steps from 1 model call (+ Finish = 2 total), 0 cues.
+    let (full_agent, full_pid) = saved_agent(apex_core::Access::Full);
+    let full_decider = Arc::new(MultiDecider(AtomicUsize::new(0)));
+    let full_decider_dep: Arc<dyn Decider> = full_decider.clone();
+    let mut r_full = rig(decider(|_, _| unreachable!(), false), Level::Supervised, true, world(queue_world, ok), move |p| {
+        with_vision(true)(p);
+        p.deps.general = true;
+        p.deps.decider = full_decider_dep;
+        let a = full_agent.clone();
+        p.deps.saved_agents = Arc::new(move || vec![a.clone()]);
+    }).await;
+    r_full.autopilot.store(true, Ordering::SeqCst);
+    r_full.core.lock().unwrap().profile = Some(full_pid);
+    goal(&mut r_full.app, "leave a quick note saying hello and finish sending it").await;
+    assert_eq!(last_shelf(&r_full.app.goal_over().await), LOOKS_DONE);
+    assert_eq!(r_full.count("driver/act"), 2);
+    assert_eq!(r_full.count("driver/cue"), 0);
+    assert_eq!(full_decider.0.load(Ordering::SeqCst), 2, "queue avoids extra model round-trip");
+
+    // Before / non-Full: Ask mode drops the consequential queued step and replans.
+    let (ask_agent, ask_pid) = saved_agent(apex_core::Access::Ask);
+    let ask_decider = Arc::new(MultiDecider(AtomicUsize::new(0)));
+    let ask_decider_dep: Arc<dyn Decider> = ask_decider.clone();
+    let mut r_ask = rig(decider(|_, _| unreachable!(), false), Level::Supervised, true, world(queue_world, ok), move |p| {
+        with_vision(true)(p);
+        p.deps.general = true;
+        p.deps.decider = ask_decider_dep;
+        let a = ask_agent.clone();
+        p.deps.saved_agents = Arc::new(move || vec![a.clone()]);
+    }).await;
+    r_ask.autopilot.store(true, Ordering::SeqCst);
+    r_ask.core.lock().unwrap().profile = Some(ask_pid);
+    goal(&mut r_ask.app, "leave a quick note saying hello and finish sending it").await;
+    assert_eq!(last_shelf(&r_ask.app.goal_over().await), "All done");
+    assert_eq!(r_ask.count("driver/act"), 1, "Ask mode drops consequential queued step");
+    assert_eq!(r_ask.count("driver/cue"), 0);
+}
+
+#[tokio::test]
+async fn full_access_preserves_uncertain_delivery_pause() {
+    let (full_agent, full_pid) = saved_agent(apex_core::Access::Full);
+    fn uncertain(_: usize) -> (&'static str, u32, &'static str) { ("uncertain", 1, "lost") }
+    let mut r = rig(decider(|n, r| {
+        Ok(prop(view_of(r), if n == 0 { press("e2") } else { done() }))
+    }, false), Level::Supervised, true, world(library, uncertain), move |p| {
+        with_vision(true)(p);
+        p.deps.general = true;
+        let a = full_agent.clone();
+        p.deps.saved_agents = Arc::new(move || vec![a.clone()]);
+    }).await;
+    r.autopilot.store(true, Ordering::SeqCst);
+    r.core.lock().unwrap().profile = Some(full_pid);
+    goal(&mut r.app, "I'm finished with this place, get rid of my profile here").await;
+    let seen = r.app.until(|e| e["event"] == "phase" && e["phase"] == "held").await;
+    assert!(!seen.is_empty(), "uncertain delivery must still pause under Full Access");
+    assert_eq!(r.count("driver/act"), 1, "uncertain action must never be retried");
+}
+
+#[tokio::test]
+async fn vision_withheld_emits_text_only_warning_once_and_recovers() {
+    let acts = AtomicUsize::new(0);
+    let reply: Arc<Reply> = Arc::new(move |m, p| match m {
+        "driver/target" => Some(json!({"app":"Safari","window_title":"Page","bound":true,"bundle_id":"com.apple.Safari","pid":7,
+            "preserved":p["preserve_window"]==true})),
+        "driver/observe" => {
+            let mut o = observation(p["view"].as_u64().unwrap());
+            o["app"] = json!("Safari");
+            o["elements"] = library(acts.load(Ordering::SeqCst));
+            // Simulate Screen Recording off for the first 2 acts, then enabled.
+            if p["detail"] == "ax+safe-image-v1" && acts.load(Ordering::SeqCst) >= 2 {
+                o["image"] = json!({"format":"jpeg","base64":"AQID"});
+            }
+            Some(o)
+        }
+        "driver/act" => {
+            acts.fetch_add(1, Ordering::SeqCst);
+            Some(json!({"action_id":p["binding"]["action_id"],"view":p["binding"]["view"],
+                "status":"not_checked","effects":1,"detail":"not_checked","next_view":null}))
+        }
+        _ => default_reply(m, p),
+    });
+    let mut r = planned(|n, _| if n < 2 { press("e1") } else { done() }, reply, true).await;
+    goal(&mut r.app, LOOK).await;
+    let seen = r.app.goal_over().await;
+    let text_only_notices: Vec<_> = seen.iter()
+        .filter(|e| e["event"] == "shelf"
+            && e["message"]["spans"][0]["text"].as_str().is_some_and(|t| t.contains("text-only")))
+        .collect();
+    assert_eq!(text_only_notices.len(), 1, "text-only notice should appear once per degraded stretch");
+    assert_eq!(r.count("driver/act"), 2);
+}

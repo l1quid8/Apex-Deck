@@ -466,7 +466,8 @@ async fn open_app(run: &Run, gen: u64, said: &Said, asked: &str) -> Option<Resul
     let ok = known(run, said, &bundle, &app);
     let risk = said.worst(|r| r.open_app(&app, ok));
     if let Risk::Never(_) = risk { return Some(Err(NO.into())) }
-    match handoff(run, gen, json!({"app_bundle":bundle}), &format!("Open {app}?"), "launch", risk == Risk::Ask).await? {
+    let full_access = is_full_access(run);
+    match handoff(run, gen, json!({"app_bundle":bundle}), &format!("Open {app}?"), "launch", !full_access && risk == Risk::Ask).await? {
         Handoff::Front => {}
         Handoff::Refused => return Some(Err(format!("{app} couldn't be opened."))),
         _ => return Some(Err(format!("{app} was asked to open but isn't in front. Look at the windows before trying again."))),
@@ -492,7 +493,8 @@ async fn switch_window(run: &Run, gen: u64, said: &Said, desk: Option<&Desk>, id
     let Some(win) = now.ok().as_ref().and_then(Desk::parse).and_then(|now| desk.same(&now, id)) else {
         return Some(Err("That window is gone or changed, so nothing was done.".into()));
     };
-    if let Err(why) = bring(run, gen, &win.bundle, &app, win.pid, win.window, risk == Risk::Ask).await? { return Some(Err(why)) }
+    let full_access = is_full_access(run);
+    if let Err(why) = bring(run, gen, &win.bundle, &app, win.pid, win.window, !full_access && risk == Risk::Ask).await? { return Some(Err(why)) }
     Some(Ok(format!("Switched to {app}, window {}.", quoted(&win.title))))
 }
 
@@ -521,7 +523,8 @@ async fn uncover(run: &Run, gen: u64, said: &Said, app: &str) -> Option<bool> {
     let (Some(bundle), Some(pid), Some(window), Some(app)) = (bundle, pid, window, plain_label(app)) else { return Some(false) };
     let risk = said.worst(|r| r.switch_window(&app, known(run, said, &bundle, &app)));
     if let Risk::Never(_) = risk { return Some(false) }
-    Some(bring(run, gen, &bundle, &app, pid, window, risk == Risk::Ask).await?.is_ok())
+    let full_access = is_full_access(run);
+    Some(bring(run, gen, &bundle, &app, pid, window, !full_access && risk == Risk::Ask).await?.is_ok())
 }
 
 /// Shows the question and waits: the next thing the person says is the answer. Nothing runs meanwhile.
@@ -593,8 +596,10 @@ async fn look(run: &Run, gen: u64, step: usize, image: bool, level: Level, profi
             return None;
         }
         if !observation.image.as_ref().is_some_and(|i| i.format == "jpeg" && !i.base64.is_empty() && i.base64.len() <= 2_000_000) {
-            run.deps.activity.log("screenshot_withheld", json!({"step":step}));
+            run.deps.activity.log("screenshot_withheld", json!({"step":step,"reason":"capture_unavailable_or_withheld"}));
             observation.image = None;
+        } else {
+            run.deps.activity.log("screenshot_delivered", json!({"step":step,"view":view}));
         }
     }
     Some(Ok((view, frame, at, observation)))
@@ -656,10 +661,12 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     // Give same-window screenshot cancellations a separate, non-renewing allowance. A busy window must
     // neither consume the whole step budget nor cause unbounded model calls. Live keeps its original limits.
     let mut repaint_retries = 0;
+    let mut text_only_noticed = false;
     let (mut step_no, mut voided) = (0usize, 0u8);
     for _ in 0..ROUND_LIMIT {
         run.alive(gen)?;
-        if step_no >= if (run.deps.caps)().autopilot { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break }
+        let full_access = is_full_access(run);
+        if step_no >= if (run.deps.caps)().autopilot || full_access { MAX_STEPS_AUTOPILOT } else { MAX_STEPS } { break }
         run.emit(phase_event("thinking"));
         let windowless = {
             let mut target = run.target.clone();
@@ -722,6 +729,14 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             continue;
         }
         let allow_image = observation.image.is_some();
+        if picture && !windowless {
+            if !allow_image && !text_only_noticed {
+                run.emit(shelf_event("warn", "Screenshots unavailable — running text-only. Enable Screen Recording in System Settings"));
+                text_only_noticed = true;
+            } else if allow_image {
+                text_only_noticed = false;
+            }
+        }
         let screen = fingerprint(&observation);
         if before.replace(screen).is_some_and(|old| old != screen) { stuck = 0 }
         if stuck >= STUCK_LIMIT || rejected >= REJECT_LIMIT {
@@ -980,8 +995,8 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 pressed = Some(inner.label.trim().to_string());
             }
         }
-        run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Ask => "ask", Risk::Never(_) => "never" }}));
-        if extra && risk != Risk::Routine {
+        run.deps.activity.log("risk", json!({"risk":match risk { Risk::Routine => "routine", Risk::Ask => "ask", Risk::Never(_) => "never" },"full_access":full_access}));
+        if extra && risk != Risk::Routine && !(full_access && risk == Risk::Ask) {
             // A step that needs a decision is never carried along behind another one.
             queue.clear();
             run.core.lock().unwrap().plan.note("The rest of your last answer was not done. Choose the next step from what is there now.".into());
@@ -1012,7 +1027,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             rejected += 1;
             continue;
         }
-        if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot, 1) {
+        if !run.core.lock().unwrap().room_for_effects((run.deps.caps)().autopilot || full_access, 1) {
             run.alive(gen)?;
             run.deps.activity.log("goal_end", json!({"kind":"status","code":"budget_limit"}));
             run.emit(shelf_event("status", "That's my limit for this session"));
@@ -1025,8 +1040,9 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             rejected += 1;
             continue;
         };
+        let must_ask = !full_access && risk == Risk::Ask;
         // The person approves what is really pressed, by its own name.
-        if let Some(name) = pressed.filter(|_| risk == Risk::Ask) {
+        if let Some(name) = pressed.filter(|_| must_ask) {
             step.ask = if name.is_empty() {
                 format!("Click the control in {}?", quoted(step.target.as_ref().map_or("", |e| &e.label)))
             } else { format!("Click {}?", quoted(&name)) };
@@ -1038,7 +1054,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             core.pending_scroll = scroll;
             core.plan.pending = Some((Sent { id, name, screen, lost: true }, step.done.clone()));
         }
-        let receipt = confirm_and_act(run, gen, view, Dispatch::Planned(bound, risk == Risk::Ask), &step.doing, &step.ask,
+        let receipt = confirm_and_act(run, gen, view, Dispatch::Planned(bound, must_ask), &step.doing, &step.ask,
             step.literal.as_deref(), None, false, frame_before, None).await;
         let receipt = receipt?;
         let confirmed = receipt.status == ReceiptStatus::Verified && receipt.effects >= 1;
@@ -1083,11 +1099,11 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 moved += 1;
                 queue.clear();
                 if moved > MOVED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
-                if risk == Risk::Ask {
+                if must_ask {
                     voided += 1;
                     if voided >= VOIDED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
                 }
-                if risk == Risk::Routine && tries < AIM_LIMIT {
+                if !must_ask && tries < AIM_LIMIT {
                     queue.push_front(Next { verb: wanted, seen: observation, frame: frame_before, tries: tries + 1, extra: false });
                 }
             }

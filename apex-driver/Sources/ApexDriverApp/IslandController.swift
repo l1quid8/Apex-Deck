@@ -645,6 +645,11 @@ final class IslandController {
         refresh()
     }
 
+    func showNotice(_ words: String, kind: ShelfKind = .warn) {
+        model.showNotice(words, kind: kind)
+        refresh()
+    }
+
     func changeSetting(_ action: RuntimeSession.Setting) {
         guard setting == nil || (action == .emergency && setting != .emergency) else { return }
         guard action != .enable || runtime == nil else { return }

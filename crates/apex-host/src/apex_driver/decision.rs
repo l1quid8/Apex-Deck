@@ -2723,15 +2723,27 @@ enum Handoff {
     Unverified,
 }
 
+/// True when the active session's selected profile maps to a saved `Access::Full` driver agent.
+/// Other access modes (`read`, `ask`, `edits`) and missing/unmatched profiles always return `false`.
+pub(super) fn is_full_access(run: &Run) -> bool {
+    let profile = run.core.lock().unwrap().profile.clone();
+    let Some(profile_id) = profile.as_deref() else {
+        return false;
+    };
+    let saved = (run.deps.saved_agents)();
+    super::agents::profile_has_full_access(&saved, profile_id)
+}
+
 /// One native open: supervised access, budget, ⌘↵ (or Autopilot), the helper's prepared request,
 /// then `driver/navigate`. It neither needs a bound window nor authorizes a keystroke, and never
 /// exposes the request or any window to a model. `None` means the goal already ended.
-/// `must_ask`: waits for ⌘↵ even under Autopilot.
+/// `must_ask`: waits for ⌘↵ even under Autopilot (ignored for `Access::Full` agents).
 async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str, must_ask: bool) -> Option<Handoff> {
+    let full_access = is_full_access(run);
     let initial_caps = (run.deps.caps)();
     let (profile, rev, budget) = {
         let core = run.core.lock().unwrap();
-        (core.profile.clone(), core.intent_revision, core.budget_left_for(initial_caps.autopilot))
+        (core.profile.clone(), core.intent_revision, core.budget_left_for(initial_caps.autopilot || full_access))
     };
     let allowed = || {
         let caps = (run.deps.caps)();
@@ -2757,7 +2769,7 @@ async fn handoff(run: &Run, gen: u64, fields: Value, ask: &str, verb: &str, must
         return None;
     }
     let (id, autopilot) = confirm_action(run, gen, ask, Some((fields, rev)), false, must_ask).await?;
-    if !allowed() || (autopilot && !(run.deps.caps)().autopilot) {
+    if !allowed() || (autopilot && !is_full_access(run) && !(run.deps.caps)().autopilot) {
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "access_changed", "Access changed, so I stopped");
         return None;
@@ -3040,14 +3052,18 @@ async fn launch_app(run: &Run, gen: u64, cancel: watch::Receiver<bool>, plan: su
 }
 
 /// `must_ask`: a consequential or unclear step (`risk`) waits for ⌘↵ under Autopilot too.
+/// Saved `Access::Full` driver agents bypass per-action approval prompts (including consequential
+/// actions) while preserving Stop, takeover, target verification, uncertain-delivery protection,
+/// and required macOS permissions.
 /// `typed`: this is the Return after a verified edit, so a declined or expired cue says the text stayed typed.
 async fn confirm_action(
     run: &Run, gen: u64, ask: &str, navigation: Option<(Value, u64)>, typed: bool, must_ask: bool,
 ) -> Option<(String, bool)> {
     let action_id = random_hex(16)?;
+    let full_access = is_full_access(run);
     // The session's own limit is Autopilot's even for a step that asks.
-    let budget = (run.deps.caps)().autopilot;
-    let autopilot = budget && !must_ask;
+    let budget = (run.deps.caps)().autopilot || full_access;
+    let autopilot = full_access || (budget && !must_ask);
     if !autopilot || navigation.is_some() {
         let slot = run.rpc.act_slot().await;
         let (answer, mut approval) = oneshot::channel();
@@ -3124,7 +3140,7 @@ async fn confirm_action(
         }
     }
     if autopilot {
-        run.deps.activity.log("approval", json!({"outcome":"autopilot"}));
+        run.deps.activity.log("approval", json!({"outcome": if full_access { "full_access" } else { "autopilot" }}));
     }
     run.alive(gen)?;
     // A capability pulled while the cue was pending voids the approval.
@@ -3135,7 +3151,8 @@ async fn confirm_action(
         run.end(gen, "warn", "supervised_revoked", "Supervised mode was switched off, so I didn't do it");
         return None;
     }
-    if autopilot && !caps.autopilot {
+    let full_access_now = is_full_access(run);
+    if autopilot && !full_access_now && !caps.autopilot {
         let rev = run.core.lock().unwrap().intent_revision;
         let _ = run.rpc.fence(false, gen, rev).await;
         run.end(gen, "warn", "autopilot_revoked", "Autopilot was switched off, so I didn't do it");

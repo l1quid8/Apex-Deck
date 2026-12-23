@@ -201,7 +201,13 @@ final class Server {
             shutdown(client, SHUT_RDWR); return
           }
           protocolStarted = true
-          Wire.send(["jsonrpc": "2.0", "id": 1, "result": ["version": 1, "pong": true, "role": "helper"] as [String: Any]], fd: client)
+          Wire.send(["jsonrpc": "2.0", "id": 1, "result": [
+            "version": 1,
+            "pong": true,
+            "role": "helper",
+            "screenCaptureAccess": CGPreflightScreenCaptureAccess(),
+            "accessibilityTrusted": ax.trusted(),
+          ] as [String: Any]], fd: client)
           shutdown(client, SHUT_RDWR)
           return
         }

@@ -114,6 +114,51 @@ enum FullDevRuntime {
         return IslandController(connections: connections, defaults: defaults)
     }
 
+    struct HelperPermissions: Equatable, Sendable {
+        let screenCaptureAccess: Bool
+        let accessibilityTrusted: Bool
+    }
+
+    static let screenRecordingSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
+
+    /// User-initiated navigation to System Settings → Privacy & Security → Screen & System Audio Recording.
+    /// Never changes permissions or initiates capture.
+    @discardableResult
+    static func openScreenRecordingSettings() -> Bool {
+        NSWorkspace.shared.open(screenRecordingSettingsURL)
+    }
+
+    /// Queries the exact authenticated Full Dev helper for non-prompting permission state.
+    /// Never changes permissions or initiates capture.
+    static func readHelperPermissions(timeout: Duration = .seconds(3)) throws -> HelperPermissions {
+        guard let wantHelper = expectedHelperPID else {
+            throw InstalledRuntime.Failure.untrusted
+        }
+        let helper = try RuntimeSocket.connect(helperSocket()) {
+            _ = try verifyPeer($0, identifier: helperID, expectedPID: wantHelper)
+        }
+        defer { helper.interrupt() }
+        let helperRequest = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "driver/ping",
+            "params": ["version": 1],
+        ] as [String: Any]) + [10]
+        try helper.sendLine(helperRequest)
+        let helperData = try helper.nextLine(timeout: timeout)
+        guard let helperObj = (try? JSONSerialization.jsonObject(with: helperData)) as? [String: Any],
+              helperObj["jsonrpc"] as? String == "2.0",
+              helperObj["id"] as? Int == 1,
+              let result = helperObj["result"] as? [String: Any],
+              result["version"] as? Int == 1,
+              result["pong"] as? Bool == true,
+              result["role"] as? String == "helper",
+              let screenCaptureAccess = result["screenCaptureAccess"] as? Bool
+        else { throw InstalledRuntime.Failure.invalidReply }
+        let accessibilityTrusted = result["accessibilityTrusted"] as? Bool ?? false
+        return HelperPermissions(screenCaptureAccess: screenCaptureAccess, accessibilityTrusted: accessibilityTrusted)
+    }
+
     /// Performs authenticated Developer ID peer handshakes, requires the kernel
     /// peer PIDs to exactly match the launcher-supervised Host and Helper,
     /// and validates protocol replies (using `nextLine()` so profile payloads
