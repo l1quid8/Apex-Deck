@@ -103,6 +103,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                                    visible: screen.visibleFrame, scale: screen.backingScaleFactor)
         }
     }
+    #elseif APEX_DRIVER_FULL_DEV
+    private let controller = FullDevRuntime.controller()
     #else
     private let controller = IslandController()
     #endif
@@ -135,6 +137,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             if getppid() != parent { exit(0) }
         }
         #else
+        #if APEX_DRIVER_FULL_DEV
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: FullDevRuntime.bundleID)
+            .allSatisfy({ $0.processIdentifier == getpid() || $0.isTerminated }) else {
+            NSLog("[Full Dev] Another Full Dev Island is open. Quit it before starting a new one.")
+            exit(1)
+        }
+        let parent = getppid()
+        guard parent > 1 else { exit(1) }
+        _ = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+            if getppid() != parent { exit(0) }
+        }
+        #endif
         var voiceParts = VoiceEngineParts()
         voiceParts.makeCloudRoute = { [weak controller] in
             guard let controller else { throw VoiceEngineError.cloudUnavailable }
@@ -411,6 +425,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         item?.length = NSStatusItem.variableLength
         item?.button?.title = PracticeRuntime.planner ? "Dev · Terra" : "Driver Dev"
         item?.button?.toolTip = PracticeRuntime.title
+        #elseif APEX_DRIVER_FULL_DEV
+        let testing = controller.qualifyingTargetID != nil
+        item?.length = NSStatusItem.variableLength
+        item?.button?.imagePosition = .imageLeading
+        item?.button?.title = testing ? " \(FullDevRuntime.menuTitle) · Testing…" : " \(FullDevRuntime.menuTitle)"
+        if let agent = controller.activeAgent {
+            let icon = AgentAvatarRenderer.menuBarImage(seed: agent.seed, color: agent.color)
+            icon.accessibilityDescription = "\(FullDevRuntime.toolTip) · \(agent.name)"
+            item?.button?.image = icon
+            item?.button?.toolTip = "\(FullDevRuntime.toolTip) · \(agent.name)"
+        } else {
+            item?.button?.image = Self.idleStatusIcon()
+            item?.button?.toolTip = FullDevRuntime.toolTip
+        }
         #else
         // The menu closes as soon as Run Test is pressed. Keep progress visible.
         let testing = controller.qualifyingTargetID != nil

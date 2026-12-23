@@ -7,6 +7,8 @@ license.workspace = true
 [features]
 # Local, signed macOS Preview only. Off by default.
 apexdriver-preview = []
+# Debug-only local full-access ApexDriver Dev-HMR peer checks. Off by default.
+driver-full-dev = []
 linux-evaluation-verifier = []
 
 [dependencies]

@@ -84,3 +84,55 @@ int apex_driver_preview_peer(int fd, int helper) {
         && uid == geteuid();
 }
 #endif
+
+#if APEX_DRIVER_FULL_DEV
+// Debug-only dedicated Full Dev peer check. Accepts only the separate Dev
+// Island and Dev Helper bundles signed by 75N5HW62JH with ApexDriverFullDev=1.
+// Production apex_driver_preview_peer remains strictly separate.
+int apex_driver_full_dev_peer(int fd, int helper) {
+    struct stat console;
+    uint32_t uid = UINT32_MAX;
+    if (stat("/dev/console", &console) || console.st_uid != geteuid() || !geteuid()) return 0;
+    const char *rule = helper
+        ? "anchor apple generic and identifier \"dev.apexdeck.unified-computer-use.dev\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverFullDev] = \"1\""
+        : "anchor apple generic and identifier \"dev.apexdeck.driver.fulldev\" and certificate leaf[subject.OU] = \"75N5HW62JH\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverFullDev] = \"1\"";
+    // Require a valid signed code object with hardened runtime and no debug
+    // entitlements, while allowing the bundle to live in the dev build folder.
+    @autoreleasepool {
+        audit_token_t token;
+        socklen_t size = sizeof(token);
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) != 0 || size != sizeof(token)) return 0;
+        uid = audit_token_to_euid(token);
+        if (uid != geteuid()) return 0;
+        NSData *data = [NSData dataWithBytes:&token length:sizeof(token)];
+        NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributeAudit: data};
+        SecCodeRef code = NULL;
+        if (SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &code) != errSecSuccess) return 0;
+        SecRequirementRef req = NULL;
+        OSStatus result = SecRequirementCreateWithString((__bridge CFStringRef)[NSString stringWithUTF8String:rule], kSecCSDefaultFlags, &req);
+        if (result == errSecSuccess) result = SecCodeCheckValidity(code, kSecCSDefaultFlags, req);
+        if (result == errSecSuccess) {
+            CFDictionaryRef raw = NULL;
+            result = SecCodeCopySigningInformation(code, kSecCSSigningInformation, &raw);
+            if (result == errSecSuccess) {
+                NSDictionary *info = CFBridgingRelease(raw);
+                uint32_t flags = [info[(__bridge NSString *)kSecCodeInfoFlags] unsignedIntValue];
+                NSDictionary *ent = info[(__bridge NSString *)kSecCodeInfoEntitlementsDict];
+                if (!(flags & 0x10000) || (flags & 0x4)) result = errSecCSUnsigned;
+                for (NSString *name in @[@"com.apple.security.get-task-allow", @"com.apple.security.cs.disable-library-validation", @"com.apple.security.cs.allow-dyld-environment-variables", @"com.apple.security.cs.allow-unsigned-executable-memory"]) {
+                    if ([ent[name] boolValue]) result = errSecCSUnsigned;
+                }
+            }
+        }
+        if (result == errSecSuccess) {
+            SecStaticCodeRef disk = NULL;
+            result = SecCodeCopyStaticCode(code, kSecCSDefaultFlags, &disk);
+            if (result == errSecSuccess) result = SecStaticCodeCheckValidity(disk, kSecCSStrictValidate | kSecCSCheckAllArchitectures, req);
+            if (disk) CFRelease(disk);
+        }
+        if (req) CFRelease(req);
+        CFRelease(code);
+        return result == errSecSuccess;
+    }
+}
+#endif

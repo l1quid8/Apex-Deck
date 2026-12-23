@@ -39,6 +39,13 @@ public enum HelperChannel {
   public static let parentAppId = "dev.apexdeck.app.dev"
   public static let helperFolder = "Apex Unified Computer Use Dev"
   public static let cursorFolder = "Apex Deck Dev"
+  #elseif APEX_DRIVER_FULL_DEV
+  public static let nightly = false
+  public static let dev = true
+  public static let helperId = "dev.apexdeck.unified-computer-use.dev"
+  public static let parentAppId = "dev.apexdeck.app.dev"
+  public static let helperFolder = "Apex Unified Computer Use Dev"
+  public static let cursorFolder = "Apex Deck Dev"
   #else
   public static let nightly = false
   public static let dev = false

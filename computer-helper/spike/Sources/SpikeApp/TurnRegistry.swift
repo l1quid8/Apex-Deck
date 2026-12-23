@@ -255,6 +255,30 @@ final class TurnRegistry {
     let pid = pid_t(audit[5])
     guard daemonServeMode(pid), let path = devDaemonPath(pid) else { return false }
     return DevDaemon.trusted(path: path)
+    #elseif APEX_DRIVER_FULL_DEV
+    #if !DEBUG
+    #error("APEX_DRIVER_FULL_DEV is debug-only")
+    #endif
+    guard status == 0, size == 32, audit[1] == geteuid(), audit[5] > 0, audit[5] <= UInt32(Int32.max) else { return false }
+    let auditData = audit.withUnsafeBytes { Data($0) }
+    let rule = """
+    anchor apple generic and identifier "dev.apexdeck.driver.fulldev.host" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists
+    """
+    var req: SecRequirement?
+    var code: SecCode?
+    var peerStatic: SecStaticCode?
+    var info: CFDictionary?
+    guard SecRequirementCreateWithString(rule as CFString, [], &req) == errSecSuccess, let req,
+      SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: auditData] as CFDictionary, [], &code) == errSecSuccess,
+      let code, SecCodeCheckValidity(code, [], req) == errSecSuccess,
+      SecCodeCopyStaticCode(code, [], &peerStatic) == errSecSuccess, let peerStatic,
+      SecStaticCodeCheckValidity(peerStatic, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), req) == errSecSuccess,
+      SecCodeCopySigningInformation(peerStatic, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+      let dict = info as? [String: Any], let flags = dict[kSecCodeInfoFlags as String] as? UInt32,
+      flags & 0x10004 == 0x10000 else { return false }
+    let rights = dict[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
+    return !["get-task-allow", "cs.disable-library-validation", "cs.allow-dyld-environment-variables",
+             "cs.allow-unsigned-executable-memory"].contains { rights["com.apple.security." + $0] as? Bool == true }
     #else
     guard status == 0, size == 32, audit[5] > 0, audit[5] <= UInt32(Int32.max),
       daemonServeMode(pid_t(audit[5])),

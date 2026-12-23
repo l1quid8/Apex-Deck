@@ -7,6 +7,7 @@
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "driver:test": "node scripts/test-apexdriver.mjs",
     "driver:dev": "node scripts/driver-dev.mjs",
+    "driver:full-dev": "node scripts/driver-full-dev.mjs",
     "crashes:testflight": "node scripts/testflight-crashes.mjs",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

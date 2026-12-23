@@ -2157,3 +2157,13 @@ pub fn preview_peer(stream: &impl std::os::fd::AsRawFd, helper: bool) -> bool {
     // SAFETY: the borrowed socket remains open throughout audit token validation.
     unsafe { apex_driver_preview_peer(stream.as_raw_fd(), i32::from(helper)) == 1 }
 }
+
+/// Debug-only peer check for the isolated Full Dev ApexDriver trio.
+#[cfg(all(target_os = "macos", debug_assertions, feature = "driver-full-dev"))]
+pub fn full_dev_peer(stream: &impl std::os::fd::AsRawFd, helper: bool) -> bool {
+    extern "C" {
+        fn apex_driver_full_dev_peer(fd: i32, helper: i32) -> i32;
+    }
+    // SAFETY: the borrowed socket remains open throughout audit token validation.
+    unsafe { apex_driver_full_dev_peer(stream.as_raw_fd(), i32::from(helper)) == 1 }
+}

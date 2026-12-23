@@ -53,9 +53,12 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=native/peer.m");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let full_dev = std::env::var_os("CARGO_FEATURE_DRIVER_FULL_DEV").is_some()
+            && std::env::var("PROFILE").as_deref() == Ok("debug");
         cc::Build::new()
             .file("native/peer.m")
             .define("APEXDRIVER_PREVIEW", if std::env::var_os("CARGO_FEATURE_APEXDRIVER_PREVIEW").is_some() { "1" } else { "0" })
+            .define("APEX_DRIVER_FULL_DEV", if full_dev { "1" } else { "0" })
             .flag("-fobjc-arc")
             .compile("provenance_peer");
         println!("cargo:rustc-link-lib=framework=Foundation");

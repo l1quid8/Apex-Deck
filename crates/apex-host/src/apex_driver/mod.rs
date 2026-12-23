@@ -57,7 +57,11 @@ enum Setting {
 // the entire channel so cancellation cannot invalidate or reuse its fd.
 async fn authenticate(channel: Channel, helper: bool) -> Option<Channel> {
     tokio::task::spawn_blocking(move || {
-        apex_provenance::preview_peer(channel.get_ref(), helper).then_some(channel)
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "driver-full-dev"))]
+        let ok = apex_provenance::full_dev_peer(channel.get_ref(), helper);
+        #[cfg(not(all(target_os = "macos", debug_assertions, feature = "driver-full-dev")))]
+        let ok = apex_provenance::preview_peer(channel.get_ref(), helper);
+        ok.then_some(channel)
     })
     .await
     .ok()
@@ -953,3 +957,6 @@ mod tests;
 
 #[cfg(all(debug_assertions, feature = "driver-practice"))]
 pub(crate) mod practice;
+
+#[cfg(all(target_os = "macos", debug_assertions, feature = "driver-full-dev"))]
+pub(crate) mod full_dev;

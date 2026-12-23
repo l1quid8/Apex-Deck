@@ -27,6 +27,10 @@ final class RuntimeSocket: @unchecked Sendable {
     func interrupt() { shutdown(fd, SHUT_RDWR) }
 
     static func connect(_ url: URL, to peer: InstalledRuntime.Peer) throws -> RuntimeSocket {
+        try connect(url) { try InstalledRuntime.verify($0, as: peer) }
+    }
+
+    static func connect(_ url: URL, verify: (Int32) throws -> Void) throws -> RuntimeSocket {
         var address = sockaddr_un()
         let path = Array(url.path.utf8) + [UInt8(0)]
         guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else { throw Failure.unavailable }
@@ -48,7 +52,7 @@ final class RuntimeSocket: @unchecked Sendable {
             guard getsockopt(channel.fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0, error == 0
             else { throw Failure.unavailable }
         }
-        try InstalledRuntime.verify(channel.fd, as: peer)
+        try verify(channel.fd)
         return channel
     }
 

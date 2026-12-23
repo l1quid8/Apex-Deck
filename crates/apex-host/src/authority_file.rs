@@ -172,6 +172,10 @@ pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     if crate::dev_hmr::is_dev_hmr_path(path) {
         return std::fs::read(path);
     }
+    #[cfg(all(target_os = "macos", debug_assertions, feature = "driver-full-dev"))]
+    if crate::apex_driver::full_dev::is_full_dev_path(path) {
+        return std::fs::read(path);
+    }
     #[cfg(target_os = "linux")]
     if plain(path) { return plain_read(path); }
     let (folder, name) = scope(path)?;
@@ -200,6 +204,10 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     #[cfg(all(debug_assertions, feature = "dev-hmr"))]
     if crate::dev_hmr::is_dev_hmr_path(path) {
+        return atomic_write(path, bytes);
+    }
+    #[cfg(all(target_os = "macos", debug_assertions, feature = "driver-full-dev"))]
+    if crate::apex_driver::full_dev::is_full_dev_path(path) {
         return atomic_write(path, bytes);
     }
     #[cfg(target_os = "linux")]

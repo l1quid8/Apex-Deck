@@ -126,9 +126,18 @@ final class DriverRegistry {
     guard getsockopt(socket, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
       size == MemoryLayout.size(ofValue: token), token.val.1 == geteuid() else { return false }
     let attributes = [kSecGuestAttributeAudit: withUnsafeBytes(of: token) { Data($0) }]
+    #if APEX_DRIVER_FULL_DEV
+    #if !DEBUG
+    #error("APEX_DRIVER_FULL_DEV is debug-only")
+    #endif
+    let rule = """
+    anchor apple generic and identifier "dev.apexdeck.driver.fulldev" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverFullDev] = "1"
+    """
+    #else
     let rule = """
     anchor apple generic and identifier "dev.apexdeck.driver" and certificate leaf[subject.OU] = "75N5HW62JH" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[ApexDriverPreview] = "1"
     """
+    #endif
     var requirement: SecRequirement?
     var code: SecCode?
     var disk: SecStaticCode?
@@ -140,9 +149,11 @@ final class DriverRegistry {
       SecStaticCodeCheckValidity(disk, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), requirement) == errSecSuccess,
       SecCodeCopySigningInformation(disk, SecCSFlags(rawValue: kSecCSSigningInformation), &raw) == errSecSuccess,
       let info = raw as? [String: Any], let flags = info[kSecCodeInfoFlags as String] as? UInt32,
-      flags & 0x10004 == 0x10000,
-      let url = info[kSecCodeInfoMainExecutable as String] as? URL,
+      flags & 0x10004 == 0x10000 else { return false }
+    #if !APEX_DRIVER_FULL_DEV
+    guard let url = info[kSecCodeInfoMainExecutable as String] as? URL,
       url.path == "/Applications/ApexDriver.app/Contents/MacOS/ApexDriverApp" else { return false }
+    #endif
     let rights = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
     return !["get-task-allow", "cs.disable-library-validation", "cs.allow-dyld-environment-variables",
              "cs.allow-unsigned-executable-memory"].contains { rights["com.apple.security." + $0] as? Bool == true }

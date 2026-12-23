@@ -1,0 +1,273 @@
+//! Debug-only isolated Full Dev coordinator for ApexDriver Dev-HMR.
+//!
+//! Uses a dedicated `~/Library/Application Support/dev.apexdeck.driver.fulldev/`
+//! directory and `driver.sock` with Developer ID mutual peer auth (`full_dev_peer`).
+//! Never compiled in release builds, never touches Stable/Nightly/Dev stores,
+//! and runs the exact production `LiveSessionCoordinator` pipeline.
+
+#[cfg(all(not(debug_assertions), feature = "driver-full-dev"))]
+compile_error!("apex-host feature `driver-full-dev` is debug-only and must never be enabled in release builds.");
+
+use super::LiveSessionCoordinator;
+use std::ffi::CStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use tokio::net::UnixListener;
+use tokio::task::JoinSet;
+
+const DATA_FOLDER: &str = "dev.apexdeck.driver.fulldev";
+const SOCKET_NAME: &str = "driver.sock";
+
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+fn real_home_dir() -> Result<PathBuf, String> {
+    unsafe {
+        let uid = libc::geteuid();
+        let mut pwd = std::mem::zeroed::<libc::passwd>();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let rc = libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            );
+            if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+                return Err("Could not resolve home directory from passwd.".into());
+            }
+            let bytes = CStr::from_ptr(pwd.pw_dir).to_bytes();
+            return Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+        }
+    }
+}
+
+/// Ensures `~/Library/Application Support/dev.apexdeck.driver.fulldev` exists,
+/// is a real owner-only directory (not a symlink), and returns its canonical path.
+pub fn ensure_data_dir() -> Result<PathBuf, String> {
+    let home = real_home_dir()?
+        .canonicalize()
+        .map_err(|e| format!("Could not resolve home directory: {e}"))?;
+    let mut current = home;
+    for (segment, mode) in [
+        ("Library", 0o700u32),
+        ("Application Support", 0o700u32),
+        (DATA_FOLDER, 0o700u32),
+    ] {
+        current = current.join(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Refusing Full Dev directory {}: must be a real directory",
+                        current.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)
+                    .map_err(|err| format!("Failed to create {}: {err}", current.display()))?;
+                std::fs::set_permissions(&current, std::fs::Permissions::from_mode(mode))
+                    .map_err(|err| format!("Failed to chmod {}: {err}", current.display()))?;
+            }
+            Err(e) => return Err(format!("Failed to inspect {}: {e}", current.display())),
+        }
+    }
+    let meta = std::fs::metadata(&current)
+        .map_err(|e| format!("Failed to stat {}: {e}", current.display()))?;
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!(
+            "Refusing Full Dev directory {}: owned by another user",
+            current.display()
+        ));
+    }
+    std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("Failed to enforce 0700 on {}: {e}", current.display()))?;
+    let canonical = current
+        .canonicalize()
+        .map_err(|e| format!("Could not canonicalize {}: {e}", current.display()))?;
+    Ok(canonical)
+}
+
+pub fn register_root(root: PathBuf) {
+    let _ = ROOT.set(root);
+}
+
+/// Returns true only when `path` sits strictly inside the registered Full Dev
+/// data directory. Prevents any fallback into Stable, Nightly, or Dev-HMR stores.
+pub fn is_full_dev_path(path: &Path) -> bool {
+    let Some(root) = ROOT.get() else {
+        return false;
+    };
+    path.starts_with(root)
+}
+
+pub fn socket_path(data: &Path) -> Result<PathBuf, String> {
+    let path = data.join(SOCKET_NAME);
+    if path.as_os_str().len() > 100 {
+        return Err(format!("Full Dev socket path too long: {}", path.display()));
+    }
+    Ok(path)
+}
+
+fn load_dev_agents(data: &Path) -> Vec<apex_core::ParticipantConfig> {
+    let path = data.join("agents.json");
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<apex_core::ParticipantConfig>>(&bytes).unwrap_or_default()
+}
+
+fn bind_listener(path: &Path) -> Result<UnixListener, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(format!(
+                "Refusing to replace non-socket path {}",
+                path.display()
+            ));
+        }
+        std::fs::remove_file(path)
+            .map_err(|e| format!("Failed to remove stale socket {}: {e}", path.display()))?;
+    }
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("Failed to bind Full Dev socket {}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("Failed to chmod socket {}: {e}", path.display()))?;
+    Ok(listener)
+}
+
+struct SocketGuard(PathBuf);
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn check_isolation() -> Result<String, String> {
+    let data = ensure_data_dir()?;
+    let sock = socket_path(&data)?;
+    let helper_socket = crate::helper_channel::socket_path()
+        .ok_or_else(|| "Helper socket path unavailable".to_string())?;
+    let info = serde_json::json!({
+        "mode": "driver-full-dev",
+        "dataDir": data,
+        "driverSocket": sock,
+        "helperId": crate::helper_channel::HELPER_ID,
+        "helperSocket": helper_socket,
+    });
+    serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
+}
+
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn install_stop_handlers() {
+    STOP_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        libc::signal(libc::SIGINT, handle_stop_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handle_stop_signal as *const () as libc::sighandler_t);
+    }
+}
+
+pub async fn serve_full_dev() -> Result<(), String> {
+    install_stop_handlers();
+    let data = ensure_data_dir()?;
+    register_root(data.clone());
+    let sock = socket_path(&data)?;
+    let listener = bind_listener(&sock)?;
+    let _guard = SocketGuard(sock.clone());
+
+    let agents_data = data.clone();
+    let saved_agents: Arc<dyn Fn() -> Vec<apex_core::ParticipantConfig> + Send + Sync> =
+        Arc::new(move || load_dev_agents(&agents_data));
+    let coordinator = LiveSessionCoordinator::new_with_agents(&data, saved_agents);
+
+    eprintln!(
+        "[Full Dev Host] Listening on {} (data={})",
+        sock.display(),
+        data.display()
+    );
+
+    let parent_pid = unsafe { libc::getppid() };
+    let mut check_tick = tokio::time::interval(std::time::Duration::from_millis(150));
+    let mut clients = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = check_tick.tick() => {
+                if STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+                    eprintln!("[Full Dev Host] Stop signal received; shutting down.");
+                    break;
+                }
+                if parent_pid > 1 && unsafe { libc::getppid() } != parent_pid {
+                    eprintln!("[Full Dev Host] Parent exited; shutting down.");
+                    break;
+                }
+            }
+            Some(_) = clients.join_next(), if !clients.is_empty() => {},
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) if clients.len() < 8 => {
+                    let coordinator = coordinator.clone();
+                    clients.spawn(async move {
+                        coordinator.serve(stream, || true).await;
+                    });
+                }
+                Ok(_) => {},
+                Err(e) => {
+                    eprintln!("[Full Dev Host] accept error: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+    clients.abort_all();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_dev_path_is_scoped_only_to_registered_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().join(DATA_FOLDER);
+        assert!(!is_full_dev_path(&root.join("driver-capabilities.json")));
+        assert!(!outside.path().starts_with(&root));
+        // Unix domain socket paths must stay within sun_path (~100 bytes).
+        let short_root = PathBuf::from("/tmp").join(DATA_FOLDER);
+        assert!(socket_path(&short_root).is_ok());
+        let long = PathBuf::from("/").join("a".repeat(120));
+        assert!(socket_path(&long).is_err());
+    }
+
+    #[test]
+    fn bind_listener_refuses_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("driver.sock");
+        std::fs::write(&file, b"not a socket").unwrap();
+        assert!(bind_listener(&file).is_err());
+        assert!(file.exists(), "refused file must not be removed");
+    }
+
+    #[test]
+    fn load_dev_agents_missing_or_invalid_returns_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_dev_agents(dir.path()).is_empty());
+        std::fs::write(dir.path().join("agents.json"), b"{bad json").unwrap();
+        assert!(load_dev_agents(dir.path()).is_empty());
+    }
+}

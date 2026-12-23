@@ -50,9 +50,17 @@ dev-computer-use = []
 # Never enabled in default, release, or packaged builds.
 dev-hmr = []
 driver-practice = ["dev-hmr", "apexdriver-preview"]
+# Debug-only local full-access ApexDriver Dev-HMR runtime. Off by default.
+driver-full-dev = ["dev-hmr", "apexdriver-preview", "apex-provenance/driver-full-dev"]
 
 # Separate native practice process. No daemon listener or installed transport.
 [[bin]]
 name = "apexdriver-practice"
 path = "src/driver_practice.rs"
 required-features = ["driver-practice"]
+
+# Separate debug-only full-access Dev-HMR host coordinator.
+[[bin]]
+name = "apexdriver-fulldev"
+path = "src/driver_full_dev.rs"
+required-features = ["driver-full-dev"]
