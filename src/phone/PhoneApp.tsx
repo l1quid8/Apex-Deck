@@ -5798,7 +5798,7 @@ function ThreadView(props: {
   const by = (id: string, live = false, model?: string | null) => {
     const who = person(id);
     const { title, subtitle } = replyHeading(props.replyNames ?? DEFAULT_REPLY_NAMES, who.display_name, props.modelName?.(id, model) ?? null);
-    return <div className="ph-by" style={{ "--agent-color": who.look.color } as CSSProperties}><Avatar seed={who.look.seed} color={who.look.color} size="sm" working={live && !asking(id)} /><span>{title}{subtitle && <small>{subtitle}</small>}</span></div>;
+    return <div className="ph-by" style={{ "--agent-color": who.look.color } as CSSProperties}><Avatar seed={who.look.seed} color={who.look.color} size="sm" working={live && !asking(id)} /><span><span className="ph-by-name">{title}</span>{subtitle && <><span className="ph-by-sep" aria-hidden="true">·</span><small>{subtitle}</small></>}</span></div>;
   };
   // The line /compact leaves, as on the desktop: tap it to read what the models now see instead.
   const compactedLine = (cut: NonNullable<Room["compaction"]>) => (

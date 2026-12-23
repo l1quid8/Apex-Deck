@@ -421,8 +421,10 @@
 .ph-was .ph-md { opacity: .55; }
 .ph-cut { font-size: 13px; color: var(--muted); border-left: 2px solid var(--line); padding: 4px 0 4px 10px; margin: 0 0 16px !important; }
 .ph-by { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
-.ph-by > span { color: var(--agent-color, var(--accent)); }
-.ph-by small { display: block; margin-top: 1px; font-size: 11px; font-weight: 400; color: var(--muted); overflow-wrap: anywhere; }
+.ph-by > span { display: flex; align-items: baseline; flex-wrap: nowrap; gap: 0 5px; min-width: 0; color: var(--agent-color, var(--accent)); }
+.ph-by-name { flex-shrink: 0; white-space: nowrap; }
+.ph-by-sep { flex-shrink: 0; font-size: 12px; font-weight: 400; color: var(--muted); opacity: 0.65; }
+.ph-by small { min-width: 0; font-size: 11px; font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ph-msg > p { font-size: 15px; line-height: 1.55; white-space: pre-wrap; }
 .ph-msg > .late-reply-label { font-size: 12px; white-space: normal; }
 .ph-msg.human { background: var(--panel-2); padding: 10px 14px; border-radius: 18px 18px 4px 18px; margin-left: auto; width: fit-content; max-width: 85%; }

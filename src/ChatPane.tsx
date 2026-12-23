@@ -3462,7 +3462,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const b = p?.backend;
     const groups = !p || replyNames === "name" ? [] : botGroups(p, b?.kind === "agent" ? reported[b.tool] ?? [] : [], b?.kind === "open_ai_compatible" ? providerModels[sourceKey(b.base_url, b.api_key_env)] ?? [] : []);
     const { title, subtitle } = replyHeading(replyNames, agentName(id), modelWords(model, groups));
-    return <span className="speaker">{title}{subtitle && <small className="speaker-model">{subtitle}</small>}</span>;
+    return <span className="speaker">{title}{subtitle && <><span className="speaker-sep" aria-hidden="true">·</span><small className="speaker-model">{subtitle}</small></>}</span>;
   };
   /** Stopping only stops Deck waiting: a picture or video the provider already started may still be billed. */
   const chargeWarning = (ids: string[]) => {
