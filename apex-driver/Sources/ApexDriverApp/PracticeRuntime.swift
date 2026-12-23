@@ -8,6 +8,9 @@ import Darwin
 /// One fresh pair of children per reveal. No listener or environment-supplied
 /// endpoint. Closing the Island closes both the command and direct Stop paths.
 final class PracticeRuntime: @unchecked Sendable {
+    // Process-local only. An offline launch must never inherit a saved subscription choice.
+    static let planner = CommandLine.arguments.dropFirst().contains("--planner")
+    static let title = planner ? "ApexDriver Dev · Codex Terra" : "ApexDriver Dev · Offline practice"
     private let lock = NSLock()
     private var stop: RuntimeSocket?
     private var helperProcess: Process?
@@ -53,9 +56,10 @@ final class PracticeRuntime: @unchecked Sendable {
                 CGEventSource.keyState(.combinedSessionState, key: 76)
         }
         controller.chooseVoice(.off)
-        controller.chooseProfile("practice")
+        let profile = planner ? "practice-codex" : "practice"
+        controller.chooseProfile(profile)
         controller.readSettings = {
-            ([.init(id: "practice", name: "Offline practice", level: "supervised")],
+            ([.init(id: profile, name: planner ? "Codex Terra" : "Offline practice", level: "supervised")],
              .init(decide: true, supervised: true))
         }
         return controller
@@ -87,6 +91,7 @@ final class PracticeRuntime: @unchecked Sendable {
             func launch(_ executable: String, _ input: FileHandle, _ output: FileHandle) throws -> Process {
                 let child = Process()
                 child.executableURL = root.appendingPathComponent(executable)
+                if Self.planner && executable == "apexdriver-practice" { child.arguments = ["--planner"] }
                 child.standardInput = input
                 child.standardOutput = output
                 child.terminationHandler = { process in

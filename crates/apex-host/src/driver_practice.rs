@@ -17,7 +17,12 @@ async fn main() {
         inherit(std::io::stdin().as_fd()),
         inherit(std::io::stdout().as_fd()),
     ) {
-        apex_host::serve_practice(app, helper).await;
+        let planner = match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+            [] => false,
+            [arg] if arg == "--planner" => true,
+            _ => std::process::exit(2),
+        };
+        apex_host::serve_practice(app, helper, planner).await;
     } else {
         std::process::exit(2);
     }

@@ -1,5 +1,6 @@
 //! Debug-only, one session per process. No service socket, settings writes,
-//! stored profiles, provider credentials, qualification or cloud voice.
+//! stored profiles, qualification or cloud voice. Offline unless both the launcher
+//! and the consent message select the subscription-backed fixture planner.
 use super::decision::*;
 use super::{read, reserve_helper, run, BufReader, Opening, Preview, UnixStream};
 use apex_core::computer_live::Element;
@@ -9,7 +10,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-pub async fn serve_practice(app: UnixStream, helper: UnixStream) {
+pub async fn serve_practice(app: UnixStream, helper: UnixStream, planner: bool) {
     let mut app = BufReader::new(app);
     let mut helper = BufReader::new(helper);
     let Ok(Some(request)) = timeout(Duration::from_secs(2), read::<Opening>(&mut app)).await else {
@@ -30,30 +31,112 @@ pub async fn serve_practice(app: UnixStream, helper: UnixStream) {
     if !matches!(held, Ok(Some(true))) {
         return;
     }
-    session.deps = Deps {
-        decider: Arc::new(Practice::default()),
+    session.deps = practice_deps(planner);
+    run(app, helper, session).await;
+}
+
+fn practice_deps(planner: bool) -> Deps {
+    let profile = if planner {
+        "practice-codex"
+    } else {
+        "practice"
+    };
+    Deps {
+        general: planner,
+        decider: if planner {
+            Arc::new(FixturePlanner)
+        } else {
+            Arc::new(Practice::default())
+        },
         caps: Arc::new(|| Capabilities {
             decide: true,
             supervised: true,
             ..Default::default()
         }),
-        profile: Arc::new(|id| {
-            (id == Some("practice")).then(|| {
-                (
-                    DecisionConfig {
-                        base_url: String::new(),
-                        route: Route::ChatCompletions,
-                        model: "practice".into(),
-                        key_name: None,
-                    },
-                    Level::Supervised,
-                    false,
-                )
-            })
+        profile: Arc::new(move |id| {
+            if id != Some(profile) {
+                return None;
+            }
+            let config = if planner {
+                DecisionConfig {
+                    base_url: "subscription://codex".into(),
+                    route: Route::Subscription,
+                    model: "gpt-6.1-terra".into(),
+                    key_name: None,
+                }
+            } else {
+                DecisionConfig {
+                    base_url: String::new(),
+                    route: Route::ChatCompletions,
+                    model: "practice".into(),
+                    key_name: None,
+                }
+            };
+            Some((config, Level::Supervised, false))
         }),
         ..Deps::inert()
-    };
-    run(app, helper, session).await;
+    }
+}
+
+// The helper independently pins the target to its own child and refuses desktop
+// and navigation calls. Keep the provider boundary text-only even on a bad reply.
+struct FixturePlanner;
+
+impl Decider for FixturePlanner {
+    fn decide<'a>(
+        &'a self,
+        config: &'a DecisionConfig,
+        request: DecisionRequest,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFut<'a, Result<Decision, DecisionError>> {
+        Box::pin(async move {
+            if !fixture_view(&request) {
+                return Err(DecisionError::Transport);
+            }
+            let result =
+                adapter_decide_with_path(config, request, cancel, std::env::var("PATH").ok())
+                    .await?;
+            if !std::iter::once(&result.proposal)
+                .chain(&result.more)
+                .all(|p| fixture_step(&p.verb))
+            {
+                return Err(DecisionError::Proposal(ProposalError::BadValue));
+            }
+            Ok(result)
+        })
+    }
+}
+
+fn fixture_view(request: &DecisionRequest) -> bool {
+    !request.allow_image
+        && request.observation.image.is_none()
+        && request.desktop_image.is_none()
+        && request.desktop.is_none()
+        && request.observation.withheld.is_none()
+        && request.observation.window_title == "Driver Dev Practice"
+}
+
+fn fixture_step(verb: &Verb) -> bool {
+    matches!(
+        verb,
+        Verb::Click { .. }
+            | Verb::Scroll { .. }
+            | Verb::ReplaceField { .. }
+            | Verb::TypeWords {
+                target: Some(_),
+                ..
+            }
+            | Verb::TypeText {
+                target: Some(_),
+                ..
+            }
+            | Verb::Wait { .. }
+            | Verb::Ask { .. }
+            | Verb::AskPerson { .. }
+            | Verb::NotFound { .. }
+            | Verb::Finish { .. }
+            | Verb::Stop { .. }
+    )
 }
 
 // Only the practice planner knows the fixture vocabulary. A repaint alone
@@ -239,6 +322,85 @@ fn plan(text: &str, elements: &[Element]) -> Verb {
 mod tests {
     use super::*;
     #[test]
+    fn only_the_text_of_an_available_practice_view_can_reach_the_model() {
+        let mut request = DecisionRequest {
+            goal: "select a row".into(),
+            intent_revision: 1,
+            last_receipt: None,
+            allow_image: false,
+            desktop: None,
+            desktop_image: None,
+            planned: Some(vec![]),
+            observation: Observation {
+                app: "Practice".into(),
+                window_title: "Driver Dev Practice".into(),
+                view: 1,
+                scene: 1,
+                image_size: [100, 100],
+                elements: vec![],
+                image: None,
+                withheld: None,
+            },
+        };
+        assert!(fixture_view(&request));
+        request.desktop = Some(serde_json::json!({"windows": []}));
+        assert!(!fixture_view(&request));
+        request.desktop = None;
+        request.desktop_image = Some(("image/jpeg".into(), "AA==".into()));
+        assert!(!fixture_view(&request));
+        request.desktop_image = None;
+        request.allow_image = true;
+        assert!(!fixture_view(&request));
+        request.allow_image = false;
+        request.observation.image = Some(apex_core::computer_live::ObservationImage {
+            format: "jpeg".into(),
+            base64: "AA==".into(),
+        });
+        assert!(!fixture_view(&request));
+        request.observation.image = None;
+        request.observation.withheld = Some(Withheld::Occluded);
+        assert!(!fixture_view(&request));
+        request.observation.withheld = None;
+        request.observation.window_title = "Unrelated window".into();
+        assert!(!fixture_view(&request));
+    }
+
+    #[test]
+    fn planner_requires_explicit_matching_consent_and_never_grants_autopilot_or_images() {
+        let offline = practice_deps(false);
+        assert!(!offline.general);
+        assert!((offline.profile)(Some("practice-codex")).is_none());
+        let planner = practice_deps(true);
+        assert!(planner.general && !(planner.caps)().autopilot);
+        assert!((planner.profile)(Some("practice")).is_none());
+        assert!((planner.profile)(None).is_none());
+        let (config, level, vision) = (planner.profile)(Some("practice-codex")).unwrap();
+        assert!(config.route == Route::Subscription && config.key_name.is_none());
+        assert!(level == Level::Supervised && !vision);
+        assert!(fixture_step(&Verb::Click {
+            target: "e1".into()
+        }));
+        for v in [
+            Verb::ClickAt { at: [1, 2] },
+            Verb::TypeText {
+                target: None,
+                value: "v1".into(),
+            },
+            Verb::PressKey {
+                keys: "return".into(),
+            },
+            Verb::OpenApp {
+                name: "Finder".into(),
+            },
+            Verb::SwitchWindow {
+                window: "w1".into(),
+            },
+        ] {
+            assert!(!fixture_step(&v));
+        }
+    }
+
+    #[test]
     fn repaint_is_not_a_selection_and_a_small_counter_change_is_visible_in_ax() {
         let mut elements = vec![
             Element {
@@ -300,7 +462,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut client, server) = UnixStream::pair().unwrap();
         let (helper, mut peer) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(serve_practice(server, helper));
+        let task = tokio::spawn(serve_practice(server, helper, false));
         client
             .write_all(b"{\"version\":1,\"op\":\"reserve\"}\n")
             .await

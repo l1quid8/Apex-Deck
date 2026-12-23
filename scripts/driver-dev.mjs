@@ -118,7 +118,7 @@ async function bundle(dir, name, component, id) {
   return bin
 }
 
-export function startDriverDev() {
+export function startDriverDev({ planner = false } = {}) {
   if (process.platform !== 'darwin') throw new Error('Driver Dev requires macOS.')
   mkdirSync(scratch, { recursive: true })
   let active
@@ -142,10 +142,11 @@ export function startDriverDev() {
       copyFileSync(join(root, 'target/debug/apexdriver-practice'), join(dir, 'apexdriver-practice'))
       copyFileSync(join(scratch, 'helper/debug/SpikeApp'), join(dir, 'SpikeApp'))
       if (!current()) return
-      const child = spawn(bin, [], { cwd: dir, stdio: 'inherit', env: environment() })
+      const child = spawn(bin, planner ? ['--planner'] : [], { cwd: dir, stdio: 'inherit', env: environment() })
       active = { child, dir }
       await once(child, 'spawn')
-      console.log('[Driver Dev] Launched practice Island pid=' + child.pid)
+      console.log('[Driver Dev] Launched ' + (planner ? 'Codex Terra' : 'offline') + ' practice pid=' + child.pid)
+      console.log('[Driver Dev] Save a native source file to restart. Ctrl-C stops the watcher.')
       child.on('exit', code => {
         if (active?.child === child) console.log('[Driver Dev] Island exited (' + code + '). Save again to relaunch.')
       })
@@ -169,10 +170,10 @@ export function startDriverDev() {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.length === 3 && process.argv[2] === '--build-only') {
     await build(components)
-  } else if (process.argv.length === 2) {
-    const stop = startDriverDev()
+  } else if (process.argv.length === 2 || (process.argv.length === 3 && process.argv[2] === '--planner')) {
+    const stop = startDriverDev({ planner: process.argv[2] === '--planner' })
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => void stop())
   } else {
-    throw new Error('Usage: npm run driver:dev -- [--build-only]')
+    throw new Error('Usage: npm run driver:dev -- [--build-only | --planner]')
   }
 }

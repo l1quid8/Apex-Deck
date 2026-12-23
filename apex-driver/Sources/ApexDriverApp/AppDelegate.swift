@@ -409,8 +409,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func updateStatusIcon() {
         #if APEX_DRIVER_PRACTICE
         item?.length = NSStatusItem.variableLength
-        item?.button?.title = "Driver Dev"
-        item?.button?.toolTip = "ApexDriver Dev · Offline practice"
+        item?.button?.title = PracticeRuntime.planner ? "Dev · Terra" : "Driver Dev"
+        item?.button?.toolTip = PracticeRuntime.title
         #else
         // The menu closes as soon as Run Test is pressed. Keep progress visible.
         let testing = controller.qualifyingTargetID != nil
@@ -832,8 +832,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         window.collectionBehavior.insert(.moveToActiveSpace)
         consent = window
         #if APEX_DRIVER_PRACTICE
-        window.title = "ApexDriver Dev · Offline practice"
-        let body = NSTextField(wrappingLabelWithString: """
+        window.title = PracticeRuntime.title
+        let body = NSTextField(wrappingLabelWithString: PracticeRuntime.planner ? """
+            This test uses your Codex subscription (gpt-6.1-terra). It sends your instructions, practice window controls and text, and step results to OpenAI. Use sample data only. No screenshots or microphone audio are sent.
+
+            Try “Select Blue cable, put test in Note, then click Apply once.” Approve each action with ⌘↵. Esc declines. Double Esc stops.
+
+            Only the practice window can be controlled. Saving code closes this session and starts fresh.
+            """ : """
             This session controls only its own practice window. No microphone or paid model is used.
 
             Try “select Blue cable”, then “Type test into Note”. Approve clicks, typing and scrolling with ⌘↵. Esc declines.
@@ -847,7 +853,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         body.frame = NSRect(x: 20, y: 65, width: controller.liveMedia ? 480 : 360, height: controller.liveMedia ? 455 : 340)
         let start = NSButton(title: "Start Preview", target: self, action: #selector(consentGiven))
         #if APEX_DRIVER_PRACTICE
-        start.title = "Start Practice"
+        start.title = PracticeRuntime.planner ? "Use Codex" : "Start Practice"
         #endif
         let decline = NSButton(title: "Not Now", target: self, action: #selector(consentDeclined))
         decline.keyEquivalent = "\u{1b}"

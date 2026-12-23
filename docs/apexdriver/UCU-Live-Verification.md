@@ -12,7 +12,19 @@
 
 ## 1 / How to use this packet
 
-### Interactive Dev HMR on macOS
+### Test the planner on save (macOS)
+
+For offline feedback, run `npm run driver:test -- --planner --watch` from this checkout. It reruns the Host planning replays and adapter policy tests after Rust edits, including the moving window, changed focus, premature finish and 26-action memory checks. A missing required case fails the run. The tests simulate the model and helper. They require neither Mac permissions nor a subscription.
+
+For interactive tests, double-click **scripts/ApexDriver Planner.command** or run `npm run driver:dev -- --planner`. This is a native rebuild and restart on save. It doesn't replace the installed Preview. Use only one practice launcher at a time and stop any active Preview session first.
+
+1. Sign in to the Codex CLI with a subscription. The launcher needs the same Mac permissions as offline practice below. Look for **Dev · Terra** in the menu bar. Choose **Use Codex** only if you want to send sample instructions, practice control text, step history and results to OpenAI using subscription quota. There is no API key fallback.
+2. Open the Island keyboard. Try “Select Blue cable, put test in Note, then click Apply once.” Approve one action at a time with ⌘↵. Check the row, Note contents and **Applied 1** in the practice window. Treat missing or repeated effects as failures even if the Island says it finished. Try reversing the selection and changing the note. Esc declines and double Esc stops.
+3. Save a Swift or Rust source file while a cue is pending. Check that the first window closes and the new one asks for consent with no previous work. A failed build stays closed. Press Ctrl-C in Terminal to stop the watcher.
+
+The interactive test uses the real Host and Codex Terra adapter with Accessibility text from a disposable child window. It sends no desktop list, screenshots or audio. It cannot test cross-app handoffs, global key presses, image decisions or Live steering. Use the signed Preview for those. Neither test changes installed settings or qualifies a model for Preview.
+
+### Offline interactive Dev HMR on macOS
 
 Double-click `scripts/ApexDriver Dev.command` in the checkout you are editing or run `npm run driver:dev`. This launches the native companion alone and works alongside an open Deck. To run it with the isolated Dev-HMR desktop instead, set `APEX_DRIVER_HMR=1` in the Dev-HMR launch environment. The desktop integration requires the local debug daemon and the verified Dev-HMR data directory. Leave the installed Preview session stopped so there is only one active approval cue. Use one launcher at a time.
 

@@ -535,6 +535,11 @@ final class LiveSession: @unchecked Sendable {
   }
 
   private func run(_ method: String, _ p: [String: Any]) -> Reply {
+    #if APEX_DRIVER_PRACTICE
+    // Even an exact command must not enumerate the desktop or open another app.
+    guard ["driver/target", "driver/observe", "driver/act", "driver/dial", "driver/idle"].contains(method)
+    else { return .fail("not_allowed") }
+    #endif
     switch method {
     case "driver/target": return target(p)
     case "driver/observe": return observe(p)
@@ -1212,6 +1217,13 @@ final class LiveSession: @unchecked Sendable {
       guard LiveKeys.isCombo(keys) else { return fail("refused", "bad_proposal") }
       act = (into as? String).map { .pressKeyIn(ref: $0, keys: keys) } ?? .pressKey(keys: keys)
     }
+    #if APEX_DRIVER_PRACTICE
+    // Restrict the decoded effect, including native operations from the exact command path.
+    switch act {
+    case .click, .scroll, .replace, .typeText(.some, _): break
+    default: return fail("refused", "bad_proposal")
+    }
+    #endif
     let pg = binding.planningGeneration
     func gate() -> (open: Bool, frame: Frame) {
       lock.lock(); defer { lock.unlock() }
