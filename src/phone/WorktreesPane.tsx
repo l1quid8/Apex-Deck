@@ -9,8 +9,8 @@ import type { RoomOptions, Worktree, WorktreeAdd, WorktreeList } from "../types"
 import { worktreeErrorMessage } from "../RightWorktrees";
 import { mountWorktree } from "../worktreeMount";
 import { copyText } from "../copyText";
-import { preferredFolder, useWorktreePreferences } from "../worktreePreferences";
-import { hasChanges, newWorktreeFolder, projectTop, shortPath, startFrom, worktreeActions, worktreeRow } from "./worktrees";
+import { folderOverride, preferredFolder, useWorktreePreferences } from "../worktreePreferences";
+import { hasChanges, projectTop, shortPath, startFrom, worktreeActions, worktreeRow } from "./worktrees";
 
 export interface WorktreesState {
   listing: WorktreeList | null; mounted: string; error: string; load(): Promise<void>;
@@ -137,7 +137,7 @@ export function WorktreesPane(props: {
   // New worktrees go beside the whole project, also from a thread in one of its subfolders.
   const top = projectTop(listing, props.root);
   const prefs = useWorktreePreferences(props.backend, true);
-  const folderFor = (branch: string) => preferredFolder(prefs, top, branch) ?? newWorktreeFolder(top, branch);
+  const folderFor = (branch: string) => preferredFolder(prefs, top, branch);
   // This thread's copies first, then any that need you, as the Mac lists the rest.
   const rank = (item: Worktree) => item.copy?.thread === props.thread ? 0 : item.copy?.state === "needs_you" ? 1 : 2;
   const copies = items.filter((item) => item.copy).sort((a, b) => rank(a) - rank(b));
@@ -216,7 +216,7 @@ export function WorktreesPane(props: {
           <p className="ph-sheet-text">{ask.item.copy?.bot}’s copy has changes that never folded back. Discarding deletes the copy and all its changes.</p>
           <div className="ph-wt-sheet-list"><SheetRow danger label="Discard copy" disabled={busy} onClick={() => void run(() => props.backend.worktreeRemove(props.root, ask.item.path, true))} /></div>
         </>}
-        {ask.kind === "add" && <form className="ph-wt-form" onSubmit={(event) => { event.preventDefault(); if (request.branch.trim()) void run(() => props.backend.worktreeAdd(props.root, { ...request, branch: request.branch.trim(), base: request.newBranch ? request.base || null : null, folder: request.folder || folderFor(request.branch) })); }}>
+        {ask.kind === "add" && <form className="ph-wt-form" onSubmit={(event) => { event.preventDefault(); if (request.branch.trim()) void run(() => props.backend.worktreeAdd(props.root, { ...request, branch: request.branch.trim(), base: request.newBranch ? request.base || null : null, folder: folderOverride(prefs, top, request.branch, request.folder) })); }}>
           <label className="ph-label">Branch<input value={request.branch} autoCapitalize="off" autoCorrect="off" spellCheck={false} enterKeyHint="next"
             onChange={(event) => { const branch = event.target.value; setRequest((now) => ({ ...now, branch })); }} /></label>
           <div className="ph-segment" role="radiogroup" aria-label="Branch source">

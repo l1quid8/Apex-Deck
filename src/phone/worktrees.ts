@@ -70,18 +70,7 @@ export function worktreeActions(item: Worktree, mounted: string) {
   };
 }
 
-/** Where a new worktree goes unless the person changes it: <project>-worktrees/<branch>, beside the project. */
-export function newWorktreeFolder(root: string, branch: string): string {
-  const clean = root.replace(/[\\/]+$/, "").replaceAll("\\", "/");
-  const cut = clean.lastIndexOf("/");
-  return `${clean.slice(0, cut)}/${clean.slice(cut + 1)}-worktrees/${branch.trim().replaceAll("/", "-")}`;
-}
-
-/**
- * The project folder new worktrees go beside: the main checkout as the Mac lists it, so a thread in a
- * subfolder or in another worktree still suggests <project>-worktrees, as the Mac's tab does. Then the
- * listed top folder, and the thread's own folder only until the Mac has answered.
- */
+/** Use the main checkout name even when the thread is in a subfolder or another worktree. */
 export function projectTop(listing: Pick<WorktreeList, "root" | "items"> | null, threadFolder: string): string {
   return listing?.items.find((item) => item.main)?.path || listing?.root || threadFolder;
 }

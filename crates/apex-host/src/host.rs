@@ -7279,9 +7279,10 @@ impl Host {
         let _ = no_reboot;
         Ok(serde_json::json!({ "trusted": true, "epoch": epoch, "trusted_at_ms": now_ms }))
     }
-    pub async fn worktree_managed(&self) -> Result<Vec<worktrees::managed::Managed>, String> {
+    pub async fn worktree_managed(&self) -> Result<Vec<worktrees::managed::Summary>, String> {
         let data = self.paths.data.clone();
-        tokio::task::spawn_blocking(move || worktrees::managed::list(&data))
+        let workspaces = self.session()?.and_then(|session| session.workspaces).unwrap_or_default();
+        tokio::task::spawn_blocking(move || worktrees::managed::inventory(&data, &workspaces))
             .await.map_err(|e| e.to_string())?
     }
 

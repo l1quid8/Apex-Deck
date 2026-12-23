@@ -62,6 +62,82 @@ pub fn list(data: &Path) -> Result<Vec<Managed>, String> {
     Ok(rows)
 }
 
+/// Discovery is read-only. Only the private registry above feeds cleanup.
+#[derive(Serialize)]
+pub struct Summary {
+    pub project: PathBuf,
+    pub path: PathBuf,
+    pub branch: String,
+    pub managed: bool,
+}
+
+pub fn inventory(data: &Path, workspaces: &[serde_json::Value]) -> Result<Vec<Summary>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut projects = BTreeSet::new();
+    let mut rows = BTreeMap::new();
+    for item in list(data)? {
+        projects.insert(item.project.clone());
+        rows.insert(
+            fs_canonical(&item.path).unwrap_or_else(|| item.path.clone()),
+            Summary {
+                project: item.project,
+                path: item.path,
+                branch: item.branch,
+                managed: true,
+            },
+        );
+    }
+    for workspace in workspaces {
+        if workspace["hostId"].as_str().is_some_and(|id| id != "local") {
+            continue;
+        }
+        if let Some(path) = workspace["path"].as_str().filter(|s| !s.is_empty()) {
+            projects.insert(PathBuf::from(path));
+        }
+    }
+
+    let tasks = data.join("apex-agent/tasks");
+    let mut seen = BTreeSet::new();
+    for project in projects {
+        let Some(key) = fs_canonical(&project) else {
+            continue;
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        // Skip status: this view needs only Git's registry, even for large repos.
+        let Ok((_, repos)) = repos(data, &project, &tasks, |_| true) else {
+            continue;
+        };
+        for repo in repos {
+            let Some(main) = repo.items.first().map(|item| PathBuf::from(&item.path)) else {
+                continue;
+            };
+            for item in repo.items {
+                let path = PathBuf::from(item.path);
+                let Some(key) = fs_canonical(&path) else {
+                    continue;
+                };
+                seen.insert(key.clone());
+                if item.main || item.prunable || !path.is_dir() {
+                    continue;
+                }
+                let branch = item.branch.unwrap_or_else(|| "Detached HEAD".into());
+                // A managed checkout may have switched branches since creation.
+                rows.entry(key)
+                    .and_modify(|row| row.branch = branch.clone())
+                    .or_insert_with(|| Summary {
+                        project: main.clone(),
+                        path,
+                        branch,
+                        managed: false,
+                    });
+            }
+        }
+    }
+    Ok(rows.into_values().collect())
+}
+
 pub fn register(data: &Path, main: &Path, row: &Worktree) -> Result<(), String> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 16];

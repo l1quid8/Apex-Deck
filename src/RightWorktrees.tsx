@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Backend } from "./backend";
-import { pathBase, pathDir, trimTrailingSlash } from "./paths";
 import type { Worktree, WorktreeAdd, WorktreeList } from "./types";
-import { preferredFolder, useWorktreePreferences } from "./worktreePreferences";
+import { folderOverride, preferredFolder, useWorktreePreferences } from "./worktreePreferences";
 import { copyText } from "./copyText";
 
 const shorten = (path: string) => path.length > 48 ? `…${path.slice(-47)}` : path;
@@ -62,7 +61,7 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
   const doAdd = async () => {
     if (!root || !backend) return;
     setBusy("add"); setError("");
-    try { await backend.worktreeAdd(root, { ...request, folder }); setAdding(false); setRequest(initialRequest()); await load(); }
+    try { await backend.worktreeAdd(root, { ...request, folder: folderOverride(prefs, rootPath, request.branch, request.folder) }); setAdding(false); setRequest(initialRequest()); await load(); }
     catch (reason) { const message = worktreeErrorMessage(reason); setError(message); if (message === OLD_SERVICE) setAdding(false); }
     finally { setBusy(""); }
   };
@@ -90,10 +89,9 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
   };
   if (!root) return <p className="muted right-panel-empty">This project has no folder.</p>;
   if (!backend) return <p className="muted right-panel-empty">This project machine is unavailable.</p>;
-  const rootPath = trimTrailingSlash(worktreeHome(listing, root)).replaceAll("\\", "/");
+  const rootPath = worktreeHome(listing, root);
   const folder = request.folder ?? (request.branch
     ? preferredFolder(prefs, rootPath, request.branch)
-      ?? [pathDir(rootPath), pathBase(rootPath) + "-worktrees", request.branch.replaceAll("/", "-")].join("/")
     : "");
   return <section className="right-worktrees" aria-label="Git worktrees">
     <header className="right-worktrees-toolbar">

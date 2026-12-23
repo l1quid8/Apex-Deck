@@ -250,11 +250,28 @@ pub(crate) fn list_except(project_data: &Path, project: &Path, task_dir: &Path, 
     let items = repos.into_iter().flat_map(|repo| repo.items).collect();
     Ok(WorktreeList { root, items, check_command: None })
 }
+fn checkout_folder(home: Option<&Path>, main: &Path, branch: &str, folder: Option<&str>) -> Result<PathBuf, String> {
+    let path = match folder.filter(|s| !s.trim().is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from("~/.deck/worktrees")
+            .join(main.file_name().ok_or("Missing repository name")?)
+            .join(branch.replace('/', "-")),
+    };
+    if let Ok(relative) = path.strip_prefix("~") {
+        return Ok(home.ok_or("Cannot locate the project host's home folder.")?.join(relative));
+    }
+    Ok(path)
+}
+
 pub fn add(project_data: &Path, project: &Path, req: AddRequest) -> Result<Worktree, String> {
     add_configured(project_data, project, req, false)
 }
 
 pub fn add_configured(project_data: &Path, project: &Path, req: AddRequest, fetch: bool) -> Result<Worktree, String> {
+    add_in_home(project_data, project, req, fetch, std::env::home_dir().as_deref())
+}
+
+fn add_in_home(project_data: &Path, project: &Path, req: AddRequest, fetch: bool, home: Option<&Path>) -> Result<Worktree, String> {
     let branch = req.branch.trim();
     if branch.is_empty()
         || !git(project_data,
@@ -273,12 +290,8 @@ pub fn add_configured(project_data: &Path, project: &Path, req: AddRequest, fetc
         .first()
         .ok_or("Git did not report a main worktree.")?;
     let main_path = Path::new(&main.path);
-    let parent = main_path.parent().unwrap_or(main_path);
-    let name = main_path.file_name().unwrap_or_default().to_string_lossy();
-    let default = parent
-        .join(format!("{name}-worktrees"))
-        .join(branch.replace('/', "-"));
-    let folder = req.folder.map(PathBuf::from).unwrap_or(default);
+    // Resolve ~ on the project host, which can differ from the phone or desktop.
+    let folder = checkout_folder(home, main_path, branch, req.folder.as_deref())?;
     if std::fs::symlink_metadata(&folder).is_ok() {
         return Err("That folder already exists.".into());
     }
@@ -505,6 +518,51 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    // Keep default-folder tests inside the temporary repository fixture.
+    fn add(data: &Path, project: &Path, request: AddRequest) -> Result<Worktree, String> {
+        add_in_home(data, project, request, false, project.parent())
+    }
+
+    #[test]
+    fn discovery_is_read_only_and_deduplicates_local_projects() {
+        use serde_json::json;
+        let data = crate::project_process::TestDataDir::new();
+        let data = data.path();
+        let (temp, root, _) = repo();
+        let old = temp.path().join("repo-worktrees").join("old");
+        let other = temp.path().join("elsewhere");
+        for (branch, path) in [("old", &old), ("other", &other)] {
+            git(data, &root, &["worktree".into(), "add".into(), "-b".into(), branch.into(), arg(path)]).unwrap();
+        }
+        fs::write(old.join("local"), "untouched").unwrap();
+        let projects = [json!({"path": root}), json!({"path": other, "hostId":"local"}), json!({"path":temp.path().join("missing")})];
+        assert!(managed::inventory(data, &[json!({"path":root, "hostId":"remote"})]).unwrap().is_empty());
+        let rows = managed::inventory(data, &projects).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.managed));
+        assert!(managed::list(data).unwrap().is_empty());
+
+        let new = add(data, &root, AddRequest { branch:"feat/new".into(), new_branch:true, base:None, folder:None }).unwrap();
+        assert!(same_path(Path::new(&new.path), &temp.path().join(".deck/worktrees/repo/feat-new")));
+        let rows = managed::inventory(data, &projects).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().filter(|row| row.managed).count(), 1);
+        managed::cleanup(data, 1, Path::new(&new.path), |_| false);
+        assert_eq!(fs::read_to_string(old.join("local")).unwrap(), "untouched");
+        assert!(other.join("seed").exists());
+    }
+
+    #[test]
+    fn host_expands_tilde_and_preserves_explicit_paths() {
+        let home = Temp::new();
+        let root = home.path().join("repo");
+        let folder = |value| checkout_folder(Some(home.path()), &root, "feat/topic", value).unwrap();
+        assert_eq!(folder(None), home.path().join(".deck/worktrees/repo/feat-topic"));
+        assert_eq!(folder(Some("~/.deck/worktrees/repo/feat-topic")), folder(None));
+        assert_eq!(folder(Some("~/custom/folder")), home.path().join("custom/folder"));
+        assert_eq!(folder(root.to_str()), root);
+    }
+
     fn repo() -> (Temp, PathBuf, PathBuf) {
         let temp = Temp::new();
         let root = temp.path().join("repo");

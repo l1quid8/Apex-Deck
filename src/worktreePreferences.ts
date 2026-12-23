@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import type { Backend } from "./backend";
 
+export const DEFAULT_WORKTREE_ROOT = "~/.deck/worktrees";
+
 export interface WorktreePreferences {
   root: string;
   fetch: boolean;
@@ -46,10 +48,18 @@ export function useWorktreePreferences(backend: Backend | null, visible: boolean
 }
 
 const normalized = (path: string) => path.trim().replaceAll("\\", "/").replace(/\/+$/, "");
-export function preferredFolder(prefs: WorktreePreferences, project: string, branch: string) {
+function configuredRoot(prefs: WorktreePreferences, project: string) {
   const key = normalized(project);
   const env = prefs.environments.find(e => normalized(e.project) === key && e.root.trim());
-  const root = (env?.root || prefs.root).trim();
-  if (!root) return null;
-  return [normalized(root), key.split("/").pop(), branch.trim().replaceAll("/", "-")].join("/");
+  return (env?.root || prefs.root).trim();
+}
+
+export function preferredFolder(prefs: WorktreePreferences, project: string, branch: string) {
+  const root = configuredRoot(prefs, project) || DEFAULT_WORKTREE_ROOT;
+  return [normalized(root), normalized(project).split("/").pop(), branch.trim().replaceAll("/", "-")].join("/");
+}
+
+// A null folder asks the host to choose its default. Older hosts do not expand ~.
+export function folderOverride(prefs: WorktreePreferences, project: string, branch: string, chosen: string | null) {
+  return chosen ?? (configuredRoot(prefs, project) ? preferredFolder(prefs, project, branch) : null);
 }

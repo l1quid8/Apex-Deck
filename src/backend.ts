@@ -174,7 +174,7 @@ export interface Backend extends ArtifactUpdateStore {
   fileDuplicate(root: string, path: string): Promise<string>;
   fileTrash(root: string, path: string): Promise<void>;
   botCopiesSetCheck(root: string, cmd: string | null): Promise<void>;
-  worktreeManaged(): Promise<{ project: string; path: string; branch: string }[]>;
+  worktreeManaged(): Promise<{ project: string; path: string; branch: string; managed: boolean }[]>;
   worktreeList(path: string): Promise<WorktreeList>;
   worktreeAdd(path: string, request: WorktreeAdd): Promise<import("./types").Worktree>;
   worktreeRemove(path: string, worktree: string, force: boolean): Promise<void>;

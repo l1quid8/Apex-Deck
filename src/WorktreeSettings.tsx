@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Backend } from "./backend";
 import type { AppSettings } from "./settings";
-import { readWorktrees, type WorktreePreferences } from "./worktreePreferences";
+import { DEFAULT_WORKTREE_ROOT, readWorktrees, type WorktreePreferences } from "./worktreePreferences";
 import { copyText } from "./copyText";
 
 function Row({ label, note, children }: { label: string; note: string; children: ReactNode }) {
@@ -47,8 +47,8 @@ export function WorktreeSettings({ backend, settings, onChange }: {
     {general ? <>
       <h3>Creation and cleanup</h3>
       <div className="settings-card">
-        <Row label="Worktree root" note="Leave blank to create copies beside each project.">
-          <input type="text" aria-label="Worktree root" placeholder="Default location" value={prefs.root}
+        <Row label="Worktree root" note="Leave blank to use the default location on this machine.">
+          <input type="text" aria-label="Worktree root" placeholder={DEFAULT_WORKTREE_ROOT} value={prefs.root}
             onChange={e => save({ root: e.target.value })} />
         </Row>
         {toggle("fetch", "Fetch before creating worktrees", "Check the remote for newer commits before creating a worktree.")}
@@ -62,18 +62,19 @@ export function WorktreeSettings({ backend, settings, onChange }: {
         </Row>
         {toggle("ask", "Ask before deleting worktrees", "Applies to worktrees you delete yourself. Deck always asks before discarding changes.")}
       </div>
-      <h3>Managed worktrees <button aria-label="Refresh managed worktrees" disabled={busy} onClick={() => void refresh()}>↻</button></h3>
+      <h3>Worktrees on this machine <button aria-label="Refresh worktrees" disabled={busy} onClick={() => void refresh()}>↻</button></h3>
+      <p className="muted">Deck finds worktrees in known projects. Discovered copies stay in place and are excluded from automatic cleanup.</p>
       <div className="settings-card">
         {(message || busy || !rows.length) && <div role="status" className="settings-row muted">{message || (busy ? "Loading…" : "No worktrees yet")}</div>}
         {rows.map(row => <div className="settings-row" key={row.path}>
-          <div className="settings-label"><strong>{row.branch}</strong><small className="mono">{row.path}</small></div>
+          <div className="settings-label"><strong>{row.branch}</strong><small>{row.managed ? "Managed by Deck" : "Discovered"}</small><small className="mono">{row.path}</small></div>
           <button onClick={async () => setMessage(await copyText(row.path) ? "Path copied" : "Clipboard unavailable")}>Copy path</button>
-          <button disabled={busy} onClick={async () => {
+          {row.managed && <button disabled={busy} onClick={async () => {
             if (prefs.ask && !window.confirm("Delete this worktree?\n" + row.path)) return;
             setBusy(true);
             try { await backend.worktreeRemove(row.project, row.path, false); await refresh(); }
             catch { setMessage("Couldn’t delete this worktree. Check for changes, locks or active chats in the Worktrees panel."); setBusy(false); }
-          }}>Delete</button>
+          }}>Delete</button>}
         </div>)}
       </div>
     </> : <>
