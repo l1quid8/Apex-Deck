@@ -81,6 +81,34 @@ async fn a_request_no_command_reads_is_planned_step_by_step() {
 }
 
 #[tokio::test]
+async fn a_long_task_can_use_the_first_selection_to_choose_the_last_one() {
+    fn pages(n: usize) -> serde_json::Value {
+        match n {
+            0 => json!([el("e1", "AXLink", "Spring numbers", 1)]),
+            1..=24 => json!([el("e1", "AXLink", &format!("Page {n}"), 1)]),
+            25 => json!([el("e1", "AXLink", "Autumn numbers", 1), el("e2", "AXLink", "Spring numbers", 10)]),
+            _ => json!([el("e1", "AXHeading", "Spring numbers", 1)]),
+        }
+    }
+    let mut r = planned(|_, req| {
+        let elements = &req.observation.elements;
+        if elements[0].role == "AXHeading" { return done() }
+        if elements.len() == 1 { return press("e1") }
+        // Only the Host's record of the first choice distinguishes the two links now.
+        let first = &req.planned.as_ref().unwrap()[0];
+        match elements.iter().find(|e| first.contains(&e.label)) {
+            Some(e) => press(&e.element_ref),
+            None => done(),
+        }
+    }, world(pages, proved), true).await;
+    goal(&mut r.app, "Go through all the pages and choose the original report again at the end").await;
+    assert_eq!(last_shelf(&r.app.goal_over().await), "All done");
+    let sent = acts(&r);
+    assert_eq!(sent.len(), 26);
+    assert_eq!(sent[25]["proposal"]["ref"], "e2");
+}
+
+#[tokio::test]
 async fn without_autopilot_every_planned_step_still_asks() {
     let mut r = planned(|n, _| if n < 2 { press("e1") } else { done() }, world(library, ok), false).await;
     goal(&mut r.app, LOOK).await;

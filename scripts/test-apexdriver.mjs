@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const flags = new Set(process.argv.slice(2))
-if (process.platform !== 'darwin' || [...flags].some(f => !['--watch', '--fixture', '--full'].includes(f))) {
-  console.error('macOS: npm run driver:test -- [--watch] [--fixture] [--full]')
+const planner = flags.has('--planner')
+if (process.platform !== 'darwin' || [...flags].some(f =>
+  !(planner ? ['--watch', '--planner'] : ['--watch', '--fixture', '--full']).includes(f))) {
+  console.error('macOS: npm run driver:test -- [--watch] [--planner | --fixture --full]')
   process.exit(2)
 }
 const full = flags.has('--full')
@@ -20,7 +22,15 @@ delete env.APEX_WRITE_FIXTURES
 delete env.APEX_DRIVER_TEST_FIXTURE
 const cargo = ['cargo', 'test', '--offline', '--locked', '-p']
 const helper = ['swift', 'test', '--package-path', 'computer-helper/spike', '-Xswiftc', '-DAPEXDRIVER_PREVIEW']
-const suites = [
+const suites = planner ? [
+  ['Planner replays', [...cargo, 'apex-host', '--features', 'apexdriver-preview', '--lib', '--', 'apex_driver::tests::live::planned', 'apex_driver::decision::planned::'],
+    /a_repaint_during_planning_retries_without_pixels_and_rechecks_before_clicking .* ok/,
+    /moving_focus_or_a_replaced_control_drops_the_retry_without_restoring_pixels .* ok/,
+    /a_finish_from_before_a_repaint_needs_matching_evidence .* ok/,
+    /a_long_task_can_use_the_first_selection_to_choose_the_last_one .* ok/],
+  ['Planner policy', [...cargo, 'apex-adapters', '--lib', 'live_decision::'],
+    /a_planned_task_gets_its_own_policy_schema_and_history_on_every_route .* ok/],
+] : [
   ['Host', [...cargo, 'apex-host', '--features', 'apexdriver-preview', '--lib', 'apex_driver::'],
     /note_without_quotes_is_private_and_requires_one_approval .* ok/],
   ['Island', ['swift', 'test', '--package-path', 'apex-driver',
@@ -52,7 +62,8 @@ async function run([name, [file, ...args], ...required]) {
     for (const expected of required) {
       if (!expected.test(output)) throw new Error('Missing required test result: ' + expected)
     }
-    console.log(name + ' passed in ' + seconds(start))
+    const count = output.match(/test result: ok\. (\d+) passed/)
+    console.log(name + ' passed in ' + seconds(start) + (count ? ' (' + count[1] + ' tests)' : ''))
     return true
   } catch (error) {
     output ??= [error.stdout, error.stderr].join('\n')
@@ -86,8 +97,9 @@ async function check() {
 let revision = 0
 let wake
 if (flags.has('--watch')) {
-  for (const dir of ['apex-driver', 'computer-helper/spike', 'computer-helper/fixtures/LiveFixture',
-    'crates/apex-host', 'crates/apex-adapters', 'crates/apex-core']) {
+  const dirs = ['crates/apex-host', 'crates/apex-adapters', 'crates/apex-core']
+  if (!planner) dirs.push('apex-driver', 'computer-helper/spike', 'computer-helper/fixtures/LiveFixture')
+  for (const dir of dirs) {
     watch(root + dir, { recursive: true }, (_, path) => {
       if (path && !/^(Sources\/|Tests\/|src\/|tests\/|scripts\/|Package\.swift$|Cargo\.toml$)/.test(path)) return
       revision++

@@ -25,6 +25,8 @@ struct Mac {
     repaints: bool,
     /// Every look shows the controls somewhere else.
     drifts: bool,
+    renamed: bool,
+    cover_after_first: bool,
     /// The first act is refused as stale.
     stale_once: bool,
     /// The first click opens another page in its window.
@@ -44,6 +46,7 @@ impl Mac {
             .map(|(i, label)| json!({"ref":format!("e{}", i + 1),"role":"AXRow","label":label,"enabled":true,
                 "frame":[1, 1 + 12 * i as i64 + shift, 50, 8],"value":null,"actions":["press"]}))
             .collect();
+        if self.renamed { list[1]["label"] = json!("other.txt"); }
         for (i, (_, label)) in self.clicked.iter().filter(|(w, _)| *w == self.bound).enumerate() {
             list.push(json!({"ref":format!("e{}", 20 + i),"role":"AXStaticText","label":format!("Selected {label}"),
                 "enabled":true,"frame":[1,70,50,8],"value":null,"actions":[]}));
@@ -109,6 +112,7 @@ impl Mac {
                     let at = p["proposal"]["ref"].as_str().and_then(|r| r.strip_prefix('e')).and_then(|n| n.parse::<usize>().ok());
                     if let Some(label) = at.and_then(|n| WINDOWS[self.bound].5.get(n.wrapping_sub(1))) {
                         self.clicked.push((self.bound, label.to_string()));
+                        if self.cover_after_first && self.clicked.len() == 1 { self.covered = Some(self.bound) }
                     }
                 }
                 let (status, effects, detail) = if stale { ("stale", 0, "frame_changed") } else { ("not_checked", 1, "not_checked") };
@@ -248,10 +252,9 @@ async fn an_exact_command_in_a_covered_window_is_done_once() {
 
 #[tokio::test]
 async fn a_window_covered_partway_is_brought_back() {
-    let (mut r, mac, _) = start(|m| m.bound = FINDER, None, |n, _| match n { 0 => vec![press(1)], 1 => vec![press(3)], _ => vec![done()] }).await;
+    let (mut r, mac, _) = start(|m| { m.bound = FINDER; m.cover_after_first = true }, None,
+        |n, _| match n { 0 => vec![press(1)], 1 => vec![press(3)], _ => vec![done()] }).await;
     goal(&mut r.app, "I want report old.txt and then notes.txt picked out").await;
-    timeout(Duration::from_secs(3), async { while clicked(&mac).is_empty() { sleep(Duration::from_millis(2)).await } }).await.unwrap();
-    mac.lock().unwrap().covered = Some(FINDER);
     ends_once(&mut r).await;
     assert_eq!(clicked(&mac), [hit(FINDER, "report old.txt"), hit(FINDER, "notes.txt")]);
 }
@@ -305,6 +308,187 @@ async fn a_missing_thing_is_named_and_nothing_is_done() {
     let seen = r.app.goal_over().await;
     assert!(last_shelf(&seen).contains("Budget 2027.pdf"), "{seen:?}");
     assert_eq!(r.count("driver/act"), 0);
+}
+
+fn frame(r: &Rig, generation: u64, revision: u64) {
+    r.helper_says(json!({"jsonrpc":"2.0","method":"driver/frame",
+        "params":{"session":r.app.session,"generation":generation,"revision":revision}}));
+}
+
+async fn until_request(r: &Rig, n: usize) {
+    timeout(Duration::from_secs(3), async {
+        while r.decider.calls.load(Ordering::SeqCst) < n { sleep(Duration::from_millis(5)).await }
+    }).await.expect("the model was asked");
+}
+
+async fn held_task(voice: &str, script: impl Fn(usize, &DecisionRequest) -> Proposal + Send + Sync + 'static)
+    -> (Rig, Desk, Arc<tokio::sync::Semaphore>) {
+    let mac = Arc::new(StdMutex::new(Mac { bound: FINDER, repaints: true, ..Default::default() }));
+    let helper = mac.clone();
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    let model = holding_decider(move |n, req| Ok(script(n, req)), hold.clone());
+    let mut r = rig_voice(model, Level::Supervised, true,
+        Arc::new(move |m, p| {
+            let mut reply = helper.lock().unwrap().answer(m, p)?;
+            if m == "driver/act" && reply["effects"] == 1 {
+                reply["status"] = json!("verified");
+                reply["detail"] = json!("selection_changed");
+            }
+            Some(reply)
+        }), |p| {
+            with_vision(true)(p);
+            p.deps.general = true;
+        }, voice, false).await;
+    r.autopilot.store(true, Ordering::SeqCst);
+    frame(&r, 1, 1);
+    if voice == "live" {
+        r.app.send("voice_token", json!({"route":"gemini_live"})).await;
+        assert!(r.app.next().await.get("token").is_some());
+        r.app.send("onset", json!({"epoch":0,"utterance":1})).await;
+        r.app.until(|v| v["phase"] == "listening").await;
+        r.app.send("goal", json!({"text":"I want my notes.txt picked out in here","source":"speech","epoch":0,"utterance":1})).await;
+    } else {
+        goal(&mut r.app, "I want my notes.txt picked out in here").await;
+    }
+    until_request(&r, 1).await;
+    (r, mac, hold)
+}
+
+#[tokio::test]
+async fn a_repaint_during_planning_retries_without_pixels_and_rechecks_before_clicking() {
+    let (mut r, mac, hold) = held_task("off", |n, req| {
+        let view = view_of(req);
+        match n {
+            0 => click(view, "e1"), // Cancelled before it answers.
+            1 => {
+                assert!(!req.allow_image && req.observation.image.is_none() && req.desktop_image.is_none());
+                assert!(req.observation.elements.iter().any(|e| e.label == format!("Updated {view}")));
+                click(view, "e3")
+            }
+            _ => {
+                assert!(req.allow_image, "vision returns after a verified act");
+                finish(view)
+            }
+        }
+    }).await;
+    let initial = mac.lock().unwrap().looks;
+    frame(&r, 1, 2);
+    until_request(&r, 2).await;
+    frame(&r, 1, 3);
+    // Both decisions saw a repaint while pending. Only the second can survive it.
+    sleep(Duration::from_millis(80)).await;
+    assert_eq!(r.decider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(r.count("driver/act"), 0);
+    hold.add_permits(1);
+    ends_once(&mut r).await;
+    assert_eq!(clicked(&mac), [hit(FINDER, "notes.txt")]);
+    let log = r.log.lock().unwrap();
+    let images: Vec<_> = log.iter().filter(|(m, _)| m == "driver/desktop").map(|(_, p)| p["image"].clone()).collect();
+    assert_eq!(images[..2], [true, false]);
+    let act = log.iter().find(|(m, _)| m == "driver/act").unwrap();
+    assert_eq!(act.1["binding"]["view"], initial + 2, "dispatch uses a fresh look after the retry");
+}
+
+#[tokio::test]
+async fn moving_focus_or_a_replaced_control_drops_the_retry_without_restoring_pixels() {
+    for keyboard in [true, false] {
+        let (mut r, mac, hold) = held_task("off", move |n, req| {
+            let view = view_of(req);
+            match n {
+                0 => click(view, "e1"),
+                1 if keyboard => press_key(view, "return"),
+                1 => click(view, "e2"),
+                2 => {
+                    assert!(!req.allow_image);
+                    assert!(req.planned.as_ref().unwrap().iter().any(|s| s.contains("changed before that step")));
+                    click(view, "e3")
+                }
+                _ => finish(view),
+            }
+        }).await;
+        // A unique label can follow a moving row, but a different label at the same ref must fail.
+        mac.lock().unwrap().renamed = !keyboard;
+        frame(&r, 1, 2);
+        until_request(&r, 2).await;
+        mac.lock().unwrap().renamed = false;
+        frame(&r, 1, 3);
+        sleep(Duration::from_millis(80)).await;
+        hold.add_permits(1);
+        ends_once(&mut r).await;
+        assert_eq!(r.count("driver/act"), 1);
+        assert_eq!(clicked(&mac), [hit(FINDER, "notes.txt")]);
+    }
+}
+
+#[tokio::test]
+async fn a_finish_from_before_a_repaint_needs_matching_evidence() {
+    let (mut r, mac, hold) = held_task("off", |n, req| {
+        let view = view_of(req);
+        match n {
+            0 | 1 => finish(view),
+            2 => {
+                assert!(!req.allow_image);
+                click(view, "e3")
+            }
+            _ => finish(view),
+        }
+    }).await;
+    frame(&r, 1, 2);
+    until_request(&r, 2).await;
+    // The AX list changes between the model's observation and its finish.
+    frame(&r, 1, 3);
+    sleep(Duration::from_millis(80)).await;
+    hold.add_permits(1);
+    let _ = r.app.goal_over().await;
+    assert_eq!(clicked(&mac), [hit(FINDER, "notes.txt")]);
+}
+
+#[tokio::test]
+async fn live_repaint_and_new_window_both_need_a_new_picture() {
+    for voice in ["live", "off"] {
+        let (mut r, mac, hold) = held_task(voice, |n, req| {
+            assert!(req.allow_image);
+            if n == 0 { click(view_of(req), "e1") } else if n < 3 { click(view_of(req), "e3") } else { finish(view_of(req)) }
+        }).await;
+        let initial = r.count("driver/observe");
+        frame(&r, 1, 2);
+        until_request(&r, 2).await;
+        frame(&r, 2, 1);
+        until_request(&r, 3).await;
+        hold.add_permits(1);
+        ends_once(&mut r).await;
+        assert_eq!(clicked(&mac), [hit(FINDER, "notes.txt")]);
+        let log = r.log.lock().unwrap();
+        let details: Vec<_> = log.iter().filter(|(m, _)| m == "driver/observe").map(|(_, p)| p["detail"] != "ax").collect();
+        assert_eq!(details[initial - 1..initial + 2], [true, voice == "live", true]);
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_coordinate_keeps_the_retry_pixel_free() {
+    let (mut r, mac, planner) = start(|m| m.bound = FINDER, Some(1), |n, req| {
+        vec![match n {
+            0 => press(1),
+            1 => press(2),
+            2 => {
+                assert!(!req.allow_image);
+                assert_eq!(req.last_receipt.as_ref().unwrap().view + 2, view_of(req), "a cancellation must preserve the receipt");
+                Verb::ClickAt { at: [5, 15] }
+            }
+            3 => {
+                assert!(!req.allow_image);
+                assert!(req.planned.as_ref().unwrap().iter().any(|s| s.contains("no picture")));
+                press(3)
+            }
+            _ => done(),
+        }]
+    }).await;
+    frame(&r, 1, 1);
+    goal(&mut r.app, "I want report old.txt and then notes.txt picked out").await;
+    until_calls(&planner, 2).await;
+    frame(&r, 1, 2);
+    ends_once(&mut r).await;
+    assert_eq!(clicked(&mac), [hit(FINDER, "report old.txt"), hit(FINDER, "notes.txt")]);
 }
 
 #[tokio::test]

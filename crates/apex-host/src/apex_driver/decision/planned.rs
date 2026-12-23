@@ -5,8 +5,8 @@
 //! sent nothing yet, the request comes here instead of ending ([`Plan::takes_over`]).
 //!
 //! The planner sees which windows are on one display and picks the one to work in; each act still lands in the one
-//! bound window. A repaint while the model thinks doesn't matter: the chosen step is aimed again at a fresh look
-//! (`carry`) and judged on what is there now, or dropped and planned afresh. That never ends the task.
+//! bound window. A repaint invalidates a picture. Outside Live the retry can use the accessibility tree alone,
+//! then match its target on a fresh look (`carry`) before asking for approval or acting.
 //!
 //! What never changes: only the bound window, only listed elements, the helper's own live checks, ⌘↵ for anything
 //! consequential or unclear (Autopilot included), only the person's own text is typed, one act at a time, and no act
@@ -42,8 +42,8 @@ const WAIT_LIMIT: u8 = 4;
 /// rightly repeat ("press down" through a list whose selection the window doesn't report).
 const SAME_CLICK: usize = 2;
 const SAME_KEY: usize = 6;
-/// Oldest steps are dropped from the planner's history past this many.
-const HISTORY: usize = 24;
+/// Keep a full run of single-step answers. Multiple acts in an answer and Continue can fill this sooner.
+const HISTORY: usize = MAX_STEPS_AUTOPILOT;
 
 /// Refusals that only mean "an exact command can't do this": the wording, or the proof an exact command needs. A
 /// changed page, a prohibition still in force, a refused app, lost access and every limit are not here.
@@ -78,6 +78,7 @@ pub(in super::super) struct Plan {
     sent: u32,
     /// What happened so far, in the Host's own words with labels quoted. The planner's only memory.
     history: Vec<String>,
+    history_trimmed: bool,
     /// The act about to be sent: what it is, the screen it was chosen on, and its history line.
     pending: Option<(Sent, String)>,
     /// Acts sent without proof of an effect. Entered the moment an act goes, so one whose receipt never came (a
@@ -196,8 +197,23 @@ impl Plan {
     }
 
     fn note(&mut self, what: String) {
-        if self.history.len() == HISTORY { self.history.remove(0); }
+        if self.history.len() == HISTORY {
+            self.history.remove(0);
+            self.history_trimmed = true;
+        }
         self.history.push(what);
+    }
+
+    /// Retry instructions describe this view only. They must never displace evidence of actual work.
+    fn for_model(&self, ax_only: bool) -> Vec<String> {
+        let mut history = self.history.clone();
+        if self.history_trimmed {
+            history.insert(0, "Earlier steps were omitted. Check the result before assuming an earlier step is still needed.".into());
+        }
+        if ax_only {
+            history.push("The window repainted. No screenshot is attached. Use current element refs, never coordinates.".into());
+        }
+        history
     }
 }
 
@@ -598,6 +614,11 @@ fn nowhere(run: &Run, gen: u64) -> Option<Seen> {
 /// A step the model already chose, and the look it chose it on.
 struct Next { verb: Verb, seen: Observation, frame: (u64, u64), tries: u8, extra: bool }
 
+/// No element to match after a repaint. The window title alone cannot prove where the keyboard will land.
+fn needs_focus(verb: &Verb) -> bool {
+    matches!(verb, Verb::PressKey { .. } | Verb::TypeWords { target: None, .. } | Verb::TypeText { target: None, .. })
+}
+
 pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) -> Option<()> {
     let request = {
         let mut core = run.core.lock().unwrap();
@@ -623,6 +644,8 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     let mut desk: Option<Desk> = None;
     // The display picture is for choosing a window: sent at the start and after the window changes.
     let mut show_display = true;
+    // A repaint can outpace every model call. Retry without pixels only for this binding, until a verified effect.
+    let mut ax_generation = None;
     let mut last_receipt: Option<Receipt> = None;
     let mut before: Option<u64> = None;
     let (mut stuck, mut rejected, mut moved, mut waits, mut blind, mut covered) = (0u8, 0u8, 0u8, 0u8, 0u8, 0u8);
@@ -630,8 +653,9 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
     // Work this task did before a takeover, or a handoff the Host verified.
     let resumed = { let core = run.core.lock().unwrap(); !core.plan.sent_acts.is_empty() || core.plan.worked };
 
-    // Only answers from the model count as steps. Looks that failed and steps that found the window moved have limits
-    // of their own; `ROUND_LIMIT` is a backstop.
+    // Give same-window screenshot cancellations a separate, non-renewing allowance. A busy window must
+    // neither consume the whole step budget nor cause unbounded model calls. Live keeps its original limits.
+    let mut repaint_retries = 0;
     let (mut step_no, mut voided) = (0usize, 0u8);
     for _ in 0..ROUND_LIMIT {
         run.alive(gen)?;
@@ -645,14 +669,20 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         };
         // No window to work in yet (all minimized, or the one in front is off limits). The list may still have one.
         let (config, level, vision, profile) = if windowless { model_ready(run, gen)? } else { ready(run, gen, step_no).await? };
-        {
+        let live = {
             let mut core = run.core.lock().unwrap();
             if core.plan.apps.is_empty() {
                 if let Some(bundle) = core.target_bundle.clone() { core.plan.apps.push(bundle) }
             }
+            core.voice == "live"
+        };
+        if ax_generation.is_some_and(|g| live || g != run.rpc.frame().0) {
+            ax_generation = None;
+            show_display = true;
         }
+        let ax_only = ax_generation.is_some();
         if queue.is_empty() {
-            let listed = run.rpc.desktop(vision && show_display).await;
+            let listed = run.rpc.desktop(vision && show_display && !ax_only).await;
             run.alive(gen)?;
             // A helper that can't list the windows leaves the planner with the one it is bound to.
             desk = listed.ok().as_ref().and_then(Desk::parse);
@@ -665,7 +695,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             ready(run, gen, step_no).await?;
             continue;
         }
-        let picture = vision && (queue.is_empty() || matches!(queue[0].verb, Verb::ClickAt { .. }));
+        let picture = vision && !ax_only && (queue.is_empty() || matches!(queue[0].verb, Verb::ClickAt { .. }));
         let looked = if windowless { Ok(nowhere(run, gen)?) } else { look(run, gen, step_no, picture, level, profile.as_deref()).await? };
         let (mut view, mut frame_before, observed_at, mut observation) = match looked {
             Ok(seen) => seen,
@@ -687,6 +717,10 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             }
         };
         (blind, covered) = (0, 0);
+        if ax_generation.is_some_and(|g| g != frame_before.0) {
+            queue.clear();
+            continue;
+        }
         let allow_image = observation.image.is_some();
         let screen = fingerprint(&observation);
         if before.replace(screen).is_some_and(|old| old != screen) { stuck = 0 }
@@ -694,29 +728,30 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             return run.end(gen, "steer", "no_progress", "I'm not getting any further with this, so I stopped. Tell me the next step");
         }
 
-        let live = run.core.lock().unwrap().voice == "live";
         let (verb, mut seen, tries, extra) = if let Some(next) = queue.pop_front() {
             // Chosen before, on an earlier look. It goes only if its control is still the one it was chosen for.
-            if live && next.frame != run.rpc.frame() {
+            let current = run.rpc.frame();
+            if next.frame.0 != frame_before.0 || next.frame.0 != current.0
+                || (live || ax_only && needs_focus(&next.verb)) && next.frame != current {
                 queue.clear();
                 continue;
             }
-            let Some(verb) = carry(&next.verb, &next.seen, &observation, next.frame == run.rpc.frame()) else {
+            let Some(verb) = carry(&next.verb, &next.seen, &observation, next.frame == current) else {
                 queue.clear();
                 run.core.lock().unwrap().plan.note("The window changed, so a planned step was dropped. Nothing was done for it.".into());
                 continue;
             };
             (verb, None, next.tries, next.extra)
         } else {
-            let history = run.core.lock().unwrap().plan.history.clone();
+            let history = run.core.lock().unwrap().plan.for_model(ax_only);
             let rev = run.core.lock().unwrap().intent_revision;
             // Live steering and image decisions must never outlive their scene.
-            let native = !allow_image && run.core.lock().unwrap().voice != "live";
+            let native = !allow_image && !live;
             let asked = Asked { step: step_no, view, allow_image, frame_before, observed_at, native, kept: usize::from(moved) };
             let decided = ask_model(run, gen, &config, DecisionRequest {
                 goal: goal.clone(),
                 intent_revision: rev,
-                last_receipt: last_receipt.take(),
+                last_receipt: last_receipt.clone(),
                 observation: observation.clone(),
                 allow_image,
                 planned: Some(history),
@@ -724,14 +759,20 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
                 desktop_image: desk.as_mut().and_then(|d| d.image.take()).filter(|_| allow_image),
             }, asked, cancel.clone()).await?;
             show_display = false;
-            step_no += 1;
             let Some(decided) = decided else {
                 moved += 1;
                 if moved > MOVED_LIMIT { return pause(run, gen, "held_moving", "The window keeps changing, so I paused") }
-                run.core.lock().unwrap().plan.note("The window changed while you were choosing, so nothing was done.".into());
+                ax_generation = (!live && allow_image && frame_before.0 == run.rpc.frame().0).then_some(frame_before.0);
+                if ax_generation.is_some() && repaint_retries < MOVED_LIMIT {
+                    repaint_retries += 1;
+                } else {
+                    step_no += 1;
+                }
                 show_display = true;
                 continue;
             };
+            step_no += 1;
+            last_receipt = None;
             let decision = match decided {
                 Ok(decision) => decision,
                 // One malformed answer is not the end of a long task: nothing was accepted, so ask again from a fresh look.
@@ -756,7 +797,9 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             let list: Vec<&Verb> = std::iter::once(&decision.proposal.verb).chain(decision.more.iter().map(|p| &p.verb)).collect();
             let returns = |v: &Verb| matches!(v, Verb::PressKey { keys } if is_return(keys) || submits(keys).is_some());
             if !list[..list.len() - 1].iter().any(|v| returns(v)) {
-                queue.extend(decision.more.iter().map(|p| Next { verb: p.verb.clone(), seen: observation.clone(), frame: frame_before, tries: 0, extra: true }));
+                // On a moving window, replan keyboard input after the preceding action changes focus.
+                queue.extend(decision.more.iter().take_while(|p| !ax_only || !needs_focus(&p.verb))
+                    .map(|p| Next { verb: p.verb.clone(), seen: observation.clone(), frame: frame_before, tries: 0, extra: true }));
             }
             (decision.proposal.verb, Some(observation.clone()), 0, false)
         };
@@ -771,6 +814,11 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             run.deps.activity.log("notice", json!({"code":code}));
             run.core.lock().unwrap().plan.note(why.to_string());
         };
+        if ax_only && matches!(proposal.verb, Verb::Point { target: Target::At(_) } | Verb::Inspect { target: Target::Crop(_) }) {
+            refuse("There was no picture of that spot, so nothing was done.", "at_without_screenshot");
+            rejected += 1;
+            continue;
+        }
         if let Some(at) = at_of(&proposal.verb) {
             let inside = at[0] < observation.image_size[0] && at[1] < observation.image_size[1];
             if !(allow_image && observation.image.is_some() && inside) {
@@ -794,6 +842,15 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         }
         match &proposal.verb {
             Verb::Finish { .. } => {
+                // No act follows a finish, so it cannot rely on the act path's fresh target check.
+                // Ignore pixel-only motion, but never claim completion from a superseded AX view.
+                if ax_only && frame_before != run.rpc.frame() {
+                    let Ok((_, frame, _, fresh)) = look(run, gen, step_no, false, level, profile.as_deref()).await? else { continue };
+                    if frame_before.0 != frame.0 || frame != run.rpc.frame() || fingerprint(&fresh) != screen {
+                        queue.clear();
+                        continue;
+                    }
+                }
                 return if run.core.lock().unwrap().unproven {
                     run.end(gen, "warn", "finish_unconfirmed", "That looks done, but I couldn't confirm every step. Give it a quick look")
                 } else if !acted && !resumed {
@@ -838,6 +895,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             show_display = true;
             match went {
                 Ok(opened) => {
+                    ax_generation = None;
                     let mut core = run.core.lock().unwrap();
                     if core.planning_generation != gen { return None }
                     core.plan.note(opened);
@@ -878,8 +936,11 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         if let Some(old) = seen.take() {
             let picture = allow_image && matches!(verb, Verb::ClickAt { .. } | Verb::ScrollAt { .. } | Verb::TypeTextAt { .. });
             let Ok((v, f, _, fresh)) = look(run, gen, step_no, picture, level, profile.as_deref()).await? else { queue.clear(); continue };
-            let still = frame_before == f && f == run.rpc.frame();
-            let aimed = if !still && (live || picture) { None } else { carry(&verb, &old, &fresh, still) };
+            let current = run.rpc.frame();
+            let still = frame_before == f && f == current;
+            let rebound = frame_before.0 != f.0 || f.0 != current.0;
+            let needs_frame = live || picture || ax_only && needs_focus(&verb);
+            let aimed = if rebound || !still && needs_frame { None } else { carry(&verb, &old, &fresh, still) };
             let Some(aimed) = aimed else {
                 // Each of these cost an answer from the model, so fewer are allowed than plain repaints.
                 moved += MISSED;
@@ -991,6 +1052,7 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             if delivered && matches!(step.verb, Verb::TypeText { .. } | Verb::ReplaceField { .. })
                 && !step.target.as_ref().is_some_and(super::risk::lookup_box) { core.plan.typed = true }
             if confirmed {
+                ax_generation = None;
                 core.resumes_reset();
                 core.plan.worked = true;
                 core.plan.caret = caret.after(&step.verb, step.target.as_ref());
@@ -1041,6 +1103,23 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_do_not_displace_progress_or_hide_truncation() {
+        let mut plan = Plan::new("review the pages", 0);
+        for page in 1..=HISTORY {
+            plan.note(format!("Opened page {page}."));
+            assert!(plan.for_model(true).last().unwrap().contains("No screenshot"));
+        }
+        let full = plan.for_model(false);
+        assert_eq!(full.len(), HISTORY);
+        assert_eq!(full[0], "Opened page 1.");
+        plan.note("Opened the last page.".into());
+        let trimmed = plan.for_model(false);
+        assert!(trimmed[0].contains("omitted"));
+        assert_eq!(trimmed[1], "Opened page 2.");
+        assert_eq!(trimmed.last().unwrap(), "Opened the last page.");
+    }
 
     #[test]
     fn only_the_persons_own_words_can_be_typed() {
