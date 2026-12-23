@@ -145,6 +145,7 @@ class Renderer implements LandingRenderer {
   private visible = true;
   private hasWindowListeners = false;
   private focusTarget: Window | null = null;
+  private focusDoc: Document | null = null;
   private destroyed = false;
   private lastFrameAt = 0;
   private shown = 1;
@@ -199,15 +200,28 @@ class Renderer implements LandingRenderer {
     this.loseCtx = gl.getExtension("WEBGL_lose_context");
     if (typeof document !== "undefined" && typeof document.addEventListener === "function" &&
         typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      let target: Window = window;
+      let focusWin: Window = window;
+      let focusDoc: Document = document;
       try {
-        if (window.top && typeof window.top.addEventListener === "function") target = window.top;
+        if (window.top && window.top !== window &&
+            typeof window.top.addEventListener === "function" &&
+            window.top.document && typeof window.top.document.hasFocus === "function") {
+          focusWin = window.top;
+          focusDoc = window.top.document;
+        }
       } catch { /* cross-origin parent */ }
-      this.focusTarget = target;
+      this.focusTarget = focusWin;
+      this.focusDoc = focusDoc;
       this.hasWindowListeners = true;
       document.addEventListener("visibilitychange", this.onWindowActivity);
-      target.addEventListener("focus", this.onWindowActivity);
-      target.addEventListener("blur", this.onWindowActivity);
+      window.addEventListener("focus", this.onWindowActivity);
+      window.addEventListener("blur", this.onWindowActivity);
+      window.addEventListener("pagehide", this.onPageHide);
+      window.addEventListener("pageshow", this.onWindowActivity);
+      if (focusWin !== window) {
+        focusWin.addEventListener("focus", this.onWindowActivity);
+        focusWin.addEventListener("blur", this.onWindowActivity);
+      }
     }
   }
 
@@ -216,7 +230,11 @@ class Renderer implements LandingRenderer {
   private windowActive(): boolean {
     if (typeof document === "undefined") return true;
     if (document.hidden) return false;
-    if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
+    const doc = this.focusDoc ?? document;
+    try {
+      if (doc.hidden) return false;
+      if (typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
+    } catch { /* parent document unavailable */ }
     return true;
   }
 
@@ -244,7 +262,19 @@ class Renderer implements LandingRenderer {
   }
 
   private onWindowActivity = (): void => {
+    if (typeof document !== "undefined" && document.defaultView === null) {
+      this.destroy();
+      return;
+    }
     this.syncLoop();
+  };
+
+  private onPageHide = (event?: PageTransitionEvent): void => {
+    if (event?.persisted) {
+      this.stopLoop();
+      return;
+    }
+    this.destroy();
   };
 
   resize(cssWidth: number, cssHeight: number): void {
@@ -402,9 +432,18 @@ class Renderer implements LandingRenderer {
     this.stopLoop();
     if (this.hasWindowListeners) {
       document.removeEventListener("visibilitychange", this.onWindowActivity);
-      this.focusTarget?.removeEventListener("focus", this.onWindowActivity);
-      this.focusTarget?.removeEventListener("blur", this.onWindowActivity);
+      window.removeEventListener("focus", this.onWindowActivity);
+      window.removeEventListener("blur", this.onWindowActivity);
+      window.removeEventListener("pagehide", this.onPageHide);
+      window.removeEventListener("pageshow", this.onWindowActivity);
+      if (this.focusTarget && this.focusTarget !== window) {
+        try {
+          this.focusTarget.removeEventListener("focus", this.onWindowActivity);
+          this.focusTarget.removeEventListener("blur", this.onWindowActivity);
+        } catch { /* parent window unavailable */ }
+      }
       this.focusTarget = null;
+      this.focusDoc = null;
       this.hasWindowListeners = false;
     }
     const gl = this.gl;

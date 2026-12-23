@@ -35,6 +35,7 @@ function makeRendererHarness({ withWindowListeners = true, inIframe = false } = 
 
   let hidden = false;
   let focused = true;
+  let iframeFocused = !inIframe;
   const counts = {
     drawArrays: 0,
     uniformLookups: 0,
@@ -115,7 +116,7 @@ function makeRendererHarness({ withWindowListeners = true, inIframe = false } = 
 
   const docObj = {
     get hidden() { return hidden; },
-    hasFocus: () => focused,
+    hasFocus: () => (inIframe ? iframeFocused : focused),
     createElement: () => ({
       width: 0,
       height: 0,
@@ -127,7 +128,13 @@ function makeRendererHarness({ withWindowListeners = true, inIframe = false } = 
     } : {}),
   };
 
+  const topDocObj = {
+    get hidden() { return hidden; },
+    hasFocus: () => focused,
+  };
+
   const topObj = {
+    document: topDocObj,
     addEventListener: (type, fn) => addTo(topListeners, type, fn),
     removeEventListener: (type, fn) => removeFrom(topListeners, type, fn),
   };
@@ -181,10 +188,15 @@ function makeRendererHarness({ withWindowListeners = true, inIframe = false } = 
     },
     setFocused(value, dispatch = true) {
       focused = value;
+      if (!inIframe) iframeFocused = value;
       if (dispatch && withWindowListeners) emit(inIframe ? topListeners : winListeners, value ? "focus" : "blur");
     },
-    emitIframeBlur() {
-      emit(winListeners, "blur");
+    setIframeFocused(value, dispatch = true) {
+      iframeFocused = value;
+      if (dispatch && withWindowListeners) emit(winListeners, value ? "focus" : "blur");
+    },
+    emitPageHide(persisted = false) {
+      for (const fn of [...(winListeners.get("pagehide") ?? [])]) fn({ persisted });
     },
     cleanup() {
       renderer.destroy();
@@ -416,6 +428,8 @@ test("renderer pauses on setVisible(false), window blur, and document visibility
     assert.equal(h.docListeners.get("visibilitychange")?.size ?? 0, 0, "visibilitychange listener removed");
     assert.equal(h.winListeners.get("focus")?.size ?? 0, 0, "focus listener removed");
     assert.equal(h.winListeners.get("blur")?.size ?? 0, 0, "blur listener removed");
+    assert.equal(h.winListeners.get("pagehide")?.size ?? 0, 0, "pagehide listener removed");
+    assert.equal(h.winListeners.get("pageshow")?.size ?? 0, 0, "pageshow listener removed");
   } finally {
     h.cleanup();
   }
@@ -441,32 +455,64 @@ test("renderer drawStatic skips hidden surfaces and draws once visible", () => {
   }
 });
 
-test("renderer inside a same-origin iframe tracks top-window focus and keeps animating across iframe blur", () => {
+test("renderer inside a same-origin iframe tracks top-window focus and cleans up on pagehide", () => {
   const h = makeRendererHarness({ inIframe: true });
   try {
+    // Starts with focus in the parent Settings page (iframeDoc.hasFocus() === false, topDoc.hasFocus() === true).
     h.renderer.resize(400, 300);
     h.renderer.start();
-    assert.equal(h.winListeners.get("blur")?.size ?? 0, 0, "does not bind blur on iframe window");
+    assert.equal(h.winListeners.get("blur")?.size ?? 0, 1, "binds blur on iframe window too");
     assert.equal(h.topListeners.get("blur")?.size ?? 0, 1, "binds blur on top window");
-    h.emitIframeBlur();
-    assert.equal(h.rafs.size, 1, "stays active when iframe blurs while top window stays focused");
+    assert.equal(h.rafs.size, 1, "animates while parent Settings window holds focus");
     h.stepFrames(5);
-    assert.equal(h.counts.drawArrays, 10);
+    assert.equal(h.counts.drawArrays, 10, "draws while iframe itself is unfocused but top window is focused");
+
+    // Clicking inside iframe then back to parent keeps animating.
+    h.counts.drawArrays = 0;
+    h.setIframeFocused(true);
+    h.stepFrames(3);
+    assert.equal(h.counts.drawArrays, 6, "draws while iframe is focused");
 
     h.counts.drawArrays = 0;
-    h.setFocused(false);
+    h.setIframeFocused(false);
+    h.setFocused(true);
+    assert.equal(h.rafs.size, 1, "stays active when focus returns to parent Settings");
+    h.stepFrames(3);
+    assert.equal(h.counts.drawArrays, 6);
+
+    // Blurring the OS window while focus was in iframe pauses via iframe blur.
+    h.counts.drawArrays = 0;
+    h.setIframeFocused(true);
+    h.setFocused(false, false);
+    h.setIframeFocused(false, true);
+    assert.equal(h.rafs.size, 0, "pauses when OS window blurs from iframe focus");
+    h.stepFrames(5);
+    assert.equal(h.counts.drawArrays, 0);
+
+    // Refocusing the OS window directly into iframe resumes via iframe focus.
+    h.setFocused(true, false);
+    h.setIframeFocused(true, true);
+    assert.equal(h.rafs.size, 1, "resumes when OS window refocuses into iframe");
+    h.stepFrames(3);
+    assert.equal(h.counts.drawArrays, 6);
+
+    // Blurring the OS window while focus was in parent pauses via top blur.
+    h.counts.drawArrays = 0;
+    h.setIframeFocused(false, false);
+    h.setFocused(false, true);
     assert.equal(h.rafs.size, 0, "pauses when top window blurs");
     h.stepFrames(5);
     assert.equal(h.counts.drawArrays, 0);
 
-    h.setFocused(true);
-    assert.equal(h.rafs.size, 1, "resumes when top window regains focus");
-    h.stepFrames(5);
-    assert.equal(h.counts.drawArrays, 10);
-
-    h.renderer.destroy();
-    assert.equal(h.topListeners.get("focus")?.size ?? 0, 0, "cleans up top-window focus listener");
-    assert.equal(h.topListeners.get("blur")?.size ?? 0, 0, "cleans up top-window blur listener");
+    // Removing the iframe fires pagehide (persisted: false) without React unmount;
+    // renderer must tear down and detach parent-window listeners.
+    h.emitPageHide(false);
+    assert.equal(h.topListeners.get("focus")?.size ?? 0, 0, "pagehide removes top-window focus listener");
+    assert.equal(h.topListeners.get("blur")?.size ?? 0, 0, "pagehide removes top-window blur listener");
+    assert.equal(h.winListeners.get("focus")?.size ?? 0, 0, "pagehide removes iframe focus listener");
+    assert.equal(h.winListeners.get("blur")?.size ?? 0, 0, "pagehide removes iframe blur listener");
+    assert.equal(h.winListeners.get("pagehide")?.size ?? 0, 0, "pagehide removes pagehide listener");
+    assert.equal(h.docListeners.get("visibilitychange")?.size ?? 0, 0, "pagehide removes visibilitychange listener");
   } finally {
     h.cleanup();
   }
