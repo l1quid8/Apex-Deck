@@ -112,6 +112,7 @@ final class RuntimeSession: @unchecked Sendable {
     /// Events we could not decode or did not know. Counted, never fatal.
     let ignoredEvents = EventTally()
     private var seq: UInt64 = 0
+    private var tokenReply: Reply?
     private var lastReply: Reply?
     private var session: String?
     private var state: State?
@@ -171,6 +172,7 @@ final class RuntimeSession: @unchecked Sendable {
     deinit { stop() }
 
     func stop() { finish(lost: false) }
+    func interruptionTimedOut() { finish(lost: true) }
 
     private func finish(lost: Bool) {
         let first = gate.withLock {
@@ -221,6 +223,7 @@ final class RuntimeSession: @unchecked Sendable {
                 queue.async {
                     do {
                         try self.process(command, textFence: textFence)
+                        if case .voiceToken = command { self.tokenReply = self.lastReply }
                         // Inspect the matching reply here, before another command can replace it.
                         if case .dial = command, self.lastReply?.refused != nil {
                             continuation.resume(throwing: DialRefused())
@@ -436,7 +439,7 @@ final class RuntimeSession: @unchecked Sendable {
     /// C3 `voice_token`: the host mints it only while `voice_cloud` is on. A refusal throws `.unavailable`.
     func voiceToken(_ provider: CloudProvider) async throws -> VoiceToken {
         try await perform(.voiceToken(provider))
-        let reply = queue.sync { lastReply }
+        let reply = queue.sync { defer { tokenReply = nil }; return tokenReply }
         guard let reply, reply.refused == nil, let token = reply.token, !token.isEmpty, token.utf8.count <= 4096,
               let expires = reply.expires_at, let model = reply.model, !model.isEmpty, model.utf8.count <= 128
         else { throw Failure.unavailable }

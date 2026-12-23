@@ -622,7 +622,7 @@ mod live {
             caps: Arc::new(move || Capabilities { decide: decide_read.load(Ordering::SeqCst), supervised: flag.load(Ordering::SeqCst), autopilot: autopilot_read.load(Ordering::SeqCst), voice_cloud: true, voice_local, ..Default::default() }),
             profile: Arc::new(move |_| Some((DecisionConfig { base_url: "http://x".into(), route: Route::ChatCompletions, model: "m".into(), key_name: None }, level, false))),
             mint: Arc::new(|route| Box::pin(async move {
-                if route == "openai" || route == "gemini" {
+                if matches!(route.as_str(), "openai" | "gemini" | "gemini_live") {
                     Ok(crate::apex_driver::voice_token::Minted { token: "ek_test_token".into(), expires_at: 1_800_000_000, model: "gpt-4o-transcribe".into() })
                 } else { Err("unavailable") }
             })),
@@ -7632,6 +7632,16 @@ mod live {
     }
 
     /// A credential is minted only for a session that consented to the cloud route.
+    #[tokio::test]
+    async fn live_token_needs_separate_screen_consent() {
+        for (voice, allowed) in [("cloud",false), ("live",true)] {
+            let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, voice, false).await;
+            r.app.send("voice_token", json!({"route":"gemini_live"})).await;
+            let v = r.app.next().await;
+            assert_eq!(v.get("token").is_some(), allowed);
+        }
+    }
+
     #[tokio::test]
     async fn a_voice_token_is_minted_only_for_a_cloud_consent() {
         let mut r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, default(), |_| {}, "local", true).await;

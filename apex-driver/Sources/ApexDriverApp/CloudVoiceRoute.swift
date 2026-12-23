@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Provider seam (frozen inside this lane)
 
-enum CloudProvider: String, Sendable { case openai, gemini }
+enum CloudProvider: String, Sendable { case openai, gemini, geminiLive = "gemini_live" }
 
 struct CloudConnection: Equatable, Sendable {
     let url: URL

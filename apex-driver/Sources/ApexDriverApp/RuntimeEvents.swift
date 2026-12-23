@@ -219,7 +219,7 @@ final class EventTally: @unchecked Sendable {
 
 /// Voice route choice carried by `consent.voice` and the menu.
 enum VoiceMode: String, Sendable, CaseIterable {
-    case off, local, cloud
+    case off, local, cloud, live
 }
 
 /// Island frame (AppKit, bottom-left origin) → global top-left points for the

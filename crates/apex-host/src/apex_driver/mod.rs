@@ -669,11 +669,22 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
     let mut reason = "closed";
     let deadline = sleep(state.total);
     tokio::pin!(deadline);
+    let mut streaming = false;
+    let mut check_stream = tokio::time::interval(Duration::from_millis(500));
+    check_stream.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ctx.say(state_line("reserved", Some(&session), None));
 
     let finished = 'session: loop {
         tokio::select! {
             biased;
+            _ = check_stream.tick(), if streaming => {
+                let caps = (deps.caps)();
+                if !caps.voice_cloud || !caps.decide {
+                    ctx.invalidate(true);
+                    reason = "live_revoked";
+                    break 'session None;
+                }
+            }
             note = notes.recv() => match note {
                 None => { reason = "helper_closed"; break 'session None }
                 Some(Note::Ended(cause)) => {
@@ -690,7 +701,7 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                     let reason = why;
                     // Only work that was running, or already waiting to resume, may go on by itself. So after
                     // Escape (or any other cause) a later touch of the mouse arms nothing.
-                    let may_resume = state.phase == Phase::Ready
+                    let may_resume = !streaming && state.phase == Phase::Ready
                         && matches!(reason.as_str(), "pointer" | "keyboard")
                         && (ctx.resume.is_some() || ctx.task.as_ref().is_some_and(|t| !t.is_finished()));
                     // The helper closed the fence itself; drop everything pending.
@@ -754,6 +765,10 @@ async fn run(app: Channel, helper: Channel, mut state: Preview) -> Option<()> {
                         let allowed = match core.voice.as_str() {
                             "local" => caps.voice_local,
                             "cloud" => caps.voice_cloud,
+                            "live" => {
+                                streaming = caps.voice_cloud && caps.decide;
+                                streaming
+                            }
                             _ => true,
                         };
                         if !allowed {

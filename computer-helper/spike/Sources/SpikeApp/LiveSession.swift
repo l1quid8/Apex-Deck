@@ -293,6 +293,7 @@ final class LiveSession: @unchecked Sendable {
   private typealias Frame = (generation: UInt64, revision: UInt64)
   private var latestFrame: Frame = (0, 0)
   private var observedFrame: Frame?
+  private var observedCapture: LiveCapture.ReadStamp?
   private var maxIntent: UInt64 = 0
   /// The host's exact intent revision when its `driver/fence` carries one (optional, additive to §3.3).
   private var fenceIntent: UInt64?
@@ -761,7 +762,8 @@ final class LiveSession: @unchecked Sendable {
     lock.unlock()
     // Accepted frames are stamped under the capture lock before the
     // asynchronous notice that advances latestFrame. Check both sources.
-    var readStart = nativeKind == "newline" ? backend.captureFrame : nil
+    let captureStart = backend.captureFrame
+    var readStart = nativeKind == "newline" ? captureStart : nil
     if nativeKind == "newline", readStart == nil || readStart?.continuity != continuity { return .fail("stale") }
     if from == nil, let plan, let start = readStart, frame.generation != 0 {
       guard let aligned = startReturnRead(start,view:view,plan:plan,serial:serial,
@@ -882,6 +884,7 @@ final class LiveSession: @unchecked Sendable {
           continuity:edit.continuity,intent:fenceIntent)
       }
       // A draft can only inform a proposal. No fence can turn it into input.
+      observedCapture = captureStart
       observedFrame = edit?.refreshed == false ? nil : frame
       lock.unlock()
       return .ok(result)
@@ -1168,6 +1171,7 @@ final class LiveSession: @unchecked Sendable {
       fenceOpen = false
       lock.unlock(); return fail("stale", "frame_changed")
     }
+    let decisionCapture = observedCapture
     executing = true
     let editorIsland = nativeView == nil ? nil : islandRevision
     if editorIsland != nil { observedFrame = nil }
@@ -1264,6 +1268,15 @@ final class LiveSession: @unchecked Sendable {
       let changed = try backend.deliver(act, view: view, id: id) { sent in
         let current = gate()
         guard current.open else { throw LiveNotDelivered(code: "fence_closed") }
+        // The capture producer advances before its notification reaches the session.
+        // A normal click must match both, including the interval after the pointer move.
+        if !sent, native == nil {
+          switch act {
+          case .click, .clickAt:
+            guard decisionCapture == backend.captureFrame else { throw LiveNotDelivered(code:"frame_changed") }
+          default: break
+          }
+        }
         guard sent ? (native == nil || (continuous() && decisionFrame.generation == current.frame.generation))
                    : holds(decisionFrame,current.frame) else { throw LiveNotDelivered(code: "frame_changed") }
       }

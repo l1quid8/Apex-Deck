@@ -694,8 +694,13 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
             return run.end(gen, "steer", "no_progress", "I'm not getting any further with this, so I stopped. Tell me the next step");
         }
 
+        let live = run.core.lock().unwrap().voice == "live";
         let (verb, mut seen, tries, extra) = if let Some(next) = queue.pop_front() {
             // Chosen before, on an earlier look. It goes only if its control is still the one it was chosen for.
+            if live && next.frame != run.rpc.frame() {
+                queue.clear();
+                continue;
+            }
             let Some(verb) = carry(&next.verb, &next.seen, &observation, next.frame == run.rpc.frame()) else {
                 queue.clear();
                 run.core.lock().unwrap().plan.note("The window changed, so a planned step was dropped. Nothing was done for it.".into());
@@ -705,8 +710,9 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         } else {
             let history = run.core.lock().unwrap().plan.history.clone();
             let rev = run.core.lock().unwrap().intent_revision;
-            // `native`: a repaint while the model thinks doesn't drop the answer, a different window does.
-            let asked = Asked { step: step_no, view, allow_image, frame_before, observed_at, native: true, kept: usize::from(moved) };
+            // Live steering and image decisions must never outlive their scene.
+            let native = !allow_image && run.core.lock().unwrap().voice != "live";
+            let asked = Asked { step: step_no, view, allow_image, frame_before, observed_at, native, kept: usize::from(moved) };
             let decided = ask_model(run, gen, &config, DecisionRequest {
                 goal: goal.clone(),
                 intent_revision: rev,
@@ -872,7 +878,9 @@ pub(super) async fn drive(run: &Run, gen: u64, cancel: watch::Receiver<bool>) ->
         if let Some(old) = seen.take() {
             let picture = allow_image && matches!(verb, Verb::ClickAt { .. } | Verb::ScrollAt { .. } | Verb::TypeTextAt { .. });
             let Ok((v, f, _, fresh)) = look(run, gen, step_no, picture, level, profile.as_deref()).await? else { queue.clear(); continue };
-            let Some(aimed) = carry(&verb, &old, &fresh, run.rpc.frame() == frame_before) else {
+            let still = frame_before == f && f == run.rpc.frame();
+            let aimed = if !still && (live || picture) { None } else { carry(&verb, &old, &fresh, still) };
+            let Some(aimed) = aimed else {
                 // Each of these cost an answer from the model, so fewer are allowed than plain repaints.
                 moved += MISSED;
                 queue.clear();

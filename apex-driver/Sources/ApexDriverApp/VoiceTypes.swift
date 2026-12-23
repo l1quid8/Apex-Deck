@@ -12,6 +12,7 @@ struct AudioFrame: Sendable {
 }
 
 enum VoiceEvent: Sendable, Equatable {
+    case liveReady
     case onset(epoch: UInt64, utterance: UInt64)
     case partial(text: String, epoch: UInt64, utterance: UInt64)
     case final(text: String, epoch: UInt64, utterance: UInt64)

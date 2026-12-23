@@ -146,3 +146,26 @@ private final class Harness {
         #expect(h.outputs.isEmpty) // nothing after stop
     }
 }
+
+@MainActor
+@Suite struct LiveInterruptionTests {
+    @Test func newerOnsetBlocksTheOldFinalEvenBeforeNewWordsArrive() async throws {
+        let h = Harness()
+        let route = h.route
+        h.parts.makeCloudRoute = { route }
+        let engine = h.engine()
+        try h.start(engine, .live)
+        await h.settle()
+        route.emit(.onset(epoch: 0, utterance: 1))
+        route.emit(.onset(epoch: 0, utterance: 2))
+        route.emit(.final(text: "old", epoch: 0, utterance: 1))
+        route.emit(.final(text: "new", epoch: 0, utterance: 2))
+        route.emit(.routeLost(reason: "screen"))
+        await h.settle()
+        #expect(!engine.isRunning)
+        #expect(h.outputs.last == .sendStop)
+        #expect(h.outputs.contains(.sendOnset(epoch: 0, utterance: 2)))
+        #expect(!h.outputs.contains(.sendGoal(text: "old", source: .speech, utterance: 1, epoch: 0)))
+        #expect(h.outputs.contains(.sendGoal(text: "new", source: .speech, utterance: 2, epoch: 0)))
+    }
+}

@@ -1074,6 +1074,11 @@ pub(super) struct Preview {
     pub(super) next: u64,
     pub(super) phase: Phase,
     pub(super) muted: bool,
+    // One socket and one outstanding local utterance. A delayed final cannot
+    // restart an interrupted plan, even if the Island already queued it.
+    live_requested: bool,
+    live_last: Option<(u64, u64)>,
+    live_pending: bool,
     pub(super) core: Shared,
     pub(super) effect: Option<Effect>,
     pub(super) deps: Deps,
@@ -1090,6 +1095,9 @@ impl Preview {
             next: 1,
             phase: Phase::Reserved,
             muted: false,
+            live_requested: false,
+            live_last: None,
+            live_pending: false,
             core: Arc::new(Mutex::new(Core::new(session.clone()))),
             session,
             effect: None,
@@ -1110,6 +1118,25 @@ impl Preview {
             return None;
         }
         use Phase::*;
+        if self.core.lock().unwrap().voice == "live" {
+            match request.op.as_str() {
+                "voice_token" if !self.live_requested && request.route.as_deref() == Some("gemini_live") => {
+                    self.live_requested = true;
+                }
+                "onset" if self.live_requested => {
+                    let id = (request.epoch?, request.utterance?);
+                    if self.live_last.is_some_and(|old| old >= id) { return None; }
+                    self.live_last = Some(id);
+                    self.live_pending = true;
+                }
+                "goal" if self.live_pending && request.source.as_deref() == Some("speech")
+                    && self.live_last == Some((request.epoch?, request.utterance?)) => {
+                    self.live_pending = false;
+                }
+                "island_rects" | "stop" => {}
+                _ => return None,
+            }
+        }
         let mut effect = None;
         match (self.phase, request.op.as_str()) {
             (Reserved, "consent") => {
@@ -1591,6 +1618,47 @@ mod tests {
         onset.utterance = Some(2);
         assert_eq!(s.advance(onset), Some("paused"));
         assert_eq!(s.advance(cmd(&s, "stop")), Some("ended"));
+    }
+
+    #[test]
+    fn live_correction_requires_the_latest_onset_once_and_cannot_resume() {
+        for invalid in ["old", "repeat", "continue", "dial", "token"] {
+            let mut s = Preview::new().unwrap();
+            let mut consent = cmd(&s, "consent");
+            consent.voice = Some("live".into());
+            assert_eq!(s.advance(consent), Some("ready"));
+            let mut token = cmd(&s,"voice_token");
+            token.route = Some("gemini_live".into());
+            assert_eq!(s.advance(token), Some("ready"));
+            for id in [1,2] {
+                let mut onset = cmd(&s,"onset");
+                onset.epoch = Some(0);
+                onset.utterance = Some(id);
+                assert_eq!(s.advance(onset), Some("ready"));
+            }
+            let speech = |s: &Preview, id| {
+                let mut goal = cmd(s, "goal");
+                goal.text = Some("change destination".into());
+                goal.source = Some("speech".into());
+                goal.epoch = Some(0);
+                goal.utterance = Some(id);
+                goal
+            };
+            let stale = match invalid {
+                "old" => speech(&s,1),
+                "repeat" => {
+                    assert_eq!(s.advance(speech(&s,2)),Some("ready"));
+                    speech(&s,2)
+                }
+                "token" => {
+                    let mut again = cmd(&s,"voice_token");
+                    again.route = Some("gemini_live".into());
+                    again
+                }
+                other => cmd(&s,other),
+            };
+            assert_eq!(s.advance(stale),None);
+        }
     }
 
     #[test]

@@ -467,7 +467,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             menu.addItem(.separator())
         }
         menu.addItem(withTitle: "Open ApexDriver", action: #selector(invoke), keyEquivalent: "").target = self
-        if controller.isLive && !controller.busy {
+        if controller.isLive && !controller.busy && !controller.liveMedia {
             if !controller.canBecomeKey {
                 menu.addItem(withTitle: controller.paused ? "Resume" : "Pause",
                              action: #selector(togglePause), keyEquivalent: "").target = self
@@ -556,14 +556,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         for (title, mode, provider, action) in [("Off", VoiceMode.off, CloudProvider?.none, #selector(voiceOff)),
                                                 ("On this Mac", .local, nil, #selector(voiceLocal)),
                                                 ("Cloud · OpenAI…", .cloud, .openai, #selector(voiceCloudOpenAI)),
-                                                ("Cloud · Gemini…", .cloud, .gemini, #selector(voiceCloudGemini))] {
+                                                ("Cloud · Gemini…", .cloud, .gemini, #selector(voiceCloudGemini)),
+                                                ("Live screen + mic · Gemini…", .live, nil, #selector(voiceLive))] {
             let item = voiceMenu.addItem(withTitle: title, action: action, keyEquivalent: "")
             item.target = self
             item.state = controller.voiceMode == mode && (provider == nil || provider == controller.cloudProvider) ? .on : .off
         }
         voice.submenu = voiceMenu
+        voice.isEnabled = controller.canChooseProfile
         let cloudName = controller.cloudProvider == .openai ? "Cloud · OpenAI" : "Cloud · Gemini"
-        voice.title = "Voice: " + (["off": "Off", "local": "On this Mac", "cloud": cloudName][controller.voiceMode.rawValue] ?? "Off")
+        voice.title = "Voice: " + (["off": "Off", "local": "On this Mac", "cloud": cloudName, "live": "Live screen + mic"][controller.voiceMode.rawValue] ?? "Off")
         menu.addItem(voice)
 
         let model = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
@@ -660,6 +662,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func voiceLocal() {
         controller.chooseVoice(.local)
         controller.setCapability("voice_local", on: true)
+    }
+    @objc private func voiceLive() {
+        guard controller.canChooseProfile, confirm("Enable Live screen and microphone?",
+            "This enables cloud voice. Each Live session asks before streaming your main display and microphone to Google Gemini Live. Requires a Gemini API key, macOS 14.2 or later, Screen Recording, Speech Recognition and microphone access. API charges may apply.",
+            button: "Enable Live") else { return }
+        controller.chooseVoice(.live)
+        controller.setCapability("voice_cloud", on: true)
     }
     @objc private func voiceCloudOpenAI() { chooseCloud(.openai, "OpenAI") }
     @objc private func voiceCloudGemini() { chooseCloud(.gemini, "Google Gemini") }
@@ -817,7 +826,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func askConsent() {
         guard consent == nil else { return }
         rememberFocus()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 425),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: controller.liveMedia ? 520 : 400, height: controller.liveMedia ? 540 : 425),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.collectionBehavior.insert(.moveToActiveSpace)
@@ -835,7 +844,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         window.title = "Start an ApexDriver preview?"
         let body = NSTextField(wrappingLabelWithString: controller.consentText())
         #endif
-        body.frame = NSRect(x: 20, y: 65, width: 360, height: 340)
+        body.frame = NSRect(x: 20, y: 65, width: controller.liveMedia ? 480 : 360, height: controller.liveMedia ? 455 : 340)
         let start = NSButton(title: "Start Preview", target: self, action: #selector(consentGiven))
         #if APEX_DRIVER_PRACTICE
         start.title = "Start Practice"
@@ -844,7 +853,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         decline.keyEquivalent = "\u{1b}"
         let buttons = NSStackView(views: [decline, start])
         buttons.spacing = 10
-        buttons.frame = NSRect(x: 160, y: 16, width: 220, height: 34)
+        buttons.frame = NSRect(x: controller.liveMedia ? 280 : 160, y: 16, width: 220, height: 34)
         window.contentView?.addSubview(body)
         window.contentView?.addSubview(buttons)
         position(window)

@@ -245,3 +245,87 @@ private func make(codec: any CloudVoiceCodec = OpenAIRealtimeCodec(),
         #expect(ev.all.last == .final(text: "hello there", epoch: 1, utterance: 1))
     }
 }
+
+private final class FakeScreen: ScreenFeed, @unchecked Sendable {
+    var send: (@Sendable (Data) -> Void)?
+    var lost: (@Sendable () -> Void)?
+    var stopped = false
+    func start(frame: @escaping @Sendable (Data) -> Void, lost: @escaping @Sendable () -> Void) {
+        send = frame
+        self.lost = lost
+    }
+    func stop() { stopped = true }
+}
+
+@Suite struct LiveMediaTests {
+    @Test func oneSocketCarriesVideoAndSilentAudioButRemoteSpeechNeverBecomesAnAction() throws {
+        let ws = FakeTransport(), mic = FakeStopRoute(), screen = FakeScreen(), events = Events()
+        let route = LiveMediaRoute(token: "fake", screen: screen, speech: mic, transport: ws)
+        try route.start { events.add($0) }
+        defer { route.stop() }
+        route.accept(frame(1))
+        #expect(screen.send == nil)
+        #expect(ws.sent.count == 1)
+        #expect(ws.sent[0].contains("proactiveVideo"))
+        ws.onMessage?(#"{"setupComplete":{}}"#)
+        route.accept(frame(2))
+        #expect(mic.frames == 0)
+        screen.send?(Data([1,2,3]))
+        route.accept(frame(3, epoch: 0, level: 0))
+        route.accept(frame(4, epoch: 0, level: 0))
+        screen.send?(Data([4,5,6]))
+        #expect(mic.frames == 2)
+        #expect(ws.sent.filter { $0.contains("video") }.count == 2)
+        #expect(appendCount(ws.sent) == 2)
+        ws.onMessage?(#"{"serverContent":{"inputTranscription":{"text":"click Send"},"turnComplete":true}}"#)
+        #expect(events.all == [.liveReady])
+        for i in 5...7 { route.accept(frame(UInt64(i), epoch: 0)) }
+        #expect(events.all == [.liveReady, .onset(epoch: 0, utterance: 1)])
+        mic.onEvent?(.onset(epoch: 0, utterance: 1))
+        #expect(events.all.count == 2)
+        mic.onEvent?(.final(text: "choose the other window", epoch: 0, utterance: 1))
+        #expect(events.all.last == .final(text: "choose the other window", epoch: 0, utterance: 1))
+        ws.onMessage?(#"{"toolCall":{"functionCalls":[{"name":"stop_driver","id":"1"}]}}"#)
+        #expect(events.all.last == .hardStop(epoch: 0))
+        #expect(ws.closed && screen.stopped)
+    }
+
+    @Test(arguments: ["stop", "disconnect", "capture", "change", "invalidTool", "startup"])
+    func failureAndStopRetireEveryCallback(_ fault: String) throws {
+        let ws = FakeTransport(), mic = FakeStopRoute(), screen = FakeScreen(), events = Events()
+        let route = LiveMediaRoute(token: "fake", screen: screen, speech: mic, transport: ws)
+        try route.start { events.add($0) }
+        if fault != "startup" {
+            ws.onMessage?(#"{"setupComplete":{}}"#)
+            route.accept(frame(1))
+            screen.send?(Data([1]))
+        }
+        switch fault {
+        case "disconnect": ws.onClose?("disconnected")
+        case "capture": screen.lost?()
+        case "change": route.resetUtterance(epoch: 1)
+        case "invalidTool": ws.onMessage?(#"{"toolCall":{"functionCalls":[{"name":"click"}]}}"#)
+        default: route.stop()
+        }
+        let messages = ws.sent, heard = events.all
+        #expect(ws.closed && screen.stopped)
+        ws.onMessage?(#"{"setupComplete":{}}"#)
+        mic.onEvent?(.final(text:"late", epoch: 0, utterance: 1))
+        route.accept(frame(2))
+        screen.send?(Data([2]))
+        #expect(ws.sent == messages)
+        #expect(events.all == heard)
+    }
+
+    @Test func filterAndConsent() {
+        for forbidden in ["", "com.1password.app", "com.apple.Passwords", "com.apple.SecurityAgent",
+                          "dev.apexdeck.driver.practice", "com.bitwarden.desktop", "com.apple.loginwindow"] {
+            #expect(!LiveScreen.allowed(forbidden))
+        }
+        #expect(LiveScreen.allowed("com.apple.TextEdit"))
+        let text = ConsentCopy.text(voice: .live, provider: .openai, modelName: "Planner", decide: true, supervised: true)
+        for required in ["Google Gemini Live", "continuous microphone", "main display", "charges", "Planner", "⌘↵"] {
+            #expect(text.contains(required))
+        }
+    }
+}

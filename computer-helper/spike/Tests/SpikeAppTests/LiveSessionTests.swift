@@ -330,6 +330,17 @@ final class LiveSessionTests: XCTestCase {
     XCTAssertTrue(backend.delivered.isEmpty)
   }
 
+  func testClickRejectsProducerChangeBeforeRepaintNotification() {
+    ready()
+    backend.beforeEffect = { [weak backend] in
+      guard let stamp = backend?.captureFrame else { return }
+      backend?.captureFrame = .init(stream:stamp.stream,generation:stamp.generation,
+        revision:stamp.revision+1,continuity:stamp.continuity)
+    }
+    expectFrameStale(act(click))
+    XCTAssertTrue(backend.delivered.isEmpty)
+  }
+
   func testFrameGuardCatchesARepaintDuringDeliveryBeforeTheFirstPost() {
     ready()
     approve(action1)

@@ -94,11 +94,11 @@ async fn mint_with(
             if expires_at <= now { return Err("bad_response"); }
             Ok(Minted { token, expires_at, model: OpenAi::MODEL.into() })
         }
-        "gemini" => {
+        "gemini" | "gemini_live" => {
             let key = key_for(Gemini::KEY).filter(|k| !k.is_empty()).ok_or("no_key")?;
             let v = transport.post(Gemini::URL, Gemini::headers(&key), Gemini::body(latest)).await?;
             let token = Gemini::parse(&v).filter(|t| !t.is_empty()).ok_or("bad_response")?;
-            Ok(Minted { token, expires_at: latest, model: Gemini::MODEL.into() })
+            Ok(Minted { token, expires_at: latest, model: if route == "gemini_live" { "gemini-live-1" } else { Gemini::MODEL }.into() })
         }
         _ => Err("unknown_route"),
     }
@@ -156,6 +156,14 @@ mod tests {
         assert_eq!(mint_with("openai", &f, key, NOW).await.unwrap().expires_at, NOW + 600);
         let f = Fake::new(Ok(json!({"client_secret":{"value":"ek","expires_at":NOW - 1}})));
         assert_eq!(mint_with("openai", &f, key, NOW).await.err(), Some("bad_response"));
+    }
+
+    #[tokio::test]
+    async fn live_mints_only_the_explicit_observer_model() {
+        let f = Fake::new(Ok(json!({"name":"auth_tokens/test"})));
+        let m = mint_with("gemini_live", &f, key, NOW).await.unwrap();
+        assert_eq!(m.model, "gemini-live-1");
+        assert_eq!(f.seen.lock().unwrap()[0].2["uses"], 1);
     }
 
     #[tokio::test]

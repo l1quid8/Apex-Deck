@@ -356,14 +356,18 @@ pub(super) fn profiles_reply_with_agents(
 }
 
 pub(super) async fn mint_token(deps: &Deps, core: &Shared, route: &str) -> Option<Minted> {
-    let caps = (deps.caps)();
-    if !caps.voice_cloud || core.lock().unwrap().voice != "cloud" {
-        return None;
-    }
-    timeout(Duration::from_secs(10), (deps.mint)(route.to_string()))
-        .await
-        .ok()?
-        .ok()
+    let permitted = || {
+        let caps = (deps.caps)();
+        let core = core.lock().unwrap();
+        caps.voice_cloud && match route {
+            "gemini_live" => core.voice == "live" && caps.decide,
+            "openai" | "gemini" => core.voice == "cloud",
+            _ => false,
+        }
+    };
+    if !permitted() { return None; }
+    let token = timeout(Duration::from_secs(10), (deps.mint)(route.to_string())).await.ok()?.ok()?;
+    permitted().then_some(token)
 }
 
 /// Send any pending cue-off to the helper (once). Safe to call repeatedly.

@@ -12,6 +12,9 @@ enum ConsentCopy {
         switch voice {
         case .off: lines.append("The microphone stays off.")
         case .local: lines.append("The microphone listens and is turned into text on this Mac.")
+        case .live:
+            lines.append("Google Gemini Live receives continuous microphone audio, including background sounds, and video of eligible windows on your main display, including newly opened ones. Private content may be visible. Google API charges and data policies apply. ApexDriver does not save this feed.")
+            lines.append("Speak to interrupt and give a correction. This Mac recognizes the words. Gemini can stop actions but cannot approve them. Mute, pause or takeover ends Live.")
         case .cloud:
             let name = provider == .openai ? "OpenAI" : "Google Gemini"
             lines.append("The microphone is on, and your speech leaves this Mac for \(name) to be turned into text.")
@@ -32,7 +35,7 @@ enum ConsentCopy {
                 ? "Autopilot is on: it clicks, types, switches apps and restores minimized windows without asking. When it works out the steps itself, it still waits for ⌘↵ before \(alwaysAsks)."
                 : "It can click, type, switch apps and restore minimized windows. You press ⌘↵ before each action, including \(alwaysAsks).")
             lines.append("It never types passwords, codes or payment details.")
-            lines.append("Using the mouse or keyboard pauses it, and it may carry on a few seconds after you stop. Escape holds it until you tell it to go on. Stop ends it.")
+            if voice != .live { lines.append("Using the mouse or keyboard pauses it, and it may carry on a few seconds after you stop. Escape holds it until you tell it to go on. Stop ends it.") }
         }
         return lines.joined(separator: " ")
     }
@@ -44,6 +47,7 @@ enum ConsentCopy {
         switch voice {
         case .off: mic = "Microphone off"
         case .local: mic = "Microphone on this Mac"
+        case .live: mic = "Screen and mic to Gemini Live"
         case .cloud: mic = "Microphone to the cloud"
         }
         let model = decide && modelName?.isEmpty == false

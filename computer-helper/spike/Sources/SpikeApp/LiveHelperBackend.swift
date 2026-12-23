@@ -1903,9 +1903,16 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
     let documentReturn = nativeEdit?.kind == "newline"
     let conditionalDraft = nativeEdit?.scene.binding != nil
     var sent = false
-    func guardOpen() throws { try checkDelivery(sent) }
-    // Visual evidence starts only at the requested press, wheel, key or write, after preparation.
     var dispatchedAt: Double?
+    func guardOpen() throws {
+      // A move spends retry eligibility but does not authorize the down.
+      // Keep checking the original picture until the actual button press.
+      switch act {
+      case .click, .clickAt: try checkDelivery(dispatchedAt != nil)
+      default: try checkDelivery(sent)
+      }
+    }
+    // Visual evidence starts only at the requested press, wheel, key or write, after preparation.
     func markDispatch() {
       if dispatchedAt == nil { dispatchedAt = ProcessInfo.processInfo.systemUptime }
     }
@@ -2414,7 +2421,18 @@ final class LiveHelperBackend: LiveBackend, @unchecked Sendable {
                     try self.latch.check(id,epoch:player.scene.epoch)
                   },targetInFront:{ NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier })
                   try finalRecipient()
-                },willPress:{ sent = true; markDispatch() },
+                },willPress:{
+                  // This runs after event creation and the preparatory move.
+                  if delivery == .foreground {
+                    guard Input.idlePointer(point),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == t.app.processIdentifier
+                    else { throw LiveNotDelivered(code:"target_changed") }
+                  }
+                  try self.latch.check(id)
+                  try guardOpen()
+                  sent = true
+                  markDispatch()
+                },
                 beforePost: { try goingPress(delivery, at: point, aim: aimClick, hold: landed) })
             } catch let e as Refusal where Self.beforePosting.contains(where: { e.code.hasPrefix($0) }) {
               throw LiveNotDelivered(code: Self.shortCode(e))

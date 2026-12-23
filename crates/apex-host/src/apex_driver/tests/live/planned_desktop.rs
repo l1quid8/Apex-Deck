@@ -152,17 +152,22 @@ impl Decider for Planner {
 type Desk = Arc<StdMutex<Mac>>;
 async fn start(set: impl FnOnce(&mut Mac), slow: Option<usize>,
     script: impl Fn(usize, &DecisionRequest) -> Vec<Verb> + Send + Sync + 'static) -> (Rig, Desk, Arc<Planner>) {
+    start_voice("off", set, slow, script).await
+}
+
+async fn start_voice(voice: &str, set: impl FnOnce(&mut Mac), slow: Option<usize>,
+    script: impl Fn(usize, &DecisionRequest) -> Vec<Verb> + Send + Sync + 'static) -> (Rig, Desk, Arc<Planner>) {
     let mut mac = Mac { bound: SETTINGS, minimized: true, ..Default::default() };
     set(&mut mac);
     let mac = Arc::new(StdMutex::new(mac));
     let planner = Arc::new(Planner { script: Box::new(script), calls: 0.into(), slow, seen: Default::default() });
     let (helper_mac, model_of) = (mac.clone(), planner.clone());
     let reply: Arc<Reply> = Arc::new(move |m, p| helper_mac.lock().unwrap().answer(m, p));
-    let r = rig(decider(click_then_finish, false), Level::Supervised, true, reply, move |p| {
+    let r = rig_voice(decider(click_then_finish, false), Level::Supervised, true, reply, move |p| {
         with_vision(true)(p);
         p.deps.general = true;
         p.deps.decider = model_of;
-    }).await;
+    }, voice, false).await;
     r.autopilot.store(true, Ordering::SeqCst);
     (r, mac, planner)
 }
@@ -357,6 +362,31 @@ async fn a_pointer_takeover_resumes_by_itself_once_the_person_is_idle() {
     // No Continue is sent.
     ends_once(&mut r).await;
     assert!(r.count("driver/idle") >= 1);
+    assert_eq!(clicked(&mac), [hit(FINDER, "notes.txt")]);
+}
+
+#[tokio::test]
+async fn live_speech_interrupts_an_outstanding_click_before_the_final_correction() {
+    let (mut r, mac, planner) = start_voice("live", |m| m.bound = FINDER, Some(0), |n, _| match n {
+        0 => vec![press(1)],
+        1 => vec![press(3)],
+        _ => vec![done()],
+    }).await;
+    r.app.send("voice_token", json!({"route":"gemini_live"})).await;
+    assert!(r.app.next().await.get("token").is_some());
+    r.app.send("onset", json!({"epoch":0,"utterance":1})).await;
+    r.app.until(|v| v["phase"] == "listening").await;
+    r.app.send("goal", json!({"text":"I want report old.txt picked out in here","source":"speech","epoch":0,"utterance":1})).await;
+    until_calls(&planner, 1).await;
+    let before = r.count("driver/observe");
+    r.app.send("onset", json!({"epoch":0,"utterance":2})).await;
+    r.app.until(|v| v["phase"] == "listening").await;
+    assert!(clicked(&mac).is_empty());
+    assert_eq!(r.count("driver/act"), 0);
+    r.app.send("goal", json!({"text":"actually notes.txt instead","source":"speech","epoch":0,"utterance":2})).await;
+    ends_once(&mut r).await;
+    assert!(r.count("driver/observe") > before);
+    assert!(planner.seen.lock().unwrap()[1].contains("notes.txt instead"));
     assert_eq!(clicked(&mac), [hit(FINDER, "notes.txt")]);
 }
 

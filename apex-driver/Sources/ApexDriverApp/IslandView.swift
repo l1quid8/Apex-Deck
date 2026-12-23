@@ -56,11 +56,11 @@ struct IslandView: View {
                                  localColor: controller.finish.localWaveColor,
                                  cloudColor: controller.finish.cloudWaveColor)
                     }
-                    .accessibilityLabel(controller.muted ? "Unmute preview" : "Mute preview")
+                    .accessibilityLabel(controller.liveMedia ? "End screen and microphone sharing" : controller.muted ? "Unmute preview" : "Mute preview")
                     .accessibilityValue(controller.audioLabel)
                     .disabled(controller.busy)
                     if controller.model.cloudAudio {
-                        Text("Cloud").font(.system(size: 10, weight: .semibold))
+                        Text(controller.liveMedia ? "Live" : "Cloud").font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(controller.finish.cloudWaveColor).fixedSize()
                     }
                     Button(action: controller.showDetails) {
@@ -84,7 +84,7 @@ struct IslandView: View {
                 Text("ApexDriver").font(.system(size: 12, weight: .medium)).padding(.leading, 6)
             }
             Spacer(minLength: 0)
-            if controller.model.showsWings {
+            if controller.model.showsWings && !controller.liveMedia {
                 Button(action: controller.openText) {
                     Image(systemName: "keyboard").font(.system(size: 12))
                 }

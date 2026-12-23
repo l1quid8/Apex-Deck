@@ -21,6 +21,7 @@ final class MicSession: @unchecked Sendable {
     // Serial: drains the gate into the route, off the real-time tap thread.
     private let drainQueue = DispatchQueue(label: "dev.apexdeck.driver.mic.drain")
     private let state = NSLock()
+    private var retired = false
     private var running = false
     private var engine: AVAudioEngine?
     private var converter: AVAudioConverter?
@@ -54,6 +55,7 @@ final class MicSession: @unchecked Sendable {
 
     private func begin(_ completion: @Sendable (Bool) -> Void) {
         let ok: Bool = state.withLock {
+            guard !retired else { return false }
             if running { return true }
             guard installTap() else { return false }
             running = true
@@ -142,6 +144,7 @@ final class MicSession: @unchecked Sendable {
 
     private func shutdown(_ reason: StopReason) {
         let wasRunning: Bool = state.withLock {
+            retired = true
             guard running else { return false }
             running = false
             engine?.inputNode.removeTap(onBus: 0)
