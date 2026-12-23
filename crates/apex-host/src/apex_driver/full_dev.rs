@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 
 const DATA_FOLDER: &str = "dev.apexdeck.driver.fulldev";
 const SOCKET_NAME: &str = "driver.sock";
+const LOCK_NAME: &str = "driver.lock";
 const AGENTS_FILE: &str = "agents.json";
 const KEY_FILE: &str = "api-keys.json";
 
@@ -203,6 +204,34 @@ fn bind_listener(path: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
+struct InstanceLock(#[allow(dead_code)] std::fs::File);
+
+/// Acquires a non-blocking exclusive advisory lock before touching `driver.sock`
+/// so a second Full Dev Host instance can never unlink or replace an active socket.
+fn acquire_instance_lock(data: &Path) -> Result<InstanceLock, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let lock_path = data.join(LOCK_NAME);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("Failed to open Full Dev lock {}: {e}", lock_path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Err("Another ApexDriver Full Dev Host is already running.".into());
+        }
+        return Err(format!("Failed to lock Full Dev Host: {err}"));
+    }
+    Ok(InstanceLock(file))
+}
+
 struct SocketGuard(PathBuf);
 impl Drop for SocketGuard {
     fn drop(&mut self) {
@@ -313,6 +342,7 @@ fn install_stop_handlers() {
 pub async fn serve_full_dev() -> Result<(), String> {
     install_stop_handlers();
     let data = ensure_data_dir()?;
+    let _instance_lock = acquire_instance_lock(&data)?;
     register_root(data.clone());
     let (keys_path, agents_path) = ensure_provider_files(&data)?;
     let sock = socket_path(&data)?;
@@ -426,5 +456,16 @@ mod tests {
             crate::helper_channel::HELPER_ID,
             "dev.apexdeck.unified-computer-use.dev"
         );
+    }
+
+    #[test]
+    fn acquire_instance_lock_blocks_second_holder_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = acquire_instance_lock(dir.path()).expect("first lock succeeds");
+        let second = acquire_instance_lock(dir.path());
+        assert!(second.is_err(), "second lock must fail while first is held");
+        drop(first);
+        let third = acquire_instance_lock(dir.path());
+        assert!(third.is_ok(), "lock must be re-acquirable after release");
     }
 }

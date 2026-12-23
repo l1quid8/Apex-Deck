@@ -18,7 +18,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import {
-  watch, mkdirSync, mkdtempSync, copyFileSync, writeFileSync, rmSync, existsSync, chmodSync, lstatSync,
+  watch, mkdirSync, mkdtempSync, copyFileSync, writeFileSync, readFileSync, openSync, closeSync, rmSync, existsSync, chmodSync, lstatSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -391,6 +391,78 @@ function isSocketFile(path) {
   }
 }
 
+export function acquireLauncherLock(lockPath, pid = process.pid, alive = isPidAlive) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600)
+      try {
+        writeFileSync(fd, JSON.stringify({ pid }) + '\n')
+      } finally {
+        closeSync(fd)
+      }
+      return () => {
+        try {
+          const data = JSON.parse(readFileSync(lockPath, 'utf8'))
+          if (data?.pid === pid) rmSync(lockPath, { force: true })
+        } catch {}
+      }
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err
+      let existingPid = null
+      try {
+        existingPid = JSON.parse(readFileSync(lockPath, 'utf8'))?.pid
+      } catch {}
+      if (Number.isInteger(existingPid) && existingPid > 0 && alive(existingPid)) {
+        throw new Error(`Another ApexDriver Full Dev launcher is already running (pid=${existingPid}).`)
+      }
+      if (attempt === 0) {
+        rmSync(lockPath, { force: true })
+        continue
+      }
+      throw new Error(`Unable to acquire Full Dev launcher lock at ${lockPath}.`)
+    }
+  }
+  throw new Error(`Unable to acquire Full Dev launcher lock at ${lockPath}.`)
+}
+
+export function waitForAuthHandshake(label, child, marker, isCurrent, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    if (!isCurrent()) return resolve(false)
+    if (child.exitCode !== null || child.signalCode) {
+      return reject(new Error(`${label} exited before authenticated handshake (code=${child.exitCode}, signal=${child.signalCode}).`))
+    }
+    let settled = false
+    let buf = ''
+    const finish = (err, ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearInterval(poll)
+      child.stdout?.off('data', onData)
+      child.off('exit', onExit)
+      if (err) reject(err)
+      else resolve(ok)
+    }
+    const onData = chunk => {
+      const text = String(chunk)
+      buf += text
+      if (buf.includes(marker)) finish(null, true)
+      if (buf.length > 16384) buf = buf.slice(-4096)
+    }
+    const onExit = (code, signal) => {
+      finish(new Error(`${label} exited before authenticated handshake (code=${code}, signal=${signal}).`))
+    }
+    const poll = setInterval(() => {
+      if (!isCurrent()) finish(null, false)
+    }, 50)
+    const timer = setTimeout(() => {
+      finish(new Error(`Timed out waiting for ${label} authenticated handshake.`))
+    }, timeoutMs)
+    child.stdout?.on('data', onData)
+    child.once('exit', onExit)
+  })
+}
+
 async function waitForSocketReady(label, child, socketPath, isCurrent, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -436,21 +508,22 @@ export function createTrioSupervisor({
     if (!active) return Promise.resolve()
     const current = active
     const work = (async () => {
-      // Stop Island first (so it sends its authenticated driver/stop fence with
-      // session + version), then Host, then Helper so input & media halt cleanly.
-      // Clear each slot only after it exits so a failed shutdown leaves it tracked
-      // and reload fails closed.
-      if (current.island) {
-        await terminate(current.island, 'Island')
-        current.island = undefined
+      // Attempt cleanup of every component independently (Island -> Host -> Helper)
+      // even if an earlier stop times out or throws. Clear each slot only once that
+      // component exits so any survivor remains tracked and reload fails closed.
+      const errors = []
+      for (const [name, label] of [['island', 'Island'], ['host', 'Host'], ['helper', 'Helper']]) {
+        const proc = current[name]
+        if (!proc) continue
+        try {
+          await terminate(proc, label)
+          current[name] = undefined
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : String(err))
+        }
       }
-      if (current.host) {
-        await terminate(current.host, 'Host')
-        current.host = undefined
-      }
-      if (current.helper) {
-        await terminate(current.helper, 'Helper')
-        current.helper = undefined
+      if (errors.length > 0) {
+        throw new Error(`Incomplete shutdown: ${errors.join('; ')}`)
       }
       if (active === current) active = null
     })()
@@ -536,6 +609,7 @@ export function startFullDev() {
   mkdirSync(scratch, { recursive: true })
   mkdirSync(FULL_DEV_DATA_DIR, { recursive: true, mode: 0o700 })
   chmodSync(FULL_DEV_DATA_DIR, 0o700)
+  const releaseLock = acquireLauncherLock(join(FULL_DEV_DATA_DIR, 'launcher.lock'))
 
   let lastRevision = revisionLabel()
   const helperSocket = join(HELPER_INSTALL_DIR, 'control.sock')
@@ -548,12 +622,17 @@ export function startFullDev() {
         : name === 'host'
           ? HOST_BIN_PATH
           : join(scratch, 'ApexDriver Full Dev.app/Contents/MacOS/ApexDriverApp')
+      if (name === 'island') {
+        const child = spawn(bin, componentArgs(name), { cwd: root, stdio: ['ignore', 'pipe', 'inherit'], env })
+        child.stdout?.pipe(process.stdout, { end: false })
+        return child
+      }
       return spawn(bin, componentArgs(name), { cwd: root, stdio: 'inherit', env })
     },
     waitForReady: (name, child, isCurrent) => {
       if (name === 'helper') return waitForSocketReady('Helper', child, helperSocket, isCurrent)
       if (name === 'host') return waitForSocketReady('Host', child, driverSocket, isCurrent)
-      return waitForStableChild('Island', child, isCurrent)
+      return waitForAuthHandshake('Island', child, '[Full Dev Island] ready auth=host,helper', isCurrent)
     },
   })
 
@@ -586,7 +665,7 @@ export function startFullDev() {
   let closing
   return () => {
     watchers.forEach(w => w.close())
-    return closing ??= loop.close()
+    return closing ??= loop.close().finally(() => releaseLock())
   }
 }
 

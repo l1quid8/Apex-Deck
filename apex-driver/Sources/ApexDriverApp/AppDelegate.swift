@@ -173,6 +173,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         restoreShortcut()
         addStatusItem()
         controller.loadProfiles()
+        #if APEX_DRIVER_FULL_DEV
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try FullDevRuntime.verifyPeerHandshakes()
+                print("[Full Dev Island] ready auth=host,helper rev=\(FullDevRuntime.revision)")
+                fflush(stdout)
+            } catch {
+                fputs("[Full Dev Island] auth-failed: \(error)\n", stderr)
+                fflush(stderr)
+                exit(2)
+            }
+        }
+        #endif
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                      NSWorkspace.sessionDidResignActiveNotification] {

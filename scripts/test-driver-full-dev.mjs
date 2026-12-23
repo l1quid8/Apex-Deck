@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import test from 'node:test'
-import { affected, componentArgs, createTrioSupervisor, findDeveloperIDIdentity, reloader } from './driver-full-dev.mjs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  acquireLauncherLock,
+  affected,
+  componentArgs,
+  createTrioSupervisor,
+  findDeveloperIDIdentity,
+  reloader,
+  waitForAuthHandshake,
+} from './driver-full-dev.mjs'
 
 test('affected routes Swift, Helper, and Rust changes accurately', () => {
   assert.equal(affected('apex-driver/Sources/ApexDriverApp/FullDevRuntime.swift'), 'island')
@@ -211,4 +222,64 @@ test('createTrioSupervisor retires entire trio when helper exits unexpectedly af
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.deepEqual(terminated, ['Island', 'Host', 'Helper'])
   assert.equal(supervisor.active, null)
+})
+
+test('createTrioSupervisor still stops host and helper when island shutdown times out', async () => {
+  const spawned = {}
+  const terminated = []
+  const supervisor = createTrioSupervisor({
+    spawnComponent: name => {
+      const pid = name === 'helper' ? 501 : name === 'host' ? 502 : 503
+      spawned[name] = mockChild(pid)
+      return spawned[name]
+    },
+    waitForSpawn: async () => {},
+    terminate: async (child, label) => {
+      terminated.push(label)
+      if (label === 'Island') throw new Error('Timed out stopping Island')
+      child.kill('SIGTERM')
+    },
+    log: () => {},
+  })
+
+  await supervisor.launch(() => true, 'testrev')
+  await assert.rejects(() => supervisor.retire(), /Timed out stopping Island/)
+  assert.deepEqual(terminated, ['Island', 'Host', 'Helper'])
+  assert.deepEqual(spawned.host.signals, ['SIGTERM'])
+  assert.deepEqual(spawned.helper.signals, ['SIGTERM'])
+  assert.ok(supervisor.active, 'must remain active so reload fails closed while Island is unstopped')
+})
+
+test('waitForAuthHandshake requires explicit authenticated handshake marker', async () => {
+  const child = mockChild(601)
+  child.stdout = new EventEmitter()
+  const okPromise = waitForAuthHandshake('Island', child, '[Full Dev Island] ready auth=host,helper', () => true, 200)
+  child.stdout.emit('data', Buffer.from('[Full Dev Island] starting\n'))
+  child.stdout.emit('data', Buffer.from('[Full Dev Island] ready auth=host,helper rev=abc1234\n'))
+  assert.equal(await okPromise, true)
+
+  const silent = mockChild(602)
+  silent.stdout = new EventEmitter()
+  await assert.rejects(
+    () => waitForAuthHandshake('Island', silent, '[Full Dev Island] ready auth=host,helper', () => true, 60),
+    /Timed out waiting for Island authenticated handshake/,
+  )
+})
+
+test('acquireLauncherLock rejects a live second launcher and replaces stale lock', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'full-dev-lock-'))
+  try {
+    const lockPath = join(dir, 'launcher.lock')
+    const release = acquireLauncherLock(lockPath, 1001, pid => pid === 1001)
+    assert.throws(
+      () => acquireLauncherLock(lockPath, 1002, pid => pid === 1001),
+      /already running \(pid=1001\)/,
+    )
+    release()
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999 }) + '\n')
+    const releaseAfterStale = acquireLauncherLock(lockPath, 1002, () => false)
+    releaseAfterStale()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

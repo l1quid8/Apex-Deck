@@ -84,5 +84,14 @@ enum FullDevRuntime {
         let defaults = UserDefaults(suiteName: bundleID) ?? .standard
         return IslandController(connections: connections, defaults: defaults)
     }
+
+    /// Performs authenticated Developer ID peer handshakes against both the
+    /// Full Dev Host and Full Dev Helper before the launcher reports ready.
+    static func verifyPeerHandshakes() throws {
+        let host = try connections.service()
+        host.close()
+        let helper = try connections.helper()
+        helper.close()
+    }
 }
 #endif
