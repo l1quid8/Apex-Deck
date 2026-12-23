@@ -16,7 +16,7 @@
 //   node scripts/driver-full-dev.mjs --check-isolation
 
 import { spawn, spawnSync } from 'node:child_process'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { createInterface } from 'node:readline/promises'
 import {
   watch, mkdirSync, mkdtempSync, copyFileSync, writeFileSync, readFileSync, openSync, closeSync, rmSync, existsSync, chmodSync, lstatSync,
@@ -350,7 +350,184 @@ function isPidAlive(pid) {
 
 const terminating = new WeakMap()
 
+export function parsePsParentAndCommand(stdout) {
+  const line = String(stdout).trim()
+  if (!line) return null
+  const match = line.match(/^(\d+)\s+(.+)$/)
+  if (!match) return null
+  const ppid = Number.parseInt(match[1], 10)
+  const comm = match[2].trim()
+  if (!Number.isInteger(ppid) || ppid < 0 || !comm) return null
+  return { ppid, comm }
+}
+
+export function readProcessInfo(pid) {
+  const res = spawnSync('/bin/ps', ['-ww', '-p', String(pid), '-o', 'ppid=,comm='], { encoding: 'utf8' })
+  if (res.status !== 0) return null
+  return parsePsParentAndCommand(res.stdout)
+}
+
+export function isSocketOwnedByExpectedApp(pid, expectedExecutable, { getInfo = readProcessInfo } = {}) {
+  const info = getInfo(pid)
+  if (!info) return { ok: false, reason: `could not inspect process ${pid}` }
+  if (info.comm !== expectedExecutable) {
+    return { ok: false, reason: `unexpected executable ${info.comm} for PID ${pid}` }
+  }
+  if (info.ppid !== 1) {
+    return { ok: false, reason: `PID ${pid} has parent ${info.ppid} instead of launchd (1)` }
+  }
+  return { ok: true }
+}
+
+// Launch the signed Helper app through LaunchServices (`open -n -g`) so macOS
+// attributes TCC permissions (Screen Recording, Accessibility, Input Monitoring)
+// to Unified Computer Use Full Dev.app instead of the parent Terminal window.
+export function launchHelperViaOpen(appPath, socketPath, {
+  expectedExecutable = join(appPath, 'Contents/MacOS/SpikeApp'),
+  openCmd = () => spawn('/usr/bin/open', ['-n', '-g', appPath], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'] }),
+  isSocket = isSocketFile,
+  getOwners = socketOwnerPids,
+  getInfo = readProcessInfo,
+  alive = isPidAlive,
+  killPid = (pid, sig) => process.kill(pid, sig),
+  timeoutMs = 10000,
+  pollMs = 50,
+  exitPollMs = 100,
+} = {}) {
+  const handle = new EventEmitter()
+  handle.pid = undefined
+  handle.exitCode = null
+  handle.signalCode = null
+  let finished = false
+  let stopRequested = false
+  let pendingSignal = null
+  let sentSignal = false
+  let exitTimer = null
+
+  function emitExit(code, signal) {
+    if (finished) return
+    finished = true
+    if (exitTimer) {
+      clearInterval(exitTimer)
+      exitTimer = null
+    }
+    handle.exitCode = code
+    handle.signalCode = signal
+    handle.emit('exit', code, signal)
+  }
+
+  function startExitWatch(pid) {
+    exitTimer = setInterval(() => {
+      if (!alive(pid)) emitExit(pendingSignal ? null : 0, pendingSignal)
+    }, exitPollMs)
+    exitTimer.unref?.()
+  }
+
+  function sendSignal(pid, sig) {
+    if (sentSignal && sig === pendingSignal) return
+    pendingSignal = sig
+    sentSignal = true
+    try {
+      killPid(pid, sig)
+    } catch (err) {
+      if (err?.code === 'ESRCH') {
+        emitExit(null, sig)
+        return
+      }
+      sentSignal = false
+      throw err
+    }
+  }
+
+  handle.kill = (sig = 'SIGTERM') => {
+    stopRequested = true
+    if (handle.pid && !finished) {
+      sendSignal(handle.pid, sig)
+      return true
+    }
+    return false
+  }
+
+  const startup = (async () => {
+    const opener = openCmd()
+    let openStderr = ''
+    opener.stderr?.on('data', chunk => {
+      openStderr += String(chunk)
+      if (openStderr.length > 4096) openStderr = openStderr.slice(-4096)
+    })
+    const openExit = await new Promise((resolve, reject) => {
+      opener.once('error', reject)
+      opener.once('exit', (code, signal) => resolve({ code, signal }))
+    })
+    if (openExit.code !== 0) {
+      const detail = openStderr.trim()
+      throw new Error(
+        `Failed to launch Helper via LaunchServices (code=${openExit.code}, signal=${openExit.signal})${detail ? `: ${detail}` : ''}.`,
+      )
+    }
+
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (isSocket(socketPath)) {
+        const owners = getOwners(socketPath)
+        if (owners.length > 1) {
+          const list = owners.join(' ')
+          throw new Error(
+            `Helper socket at ${socketPath} is owned by multiple PIDs (${list}). Stop them first (kill ${list}), then relaunch.`,
+          )
+        }
+        if (owners.length === 1) {
+          const pid = owners[0]
+          const check = isSocketOwnedByExpectedApp(pid, expectedExecutable, { getInfo })
+          if (!check.ok) {
+            throw new Error(
+              `Refusing Helper socket owner ${pid}: ${check.reason}. Stop it first (kill ${pid}), then relaunch.`,
+            )
+          }
+          handle.pid = pid
+          if (stopRequested) {
+            sendSignal(pid, pendingSignal || 'SIGTERM')
+            startExitWatch(pid)
+            handle.emit('spawn')
+            return
+          }
+          if (!alive(pid)) {
+            emitExit(0, null)
+            return
+          }
+          startExitWatch(pid)
+          handle.emit('spawn')
+          return
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, pollMs))
+    }
+    throw new Error(`Timed out waiting for LaunchServices Helper socket at ${socketPath}.`)
+  })()
+
+  startup.catch(err => {
+    if (!handle.pid) {
+      emitExit(1, null)
+      if (handle.listenerCount('error') > 0) handle.emit('error', err)
+    }
+  })
+
+  handle.stopBeforeReady = async ({ timeoutMs: stopTimeoutMs = 4000 } = {}) => {
+    stopRequested = true
+    await startup.catch(() => {})
+    if (handle.pid && !finished) {
+      await terminateProcess(handle, 'Helper', { timeoutMs: stopTimeoutMs })
+    }
+  }
+
+  return handle
+}
+
 export async function terminateProcess(child, label, { timeoutMs = 4000, allowForceKill = false } = {}) {
+  if (typeof child?.stopBeforeReady === 'function' && !child.pid && child.exitCode === null && !child.signalCode) {
+    await child.stopBeforeReady({ timeoutMs })
+    return
+  }
   if (!child?.pid || child.exitCode !== null || child.signalCode) return
   if (terminating.has(child)) return terminating.get(child)
   const runStop = (async () => {
@@ -909,13 +1086,14 @@ export async function startFullDev() {
   const supervisor = createTrioSupervisor({
     spawnComponent: (name, group) => {
       const env = environment()
-      if (name === 'helper') prepareSocketForLaunch('Helper', helperSocket)
+      if (name === 'helper') {
+        prepareSocketForLaunch('Helper', helperSocket)
+        return launchHelperViaOpen(HELPER_APP_PATH, helperSocket)
+      }
       if (name === 'host') prepareSocketForLaunch('Host', driverSocket)
-      const bin = name === 'helper'
-        ? join(HELPER_APP_PATH, 'Contents/MacOS/SpikeApp')
-        : name === 'host'
-          ? HOST_BIN_PATH
-          : join(scratch, 'ApexDriver Full Dev.app/Contents/MacOS/ApexDriverApp')
+      const bin = name === 'host'
+        ? HOST_BIN_PATH
+        : join(scratch, 'ApexDriver Full Dev.app/Contents/MacOS/ApexDriverApp')
       if (name === 'island') {
         const hostPid = group?.host?.pid
         const helperPid = group?.helper?.pid

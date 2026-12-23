@@ -13,9 +13,12 @@ import {
   componentArgs,
   createTrioSupervisor,
   findDeveloperIDIdentity,
+  isSocketOwnedByExpectedApp,
   isValidPid,
+  launchHelperViaOpen,
   matchesAuthHandshake,
   parseLsofPids,
+  parsePsParentAndCommand,
   prepareSocketForLaunch,
   reloader,
   terminateProcess,
@@ -482,4 +485,147 @@ test('waitForSocketReady requires the spawned PID to own the socket', async () =
   })
   assert.equal(ok, true)
   assert.equal(polls, 2)
+})
+
+test('parsePsParentAndCommand and isSocketOwnedByExpectedApp verify launchd parent and exact path', () => {
+  const expected = '/Users/me/Library/Application Support/Apex Driver Full Dev Helper/Unified Computer Use Full Dev.app/Contents/MacOS/SpikeApp'
+  assert.deepEqual(parsePsParentAndCommand(`    1 ${expected}\n`), { ppid: 1, comm: expected })
+  assert.deepEqual(parsePsParentAndCommand(`86010 ${expected}`), { ppid: 86010, comm: expected })
+  assert.equal(parsePsParentAndCommand(''), null)
+  assert.equal(parsePsParentAndCommand('bad output'), null)
+
+  assert.deepEqual(
+    isSocketOwnedByExpectedApp(4242, expected, { getInfo: () => ({ ppid: 1, comm: expected }) }),
+    { ok: true },
+  )
+  assert.equal(
+    isSocketOwnedByExpectedApp(4242, expected, { getInfo: () => ({ ppid: 86010, comm: expected }) }).ok,
+    false,
+  )
+  assert.equal(
+    isSocketOwnedByExpectedApp(4242, expected, { getInfo: () => ({ ppid: 1, comm: '/other/SpikeApp' }) }).ok,
+    false,
+  )
+  assert.equal(
+    isSocketOwnedByExpectedApp(4242, expected, { getInfo: () => null }).ok,
+    false,
+  )
+})
+
+function mockOpener({ code = 0, stderr = '' } = {}) {
+  const opener = new EventEmitter()
+  opener.stderr = new EventEmitter()
+  queueMicrotask(() => {
+    if (stderr) opener.stderr.emit('data', Buffer.from(stderr))
+    opener.emit('exit', code, null)
+  })
+  return opener
+}
+
+test('launchHelperViaOpen binds launchd-owned Helper PID and stops it cleanly', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const expected = `${appPath}/Contents/MacOS/SpikeApp`
+  const sent = []
+  let isAlive = true
+  let polls = 0
+
+  const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => ++polls >= 2,
+    getOwners: () => [71001],
+    getInfo: pid => (pid === 71001 ? { ppid: 1, comm: expected } : null),
+    alive: () => isAlive,
+    killPid: (pid, sig) => {
+      sent.push([pid, sig])
+      isAlive = false
+    },
+    pollMs: 5,
+    exitPollMs: 10,
+    timeoutMs: 300,
+  })
+
+  await new Promise((resolve, reject) => {
+    handle.once('spawn', resolve)
+    handle.once('error', reject)
+  })
+  assert.equal(handle.pid, 71001)
+  await terminateProcess(handle, 'Helper', { timeoutMs: 200 })
+  assert.deepEqual(sent, [[71001, 'SIGTERM']])
+  assert.equal(handle.signalCode, 'SIGTERM')
+})
+
+test('launchHelperViaOpen rejects non-launchd owner, multiple owners, and failed open', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const expected = `${appPath}/Contents/MacOS/SpikeApp`
+
+  const terminalOwned = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => true,
+    getOwners: () => [71002],
+    getInfo: () => ({ ppid: 86010, comm: expected }),
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      terminalOwned.once('spawn', resolve)
+      terminalOwned.once('error', reject)
+    }),
+    /has parent 86010 instead of launchd \(1\)/,
+  )
+
+  const multiOwned = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => true,
+    getOwners: () => [71002, 71003],
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      multiOwned.once('spawn', resolve)
+      multiOwned.once('error', reject)
+    }),
+    /multiple PIDs \(71002 71003\)/,
+  )
+
+  const failedOpen = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener({ code: 1, stderr: 'Unable to find application' }),
+    pollMs: 5,
+    timeoutMs: 200,
+  })
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      failedOpen.once('spawn', resolve)
+      failedOpen.once('error', reject)
+    }),
+    /Failed to launch Helper via LaunchServices.*Unable to find application/,
+  )
+})
+
+test('launchHelperViaOpen stops a newly launched Helper if shutdown arrives before discovery finishes', async () => {
+  const appPath = '/tmp/Helper/Unified Computer Use Full Dev.app'
+  const expected = `${appPath}/Contents/MacOS/SpikeApp`
+  const sent = []
+  let isAlive = true
+  let polls = 0
+
+  const handle = launchHelperViaOpen(appPath, '/tmp/Helper/control.sock', {
+    openCmd: () => mockOpener(),
+    isSocket: () => ++polls >= 3,
+    getOwners: () => [71004],
+    getInfo: () => ({ ppid: 1, comm: expected }),
+    alive: () => isAlive,
+    killPid: (pid, sig) => {
+      sent.push([pid, sig])
+      isAlive = false
+    },
+    pollMs: 10,
+    exitPollMs: 10,
+    timeoutMs: 300,
+  })
+
+  await terminateProcess(handle, 'Helper', { timeoutMs: 300 })
+  assert.equal(handle.pid, 71004)
+  assert.deepEqual(sent, [[71004, 'SIGTERM']])
 })
