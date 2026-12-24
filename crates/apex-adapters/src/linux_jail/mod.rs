@@ -59,7 +59,33 @@ pub fn record_probe_state(state: probe::JailState) {
 }
 
 pub fn set_forced_for_test(forced: bool) {
+    // Every unit test in this crate shares one process, and so this switch.
+    #[cfg(test)]
+    assert!(std::env::var_os(RUNS_ALONE).is_some(), "start this test with `if reran_alone() {{ return; }}`");
     FORCE_JAIL.store(forced, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+const RUNS_ALONE: &str = "APEX_TEST_RUNS_ALONE";
+
+/// Runs the calling test again in a process of its own, where this returns
+/// false. Returns true once it has passed there, leaving the caller nothing to
+/// do. A test that forces the jail in the shared process also jails the bots of
+/// whichever tests happen to be running beside it.
+#[cfg(all(test, unix))]
+pub(crate) fn reran_alone() -> bool {
+    if std::env::var_os(RUNS_ALONE).is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap(), "--include-ignored", "--nocapture"])
+        .env(RUNS_ALONE, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Matching no test at all also exits cleanly.
+    assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    true
 }
 
 /// The jail's first program is this executable (see `build_spec`), so only a
