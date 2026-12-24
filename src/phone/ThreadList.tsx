@@ -127,7 +127,6 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
         <Dot state={state.dot} said={Boolean(words)} />
         <span className="ph-tl-l1">
           <span className={`ph-tl-name${pane.unread ? " unread" : ""}`}>{flatChild && <SubMark className="ph-tl-sub-inline" />}{pane.title}</span>
-          {pane.pr && <PullMark pull={pane.pr} />}
           <span className="ph-tl-age">{pane.activeAt ? ageWords(now - pane.activeAt) : "New"}</span>
         </span>
         {inside ? words && <span className="ph-tl-l2"><span className={`ph-tl-${state.tone}`}>{words}</span></span> : (
@@ -137,6 +136,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
             <span className="ph-tl-where">{workspace?.name ?? ""}</span>
           </span>
         )}
+        {pane.pr && <PullMark pull={pane.pr} />}
       </button>
     );
     const row = <WithPull key={pane.id} pull={pane.pr}>{rowBtn}</WithPull>;

@@ -257,20 +257,25 @@
 .ph-tl-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; line-height: 1.4; letter-spacing: -0.35px; }
 .ph-tl-name.unread { font-weight: 600; }
 .ph-tl-age { flex: none; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
-/* A pull request, right of the title. Its row gives ages one width, so the marks line up and the tap target,
-   which reaches from beside the age back past the longest number, sits over each. The number and the age are
-   both small and grey, so they share a baseline and keep 18px apart at the widest age. */
-.ph-tl-row { position: relative; }
-.ph-tl-row .ph-tl-l1 { gap: 10px; }
-.ph-tl-row .pull-mark { align-items: baseline; margin-right: 8px; font-size: 14px; }
-.ph-tl-row .pull-mark svg { align-self: center; margin-block: -1px; } /* taller than the line it centres on */
-.ph-tl-row .ph-tl-age { min-width: 30px; text-align: right; }
-.ph-tl-pull.ph-tl-pull { position: absolute; top: 0; right: 58px; width: 72px; height: 44px; max-height: 100%; min-height: 0; padding: 0; border: 0; border-radius: 10px; background: transparent; }
+/* A pull request, under the title after whatever the second line already says. The row and the tap target
+   share columns, so the target lies over the mark however long those words are. It stops short of the title,
+   which opens the thread. The outer columns never get narrower than the row's side padding: the empty ::before
+   holds the left one open when there are no words. */
+.ph-tl-row { display: grid; grid-template-columns: minmax(0, max-content) auto minmax(18px, 1fr); }
+.ph-tl-row > .ph-tl-thread.ph-tl-thread { display: grid; grid-area: 1 / 1 / 2 / -1; grid-template-columns: subgrid; }
+.ph-tl-row > .ph-tl-thread::before { content: ""; grid-area: 1 / 1; }
+.ph-tl-row .ph-tl-l1 { grid-area: 1 / 1 / 2 / -1; }
+.ph-tl-row .pull-mark { grid-column: 2; margin-top: 1px; font-size: 14px; line-height: 1.4; }
+.ph-tl-l2 + .pull-mark::before { content: "·"; margin: 0 2px 0 5px; }
+.ph-tl-pull.ph-tl-pull { position: relative; grid-area: 1 / 2; align-self: end; height: 32px; min-height: 0; margin: 0 -12px 0 -8px; padding: 0; border: 0; border-radius: 10px; background: transparent; }
 .ph-tl-pull.ph-tl-pull:hover:not(:active) { background: transparent; } /* iOS keeps a tapped button hovered */
 .ph-tl-pull:active { background: color-mix(in srgb, var(--text) 10%, transparent) !important; }
 .ph-tl-l2 { display: flex; align-items: center; gap: 5px; margin-top: 1px; font-size: 14px; line-height: 1.4; color: var(--muted); white-space: nowrap; overflow: hidden; }
 .ph-tl-l2 > span { flex: none; }
-.ph-tl-l2 > .ph-tl-where { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ph-tl-l2 > .ph-tl-where, .ph-tl-l2 > .ph-tl-work { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Beside who is working, the project gives way first: a smaller share would still shorten the agents' words
+   by a hair, which costs them a letter. It never leaves a bare "in". */
+.ph-tl-l2 > .ph-tl-work ~ .ph-tl-where { flex-shrink: 99999; min-width: 2em; }
 .ph-tl-l2 .ph-host-icon { padding: 0; }
 .ph-tl-wait { color: var(--amber); }
 .ph-tl-work { color: var(--mint); }

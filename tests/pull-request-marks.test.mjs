@@ -59,15 +59,17 @@ const HTML = `<!doctype html><html><head><meta name="viewport" content="width=de
     onAddWorkspace: async () => {}, onManageHosts: noop, appearanceOpen: false, settingsOpen: false, onOpenAppearance: noop, onOpenSettings: noop, onRestore: noop,
     style: { height: 800, width: 240 },
   }));
+  const phoneWorkspaces = [...workspaces, { id: 'w2', name: 'A project with a name too long for any phone to show', path: '/repo/long', hostId: 'local' }];
+  const phonePanes = [...panes, { ...pane('long', 'Long project', 2 * min, { pr: pr(1395, 'open') }), workspaceId: 'w2' }];
   f.phone = () => root.render(React.createElement('div', { className: 'ph-app' }, React.createElement('div', { className: 'phone-frame' }, React.createElement(ThreadList, {
-    sections: sidebarSections(panes, workspaces, 'threads', new Set()), workspaces, links: [{ id: 'local', name: 'MacBook Pro', kind: 'mac', status: 'online' }],
-    folded: {}, draft: null, waiting: {}, busy: { [machineThreadKey('local', 'merged')]: ['a'] }, nameOf: () => 'Opussy', loaded: true, covered: false, now, machineIcon: () => null,
+    sections: sidebarSections(phonePanes, phoneWorkspaces, 'threads', new Set()), workspaces: phoneWorkspaces, links: [{ id: 'local', name: 'MacBook Pro', kind: 'mac', status: 'online' }],
+    folded: {}, draft: null, waiting: {}, busy: { [machineThreadKey('local', 'merged')]: ['a'], [machineThreadKey('local', 'long')]: ['a'], [machineThreadKey('local', 'child')]: ['b', 'b'] }, nameOf: (id) => id === 'a' ? 'Opussy' : 'Gemini Flash Thinking', loaded: true, covered: false, now, machineIcon: () => null,
     onToggle: noop, onOpen, onThreadMenu: noop, onProjectMenu: noop, onMachines: noop, onRetry: noop, archived: 0,
   }))));
   f.desktop();
 </script></body></html>`;
 
-test('desktop and phone show a pull request in GitHub\'s colours, right of the title, as its own link', { timeout: 120000 }, async () => {
+test('desktop shows a pull request beside the title and phone under it, in GitHub\'s colours, as its own link', { timeout: 120000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pull-marks-'));
   const server = await createServer({
     cacheDir: path.join(temp, 'cache'), server: { port: 0 }, logLevel: 'error',
@@ -156,21 +158,46 @@ test('desktop and phone show a pull request in GitHub\'s colours, right of the t
         for (const width of [393, 320]) {
           win.setContentSize(width, 1100);
           await wait((width) => innerWidth === width, width);
-          const list = await run('() => { ' + box + ' const words = (el) => { const r = document.createRange(), t = [...el.childNodes].filter((n) => n.nodeType === 3); r.setStartBefore(t[0]); r.setEndAfter(t.at(-1)); return box(r); }; return [...document.querySelectorAll(".ph-tl-thread")].map((row) => { const mark = row.querySelector(".pull-mark"), tap = row.parentElement.querySelector(":scope > .ph-tl-pull"); return { title: row.querySelector(".ph-tl-name").textContent, name: box(row.querySelector(".ph-tl-name")), age: box(row.querySelector(".ph-tl-age")), row: box(row), mark: mark && box(mark), number: mark && words(mark), time: words(row.querySelector(".ph-tl-age")), tap: tap && box(tap), said: tap && tap.getAttribute("aria-label") }; }); }');
+          const list = await run(() => {
+            const box = (el) => { const b = el.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom, w: b.width, h: b.height }; };
+            const words = (el) => { const r = document.createRange(), t = [...el.childNodes].filter((n) => n.nodeType === 3); r.setStartBefore(t[0]); r.setEndAfter(t.at(-1)); return box(r); };
+            // What a finger lands on there: the pull request, the thread, or something else.
+            const at = (x, y) => { const hit = document.elementFromPoint(x, y); return hit?.closest('.ph-tl-pull') ? 'pull' : hit?.closest('.ph-tl-thread') ? 'thread' : String(hit?.className); };
+            return [...document.querySelectorAll('.ph-tl-thread')].map((row) => {
+              row.scrollIntoView({ block: 'center' });
+              const mark = row.querySelector('.pull-mark'), tap = row.parentElement.querySelector(':scope > .ph-tl-pull'), name = row.querySelector('.ph-tl-name'), l2 = row.querySelector('.ph-tl-l2'), work = row.querySelector('.ph-tl-work'), where = row.querySelector('.ph-tl-where');
+              const n = words(name), m = mark && box(mark);
+              return { title: name.textContent, name: box(name), text: n, age: box(row.querySelector('.ph-tl-age')), row: box(row),
+                status: l2 && { ...box(l2), text: words(l2.lastElementChild), cut: l2.lastElementChild.scrollWidth > l2.lastElementChild.clientWidth, end: Math.max(...[...l2.children].map((el) => box(el).r)),
+                  whole: work && words(work).w <= box(work).w + 0.01, where: where ? box(where).w : null },
+                mark: m, icon: mark && box(mark.querySelector('svg')), number: mark && words(mark), tap: tap && box(tap),
+                hits: mark && { mark: [at(m.l + 1, m.t + 1), at(m.r - 1, m.b - 1)], title: [at(n.l + 2, (n.t + n.b) / 2), at(n.l + 30, (n.t + n.b) / 2)] } };
+            });
+          });
           assert.ok(list.filter((r) => r.mark).length >= 8, 'in Pinned, Recent and the project');
           const right = list.find((r) => !r.mark).age.r;
           for (const r of list) {
-            assert.ok(Math.abs(r.age.r - right) <= 1, r.title + ' age moved');
-            assert.equal(!!r.mark, !!r.tap, r.title);
+            const said = r.title + ' at ' + width + ' ' + JSON.stringify(r);
+            assert.ok(Math.abs(r.age.r - right) <= 1, 'age moved: ' + said);
+            assert.equal(!!r.mark, !!r.tap, said);
+            // The title has its line to itself, up to the age.
+            assert.ok(Math.abs(r.age.l - r.name.r - 12) <= 1, 'title cut short: ' + said);
+            if (r.status) assert.ok(r.status.end <= r.status.r + 0.5, 'status cut without an ellipsis: ' + said);
             if (!r.mark) continue;
-            assert.ok(r.mark.l >= r.name.r + 8 && r.mark.r <= r.age.l - 8, r.title + ' overlaps ' + JSON.stringify(r));
-            // The number and the time are both small and grey: they need room, the widest time included, and one baseline.
-            assert.ok(r.time.l - r.number.r >= 18, r.title + ' number crowds the time ' + JSON.stringify(r));
-            assert.ok(Math.abs(r.number.b - r.time.b) <= 0.5, r.title + ' number sits off the line of the time ' + JSON.stringify(r));
-            assert.ok(Math.abs(r.time.r - right) <= 1, r.title + ' time leaves the right edge ' + JSON.stringify(r));
-            assert.ok(r.tap.l <= r.mark.l && r.tap.r >= r.mark.r && r.tap.t <= r.mark.t && r.tap.b >= r.mark.b, r.title + ' tap misses the mark ' + JSON.stringify(r));
-            assert.ok(r.tap.w >= 44 && r.tap.b <= r.row.b + 0.5 && r.tap.r <= r.age.l + 2, r.title + ' tap ' + JSON.stringify(r));
+            // The mark sits under it: after what the second line already says, on that line, or alone where titles start.
+            assert.ok(r.icon.t >= r.name.b - 1 && r.number.b <= r.row.b - 5, 'not under the title: ' + said);
+            if (r.status) {
+              assert.ok(r.icon.l - r.status.r >= 8 && r.icon.l - r.status.r <= 18, 'not beside the status: ' + said);
+              assert.ok(Math.abs(r.number.b - r.status.text.b) <= 0.5, 'off the line of the status: ' + said);
+            } else assert.ok(Math.abs(r.icon.l - r.name.l) <= 1, 'not where titles start: ' + said);
+            assert.ok(r.mark.r <= right, 'runs off the row: ' + said);
+            assert.deepEqual(r.hits, { mark: ['pull', 'pull'], title: ['thread', 'thread'] }, said);
+            assert.ok(r.tap.w >= 44 && r.tap.h >= 28 && r.tap.b <= r.row.b + 0.5, 'hard to tap: ' + said);
           }
+          const long = list.filter((r) => r.title === 'Long project' && r.status.cut);
+          assert.ok(long.length, 'a long project name gives way to the number');
+          assert.ok(long.every((r) => r.status.whole), 'and before the agents do ' + JSON.stringify(long));
+          assert.ok(list.every((r) => r.status?.where == null || r.status.where >= 20), 'but never down to a bare "in" ' + JSON.stringify(list.map((r) => r.status)));
         }
         assert.equal(await run(() => document.documentElement.scrollWidth <= innerWidth), true);
         assert.ok(await run(() => !!document.querySelector('.ph-tl-in .ph-tl-dot.work')), 'the dot still says an agent is working');
