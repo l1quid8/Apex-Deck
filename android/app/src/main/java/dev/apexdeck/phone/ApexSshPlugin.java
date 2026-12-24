@@ -77,6 +77,11 @@ public class ApexSshPlugin extends Plugin {
     private volatile boolean destroyed;
 
     @Override
+    public void load() {
+        SshSecurity.install();
+    }
+
+    @Override
     protected void handleOnDestroy() {
         destroyed = true;
         auth.destroy();
