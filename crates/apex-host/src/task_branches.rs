@@ -208,13 +208,28 @@ const HELD_PAUSE: std::time::Duration = std::time::Duration::from_millis(if cfg!
 /// Delete a folder, giving whatever holds it about five seconds to let go. On
 /// Windows a sync app, a virus scan or a program that is just closing does.
 fn remove_held(folder: &Path) -> std::io::Result<()> {
-    for _ in 0..10 {
-        if std::fs::remove_dir_all(folder).is_ok() || matches!(folder.try_exists(), Ok(false)) {
-            return Ok(());
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_dir_all(folder) {
+            Err(e) if !matches!(folder.try_exists(), Ok(false)) => {
+                if tries == 10 {
+                    return Err(e);
+                }
+            }
+            _ => return Ok(()),
         }
+        tries += 1;
         std::thread::sleep(HELD_PAUSE);
     }
-    std::fs::remove_dir_all(folder)
+}
+
+/// Whether `folder` is there and Git still lists it as a worktree. Any doubt
+/// counts as yes, because a no lets Deck delete the folder itself.
+fn still_listed(data: &Path, root: &Path, folder: &Path) -> bool {
+    !matches!(folder.try_exists(), Ok(false))
+        && git(data, root, &[], &[], &["worktree", "list", "--porcelain", "-z"]).map_or(true, |raw| {
+            crate::worktrees::parse_list(&raw, folder).iter().any(|row| crate::worktrees::same_path(Path::new(&row.path), folder))
+        })
 }
 
 /// Remove `folder/target`, Cargo's build output, when it is a real folder
@@ -478,10 +493,7 @@ impl TaskBranches {
                 // Git stops at a file it can't delete, but forgets the folder all
                 // the same, so nothing would ever finish the job. Still listed
                 // means Git refused before deleting anything: leave it alone.
-                let listed = git(data, &folder.root, &[path], &[], &["worktree", "list", "--porcelain", "-z"]).map_or(true, |raw| {
-                    crate::worktrees::parse_list(&raw, path).iter().any(|row| Path::new(&row.path).canonicalize().ok().as_deref() == Some(path))
-                });
-                if listed {
+                if still_listed(data, &folder.root, path) {
                     return kept(format!("Deck couldn't remove it: {e}"));
                 }
                 if let Err(e) = remove_held(path) {
@@ -1068,6 +1080,43 @@ mod tests {
         assert_eq!(path, folder);
         assert!(why.starts_with("Deck couldn't remove it: "), "{why}");
         assert!(debug.join("apex-daemon").is_file());
+    }
+
+    /// Deck deletes a folder itself only once Git has let go of it, so a folder
+    /// it can't look at has to count as listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_folder_that_cannot_be_looked_at_still_counts_as_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new();
+        let folder = repo.start(None, "a", "fix/unreadable").unwrap().folder;
+        let parent = folder.path.parent().unwrap();
+        let mode = |mode| std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        let hidden = folder.path.canonicalize().is_err();
+        let listed = still_listed(repo.data.path(), &folder.root, &folder.path);
+        mode(0o755);
+        assert!(hidden, "the test needs a folder that can't be resolved");
+        assert!(listed);
+    }
+
+    /// Git deletes the folder first and its own record of it second. When only
+    /// the record is held, the folder is gone and nothing was kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_folder_that_is_gone_is_not_reported_as_kept() {
+        let repo = Repo::new();
+        let folder = repo.start(None, "a", "fix/record-held").unwrap().folder.path;
+        git(&folder, &["commit", "--allow-empty", "-qm", "the fix"]);
+        let head = git(&folder, &["rev-parse", "HEAD"]);
+        let record = PathBuf::from(git(&folder, &["rev-parse", "--absolute-git-dir"]));
+        hold(&record, true);
+        let closed = merged(&repo, "a", &head, None);
+        let recorded = record.join("gitdir").is_file();
+        hold(&record, false);
+        assert!(recorded, "the test needs Git's record to survive");
+        assert_eq!(closed, Closed::Removed);
+        assert!(std::fs::symlink_metadata(&folder).is_err(), "the folder is gone");
     }
 
     #[test]
