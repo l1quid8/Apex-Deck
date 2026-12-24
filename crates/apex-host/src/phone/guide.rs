@@ -108,6 +108,14 @@ pub fn status_text(status: &Status) -> String {
         )
     } else if status.starting {
         "The phone is turning on. Run phone status again in a few seconds.".into()
+    } else if status.stopping {
+        "The phone is turning off. Run phone status again in a few seconds.".into()
+    } else if status.may_be_running {
+        let mut text = String::from("The phone isn't in use, but it may still be running. Run phone stop to turn it off, or phone start to use it.");
+        if let Some(problem) = &status.problem {
+            text.push_str(&format!(" Last problem: {problem}"));
+        }
+        text
     } else {
         let mut text = String::from("The phone is off. Run phone start to turn it on.");
         if let Some(problem) = &status.problem {
@@ -169,6 +177,8 @@ mod tests {
             pixel_width: 0, pixel_height: 0, point_width: 0.0, point_height: 0.0, transitioning: false, input_ready: true, geometry: crate::phone::Geometry { generation: 0, display: 1, orientation: 1, width: 0, height: 0 }, displays: 1, model: None, runtime: None, appearance: None, text_size: None, contrast: None, recording: None, last_capture: None,
             on: false,
             starting: false,
+            stopping: false,
+            may_be_running: false,
             device: None,
             udid: None,
             holder: HolderView::Free,
@@ -189,17 +199,28 @@ mod tests {
             pixel_width: 0, pixel_height: 0, point_width: 0.0, point_height: 0.0, transitioning: false, input_ready: true, geometry: crate::phone::Geometry { generation: 0, display: 1, orientation: 1, width: 0, height: 0 }, displays: 1, model: None, runtime: None, appearance: None, text_size: None, contrast: None, recording: None, last_capture: None,
             on: false,
             starting: true,
+            stopping: false,
+            may_be_running: false,
             ..status
         };
         assert_eq!(
             status_text(&status),
             "The phone is turning on. Run phone status again in a few seconds."
         );
+        status = Status { starting: false, stopping: true, ..status };
+        assert_eq!(status_text(&status), "The phone is turning off. Run phone status again in a few seconds.");
+        status = Status { stopping: false, may_be_running: true, problem: Some("It hung.".into()), ..status };
+        assert_eq!(
+            status_text(&status),
+            "The phone isn't in use, but it may still be running. Run phone stop to turn it off, or phone start to use it. Last problem: It hung."
+        );
         let on = Status {
             orientation: None,
             pixel_width: 0, pixel_height: 0, point_width: 0.0, point_height: 0.0, transitioning: false, input_ready: true, geometry: crate::phone::Geometry { generation: 0, display: 1, orientation: 1, width: 0, height: 0 }, displays: 1, model: None, runtime: None, appearance: None, text_size: None, contrast: None, recording: None, last_capture: None,
             on: true,
             starting: false,
+            stopping: false,
+            may_be_running: false,
             device: Some("Apex Deck Phone 1a2b".into()),
             udid: Some("U".into()),
             holder: HolderView::Bot { name: "Ann".into() },

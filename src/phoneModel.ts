@@ -123,6 +123,7 @@ export function pasteText(raw: string): { pieces: string[]; dropped: number } {
 
 /** Who has the phone, in plain words. */
 export function holderLine(status: PhoneStatus): string {
+  if (status.stopping) return "Turning off…";
   if (!status.on) return status.starting ? "Turning on…" : "Off";
   const holder = status.holder;
   if (holder.kind === "human") return `You have the phone. The agents get it back after ${holder.secondsLeft}s without a tap.`;

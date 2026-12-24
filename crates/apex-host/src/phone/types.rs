@@ -126,6 +126,10 @@ impl BotReply {
 pub struct Status {
     pub on: bool,
     pub starting: bool,
+    /// Shutting the simulator down; not off until that's confirmed.
+    pub stopping: bool,
+    /// Not in use, but its simulator wasn't confirmed shut down. `problem` says why.
+    pub may_be_running: bool,
     pub device: Option<String>,
     pub udid: Option<String>,
     pub holder: HolderView,

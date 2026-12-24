@@ -55,6 +55,27 @@ test('a phone that is turning on says so', () => {
   assert.doesNotMatch(html, />Turn on</);
 });
 
+test('a phone that is turning off says so until it is confirmed', () => {
+  const html = render({ visible: true, phone: fakePhone(), initial: off({ stopping: true }) });
+  assert.match(html, /Turning off…/);
+  assert.doesNotMatch(html, />Turn (on|off)</);
+});
+
+test('a phone that could not be turned off says so and offers Turn off again', async () => {
+  const problem = "The phone couldn't be turned off and may still be running.";
+  const phone = fakePhone({ stop: () => { phone.calls.push(['stop']); return Promise.resolve(off()); } });
+  const ui = mount({ visible: false, phone, initial: off({ mayBeRunning: true, problem }) });
+  let tree = ui.render();
+  assert.equal(alertText(tree), problem);
+  assert.ok(button(tree, 'Turn on'));
+  button(tree, 'Turn off').props.onClick();
+  await settle();
+  assert.deepEqual(phone.calls.filter(([name]) => name === 'stop'), [['stop']]);
+  tree = ui.render();
+  assert.equal(button(tree, 'Turn off'), null);
+  ui.unmount();
+});
+
 test('a phone that is on shows who has it, its buttons and the typing note', () => {
   const html = render({ visible: true, phone: fakePhone(), initial: on({ kind: 'bot', name: 'Jigga' }) });
   assert.match(html, /role="status" class="right-phone-state">Jigga is using the phone\. Tap the screen to take over\./);

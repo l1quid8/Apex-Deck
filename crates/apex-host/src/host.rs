@@ -9457,8 +9457,16 @@ impl Host {
         self.ptys.kill_all();
     }
 
+    /// Shut down the shared phone's simulator if an earlier run left it on.
+    /// Call once, after taking the data folder's lock.
+    pub fn clean_up_leftover_phone(&self) {
+        let phone = Arc::clone(&self.phone);
+        self.runtime.spawn(async move { phone.clean_up_leftover().await });
+    }
+
     /// Stop every running turn as the stop button does, wait up to `limit`
-    /// for the chains to end and save, then end every terminal.
+    /// for the chains to end and save and the shared phone to turn off, then
+    /// end every terminal.
     pub async fn wind_down(&self, limit: std::time::Duration) {
         if let Some(clock) = self.monitor_clock.lock().unwrap().take() {
             clock.abort();
@@ -9472,9 +9480,12 @@ impl Host {
             "DIAGNOSTIC winding down: waiting for running turns chains={}",
             self.chains.load(Ordering::SeqCst)
         );
-        while self.chains.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        let chains = async {
+            while self.chains.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::join!(chains, self.phone.close(limit));
         eprintln!(
             "DIAGNOSTIC winding down: closing the assistant browser chains={}",
             self.chains.load(Ordering::SeqCst)
