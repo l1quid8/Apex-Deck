@@ -1,10 +1,12 @@
 import { useEffect, useRef } from 'react';
+import { useBackLayer } from '../backLayers.ts';
 import { PersonalPanels, PHONE_SECTION_TITLE, type PanelName } from '../PersonalPanels';
 import type { PersonalLane } from '../personalAssistant';
 import './alfred-memory.css';
 
 export function AlfredMemory({ lane, onClose }: { lane: PersonalLane; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  useBackLayer(onClose);
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
@@ -21,6 +23,7 @@ export function AlfredMemory({ lane, onClose }: { lane: PersonalLane; onClose: (
 /** Any other assistant section as a phone screen. The phone never shows the desktop panel's tab strip or its Close button. */
 export function AlfredPanelScreen({ lane, section, onClose, onOpenBrowser }: { lane: PersonalLane; section: Exclude<PanelName, 'memory'>; onClose: () => void; onOpenBrowser?: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  useBackLayer(onClose);
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();

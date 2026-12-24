@@ -5,6 +5,7 @@
 // Touch screens show it all the time; a mouse shows it while the message is hovered.
 
 import type { Message, RevertPlan } from "../types";
+import { useBackLayer } from "../backLayers";
 import { DeckIcon } from "../DeckIcon";
 import { ReadAloudAction } from "../ReadAloudAction";
 import { actionChevron } from "../messageActions";
@@ -127,6 +128,7 @@ export function GoBackAsk(props: {
   onCancel(): void;
 }) {
   const { kind, plan, scope, ticked } = props.going;
+  useBackLayer(props.onCancel);
   const showFiles = plan.available && plan.files.length > 0 && !(kind === "revert" && scope === "chat");
   return <div className="steer-pop goback-pop ph-goback" role="dialog" aria-label={kind === "retry" ? "Retry?" : "Revert?"}
     onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); props.onCancel(); } }}>

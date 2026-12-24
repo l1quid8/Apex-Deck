@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { PersonalAssistantRecord } from './personalAssistant.ts';
 import type { Backend } from './backend.ts';
+import { useBackLayer } from './backLayers.ts';
 import type { AssistantTaskSnapshot } from './assistantTaskModel.ts';
 import type { ParticipantConfig } from './types.ts';
 import { parseTaskQuickAdd, proposeWorkerTask, type TaskDelegationTarget, type TaskDelegationDraft, type TaskWorkerThreadCreator } from './taskManagerDelegation.ts';
@@ -132,6 +133,7 @@ export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRo
     return next;
   });
   const pick = (row: WorkspaceTaskRow) => { if (!deletable(row)) return; setPicks(before => { const next = new Set(before); if (next.has(row.key)) next.delete(row.key); else next.add(row.key); return next; }); };
+  useBackLayer(() => { if (!busy) setConfirmation(null); }, confirmation !== null);
   const confirm = (targets: readonly WorkspaceTaskRow[]) => { setError(''); setConfirmation(targets.map(row => ({ ...row }))); };
   const remove = async () => {
     if (!confirmation || !backendForRow || busy) return;

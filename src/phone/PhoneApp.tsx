@@ -168,6 +168,7 @@ import { UNDO_MS } from "../closing";
 import type { PhoneLibraryMachine } from "./libraryMachines";
 import { identityFor, pairingDeviceLabel, parsePairingLink, scansAtLaunch, startPairing, withPairedMachine, type Paired } from "./pairing";
 import { resolveBackAction } from "./androidNavigation";
+import { backLayers, useBackLayer } from "../backLayers";
 import { createPairingGate, openIncomingLinks, reserveLocal, routePairingLink, settlePairing, shouldAutoScan, takeScan, type LinkOutcome, type PairingGate } from "./incomingLinks";
 import { ScanCodeButton } from "./ScanCodeButton";
 import { qrScanner } from "./remotePlugin";
@@ -3589,56 +3590,24 @@ export function PhoneApp() {
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
   const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
   const covered = showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  // These two aren't Sheets, so they join Back's layers here.
+  useBackLayer(() => setRunnerDiff(null), runnerDiff !== null);
+  useBackLayer(() => setAssistantWorkspaceId(null), Boolean(assistantWorkspace && assistantWorkspaceHost));
   const backHandlerRef = useRef<() => void>(() => {});
   backHandlerRef.current = () => {
     const action = resolveBackAction({
       keyboardOpen: typeof document !== "undefined" && document.documentElement.hasAttribute("data-keyboard"),
-      pairingOpen: pairing !== null,
-      runnerDiffOpen: runnerDiff !== null,
-      composerOpen,
-      assistantWorkspaceOpen: assistantWorkspaceId !== null,
-      showQuestionSheet,
-      handoffDetailOpen: Boolean(handoffDetail),
-      alfredEditorOpen: alfredEditor !== null,
-      subThreadPickOpen: subThreadPick !== null,
-      worktreesOpen,
-      agentSheetOpen: agentSheet !== null,
-      botSheetOpen: botSheet !== null,
-      botPanelOpen: botPanel !== null,
-      browseOpen: browse !== null,
-      chatSheetOpen: chatSheet !== null,
-      menuOpen: menu !== null,
-      sheetOpen: sheet !== null,
-      skillsOpen: skillsOn !== null,
-      askOpen: ask !== null,
+      layerOpen: backLayers.open,
       inChat,
       tab,
       terminalViewing,
       financePage,
-      hasSelectedMachine: Boolean(selectedMachine),
     });
     switch (action) {
       case "dismiss-keyboard":
         (document.activeElement as HTMLElement | null)?.blur?.();
         return;
-      case "cancel-pairing": endLink("cancelled"); return;
-      case "close-runner-diff": setRunnerDiff(null); return;
-      case "close-composer": setComposerOpen(false); return;
-      case "close-assistant-workspace": setAssistantWorkspaceId(null); return;
-      case "close-question-sheet": setQuestionLink(null); return;
-      case "close-handoff-detail": setHandoffDetailKey(null); return;
-      case "close-alfred-editor": setAlfredEditor(null); return;
-      case "close-sub-thread-pick": setSubThreadPick(null); return;
-      case "close-worktrees": setWorktreesOpen(false); return;
-      case "close-agent-sheet": setAgentSheet(null); return;
-      case "close-bot-sheet":
-      case "close-bot-panel": setBotPanel(null); return;
-      case "close-browse": setBrowse(null); return;
-      case "close-chat-sheet": setChatSheet(null); return;
-      case "close-menu": setMenu(null); return;
-      case "close-sheet": setSheet(null); return;
-      case "close-skills": setSkillsOn(null); return;
-      case "cancel-ask": setAsk(null); return;
+      case "close-layer": backLayers.closeTop(); return;
       case "close-chat": {
         const returnToAlfred = fromAlfred;
         setOpenId(null);
@@ -5143,6 +5112,7 @@ function Sheet({ title, tag, onClose, children, variant, pull }: { title: string
   const pullPreview = pull?.preview;
   const preview = !!pullPreview;
   const fromPreview = useRef(preview);
+  useBackLayer(onClose, !preview);
   useLayoutEffect(() => {
     const sheet = ref.current;
     if (!pullPreview || !sheet) return;
@@ -5691,6 +5661,7 @@ function ThreadView(props: {
   const cut = Object.entries(props.cut);
   // Steer now's question opens at the bottom of the chat; bring it above the message box.
   const steerRef = useRef<HTMLDivElement>(null);
+  useBackLayer(() => props.onSteerAsk(null), props.queued.some((item) => item.id === props.steerAsk));
   useEffect(() => { if (props.steerAsk !== null) steerRef.current?.scrollIntoView({ block: "nearest" }); }, [props.steerAsk]);
   // The keyboard, or a taller message box, shortens the chat from below. If you were at the end,
   // keep the end in view, as Messages does, instead of letting the newest messages slide under the box.

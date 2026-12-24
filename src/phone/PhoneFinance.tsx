@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { useBackLayer } from "../backLayers";
 import {
   accountKindWords,
   accountTitleWithMask,
@@ -200,6 +201,8 @@ function FinanceSheet({
   const sheetRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  // Locked means a request is running: Back waits, as Close and Escape do.
+  useBackLayer(() => { if (!locked) onClose(); });
 
   useEffect(() => {
     sheetRef.current?.focus({ preventScroll: true });

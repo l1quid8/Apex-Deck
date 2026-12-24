@@ -2,34 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { pairingDeviceLabel } from "../src/phone/pairing.ts";
+import { createBackLayers } from "../src/backLayers.ts";
 import { keyboardLayoutMode, resolveBackAction } from "../src/phone/androidNavigation.ts";
 
 function baseBack(overrides = {}) {
   return {
     keyboardOpen: false,
-    pairingOpen: false,
-    runnerDiffOpen: false,
-    composerOpen: false,
-    assistantWorkspaceOpen: false,
-    showQuestionSheet: false,
-    handoffDetailOpen: false,
-    alfredEditorOpen: false,
-    subThreadPickOpen: false,
-    worktreesOpen: false,
-    agentSheetOpen: false,
-    botSheetOpen: false,
-    botPanelOpen: false,
-    browseOpen: false,
-    chatSheetOpen: false,
-    menuOpen: false,
-    sheetOpen: false,
-    skillsOpen: false,
-    askOpen: false,
+    layerOpen: false,
     inChat: false,
     tab: "threads",
     terminalViewing: false,
     financePage: "home",
-    hasSelectedMachine: false,
     ...overrides,
   };
 }
@@ -48,29 +31,13 @@ test("keyboardLayoutMode keeps iOS manual and uses OS resize on Android", () => 
 });
 
 test("resolveBackAction dismisses keyboard, then top sheet, then detail, then backgrounds at root", () => {
-  assert.equal(resolveBackAction(baseBack({ keyboardOpen: true, pairingOpen: true, sheetOpen: true, inChat: true })), "dismiss-keyboard");
-  assert.equal(resolveBackAction(baseBack({ pairingOpen: true, sheetOpen: true, inChat: true })), "cancel-pairing");
-  assert.equal(resolveBackAction(baseBack({ runnerDiffOpen: true, composerOpen: true })), "close-runner-diff");
-  assert.equal(resolveBackAction(baseBack({ composerOpen: true, sheetOpen: true })), "close-composer");
-  assert.equal(resolveBackAction(baseBack({ assistantWorkspaceOpen: true, sheetOpen: true })), "close-assistant-workspace");
-  assert.equal(resolveBackAction(baseBack({ showQuestionSheet: true, sheetOpen: true })), "close-question-sheet");
-  assert.equal(resolveBackAction(baseBack({ handoffDetailOpen: true, sheetOpen: true })), "close-handoff-detail");
-  assert.equal(resolveBackAction(baseBack({ alfredEditorOpen: true, sheetOpen: true })), "close-alfred-editor");
-  assert.equal(resolveBackAction(baseBack({ subThreadPickOpen: true, sheetOpen: true })), "close-sub-thread-pick");
-  assert.equal(resolveBackAction(baseBack({ worktreesOpen: true, sheetOpen: true })), "close-worktrees");
-  assert.equal(resolveBackAction(baseBack({ agentSheetOpen: true, sheetOpen: true })), "close-agent-sheet");
-  assert.equal(resolveBackAction(baseBack({ botSheetOpen: true, sheetOpen: true })), "close-bot-sheet");
-  assert.equal(resolveBackAction(baseBack({ botPanelOpen: true, sheetOpen: true })), "close-bot-panel");
-  assert.equal(resolveBackAction(baseBack({ browseOpen: true, sheetOpen: true })), "close-browse");
-  assert.equal(resolveBackAction(baseBack({ chatSheetOpen: true, sheetOpen: true })), "close-chat-sheet");
-  assert.equal(resolveBackAction(baseBack({ menuOpen: true, sheetOpen: true })), "close-menu");
-  assert.equal(resolveBackAction(baseBack({ sheetOpen: true, skillsOpen: true })), "close-sheet");
-  assert.equal(resolveBackAction(baseBack({ skillsOpen: true, askOpen: true })), "close-skills");
-  assert.equal(resolveBackAction(baseBack({ askOpen: true, inChat: true })), "cancel-ask");
+  assert.equal(resolveBackAction(baseBack({ keyboardOpen: true, layerOpen: true, inChat: true })), "dismiss-keyboard");
+  assert.equal(resolveBackAction(baseBack({ layerOpen: true, inChat: true })), "close-layer");
+  assert.equal(resolveBackAction(baseBack({ layerOpen: true, tab: "finance", financePage: "spending" })), "close-layer");
   assert.equal(resolveBackAction(baseBack({ inChat: true })), "close-chat");
 
   assert.equal(resolveBackAction(baseBack({ tab: "app-permissions" })), "tab-computer");
-  assert.equal(resolveBackAction(baseBack({ tab: "computer", hasSelectedMachine: true })), "tab-machine-or-machines");
+  assert.equal(resolveBackAction(baseBack({ tab: "computer" })), "tab-machine-or-machines");
   assert.equal(resolveBackAction(baseBack({ tab: "machine" })), "tab-machines");
   assert.equal(resolveBackAction(baseBack({ tab: "appearance" })), "tab-settings");
   assert.equal(resolveBackAction(baseBack({ tab: "log" })), "tab-settings");
@@ -88,6 +55,45 @@ test("resolveBackAction dismisses keyboard, then top sheet, then detail, then ba
   assert.equal(resolveBackAction(baseBack({ tab: "threads" })), "minimize");
   assert.equal(resolveBackAction(baseBack({ tab: "alfred" })), "minimize");
   assert.equal(resolveBackAction(baseBack({ tab: "more" })), "minimize");
+});
+
+test("Back closes the newest layer with its own close, and a locked one holds", () => {
+  const layers = createBackLayers();
+  const log = [];
+  assert.equal(layers.closeTop(), false);
+  const removeSheet = layers.add(() => { log.push("sheet"); removeSheet(); });
+  let locked = true;
+  const removeConfirm = layers.add(() => { if (locked) return; log.push("confirm"); removeConfirm(); });
+
+  // Locked: handled, but nothing closes, so what's behind it is untouched.
+  assert.equal(layers.closeTop(), true);
+  assert.deepEqual(log, []);
+  locked = false;
+  layers.closeTop();
+  layers.closeTop();
+  assert.deepEqual(log, ["confirm", "sheet"]);
+  assert.equal(layers.open, false);
+});
+
+test("a layer that closes out of order leaves the others in place", () => {
+  const layers = createBackLayers();
+  const log = [];
+  const removeUnder = layers.add(() => log.push("under"));
+  layers.add(() => log.push("top"));
+  removeUnder();
+  removeUnder();
+  layers.closeTop();
+  assert.deepEqual(log, ["top"]);
+});
+
+test("every phone overlay joins Back's layers", () => {
+  const source = (name) => fs.readFileSync(new URL(`../src/${name}`, import.meta.url), "utf8");
+  const phone = fs.readdirSync(new URL("../src/phone/", import.meta.url)).filter((name) => name.endsWith(".tsx")).map((name) => `phone/${name}`);
+  // Shared with the desktop, and opened from phone screens.
+  for (const name of [...phone, "AssistantCreationDialog.tsx", "WorkspaceTasksScreen.tsx"]) {
+    const text = source(name);
+    if (/role="(alert)?dialog"|<dialog\b/.test(text)) assert.match(text, /useBackLayer\(/, `${name} opens a dialog Back can't close`);
+  }
 });
 
 test("Android manifest scopes pairing intent filter strictly to scheme resource and host pair", () => {
@@ -118,10 +124,14 @@ test("main.tsx skips iOS accessory bar and manual height subtraction on Android"
 test("ApexScannerPlugin handles concurrency, back button, null images, and destroy cleanup", () => {
   const scanner = fs.readFileSync(new URL("../android/app/src/main/java/dev/apexdeck/phone/ApexScannerPlugin.java", import.meta.url), "utf8");
   assert.match(scanner, /if \(activeCall != null\)\s*\{\s*call\.reject\("busy"\);\s*return;\s*\}/);
-  assert.match(scanner, /KeyEvent\.KEYCODE_BACK/);
+  assert.match(scanner, /getOnBackPressedDispatcher\(\)\.addCallback\(activity, back\)/);
+  assert.match(scanner, /activeBack\.remove\(\)/);
+  assert.match(scanner, /if \(call == null \|\| activeCall != call\) return;/);
+  assert.match(scanner, /@OptIn\(markerClass = ExperimentalGetImage\.class\)/);
   assert.match(scanner, /FEATURE_CAMERA_ANY/);
   assert.match(scanner, /if \(mediaImage == null\)/);
   assert.match(scanner, /activeScanner\.close\(\)/);
+  assert.doesNotMatch(scanner, /KEYCODE_BACK/);
   assert.match(scanner, /protected void handleOnDestroy\(\)/);
   assert.doesNotMatch(scanner, /if \(answered\.getAndSet\(false\)\)/);
 });

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { Check, Lock, X } from "./icons";
+import { useBackLayer } from "../backLayers";
 import { goodPort, handOff, MAX_KEY_BYTES, readKey, sshFormError, sshTarget, type ServerKey, type SetupEvent, type SshForm, type SshKey } from "./sshSetup";
 import type { SetupRuns } from "./sshNative";
 
@@ -25,6 +26,8 @@ export function RemoteSsh({ setup, onCancel, onDone, onPairByQr }: { setup: Setu
   const [end, setEnd] = useState<{ failed: boolean; message: string; trust?: ServerKey; qr?: boolean } | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const heardRef = useRef<(event: SetupEvent) => void>(() => {});
+  // Back answers "Not now", never "Trust".
+  useBackLayer(() => { setTrustAsk(null); setup?.decideTrust(false); }, lines !== null && trustAsk !== null);
 
   const target = sshTarget(form);
   const change = (next: Partial<SshForm>) => { setError(""); setForm({ ...form, ...next }); };

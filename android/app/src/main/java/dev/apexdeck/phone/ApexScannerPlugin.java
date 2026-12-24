@@ -7,12 +7,15 @@ import android.graphics.Color;
 import android.media.Image;
 import android.util.Size;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
 
+import androidx.activity.OnBackPressedCallback;
+import androidx.annotation.OptIn;
+import androidx.appcompat.app.AppCompatActivity;
 import androidx.camera.core.CameraSelector;
+import androidx.camera.core.ExperimentalGetImage;
 import androidx.camera.core.ImageAnalysis;
 import androidx.camera.core.ImageProxy;
 import androidx.camera.core.Preview;
@@ -36,7 +39,6 @@ import com.google.mlkit.vision.common.InputImage;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Scans one QR code with the camera and resolves {text}, or rejects
@@ -53,12 +55,13 @@ public class ApexScannerPlugin extends Plugin {
     private static final String CAMERA = "camera";
 
     private final Object lock = new Object();
+    /** The scan on screen. Anything that arrives for another call is late, and ignored. */
     private PluginCall activeCall;
     private FrameLayout overlay;
     private ProcessCameraProvider provider;
     private ExecutorService analysis;
     private BarcodeScanner scanner;
-    private final AtomicBoolean answered = new AtomicBoolean(false);
+    private OnBackPressedCallback back;
 
     @PluginMethod
     public void scan(PluginCall call) {
@@ -68,7 +71,6 @@ public class ApexScannerPlugin extends Plugin {
                 return;
             }
             activeCall = call;
-            answered.set(false);
         }
         if (getPermissionState(CAMERA) != PermissionState.GRANTED) {
             requestPermissionForAlias(CAMERA, call, "cameraPermission");
@@ -87,7 +89,7 @@ public class ApexScannerPlugin extends Plugin {
     }
 
     private void present(PluginCall call) {
-        Activity activity = getActivity();
+        AppCompatActivity activity = getActivity();
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             finish("cancelled", null, call);
             return;
@@ -97,20 +99,13 @@ public class ApexScannerPlugin extends Plugin {
             return;
         }
         activity.runOnUiThread(() -> {
-            if (answered.get() || activity.isFinishing() || activity.isDestroyed()) {
+            if (!isActive(call)) return;
+            if (activity.isFinishing() || activity.isDestroyed()) {
                 finish("cancelled", null, call);
                 return;
             }
             FrameLayout root = new FrameLayout(activity);
             root.setBackgroundColor(Color.BLACK);
-            root.setFocusableInTouchMode(true);
-            root.setOnKeyListener((v, keyCode, event) -> {
-                if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-                    finish("cancelled", null, call);
-                    return true;
-                }
-                return false;
-            });
 
             PreviewView preview = new PreviewView(activity);
             root.addView(preview, new FrameLayout.LayoutParams(
@@ -126,18 +121,28 @@ public class ApexScannerPlugin extends Plugin {
 
             activity.addContentView(root, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            root.requestFocus();
             overlay = root;
+            // Android 16 sends no Back key event to apps that target it. Added
+            // after the App plugin's callback, so this one runs first.
+            back = new OnBackPressedCallback(true) {
+                @Override
+                public void handleOnBackPressed() {
+                    finish("cancelled", null, call);
+                }
+            };
+            activity.getOnBackPressedDispatcher().addCallback(activity, back);
             start(activity, preview, call);
         });
     }
 
     private void start(Activity activity, PreviewView preview, PluginCall call) {
         analysis = Executors.newSingleThreadExecutor();
-        scanner = BarcodeScanning.getClient(
+        BarcodeScanner reader = BarcodeScanning.getClient(
                 new BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build());
+        scanner = reader;
         ProcessCameraProvider.getInstance(activity).addListener(() -> {
-            if (answered.get() || activity.isFinishing() || activity.isDestroyed()) {
+            if (!isActive(call)) return;
+            if (activity.isFinishing() || activity.isDestroyed()) {
                 finish("cancelled", null, call);
                 return;
             }
@@ -149,7 +154,7 @@ public class ApexScannerPlugin extends Plugin {
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .setTargetResolution(new Size(1280, 720))
                         .build();
-                frames.setAnalyzer(analysis, proxy -> decode(proxy, call));
+                frames.setAnalyzer(analysis, proxy -> decode(proxy, reader, call));
                 provider.unbindAll();
                 provider.bindToLifecycle(getActivity(), CameraSelector.DEFAULT_BACK_CAMERA, view, frames);
             } catch (Exception e) {
@@ -158,9 +163,9 @@ public class ApexScannerPlugin extends Plugin {
         }, ContextCompat.getMainExecutor(activity));
     }
 
-    private void decode(ImageProxy proxy, PluginCall call) {
-        BarcodeScanner activeScanner = scanner;
-        if (answered.get() || activeScanner == null) {
+    @OptIn(markerClass = ExperimentalGetImage.class)
+    private void decode(ImageProxy proxy, BarcodeScanner reader, PluginCall call) {
+        if (!isActive(call)) {
             proxy.close();
             return;
         }
@@ -170,7 +175,7 @@ public class ApexScannerPlugin extends Plugin {
             return;
         }
         InputImage image = InputImage.fromMediaImage(mediaImage, proxy.getImageInfo().getRotationDegrees());
-        activeScanner.process(image)
+        reader.process(image)
                 .addOnSuccessListener(barcodes -> {
                     for (Barcode barcode : barcodes) {
                         String text = barcode.getRawValue();
@@ -183,16 +188,19 @@ public class ApexScannerPlugin extends Plugin {
                 .addOnCompleteListener(done -> proxy.close());
     }
 
+    private boolean isActive(PluginCall call) {
+        synchronized (lock) {
+            return activeCall == call;
+        }
+    }
+
     /** Answers at most once, releases camera resources, and removes the overlay. */
     private void finish(String outcome, String text, PluginCall call) {
-        if (!answered.compareAndSet(false, true)) return;
         synchronized (lock) {
-            if (activeCall == call) {
-                activeCall = null;
-            }
+            if (call == null || activeCall != call) return;
+            activeCall = null;
         }
         releaseResources();
-        if (call == null) return;
         switch (outcome) {
             case "ok": {
                 JSObject out = new JSObject();
@@ -216,16 +224,19 @@ public class ApexScannerPlugin extends Plugin {
         ExecutorService activeAnalysis = analysis;
         BarcodeScanner activeScanner = scanner;
         FrameLayout activeOverlay = overlay;
+        OnBackPressedCallback activeBack = back;
         provider = null;
         analysis = null;
         scanner = null;
         overlay = null;
+        back = null;
 
         if (activeAnalysis != null) activeAnalysis.shutdown();
         if (activeScanner != null) activeScanner.close();
 
         Activity activity = getActivity();
         Runnable detach = () -> {
+            if (activeBack != null) activeBack.remove();
             if (activeProvider != null) activeProvider.unbindAll();
             if (activeOverlay != null && activeOverlay.getParent() instanceof ViewGroup) {
                 ((ViewGroup) activeOverlay.getParent()).removeView(activeOverlay);
