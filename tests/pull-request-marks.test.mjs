@@ -171,7 +171,8 @@ test('desktop shows a pull request beside the title and phone under it, in GitHu
                 status: l2 && { ...box(l2), text: words(l2.lastElementChild), cut: l2.lastElementChild.scrollWidth > l2.lastElementChild.clientWidth, end: Math.max(...[...l2.children].map((el) => box(el).r)),
                   whole: work && words(work).w <= box(work).w + 0.01, where: where ? box(where).w : null },
                 mark: m, icon: mark && box(mark.querySelector('svg')), number: mark && words(mark), tap: tap && box(tap),
-                hits: mark && { mark: [at(m.l + 1, m.t + 1), at(m.r - 1, m.b - 1)], title: [at(n.l + 2, (n.t + n.b) / 2), at(n.l + 30, (n.t + n.b) / 2)] } };
+                hits: mark && { mark: [at(m.l + 1, m.t + 1), at(m.r - 1, m.b - 1)], title: [at(n.l + 2, (n.t + n.b) / 2), at(n.l + 30, (n.t + n.b) / 2)], status: l2 && at(box(l2).l + 2, box(l2).b - 4) },
+                dotted: !!mark && getComputedStyle(mark, '::after').content === '"·"' && getComputedStyle(mark, '::after').visibility === 'visible' };
             });
           });
           assert.ok(list.filter((r) => r.mark).length >= 8, 'in Pinned, Recent and the project');
@@ -184,14 +185,17 @@ test('desktop shows a pull request beside the title and phone under it, in GitHu
             assert.ok(Math.abs(r.age.l - r.name.r - 12) <= 1, 'title cut short: ' + said);
             if (r.status) assert.ok(r.status.end <= r.status.r + 0.5, 'status cut without an ellipsis: ' + said);
             if (!r.mark) continue;
-            // The mark sits under it: after what the second line already says, on that line, or alone where titles start.
+            // The mark sits under it, always where titles start; whatever else the line says follows it.
             assert.ok(r.icon.t >= r.name.b - 1 && r.number.b <= r.row.b - 5, 'not under the title: ' + said);
+            assert.ok(Math.abs(r.icon.l - r.name.l) <= 1, 'not where titles start: ' + said);
             if (r.status) {
-              assert.ok(r.icon.l - r.status.r >= 8 && r.icon.l - r.status.r <= 18, 'not beside the status: ' + said);
+              assert.ok(r.status.l - r.number.r >= 8 && r.status.l - r.number.r <= 18, 'the status does not follow the number: ' + said);
               assert.ok(Math.abs(r.number.b - r.status.text.b) <= 0.5, 'off the line of the status: ' + said);
-            } else assert.ok(Math.abs(r.icon.l - r.name.l) <= 1, 'not where titles start: ' + said);
+              assert.equal(r.hits.status, 'thread', 'the status opens the thread: ' + said);
+            }
+            assert.equal(r.dotted, !!r.status, 'a separator only between two things: ' + said);
             assert.ok(r.mark.r <= right, 'runs off the row: ' + said);
-            assert.deepEqual(r.hits, { mark: ['pull', 'pull'], title: ['thread', 'thread'] }, said);
+            assert.deepEqual([r.hits.mark, r.hits.title], [['pull', 'pull'], ['thread', 'thread']], said);
             assert.ok(r.tap.w >= 44 && r.tap.h >= 28 && r.tap.b <= r.row.b + 0.5, 'hard to tap: ' + said);
           }
           const long = list.filter((r) => r.title === 'Long project' && r.status.cut);

@@ -257,17 +257,18 @@
 .ph-tl-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; line-height: 1.4; letter-spacing: -0.35px; }
 .ph-tl-name.unread { font-weight: 600; }
 .ph-tl-age { flex: none; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
-/* A pull request, under the title after whatever the second line already says. The row and the tap target
-   share columns, so the target lies over the mark however long those words are. It stops short of the title,
-   which opens the thread. The outer columns never get narrower than the row's side padding: the empty ::before
-   holds the left one open when there are no words. */
-.ph-tl-row { display: grid; grid-template-columns: minmax(0, max-content) auto minmax(18px, 1fr); }
+/* A pull request, first on the line under the title, then whatever else that line says. The row and the tap
+   target share columns, so the target lies over the mark however far the row is indented: the empty ::before
+   makes the first column the row's own left padding. It stops short of the title, which opens the thread. */
+.ph-tl-row { display: grid; grid-template-columns: auto auto minmax(0, 1fr); }
 .ph-tl-row > .ph-tl-thread.ph-tl-thread { display: grid; grid-area: 1 / 1 / 2 / -1; grid-template-columns: subgrid; }
 .ph-tl-row > .ph-tl-thread::before { content: ""; grid-area: 1 / 1; }
 .ph-tl-row .ph-tl-l1 { grid-area: 1 / 1 / 2 / -1; }
-.ph-tl-row .pull-mark { grid-column: 2; margin-top: 1px; font-size: 14px; line-height: 1.4; }
-.ph-tl-l2 + .pull-mark::before { content: "·"; margin: 0 2px 0 5px; }
-.ph-tl-pull.ph-tl-pull { position: relative; grid-area: 1 / 2; align-self: end; height: 32px; min-height: 0; margin: 0 -12px 0 -8px; padding: 0; border: 0; border-radius: 10px; background: transparent; }
+.ph-tl-row .pull-mark { grid-area: 2 / 2; margin-top: 1px; font-size: 14px; line-height: 1.4; }
+.ph-tl-row .pull-mark::after { content: "·"; margin: 0 5px 0 2px; }
+.ph-tl-row .pull-mark:last-child::after { visibility: hidden; }
+.ph-tl-row .ph-tl-l2 { grid-area: 2 / 3; }
+.ph-tl-pull.ph-tl-pull { position: relative; grid-area: 1 / 2; align-self: end; height: 32px; min-height: 0; margin: 0 0 0 -11px; padding: 0; border: 0; border-radius: 10px; background: transparent; }
 .ph-tl-pull.ph-tl-pull:hover:not(:active) { background: transparent; } /* iOS keeps a tapped button hovered */
 .ph-tl-pull:active { background: color-mix(in srgb, var(--text) 10%, transparent) !important; }
 .ph-tl-l2 { display: flex; align-items: center; gap: 5px; margin-top: 1px; font-size: 14px; line-height: 1.4; color: var(--muted); white-space: nowrap; overflow: hidden; }
