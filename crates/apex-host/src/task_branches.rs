@@ -202,6 +202,21 @@ fn git(data: &Path, cwd: &Path, writable: &[&Path], envs: &[(&str, &OsStr)], arg
     }
 }
 
+/// Between tries at deleting a folder something still holds.
+const HELD_PAUSE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 100 } else { 500 });
+
+/// Delete a folder, giving whatever holds it about five seconds to let go. On
+/// Windows a sync app, a virus scan or a program that is just closing does.
+fn remove_held(folder: &Path) -> std::io::Result<()> {
+    for _ in 0..10 {
+        if std::fs::remove_dir_all(folder).is_ok() || matches!(folder.try_exists(), Ok(false)) {
+            return Ok(());
+        }
+        std::thread::sleep(HELD_PAUSE);
+    }
+    std::fs::remove_dir_all(folder)
+}
+
 /// Remove `folder/target`, Cargo's build output, when it is a real folder
 /// that Git ignores and holds nothing tracked. The next build remakes it.
 /// Best effort: a failure is logged and the folder is otherwise untouched.
@@ -460,7 +475,18 @@ impl TaskBranches {
             // Git can empty a Linux bind mount. Only the host can remove its final directory entry.
             let emptied = cfg!(target_os = "linux") && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none());
             if !emptied || std::fs::remove_dir(path).is_err() {
-                return kept(format!("Deck couldn't remove it: {e}"));
+                // Git stops at a file it can't delete, but forgets the folder all
+                // the same, so nothing would ever finish the job. Still listed
+                // means Git refused before deleting anything: leave it alone.
+                let listed = git(data, &folder.root, &[path], &[], &["worktree", "list", "--porcelain", "-z"]).map_or(true, |raw| {
+                    crate::worktrees::parse_list(&raw, path).iter().any(|row| Path::new(&row.path).canonicalize().ok().as_deref() == Some(path))
+                });
+                if listed {
+                    return kept(format!("Deck couldn't remove it: {e}"));
+                }
+                if let Err(e) = remove_held(path) {
+                    return kept(format!("Deck couldn't remove it: {e}"));
+                }
             }
         }
         let _ = crate::project_process::prune_worktrees(data, &folder.root);
@@ -998,6 +1024,50 @@ mod tests {
         assert_eq!(merged(&repo, "a", &head, None), Closed::Removed);
         assert!(std::fs::symlink_metadata(&folder).is_err(), "the folder is gone");
         assert!(!git(repo.root(), &["worktree", "list"]).contains("fix-long-paths"));
+    }
+
+    /// A folder nothing can be deleted from, as an open file makes one on Windows.
+    #[cfg(unix)]
+    fn hold(folder: &Path, held: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(if held { 0o555 } else { 0o755 })).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merged_task_folder_held_for_a_moment_is_still_removed() {
+        let repo = Repo::new();
+        let folder = repo.start(None, "a", "fix/held").unwrap().folder.path;
+        git(&folder, &["commit", "--allow-empty", "-qm", "the fix"]);
+        let head = git(&folder, &["rev-parse", "HEAD"]);
+        let debug = built(&repo, &folder).join("debug");
+        hold(&debug, true);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(HELD_PAUSE * 3);
+            hold(&debug, false);
+        });
+        let closed = merged(&repo, "a", &head, None);
+        release.join().unwrap();
+        assert_eq!(closed, Closed::Removed);
+        assert!(std::fs::symlink_metadata(&folder).is_err(), "the folder is gone");
+        assert!(git(repo.root(), &["branch", "--list", "fix/held"]).is_empty(), "and so is its branch");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merged_task_folder_still_held_is_kept_and_says_why() {
+        let repo = Repo::new();
+        let folder = repo.start(None, "a", "fix/in-use").unwrap().folder.path;
+        git(&folder, &["commit", "--allow-empty", "-qm", "the fix"]);
+        let head = git(&folder, &["rev-parse", "HEAD"]);
+        let debug = built(&repo, &folder).join("debug");
+        hold(&debug, true);
+        let closed = merged(&repo, "a", &head, None);
+        hold(&debug, false);
+        let Closed::Kept { path, why } = closed else { panic!("said it removed a folder that is still there") };
+        assert_eq!(path, folder);
+        assert!(why.starts_with("Deck couldn't remove it: "), "{why}");
+        assert!(debug.join("apex-daemon").is_file());
     }
 
     #[test]
