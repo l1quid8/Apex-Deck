@@ -60,6 +60,8 @@ export interface ProjectSidebarProps {
   projectMenu(workspace: Workspace): MenuEntry[];
   onOpenPane(pane: Pane): void;
   onTogglePin(pane: Pane): void;
+  /** Whether a thread's pull request shows under its title, from Settings. */
+  showPulls: boolean;
   onOpenPull(pull: ThreadPull): void;
   onRenamePane(id: string, title: string): void;
   onRenameWorkspace(id: string, name: string): void;
@@ -225,7 +227,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
     const more = (el: HTMLElement) => el.querySelector<HTMLElement>(".row-more");
     const kindName = pane.kind === "chat" ? "Thread name" : pane.kind === "preview" ? "Preview name" : "Terminal name";
     const title = <ThreadName className="pane-row-title" title={pane.title} onRename={(name) => props.onRenamePane(pane.id, name)} renameRequest={where === "recent" ? undefined : props.paneRename[pane.id]} label={kindName} />;
-    const pull = pane.kind === "chat" && pane.pr && (
+    const pull = props.showPulls && pane.kind === "chat" && pane.pr && (
       <button type="button" className="pane-row-pull" title={`${pullWords(pane.pr)}. Click to open it on GitHub.`} aria-label={`Open ${pullWords(pane.pr)}`}
         onClick={(event) => { event.stopPropagation(); props.onOpenPull(pane.pr!); }} onKeyDown={(event) => event.stopPropagation()}>
         <PullMark pull={pane.pr} />

@@ -102,6 +102,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'agents-open-pull-requests', section: 'git', label: 'Let Full-access agents open pull requests', keywords: ['git','pr','pull','request','merge','branch','push','agents','full'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'agents-open-pull-requests' },
   { id: 'run-buttons', section: 'general', label: 'Run buttons on code blocks', keywords: ['run','code','blocks','shell'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'run-buttons' },
   { id: 'reply-names', section: 'general', label: 'Name on replies', keywords: ['reply','name','model','agent','subtitle','heading','conversation'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'reply-names' },
+  { id: 'thread-pulls', section: 'general', label: 'Pull requests under thread titles', keywords: ['pr','pull','request','github','number','icon','sidebar','thread','title','hide'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'thread-pulls' },
   // General no longer holds storage, remembered models, import or version: those
   // rows live on Data & storage and About, so the entries point at their real homes.
   { id: 'storage', section: 'data', label: 'Saved work location', keywords: ['saved','folder','location','finder','storage','data','show'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'storage' },
