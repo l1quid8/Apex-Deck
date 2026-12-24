@@ -814,6 +814,7 @@ export function PhoneApp() {
   const [approvalStays, setApprovalStays] = useState<Record<string, boolean>>({});
   const newestPair = machines.filter(isPaired).sort((a, b) => b.pairedAt - a.pairedAt)[0];
   const [agentMachine, setAgentMachine] = useState<string | null>(null);
+  const [codeMachine, setCodeMachine] = useState<string | null>(null);
   const lastPair = useRef(newestPair?.pairedAt);
   useLayoutEffect(() => {
     if (newestPair && newestPair.pairedAt !== lastPair.current) setAgentMachine(newestPair.id);
@@ -1253,6 +1254,11 @@ export function PhoneApp() {
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
   const openPath = openPane?.executionPath ?? openPane?.mount ?? (viewingPending ? pending?.tree : undefined) ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
+  const codeLink = links.find(link => link.id === codeMachine) ?? openLink ?? mac ?? links[0] ?? null;
+  const terminalCwd = (machineId: string) =>
+    (openWorkspace && workspaceHost(openWorkspace) === machineId ? openWorkspace.path : null)
+    ?? workspaces.find(workspace => workspaceHost(workspace) === machineId && workspace.path)?.path
+    ?? null;
   const openSkillsBackend = openHostId ? phoneHost(openHostId)?.backend : undefined;
   const mySkills = useMySkills(openSkillsBackend, openLink?.status === "online");
   const skillsReady = openLink?.status === "online" && !!openSkillsBackend && skillStudio(openSkillsBackend).available();
@@ -4372,7 +4378,7 @@ export function PhoneApp() {
             onError={setNotice}
           />
         ) : (
-          <SideTab tab={tab} link={tab === "agents" ? agentLink : openLink ?? mac ?? links[0] ?? null} host={tab === "agents" ? agentHost ?? null : openLink ? phoneHost(openLink.id) : macHost ?? hosts[0] ?? null} hosts={hosts} terminalCwd={openWorkspace?.path ?? workspaces.find((workspace) => workspaceHost(workspace) === (openLink ?? mac)?.id)?.path ?? null} agents={detected && detected.owner === agentOwner ? detected.tools : []} covered={covered} assistantProjects={assistantProjects} assistantRegistryErrors={assistantRegistryErrors} terminalSwitcherOpen={terminalSwitcherOpen} onTerminalSwitcherOpened={() => setTerminalSwitcherOpen(false)} terminalResumeSignal={terminalResumeSignal} onTerminalWaiting={setTerminalNeedsAnswer}
+          <SideTab tab={tab} link={tab === "agents" ? agentLink : codeLink} codeMachineId={codeLink?.id ?? null} onCodeMachine={setCodeMachine} hosts={hosts} terminalCwd={terminalCwd} agents={detected && detected.owner === agentOwner ? detected.tools : []} covered={covered} assistantProjects={assistantProjects} assistantRegistryErrors={assistantRegistryErrors} terminalSwitcherOpen={terminalSwitcherOpen} onTerminalSwitcherOpened={() => setTerminalSwitcherOpen(false)} terminalResumeSignal={terminalResumeSignal} onTerminalWaiting={setTerminalNeedsAnswer}
             terminalHomeSignal={terminalHomeSignal} onTerminalViewing={setTerminalViewing}
             assistantRoster={<PhoneAssistantRoster collection={personalCollection} hosts={hosts} onOpen={openAlfred} />}
             library={<PhoneLibrary machines={libraryMachines} threads={panes} workspaces={workspaces} onOpenThread={openThread} />}
@@ -6565,7 +6571,7 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
   );
 }
 
-function SideTab({ tab, link, host, hosts, terminalCwd, agents, bots, covered, library, assistantProjects, assistantRegistryErrors, terminalSwitcherOpen, onTerminalSwitcherOpened, terminalResumeSignal, onTerminalWaiting, terminalHomeSignal, onTerminalViewing, onAssistant, onMachine, agentStatus, assistantRoster, canEditAgents, onNewAgent, onEditAgent }: { tab: Tab; link: LinkView | null; host: PhoneHost | null; hosts: PhoneHost[]; terminalCwd: string | null; agents: string[]; bots: (Person & { tool: string; working: string | null; cutOff: string | null })[]; covered: boolean; library: ReactNode; assistantProjects: { workspace: Workspace; link: LinkView | null; allowed: boolean }[]; assistantRegistryErrors: Record<string, string>; terminalSwitcherOpen: boolean; onTerminalSwitcherOpened(): void; terminalResumeSignal: number; onTerminalWaiting(waiting: boolean): void; terminalHomeSignal: number; onTerminalViewing(viewing: boolean): void; onAssistant(workspaceId: string): void; onMachine(id: string): void; agentStatus: string; assistantRoster: ReactNode; canEditAgents: boolean; onNewAgent(): void; onEditAgent(id: string): void }) {
+function SideTab({ tab, link, codeMachineId, onCodeMachine, hosts, terminalCwd, agents, bots, covered, library, assistantProjects, assistantRegistryErrors, terminalSwitcherOpen, onTerminalSwitcherOpened, terminalResumeSignal, onTerminalWaiting, terminalHomeSignal, onTerminalViewing, onAssistant, onMachine, agentStatus, assistantRoster, canEditAgents, onNewAgent, onEditAgent }: { tab: Tab; link: LinkView | null; codeMachineId: string | null; onCodeMachine(id: string): void; hosts: PhoneHost[]; terminalCwd(machineId: string): string | null; agents: string[]; bots: (Person & { tool: string; working: string | null; cutOff: string | null })[]; covered: boolean; library: ReactNode; assistantProjects: { workspace: Workspace; link: LinkView | null; allowed: boolean }[]; assistantRegistryErrors: Record<string, string>; terminalSwitcherOpen: boolean; onTerminalSwitcherOpened(): void; terminalResumeSignal: number; onTerminalWaiting(waiting: boolean): void; terminalHomeSignal: number; onTerminalViewing(viewing: boolean): void; onAssistant(workspaceId: string): void; onMachine(id: string): void; agentStatus: string; assistantRoster: ReactNode; canEditAgents: boolean; onNewAgent(): void; onEditAgent(id: string): void }) {
   // The Library lists every paired machine itself, so it doesn't follow one machine or wait on the Mac.
   if (tab === "library") return <main className="ph-content" inert={covered}>{library}</main>;
   const offline = !link || link.status !== "online";
@@ -6576,7 +6582,7 @@ function SideTab({ tab, link, host, hosts, terminalCwd, agents, bots, covered, l
         {hosts.map(({ machine }) => <option key={machine.id} value={machine.id}>{machine.name}</option>)}
       </select></label> : <>Follows {link.name}</>}</p>}
       {!link && <div className="ph-empty"><h3>Pair a machine first</h3><p>Open Settings → Machines.</p></div>}
-      {link && offline && <div className="ph-banner"><strong>{link.name} can't be reached</strong><p>{downLine(link)}</p></div>}
+      {link && offline && tab === "agents" && <div className="ph-banner"><strong>{link.name} can't be reached</strong><p>{downLine(link)}</p></div>}
       {tab === "agents" && !offline && agentStatus && <p className="ph-list-note">{agentStatus}</p>}
       {tab === "agents" && !offline && canEditAgents && <>
         <div className="ph-section">Your agents</div>
@@ -6623,7 +6629,7 @@ function SideTab({ tab, link, host, hosts, terminalCwd, agents, bots, covered, l
           ? <p className="ph-list-note">No coding agents found.</p>
           : <div className="ph-list">{agents.map((agent) => <div key={agent} className="ph-srow"><span className="ph-grow"><strong>{agent}</strong><small>Ready</small></span></div>)}</div>}
       </>}
-      {link && <PhoneTerminal host={host} hosts={hosts} name={link.name} cwd={terminalCwd} hidden={tab !== "code"} openSwitcher={terminalSwitcherOpen} onSwitcherOpened={onTerminalSwitcherOpened} resumeSignal={terminalResumeSignal} onWaitingChange={onTerminalWaiting} homeSignal={terminalHomeSignal} onViewingChange={onTerminalViewing} />}
+      {codeMachineId && <PhoneTerminal machineId={codeMachineId} onMachineChange={onCodeMachine} hosts={hosts} cwdForMachine={terminalCwd} hidden={tab !== "code"} openSwitcher={terminalSwitcherOpen} onSwitcherOpened={onTerminalSwitcherOpened} resumeSignal={terminalResumeSignal} onWaitingChange={onTerminalWaiting} homeSignal={terminalHomeSignal} onViewingChange={onTerminalViewing} />}
     </main>
   );
 }
