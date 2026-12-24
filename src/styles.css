@@ -2517,6 +2517,8 @@ button.icon.small { min-width: 26px; min-height: 26px; }
   padding: 0;
 }
 .approval-compact-panel {
+  /* The row sets the card's width, so opening the details never widens it. */
+  contain: inline-size;
   margin: 0 10px 10px;
   border: 0;
   border-radius: max(6px, calc(var(--radius) - 4px));

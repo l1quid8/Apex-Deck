@@ -65,7 +65,7 @@ test('short command starts closed with no preview and shows the command once ope
   tree = h.render();
   const openToggle = find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined);
   assert.equal(openToggle.props['aria-expanded'], true);
-  assert.ok(textOf(openToggle).includes(action.title));
+  assert.equal(textOf(openToggle).trim(), 'Wants to run a command', 'opening leaves the row unchanged');
   const openPanel = find(tree, n => n.props.id === openToggle.props['aria-controls']);
   assert.equal(openPanel.props.hidden, false);
   assert.equal(textOf(openPanel), action.detail);

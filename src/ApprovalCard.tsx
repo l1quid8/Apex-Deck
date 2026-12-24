@@ -123,8 +123,8 @@ export function ApprovalCard({ action, deadline = null, name, onDecide, request,
     );
   }
 
-  // A command's title is the bot's own account of it, so it only shows beside the real command.
-  const showTitle = expanded || action.kind !== "command";
+  // A command's title only repeats the label with the bot's own account of it, so the row leaves it out.
+  const showTitle = action.kind !== "command";
 
   return (
     <div
