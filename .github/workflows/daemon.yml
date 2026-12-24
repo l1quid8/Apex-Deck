@@ -189,6 +189,10 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_vps_update*.py'
           python3 scripts/check-vps-candidate.py
       - if: matrix.suite == 'host'
+        # Unoptimized Host dispatch overflows the default 2 MiB test stack on
+        # Linux arm64. Match the Windows jobs and the daemon's own workers.
+        env:
+          RUST_MIN_STACK: "8388608"
         run: cargo test --locked -p apex-core -p apex-adapters -p apex-host
       - name: Test macOS Computer Use helper TurnRegistry
         if: runner.os == 'macOS' && matrix.suite == 'preview'
