@@ -33,6 +33,8 @@ struct Mac {
     nowhere: bool,
     /// This window is under another one until it is brought forward.
     covered: Option<usize>,
+    /// The first click leaves its window under another one.
+    covers_once: bool,
     /// Bringing a window forward changes nothing: something stays on top.
     stays_covered: bool,
 }
@@ -109,6 +111,7 @@ impl Mac {
                     let at = p["proposal"]["ref"].as_str().and_then(|r| r.strip_prefix('e')).and_then(|n| n.parse::<usize>().ok());
                     if let Some(label) = at.and_then(|n| WINDOWS[self.bound].5.get(n.wrapping_sub(1))) {
                         self.clicked.push((self.bound, label.to_string()));
+                        if std::mem::take(&mut self.covers_once) { self.covered = Some(self.bound) }
                     }
                 }
                 let (status, effects, detail) = if stale { ("stale", 0, "frame_changed") } else { ("not_checked", 1, "not_checked") };
@@ -248,10 +251,9 @@ async fn an_exact_command_in_a_covered_window_is_done_once() {
 
 #[tokio::test]
 async fn a_window_covered_partway_is_brought_back() {
-    let (mut r, mac, _) = start(|m| m.bound = FINDER, None, |n, _| match n { 0 => vec![press(1)], 1 => vec![press(3)], _ => vec![done()] }).await;
+    let (mut r, mac, _) = start(|m| { m.bound = FINDER; m.covers_once = true }, None,
+        |n, _| match n { 0 => vec![press(1)], 1 => vec![press(3)], _ => vec![done()] }).await;
     goal(&mut r.app, "I want report old.txt and then notes.txt picked out").await;
-    timeout(Duration::from_secs(3), async { while clicked(&mac).is_empty() { sleep(Duration::from_millis(2)).await } }).await.unwrap();
-    mac.lock().unwrap().covered = Some(FINDER);
     ends_once(&mut r).await;
     assert_eq!(clicked(&mac), [hit(FINDER, "report old.txt"), hit(FINDER, "notes.txt")]);
 }

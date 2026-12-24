@@ -76,6 +76,8 @@ impl Host {
     /// One round. Returns whether GitHub was asked. An update to this machine may
     /// start while it is, so only the saving needs the maintenance permit.
     pub(super) async fn refresh_thread_pulls(&self, closed_too: bool) -> Result<bool, String> {
+        // One at a time, so a slower round can't save an older answer over a newer one.
+        let _round = self.thread_pulls_round.lock().await;
         let mut shown = {
             let Ok(_maintenance) = self.maintenance.enter() else { return Ok(false) };
             // Threads whose pull request was sent before this was kept, or found by the merge worker.
