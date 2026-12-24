@@ -52,11 +52,28 @@ inputs() {
     echo scripts/build-iroh-mobile-android.sh
 }
 
+if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+    sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+    if [ -n "$sdk" ] && [ -d "$sdk/ndk" ]; then
+        newest=$(ls "$sdk/ndk" | sort -V | tail -1)
+        if [ -n "$newest" ]; then ANDROID_NDK_HOME="$sdk/ndk/$newest"; export ANDROID_NDK_HOME; fi
+    fi
+fi
+
+ndk_revision() {
+    if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -f "$ANDROID_NDK_HOME/source.properties" ]; then
+        sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$ANDROID_NDK_HOME/source.properties" | head -n 1
+    else
+        echo "unknown"
+    fi
+}
+
 stamp() {
     {
         rustc -V
         cargo -V
         echo "api $API"
+        echo "ndk $(ndk_revision)"
         # Hash contents only: names are listed separately, so the hash is the
         # same whatever path format sha256sum prints.
         inputs | LC_ALL=C sort | while IFS= read -r f; do
@@ -89,13 +106,6 @@ if [ "$mode" = "--check" ]; then
     exit 1
 fi
 
-if [ -z "${ANDROID_NDK_HOME:-}" ]; then
-    sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
-    if [ -n "$sdk" ] && [ -d "$sdk/ndk" ]; then
-        newest=$(ls "$sdk/ndk" | sort -V | tail -1)
-        if [ -n "$newest" ]; then ANDROID_NDK_HOME="$sdk/ndk/$newest"; export ANDROID_NDK_HOME; fi
-    fi
-fi
 if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "$ANDROID_NDK_HOME" ]; then
     echo "Install the Android NDK and set ANDROID_NDK_HOME (or ANDROID_HOME)" >&2
     exit 1

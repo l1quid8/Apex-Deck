@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import test from "node:test";
+import { loadExpectedLocalPluginDescriptors } from "../scripts/android-verify-apk.mjs";
 
 const read = path => readFileSync(path, "utf8");
 const inventory = JSON.parse(read("docs/android-plugins.json"));
@@ -139,4 +140,16 @@ test("an exception covers neither new iPhone methods nor a new bridge", () => {
   spec.Demo.methods = ["extra"];
   assert.throws(() => checkLocal(changed, android, spec), /Android method mismatch/);
   assert.throws(() => checkLocal(changed, [["Demo.java", android[0][1].split("\n")[0]]], spec), /Android plugin registrations/);
+});
+
+test("APK verifier resolves Java class descriptors for all non-exception inventory plugins", () => {
+  const expected = Object.entries(inventory)
+    .filter(([, entry]) => !entry.exception)
+    .map(([name]) => name)
+    .sort();
+  const descriptors = loadExpectedLocalPluginDescriptors();
+  assert.deepEqual(descriptors.map(item => item.name).sort(), expected);
+  for (const { descriptor } of descriptors) {
+    assert.match(descriptor, /^Ldev\/apexdeck\/[\w/]+\/\w+;$/);
+  }
 });

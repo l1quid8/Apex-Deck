@@ -4,7 +4,7 @@
 // its live base branch so conflicting PRs never waste runner time or slots.
 //
 // Usage:
-//   node scripts/ci-changes.mjs --workflow <daemon|iphone> [--github-output PATH]
+//   node scripts/ci-changes.mjs --workflow <daemon|iphone|android> [--github-output PATH]
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -486,6 +486,44 @@ export function classifyIphoneChanges(files, { event = 'pull_request', conflicte
   return { conflicted: false, phone };
 }
 
+export function classifyAndroidChanges(files, { event = 'pull_request', conflicted = false } = {}) {
+  if (conflicted) return { conflicted: true, android: false };
+  if (event !== 'pull_request' || !Array.isArray(files) || files.length === 0) {
+    return { conflicted: false, android: true };
+  }
+
+  const android = files.some((rawFile) => {
+    const file = rawFile.replaceAll('\\', '/');
+    return (
+      file.startsWith('android/') ||
+      file.startsWith('src/phone/') ||
+      file.startsWith('crates/iroh-mobile/') ||
+      file.startsWith('crates/apex-pairing/') ||
+      file.startsWith('shared/') ||
+      file.startsWith('tests/android-') ||
+      file.startsWith('tests/phone-') ||
+      file.startsWith('tests/fixtures/phone-') ||
+      file === 'tests/ci-changes-android.test.mjs' ||
+      file === 'tests/helpers/electron-test.mjs' ||
+      file.startsWith('scripts/android-') ||
+      file === 'scripts/build-phone.mjs' ||
+      file === 'scripts/build-iroh-mobile-android.sh' ||
+      file === 'scripts/ci-changes.mjs' ||
+      file === 'desktop/generated-ui/frame-content.mjs' ||
+      file === 'phone.html' ||
+      file === 'capacitor.config.json' ||
+      file.startsWith('vite.config.') ||
+      /^tsconfig.*\.json$/.test(file) ||
+      file === 'package.json' ||
+      file === 'package-lock.json' ||
+      file === 'docs/android-plugins.json' ||
+      file === '.github/workflows/android-build.yml'
+    );
+  });
+
+  return { conflicted: false, android };
+}
+
 function parseFlag(argv, name, fallback = '') {
   const idx = argv.indexOf(name);
   return idx >= 0 ? (argv[idx + 1] ?? fallback) : fallback;
@@ -504,8 +542,8 @@ function writeOutputs(outputPath, record) {
 
 function main(argv) {
   const workflow = parseFlag(argv, '--workflow');
-  if (workflow !== 'daemon' && workflow !== 'iphone') {
-    throw new Error('Usage: node scripts/ci-changes.mjs --workflow <daemon|iphone> [--github-output PATH]');
+  if (workflow !== 'daemon' && workflow !== 'iphone' && workflow !== 'android') {
+    throw new Error('Usage: node scripts/ci-changes.mjs --workflow <daemon|iphone|android> [--github-output PATH]');
   }
   const outputPath = parseFlag(argv, '--github-output') || process.env.GITHUB_OUTPUT || '';
   const event = process.env.EVENT || 'push';
@@ -535,10 +573,12 @@ function main(argv) {
     return;
   }
 
-  const result = classifyIphoneChanges(files, { event, conflicted: conflict.conflicted });
+  const result = workflow === 'android'
+    ? classifyAndroidChanges(files, { event, conflicted: conflict.conflicted })
+    : classifyIphoneChanges(files, { event, conflicted: conflict.conflicted });
   writeOutputs(outputPath, result);
   if (conflict.conflicted) {
-    // Fail `changes` directly on conflicted PRs so `pick-runner` and `iphone` never launch.
+    // Fail `changes` directly on conflicted PRs so downstream build jobs never launch.
     process.exitCode = 1;
   }
 }
