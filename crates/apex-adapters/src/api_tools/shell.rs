@@ -644,14 +644,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn jailed_shell_refuses_when_jail_fails() {
-        let _lock = crate::linux_jail::TEST_LOCK.lock().unwrap();
+        if crate::linux_jail::reran_alone() { return; }
         crate::linux_jail::set_forced_for_test(true);
         crate::linux_jail::set_state_for_test(Some(crate::linux_jail::JailState::Fails("test fail".into())));
         let mut e = env();
         e.access = Some(apex_core::Access::Read);
         let err = run(&e, &Registry::default(), "echo hi", Duration::from_secs(1)).await.unwrap_err();
         assert_eq!(err, "test fail");
-        crate::linux_jail::set_forced_for_test(false);
-        crate::linux_jail::set_state_for_test(None);
     }
 }

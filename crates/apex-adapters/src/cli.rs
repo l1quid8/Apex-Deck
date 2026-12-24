@@ -1692,14 +1692,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn full_setting_allows_launch_without_a_second_approval() {
-        // Jail test switches are process-wide: isolate them from other adapter tests.
-        if std::env::var_os("APEX_TEST_FULL_SETTING").is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "cli::tests::full_setting_allows_launch_without_a_second_approval", "--nocapture"])
-                .env("APEX_TEST_FULL_SETTING", "1").output().unwrap();
-            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-            return;
-        }
+        if crate::linux_jail::reran_alone() { return; }
         use apex_core::Participant;
         let temp = crate::attachments::Staged::new().unwrap();
         let data = temp.dir.join("data");
@@ -2175,10 +2168,7 @@ mod gateway_linux_regression {
     use super::*;
     #[test]
     fn compact_summary_uses_the_own_login_and_other_read_turns_stay_jailed() {
-        let _held = crate::linux_jail::TEST_LOCK.lock().unwrap();
-        struct Reset;
-        impl Drop for Reset { fn drop(&mut self) { crate::linux_jail::set_forced_for_test(false); } }
-        let _reset = Reset;
+        if crate::linux_jail::reran_alone() { return; }
         crate::linux_jail::set_forced_for_test(true);
         let claude: ParticipantConfig = serde_json::from_value(serde_json::json!({"id":"c","display_name":"C","backend":{"kind":"agent","tool":"claude_code"},"access":"read"})).unwrap();
         // A read-only worker and a talk-only chat turn keep Deck's jailed login.
@@ -2229,10 +2219,7 @@ mod gateway_linux_regression {
     #[ignore = "explicit Linux sandbox acceptance; requires working bubblewrap"]
     async fn private_gateway_turn_does_not_enter_the_workspace_jail() {
         use std::os::unix::fs::PermissionsExt;
-        let _held = crate::linux_jail::TEST_LOCK.lock().unwrap();
-        struct Reset;
-        impl Drop for Reset { fn drop(&mut self) { crate::linux_jail::set_forced_for_test(false); } }
-        let _reset = Reset;
+        if crate::linux_jail::reran_alone() { return; }
         crate::linux_jail::set_forced_for_test(true);
         let files = crate::attachments::Staged::new().unwrap();
         let program = files.dir.join("grok");
