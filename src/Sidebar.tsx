@@ -225,6 +225,12 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
     const more = (el: HTMLElement) => el.querySelector<HTMLElement>(".row-more");
     const kindName = pane.kind === "chat" ? "Thread name" : pane.kind === "preview" ? "Preview name" : "Terminal name";
     const title = <ThreadName className="pane-row-title" title={pane.title} onRename={(name) => props.onRenamePane(pane.id, name)} renameRequest={where === "recent" ? undefined : props.paneRename[pane.id]} label={kindName} />;
+    const pull = pane.kind === "chat" && pane.pr && (
+      <button type="button" className="pane-row-pull" title={`${pullWords(pane.pr)}. Click to open it on GitHub.`} aria-label={`Open ${pullWords(pane.pr)}`}
+        onClick={(event) => { event.stopPropagation(); props.onOpenPull(pane.pr!); }} onKeyDown={(event) => event.stopPropagation()}>
+        <PullMark pull={pane.pr} />
+      </button>
+    );
     return (
       <div role="button" tabIndex={0} key={`${where}:${pane.id}`} data-pane-row={pane.id}
         data-sub-thread={sub?.isChild ? "true" : undefined}
@@ -234,7 +240,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
           event.dataTransfer.effectAllowed = "copy";
           event.dataTransfer.setData("application/x-apex-agent-source", JSON.stringify({ workspaceId: workspace.id, hostId, cwd: workspace.path, kind: "thread", sourceId: pane.id }));
         }}
-        className={["pane-row", flat && "flat", sub?.isChild && "sub-thread-row", pane.id === props.focusedPane && !pane.closed && "focused", pane.closed && "closed", !pane.closed && "on-canvas", pane.unread && "unread", lit && "lit"].filter(Boolean).join(" ")}
+        className={["pane-row", flat && "flat", sub?.isChild && "sub-thread-row", pull && "has-pull", pane.id === props.focusedPane && !pane.closed && "focused", pane.closed && "closed", !pane.closed && "on-canvas", pane.unread && "unread", lit && "lit"].filter(Boolean).join(" ")}
         title={pane.closed ? "Closed. Click to open it again." : undefined}
         onClick={() => props.onOpenPane(pane)}
         onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); open({ kind: "pane", id: pane.id, anchor: { x: event.clientX, y: event.clientY }, opener: more(event.currentTarget) }); }}
@@ -278,14 +284,8 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
             <path d="M2.5 2.5v4.5h6.5M6.5 4.5 9 7l-2.5 2.5" />
           </svg>
         )}
-        {pane.kind === "chat" ? <span className="pane-row-clip">{title}</span> : title}
+        {pane.kind === "chat" ? <span className="pane-row-main"><span className="pane-row-clip">{title}</span>{pull}</span> : title}
         {program && <span className="program-title">· {program}</span>}
-        {pane.kind === "chat" && pane.pr && (
-          <button type="button" className="pane-row-pull" title={`${pullWords(pane.pr)}. Click to open it on GitHub.`} aria-label={`Open ${pullWords(pane.pr)}`}
-            onClick={(event) => { event.stopPropagation(); props.onOpenPull(pane.pr!); }} onKeyDown={(event) => event.stopPropagation()}>
-            <PullMark pull={pane.pr} />
-          </button>
-        )}
         {flag && <span className={`flag ${flag.kind}`} title={flag.note}>{flagLabel(flag.kind)}</span>}
         {pane.unread && <span className="unread-mark" role="img" aria-label="Unread" title="Unread" />}
         {flat && hostId !== "local" && <span className="globe-end" title={hostName(hostId)} style={{ color: tints.get(hostId) }}><Glyph name="globe" size={14} /></span>}

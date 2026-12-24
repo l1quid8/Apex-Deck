@@ -472,11 +472,13 @@ html[data-platform="windows"] .titlebar {
   background: transparent;
   border: 1px solid var(--muted);
 }
-/* A thread's pull request, right of its title. The dot on the left stays the agents' own. */
-.pane-row > .pane-row-pull { display: inline-flex; flex: none; min-height: 0; margin: -5px -4px; padding: 5px 4px; border: 0; background: transparent; }
-.pane-row > .pane-row-pull .pull-mark { font-size: 11px; }
-.pane-row > .pane-row-pull:hover:not(:disabled) { background: transparent; }
-.pane-row > .pane-row-pull:hover .pull-mark { color: var(--text); }
+/* A thread's pull request, under its title. It hangs into extra bottom padding, so the row still centres the
+   dot, flags and buttons on the title's line. */
+.pane-row.has-pull { --pull-line: 16px; padding-bottom: calc(6px + var(--pull-line)); }
+.pane-row .pane-row-pull { position: absolute; top: 100%; left: -6px; display: flex; align-items: center; height: 19px; min-height: 0; padding: 0 6px; border: 0; background: transparent; }
+.pane-row .pane-row-pull .pull-mark { font-size: 11px; }
+.pane-row .pane-row-pull:hover:not(:disabled) { background: transparent; }
+.pane-row .pane-row-pull:hover .pull-mark { color: var(--text); }
 
 .canvas {
   flex: 1;
@@ -4208,7 +4210,7 @@ button.mod-status:hover { color: var(--text); }
 .pane-row.flat { padding-left: 10px; }
 /* Sub-threads: the parent's disclosure sits in the row's left padding, so its dot and title stay in line with
    its siblings. A child puts a muted ↳ where sibling dots start, then its own dot and title. No rails. */
-.pane-row > .sub-thread-toggle { position: absolute; left: 5px; top: 50%; width: 16px; height: 16px; margin-top: -8px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 4px; background: none; color: inherit; opacity: .72; font-size: 10px; line-height: 1; }
+.pane-row > .sub-thread-toggle { position: absolute; left: 5px; top: calc(50% - var(--pull-line, 0px) / 2); width: 16px; height: 16px; margin-top: -8px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 4px; background: none; color: inherit; opacity: .72; font-size: 10px; line-height: 1; }
 .pane-row > .sub-thread-toggle:hover:not(:disabled) { opacity: 1; background: color-mix(in srgb, var(--text) 10%, transparent); }
 .pane-row > .sub-thread-mark { flex: none; margin-right: -2px; opacity: .72; }
 .pane-row:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
@@ -4219,7 +4221,8 @@ button.mod-status:hover { color: var(--text); }
 .pane-row.on-canvas .pane-row-title { color: var(--text); }
 .pane-row.unread .pane-row-title { color: var(--text); font-weight: 600; }
 .unread-mark { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--accent); }
-.pane-row-clip { flex: 1 1 0; min-width: 0; overflow: hidden; }
+.pane-row-main { position: relative; flex: 1 1 0; min-width: 0; }
+.pane-row-clip { display: block; flex: 1 1 0; min-width: 0; overflow: hidden; }
 .pane-row-clip > .pane-row-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane-row:hover .pane-row-clip > .pane-row-title, .pane-row.lit .pane-row-clip > .pane-row-title { display: inline-block; overflow: visible; text-overflow: clip; transform: translateX(var(--shift, 0px)); transition: transform 2.2s linear .3s; }
 .no-threads { padding: 2px 10px 8px 37px; color: color-mix(in srgb, var(--muted) 62%, transparent); font-size: 12px; }

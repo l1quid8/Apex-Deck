@@ -52,7 +52,7 @@ const HTML = `<!doctype html><html><head><meta name="viewport" content="width=de
   const onOpen = (id) => f.opened.push(id);
   f.desktop = (section = 'threads') => root.render(React.createElement(ProjectSidebar, {
     backend: {}, section, workspaces, panes: section === 'code' ? [{ id: 'term', workspaceId: 'w1', kind: 'terminal', title: 'Shell', pr: pr(1, 'open') }] : panes,
-    deleting: new Set(), activeWorkspace: 'w1', focusedPane: 'open', hosts: [], attention: {}, threadStatus: {},
+    deleting: new Set(), activeWorkspace: 'w1', focusedPane: 'open', hosts: [], attention: { draft: { kind: 'needs_input', note: 'Waiting for you' } }, threadStatus: {},
     statusOf: (p) => p.id === 'merged' ? 'working' : p.id === 'draft' ? 'needs_input' : 'idle', programOf: () => '', paneRename: {}, workspaceRename: {},
     paneMenu: () => [], projectMenu: () => [], onOpenPane: (p) => onOpen(p.id), onOpenPull: (p) => f.links.push(p.repo + '#' + p.number),
     onTogglePin: noop, onRenamePane: noop, onRenameWorkspace: noop, onProjectClick: noop, onProjectPin: noop, onReorderProject: noop, onNewIn: noop,
@@ -69,7 +69,7 @@ const HTML = `<!doctype html><html><head><meta name="viewport" content="width=de
   f.desktop();
 </script></body></html>`;
 
-test('desktop shows a pull request beside the title and phone under it, in GitHub\'s colours, as its own link', { timeout: 120000 }, async () => {
+test('desktop and phone show a pull request under the title, in GitHub\'s colours, as its own link', { timeout: 120000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pull-marks-'));
   const server = await createServer({
     cacheDir: path.join(temp, 'cache'), server: { port: 0 }, logLevel: 'error',
@@ -99,7 +99,6 @@ test('desktop shows a pull request beside the title and phone under it, in GitHu
           const of = (state) => [...new Set([...document.querySelectorAll(scope + ' .pull-mark.' + state + ' svg')].map((el) => getComputedStyle(el).color))].join();
           return [light ? 'light' : 'dark', { open: of('open'), draft: of('draft'), merged: of('merged'), closed: of('closed') }];
         })), scope);
-        const box = 'const box = (el) => { const b = el.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom, w: b.width, h: b.height }; };';
 
         // The number stays plain text under the pointer, and after a tap: iOS leaves the last button touched
         // hovered, and every theme fills a hovered button.
@@ -127,7 +126,20 @@ test('desktop shows a pull request beside the title and phone under it, in GitHu
           await run((theme) => { document.documentElement.dataset.deckTheme = theme; }, theme);
           assert.deepEqual(await colours('.pane-row'), GITHUB, theme);
         }
-        const rows = await run('() => { ' + box + ' return [...document.querySelectorAll("[data-pane-row]")].map((row) => { const mark = row.querySelector(".pull-mark"); return { id: row.dataset.paneRow, flat: row.classList.contains("flat"), dot: row.querySelector(":scope > .dot")?.className, title: box(row.querySelector(".pane-row-clip")), row: box(row), mark: mark && box(mark), said: mark && mark.parentElement.getAttribute("aria-label"), text: mark && mark.textContent.trim() }; }); }');
+        // Every row at rest and again with its buttons out, as under the pointer.
+        const measure = () => run(() => {
+          const box = (el) => { const b = el.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom, w: b.width, h: b.height, y: (b.top + b.bottom) / 2 }; };
+          const at = (x, y) => { const hit = document.elementFromPoint(x, y); return hit?.closest('.pane-row-pull') ? 'pull' : hit?.closest('[data-pane-row]')?.dataset.paneRow ?? String(hit?.className); };
+          return [...document.querySelectorAll('[data-pane-row]')].map((row) => {
+            row.scrollIntoView({ block: 'center' });
+            const mark = row.querySelector('.pull-mark'), tap = row.querySelector('.pane-row-pull'), t = box(row.querySelector('.pane-row-clip')), m = mark && box(mark);
+            // Everything else the row can show, which stays on the title's line.
+            const beside = ['.dot', '.sub-thread-toggle', '.sub-thread-mark', '.flag', '.unread-mark', '.row-acts'].map((s) => [s, row.querySelector(':scope > ' + s)]).filter(([, el]) => el?.getClientRects().length).map(([s, el]) => [s, box(el).y]);
+            return { id: row.dataset.paneRow, flat: row.classList.contains('flat'), dot: row.querySelector(':scope > .dot')?.className, title: t, row: box(row), mark: m, icon: mark && box(mark.querySelector('svg')), beside,
+              hits: mark && [at(m.l + 1, m.y), at(m.r - 1, m.y), at(t.l + 2, t.y), at(t.l + 2, t.b - 2)], said: tap?.getAttribute('aria-label'), text: mark?.textContent.trim() };
+          });
+        });
+        const rows = await measure();
         const row = (id) => rows.find((r) => r.id === id && !r.flat);
         assert.equal(row('merged').dot, 'dot working', 'the dot is still the agents');
         assert.equal(row('draft').dot, 'dot needs_input');
@@ -136,11 +148,29 @@ test('desktop shows a pull request beside the title and phone under it, in GitHu
         assert.equal(row('merged').said, 'Open Pull request #388, merged');
         assert.equal(row('unknown').said, 'Open Pull request #1394');
         assert.equal(row('open').text, '#389');
-        for (const r of rows) {
-          if (r.id !== 'child') assert.ok(Math.abs(r.title.l - rows.find((o) => o.id === 'plain' && o.flat === r.flat).title.l) <= 1, r.id + ' title moved');
-          if (r.mark) assert.ok(r.mark.l >= r.title.r && r.mark.r <= r.row.r - 8, JSON.stringify(r));
-          if (r.mark) assert.ok(Math.abs((r.mark.t + r.mark.b) - (r.title.t + r.title.b)) <= 2.5, r.id + ' mark sits off the title line ' + JSON.stringify(r));
-          assert.ok(Math.abs(r.row.h - rows.find((o) => o.id === 'plain').row.h) <= 1, r.id + ' row grew ' + JSON.stringify(r));
+        assert.ok(row('draft').beside.some(([s]) => s === '.flag') && row('merged').beside.some(([s]) => s === '.sub-thread-toggle') && row('child').beside.some(([s]) => s === '.sub-thread-mark'), 'the rows show what they must line up');
+        const plain = (list, r) => list.find((o) => o.id === 'plain' && o.flat === r.flat);
+        for (const theme of ['classic', 'glass', 'clay']) {
+          await run((theme) => { document.documentElement.dataset.deckTheme = theme; }, theme);
+          const rest = await measure();
+          await run(() => document.head.insertAdjacentHTML('beforeend', '<style id="acts">.pane-row > .row-acts { display: inline-flex !important; }</style>'));
+          const lit = await measure();
+          await run(() => document.getElementById('acts').remove());
+          for (const list of [rest, lit]) for (const r of list) {
+            const said = r.id + ' in ' + theme + ' ' + JSON.stringify(r);
+            if (r.id !== 'child') assert.ok(Math.abs(r.title.l - plain(list, r).title.l) <= 1, 'title moved: ' + said);
+            for (const [what, y] of r.beside) assert.ok(Math.abs(y - r.title.y) <= 1.5, what + ' left the title line: ' + said);
+            assert.ok(Math.abs((r.title.y - r.row.t) - (plain(list, r).title.y - plain(list, r).row.t)) <= 0.5, 'the title sits lower than its neighbours: ' + said);
+            if (!r.mark) continue;
+            // Under the title, where titles start, inside a row that grew by about one small line.
+            assert.ok(r.icon.t >= r.title.b - 1 && r.mark.b <= r.row.b - 4, 'not under the title: ' + said);
+            assert.ok(Math.abs(r.icon.l - r.title.l) <= 1, 'not where titles start: ' + said);
+            assert.ok(r.row.h - plain(list, r).row.h >= 12 && r.row.h - plain(list, r).row.h <= 20, 'row height: ' + said);
+            assert.deepEqual(r.hits, ['pull', 'pull', r.id, r.id], 'the number opens GitHub and the title the thread: ' + said);
+          }
+          // The title has its line to itself again, and the number holds still when the buttons appear.
+          for (const r of rest) if (r.beside.length === 1) assert.ok(Math.abs(r.title.r - plain(rest, r).title.r) <= 1, 'title cut short: ' + r.id + ' in ' + theme);
+          rest.forEach((r, i) => { if (r.mark) assert.ok(Math.abs(r.mark.l - lit[i].mark.l) <= 0.5 && Math.abs((r.mark.t - r.row.t) - (lit[i].mark.t - lit[i].row.t)) <= 0.5 + Math.max(0, plain(lit, r).row.h - plain(rest, r).row.h), 'the number jumps: ' + r.id + ' in ' + theme); });
         }
         await hovered('[data-pane-row="merged"] .pane-row-pull');
         await run(() => document.querySelector('[data-pane-row="merged"] .pane-row-pull').click());

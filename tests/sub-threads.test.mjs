@@ -178,7 +178,7 @@ test("desktop Pinned and Recents show a sub-thread's ↳ between the dot and the
   const source = readFileSync(new URL("../src/Sidebar.tsx", import.meta.url), "utf8");
   const dot = source.indexOf('<span className={`dot ${sub?.folded');
   const mark = source.indexOf('{flat && !sub && pane.parentId && (', dot);
-  const title = source.indexOf("{pane.kind === \"chat\" ? <span className=\"pane-row-clip\">", dot);
+  const title = source.indexOf("<span className=\"pane-row-clip\">", dot);
   assert.ok(dot > 0 && mark > dot && mark < title, "the inline ↳ renders after the dot and before the title");
   assert.ok(source.slice(mark, title).includes('className="sub-thread-mark inline"'));
 });
