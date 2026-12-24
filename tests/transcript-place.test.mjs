@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   AT_BOTTOM_PX,
   applyReadingPlace,
+  nestedScrollTakesWheelUp,
   cardsOutOfView,
   firstUnseen,
   isAtBottom,
@@ -148,4 +149,23 @@ test("applyReadingPlace moves scrollTop when the seq exists and returns false wh
   assert.equal(scroller.scrollTop, 300);
   assert.equal(applyReadingPlace(scroller, { seq: 7, gap: 20 }), true);
   assert.equal(scroller.scrollTop, 390);
+});
+
+test("nestedScrollTakesWheelUp lets a scrolled inner box take the wheel, not the transcript", () => {
+  const scroller = { scrollTop: 900, scrollHeight: 2000, clientHeight: 600, parentElement: null };
+  const bubble = { scrollTop: 0, scrollHeight: 300, clientHeight: 300, parentElement: scroller };
+  const output = { scrollTop: 120, scrollHeight: 800, clientHeight: 240, parentElement: bubble };
+  const line = { scrollTop: 0, scrollHeight: 20, clientHeight: 20, parentElement: output };
+  const style = (overflow) => (node) => (node === output ? overflow : "visible");
+  // Wheel over command output that can still scroll up: the output takes it.
+  assert.equal(nestedScrollTakesWheelUp(line, scroller, style("auto")), true);
+  // Output already at its top: the wheel scrolls the transcript.
+  output.scrollTop = 0;
+  assert.equal(nestedScrollTakesWheelUp(line, scroller, style("auto")), false);
+  // Clipped but not scrollable (overflow hidden) never takes the wheel.
+  output.scrollTop = 120;
+  assert.equal(nestedScrollTakesWheelUp(line, scroller, style("hidden")), false);
+  // The transcript itself is never treated as a nested box.
+  assert.equal(nestedScrollTakesWheelUp(scroller, scroller, () => "auto"), false);
+  assert.equal(nestedScrollTakesWheelUp(null, scroller, () => "auto"), false);
 });

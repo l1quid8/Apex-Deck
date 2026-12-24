@@ -160,7 +160,7 @@ import { AttachedMedia } from "./AttachedImages";
 import type { MediaRead } from "./media/useMediaUrl";
 import { LinkedMedia } from "./media/LinkedMedia";
 import { saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "./tldr";
-import { applyReadingPlace, cardsOutOfView, firstUnseen, isAtBottom, newPill, owners, placeToRestore, readReadingPlace, seenList, seenMark, unseenCount, waitingLine, type CardBox, type ReadingPlace } from "./transcriptPlace";
+import { applyReadingPlace, cardsOutOfView, firstUnseen, isAtBottom, nestedScrollTakesWheelUp, newPill, owners, placeToRestore, readReadingPlace, seenList, seenMark, unseenCount, waitingLine, type CardBox, type ReadingPlace } from "./transcriptPlace";
 import { exampleRows, recipientName, pickLead, namedIn, keptNames, hasMention, asksOnlyNewCopyOf } from "./recipients";
 import { askerOf, hopNotice, letLabel, liveActions, retryFor, stillHere, type NoticeAction } from "./noticeActions";
 import { parseComposer, parseQueueEdit, postable, type Command } from "./commands";
@@ -1797,6 +1797,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   const onTranscriptWheel = (event: WheelEvent<HTMLDivElement>) => {
     const el = scroller.current;
     if (!el || event.deltaY >= 0 || el.scrollHeight <= el.clientHeight) return;
+    // A scrolled box inside the transcript (command output, a long code block) takes this wheel itself.
+    if (nestedScrollTakesWheelUp(event.target as Element, el, (node) => getComputedStyle(node).overflowY)) return;
     manualUp.current = true;
     stuck.current = false;
   };
