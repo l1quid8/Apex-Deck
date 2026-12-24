@@ -460,6 +460,20 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         assert_eq!(peer.read_request(&stream).unwrap()["phase"], "before");
         stream.write_all(b"x").unwrap();
+        // libtest runs the fixture off the main thread, so its exec retires the
+        // main thread first. Until that finishes, /proc/<pid>/ns has no entries
+        // and validation rightly refuses the peer. The new image writes the next
+        // frame, so once it is readable the exec is over.
+        let mut frame = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut frame, 1, 10_000) },
+            1,
+            "the new image never wrote its frame"
+        );
         assert_eq!(peer.read_request(&stream).unwrap()["phase"], "exec");
         let next_image = peer.open_executable().unwrap().metadata().unwrap();
         assert_eq!(

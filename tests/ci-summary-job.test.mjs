@@ -30,3 +30,11 @@ test('Windows Rust jobs partition the same packages with complementary libtest f
     assert.equal(steps[0].if, '${{ !cancelled() }}');
   }
 });
+
+test('the Linux and macOS host suite runs with the same stack as Windows', () => {
+  const { jobs } = load(readFileSync(new URL('../.github/workflows/daemon.yml', import.meta.url), 'utf8'));
+  const steps = jobs.test.steps.filter((step) => step.if === "matrix.suite == 'host'");
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].run, 'cargo test --locked -p apex-core -p apex-adapters -p apex-host');
+  assert.equal(steps[0].env?.RUST_MIN_STACK, '8388608');
+});
