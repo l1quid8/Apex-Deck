@@ -979,6 +979,27 @@ mod tests {
         assert!(target.join("debug/apex-daemon").is_file());
     }
 
+    /// Windows caps ordinary paths at 260 characters, and Git gives up on a
+    /// longer one ("Filename too long") unless Deck turns long paths on.
+    #[test]
+    fn a_merged_task_folder_with_very_long_build_paths_is_removed() {
+        let repo = Repo::new();
+        let folder = repo.start(None, "a", "fix/long-paths").unwrap().folder.path;
+        git(&folder, &["commit", "--allow-empty", "-qm", "the fix"]);
+        let head = git(&folder, &["rev-parse", "HEAD"]);
+        let mut deep = built(&repo, &folder);
+        for _ in 0..6 {
+            deep.push("intermediates-".repeat(4));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("classes.dex");
+        std::fs::write(&file, "binary").unwrap();
+        assert!(file.strip_prefix(&folder).unwrap().as_os_str().len() > 260);
+        assert_eq!(merged(&repo, "a", &head, None), Closed::Removed);
+        assert!(std::fs::symlink_metadata(&folder).is_err(), "the folder is gone");
+        assert!(!git(repo.root(), &["worktree", "list"]).contains("fix-long-paths"));
+    }
+
     #[test]
     fn a_tracked_or_linked_target_folder_is_not_build_output() {
         let repo = Repo::new();
