@@ -108,13 +108,13 @@ export function verifyApk(apk, {
   const pkg = info.match(/^package: name='([a-zA-Z][\w.]*)'/m)?.[1];
   const activity = info.match(/^launchable-activity: name='([\w.]+)'/m)?.[1];
   const debuggable = /^application-debuggable\s*$/m.test(info);
-  const sdkVersion = Number(info.match(/^sdkVersion:'(\d+)'/m)?.[1]);
+  const sdkVersion = Number(info.match(/^(?:minSdkVersion|sdkVersion):'(\d+)'/m)?.[1]);
 
   check(`Package ${packageName}`, pkg === packageName, pkg ? `Found ${pkg}.` : "Package name missing.");
   check("Debuggable flag", debuggable, "Expected application-debuggable in APK badging.");
   check("Launchable activity", Boolean(activity), "Expected a launchable-activity in APK badging.");
   check(`Minimum SDK >= ${minSdk}`, Number.isInteger(sdkVersion) && sdkVersion >= minSdk,
-    Number.isInteger(sdkVersion) ? `Found API ${sdkVersion}.` : "sdkVersion missing.");
+    Number.isInteger(sdkVersion) ? `Found API ${sdkVersion}.` : "minSdkVersion missing.");
 
   const entries = execute("unzip", ["-Z1", file])
     .split(/\r?\n/)

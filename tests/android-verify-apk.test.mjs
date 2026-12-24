@@ -4,7 +4,7 @@ import { verifyApk } from "../scripts/android-verify-apk.mjs";
 
 const defaultBadging = [
   "package: name='dev.apexdeck.phone' versionCode='1' versionName='0.9.24'",
-  "sdkVersion:'26'",
+  "minSdkVersion:'26'",
   "targetSdkVersion:'36'",
   "application-debuggable",
   "launchable-activity: name='dev.apexdeck.phone.MainActivity'",
@@ -66,7 +66,9 @@ test("accepts a valid dual-ABI debug APK with packaged plugins across multi-dex"
 test("rejects wrong package, missing debug flag, or low minSdk", () => {
   assert.equal(runFixture({ badging: defaultBadging.replace("dev.apexdeck.phone", "other.app") }).ok, false);
   assert.equal(runFixture({ badging: defaultBadging.replace("application-debuggable\n", "") }).ok, false);
-  assert.equal(runFixture({ badging: defaultBadging.replace("sdkVersion:'26'", "sdkVersion:'24'") }).ok, false);
+  assert.equal(runFixture({ badging: defaultBadging.replace("minSdkVersion:'26'", "minSdkVersion:'24'") }).ok, false);
+  assert.equal(runFixture({ badging: defaultBadging.replace("minSdkVersion:'26'", "sdkVersion:'26'") }).ok, true);
+  assert.equal(runFixture({ badging: defaultBadging.replace("minSdkVersion:'26'", "sdkVersion:'24'") }).ok, false);
 });
 
 test("rejects missing web entry or missing ABI native library", () => {
