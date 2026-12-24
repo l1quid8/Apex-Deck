@@ -29,7 +29,7 @@ export function AssistantWorkingTurn({ lane, event, steps, queued, busy, thinkin
     thinkingIndicator={thinkingIndicator} activity={steps.at(-1)} runKey={`assistant:${ref.hostId}:${ref.assistantId}:${event.id}`}
     companion={phoneCompanionMode({ asking: !active, planning: false, phase: active ? 'tool' : 'thinking', offline: lane.offline })}
     time={!lane.offline && event.receivedAt !== undefined ? elapsed(Math.max(0, now - event.receivedAt)) : undefined}
-    header={<div className="ph-by" style={{ '--agent-color': look.color } as CSSProperties}><Avatar seed={look.seed} color={look.color} size="sm" working={active} /><span>{lane.name}</span></div>}
+    header={<div className="ph-by" style={{ '--agent-color': look.color } as CSSProperties}><Avatar seed={look.seed} color={look.color} size="sm" working={active} /><span className="ph-by-text">{lane.name}</span></div>}
     footer={queued > 0 && <p className="ph-progress-none ph-queued-count">{queued} queued</p>}>
     {open && <div id={progressId} className="ph-progress">
       {active && steps.length > 0

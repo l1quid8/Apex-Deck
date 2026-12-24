@@ -101,3 +101,14 @@ test("agent and model names sit side by side with a dot separator", () => {
 test("nothing styles every span in a reply heading, so the avatar keeps its squares", () => {
   for (const sheet of [css, themes]) assert.doesNotMatch(sheet, /\.ph-by\s*>?\s*span\b/);
 });
+
+// Every reply heading on the phone, the agent's working turn included, puts its name in .ph-by-text,
+// or the name loses its agent colour (default and Clay themes) once `.ph-by > span` is gone.
+test("every phone reply heading puts the name in ph-by-text", () => {
+  const sources = ["../src/phone/PhoneApp.tsx", "../src/phone/AssistantWorkingTurn.tsx"].map((file) => readFileSync(new URL(file, import.meta.url), "utf8"));
+  for (const source of sources) {
+    const headings = source.match(/className="ph-by"[^\n]*?<\/div>/g) ?? [];
+    assert.ok(headings.length > 0);
+    for (const heading of headings) assert.match(heading, /<Avatar [^>]*\/><span className="ph-by-text">/);
+  }
+});
