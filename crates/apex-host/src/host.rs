@@ -231,6 +231,7 @@ pub struct Host {
     pr_watch: crate::pr_watch::PrWatch,
     /// Woken when a thread sends a pull request, so its state shows without waiting a round.
     thread_pulls_wake: Arc<tokio::sync::Notify>,
+    thread_pulls_round: tokio::sync::Mutex<()>,
     plan_retries: crate::plan_refresh::PlanRetries,
     /// Background commands agents handed Deck with `task run`.
     pub(crate) command_wake: Arc<crate::command_wake::CommandWake>,
@@ -541,6 +542,7 @@ impl Host {
             thread_git: crate::thread_git::ThreadGit::new(&paths.data),
             pr_watch: crate::pr_watch::PrWatch::load(&paths.data),
             thread_pulls_wake: Default::default(),
+            thread_pulls_round: Default::default(),
             plan_retries: Default::default(),
             command_wake: Arc::new(crate::command_wake::CommandWake::load(&paths.data)),
             print_grants: crate::print_grants::PrintGrants::new(&paths.data),

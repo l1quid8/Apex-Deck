@@ -865,7 +865,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn write_fixture_tool(path: &std::path::Path, script: &str) {
+    pub(super) fn write_fixture_tool(path: &std::path::Path, script: &str) {
         std::fs::write(path, script).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         // A concurrent fork can inherit the write descriptor until it execs.

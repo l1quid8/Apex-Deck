@@ -11,7 +11,7 @@ import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
 import { connection } from "./connection.ts";
 import { DaemonClient, type Connect, type Link } from "./daemon/client.ts";
 import { daemonTransport, fromBase64, toBase64 } from "./daemon/transport.ts";
-import { pathBase } from "./paths.ts";
+import { isWindows, pathBase } from "./paths.ts";
 import { pathPrompt, type PathRequest } from "./typedPath.ts";
 import { recentFiles } from "./recentFiles.ts";
 import type { GeneratedApi } from "./interactiveAnswers/generatedRun.ts";
@@ -176,18 +176,20 @@ function plainErrors<T extends object>(api: T): T {
  * The shell's jobs: what the person saves or opens lands on this machine.
  * On a host on another machine, paths there are picked from its folders (`ask`), its files
  * aren't opened here, and dropped files are sent there.
+ * On a Windows PC, folders here are picked with `ask` too, for its drive and New folder buttons.
  */
 export function electronShell(
   bridge: Pick<DeckBridge, "shell">,
   transport: Pick<Transport, "call" | "saveAttachment">,
   host: { id?: string; owned: boolean; remote: boolean; name: string },
   ask: (request: PathRequest) => Promise<string | null>,
+  windows = isWindows,
 ): Shell & Pick<Backend, "onMenu"> {
   const call = transport.call.bind(transport);
   const shell = plainErrors(bridge.shell);
   if (host.remote) {
     return {
-      ...electronShell(bridge, transport, { ...host, remote: false }, ask),
+      ...electronShell(bridge, transport, { ...host, remote: false }, ask, windows),
       // The work is on the other machine and goes on after this app quits.
       quitStopsWork: false,
       startupFolders: async () => [],
@@ -203,11 +205,13 @@ export function electronShell(
       },
     };
   }
+  const pickPath: Shell["pickPath"] = (kind, title) =>
+    windows && kind === "directory" ? ask({ hostId: host.id ?? "local", kind, title }) : shell.pickPath(kind, title);
   return {
     quitStopsWork: host.owned,
     startupFolders: () => shell.startupFolders(),
-    pickFolder: () => shell.pickPath("directory", "Add a workspace folder"),
-    pickPath: (kind, title) => shell.pickPath(kind, title),
+    pickFolder: () => pickPath("directory", "Add a workspace folder"),
+    pickPath,
     artifactSave: (name, contents) => shell.saveFile(name, contents),
     artifactOpenExternal: (name, contents) => shell.openArtifact(name, contents),
     exportThread: (fileName, contents) => shell.exportFile(fileName, contents),

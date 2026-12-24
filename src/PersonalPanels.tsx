@@ -4,7 +4,8 @@ import { taskStatusLabel, type AssistantTask } from './assistantTaskModel.ts';
 import type { ProjectRef } from './assistantIdentity.ts';
 import { AssistantPermissions } from './AssistantPermissions.tsx';
 import { PersonalBrowser } from './PersonalBrowser.tsx';
-import { pathBase } from './paths.ts';
+import { isWindows, pathBase } from './paths.ts';
+import { pathPrompt } from './typedPath.ts';
 import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from './hostFacts.ts';
 import { ProjectMemoryPanel } from './ProjectMemoryPanel.tsx';
 import { costDays, costProvider, costPurpose } from './phone/alfredCosts.ts';
@@ -598,7 +599,9 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
           };
         }).apexDeck;
     const signIn = desktopBridge?.googleSignIn;
-    const browseFolder = pickLocalFolder ?? (desktopBridge?.shell?.pickPath ? () => desktopBridge.shell!.pickPath!('directory', 'Choose a folder') : undefined);
+    const browseFolder = pickLocalFolder ?? (desktopBridge?.shell?.pickPath ? () => isWindows
+      ? pathPrompt.ask({ hostId: 'local', kind: 'directory', title: 'Choose a folder' })
+      : desktopBridge.shell!.pickPath!('directory', 'Choose a folder') : undefined);
     const GOOGLE_KEYS = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REFRESH_TOKEN'];
     return (
       <>

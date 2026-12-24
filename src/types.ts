@@ -265,6 +265,8 @@ export interface FolderListing {
   files: string[];
   /** The folder held more than the host sends, and the rest were left out. */
   truncated: boolean;
+  /** Every drive on a Windows host, like `D:\`. Missing elsewhere, and from an older apex-daemon. */
+  drives?: string[];
 }
 
 export type FilePreview =

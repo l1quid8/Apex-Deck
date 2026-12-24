@@ -238,6 +238,8 @@ html[data-platform="windows"] .titlebar {
 .folder-bar { display: flex; gap: 6px; margin-top: 6px; }
 .folder-bar button { min-width: 32px; padding: 0 8px; }
 .folder-bar input { flex: 1; min-width: 0; }
+.folder-drives { flex-wrap: wrap; }
+.folder-drives button.selected { border-color: var(--mint); color: var(--mint); }
 .folder-list {
   list-style: none;
   margin: 4px 0 0;
