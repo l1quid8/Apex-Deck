@@ -162,14 +162,14 @@ test("agent names everywhere read --agent-color, and Clay clamps picked colors i
   assert.match(clayCss, /\.qform-who/);
 });
 
-test("Clay stays scoped and approvals keep the shared amber treatment", () => {
+test("Clay stays scoped and approvals follow borderless theme tokens", () => {
   const clayCss = readFileSync(new URL("../src/clay-theme.css", import.meta.url), "utf8");
   const glassCss = readFileSync(new URL("../src/glass-theme.css", import.meta.url), "utf8");
   assert.match(clayCss, /data-deck-theme="clay"/);
   assert.match(clayCss, /--deck-font-reading/);
   assert.match(clayCss, /\.bubble\.bot \{[^}]*background: transparent/);
   // Serif is scoped to the reply body itself (a direct child), so the
-  // Markdown inside a plan approval card keeps the safety treatment.
+  // Markdown inside a plan approval card keeps the UI font.
   assert.match(clayCss, /\.bubble\.bot > :is\(\.md, \.draft-text\) \{[^}]*--deck-font-reading/);
   assert.doesNotMatch(clayCss, /\.bubble\.bot \{[^}]*font-family/);
   assert.doesNotMatch(clayCss, /\.approval/);
@@ -178,8 +178,10 @@ test("Clay stays scoped and approvals keep the shared amber treatment", () => {
   // (the inline style used to win that cascade by default).
   assert.ok(!glassCss.includes(":is(.speaker, .muted"), "glass muted list must not swallow the speaker color");
   assert.match(glassCss, /\[data-deck-theme="glass"\] \.speaker \{ color: var\(--agent-color/);
-  assert.match(glassCss, /data-deck-theme="clay"\] \.approval \{/);
-  assert.match(glassCss, /data-deck-theme="clay"\] \.approval-actions button\[data-answer="deny"\]/);
+  assert.match(glassCss, /data-deck-theme="clay"\] \.approval \{[^}]*background: var\(--panel\)/);
+  assert.match(glassCss, /data-deck-theme="clay"\] \.approval \{[^}]*border: 0;/);
+  assert.match(glassCss, /data-deck-theme="clay"\] \.approval-actions button\[data-answer="deny"\] \{[^}]*color: var\(--danger\)/);
+  assert.doesNotMatch(glassCss, /#fff4d6|#d18a00|#9a5b00|#805000|#2d220d/);
   const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
   const phone = readFileSync(new URL("../src/phone/main.tsx", import.meta.url), "utf8");
   assert.match(main, /clay-theme\.css/);
@@ -256,11 +258,12 @@ test('Reply and edge settings reach every theme', () => {
   assert.match(css, /\[data-deck-edges="strong"\]/);
 });
 
-test("plan cards can beat the amber approval colors in every skin", () => {
+test("plan cards keep their amber border above the borderless compact approval rules", () => {
   const glassCss = readFileSync(new URL("../src/glass-theme.css", import.meta.url), "utf8");
   // :is() takes its strongest member's specificity, so one compound member
   // would make every listed part outrank the plan palette rules.
   for (const [list] of glassCss.matchAll(/\.approval :is\([^)]*\)/g)) {
     assert.doesNotMatch(list, /\.approval-head strong/);
   }
+  assert.match(glassCss, /:root \.approval\.approval-plan-card \{[^}]*border: 1px solid color-mix\(in srgb, var\(--warn\) 55%, var\(--line\)\)/);
 });

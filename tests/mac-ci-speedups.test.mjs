@@ -42,6 +42,25 @@ test('iphone-build cancels superseded PR runs and keeps caches local on self-hos
   assert.match(localSetup?.run ?? '', /npm_config_cache=/);
 });
 
+test('iphone-build discards Xcode build data left by an interrupted run', () => {
+  const { steps } = yaml.load(read('.github/workflows/iphone-build.yml')).jobs.iphone;
+  const indexOf = (name) => steps.findIndex((s) => s.name?.startsWith(name));
+  const discard = indexOf('Discard Xcode build data');
+  const complete = indexOf('Mark Xcode build data as complete');
+  const builds = steps.flatMap((s, i) => (s.run?.includes('xcodebuild build') ? [i] : []));
+
+  assert.equal(builds.length, 2);
+  assert.ok(discard >= 0 && discard < builds[0], 'stale data must go before the first build');
+  assert.ok(complete > builds[1], 'data is complete only after both builds');
+  for (const i of builds) assert.match(steps[i].run, /-derivedDataPath "\$RUNNER_TOOL_CACHE\/iphone-derived-data"/);
+
+  assert.match(steps[discard].run, /if \[ -e "\$marker" \]; then\s+rm -rf "\$derived_data"\s+fi/);
+  assert.match(steps[discard].run, /touch "\$marker"/);
+  assert.match(steps[complete].run, /iphone-derived-data\.in-progress/);
+  // An `if` such as always() would clear the marker after a failed or cancelled build.
+  assert.equal(steps[complete].if, undefined);
+});
+
 test('nightly-macos skips cloud npm cache upload on self-hosted Macs', () => {
   const parsed = yaml.load(read('.github/workflows/nightly-macos.yml'));
   const steps = parsed.jobs['build-macos'].steps;

@@ -458,10 +458,11 @@
 
 /* Deck's approval card, sized for a thumb. */
 .ph-approval { margin: 14px 0; }
-.ph-approval .approval { border-radius: 17px; border-color: color-mix(in srgb, var(--amber) 40%, transparent); }
+.ph-approval .approval { border-radius: 17px; }
+.ph-approval .approval.approval-compact-card { border: 0; }
 .ph-approval .approval-actions { flex-wrap: wrap; gap: 8px; }
 .ph-approval .approval-actions button { flex: 1 1 40%; min-height: 48px; font-size: 15px; }
-.ph-approval .approval-actions button.ghost { flex-basis: 100%; color: var(--mint); border: 0; }
+.ph-approval .approval-actions button.ghost { flex-basis: 100%; }
 .ph-approval pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 
 /* The composer: + for files and tools, then the message box, as in Messages. */

@@ -2356,10 +2356,176 @@ button.icon.small { min-width: 26px; min-height: 26px; }
   margin: 10px 0 2px;
   border: 1px solid color-mix(in srgb, var(--warn) 55%, transparent);
   border-radius: 10px;
-  background: color-mix(in srgb, var(--warn) 7%, var(--bg));
+  background: var(--panel);
   overflow: hidden;
   min-width: min(520px, 60vw);
   white-space: normal;
+}
+.approval.approval-compact-card {
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  margin: 10px auto 2px;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.approval-compact-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  min-height: 44px;
+}
+.approval-compact-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: max(6px, calc(var(--radius) - 4px));
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: center;
+  cursor: pointer;
+}
+.approval-compact-toggle:hover {
+  background: var(--panel-2);
+}
+.approval-compact-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.approval-compact-chevron {
+  flex: 0 0 auto;
+  color: var(--muted);
+  transition: transform .12s ease;
+}
+.approval-compact-toggle[aria-expanded="true"] .approval-compact-chevron {
+  transform: rotate(90deg);
+}
+.approval-compact-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.approval-compact-card .approval-kind {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--warn);
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.approval-compact-title {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text);
+  font-weight: 600;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.approval-compact-card .approval-actions {
+  flex: 0 0 auto;
+  justify-content: center;
+  padding: 0;
+  gap: 6px;
+}
+.approval-compact-card .approval-actions button {
+  padding: 5px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.approval-compact-card .approval-actions button[data-answer="once"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.approval-compact-card .approval-actions button[data-answer="always"] {
+  background: transparent;
+  border-color: var(--deck-edge, var(--line));
+  color: var(--text);
+}
+.approval-compact-card .approval-actions button[data-answer="deny"] {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  color: var(--danger);
+}
+.approval-compact-card .approval-actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.approval-compact-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 10px;
+  padding: 0 12px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: center;
+}
+.approval-compact-meta .approval-deadline {
+  margin-left: 0;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: normal;
+}
+.approval-compact-meta .approval-scope {
+  margin: 0;
+  padding: 0;
+}
+.approval-compact-panel {
+  /* The row sets the card's width, so opening the details never widens it. */
+  contain: inline-size;
+  margin: 0 10px 10px;
+  border: 0;
+  border-radius: max(6px, calc(var(--radius) - 4px));
+  background: var(--deck-code, var(--bg));
+  overflow: hidden;
+  text-align: left;
+}
+.approval-compact-panel[hidden] {
+  display: none;
+}
+.approval-compact-panel .approval-detail,
+.approval-compact-panel .diff {
+  border: 0;
+  background: var(--deck-code, var(--bg));
+  color: var(--text);
+  text-align: left;
+}
+.approval-compact-card .approval-error {
+  margin: 0;
+  padding: 0 12px 10px;
+  color: var(--danger);
+  font-size: 12px;
+  text-align: center;
+}
+@media (prefers-reduced-motion: reduce) {
+  .approval-compact-chevron {
+    transition: none;
+  }
 }
 .approval-head {
   display: flex;

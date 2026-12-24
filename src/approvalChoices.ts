@@ -49,6 +49,12 @@ export function kindLabel(action: ProposedAction): string {
   return action.risky ? kind + RISKY_NOTE : kind;
 }
 
+/** The label as a sentence that names who is asking: "Builder wants to run a command". */
+export function requestLabel(name: string, action: ProposedAction): string {
+  const label = kindLabel(action);
+  return `${name} ${label[0].toLowerCase()}${label.slice(1)}`;
+}
+
 /** Whether a card says what Always allow would cover. Spend cards are never always-allowed, so they don't. */
 export function showsScope(action: ProposedAction): boolean {
   return action.kind !== "spend" && (Boolean(action.risky) || choicesFor(action).includes("always"));
