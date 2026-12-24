@@ -478,39 +478,61 @@
     inset 0 1px 0 rgb(255 255 255 / .12);
 }
 
-/* Approval cards are the safety boundary: solid amber surfaces and fixed
-   action colors stay readable regardless of imported hue/frost values.
-   Clay joins here so its warm palette can never recolor an approval. */
+/* Approval cards follow each theme's opaque tokens with no outer border,
+   glow, or blur. Compact cards stay centered in the column; plan cards keep
+   their amber-bordered review layout below. */
 :root[data-deck-theme="glass"] .approval,
 :root[data-deck-theme="flat"] .approval,
 :root[data-deck-theme="clay"] .approval {
-  background: #fff4d6;
-  color: #2d220d;
-  border: 1px solid #d18a00;
-  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 0;
+  border-radius: var(--radius);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
-  box-shadow: 0 0 0 1px rgb(209 138 0 / .18), 0 0 calc(22px * var(--deck-glow, 0)) -8px #d18a00;
+  box-shadow: none;
   font-size: max(12px, 1em);
 }
 :root[data-deck-theme="glass"] .approval .approval-head strong,
-:root[data-deck-theme="glass"] .approval :is(.approval-host, .approval-kind, .approval-detail, .approval-scope, .approval-note, .approval-deadline, .approval-plan, [role="alert"]),
+:root[data-deck-theme="glass"] .approval :is(.approval-detail, .approval-compact-title, .approval-compact-detail-inline, .approval-plan),
 :root[data-deck-theme="flat"] .approval .approval-head strong,
-:root[data-deck-theme="flat"] .approval :is(.approval-host, .approval-kind, .approval-detail, .approval-scope, .approval-note, .approval-deadline, .approval-plan, [role="alert"]),
+:root[data-deck-theme="flat"] .approval :is(.approval-detail, .approval-compact-title, .approval-compact-detail-inline, .approval-plan),
 :root[data-deck-theme="clay"] .approval .approval-head strong,
-:root[data-deck-theme="clay"] .approval :is(.approval-host, .approval-kind, .approval-detail, .approval-scope, .approval-note, .approval-deadline, .approval-plan, [role="alert"]) {
-  color: #2d220d;
+:root[data-deck-theme="clay"] .approval :is(.approval-detail, .approval-compact-title, .approval-compact-detail-inline, .approval-plan) {
+  color: var(--text);
   font-size: max(12px, 1em);
 }
-:root[data-deck-theme="glass"] .approval :is(.approval-head, .approval-detail, .approval-actions, .approval-scope, .approval-plan),
-:root[data-deck-theme="flat"] .approval :is(.approval-head, .approval-detail, .approval-actions, .approval-scope, .approval-plan),
-:root[data-deck-theme="clay"] .approval :is(.approval-head, .approval-detail, .approval-actions, .approval-scope, .approval-plan) {
-  background: #fff4d6;
-  border-color: #e2bd68;
+:root[data-deck-theme="glass"] .approval :is(.approval-host, .approval-note, .approval-deadline, .approval-scope),
+:root[data-deck-theme="flat"] .approval :is(.approval-host, .approval-note, .approval-deadline, .approval-scope),
+:root[data-deck-theme="clay"] .approval :is(.approval-host, .approval-note, .approval-deadline, .approval-scope) {
+  color: var(--muted);
+  font-size: max(12px, 1em);
+}
+:root[data-deck-theme="glass"] .approval :is(.approval-head, .approval-actions, .approval-scope, .approval-plan),
+:root[data-deck-theme="flat"] .approval :is(.approval-head, .approval-actions, .approval-scope, .approval-plan),
+:root[data-deck-theme="clay"] .approval :is(.approval-head, .approval-actions, .approval-scope, .approval-plan) {
+  background: transparent;
+  border-color: var(--line);
+}
+:root[data-deck-theme="glass"] .approval :is(.approval-compact-panel, .approval-detail, .diff),
+:root[data-deck-theme="flat"] .approval :is(.approval-compact-panel, .approval-detail, .diff),
+:root[data-deck-theme="clay"] .approval :is(.approval-compact-panel, .approval-detail, .diff) {
+  background: var(--deck-code);
+  border: 0;
+  color: var(--text);
 }
 :root[data-deck-theme="glass"] .approval .approval-kind,
 :root[data-deck-theme="flat"] .approval .approval-kind,
-:root[data-deck-theme="clay"] .approval .approval-kind { color: #805000; }
+:root[data-deck-theme="clay"] .approval .approval-kind {
+  color: var(--warn);
+  font-size: max(12px, 1em);
+}
+:root[data-deck-theme="glass"] .approval [role="alert"],
+:root[data-deck-theme="flat"] .approval [role="alert"],
+:root[data-deck-theme="clay"] .approval [role="alert"] {
+  color: var(--danger);
+  font-size: max(12px, 1em);
+}
 /* The base diff colors suit dark surfaces; light approval diffs need deeper ink. */
 :root[data-deck-light="true"]:is([data-deck-theme="glass"], [data-deck-theme="flat"], [data-deck-theme="clay"]) .approval .diff-line.add {
   color: #14532d;
@@ -519,34 +541,39 @@
   color: #7f1d1d;
 }
 :root[data-deck-theme="glass"] .approval-actions button[data-answer="once"],
-:root[data-deck-theme="glass"] .approval-actions button[data-answer="always"],
 :root[data-deck-theme="flat"] .approval-actions button[data-answer="once"],
+:root[data-deck-theme="clay"] .approval-actions button[data-answer="once"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-size: max(12px, 1em);
+}
+:root[data-deck-theme="glass"] .approval-actions button[data-answer="always"],
 :root[data-deck-theme="flat"] .approval-actions button[data-answer="always"],
-:root[data-deck-theme="clay"] .approval-actions button[data-answer="once"],
 :root[data-deck-theme="clay"] .approval-actions button[data-answer="always"] {
-  background: #9a5b00;
-  border-color: #9a5b00;
-  color: #fff;
+  background: transparent;
+  border-color: var(--deck-edge, var(--line));
+  color: var(--text);
   font-size: max(12px, 1em);
 }
 :root[data-deck-theme="glass"] .approval-actions button[data-answer="deny"],
 :root[data-deck-theme="flat"] .approval-actions button[data-answer="deny"],
 :root[data-deck-theme="clay"] .approval-actions button[data-answer="deny"] {
-  background: #fff4d6;
-  border-color: #a3261e;
-  color: #8b211b;
+  background: transparent;
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  color: var(--danger);
   font-size: max(12px, 1em);
 }
 
 /* Plans are review content: follow the active palette, keeping an amber
-   boundary and explicit decisions. Other permission cards retain the solid
-   safety treatment above. Scope these rules to plans in every skin. These tie
-   the rules above on specificity and win by order, so keep compound selectors
-   out of the :is() lists there: :is() takes its strongest member's weight. */
+   boundary and explicit decisions. Compact permission cards above are
+   borderless. These tie the rules above on specificity and win by order,
+   so keep compound selectors out of the :is() lists there: :is() takes
+   its strongest member's weight. */
 :root .approval.approval-plan-card {
   background: var(--panel);
   color: var(--text);
-  border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--line));
   box-shadow: none;
 }
 :root .approval.approval-plan-card :is(.approval-head, .approval-actions, .approval-plan) {
