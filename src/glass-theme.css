@@ -494,11 +494,11 @@
   font-size: max(12px, 1em);
 }
 :root[data-deck-theme="glass"] .approval .approval-head strong,
-:root[data-deck-theme="glass"] .approval :is(.approval-detail, .approval-compact-title, .approval-compact-detail-inline, .approval-plan),
+:root[data-deck-theme="glass"] .approval :is(.approval-detail, .approval-compact-title, .approval-plan),
 :root[data-deck-theme="flat"] .approval .approval-head strong,
-:root[data-deck-theme="flat"] .approval :is(.approval-detail, .approval-compact-title, .approval-compact-detail-inline, .approval-plan),
+:root[data-deck-theme="flat"] .approval :is(.approval-detail, .approval-compact-title, .approval-plan),
 :root[data-deck-theme="clay"] .approval .approval-head strong,
-:root[data-deck-theme="clay"] .approval :is(.approval-detail, .approval-compact-title, .approval-compact-detail-inline, .approval-plan) {
+:root[data-deck-theme="clay"] .approval :is(.approval-detail, .approval-compact-title, .approval-plan) {
   color: var(--text);
   font-size: max(12px, 1em);
 }

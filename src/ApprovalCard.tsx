@@ -42,8 +42,9 @@ interface CardProps {
 }
 
 /**
- * Compact cards start closed only when the full request fits on one short line
- * (<= 160 chars) and is not a file edit, spend, or risky action.
+ * File edits, spending, risky actions, and multi-line or long (> 160 chars)
+ * requests start open. A closed card doesn't preview the request, so these
+ * are shown without a click.
  */
 export function approvalStartsOpen(action: ProposedAction): boolean {
   if (action.kind === "edit" || action.kind === "spend" || action.risky) return true;
@@ -52,8 +53,9 @@ export function approvalStartsOpen(action: ProposedAction): boolean {
 }
 
 /**
- * Something a bot wants to do, with the whole of it on show and a yes or
- * no to give. The bot's turn waits until one is chosen. A risky card always
+ * Something a bot wants to do, with a yes or no to give. Opening the card
+ * shows the whole request; closed, it says only what kind of thing is asked.
+ * The bot's turn waits until one is chosen. A risky card always
  * says what Always allow would cover; others say it while Always allow is
  * hovered or focused.
  */
@@ -121,8 +123,8 @@ export function ApprovalCard({ action, deadline = null, name, onDecide, request,
     );
   }
 
-  const detail = action.detail ?? "";
-  const detailDiffers = detail.trim().length > 0 && detail.trim() !== action.title.trim();
+  // A command's title is the bot's own account of it, so it only shows beside the real command.
+  const showTitle = expanded || action.kind !== "command";
 
   return (
     <div
@@ -147,10 +149,7 @@ export function ApprovalCard({ action, deadline = null, name, onDecide, request,
           </svg>
           <span className="approval-compact-text">
             <span className="approval-kind">{kindLabel(action)}</span>
-            <strong className="approval-compact-title">{action.title}</strong>
-            {!expanded && detailDiffers && (
-              <span className="approval-compact-detail-inline">{detail}</span>
-            )}
+            {showTitle && <strong className="approval-compact-title">{action.title}</strong>}
           </span>
         </button>
         <div className="approval-actions">

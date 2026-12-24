@@ -50,15 +50,14 @@ test('plan expands and collapses without answering the approval', () => {
   assert.equal(find(tree, n => n.props.id === detailId).props['data-expanded'], false);
   assert.deepEqual(h.decisions, []);
 });
-test('short single-line command starts closed with full detail visible and expands cleanly', () => {
+test('short command starts closed with no preview and shows the command once opened', () => {
   const action = { kind: 'command', title: 'Run tests', detail: 'npm test -- --run', risky: false };
   const h = harness(action);
   let tree = h.render();
   const toggle = find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined);
   assert.ok(toggle, 'compact card needs an expansion toggle');
   assert.equal(toggle.props['aria-expanded'], false);
-  assert.ok(textOf(toggle).includes(action.title));
-  assert.ok(textOf(toggle).includes(action.detail));
+  assert.equal(textOf(toggle).trim(), 'Wants to run a command');
   const panel = find(tree, n => n.props.id === toggle.props['aria-controls']);
   assert.ok(panel);
   assert.equal(panel.props.hidden, true);
@@ -66,7 +65,22 @@ test('short single-line command starts closed with full detail visible and expan
   tree = h.render();
   const openToggle = find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined);
   assert.equal(openToggle.props['aria-expanded'], true);
-  assert.equal(find(tree, n => n.props.id === openToggle.props['aria-controls']).props.hidden, false);
+  assert.ok(textOf(openToggle).includes(action.title));
+  const openPanel = find(tree, n => n.props.id === openToggle.props['aria-controls']);
+  assert.equal(openPanel.props.hidden, false);
+  assert.equal(textOf(openPanel), action.detail);
+  openToggle.props.onClick();
+  tree = h.render();
+  assert.equal(textOf(find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined)).trim(), 'Wants to run a command');
+});
+test('a closed MCP tool card names the tool but not its arguments', () => {
+  const action = { kind: 'tool', title: 'github.create_pull_request', detail: '{"base":"main"}', risky: false };
+  const tree = harness(action).render();
+  const toggle = find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined);
+  assert.equal(toggle.props['aria-expanded'], false);
+  assert.ok(textOf(toggle).includes(action.title));
+  assert.ok(!textOf(toggle).includes(action.detail));
+  assert.equal(find(tree, n => n.props.id === toggle.props['aria-controls']).props.hidden, true);
 });
 test('scope line shows on hover and focus while compact card is closed', () => {
   const action = { kind: 'command', title: 'npm test', detail: 'npm test', risky: false };
