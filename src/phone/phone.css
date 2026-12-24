@@ -1427,6 +1427,8 @@
 
 .ph-term-root { display: flex; min-height: 100%; flex-direction: column; gap: 10px; color: var(--text); }
 .ph-term-root[hidden] { display: none; }
+.ph-term-machine { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.ph-term-machine select { min-width: 0; min-height: 44px; }
 /* The Code home flows like the other tabs, so its label margins collapse the same way. */
 .ph-term-root:not(.viewing):not([hidden]) { display: block; }
 /* An open terminal fills the page, so the keys sit on the tabs and the box gets every row left over. */
