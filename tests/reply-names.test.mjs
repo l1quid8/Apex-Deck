@@ -90,6 +90,25 @@ test("agent and model names sit side by side with a dot separator", () => {
   assert.match(phone, /className="ph-by-sep"[^>]*>·<\/span><small>\{subtitle\}<\/small>/);
   assert.match(desktopCss, /\.speaker\s*\{[^}]*display:\s*flex;/);
   assert.match(desktopCss, /\.speaker-model\s*\{[^}]*color:\s*var\(--muted\);/);
-  assert.match(css, /\.ph-by > span\s*\{[^}]*display:\s*flex;/);
+  assert.match(phone, /<span className="ph-by-text"><span className="ph-by-name">\{title\}<\/span>/);
+  assert.match(css, /\.ph-by-text\s*\{[^}]*display:\s*flex;/);
   assert.match(css, /\.ph-by small\s*\{[^}]*text-overflow:\s*ellipsis;/);
+});
+
+// The avatar beside a reply's name is a <span class="identicon"> too, the first child of .ph-by. A rule
+// for `.ph-by > span` reaches it and beats `.identicon { display: grid }`, so its 25 squares collapse
+// to nothing and the avatar draws as an empty box (build 80). Name and model have their own class.
+test("nothing styles every span in a reply heading, so the avatar keeps its squares", () => {
+  for (const sheet of [css, themes]) assert.doesNotMatch(sheet, /\.ph-by\s*>?\s*span\b/);
+});
+
+// Every reply heading on the phone, the agent's working turn included, puts its name in .ph-by-text,
+// or the name loses its agent colour (default and Clay themes) once `.ph-by > span` is gone.
+test("every phone reply heading puts the name in ph-by-text", () => {
+  const sources = ["../src/phone/PhoneApp.tsx", "../src/phone/AssistantWorkingTurn.tsx"].map((file) => readFileSync(new URL(file, import.meta.url), "utf8"));
+  for (const source of sources) {
+    const headings = source.match(/className="ph-by"[^\n]*?<\/div>/g) ?? [];
+    assert.ok(headings.length > 0);
+    for (const heading of headings) assert.match(heading, /<Avatar [^>]*\/><span className="ph-by-text">/);
+  }
 });

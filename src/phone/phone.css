@@ -445,7 +445,8 @@
 .ph-was .ph-md { opacity: .55; }
 .ph-cut { font-size: 13px; color: var(--muted); border-left: 2px solid var(--line); padding: 4px 0 4px 10px; margin: 0 0 16px !important; }
 .ph-by { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
-.ph-by > span { display: flex; align-items: baseline; flex-wrap: nowrap; gap: 0 5px; min-width: 0; color: var(--agent-color, var(--accent)); }
+/* Name and model only: the avatar beside them is a span too, and must keep its grid. */
+.ph-by-text { display: flex; align-items: baseline; flex-wrap: nowrap; gap: 0 5px; min-width: 0; color: var(--agent-color, var(--accent)); }
 .ph-by-name { flex-shrink: 0; white-space: nowrap; }
 .ph-by-sep { flex-shrink: 0; font-size: 12px; font-weight: 400; color: var(--muted); opacity: 0.65; }
 .ph-by small { min-width: 0; font-size: 11px; font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -455,6 +456,9 @@
 .ph-md { font-size: 15px; line-height: 1.55; }
 .ph-md pre { overflow-x: auto; font-size: 12px; }
 .ph-md table { display: block; overflow-x: auto; }
+/* A heading wraps between its words here, so a table scrolls sideways only when its words can't fit,
+   and each column stays as wide as its heading's longest word. */
+.ph-md .md-table th { white-space: normal; overflow-wrap: normal; }
 
 /* Deck's approval card, sized for a thumb. */
 .ph-approval { margin: 14px 0; }
