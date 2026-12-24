@@ -1,0 +1,938 @@
+<!doctype html>
+<html lang="en" data-deck-theme="clay" data-deck-palette="black">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Allowance Card Mockups — Clay Black</title>
+  <style>
+    /* Copied from src/clay-theme.css (origin/main 9bfd9e4c) */
+    :root[data-deck-theme="clay"] {
+      --deck-hue: 152;
+      --deck-radius: 10px;
+      --deck-bg: #262421;
+      --deck-panel: 30 28 26;
+      --deck-panel-raised: 48 45 41;
+      --deck-code: #1b1917;
+      --deck-line: 239 233 224;
+      --deck-text: #efe9e0;
+      --deck-muted: #c2b9ad;
+      --deck-muted-2: #ada294;
+      --deck-warning: #e6b562;
+      --deck-danger: #f0907f;
+      --deck-success: #9dc79b;
+      --deck-accent: oklch(.83 .08 var(--deck-hue, 152));
+      --deck-accent-ink: #2a1e16;
+      --deck-accent-text: var(--deck-accent);
+      --deck-selected: #3a3630;
+      --deck-human-fill: #38332d;
+      --deck-edge: #544e46;
+      --deck-font-ui: system-ui, -apple-system, "Segoe UI", sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+      --bg: var(--deck-bg);
+      --panel: rgb(var(--deck-panel));
+      --panel-2: rgb(var(--deck-panel-raised));
+      --line: #3b3732;
+      --text: var(--deck-text);
+      --muted: var(--deck-muted);
+      --accent: var(--deck-accent);
+      --accent-ink: var(--deck-accent-ink);
+      --warn: var(--deck-warning);
+      --danger: var(--deck-danger);
+      --radius: var(--deck-radius, 10px);
+      --plus: var(--deck-success);
+      --minus: var(--deck-danger);
+      color-scheme: dark;
+    }
+
+    :root[data-deck-theme="clay"][data-deck-palette="black"] {
+      --deck-bg: #000000;
+      --deck-panel: 16 16 16;
+      --deck-panel-raised: 24 24 24;
+      --deck-code: #101010;
+      --deck-line: 242 242 242;
+      --deck-text: #f2f2f2;
+      --deck-muted: #9a9a9a;
+      --deck-muted-2: #9a9a9a;
+      --deck-warning: #f59e0b;
+      --deck-danger: #f87171;
+      --deck-accent-ink: #04211d;
+      --deck-selected: #181818;
+      --deck-human-fill: #181818;
+      --deck-edge: #3f3f3f;
+      --line: #2a2a2a;
+    }
+
+    :root[data-deck-light="true"][data-deck-theme="clay"][data-deck-palette="black"] {
+      --deck-bg: #f7f7f6;
+      --deck-panel: 238 238 236;
+      --deck-panel-raised: 255 255 255;
+      --deck-code: #eeeeec;
+      --deck-line: 28 28 28;
+      --deck-text: #1c1c1c;
+      --deck-muted: #555555;
+      --deck-muted-2: #636363;
+      --deck-warning: #865800;
+      --deck-danger: #ad3626;
+      --deck-success: #356b3a;
+      --deck-accent: oklch(.48 .1 var(--deck-hue, 152));
+      --deck-accent-ink: #ffffff;
+      --deck-selected: #e4e4e2;
+      --deck-human-fill: #eaeae8;
+      --deck-edge: #bdbdbb;
+      --line: #dddddc;
+      color-scheme: light;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.5 var(--deck-font-ui);
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+    }
+
+    button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .page {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 20px 16px 40px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 20px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 20px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line);
+      min-width: 0;
+    }
+
+    .title-group {
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .title-group h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .title-group p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .segmented {
+      display: inline-flex;
+      padding: 2px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--panel);
+    }
+
+    .segmented button {
+      border: 0;
+      border-radius: calc(var(--radius) - 2px);
+      background: transparent;
+      color: var(--muted);
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .segmented button:hover {
+      color: var(--text);
+    }
+
+    .segmented button[aria-pressed="true"] {
+      background: var(--panel-2);
+      color: var(--accent);
+    }
+
+    .showcase {
+      display: grid;
+      grid-template-columns: 280px 340px minmax(360px, 1fr);
+      gap: 20px;
+      align-items: start;
+      min-width: 0;
+    }
+
+    @media (max-width: 1040px) {
+      .showcase {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .direction {
+      display: grid;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .direction-head {
+      display: grid;
+      gap: 2px;
+    }
+
+    .direction-head h2 {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      letter-spacing: 0.01em;
+    }
+
+    .direction-head p {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .stage {
+      padding: 16px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--panel);
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
+    }
+
+    /* Shared app styles from src/styles.css */
+    .usage-card {
+      min-width: 0;
+      width: 260px;
+      max-width: 100%;
+      padding: 4px;
+      display: grid;
+      gap: 0;
+      border: 1px solid var(--deck-edge);
+      border-radius: var(--radius);
+      background: var(--panel-2);
+      font-size: 12px;
+      box-shadow: none;
+    }
+
+    .quick-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px;
+      margin: 0;
+    }
+
+    .quick-cell {
+      flex: 1 1 0;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      padding: 8px 2px 6px;
+      border: 0;
+      border-radius: calc(var(--radius) - 4px);
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    span.quick-cell {
+      cursor: default;
+    }
+
+    button.quick-cell:hover:not(:disabled) {
+      background: var(--panel);
+    }
+
+    button.quick-cell:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    button.quick-cell:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .quick-cell-icon {
+      position: relative;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      height: 20px;
+    }
+
+    .quick-cell-label {
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 10.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .quick-cell-label b {
+      font-weight: 500;
+      color: var(--text);
+    }
+
+    .quick-cell.usage-low .quick-cell-label b {
+      color: var(--warn);
+    }
+
+    .quick-ring-track {
+      stroke: var(--line);
+    }
+
+    .quick-ring-fill {
+      stroke: var(--text);
+      transition: stroke-dasharray 200ms ease, stroke 140ms ease;
+    }
+
+    .quick-ring-glyph {
+      stroke: var(--muted);
+    }
+
+    .quick-ring.low .quick-ring-fill {
+      stroke: var(--warn);
+    }
+
+    .usage-compact {
+      justify-self: auto;
+      padding: 8px 2px 6px;
+      font-size: inherit;
+      color: var(--accent);
+    }
+
+    .usage-note {
+      margin: 0;
+      padding: 2px 8px 6px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .usage-tokens {
+      display: flex;
+      justify-content: space-around;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 7px 4px 3px;
+      border-top: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .usage-tokens > span {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .usage-tokens svg {
+      color: var(--muted);
+    }
+
+    .usage-tokens-none {
+      color: var(--muted);
+    }
+
+    /* Direction B: Meters (320px) */
+    .usage-card.meters-card {
+      width: 320px;
+      max-width: 100%;
+      padding: 12px 14px;
+      gap: 12px;
+    }
+
+    .meters-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .meters-head strong {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .meters-plan {
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ph-meters {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+
+    .ph-meter {
+      min-width: 0;
+      display: grid;
+      gap: 5px;
+    }
+
+    .ph-meter p {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      margin: 0;
+      min-width: 0;
+      font-size: 12px;
+    }
+
+    .ph-meter p span {
+      color: var(--muted);
+      min-width: 0;
+    }
+
+    .ph-meter p b {
+      font-weight: 600;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .ph-meter.low p b {
+      color: var(--warn);
+    }
+
+    .ph-meter-track {
+      display: block;
+      height: 3px;
+      border-radius: 2px;
+      background: var(--line);
+      overflow: hidden;
+    }
+
+    .ph-meter-track i {
+      display: block;
+      height: 100%;
+      border-radius: inherit;
+      background: var(--text);
+      transition: width 200ms ease, background-color 140ms ease;
+    }
+
+    .ph-meter.low .ph-meter-track i {
+      background: var(--warn);
+    }
+
+    .ph-meter small {
+      display: block;
+      color: var(--muted);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .meters-foot {
+      margin: 0;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    /* Direction C: Inline row (full pane width, ~40px collapsed) */
+    .inline-thread {
+      display: grid;
+      gap: 8px;
+      width: 100%;
+      min-width: 0;
+    }
+
+    .inline-wrap {
+      border: 1px solid var(--deck-edge);
+      border-radius: var(--radius);
+      background: var(--panel-2);
+      overflow: hidden;
+    }
+
+    .inline-row {
+      width: 100%;
+      min-height: 40px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 12px;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: var(--text);
+      text-align: left;
+      transition: background-color 140ms ease;
+    }
+
+    .inline-row:hover {
+      background: var(--panel);
+    }
+
+    .inline-row:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+
+    .inline-provider {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .inline-metrics {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+      flex: 1 1 auto;
+      justify-content: center;
+    }
+
+    .inline-mini {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .inline-mini-label {
+      color: var(--muted);
+    }
+
+    .inline-mini-bar {
+      width: 36px;
+      height: 3px;
+      border-radius: 2px;
+      background: var(--line);
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .inline-mini-bar i {
+      display: block;
+      height: 100%;
+      border-radius: inherit;
+      background: var(--text);
+      transition: width 200ms ease, background-color 140ms ease;
+    }
+
+    .inline-mini.low .inline-mini-bar i {
+      background: var(--warn);
+    }
+
+    .inline-mini b {
+      font-weight: 500;
+      color: var(--text);
+    }
+
+    .inline-mini.low b {
+      color: var(--warn);
+    }
+
+    .inline-reset {
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .inline-chevron {
+      width: 14px;
+      height: 14px;
+      color: var(--muted);
+      flex-shrink: 0;
+      transition: transform 160ms ease;
+    }
+
+    .inline-row[aria-expanded="true"] .inline-chevron {
+      transform: rotate(180deg);
+    }
+
+    .inline-detail {
+      border-top: 1px solid var(--line);
+      padding: 12px 14px;
+      display: grid;
+      gap: 12px;
+    }
+
+    .inline-detail[hidden] {
+      display: none;
+    }
+
+    .inline-sample-msg {
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    @media (max-width: 520px) {
+      .stage {
+        padding: 12px;
+      }
+
+      .inline-row {
+        flex-wrap: wrap;
+        row-gap: 6px;
+        column-gap: 8px;
+        padding: 8px 10px;
+      }
+
+      .inline-provider {
+        order: 1;
+        margin-right: auto;
+      }
+
+      .inline-reset {
+        order: 2;
+      }
+
+      .inline-chevron {
+        order: 3;
+      }
+
+      .inline-metrics {
+        order: 4;
+        flex: 0 0 100%;
+        width: 100%;
+        justify-content: flex-start;
+        gap: 12px;
+      }
+
+      .inline-mini-bar {
+        width: 28px;
+      }
+    }
+
+    .foot-note {
+      margin: 0;
+      padding-top: 12px;
+      border-top: 1px solid var(--line);
+      font-size: 11.5px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      *::before,
+      *::after {
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="topbar">
+      <div class="title-group">
+        <h1>Plan allowance card mockups</h1>
+        <p>Sample data · Percent shown left · Clay Black tokens from <code>src/clay-theme.css</code></p>
+      </div>
+      <div class="controls" aria-label="Mockup controls">
+        <div class="segmented" role="group" aria-label="Usage state">
+          <button type="button" data-state="healthy" aria-pressed="true">Healthy</button>
+          <button type="button" data-state="low" aria-pressed="false">Low</button>
+          <button type="button" data-state="none" aria-pressed="false">Not reported</button>
+        </div>
+        <div class="segmented" role="group" aria-label="Theme">
+          <button type="button" data-theme="dark" aria-pressed="true">Dark</button>
+          <button type="button" data-theme="light" aria-pressed="false">Light</button>
+        </div>
+      </div>
+    </header>
+
+    <section class="showcase" aria-label="Three allowance card directions">
+      <!-- Direction A: Strip -->
+      <article class="direction">
+        <div class="direction-head">
+          <h2>A. Strip</h2>
+          <p>260px · Matches current usageCard</p>
+        </div>
+        <div class="stage">
+          <div class="usage-card" role="group" aria-label="Usage for Claude" id="card-a"></div>
+        </div>
+      </article>
+
+      <!-- Direction B: Meters -->
+      <article class="direction">
+        <div class="direction-head">
+          <h2>B. Meters</h2>
+          <p>320px · One row per window with reset countdown</p>
+        </div>
+        <div class="stage">
+          <div class="usage-card meters-card" role="group" aria-label="What Claude has left" id="card-b"></div>
+        </div>
+      </article>
+
+      <!-- Direction C: Inline row -->
+      <article class="direction">
+        <div class="direction-head">
+          <h2>C. Inline row</h2>
+          <p>Full pane width · 40px collapsed, expands to B</p>
+        </div>
+        <div class="stage">
+          <div class="inline-thread">
+            <p class="inline-sample-msg">Sample thread context — click or press Enter on the row to expand.</p>
+            <div class="inline-wrap" id="card-c">
+              <button
+                type="button"
+                class="inline-row"
+                id="inline-toggle"
+                aria-expanded="false"
+                aria-controls="inline-detail"
+              ></button>
+              <div class="inline-detail" id="inline-detail" hidden></div>
+            </div>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <p class="foot-note">All figures above are sample data for visual review. Source: <code>origin/main</code> commit <code>9bfd9e4c</code>. Low threshold matches <code>src/battery.ts</code> (<code>LOW = 0.2</code> / 20% left).</p>
+  </main>
+
+  <script>
+    const RING_CIRC = 2 * Math.PI * 9.5;
+
+    const STATES = {
+      healthy: {
+        ctx: { level: 0.72, text: "72%", low: false, title: "Context: 72% left · 144k of 200k tokens" },
+        fiveHour: { label: "5-hour", short: "5h", level: 0.64, text: "64%", reset: "2h14m", low: false },
+        weekly: { label: "Weekly", short: "wk", level: 0.81, text: "81%", reset: "3d4h", low: false },
+        tokens: { inText: "12.4k", outText: "3.1k", cachedText: "68%", turns: "9" },
+        reported: true,
+        nextReset: "Resets 2h14m"
+      },
+      low: {
+        ctx: { level: 0.18, text: "18%", low: true, title: "Context: 18% left · 36k of 200k tokens" },
+        fiveHour: { label: "5-hour", short: "5h", level: 0.08, text: "8%", reset: "42m", low: true },
+        weekly: { label: "Weekly", short: "wk", level: 0.41, text: "41%", reset: "3d4h", low: false },
+        tokens: { inText: "184k", outText: "41k", cachedText: "74%", turns: "37" },
+        reported: true,
+        nextReset: "Resets 42m"
+      },
+      none: {
+        ctx: { level: null, text: "—", low: false, title: "Context: Not reported" },
+        fiveHour: { label: "5-hour", short: "5h", level: null, text: "—", reset: null, low: false },
+        weekly: { label: "Weekly", short: "wk", level: null, text: "—", reset: null, low: false },
+        tokens: null,
+        reported: false,
+        nextReset: "—"
+      }
+    };
+
+    function usageRingSvg(level, glyph, low) {
+      const shown = level === null ? 0 : Math.max(0, Math.min(1, level));
+      const fill = level !== null
+        ? `<circle cx="12" cy="12" r="9.5" class="quick-ring-fill" stroke-width="2" stroke-linecap="round" stroke-dasharray="${(shown * RING_CIRC).toFixed(2)} ${RING_CIRC.toFixed(2)}" transform="rotate(-90 12 12)" />`
+        : "";
+      let path = "";
+      if (glyph === "context") path = `<path d="M9 9.5h6M9 12h6M9 14.5h4" />`;
+      if (glyph === "clock") path = `<path d="M12 8v4l2.5 1.5" />`;
+      if (glyph === "calendar") path = `<rect x="8.5" y="9" width="7" height="6.5" rx="1" /><path d="M8.5 11.3h7" />`;
+      return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" class="${low ? "quick-ring low" : "quick-ring"}">
+        <circle cx="12" cy="12" r="9.5" class="quick-ring-track" stroke-width="2" />
+        ${fill}
+        <g class="quick-ring-glyph" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${path}</g>
+      </svg>`;
+    }
+
+    function compactIconSvg() {
+      return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 14h6v6" /><path d="M20 10h-6V4" /><path d="M14 10l6.5-6.5" /><path d="M3.5 20.5L10 14" />
+      </svg>`;
+    }
+
+    function tokenIconSvg(kind) {
+      let body = "";
+      if (kind === "in") body = `<path d="M12 4v14" /><path d="M6 12l6 6 6-6" />`;
+      if (kind === "out") body = `<path d="M12 20V6" /><path d="M6 12l6-6 6 6" />`;
+      if (kind === "cached") body = `<ellipse cx="12" cy="6" rx="7" ry="2.5" /><path d="M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6" /><path d="M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5" />`;
+      if (kind === "turns") body = `<path d="M20 12a8 8 0 0 1-11.7 7.1L4 20l1-4.3A8 8 0 1 1 20 12z" />`;
+      return `<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+    }
+
+    function chevronSvg() {
+      return `<svg class="inline-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>`;
+    }
+
+    function renderMeterRows(data) {
+      if (!data.reported) {
+        return `<div class="ph-meter">
+          <p><span>Plan</span><b>Not reported</b></p>
+          <span class="ph-meter-track" aria-hidden="true"></span>
+          <small>Sign in or run a turn to report limits</small>
+        </div>`;
+      }
+      return [data.fiveHour, data.weekly].map((w) => {
+        const pct = Math.round(w.level * 100);
+        return `<div class="ph-meter${w.low ? " low" : ""}">
+          <p><span>${w.label}</span><b>${pct}%${w.low ? " low" : ""}</b></p>
+          <span class="ph-meter-track" aria-hidden="true"><i style="width: ${pct}%"></i></span>
+          <small>Resets in ${w.reset}</small>
+        </div>`;
+      }).join("");
+    }
+
+    function renderAll(stateKey) {
+      const data = STATES[stateKey];
+
+      // A. Strip
+      const cardA = document.getElementById("card-a");
+      const planCells = data.reported
+        ? [
+            `<span class="quick-cell${data.fiveHour.low ? " usage-low" : ""}" role="img" aria-label="Plan 5-hour: ${data.fiveHour.text} left, resets in ${data.fiveHour.reset}">
+              <span class="quick-cell-icon" aria-hidden="true">${usageRingSvg(data.fiveHour.level, "clock", data.fiveHour.low)}</span>
+              <span class="quick-cell-label">${data.fiveHour.short} <b>${data.fiveHour.text}</b></span>
+            </span>`,
+            `<span class="quick-cell${data.weekly.low ? " usage-low" : ""}" role="img" aria-label="Plan weekly: ${data.weekly.text} left, resets in ${data.weekly.reset}">
+              <span class="quick-cell-icon" aria-hidden="true">${usageRingSvg(data.weekly.level, "calendar", data.weekly.low)}</span>
+              <span class="quick-cell-label">${data.weekly.short} <b>${data.weekly.text}</b></span>
+            </span>`
+          ].join("")
+        : `<span class="quick-cell" role="img" aria-label="Plan: Not reported">
+            <span class="quick-cell-icon" aria-hidden="true">${usageRingSvg(null, "calendar", false)}</span>
+            <span class="quick-cell-label">plan <b>—</b></span>
+          </span>`;
+
+      const tokensHtml = data.tokens
+        ? `<span aria-label="Input tokens">${tokenIconSvg("in")}${data.tokens.inText}</span>
+           <span aria-label="Output tokens">${tokenIconSvg("out")}${data.tokens.outText}</span>
+           <span aria-label="Cached share of input">${tokenIconSvg("cached")}${data.tokens.cachedText}</span>
+           <span aria-label="Turns">${tokenIconSvg("turns")}${data.tokens.turns}</span>`
+        : `<span class="usage-tokens-none">Tokens not reported</span>`;
+
+      cardA.innerHTML = `
+        <div class="quick-strip usage-strip">
+          <span class="quick-cell${data.ctx.low ? " usage-low" : ""}" role="img" aria-label="${data.ctx.title}">
+            <span class="quick-cell-icon" aria-hidden="true">${usageRingSvg(data.ctx.level, "context", data.ctx.low)}</span>
+            <span class="quick-cell-label">ctx <b>${data.ctx.text}</b></span>
+          </span>
+          ${planCells}
+          <button type="button" class="quick-cell usage-compact" aria-label="Compact now" title="Compact now · Summarize earlier turns">
+            <span class="quick-cell-icon" aria-hidden="true">${compactIconSvg()}</span>
+            <span class="quick-cell-label">Compact</span>
+          </button>
+        </div>
+        <div class="usage-tokens">${tokensHtml}</div>
+      `;
+
+      // B. Meters
+      const cardB = document.getElementById("card-b");
+      cardB.innerHTML = `
+        <div class="meters-head">
+          <strong>Claude</strong>
+          <span class="meters-plan">${data.reported ? "Max · sample" : "Not reported"}</span>
+        </div>
+        <div class="ph-meters">${renderMeterRows(data)}</div>
+        <p class="meters-foot">Shared by all Claude agents in this room</p>
+      `;
+
+      // C. Inline row + expandable detail
+      const toggle = document.getElementById("inline-toggle");
+      const miniBar = (w) => {
+        const pct = w.level === null ? 0 : Math.round(w.level * 100);
+        return `<span class="inline-mini${w.low ? " low" : ""}">
+          <span class="inline-mini-label">${w.short}</span>
+          <span class="inline-mini-bar" aria-hidden="true"><i style="width: ${pct}%"></i></span>
+          <b>${w.text}</b>
+        </span>`;
+      };
+      toggle.innerHTML = `
+        <span class="inline-provider">Claude</span>
+        <span class="inline-metrics">
+          ${miniBar(data.fiveHour)}
+          ${miniBar(data.weekly)}
+        </span>
+        <span class="inline-reset">${data.nextReset}</span>
+        ${chevronSvg()}
+      `;
+
+      const detail = document.getElementById("inline-detail");
+      detail.innerHTML = `
+        <div class="ph-meters">${renderMeterRows(data)}</div>
+        <p class="meters-foot">Shared by all Claude agents in this room</p>
+      `;
+    }
+
+    document.querySelectorAll("[data-state]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-state");
+        document.querySelectorAll("[data-state]").forEach((b) => {
+          b.setAttribute("aria-pressed", String(b === btn));
+        });
+        renderAll(next);
+      });
+    });
+
+    document.querySelectorAll("[data-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-theme");
+        document.querySelectorAll("[data-theme]").forEach((b) => {
+          b.setAttribute("aria-pressed", String(b === btn));
+        });
+        if (next === "light") {
+          document.documentElement.setAttribute("data-deck-light", "true");
+        } else {
+          document.documentElement.removeAttribute("data-deck-light");
+        }
+      });
+    });
+
+    const inlineToggle = document.getElementById("inline-toggle");
+    const inlineDetail = document.getElementById("inline-detail");
+    inlineToggle.addEventListener("click", () => {
+      const expanded = inlineToggle.getAttribute("aria-expanded") === "true";
+      inlineToggle.setAttribute("aria-expanded", String(!expanded));
+      inlineDetail.hidden = expanded;
+    });
+
+    renderAll("healthy");
+  </script>
+</body>
+</html>
