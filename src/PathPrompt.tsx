@@ -5,7 +5,7 @@ import type { Backend } from "./backend";
 import { useHostConnection } from "./useHostConnection";
 import { hostCanMutate } from "./hostAvailability";
 import type { PathRequest } from "./typedPath";
-import { createFolderUnsupported, folderRows, listingUnsupported, pathPrompt } from "./typedPath";
+import { createFolderUnsupported, driveRows, folderRows, listingUnsupported, pathPrompt } from "./typedPath";
 import type { FolderListing } from "./types";
 
 const FOLDER_ICON = <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6.5a1 1 0 0 0-1-1H8L6.5 3h-4a1 1 0 0 0-1 1.5z" /></svg>;
@@ -80,6 +80,7 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
 
   const what = request.kind === "directory" ? "Folder" : "File";
   const rows = listing ? folderRows(listing, request.kind, hidden) : [];
+  const drives = listing ? driveRows(listing) : [];
   const chosen = typeOnly ? typed.trim() || null : request.kind === "directory" ? listing?.path ?? null : file;
   const cancel = () => pathPrompt.answer(null);
   const createFolder = async () => {
@@ -163,6 +164,14 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
               }} />
             <button type="button" disabled={loading || !newFolderName.trim() || !hostCanMutate(status)} onClick={() => void createFolder()}>Create</button>
             <button type="button" onClick={() => { setCreating(false); setNewFolderName(""); setProblem(""); }}>Cancel</button>
+          </div>
+        )}
+        {!typeOnly && drives.length > 0 && (
+          <div className="folder-bar folder-drives" role="group" aria-label={`Drives on ${host}`}>
+            {drives.map((drive) => (
+              <button key={drive.path} type="button" title={`Open drive ${drive.name}`} aria-pressed={drive.current} className={drive.current ? "selected" : undefined}
+                disabled={loading} onClick={() => void open(drive.path)}>{drive.name}</button>
+            ))}
           </div>
         )}
         {!typeOnly && <>

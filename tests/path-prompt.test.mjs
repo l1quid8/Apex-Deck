@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createFolderUnsupported, folderRows, listingUnsupported, pathPromptStore } from '../src/typedPath.ts';
+import { createFolderUnsupported, driveRows, folderRows, listingUnsupported, pathPromptStore } from '../src/typedPath.ts';
 
 const listing = { path: '/srv', parent: '/', folders: ['.git', 'app', 'logs'], files: ['.env', 'notes.md'], truncated: false };
 
@@ -21,6 +21,20 @@ test('names starting with a dot show only when asked', () => {
 
 test('paths in the top folder have one slash', () => {
   assert.deepEqual(folderRows({ ...listing, path: '/', parent: null }, 'directory', false)[0], { name: 'app', path: '/app', folder: true });
+});
+
+test('a Windows host offers its drives, with the one shown marked', () => {
+  const drives = ['C:\\', 'D:\\'];
+  const expected = [{ name: 'C:', path: 'C:\\', current: false }, { name: 'D:', path: 'D:\\', current: true }];
+  assert.deepEqual(driveRows({ ...listing, path: '\\\\?\\D:\\work', drives }), expected);
+  assert.deepEqual(driveRows({ ...listing, path: 'd:\\work', drives }), expected);
+  // A network folder is on none of them, so all are offered.
+  assert.deepEqual(driveRows({ ...listing, path: '\\\\?\\UNC\\nas\\share', drives }).map(row => row.current), [false, false]);
+});
+
+test('no drives show when there is nowhere else to go, or the host sends none', () => {
+  assert.deepEqual(driveRows({ ...listing, path: '\\\\?\\C:\\', drives: ['C:\\'] }), []);
+  assert.deepEqual(driveRows(listing), []);
 });
 
 test('a daemon from before folder listing is told apart from a folder that cannot be opened', () => {

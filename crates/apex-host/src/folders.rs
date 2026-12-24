@@ -19,6 +19,29 @@ pub struct Folder {
     pub files: Vec<String>,
     /// Set when there were more than `MAX_ENTRIES` and the rest were left out.
     pub truncated: bool,
+    /// Every drive on a Windows host, like `D:\`, since no folder holds them
+    /// all. Left out elsewhere: there everything is under `/`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<String>,
+}
+
+/// Asks Windows which letters are in use, without touching the drives, so an
+/// empty card reader or a sleeping network drive can't hold up a listing.
+#[cfg(windows)]
+fn drives() -> Vec<String> {
+    // SAFETY: takes no arguments and only returns a bit mask; 0 means it failed.
+    drives_in(unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() })
+}
+
+#[cfg(not(windows))]
+fn drives() -> Vec<String> {
+    Vec::new()
+}
+
+/// Bit 0 is `A:`, bit 1 is `B:`, and so on.
+#[cfg(any(windows, test))]
+fn drives_in(mask: u32) -> Vec<String> {
+    (b'A'..=b'Z').enumerate().filter(|(bit, _)| mask & (1 << bit) != 0).map(|(_, letter)| format!("{}:\\", letter as char)).collect()
 }
 
 fn resolve_dir(path: Option<&str>, home: Option<PathBuf>) -> Result<(String, PathBuf), String> {
@@ -94,6 +117,7 @@ fn list_dir(shown: &str, dir: &Path) -> Result<Folder, String> {
         folders,
         files,
         truncated,
+        drives: drives(),
     })
 }
 
@@ -133,6 +157,32 @@ mod tests {
         assert_eq!(folder.folders, vec![".git", "A-docs", "b-src"]);
         assert_eq!(folder.files, vec!["Cargo.toml", "readme.md"]);
         assert!(!folder.truncated);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drive_mask_becomes_drive_paths() {
+        assert_eq!(drives_in(0b1100), vec!["C:\\", "D:\\"]);
+        assert_eq!(drives_in(1 | 1 << 25), vec!["A:\\", "Z:\\"]);
+        assert!(drives_in(0).is_empty());
+    }
+
+    #[test]
+    fn a_listing_names_the_drives_on_windows_only() {
+        let dir = fixture("drives");
+        let folder = list(Some(&text(&dir)), None).unwrap();
+        #[cfg(windows)]
+        {
+            let plain = text(&crate::assistant_git::external_path(&dir));
+            let own = folder.drives.iter().find(|drive| plain.starts_with(drive.as_str())).expect("the temp folder's drive is listed");
+            // The drive's own path opens, and is a top with no parent.
+            assert_eq!(list(Some(own), None).unwrap().parent, None);
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(folder.drives.is_empty());
+            assert!(serde_json::to_value(&folder).unwrap().get("drives").is_none());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

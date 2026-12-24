@@ -133,7 +133,7 @@ import { ThreadList, WithPull } from "./ThreadList";
 import { chatOutboxRows, chatRights, chatRoute, machineThreadKey, pickOpenPane, projectChats, threadKey, type ChatRights } from "./chatRoutes";
 import { parseAbandon, promoteHolds, promoteKey, promoteRequest, readPromoteTickets, settleForPromote, withoutTicket, writePromoteTickets } from "../chatPromote.ts";
 import { CHAT_CATALOG_KEY, LEGACY_GATEWAY_KEY, LEGACY_HISTORY_KEY, botNames, chatRows, chatTitle, findRoom, legacyChats, legacyEntries, newChatStart, parseChatEntry, parseChatList, parseChatProfiles, promotedWork, readCatalog, rememberLast, withListedChatResponse, withoutHosts, withRoom, type ChatCatalog, type ChatEntry, type ChatProfile, type LegacyChat } from "../chatCatalog";
-import { ChatBotsBody, ChatRows, ChatWhereBody, LegacyImportBody, MoveToWorkBody, NewChatBody, NewMenuBody, TalkOnlyRow, type ChatMachineView } from "./ChatSheets";
+import { ChatBotsBody, ChatRows, ChatWhereBody, DrivePicker, LegacyImportBody, MoveToWorkBody, NewChatBody, NewMenuBody, TalkOnlyRow, type ChatMachineView } from "./ChatSheets";
 import { PhoneArtifacts } from "./ArtifactSheet";
 import { MediaPinContext } from "../media/MediaView";
 import { usePhonePins } from "../media/artifactPins";
@@ -5031,6 +5031,11 @@ export function PhoneApp() {
             {!browse.listing && !browse.error && <p className="ph-sheet-text">Opening {linkOf(browse.hostId)?.name ?? "the machine"}…</p>}
             {browse.listing && <>
               <p className="ph-path">{browse.listing.path}</p>
+              <DrivePicker listing={browse.listing} disabled={createFolderBusy} onOpen={(path) => {
+                void phoneHost(browse.hostId)?.backend.listFolder(path)
+                  .then((listing) => setBrowse((current) => current ? { ...current, listing, path: listing.path, error: "" } : current))
+                  .catch((error) => setBrowse((current) => current ? { ...current, error: words(error) } : current));
+              }} />
               {createFolderUnsupportedHost !== browse.hostId && !creatingFolder && (
                 <button type="button" className="ph-srow" disabled={createFolderBusy} onClick={() => { setCreatingFolder(true); setNewFolderName(""); setBrowse((current) => current ? { ...current, error: "" } : current); }}>
                   <span className="ph-srow-icon"><Plus size={18} /></span><span className="ph-grow"><strong>New folder</strong></span>

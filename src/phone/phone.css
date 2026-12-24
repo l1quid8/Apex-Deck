@@ -773,6 +773,8 @@
 .ph-after-key { margin-top: 12px; }
 .ph-segment { display: flex; gap: 4px; padding: 3px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; margin-bottom: 14px; }
 .ph-segment button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 9px !important; background: transparent; color: var(--muted); }
+.ph-drives { flex-wrap: wrap; }
+.ph-drives button { min-width: 56px; }
 .ph-segment button[aria-checked="true"] { background: var(--panel-2); color: var(--mint); font-weight: 600; }
 
 /* The question form and Plan on the phone: thumb-sized, nothing to hover. */

@@ -27,6 +27,23 @@ export function folderRows(listing: FolderListing, kind: PathRequest["kind"], hi
   ];
 }
 
+export interface DriveRow {
+  name: string;
+  path: string;
+  current: boolean;
+}
+
+/** The drives to offer, with the one shown marked. Empty when there is no other drive to go to. */
+export function driveRows(listing: FolderListing): DriveRow[] {
+  // The host sends resolved Windows paths, which start with `\\?\`.
+  const letter = /^(?:\\\\\?\\)?([a-z]:)/i.exec(listing.path)?.[1].toUpperCase();
+  const rows = (listing.drives ?? []).map((path) => {
+    const name = path.slice(0, 2).toUpperCase();
+    return { name, path, current: name === letter };
+  });
+  return rows.some((row) => !row.current) ? rows : [];
+}
+
 /** Whether listing failed because the host's apex-daemon predates `folder_list`. */
 export function listingUnsupported(error: unknown): boolean {
   return /unknown variant `folder_list`/.test(error instanceof Error ? error.message : String(error));
