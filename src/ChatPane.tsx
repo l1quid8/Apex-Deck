@@ -4448,7 +4448,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
 
       {profileMode && !adding && <div className="agent-library">
         {participants.length === 0 && <div className="empty agents-empty">
-          <LandingTexture settings={landingTexture} />
+          <LandingTexture settings={landingTexture} visible={visible} />
           <h3>No agents yet</h3>
           <p>Build one from scratch — give it a name, a model, and a brief.</p>
           <div className="starters-foot">
@@ -4476,7 +4476,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
         <div className="transcript-content" ref={transcriptContent}>
         {landing && (
           <div className={`empty${quickAdd === "dock" ? " away" : ""}`}>
-            <LandingTexture settings={landingTexture} />
+            <LandingTexture settings={landingTexture} visible={visible} />
             <div className="empty-copy">
               <div className="empty-emblem"><DeckIcon name="chat" size={26} /></div>
               <span className="eyebrow">A fresh perspective starts here</span>
