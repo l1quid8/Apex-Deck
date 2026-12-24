@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { Capacitor } from "@capacitor/core";
 import { Check, Lock, X } from "./icons";
 import { goodPort, handOff, MAX_KEY_BYTES, readKey, sshFormError, sshTarget, type ServerKey, type SetupEvent, type SshForm, type SshKey } from "./sshSetup";
 import type { SetupRuns } from "./sshNative";
@@ -60,10 +61,11 @@ export function RemoteSsh({ setup, onCancel, onDone, onPairByQr }: { setup: Setu
     return setup.watch((event) => heardRef.current(event));
   }, [setup]);
 
+  const isAndroid = Capacitor.getPlatform() === "android";
   const connect = () => {
     const wrong = sshFormError(form);
     if (wrong) { setError(wrong); return; }
-    if (!setup) { setError("Remote SSH needs the iPhone app. Use a QR code here."); return; }
+    if (!setup) { setError(isAndroid ? "Remote SSH needs the Apex Deck mobile app. Use a QR code here." : "Remote SSH needs the iPhone app. Use a QR code here."); return; }
     setError("");
     setLines([]);
     setFinishing(false);
@@ -123,17 +125,19 @@ export function RemoteSsh({ setup, onCancel, onDone, onPairByQr }: { setup: Setu
       ? <div className="ph-group ph-srow"><span className="ph-srow-icon">{form.key.locked ? <Lock size={16} /> : <Check size={16} />}</span><span className="ph-grow"><strong>{form.key.name}</strong><small>OpenSSH · {form.key.type} · {form.key.locked ? "locked with a passphrase" : "no passphrase"}</small></span><button type="button" className="ph-plain" onClick={() => change({ key: null, passphrase: "" })}>Remove</button></div>
       : <>
         <input ref={picker} className="ph-hidden-file" type="file" tabIndex={-1} aria-hidden="true" onChange={(event) => { void importKey(event.target.files?.[0]); event.target.value = ""; }} />
-        <button type="button" className="ph-wide" onClick={() => picker.current?.click()}>Import private key from Files</button>
-        <small className="ph-muted">The phone can't see your computer's ~/.ssh. AirDrop or save the key (id_ed25519) into Files first.</small>
+        <button type="button" className="ph-wide" onClick={() => picker.current?.click()}>{isAndroid ? "Import private key from device" : "Import private key from Files"}</button>
+        <small className="ph-muted">{isAndroid ? "The app can't see your computer's ~/.ssh. Copy the key (id_ed25519) to this phone first." : "The phone can't see your computer's ~/.ssh. AirDrop or save the key (id_ed25519) into Files first."}</small>
       </>}
     {form.key?.locked && <label className="ph-label ph-after-key">Private key passphrase<input type="password" value={form.passphrase} onChange={(event) => change({ passphrase: event.target.value })} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} /><small>This key is locked, so the passphrase is needed. Keys without one skip this box. Unlocks the key on this phone only; never sent to the server.</small></label>}
     {(form.key || form.password) && <>
       <span className="ph-label ph-after-key">After setup</span>
       <div className="ph-segment" role="radiogroup" aria-label="After setup">
         <button type="button" role="radio" aria-checked={!form.keep} onClick={() => change({ keep: false })}>Forget sign-in</button>
-        <button type="button" role="radio" aria-checked={form.keep} onClick={() => change({ keep: true })}>Keep with Face ID</button>
+        <button type="button" role="radio" aria-checked={form.keep} onClick={() => change({ keep: true })}>{isAndroid ? "Keep with device lock" : "Keep with Face ID"}</button>
       </div>
-      <p className="ph-muted">{form.keep ? "Key, passphrase and password stay in this phone's Keychain and open only with Face ID. Use them to repair the pairing later." : "Deck's imported copy of the key, the passphrase and the password are wiped from this phone once setup ends. Nothing is saved. Your original key file in Files is not touched."}</p>
+      <p className="ph-muted">{form.keep
+        ? (isAndroid ? "Key, passphrase and password stay encrypted on this phone and open only with your biometrics or screen lock. Use them to repair the pairing later." : "Key, passphrase and password stay in this phone's Keychain and open only with Face ID. Use them to repair the pairing later.")
+        : (isAndroid ? "Deck's imported copy of the key, the passphrase and the password are wiped from this phone once setup ends. Nothing is saved. Your original key file is not touched." : "Deck's imported copy of the key, the passphrase and the password are wiped from this phone once setup ends. Nothing is saved. Your original key file in Files is not touched.")}</p>
     </>}
     {error && <p className="ph-sheet-text ph-red" role="alert">{error}</p>}
     <button type="submit" className="primary ph-wide">Connect</button>
