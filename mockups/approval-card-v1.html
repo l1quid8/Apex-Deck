@@ -1,0 +1,1212 @@
+<!doctype html>
+<html lang="en" data-deck-theme="clay" data-deck-palette="black">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Approval card mockups — Clay Black</title>
+  <style>
+    /* Exact token blocks from src/clay-theme.css (accent hue 152, radius 10, flat) */
+    :root[data-deck-theme="clay"] {
+      --deck-hue: 152;
+      --deck-radius: 10px;
+      --deck-density: 1;
+      --deck-glow: 0;
+      --deck-blur: 0px;
+      --deck-font-ui: system-ui, -apple-system, "Segoe UI", sans-serif;
+      --deck-font-reading: "Iowan Old Style", Charter, "Source Serif 4", Georgia, serif;
+      --deck-font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+      --deck-reading-size: calc(13px + 3px * var(--deck-density, 1));
+      --deck-message-width: 44rem;
+      --bg: var(--deck-bg);
+      --panel: rgb(var(--deck-panel));
+      --panel-2: rgb(var(--deck-panel-raised));
+      --text: var(--deck-text);
+      --muted: var(--deck-muted);
+      --accent: var(--deck-accent);
+      --accent-ink: var(--deck-accent-ink);
+      --warn: var(--deck-warning);
+      --danger: var(--deck-danger);
+      --radius: var(--deck-radius, 10px);
+      --plus: var(--deck-success);
+      --minus: var(--deck-danger);
+    }
+
+    :root[data-deck-theme="clay"][data-deck-palette="black"] {
+      --deck-bg: #000000;
+      --deck-panel: 16 16 16;
+      --deck-panel-raised: 24 24 24;
+      --deck-code: #101010;
+      --deck-line: 242 242 242;
+      --deck-text: #f2f2f2;
+      --deck-muted: #9a9a9a;
+      --deck-muted-2: #9a9a9a;
+      --deck-warning: #f59e0b;
+      --deck-danger: #f87171;
+      --deck-success: #9dc79b;
+      --deck-accent: oklch(.83 .08 var(--deck-hue, 152));
+      --deck-accent-ink: #04211d;
+      --deck-accent-text: var(--deck-accent);
+      --deck-accent-soft: color-mix(in srgb, var(--deck-accent) 16%, var(--deck-bg));
+      --deck-selected: #181818;
+      --deck-human-fill: #181818;
+      --deck-surface-sunken: var(--deck-code);
+      --deck-edge: #3f3f3f;
+      --line: #2a2a2a;
+      color-scheme: dark;
+    }
+
+    :root[data-deck-light="true"][data-deck-theme="clay"][data-deck-palette="black"] {
+      --deck-bg: #f7f7f6;
+      --deck-panel: 238 238 236;
+      --deck-panel-raised: 255 255 255;
+      --deck-code: #eeeeec;
+      --deck-line: 28 28 28;
+      --deck-text: #1c1c1c;
+      --deck-muted: #555555;
+      --deck-muted-2: #636363;
+      --deck-warning: #865800;
+      --deck-danger: #ad3626;
+      --deck-success: #356b3a;
+      --deck-accent: oklch(.48 .1 var(--deck-hue, 152));
+      --deck-accent-ink: #ffffff;
+      --deck-accent-text: var(--deck-accent);
+      --deck-accent-soft: color-mix(in srgb, var(--deck-accent) 14%, var(--deck-bg));
+      --deck-selected: #e4e4e2;
+      --deck-human-fill: #eaeae8;
+      --deck-surface-sunken: var(--deck-code);
+      --deck-edge: #bdbdbb;
+      --line: #dddddc;
+      color-scheme: light;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--deck-font-ui);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    :is(button, [tabindex], summary):focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
+    }
+
+    /* Page chrome */
+    .page {
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 20px 16px 48px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line);
+      margin-bottom: 16px;
+    }
+
+    .title-group h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .title-group p {
+      margin: 3px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .sample-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+
+    .control-group {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+    }
+
+    .ctrl-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--deck-font-ui);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: calc(var(--radius) - 3px);
+      cursor: pointer;
+    }
+
+    .ctrl-btn:hover:not(:disabled) {
+      color: var(--text);
+      border-color: var(--deck-edge);
+    }
+
+    .ctrl-btn[aria-pressed="true"] {
+      background: var(--panel-2);
+      border-color: var(--deck-edge);
+      color: var(--text);
+    }
+
+    .reset-btn {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--text);
+      font-family: var(--deck-font-ui);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: var(--radius);
+      cursor: pointer;
+      margin-left: auto;
+    }
+
+    .reset-btn:hover:not(:disabled) {
+      border-color: var(--deck-edge);
+      background: var(--panel-2);
+    }
+
+    /* Variant sections inside realistic thread messages */
+    .variant-list {
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+
+    .variant-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .variant-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .variant-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .variant-desc {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Realistic thread message container (matches Clay reading layout) */
+    .thread-frame {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--bg);
+      padding: 16px 20px;
+      overflow: hidden;
+    }
+
+    .bubble-bot {
+      max-width: var(--deck-message-width);
+      margin: 0;
+    }
+
+    .speaker-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 12px;
+    }
+
+    .speaker-name {
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .speaker-status {
+      color: var(--warn);
+      font-size: 12px;
+    }
+
+    .speaker-status.resolved {
+      color: var(--muted);
+    }
+
+    .bot-prose {
+      margin: 0 0 10px;
+      font-family: var(--deck-font-reading);
+      font-size: var(--deck-reading-size);
+      line-height: 1.5;
+      color: var(--text);
+    }
+
+    /* Shared base approval styles from src/styles.css */
+    .approval {
+      margin: 10px 0 2px;
+      border-radius: var(--radius);
+      overflow: hidden;
+      min-width: 0;
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      font-family: var(--deck-font-ui);
+    }
+
+    .approval-head {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 10px 12px;
+      line-height: 1.4;
+    }
+
+    .approval-host {
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .approval-kind {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--warn);
+    }
+
+    .approval-head strong {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .approval-detail,
+    .diff {
+      margin: 0;
+      padding: 10px 12px;
+      max-height: 280px;
+      overflow: auto;
+      font: 12.5px/1.55 var(--deck-font-mono);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .diff-line {
+      display: block;
+      padding: 0 4px;
+    }
+
+    .diff-line.add {
+      color: #86efac;
+      background: rgba(34, 197, 94, 0.12);
+    }
+
+    .diff-line.del {
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.12);
+    }
+
+    .diff-line.meta {
+      color: var(--muted);
+    }
+
+    :root[data-deck-light="true"] .approval:not(.approval-today) .diff-line.add {
+      color: #14532d;
+    }
+
+    :root[data-deck-light="true"] .approval:not(.approval-today) .diff-line.del {
+      color: #7f1d1d;
+    }
+
+    .approval-actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 12px;
+    }
+
+    .approval-actions button {
+      appearance: none;
+      padding: 6px 14px;
+      font-family: var(--deck-font-ui);
+      font-size: 12.5px;
+      font-weight: 600;
+      border-radius: calc(var(--radius) - 3px);
+      border: 1px solid var(--line);
+      cursor: pointer;
+    }
+
+    .approval-actions button:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    .approval-actions button:disabled[data-chosen="true"] {
+      opacity: 1;
+    }
+
+    .approval-note {
+      margin-left: auto;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .approval-scope {
+      margin: 0;
+      padding: 0 12px 10px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 17px;
+      transition: opacity 0.12s;
+    }
+
+    .approval-scope.faded {
+      opacity: 0;
+    }
+
+    /* ============================================================
+       TODAY: exact hard-coded beige treatment from src/glass-theme.css:481-536
+       (Only this card is allowed to use #fff4d6 or the brown palette.)
+       ============================================================ */
+    .approval.approval-today {
+      background: #fff4d6;
+      color: #2d220d;
+      border: 1px solid #d18a00;
+      border-radius: 10px;
+      font-size: max(12px, 1em);
+    }
+
+    .approval.approval-today .approval-head strong,
+    .approval.approval-today :is(.approval-host, .approval-kind, .approval-detail, .approval-scope, .approval-note) {
+      color: #2d220d;
+      font-size: max(12px, 1em);
+    }
+
+    .approval.approval-today :is(.approval-head, .approval-detail, .diff, .approval-actions, .approval-scope) {
+      background: #fff4d6;
+      border-color: #e2bd68;
+    }
+
+    .approval.approval-today .approval-detail,
+    .approval.approval-today .diff {
+      border-top: 1px solid #e2bd68;
+      border-bottom: 1px solid #e2bd68;
+      color: #2d220d;
+    }
+
+    .approval.approval-today .approval-kind {
+      color: #805000;
+    }
+
+    .approval.approval-today .diff-line.add {
+      color: #14532d;
+      background: rgba(20, 83, 45, 0.1);
+    }
+
+    .approval.approval-today .diff-line.del {
+      color: #7f1d1d;
+      background: rgba(127, 29, 29, 0.1);
+    }
+
+    .approval.approval-today .diff-line.meta {
+      color: #5c4314;
+    }
+
+    .approval.approval-today .approval-actions button[data-answer="once"],
+    .approval.approval-today .approval-actions button[data-answer="always"] {
+      background: #9a5b00;
+      border-color: #9a5b00;
+      color: #ffffff;
+    }
+
+    .approval.approval-today .approval-actions button[data-answer="deny"] {
+      background: #fff4d6;
+      border-color: #a3261e;
+      color: #8b211b;
+    }
+
+    /* ============================================================
+       Shared button rules for A, B, C (Clay Black tokens only)
+       Allow once: filled accent | Always allow: outlined | Deny: outlined --danger
+       ============================================================ */
+    .approval-themed .approval-actions button[data-answer="once"] {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    .approval-themed .approval-actions button[data-answer="once"]:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--accent) 88%, var(--text));
+      border-color: color-mix(in srgb, var(--accent) 88%, var(--text));
+    }
+
+    .approval-themed .approval-actions button[data-answer="always"] {
+      background: transparent;
+      border-color: var(--deck-edge);
+      color: var(--text);
+    }
+
+    .approval-themed .approval-actions button[data-answer="always"]:hover:not(:disabled) {
+      background: var(--panel-2);
+    }
+
+    .approval-themed .approval-actions button[data-answer="deny"] {
+      background: transparent;
+      border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+      color: var(--danger);
+    }
+
+    .approval-themed .approval-actions button[data-answer="deny"]:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--danger) 12%, transparent);
+      border-color: var(--danger);
+    }
+
+    /* ============================================================
+       A. Quiet panel (copies .approval-plan-card treatment)
+       ============================================================ */
+    .approval.approval-a {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--line));
+      box-shadow: none;
+    }
+
+    .approval.approval-a .approval-head,
+    .approval.approval-a .approval-actions,
+    .approval.approval-a .approval-scope {
+      background: transparent;
+      border-color: var(--line);
+    }
+
+    .approval.approval-a .approval-detail,
+    .approval.approval-a .diff {
+      background: var(--deck-code);
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      color: var(--text);
+    }
+
+    .approval.approval-a .approval-kind {
+      color: var(--warn);
+    }
+
+    /* ============================================================
+       B. Command first
+       ============================================================ */
+    .approval.approval-b {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--line);
+      box-shadow: none;
+    }
+
+    .approval.approval-b .approval-b-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px 12px;
+      padding: 8px 12px;
+      font-size: 12px;
+    }
+
+    .approval.approval-b .approval-kind {
+      color: var(--warn);
+    }
+
+    .approval.approval-b .approval-host {
+      color: var(--muted);
+    }
+
+    .approval.approval-b .approval-detail,
+    .approval.approval-b .diff {
+      background: var(--deck-code);
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      color: var(--text);
+      padding: 12px;
+    }
+
+    .approval.approval-b .approval-b-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--panel);
+    }
+
+    .approval.approval-b .approval-actions {
+      padding: 0;
+      gap: 8px;
+    }
+
+    .approval.approval-b .approval-b-bar .approval-note {
+      margin-left: 0;
+    }
+
+    .approval.approval-b .approval-scope {
+      padding: 8px 12px;
+      border-top: 1px solid var(--line);
+      background: var(--panel);
+    }
+
+    /* ============================================================
+       C. Compact row
+       ============================================================ */
+    .approval.approval-c {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+      box-shadow: none;
+    }
+
+    .approval.approval-c .approval-c-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 10px 7px 12px;
+      min-height: 44px;
+    }
+
+    .approval.approval-c .approval-c-toggle {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 3px 4px;
+      margin: -3px -4px;
+      border: 1px solid transparent;
+      border-radius: calc(var(--radius) - 4px);
+      background: transparent;
+      color: var(--text);
+      font-family: var(--deck-font-ui);
+      font-size: 12.5px;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .approval.approval-c .approval-c-toggle:hover {
+      background: var(--panel-2);
+    }
+
+    .approval.approval-c .approval-c-chevron {
+      flex: 0 0 auto;
+      color: var(--muted);
+      transition: transform 0.12s ease;
+    }
+
+    .approval.approval-c .approval-c-toggle[aria-expanded="true"] .approval-c-chevron {
+      transform: rotate(90deg);
+    }
+
+    .approval.approval-c .approval-c-text {
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: baseline;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .approval.approval-c .approval-kind {
+      flex: 0 0 auto;
+      white-space: nowrap;
+      color: var(--warn);
+      font-size: 12px;
+    }
+
+    .approval.approval-c .approval-c-title {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 600;
+      color: var(--text);
+      font-family: var(--deck-font-mono);
+      font-size: 12px;
+    }
+
+    .approval.approval-c .approval-actions {
+      flex: 0 0 auto;
+      padding: 0;
+      gap: 6px;
+      flex-wrap: nowrap;
+    }
+
+    .approval.approval-c .approval-actions button {
+      padding: 4px 10px;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .approval.approval-c .approval-c-panel {
+      border-top: 1px solid var(--line);
+    }
+
+    .approval.approval-c .approval-c-panel[hidden] {
+      display: none;
+    }
+
+    .approval.approval-c .approval-c-submeta {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 4px 12px;
+      padding: 6px 12px;
+      font-size: 12px;
+      color: var(--muted);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .approval.approval-c .approval-detail,
+    .approval.approval-c .diff {
+      background: var(--deck-code);
+      border: 0;
+      color: var(--text);
+    }
+
+    .approval.approval-c .approval-scope {
+      padding: 8px 12px;
+      border-top: 1px solid var(--line);
+    }
+
+    /* Mobile wrapping */
+    @media (max-width: 640px) {
+      .page {
+        padding: 14px 12px 36px;
+      }
+
+      .thread-frame {
+        padding: 12px;
+      }
+
+      .reset-btn {
+        margin-left: 0;
+      }
+
+      .approval-note {
+        margin-left: 0;
+        width: 100%;
+      }
+
+      .approval.approval-c .approval-c-row {
+        flex-wrap: wrap;
+        align-items: flex-start;
+      }
+
+      .approval.approval-c .approval-c-toggle {
+        width: 100%;
+        flex: 1 1 100%;
+      }
+
+      .approval.approval-c .approval-c-text {
+        flex-wrap: wrap;
+        gap: 2px 8px;
+      }
+
+      .approval.approval-c .approval-kind {
+        white-space: normal;
+        flex: 1 1 auto;
+      }
+
+      .approval.approval-c .approval-c-title {
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+
+      .approval.approval-c .approval-actions {
+        width: 100%;
+        flex-wrap: wrap;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="topbar">
+      <div class="title-group">
+        <h1>Approval card mockups</h1>
+        <p>Clay Black (dark hue 152, radius 10, flat) · Replacement options for the beige permission prompt</p>
+      </div>
+      <span class="sample-badge">Sample data</span>
+    </header>
+
+    <div class="controls" aria-label="Mockup controls">
+      <div class="control-group" role="group" aria-label="Sample request">
+        <button type="button" class="ctrl-btn" data-sample="command" aria-pressed="true">Command</button>
+        <button type="button" class="ctrl-btn" data-sample="edit" aria-pressed="false">File edit</button>
+        <button type="button" class="ctrl-btn" data-sample="tool" aria-pressed="false">MCP tool</button>
+        <button type="button" class="ctrl-btn" data-sample="risky" aria-pressed="false">Risky command</button>
+      </div>
+
+      <div class="control-group" role="group" aria-label="Theme">
+        <button type="button" class="ctrl-btn" data-theme="dark" aria-pressed="true">Dark</button>
+        <button type="button" class="ctrl-btn" data-theme="light" aria-pressed="false">Light</button>
+      </div>
+
+      <button type="button" class="reset-btn" id="reset-all">Reset answers</button>
+    </div>
+
+    <div class="variant-list" id="variant-list">
+      <section class="variant-section" aria-labelledby="heading-today">
+        <div class="variant-meta">
+          <h2 class="variant-label" id="heading-today">Today</h2>
+          <span class="variant-desc">Current hard-coded #fff4d6 card from src/glass-theme.css:481-536</span>
+        </div>
+        <div class="thread-frame" id="mount-today"></div>
+      </section>
+
+      <section class="variant-section" aria-labelledby="heading-a">
+        <div class="variant-meta">
+          <h2 class="variant-label" id="heading-a">A. Quiet panel</h2>
+          <span class="variant-desc">Copies .approval-plan-card: --panel fill, thin amber-tinted border, --warn kind label</span>
+        </div>
+        <div class="thread-frame" id="mount-a"></div>
+      </section>
+
+      <section class="variant-section" aria-labelledby="heading-b">
+        <div class="variant-meta">
+          <h2 class="variant-label" id="heading-b">B. Command first</h2>
+          <span class="variant-desc">Kind and host on one small line, full command or diff in --deck-code, divided button bar</span>
+        </div>
+        <div class="thread-frame" id="mount-b"></div>
+      </section>
+
+      <section class="variant-section" aria-labelledby="heading-c">
+        <div class="variant-meta">
+          <h2 class="variant-label" id="heading-c">C. Compact row</h2>
+          <span class="variant-desc">One slim line with expandable details; file edits and risky requests start open</span>
+        </div>
+        <div class="thread-frame" id="mount-c"></div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const AGENT_NAME = "Claude";
+      const HOST_NAME = "StreamVault";
+
+      const SAMPLES = {
+        command: {
+          key: "command",
+          kind: "command",
+          risky: false,
+          prose: "I updated the choice helpers and want to run the unit tests before opening a PR.",
+          kindLabel: "Wants to run a command",
+          title: "npm test",
+          detail: "npm test -- --run src/approvalChoices.test.ts",
+          scopeLine: "Always allow lets " + AGENT_NAME + " run this exact command in this thread without asking."
+        },
+        edit: {
+          key: "edit",
+          kind: "edit",
+          risky: false,
+          prose: "I found the mismatch in the approval label helper and have a small edit ready.",
+          kindLabel: "Wants to change a file",
+          title: "Edit src/approvalChoices.ts",
+          detail: [
+            "--- a/src/approvalChoices.ts",
+            "+++ b/src/approvalChoices.ts",
+            "@@ -10,5 +10,5 @@ export const ANSWER_LABEL: Record<Answer, { ask: string; done: string }> = {",
+            "   once: { ask: \"Allow once\", done: \"Allowed once\" },",
+            "-  always: { ask: \"Always allow\", done: \"Always allowed\" },",
+            "+  always: { ask: \"Always allow\", done: \"Always allowed\" },",
+            "   deny: { ask: \"Deny\", done: \"Denied\" },",
+            " };"
+          ].join("\n"),
+          scopeLine: "Always allow lets " + AGENT_NAME + " edit src/approvalChoices.ts in this thread without asking."
+        },
+        tool: {
+          key: "tool",
+          kind: "tool",
+          risky: false,
+          prose: "All checks passed locally. I can open the pull request for review now.",
+          kindLabel: "Wants to call an MCP tool",
+          title: "github.create_pull_request",
+          detail: JSON.stringify({
+            repo: "l1quid8/Apex-Deck",
+            base: "main",
+            head: "feat/approval-card-mockups",
+            title: "Mock up Clay Black approval cards"
+          }, null, 2),
+          scopeLine: "Always allow lets " + AGENT_NAME + " call github.create_pull_request in this thread with any arguments, without asking."
+        },
+        risky: {
+          key: "risky",
+          kind: "command",
+          risky: true,
+          prose: "The package build is clean and ready to publish to the public npm registry.",
+          kindLabel: "Wants to run a command · can spend money or publish",
+          title: "npm publish --access public",
+          detail: "npm publish --access public",
+          scopeLine: "Always allow lets " + AGENT_NAME + " run this exact command in this thread without asking."
+        }
+      };
+
+      const ANSWERS = [
+        { key: "once", ask: "Allow once", done: "Allowed once" },
+        { key: "always", ask: "Always allow", done: "Always allowed" },
+        { key: "deny", ask: "Deny", done: "Denied" }
+      ];
+
+      let currentSample = "command";
+      let answersByVariant = { today: null, a: null, b: null, c: null };
+      let cExpanded = false;
+
+      function el(tag, attrs, children) {
+        const node = document.createElement(tag);
+        if (attrs) {
+          Object.keys(attrs).forEach(function (k) {
+            if (attrs[k] === undefined || attrs[k] === null || attrs[k] === false) return;
+            if (k === "className") node.className = attrs[k];
+            else if (k === "textContent") node.textContent = attrs[k];
+            else node.setAttribute(k, attrs[k] === true ? "" : String(attrs[k]));
+          });
+        }
+        if (children) {
+          children.forEach(function (ch) {
+            if (ch) node.appendChild(ch);
+          });
+        }
+        return node;
+      }
+
+      function renderDetail(sample) {
+        if (sample.kind === "edit") {
+          const pre = el("pre", { className: "diff" });
+          sample.detail.split("\n").forEach(function (line) {
+            const kind = line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")
+              ? "meta"
+              : line.startsWith("+")
+                ? "add"
+                : line.startsWith("-")
+                  ? "del"
+                  : "same";
+            const span = el("span", { className: "diff-line " + kind, textContent: line + "\n" });
+            pre.appendChild(span);
+          });
+          return pre;
+        }
+        return el("pre", { className: "approval-detail", textContent: sample.detail });
+      }
+
+      function renderChevron() {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("class", "approval-c-chevron");
+        svg.setAttribute("width", "12");
+        svg.setAttribute("height", "12");
+        svg.setAttribute("viewBox", "0 0 12 12");
+        svg.setAttribute("aria-hidden", "true");
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", "M4.5 2.5L8 6L4.5 9.5");
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke", "currentColor");
+        path.setAttribute("stroke-width", "1.5");
+        path.setAttribute("stroke-linecap", "round");
+        path.setAttribute("stroke-linejoin", "round");
+        svg.appendChild(path);
+        return svg;
+      }
+
+      function buildActions(variantId, sample, scopeEl) {
+        const chosen = answersByVariant[variantId];
+        const wrap = el("div", { className: "approval-actions" });
+        ANSWERS.forEach(function (ans) {
+          const isAlways = ans.key === "always";
+          const btn = el("button", {
+            type: "button",
+            "data-answer": ans.key,
+            "data-chosen": chosen === ans.key ? "true" : undefined,
+            "aria-describedby": isAlways && scopeEl ? scopeEl.id : undefined,
+            disabled: chosen !== null ? true : undefined,
+            textContent: chosen === ans.key ? ans.done : ans.ask
+          });
+          btn.addEventListener("click", function () {
+            if (answersByVariant[variantId] !== null) return;
+            answersByVariant[variantId] = ans.key;
+            renderAll();
+          });
+          if (isAlways && scopeEl && !sample.risky) {
+            btn.addEventListener("mouseenter", function () { scopeEl.classList.remove("faded"); });
+            btn.addEventListener("mouseleave", function () { scopeEl.classList.add("faded"); });
+            btn.addEventListener("focus", function () { scopeEl.classList.remove("faded"); });
+            btn.addEventListener("blur", function () { scopeEl.classList.add("faded"); });
+          }
+          wrap.appendChild(btn);
+        });
+        return wrap;
+      }
+
+      function renderThread(variantId, sample, card) {
+        const chosen = answersByVariant[variantId];
+        const statusText = chosen === "once"
+          ? "Allowed once"
+          : chosen === "always"
+            ? "Always allowed"
+            : chosen === "deny"
+              ? "Denied"
+              : "Awaiting permission";
+        return el("div", { className: "bubble-bot" }, [
+          el("div", { className: "speaker-row" }, [
+            el("span", { className: "speaker-name", textContent: AGENT_NAME }),
+            el("span", {
+              className: "speaker-status" + (chosen ? " resolved" : ""),
+              textContent: statusText
+            })
+          ]),
+          el("p", { className: "bot-prose", textContent: sample.prose }),
+          card
+        ]);
+      }
+
+      function renderToday(sample) {
+        const scope = el("p", {
+          id: "scope-today",
+          className: "approval-scope" + (sample.risky ? "" : " faded"),
+          textContent: sample.scopeLine
+        });
+        const actions = buildActions("today", sample, scope);
+        if (!sample.risky) {
+          actions.appendChild(el("span", {
+            className: "approval-note",
+            textContent: "Nothing happens until you choose."
+          }));
+        }
+        const card = el("div", {
+          className: "approval approval-today",
+          role: "group",
+          "aria-label": "Allow or deny: " + sample.title
+        }, [
+          el("div", { className: "approval-head" }, [
+            el("span", { className: "approval-host", textContent: "Runs on " + HOST_NAME }),
+            el("span", { className: "approval-kind", textContent: sample.kindLabel }),
+            el("strong", { textContent: sample.title })
+          ]),
+          renderDetail(sample),
+          actions,
+          scope
+        ]);
+        return renderThread("today", sample, card);
+      }
+
+      function renderA(sample) {
+        const scope = el("p", {
+          id: "scope-a",
+          className: "approval-scope" + (sample.risky ? "" : " faded"),
+          textContent: sample.scopeLine
+        });
+        const actions = buildActions("a", sample, scope);
+        if (!sample.risky) {
+          actions.appendChild(el("span", {
+            className: "approval-note",
+            textContent: "Nothing happens until you choose."
+          }));
+        }
+        const card = el("div", {
+          className: "approval approval-themed approval-a",
+          role: "group",
+          "aria-label": "Allow or deny: " + sample.title
+        }, [
+          el("div", { className: "approval-head" }, [
+            el("span", { className: "approval-host", textContent: "Runs on " + HOST_NAME }),
+            el("span", { className: "approval-kind", textContent: sample.kindLabel }),
+            el("strong", { textContent: sample.title })
+          ]),
+          renderDetail(sample),
+          actions,
+          scope
+        ]);
+        return renderThread("a", sample, card);
+      }
+
+      function renderB(sample) {
+        const scope = el("p", {
+          id: "scope-b",
+          className: "approval-scope" + (sample.risky ? "" : " faded"),
+          textContent: sample.scopeLine
+        });
+        const actions = buildActions("b", sample, scope);
+        const bar = el("div", { className: "approval-b-bar" }, [actions]);
+        if (!sample.risky) {
+          bar.appendChild(el("span", {
+            className: "approval-note",
+            textContent: "Nothing happens until you choose."
+          }));
+        }
+        const card = el("div", {
+          className: "approval approval-themed approval-b",
+          role: "group",
+          "aria-label": "Allow or deny: " + sample.title
+        }, [
+          el("div", { className: "approval-b-meta" }, [
+            el("span", { className: "approval-kind", textContent: sample.kindLabel }),
+            el("span", { className: "approval-host", textContent: "Runs on " + HOST_NAME })
+          ]),
+          renderDetail(sample),
+          bar,
+          scope
+        ]);
+        return renderThread("b", sample, card);
+      }
+
+      function renderC(sample) {
+        const scope = el("p", {
+          id: "scope-c",
+          className: "approval-scope" + (sample.risky ? "" : " faded"),
+          textContent: sample.scopeLine
+        });
+        const panelId = "approval-c-details";
+        const toggle = el("button", {
+          type: "button",
+          className: "approval-c-toggle",
+          "aria-expanded": cExpanded ? "true" : "false",
+          "aria-controls": panelId
+        }, [
+          renderChevron(),
+          el("span", { className: "approval-c-text" }, [
+            el("span", { className: "approval-kind", textContent: sample.kindLabel }),
+            el("span", { className: "approval-c-title", textContent: sample.title })
+          ])
+        ]);
+        toggle.addEventListener("click", function () {
+          cExpanded = !cExpanded;
+          renderAll();
+        });
+
+        const actions = buildActions("c", sample, scope);
+        const submeta = el("div", { className: "approval-c-submeta" }, [
+          el("span", { textContent: "Runs on " + HOST_NAME }),
+          !sample.risky ? el("span", { textContent: "Nothing happens until you choose." }) : null
+        ]);
+        const panel = el("div", {
+          id: panelId,
+          className: "approval-c-panel",
+          hidden: !cExpanded
+        }, [
+          submeta,
+          renderDetail(sample),
+          scope
+        ]);
+
+        const card = el("div", {
+          className: "approval approval-themed approval-c",
+          role: "group",
+          "aria-label": "Allow or deny: " + sample.title
+        }, [
+          el("div", { className: "approval-c-row" }, [toggle, actions]),
+          panel
+        ]);
+        return renderThread("c", sample, card);
+      }
+
+      function renderAll() {
+        const sample = SAMPLES[currentSample];
+        const mounts = [
+          ["mount-today", renderToday(sample)],
+          ["mount-a", renderA(sample)],
+          ["mount-b", renderB(sample)],
+          ["mount-c", renderC(sample)]
+        ];
+        mounts.forEach(function (pair) {
+          const host = document.getElementById(pair[0]);
+          host.innerHTML = "";
+          host.appendChild(pair[1]);
+        });
+      }
+
+      function setSample(key) {
+        currentSample = key;
+        cExpanded = SAMPLES[key].risky || SAMPLES[key].kind === "edit";
+        answersByVariant = { today: null, a: null, b: null, c: null };
+        document.querySelectorAll("[data-sample]").forEach(function (btn) {
+          btn.setAttribute("aria-pressed", btn.getAttribute("data-sample") === key ? "true" : "false");
+        });
+        renderAll();
+      }
+
+      function setTheme(mode) {
+        const root = document.documentElement;
+        if (mode === "light") root.setAttribute("data-deck-light", "true");
+        else root.removeAttribute("data-deck-light");
+        document.querySelectorAll("[data-theme]").forEach(function (btn) {
+          btn.setAttribute("aria-pressed", btn.getAttribute("data-theme") === mode ? "true" : "false");
+        });
+      }
+
+      document.querySelectorAll("[data-sample]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          setSample(btn.getAttribute("data-sample"));
+        });
+      });
+
+      document.querySelectorAll("[data-theme]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          setTheme(btn.getAttribute("data-theme"));
+        });
+      });
+
+      document.getElementById("reset-all").addEventListener("click", function () {
+        answersByVariant = { today: null, a: null, b: null, c: null };
+        renderAll();
+      });
+
+      setSample("command");
+    })();
+  </script>
+</body>
+</html>
