@@ -57,7 +57,7 @@ test('short command starts closed with no preview and shows the command once ope
   const toggle = find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined);
   assert.ok(toggle, 'compact card needs an expansion toggle');
   assert.equal(toggle.props['aria-expanded'], false);
-  assert.equal(textOf(toggle).trim(), 'Wants to run a command');
+  assert.equal(textOf(toggle).trim(), 'Builder wants to run a command');
   const panel = find(tree, n => n.props.id === toggle.props['aria-controls']);
   assert.ok(panel);
   assert.equal(panel.props.hidden, true);
@@ -65,13 +65,13 @@ test('short command starts closed with no preview and shows the command once ope
   tree = h.render();
   const openToggle = find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined);
   assert.equal(openToggle.props['aria-expanded'], true);
-  assert.equal(textOf(openToggle).trim(), 'Wants to run a command', 'opening leaves the row unchanged');
+  assert.equal(textOf(openToggle).trim(), 'Builder wants to run a command', 'opening leaves the row unchanged');
   const openPanel = find(tree, n => n.props.id === openToggle.props['aria-controls']);
   assert.equal(openPanel.props.hidden, false);
   assert.equal(textOf(openPanel), action.detail);
   openToggle.props.onClick();
   tree = h.render();
-  assert.equal(textOf(find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined)).trim(), 'Wants to run a command');
+  assert.equal(textOf(find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined)).trim(), 'Builder wants to run a command');
 });
 test('a closed MCP tool card names the tool but not its arguments', () => {
   const action = { kind: 'tool', title: 'github.create_pull_request', detail: '{"base":"main"}', risky: false };

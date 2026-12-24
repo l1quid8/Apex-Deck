@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from "react";
 
-import { answerLabel, choicesFor, sendApprovalAnswer, kindLabel, scopeLine, showsScope, type Answer } from "./approvalChoices";
+import { answerLabel, choicesFor, sendApprovalAnswer, kindLabel, requestLabel, scopeLine, showsScope, type Answer } from "./approvalChoices";
 import { Markdown } from "./Markdown";
 import type { FileChange, ProposedAction } from "./types";
 import { LOCAL_HOST_NAME } from "./hostFacts.ts";
@@ -54,7 +54,7 @@ export function approvalStartsOpen(action: ProposedAction): boolean {
 
 /**
  * Something a bot wants to do, with a yes or no to give. Opening the card
- * shows the whole request; closed, it says only what kind of thing is asked.
+ * shows the whole request; closed, it says only who asks, and for what kind of thing.
  * The bot's turn waits until one is chosen. A risky card always
  * says what Always allow would cover; others say it in Always allow's tooltip
  * (plan cards, while it is hovered or focused).
@@ -150,7 +150,7 @@ export function ApprovalCard({ action, deadline = null, name, onDecide, request,
             <path d="M4.5 2.5L8 6L4.5 9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
           <span className="approval-compact-text">
-            <span className="approval-kind">{kindLabel(action)}</span>
+            <span className="approval-kind">{requestLabel(name, action)}</span>
             {showTitle && <strong className="approval-compact-title">{action.title}</strong>}
           </span>
         </button>
