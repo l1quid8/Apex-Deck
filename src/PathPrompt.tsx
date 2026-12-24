@@ -5,13 +5,13 @@ import type { Backend } from "./backend";
 import { useHostConnection } from "./useHostConnection";
 import { hostCanMutate } from "./hostAvailability";
 import type { PathRequest } from "./typedPath";
-import { createFolderUnsupported, driveRows, folderRows, listingUnsupported, pathPrompt } from "./typedPath";
+import { createFolderUnsupported, driveRows, folderRows, listingUnsupported, pathPrompt, plainListing } from "./typedPath";
 import type { FolderListing } from "./types";
 
 const FOLDER_ICON = <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6.5a1 1 0 0 0-1-1H8L6.5 3h-4a1 1 0 0 0-1 1.5z" /></svg>;
 const FILE_ICON = <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.5h5.5L12.5 4.5v9.5a.5.5 0 0 1-.5.5H4a.5.5 0 0 1-.5-.5v-12a.5.5 0 0 1 .5-.5zM9.5 1.5v3h3" /></svg>;
 
-/** Picks a folder or file on a host on another machine by looking through its folders. */
+/** Picks a folder or file by looking through a host's folders: on another machine, or a folder on this PC. */
 export function PathPrompt({ backend }: { backend: Backend }) {
   const request = useSyncExternalStore(pathPrompt.subscribe, pathPrompt.get);
   if (!request) return null;
@@ -42,7 +42,7 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
     setLoading(true);
     setProblem("");
     try {
-      const next = await backend.listFolder(path);
+      const next = plainListing(await backend.listFolder(path));
       if (ask !== asked.current) return true;
       setListing(next);
       setTyped(next.path);
@@ -90,7 +90,7 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
     setLoading(true);
     setProblem("");
     try {
-      const next = await backend.createFolder(listing?.path ?? null, trimmed);
+      const next = plainListing(await backend.createFolder(listing?.path ?? null, trimmed));
       if (ask !== asked.current) return;
       setListing(next);
       setTyped(next.path);

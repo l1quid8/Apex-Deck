@@ -1,5 +1,6 @@
 // Asking for a folder or file on a host on another machine, where this Mac's
-// file dialog can't look. PathPrompt.tsx shows it, browsing the host's folders.
+// file dialog can't look, or for a folder on this PC, for its drive and New
+// folder buttons. PathPrompt.tsx shows it, browsing the host's folders.
 
 import { pathDir } from "./paths.ts";
 import type { FolderListing } from "./types";
@@ -27,6 +28,16 @@ export function folderRows(listing: FolderListing, kind: PathRequest["kind"], hi
   ];
 }
 
+/** A Windows path as people write it. Hosts send resolved ones, which start with \\?\. */
+export function plainPath(path: string): string {
+  return path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\(?=[a-z]:)/i, "");
+}
+
+/** The listing with its own paths plain, so the folder picked is one any program can open. */
+export function plainListing(listing: FolderListing): FolderListing {
+  return { ...listing, path: plainPath(listing.path), parent: listing.parent === null ? null : plainPath(listing.parent) };
+}
+
 export interface DriveRow {
   name: string;
   path: string;
@@ -35,8 +46,7 @@ export interface DriveRow {
 
 /** The drives to offer, with the one shown marked. Empty when there is no other drive to go to. */
 export function driveRows(listing: FolderListing): DriveRow[] {
-  // The host sends resolved Windows paths, which start with `\\?\`.
-  const letter = /^(?:\\\\\?\\)?([a-z]:)/i.exec(listing.path)?.[1].toUpperCase();
+  const letter = /^[a-z]:/i.exec(plainPath(listing.path))?.[0].toUpperCase();
   const rows = (listing.drives ?? []).map((path) => {
     const name = path.slice(0, 2).toUpperCase();
     return { name, path, current: name === letter };
@@ -55,12 +65,15 @@ export function createFolderUnsupported(error: unknown): boolean {
 }
 
 function childPath(dir: string, name: string): string {
-  return dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+  const slash = /^(?:[a-z]:|\\\\)/i.test(dir) ? "\\" : "/";
+  return dir.endsWith(slash) ? `${dir}${name}` : `${dir}${slash}${name}`;
 }
 
 function parentPath(path: string): string {
   const dir = pathDir(path);
-  return dir || "/";
+  // A drive needs its slash: D: alone is not a full path.
+  const drive = /^[a-z]:(?=[\\/]*$)/i.exec(dir || path);
+  return drive ? drive[0] + "\\" : dir || "/";
 }
 
 export function pathPromptStore() {

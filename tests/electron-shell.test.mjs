@@ -176,7 +176,7 @@ test('the shell saves and opens on this machine, and the host opens targets and 
   const bridge = { shell: Object.fromEntries(['pickPath', 'saveFile', 'exportFile', 'openArtifact', 'setBadge', 'attention', 'startupFolders', 'quitHeard', 'quitApp'].map((n) => [n, record(n)])) };
   const calls = [];
   const transport = { call: async (cmd, args) => { calls.push([cmd, args]); return null; } };
-  const shell = electronShell(bridge, transport, { owned: false, remote: false, name: 'This Mac' }, async () => null);
+  const shell = electronShell(bridge, transport, { owned: false, remote: false, name: 'This Mac' }, async () => null, false);
   assert.equal(shell.quitStopsWork, false);
   await shell.pickFolder();
   assert.equal(await shell.artifactSave('a.md', 'x'), '/Users/me/Downloads/a.md');
@@ -200,6 +200,18 @@ test('the shell saves and opens on this machine, and the host opens targets and 
     ['open_target', { target: 'src/a.ts', cwd: '/w', reveal: true }],
     ['copy_attachment', { room: 't', path: '/Users/me/pic.png' }],
   ]);
+});
+
+test('on a Windows PC, folders here are picked in the app and files in the Windows dialog', async () => {
+  const asked = []; const dialogs = [];
+  const bridge = { shell: { pickPath: async (...args) => { dialogs.push(args); return 'C:\\key.txt'; } } };
+  const ask = async (request) => { asked.push(request); return 'D:\\work'; };
+  const shell = electronShell(bridge, { call: async () => null }, { id: 'local', owned: true, remote: false, name: 'This PC' }, ask, true);
+  assert.equal(await shell.pickFolder(), 'D:\\work');
+  assert.equal(await shell.pickPath('directory', 'Choose a worktree folder'), 'D:\\work');
+  assert.equal(await shell.pickPath('file', 'Attach a file'), 'C:\\key.txt');
+  assert.deepEqual(asked, [{ hostId: 'local', kind: 'directory', title: 'Add a workspace folder' }, { hostId: 'local', kind: 'directory', title: 'Choose a worktree folder' }]);
+  assert.deepEqual(dialogs, [['file', 'Attach a file']]);
 });
 
 test('on another machine: work goes on after quitting, paths are typed, files there stay there', async () => {
