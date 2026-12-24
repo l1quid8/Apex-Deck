@@ -90,6 +90,14 @@ test("agent and model names sit side by side with a dot separator", () => {
   assert.match(phone, /className="ph-by-sep"[^>]*>·<\/span><small>\{subtitle\}<\/small>/);
   assert.match(desktopCss, /\.speaker\s*\{[^}]*display:\s*flex;/);
   assert.match(desktopCss, /\.speaker-model\s*\{[^}]*color:\s*var\(--muted\);/);
-  assert.match(css, /\.ph-by > span\s*\{[^}]*display:\s*flex;/);
+  assert.match(phone, /<span className="ph-by-text"><span className="ph-by-name">\{title\}<\/span>/);
+  assert.match(css, /\.ph-by-text\s*\{[^}]*display:\s*flex;/);
   assert.match(css, /\.ph-by small\s*\{[^}]*text-overflow:\s*ellipsis;/);
+});
+
+// The avatar beside a reply's name is a <span class="identicon"> too, the first child of .ph-by. A rule
+// for `.ph-by > span` reaches it and beats `.identicon { display: grid }`, so its 25 squares collapse
+// to nothing and the avatar draws as an empty box (build 80). Name and model have their own class.
+test("nothing styles every span in a reply heading, so the avatar keeps its squares", () => {
+  for (const sheet of [css, themes]) assert.doesNotMatch(sheet, /\.ph-by\s*>?\s*span\b/);
 });

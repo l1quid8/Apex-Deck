@@ -45,15 +45,42 @@ export function neighbour(strip: readonly string[], key: string | null, to: "nex
 }
 
 /**
- * Things that scroll sideways, and the box you type in. A swipe that starts on one of these is
- * theirs: the bot row, a wide code block, a table, the next-step line under a reply. `data-no-swipe` marks
- * anything else that wants the gesture.
+ * Things that keep their own sideways gesture whatever their size: the box you type in, the bot row,
+ * the next-step line under a reply. `data-no-swipe` marks anything else that wants the gesture. Code
+ * and tables are not here: they keep a swipe only while they really scroll sideways (swipeBlocked).
  */
-export const SWIPE_BLOCKERS = "input, textarea, select, pre, table, .ph-crew-row, .ph-next-steps, .reply-next-steps-links, [data-no-swipe]";
+export const SWIPE_BLOCKERS = "input, textarea, select, .ph-crew-row, .ph-next-steps, .reply-next-steps-links, [data-no-swipe]";
 
-/** True when the swipe started on something that keeps its own sideways gesture. */
-export function swipeBlocked(target: { closest?(selectors: string): unknown } | null | undefined): boolean {
-  return Boolean(target && typeof target.closest === "function" && target.closest(SWIPE_BLOCKERS));
+/** What swipeBlocked reads of an element: its blockers, its widths and the box it sits in. */
+export interface SwipeTarget {
+  closest?(selectors: string): unknown;
+  scrollWidth?: number;
+  clientWidth?: number;
+  parentElement?: SwipeTarget | null;
+}
+
+/**
+ * True when the swipe started on something that keeps its own sideways gesture: one of the blockers,
+ * or anything between the finger and the swipe box that really scrolls sideways, such as a code block
+ * or a table wider than the screen, which iOS scrolls itself. Code that wraps and a table that fits
+ * don't scroll, so a swipe that starts on them moves threads. Going by tag instead stopped every swipe
+ * in a thread whose replies were long tables, though they hardly scrolled at all.
+ */
+export function swipeBlocked(
+  target: SwipeTarget | null | undefined,
+  box?: unknown,
+  overflowX: (element: SwipeTarget) => string = (element) => getComputedStyle(element as Element).overflowX,
+): boolean {
+  if (!target || typeof target.closest !== "function") return false;
+  if (target.closest(SWIPE_BLOCKERS)) return true;
+  for (let element: SwipeTarget | null | undefined = target; element && element !== box; element = element.parentElement) {
+    // Widths first: they are cheap, and most of the way up nothing is wider inside than out.
+    // One pixel is rounding, not room to scroll.
+    if ((element.scrollWidth ?? 0) <= (element.clientWidth ?? 0) + 1) continue;
+    const overflow = overflowX(element);
+    if (overflow === "auto" || overflow === "scroll") return true;
+  }
+  return false;
 }
 
 /** How wide the band is at the left edge that belongs to iOS's own back gesture. */

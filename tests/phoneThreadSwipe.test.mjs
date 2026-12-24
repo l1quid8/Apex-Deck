@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
-  EDGE_GUARD, edgeSwipe, neighbour, roomFits, stripPlace, swipeBlocked, swipeLostCapture, swipeRelease,
+  EDGE_GUARD, SWIPE_BLOCKERS, edgeSwipe, neighbour, roomFits, stripPlace, swipeBlocked, swipeLostCapture, swipeRelease,
 } from "../src/phone/threadSwipe.ts";
 
 // The strip itself — which threads a swipe moves through, and in what order — is the phone's open set:
@@ -50,16 +51,42 @@ test("a drag that is mostly up or down belongs to the messages, not the swipe", 
 });
 
 test("a swipe that starts on something that scrolls sideways is theirs", () => {
-  const insideCode = { closest: (selectors) => selectors.includes("pre") ? { tag: "pre" } : null };
   const insideBotRow = { closest: (selectors) => selectors.includes(".ph-crew-row") ? {} : null };
   const plain = { closest: () => null };
-  assert.equal(swipeBlocked(insideCode), true);
   assert.equal(swipeBlocked(insideBotRow), true);
   const onNextSteps = { closest: (selectors) => selectors.includes(".reply-next-steps-links") ? {} : null };
   assert.equal(swipeBlocked(onNextSteps), true);
   assert.equal(swipeBlocked(plain), false);
   assert.equal(swipeBlocked(null), false);
   assert.equal(swipeBlocked(undefined), false);
+});
+
+// Android Parity on build 80: one reply was the 20-row parity scorecard, four screens tall. Every touch
+// on it landed on a table, so no swipe ever left the thread, though the table hardly scrolled at all.
+// Code and tables now keep a swipe only when they really scroll sideways.
+test("code and tables keep a swipe only when they really scroll sideways", () => {
+  const scrolls = () => "auto";
+  const element = (width, room, parentElement) => ({ closest: () => null, clientWidth: width, scrollWidth: width + room, parentElement });
+  const box = element(402, 0, null);
+  const chat = element(402, 0, box);
+  const fits = element(370, 0, chat);
+  assert.equal(swipeBlocked(element(120, 0, fits), box, scrolls), false, "a table that fits is the thread's");
+  const wide = element(370, 33, chat);
+  assert.equal(swipeBlocked(element(120, 0, wide), box, scrolls), true, "a table wider than the screen scrolls itself");
+  assert.equal(swipeBlocked(element(120, 0, wide), box, () => "hidden"), false, "clipped, it can't scroll");
+  assert.equal(swipeBlocked(element(370, 1, chat), box, scrolls), false, "a rounding pixel is not room to scroll");
+  // Only what lies between the finger and the swipe box counts.
+  const outside = element(402, 50, null);
+  const inner = element(402, 0, outside);
+  assert.equal(swipeBlocked(element(120, 0, inner), inner, scrolls), false);
+});
+
+test("code wraps and a table heading wraps on the phone, so neither scrolls sideways when its words fit", () => {
+  const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const phone = readFileSync(new URL("../src/phone/phone.css", import.meta.url), "utf8");
+  assert.match(styles, /\.md-code pre code\s*\{[^}]*white-space:\s*pre-wrap;/);
+  assert.match(phone, /\.ph-md \.md-table th\s*\{[^}]*white-space:\s*normal;/);
+  assert.doesNotMatch(SWIPE_BLOCKERS, /(^|,\s*)(pre|table)(\s*,|$)/);
 });
 
 test("the left edge stays iOS's back gesture", () => {
