@@ -1,6 +1,8 @@
 // Speech for the voice call: listening turns the voice into text on this device, and speaking reads replies aloud.
 // Only the text ever leaves the device; the assistant never receives audio.
 
+import { isSpeechRecognitionNativeOnly } from "./phone/capabilities.ts";
+
 export type Speech = {
   canListen: boolean;
   /** Resolves with the final text once the person stops talking. `onPartial` gets the words so far. */
@@ -133,7 +135,10 @@ export function bestVoice<T extends VoiceInfo>(voices: T[], lang = "en-US"): T |
 export function getSpeech(): Speech {
   const win = globalThis as unknown as Record<string, unknown>;
   const plugin = (win.Capacitor as { Plugins?: { SpeechRecognition?: CapacitorSpeech } } | undefined)?.Plugins?.SpeechRecognition;
-  const Recognition = (win.SpeechRecognition ?? win.webkitSpeechRecognition) as (new () => WebRecognizer) | undefined;
+  const allowWebFallback = !isSpeechRecognitionNativeOnly();
+  const Recognition = allowWebFallback
+    ? ((win.SpeechRecognition ?? win.webkitSpeechRecognition) as (new () => WebRecognizer) | undefined)
+    : undefined;
   const synth = win.speechSynthesis as { speak(u: unknown): void; cancel(): void; getVoices?(): VoiceInfo[] } | undefined;
   const Utterance = win.SpeechSynthesisUtterance as (new (text: string) => { onend: (() => void) | null; onerror: (() => void) | null; voice?: unknown; rate?: number; pitch?: number; lang?: string }) | undefined;
 
