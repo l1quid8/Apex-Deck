@@ -9,6 +9,7 @@ import "../appearance-settings.css";
 import "../bot-chip-styles.css";
 import "../thinkingGlyph.css";
 import { PhoneApp } from "./PhoneApp";
+import { keyboardLayoutMode } from "./androidNavigation";
 import { watchPhoneTransparency, type PhoneTransparency } from "./appearance";
 // Phone overrides follow the shared components' styles in both dev and bundled builds.
 import "./phone.css";
@@ -18,12 +19,15 @@ import "./phone-themes.css";
 
 const root = document.documentElement;
 const view = window.visualViewport;
+const layoutMode = Capacitor.isPluginAvailable("Keyboard")
+  ? keyboardLayoutMode(Capacitor.getPlatform())
+  : "viewport";
 
 if (Capacitor.isPluginAvailable("ApexAppearance")) {
   watchPhoneTransparency(registerPlugin<PhoneTransparency>("ApexAppearance"), reduced => root.toggleAttribute("data-phone-solid", reduced));
 }
 
-if (Capacitor.isPluginAvailable("Keyboard")) {
+if (layoutMode === "ios-manual") {
   // In the iPhone app the web view is the screen's root view, so iOS resets
   // any size the Keyboard plugin gives it ("native" resize never stuck, and
   // the keyboard covered the composer). capacitor.config.json sets resize
@@ -49,6 +53,43 @@ if (Capacitor.isPluginAvailable("Keyboard")) {
   window.addEventListener("scroll", () => {
     if (window.scrollY !== 0) window.scrollTo(0, 0);
   });
+} else if (layoutMode === "android-resize") {
+  // On Android, the OS/WebView resizes the layout viewport when the keyboard
+  // opens, so subtracting keyboardHeight from window.innerHeight double-shrinks
+  // the screen. Keyboard.setAccessoryBarVisible is also unimplemented on Android.
+  let keyboardVisible = false;
+  const syncViewport = (visible = keyboardVisible) => {
+    keyboardVisible = visible;
+    const viewportHeight = view ? view.height : window.innerHeight;
+    const shrunkByKeyboard = window.innerHeight - viewportHeight > 120;
+    const open = visible || shrunkByKeyboard;
+    if (shrunkByKeyboard && view) root.style.setProperty("--ph-height", `${view.height}px`);
+    else root.style.removeProperty("--ph-height");
+    root.toggleAttribute("data-keyboard", open);
+    if (window.scrollY !== 0) window.scrollTo(0, 0);
+  };
+  const onResize = () => syncViewport();
+  const onScroll = () => {
+    if (window.scrollY !== 0) window.scrollTo(0, 0);
+  };
+  const listeners = [
+    Keyboard.addListener("keyboardWillShow", () => syncViewport(true)),
+    Keyboard.addListener("keyboardDidShow", () => syncViewport(true)),
+    Keyboard.addListener("keyboardWillHide", () => syncViewport(false)),
+    Keyboard.addListener("keyboardDidHide", () => syncViewport(false)),
+  ];
+  window.addEventListener("resize", onResize);
+  window.addEventListener("scroll", onScroll);
+  view?.addEventListener("resize", onResize);
+  view?.addEventListener("scroll", onScroll);
+  window.addEventListener("pagehide", () => {
+    for (const pending of listeners) void pending.then((handle) => handle.remove()).catch(() => {});
+    window.removeEventListener("resize", onResize);
+    window.removeEventListener("scroll", onScroll);
+    view?.removeEventListener("resize", onResize);
+    view?.removeEventListener("scroll", onScroll);
+  }, { once: true });
+  syncViewport(false);
 } else if (view) {
   // In Safari the keyboard is laid over the page instead of shrinking it.
   // Keep the app the height that's still visible, so the composer sits on

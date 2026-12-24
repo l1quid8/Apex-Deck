@@ -7,6 +7,7 @@ import type { PtySummary } from "../backend";
 import type { PhoneHost } from "../phoneBackend";
 import { nextTitle } from "../terminalTitle";
 import { copyText } from "../copyText";
+import { useBackLayer } from "../backLayers";
 import { age, appendTail, askLine, arrowCode, controlCode, dotState, fromPhone, groupForSheet, isYesNo, lastLine, nextDotChange, questionText, closedKey, readClosed, readTerminalCache, stripAnsi, stripOrder, swipeIntent, writeTerminalCache, type PhoneTerminal as PhoneTerminalInfo } from "./phoneTerminals";
 import { copyLastOutput, endTerminal, renameTerminal, resizePhoneTerminal } from "./terminalActions";
 import { Check, ChevronDown, Plus, X } from "./icons";
@@ -91,6 +92,7 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
   useEffect(() => { if (openSwitcher) { setQuery(""); setSheet("list"); onSwitcherOpened?.(); } }, [openSwitcher]);
   useEffect(() => { setSheetPortal(termRoot.current?.closest(".phone-frame") ?? null); }, []);
   useEffect(() => { sheetDialog.current?.focus(); }, [sheet, sheetPortal]);
+  useBackLayer(() => setSheet(null), sheet === "list" || (sheet === "menu" && target !== null));
   useEffect(() => { if (resumeSignal && view.kind === "home" && lastTerminal) setView(lastTerminal); }, [resumeSignal]);
   useEffect(() => { if (homeSignal) setView({ kind: "home" }); }, [homeSignal]);
   useEffect(() => { onViewingChange?.(view.kind === "terminal"); }, [view.kind]);

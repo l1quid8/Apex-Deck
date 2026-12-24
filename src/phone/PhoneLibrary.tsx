@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useBackLayer } from "../backLayers";
 import type { Backend, LibraryItem } from "../backend";
 import { botsIn, filterLibrary, isAudioItem, isPictureItem, isVideoItem, itemKey, threadExists, workspaceForRoom, workspacesIn, type LibraryFilter, type LibraryThread, type MachineItem } from "../library";
 import { mediaType } from "../media/kinds";
@@ -203,6 +204,7 @@ function PhoneLibraryViewer({ item, backend, machine, threads, workspaceName, on
   const [busy, setBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<unknown>(null);
   const openable = threadExists(item.room, threads);
+  useBackLayer(() => { if (confirming && !busy) setConfirming(false); else onClose(); });
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const pointers = useRef(new Map<number, { x: number; y: number }>());

@@ -2,6 +2,7 @@
 // tile that says why when one can't load, and a full-screen view on tap.
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { useBackLayer } from "../backLayers";
 import { pathBase } from "../paths";
 import { pictureError } from "./pictureRules";
 
@@ -54,6 +55,7 @@ function Picture({ path, read, blocked, onOpen }: { path: string; read: Props["r
 /** The picture filling the screen. A tap on the picture shows it at full size; Done or a tap around it closes. */
 function PictureViewer({ url, name, onClose }: { url: string; name: string; onClose(): void }) {
   const [actual, setActual] = useState(false);
+  useBackLayer(onClose);
   useEffect(() => {
     const key = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
     window.addEventListener("keydown", key);

@@ -9,6 +9,7 @@ import type { RoomOptions, Worktree, WorktreeAdd, WorktreeList } from "../types"
 import { worktreeErrorMessage } from "../RightWorktrees";
 import { mountWorktree } from "../worktreeMount";
 import { copyText } from "../copyText";
+import { useBackLayer } from "../backLayers";
 import { folderOverride, preferredFolder, useWorktreePreferences } from "../worktreePreferences";
 import { hasChanges, projectTop, samePath, shortPath, startFrom, tailPath, worktreeActions, worktreeName, worktreeRow } from "./worktrees";
 
@@ -164,6 +165,7 @@ export function WorktreesPane(props: {
     }
     setDragX(Math.max(0, dx));
   };
+  useBackLayer(props.onClose);
   const up = () => { const far = dragX > 80; drag.current = null; setDragX(0); if (far) props.onClose(); };
 
   const items = listing?.items ?? [];
@@ -314,6 +316,7 @@ function SheetRow({ label, detail, danger, disabled, onClick }: { label: string;
 function PaneSheet({ title, onClose, children }: { title: string; onClose(): void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => { ref.current?.focus(); }, []);
+  useBackLayer(onClose);
   return (
     <div className="ph-sheet-back ph-wt-over" onClick={onClose}>
       <div className="ph-sheet" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} ref={ref} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>

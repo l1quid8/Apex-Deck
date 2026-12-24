@@ -167,7 +167,9 @@ import { removeProjectFrom, removeProjectWords, restoreProjectTo, type RemovedPr
 import { serialEdits, stopProjectPanes } from "./sessionEdits";
 import { UNDO_MS } from "../closing";
 import type { PhoneLibraryMachine } from "./libraryMachines";
-import { identityFor, parsePairingLink, scansAtLaunch, startPairing, withPairedMachine, type Paired } from "./pairing";
+import { identityFor, pairingDeviceLabel, parsePairingLink, scansAtLaunch, startPairing, withPairedMachine, type Paired } from "./pairing";
+import { resolveBackAction } from "./androidNavigation";
+import { backLayers, useBackLayer } from "../backLayers";
 import { createPairingGate, openIncomingLinks, reserveLocal, routePairingLink, settlePairing, shouldAutoScan, takeScan, type LinkOutcome, type PairingGate } from "./incomingLinks";
 import { ScanCodeButton } from "./ScanCodeButton";
 import { qrScanner } from "./remotePlugin";
@@ -563,6 +565,7 @@ export function PhoneApp() {
     automaticReady.current = startAutomatic(plugin);
   }
   const ready = automaticReady.current;
+  const deviceLabel = useMemo(() => pairingDeviceLabel(Capacitor.getPlatform()), []);
   const ssh = useMemo(() => sshPlugin(), []);
   /** Add a machine over SSH. Lives here so the run outlasts the sheet it started in. */
   const sshRuns = useMemo<SetupRuns | null>(() => (ssh && plugin ? setupRuns(() => ({
@@ -578,7 +581,7 @@ export function PhoneApp() {
       let stopped = false;
       ready.then(() => {
         if (stopped) return;
-        attempt = startPairing(plugin, link, "iPhone", (state) => {
+        attempt = startPairing(plugin, link, deviceLabel, (state) => {
           if (state.kind === "code") onCode(state.code).catch((error: Error) => { attempt?.cancel(); settle.reject(error); });
           else if (state.kind === "done") settle.resolve(state.paired);
           else if (state.kind === "failed") settle.reject(new Error(state.message));
@@ -874,7 +877,7 @@ export function PhoneApp() {
   useEffect(() => {
     const linkTo = (machine: Machine): Connect => {
       if (!isPaired(machine)) return webSocketConnect(machine.url);
-      if (!plugin) return () => Promise.reject(new FinalError(`${machine.name} was paired by QR code. Open it from the Apex Deck iPhone app.`));
+      if (!plugin) return () => Promise.reject(new FinalError(`${machine.name} was paired by QR code. Open it from the Apex Deck mobile app.`));
       const target = () => {
         const saved = machinesRef.current.find((item) => item.id === machine.id);
         return saved && isPaired(saved) ? saved : machine;
@@ -3632,6 +3635,54 @@ export function PhoneApp() {
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
   const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
   const covered = showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  // These two aren't Sheets, so they join Back's layers here.
+  useBackLayer(() => setRunnerDiff(null), runnerDiff !== null);
+  useBackLayer(() => setAssistantWorkspaceId(null), Boolean(assistantWorkspace && assistantWorkspaceHost));
+  const backHandlerRef = useRef<() => void>(() => {});
+  backHandlerRef.current = () => {
+    const action = resolveBackAction({
+      keyboardOpen: typeof document !== "undefined" && document.documentElement.hasAttribute("data-keyboard"),
+      layerOpen: backLayers.open,
+      inChat,
+      tab,
+      terminalViewing,
+      financePage,
+    });
+    switch (action) {
+      case "dismiss-keyboard":
+        (document.activeElement as HTMLElement | null)?.blur?.();
+        return;
+      case "close-layer": backLayers.closeTop(); return;
+      case "close-chat": {
+        const returnToAlfred = fromAlfred;
+        setOpenId(null);
+        setSheet(null);
+        setQuestionLink(null);
+        threadFromAlfred.current = null;
+        if (returnToAlfred) {
+          if (questionLink) personalCollection.select(questionLink.assistant);
+          setTab("alfred");
+        }
+        return;
+      }
+      case "tab-computer": setTab("computer"); return;
+      case "tab-machine-or-machines": setTab(selectedMachine ? "machine" : "machines"); return;
+      case "tab-machines": setTab("machines"); return;
+      case "tab-settings": setTab("settings"); return;
+      case "tab-settings-return": setTab(settingsReturn.current); return;
+      case "tab-machines-return": setOpenId(null); setSheet(null); setTab(machinesReturn.current); return;
+      case "terminal-home": setTerminalHomeSignal((n) => n + 1); return;
+      case "tab-tasks-return": setTab(tasksReturn.current); return;
+      case "finance-home": setFinancePage("home"); return;
+      case "tab-more": setTab("more"); return;
+      case "minimize": void App.minimizeApp().catch(() => {}); return;
+    }
+  };
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== "android") return;
+    const handle = App.addListener("backButton", () => backHandlerRef.current());
+    return () => { void handle.then((listener) => listener.remove()).catch(() => {}); };
+  }, []);
   const cardHostId = openRoom && cardHost && cardConnection?.status.kind === "connected"
     && !openChat?.movedTo && !openChat?.promotedTo && !openChat?.trashedAt && !openChat?.archived
     ? JSON.stringify([isPaired(cardHost.machine) ? cardHost.machine.hostEndpointId : cardHost.machine.id, cardConnection.status.hostId]) : undefined;
@@ -4467,7 +4518,7 @@ export function PhoneApp() {
           /></div>)}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
-            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label="iPhone" ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
+            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
               const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, pairedAt: Date.now() };
               setMachines((list) => { try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; } });
               settle("paired", false);
@@ -5114,6 +5165,7 @@ function Sheet({ title, tag, onClose, children, variant, pull }: { title: string
   const pullPreview = pull?.preview;
   const preview = !!pullPreview;
   const fromPreview = useRef(preview);
+  useBackLayer(onClose, !preview);
   useLayoutEffect(() => {
     const sheet = ref.current;
     if (!pullPreview || !sheet) return;
@@ -5666,6 +5718,7 @@ function ThreadView(props: {
   const cut = Object.entries(props.cut);
   // Steer now's question opens at the bottom of the chat; bring it above the message box.
   const steerRef = useRef<HTMLDivElement>(null);
+  useBackLayer(() => props.onSteerAsk(null), props.queued.some((item) => item.id === props.steerAsk));
   useEffect(() => { if (props.steerAsk !== null) steerRef.current?.scrollIntoView({ block: "nearest" }); }, [props.steerAsk]);
   // The keyboard, or a taller message box, shortens the chat from below. If you were at the end,
   // keep the end in view, as Messages does, instead of letting the newest messages slide under the box.
@@ -6566,7 +6619,7 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
           {machines.length > 0 && <button type="button" className="ph-plain ph-wide" onClick={() => setAdding(false)}>Cancel</button>}
         </form>
       )}
-      <p className="ph-foot">{how === "address" ? "The token works like a password. It stays on this phone." : "Pairing keys stay in this phone's Keychain."}</p>
+      <p className="ph-foot">{how === "address" ? "The token works like a password. It stays on this phone." : `Pairing keys stay in this phone's ${Capacitor.getPlatform() === "android" ? "Keystore" : "Keychain"}.`}</p>
     </main>
   );
 }

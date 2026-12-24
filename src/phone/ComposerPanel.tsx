@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Camera, ChevronRight, Copy, Files, Folder, Image, Plan, Plug, X } from "./icons";
+import { useBackLayer } from "../backLayers";
 import { panelDrag, type PanelDetent } from "./composerPanelModel";
 
 export type ComposerAttachment = { id: string; name: string; bytes: Uint8Array; type?: string };
@@ -27,6 +28,7 @@ type Picker = "camera" | "photos" | "files";
 
 export function ComposerPanel(props: ComposerPanelProps) {
   const [detent, setDetent] = useState<PanelDetent>("compact");
+  useBackLayer(props.onClose);
   const [dragStart, setDragStart] = useState<number | null>(null);
   const [previews, setPreviews] = useState<{ id: string; url: string }[]>([]);
   const suppressGripClick = useRef(false);
