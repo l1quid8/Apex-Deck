@@ -78,6 +78,16 @@ pub fn find_udid(devices_json: &str, name: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// Whether the simulator with this udid is up in any way (booted, booting or
+/// shutting down), from `simctl list devices -j`.
+pub fn is_running(devices_json: &str, udid: &str) -> bool {
+    let Ok(list) = serde_json::from_str::<Value>(devices_json) else { return false };
+    list["devices"].as_object().into_iter().flat_map(|groups| groups.values())
+        .filter_map(Value::as_array)
+        .flatten()
+        .any(|d| d["udid"] == udid && d["state"].as_str().is_some_and(|state| state != "Shutdown"))
+}
+
 /// The screen size in points, from the first root of `describe-ui`.
 pub fn root_points(describe_json: &str) -> Option<(f64, f64)> {
     let tree: Value = serde_json::from_str(describe_json).ok()?;
