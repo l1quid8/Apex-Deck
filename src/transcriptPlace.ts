@@ -172,3 +172,23 @@ export function applyReadingPlace(
   );
   return true;
 }
+
+/** The parts of an element the wheel check reads. */
+export interface ScrollNode {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  parentElement: ScrollNode | null;
+}
+
+/**
+ * Whether an upward wheel that started on `target` is taken by a scrollable box
+ * nested inside `scroller` (a box that can still scroll up), so the transcript
+ * itself does not move and should keep following the newest output.
+ */
+export function nestedScrollTakesWheelUp<T extends ScrollNode>(target: T | null, scroller: T, overflowY: (node: T) => string): boolean {
+  for (let node: ScrollNode | null = target; node && node !== scroller; node = node.parentElement) {
+    if (node.scrollTop > 0 && node.scrollHeight > node.clientHeight && /^(auto|scroll|overlay)$/.test(overflowY(node as T))) return true;
+  }
+  return false;
+}
