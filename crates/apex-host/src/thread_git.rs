@@ -352,14 +352,9 @@ impl ThreadGit {
     pub(crate) fn for_rooms<'a>(&self, ids: impl Iterator<Item=&'a str>) -> Result<Vec<(String, Workflow)>, String> {
         self.edit(|rooms| Ok(ids.filter_map(|id| rooms.get(id).map(|w| (id.to_owned(), w.clone()))).collect()))
     }
-    pub(crate) fn rooms_with_pr(&self) -> Result<std::collections::HashSet<String>, String> {
-        self.edit(|rooms| {
-            Ok(rooms
-                .iter()
-                .filter(|(_, w)| w.pr.is_some())
-                .map(|(id, _)| id.clone())
-                .collect())
-        })
+    /// Every thread's pull request here, whatever its merge is doing.
+    pub(crate) fn pulls(&self) -> Result<Vec<crate::thread_pulls::Note>, String> {
+        self.edit(|rooms| Ok(rooms.iter().filter_map(|(room, w)| crate::thread_pulls::Note::of(room, w)).collect()))
     }
     pub fn pending(&self) -> Result<Vec<(String, Workflow)>, String> {
         self.edit(|r| {

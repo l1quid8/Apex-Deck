@@ -2,7 +2,9 @@
 // no boxes or borders, one dot per row for its state, and projects under the machine they run on.
 
 import { useRef, type ReactNode } from "react";
+import { PullMark } from "../PullMark";
 import { workspaceHost } from "../hostSession";
+import { pullUrl, pullWords, type ThreadPull } from "../pullRequest.ts";
 import { ageWords, type ProjectBlock, type SidebarSections } from "../sidebarModel";
 import { projectSubThreads, subThreadKey, topLevelThreadCount } from "../subThreads.ts";
 import type { LinkView } from "../phoneRules";
@@ -79,6 +81,18 @@ function Dot({ state, said }: { state: ThreadState["dot"]; said: boolean }) {
   return said ? <i className={`ph-tl-dot ${state}`} aria-hidden="true" /> : <i className={`ph-tl-dot ${state}`} role="img" aria-label={DOT_WORDS[state]} />;
 }
 
+/** A row and its pull request, which is a tap of its own: one button can't hold another, so this one lies
+    over the mark the row draws. */
+export function WithPull({ pull, children }: { pull?: ThreadPull; children: ReactNode }) {
+  if (!pull) return children;
+  return (
+    <div className="ph-tl-row">
+      {children}
+      <button type="button" className="ph-tl-pull" aria-label={`Open ${pullWords(pull)}`} onClick={() => window.open(pullUrl(pull), "_blank", "noopener")} />
+    </div>
+  );
+}
+
 export function ThreadList({ sections, workspaces, links, folded, draft, waiting, busy, nameOf, loaded, covered, now, machineIcon, onToggle, onOpen, onNew, onPick, onThreadMenu, onProjectMenu, onMachines, onRetry, archived, onArchived, chats, fromChats = [] }: ThreadListProps) {
   const press = useLongPress();
   const workspaceOf = (pane: Pane) => workspaces.find((item) => item.id === pane.workspaceId);
@@ -106,7 +120,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
     const flatChild = !inside && !sub && Boolean(pane.parentId);
     // A sub-thread steps in past a muted ↳ that sits where its siblings' titles start; its dot keeps the shared column.
     const rowBtn = (
-      <button key={pane.id} type="button" className={sub?.isChild ? "ph-tl-thread ph-tl-sub" : "ph-tl-thread"}
+      <button type="button" className={sub?.isChild ? "ph-tl-thread ph-tl-sub" : "ph-tl-thread"}
         data-sub-thread={sub?.isChild || flatChild ? "true" : undefined}
         {...press.bind(() => onThreadMenu(pane.id))} onClick={() => { if (!press.held.current) onOpen(pane.id); }}>
         {sub?.isChild && <SubMark className="ph-tl-sub-mark" />}
@@ -122,9 +136,11 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
             <span className="ph-tl-where">{workspace?.name ?? ""}</span>
           </span>
         )}
+        {pane.pr && <PullMark pull={pane.pr} />}
       </button>
     );
-    if (!sub?.childCount || !sub.foldKey) return rowBtn;
+    const row = <WithPull key={pane.id} pull={pane.pr}>{rowBtn}</WithPull>;
+    if (!sub?.childCount || !sub.foldKey) return row;
     // The disclosure hangs in the margin before the dot, so the parent's title stays in line with its siblings.
     return (
       <div key={pane.id} className="ph-tl-parent">
@@ -134,7 +150,7 @@ export function ThreadList({ sections, workspaces, links, folded, draft, waiting
           onClick={() => onToggle(sub.foldKey!)}>
           <ChevronRight size={13} />
         </button>
-        {rowBtn}
+        {row}
       </div>
     );
   };

@@ -275,8 +275,8 @@ pub(crate) fn create_pr_args(
     ]
 }
 
-/// Parse a positive GitHub PR number from a single `https://github.com/<owner>/<repo>/pull/<n>` URL.
-pub(crate) fn pr_number_in_url(text: &str) -> Option<u64> {
+/// The repository and number in a single `https://github.com/<owner>/<repo>/pull/<n>` URL.
+pub(crate) fn pull_in_url(text: &str) -> Option<(String, u64)> {
     let trimmed = text
         .trim()
         .trim_end_matches(|c: char| matches!(c, '.' | ',' | ')' | '>' | ']' | ';' | '"'));
@@ -289,7 +289,8 @@ pub(crate) fn pr_number_in_url(text: &str) -> Option<u64> {
     if parts.next()? != "pull" {
         return None;
     }
-    if !crate::merged_task_folders::valid_repo(&format!("{owner}/{repo}")) {
+    let repo = format!("{owner}/{repo}");
+    if !crate::merged_task_folders::valid_repo(&repo) {
         return None;
     }
     let tail = parts.next()?;
@@ -297,19 +298,19 @@ pub(crate) fn pr_number_in_url(text: &str) -> Option<u64> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    digits.parse::<u64>().ok().filter(|&n| n > 0)
+    digits.parse::<u64>().ok().filter(|&n| n > 0).map(|number| (repo, number))
 }
 
-/// Extract a GitHub PR number from command output (`gh pr create` or Deck's `open_pull_request`).
-pub(crate) fn output_pr_number(output: &str) -> Option<u64> {
+/// The pull request named in command output (`gh pr create`, the Git panel or Deck's `open_pull_request`).
+pub(crate) fn output_pull(output: &str) -> Option<(String, u64)> {
     for line in output.lines() {
         let trimmed = line.trim();
         let candidate = trimmed
             .strip_prefix("Created PR:")
             .or_else(|| trimmed.strip_prefix("PR:"))
             .unwrap_or(trimmed);
-        if let Some(number) = pr_number_in_url(candidate) {
-            return Some(number);
+        if let Some(pull) = pull_in_url(candidate) {
+            return Some(pull);
         }
     }
     None
@@ -414,14 +415,15 @@ pub(crate) fn command_creates_pr(command: &str) -> bool {
     })
 }
 
-/// Whether a completed agent command step created a GitHub pull request.
-pub(crate) fn step_sent_pr(step: &apex_core::work_steps::WorkStep) -> bool {
+/// The GitHub pull request a completed agent command step created.
+pub(crate) fn step_pull(step: &apex_core::work_steps::WorkStep) -> Option<(String, u64)> {
     use apex_core::work_steps::{StepKind, StepStatus};
-    step.kind == StepKind::Command
+    (step.kind == StepKind::Command
         && step.status == StepStatus::Done
         && step.exit_code.is_none_or(|code| code == 0)
-        && command_creates_pr(&step.detail)
-        && step.output.as_deref().and_then(output_pr_number).is_some()
+        && command_creates_pr(&step.detail))
+    .then(|| step.output.as_deref().and_then(output_pull))
+    .flatten()
 }
 
 /// Push `head` to `refs/heads/<branch>` and open a pull request on GitHub
@@ -637,12 +639,12 @@ mod tests {
     fn pr_url_and_step_detection_match_real_gh_pr_create_only() {
         use apex_core::work_steps::{StepKind, StepStatus, WorkStep};
 
-        assert_eq!(pr_number_in_url("https://github.com/org/repo/pull/42"), Some(42));
-        assert_eq!(pr_number_in_url("https://github.com/org/repo/pull/42/files"), Some(42));
-        assert_eq!(pr_number_in_url("https://github.com/org/repo/issues/42"), None);
-        assert_eq!(pr_number_in_url("https://example.com/org/repo/pull/42"), None);
-        assert_eq!(output_pr_number("Created PR: https://github.com/org/repo/pull/99\n"), Some(99));
-        assert_eq!(output_pr_number("Creating pull request...\nhttps://github.com/org/repo/pull/100\n"), Some(100));
+        assert_eq!(pull_in_url("https://github.com/org/repo/pull/42"), Some(("org/repo".into(), 42)));
+        assert_eq!(pull_in_url("https://github.com/org/repo/pull/42/files"), Some(("org/repo".into(), 42)));
+        assert_eq!(pull_in_url("https://github.com/org/repo/issues/42"), None);
+        assert_eq!(pull_in_url("https://example.com/org/repo/pull/42"), None);
+        assert_eq!(output_pull("Created PR: https://github.com/org/repo/pull/99\n"), Some(("org/repo".into(), 99)));
+        assert_eq!(output_pull("Creating pull request...\nhttps://github.com/org/repo/pull/100\n"), Some(("org/repo".into(), 100)));
 
         assert!(command_creates_pr("gh pr create --title foo --body bar"));
         assert!(command_creates_pr("cd /tmp/wt && GH_HOST=github.com /opt/homebrew/bin/gh pr create --fill"));
@@ -664,10 +666,10 @@ mod tests {
             duration_ms: None,
             output_cut: false,
         };
-        assert!(step_sent_pr(&mk("gh pr create --fill", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Done, Some(0))));
-        assert!(!step_sent_pr(&mk("gh pr create --fill", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Running, None)));
-        assert!(!step_sent_pr(&mk("gh pr create --fill", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Done, Some(1))));
-        assert!(!step_sent_pr(&mk("gh pr create --help", Some("Create a pull request on GitHub\n"), StepStatus::Done, Some(0))));
-        assert!(!step_sent_pr(&mk("git grep 'gh pr create'", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Done, Some(0))));
+        assert_eq!(step_pull(&mk("gh pr create --fill", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Done, Some(0))), Some(("org/repo".into(), 7)));
+        assert_eq!(step_pull(&mk("gh pr create --fill", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Running, None)), None);
+        assert_eq!(step_pull(&mk("gh pr create --fill", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Done, Some(1))), None);
+        assert_eq!(step_pull(&mk("gh pr create --help", Some("Create a pull request on GitHub\n"), StepStatus::Done, Some(0))), None);
+        assert_eq!(step_pull(&mk("git grep 'gh pr create'", Some("https://github.com/org/repo/pull/7\n"), StepStatus::Done, Some(0))), None);
     }
 }

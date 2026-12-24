@@ -98,6 +98,7 @@ import { chooseOutcome, pickerMatches, pickerRows, workInRows, type PickerRow } 
 import { buildNotice, dotState, helperNotice } from "../hostFacts";
 import type { HostConnection } from "../hostConnections";
 import { workspaceFamily, workspaceHost } from "../hostSession";
+import { PullMark } from "../PullMark";
 import { openPhoneHost, type PhoneHost } from "../phoneBackend";
 import { PhoneTerminal } from "./PhoneTerminal";
 import { phoneShell } from "../phoneShell";
@@ -128,7 +129,7 @@ import { PairSheet } from "./PairSheet";
 import { PhoneLibrary } from "./PhoneLibrary";
 import { ComposerPanel, type ComposerAttachment } from "./ComposerPanel";
 import { composerPlanDisabledReason, readCapturedFiles, readClipboardFiles, setPlanBeforeContinuation } from "./composerPanelModel";
-import { ThreadList } from "./ThreadList";
+import { ThreadList, WithPull } from "./ThreadList";
 import { chatOutboxRows, chatRights, chatRoute, machineThreadKey, pickOpenPane, projectChats, threadKey, type ChatRights } from "./chatRoutes";
 import { parseAbandon, promoteHolds, promoteKey, promoteRequest, readPromoteTickets, settleForPromote, withoutTicket, writePromoteTickets } from "../chatPromote.ts";
 import { CHAT_CATALOG_KEY, LEGACY_GATEWAY_KEY, LEGACY_HISTORY_KEY, botNames, chatRows, chatTitle, findRoom, legacyChats, legacyEntries, newChatStart, parseChatEntry, parseChatList, parseChatProfiles, promotedWork, readCatalog, rememberLast, withListedChatResponse, withoutHosts, withRoom, type ChatCatalog, type ChatEntry, type ChatProfile, type LegacyChat } from "../chatCatalog";
@@ -206,7 +207,7 @@ import { PhoneMore } from "./PhoneMore";
 import { PhoneUsage } from "./PhoneUsage";
 import { PhoneFinance, type FinancePage } from "./PhoneFinance";
 import { loadFinanceShowBalances, saveFinanceShowBalances } from "./financePrivacy";
-import { placeToRestore, type ReadingPlace } from "./readingPlace";
+import { applyReadingPlace, isAtBottom, placeToRestore, readReadingPlace, type ReadingPlace } from "../transcriptPlace";
 import { agentLabel, copiesUnderOriginals, copyOriginalId } from "../copyNames";
 
 const NO_ASKS: ThreadAsks = { questions: [], offer: null };
@@ -3680,11 +3681,12 @@ export function PhoneApp() {
     rows: promotedWork(chatView, hostId)
       .filter(row => !panes.some(pane => pane.id === row.id && sessionHost(pane) === hostId))
       .map((row) => (
-      <button key={row.id} type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
+      <WithPull key={row.id} pull={row.pr}><button type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
         onContextMenu={(event) => { event.preventDefault(); setChatSheet({ kind: "work-menu", hostId: row.hostId, id: row.id }); }}>
         <span className="ph-tl-l1"><span className="ph-tl-name">{row.title}</span><span className="ph-tl-age">{row.updatedAt ? ageWords(Date.now() - row.updatedAt) : "New"}</span></span>
         <span className="ph-tl-l2"><span className="ph-tl-where">{row.promotedFrom ? "From a chat · " : "Work · "}{row.folderName ?? row.cwd}</span></span>
-      </button>
+        {row.pr && <PullMark pull={row.pr} />}
+      </button></WithPull>
     )),
   })).filter((item) => item.rows.length > 0);
   /** The chat a sheet acts on: the one it was opened for from the list, else the open chat. */
@@ -5662,6 +5664,14 @@ function ThreadView(props: {
   // The keyboard, or a taller message box, shortens the chat from below. If you were at the end,
   // keep the end in view, as Messages does, instead of letting the newest messages slide under the box.
   const chatRef = useRef<HTMLElement>(null);
+  const chatContentRef = useRef<HTMLDivElement>(null);
+  const jumpingRef = useRef(false);
+  const jumpTimerRef = useRef<number | null>(null);
+  const clearJump = () => {
+    jumpingRef.current = false;
+    if (jumpTimerRef.current !== null) { window.clearTimeout(jumpTimerRef.current); jumpTimerRef.current = null; }
+  };
+  useEffect(() => () => clearJump(), []);
   const resizedRef = useRef(props.onResized);
   resizedRef.current = props.onResized;
   useEffect(() => {
@@ -5669,6 +5679,7 @@ function ThreadView(props: {
     if (!box) return;
     const watch = new ResizeObserver(() => resizedRef.current(box));
     watch.observe(box);
+    if (chatContentRef.current) watch.observe(chatContentRef.current);
     return () => watch.disconnect();
   }, []);
   // ---- Where you were reading ------------------------------------------------------------------
@@ -5680,13 +5691,11 @@ function ThreadView(props: {
   const places = props.places;
   const restoredFor = useRef<string | null>(null);
   const rememberPlace = (box: HTMLElement) => {
-    if (restoredFor.current !== placeKey) return;
+    if (restoredFor.current !== placeKey || jumpingRef.current) return;
     // At the end there is no place to keep: the thread follows the newest message from there.
-    if (box.scrollHeight - box.scrollTop - box.clientHeight < 80) { places.delete(placeKey); return; }
-    const top = [...box.querySelectorAll<HTMLElement>("[data-seq]")].find((el) => el.offsetTop + el.offsetHeight > box.scrollTop + 1);
-    const seq = Number(top?.dataset.seq);
-    if (!top || !Number.isFinite(seq)) return;
-    places.set(placeKey, { seq, gap: top.offsetTop - box.scrollTop });
+    const place = readReadingPlace(box);
+    if (!place) { places.delete(placeKey); return; }
+    places.set(placeKey, place);
   };
   useLayoutEffect(() => {
     const box = chatRef.current;
@@ -5694,8 +5703,7 @@ function ThreadView(props: {
     const place = placeToRestore(places.get(placeKey), props.messages.map((message) => message.seq));
     // Its replies are still arriving: this runs again when they do, and until then nothing moves.
     if (place === "wait") return;
-    const at = place === "end" ? null : box.querySelector<HTMLElement>(`[data-seq="${place.seq}"]`);
-    if (place !== "end" && at) { box.scrollTop = at.offsetTop - place.gap; props.onScrolled(false); }
+    if (place !== "end" && applyReadingPlace(box, place)) { props.onScrolled(false); }
     // Hand the thread back to following the newest message; the thread scrolls there as it does for new replies.
     else { places.delete(placeKey); props.onScrolled(true); }
     restoredFor.current = placeKey;
@@ -5722,10 +5730,10 @@ function ThreadView(props: {
   const measure = (box: HTMLElement) => {
     const gap = box.scrollHeight - box.scrollTop - box.clientHeight;
     setFar(gap > box.clientHeight);
-    if (gap < 80) setSeenAt(null);
+    if (isAtBottom(box.scrollTop, box.scrollHeight, box.clientHeight)) setSeenAt(null);
     else setSeenAt((seen) => seen ?? lastSeqRef.current);
   };
-  useEffect(() => { setFar(false); setSeenAt(null); }, [placeKey]);
+  useEffect(() => { clearJump(); setFar(false); setSeenAt(null); }, [placeKey]);
   // A thread that opens away from the end, or grows while you read, fires no scroll of its own.
   useEffect(() => {
     const frame = requestAnimationFrame(() => { if (chatRef.current) measure(chatRef.current); });
@@ -5734,8 +5742,18 @@ function ThreadView(props: {
   }, [placeKey, props.messages.length]);
   const fresh = newBelow(props.messages, seenAt);
   const jump = () => {
-    props.endRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
+    clearJump();
+    jumpingRef.current = true;
+    jumpTimerRef.current = window.setTimeout(() => {
+      jumpingRef.current = false;
+      jumpTimerRef.current = null;
+      if (chatRef.current) resizedRef.current(chatRef.current);
+    }, 600);
+    places.delete(placeKey);
+    setFar(false);
+    setSeenAt(null);
     props.onScrolled(true);
+    props.endRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
   };
   // The title's second line: the project always shows in full, and the machine shortens into the room left.
   // When not even 5.5em is left, the machine drops out; tapping the title still names it in "Where this runs".
@@ -5954,7 +5972,21 @@ function ThreadView(props: {
       )}
       <div className={`ph-swap${dragX !== 0 ? " dragging" : ""}`} style={dragX !== 0 ? { transform: `translateX(${dragX / 4}px)` } : undefined}
         onPointerDown={swipeDown} onPointerMove={swipeMove} onPointerUp={swipeEnd} onPointerCancel={swipeDrop} onLostPointerCapture={(event) => { if (swipeLostCapture(event)) swipeDrop(); }}>
-      <main ref={chatRef} className="ph-content ph-chat" inert={props.covered} onScroll={(event) => { const box = event.currentTarget; rememberPlace(box); measure(box); props.onScrolled(box.scrollHeight - box.scrollTop - box.clientHeight < 80); }}>
+      <main ref={chatRef} className="ph-content ph-chat" inert={props.covered}
+        onTouchStart={clearJump} onWheel={clearJump}
+        onScroll={(event) => {
+          const box = event.currentTarget;
+          const near = isAtBottom(box.scrollTop, box.scrollHeight, box.clientHeight);
+          if (jumpingRef.current) {
+            measure(box);
+            if (near) { clearJump(); places.delete(placeKey); props.onScrolled(true); }
+            return;
+          }
+          rememberPlace(box);
+          measure(box);
+          props.onScrolled(near);
+        }}>
+        <div ref={chatContentRef} className="ph-chat-content">
         {props.fork && <p className="ph-banner">{forkLine(props.fork, props.messages.length, props.approvalStays)}</p>}
         {!paused && props.link.mismatch && (
           <div className="ph-banner warn" role="status">
@@ -6167,6 +6199,7 @@ function ThreadView(props: {
             nameOf={(id) => person(id).display_name} onOpenControls={() => props.onRunnerSheet(true)} />
         )}
         <div ref={props.endRef} />
+        </div>
       </main>
         {far && dragX === 0 && (
           <button type="button" className={`ph-jump${fresh > 0 ? " fresh" : ""}`} inert={props.covered} onClick={jump}

@@ -27,7 +27,7 @@ test('actual phone Work rows include CLI threads once and keep identical ids on 
   const start = source.indexOf('  const fromChats =');
   const end = source.indexOf('  /** The chat a sheet acts on:', start);
   const code = transform(source.slice(start,end), {transforms:['typescript','jsx'],jsxRuntime:'classic'}).code;
-  const render = panes => new Function('React','chatView','promotedWork','panes','sessionHost','linkOf','ageWords', `${code};return fromChats;`)(React,chatView,promotedWork,panes,p => p.hostId,()=>null,()=> 'New');
+  const render = panes => new Function('React','chatView','promotedWork','panes','sessionHost','linkOf','ageWords','WithPull','PullMark', `${code};return fromChats;`)(React,chatView,promotedWork,panes,p => p.hostId,()=>null,()=> 'New','row','mark');
   assert.deepEqual(render([]).map(group=>[group.hostId,group.rows.length]), [['local',1],['vps',1]]);
   assert.deepEqual(render([{id:'cli',hostId:'local'}]).map(group=>[group.hostId,group.rows.length]), [['vps',1]]);
 });

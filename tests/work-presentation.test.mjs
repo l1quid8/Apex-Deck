@@ -89,21 +89,27 @@ test('a live mounted thread keeps its project visible even when the original roo
   assert.deepEqual(view.panes.map(p => p.id), ['archived','terminal','good','mounted']);
 });
 
-test('hasPr flows from host chat_list into existing and newly discovered work panes', () => {
+test('a pull request and its state flow from the machine into existing and newly discovered work panes', () => {
   const workspaces = [{id:'live',name:'Live',path:'/live'}];
   const panes = [
     {id:'plain',workspaceId:'live',kind:'chat',title:'Plain thread',hostMetadataRevision:2},
-    {id:'existing-pr',workspaceId:'live',kind:'chat',title:'Sent PR',hostMetadataRevision:2},
+    {id:'existing',workspaceId:'live',kind:'chat',title:'Sent PR',hostMetadataRevision:2},
   ];
-  const catalog = listed(emptyCatalog(), 'local', [
+  const rows = state => [
     {id:'plain',kind:'work',cwd:'/live',cwdAvailable:true,title:'Plain thread',metadataRevision:2},
-    {id:'existing-pr',kind:'work',cwd:'/live',cwdAvailable:true,title:'Sent PR',metadataRevision:2,hasPr:true},
-    {id:'discovered-pr',kind:'work',cwd:'/live',cwdAvailable:true,title:'New PR thread',metadataRevision:1,hasPr:true},
-  ]);
+    {id:'existing',kind:'work',cwd:'/live',cwdAvailable:true,title:'Sent PR',metadataRevision:2,pr:{repo:'org/repo',number:7,state}},
+    {id:'discovered',kind:'work',cwd:'/live',cwdAvailable:true,title:'New PR thread',metadataRevision:1,pr:{repo:'org/repo',number:8}},
+  ];
+  const catalog = listed(emptyCatalog(), 'local', rows('open'));
   const next = reconcileWorkPanes(panes, workspaces, catalog, emptyCatalog(), () => true);
-  assert.equal(next.find(p => p.id === 'plain')?.hasPr, undefined);
-  assert.equal(next.find(p => p.id === 'existing-pr')?.hasPr, true);
-  assert.equal(next.find(p => p.id === 'discovered-pr')?.hasPr, true);
-  // Idempotent when nothing changes on the next catalog pass.
-  assert.equal(reconcileWorkPanes(next, workspaces, catalog, catalog, () => true), next);
+  const pr = (list, id) => list.find(p => p.id === id)?.pr;
+  assert.equal(pr(next, 'plain'), undefined);
+  assert.deepEqual(pr(next, 'existing'), {repo:'org/repo',number:7,state:'open'});
+  assert.deepEqual(pr(next, 'discovered'), {repo:'org/repo',number:8});
+  // The same answer read again is a new object that says nothing new.
+  const again = listed(catalog, 'local', rows('open'), 2);
+  assert.equal(reconcileWorkPanes(next, workspaces, again, catalog, () => true), next);
+  // A merge on GitHub comes through without a new revision.
+  const merged = listed(again, 'local', rows('merged'), 3);
+  assert.equal(pr(reconcileWorkPanes(next, workspaces, merged, again, () => true), 'existing').state, 'merged');
 });

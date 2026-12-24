@@ -148,7 +148,7 @@ impl Host {
         let model = crate::thread_git::model_of(by);
         match self.thread_git.adopt(room, by.id.as_str(), &model, &reviewer, &adopted, seq) {
             Ok(_) => {
-                self.mark_thread_pr_sent(room);
+                self.note_thread_pull(room, repo.clone(), pull.number, None);
                 format!(
                     "Deck took on PR #{} ({} · {}), commit {}, reviewed by {}. It merges once its checks pass; a newer commit needs your go-ahead again.",
                     pull.number, repo, pull.head_ref_name, &head[..8], reviewer_name

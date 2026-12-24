@@ -1,5 +1,6 @@
 import type * as Wire from "./generated/protocol.ts";
 import type { NextStep, ProposedAction, TodoItem } from "./generated/protocol.ts";
+import type { ThreadPull } from "./pullRequest.ts";
 export type {
   Access, AgentTool, ChangeRecord, Compaction, FileChange, Geometry as PhoneGeometry, Key as PhoneKey,
   MediaSettings, NextStep, PlanRunState, PlanRunStep, PlanStepState, ProposedAction, QuestionEnd,
@@ -313,8 +314,8 @@ export interface Pane {
   lastSeenSeq?: number;
   /** Explicit one-level parent thread ID (omitted for top-level roots). */
   parentId?: string;
-  /** True once a pull request has been sent from this thread. */
-  hasPr?: true;
+  /** The newest pull request sent from this thread. */
+  pr?: ThreadPull;
   /** A thread put away: closed, and listed only under Archived. */
   archived?: true;
   /** Marked unread; cleared when the thread is opened. */
