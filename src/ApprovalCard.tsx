@@ -56,8 +56,8 @@ export function approvalStartsOpen(action: ProposedAction): boolean {
  * Something a bot wants to do, with a yes or no to give. Opening the card
  * shows the whole request; closed, it says only what kind of thing is asked.
  * The bot's turn waits until one is chosen. A risky card always
- * says what Always allow would cover; others say it while Always allow is
- * hovered or focused.
+ * says what Always allow would cover; others say it in Always allow's tooltip
+ * (plan cards, while it is hovered or focused).
  */
 export function ApprovalCard({ action, deadline = null, name, onDecide, request, by, hostName = LOCAL_HOST_NAME, disabled = false }: CardProps) {
   const isPlan = action.kind === "plan";
@@ -87,6 +87,7 @@ export function ApprovalCard({ action, deadline = null, name, onDecide, request,
         onClick={() => decide(answer)}
         disabled={answered !== null || disabled || (action.expires_at != null && action.expires_at <= Date.now())}
         aria-describedby={always ? scopeId : undefined}
+        title={always && !isPlan && !action.risky ? scopeLine(name, action) : undefined}
         onMouseEnter={always ? preview(true) : undefined}
         onMouseLeave={always ? preview(false) : undefined}
         onFocus={always ? preview(true) : undefined}
@@ -142,6 +143,7 @@ export function ApprovalCard({ action, deadline = null, name, onDecide, request,
           className="approval-compact-toggle"
           aria-expanded={expanded}
           aria-controls={detailId}
+          title={`Runs on ${hostName}`}
           onClick={() => setExpanded(value => !value)}
         >
           <svg className="approval-compact-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
@@ -156,27 +158,13 @@ export function ApprovalCard({ action, deadline = null, name, onDecide, request,
           {buttons}
         </div>
       </div>
-      <div className="approval-compact-meta">
-        {action.risky ? (
-          <div className="approval-compact-risky-meta">
-            <span className="approval-host" title={hostName}>Runs on {hostName}</span>
-            {showsScope(action) && (
-              <p id={scopeId} className="approval-scope">{scopeLine(name, action)}</p>
-            )}
-          </div>
-        ) : (
-          <div className="approval-compact-swap">
-            <span className={`approval-compact-status${previewing ? " faded" : ""}`}>
-              <span className="approval-host" title={hostName}>Runs on {hostName}</span>
-              <span className="approval-note"> · Nothing happens until you choose.</span>
-            </span>
-            {showsScope(action) && (
-              <p id={scopeId} className={`approval-scope${previewing ? "" : " faded"}`}>{scopeLine(name, action)}</p>
-            )}
-          </div>
-        )}
-        {deadline && <span className="approval-deadline">{deadline}</span>}
-      </div>
+      {showsScope(action) && !action.risky && <p id={scopeId} className="approval-scope" hidden>{scopeLine(name, action)}</p>}
+      {(action.risky || deadline) && (
+        <div className="approval-compact-meta">
+          {action.risky && showsScope(action) && <p id={scopeId} className="approval-scope">{scopeLine(name, action)}</p>}
+          {deadline && <span className="approval-deadline">{deadline}</span>}
+        </div>
+      )}
       <div id={detailId} className="approval-compact-panel" hidden={!expanded}>
         {action.kind === "edit" ? <Diff text={action.detail} />
           : <pre className="approval-detail">{action.detail}</pre>}

@@ -82,25 +82,17 @@ test('a closed MCP tool card names the tool but not its arguments', () => {
   assert.ok(!textOf(toggle).includes(action.detail));
   assert.equal(find(tree, n => n.props.id === toggle.props['aria-controls']).props.hidden, true);
 });
-test('scope line shows on hover and focus while compact card is closed', () => {
-  const action = { kind: 'command', title: 'npm test', detail: 'npm test', risky: false };
-  const h = harness(action);
-  let tree = h.render();
-  const scope = () => find(tree, n => n.type === 'p' && String(n.props.className).includes('approval-scope'));
-  const always = () => find(tree, n => n.type === 'button' && n.props['data-answer'] === 'always');
-  assert.ok(String(scope().props.className).includes('faded'));
-  always().props.onMouseEnter();
-  tree = h.render();
-  assert.ok(!String(scope().props.className).includes('faded'));
-  always().props.onMouseLeave();
-  tree = h.render();
-  assert.ok(String(scope().props.className).includes('faded'));
-  always().props.onFocus();
-  tree = h.render();
-  assert.ok(!String(scope().props.className).includes('faded'));
-  always().props.onBlur();
-  tree = h.render();
-  assert.ok(String(scope().props.className).includes('faded'));
+test('an ordinary card has no status line and keeps the scope and host in tooltips', () => {
+  const action = { kind: 'command', title: 'Run a command', detail: 'npm test', risky: false };
+  const tree = harness(action).render();
+  assert.equal(find(tree, n => String(n.props.className).includes('approval-compact-meta')), null);
+  assert.equal(find(tree, n => /approval-(host|note)/.test(String(n.props.className))), null);
+  const always = find(tree, n => n.props['data-answer'] === 'always');
+  const scope = find(tree, n => n.props.id === always.props['aria-describedby']);
+  assert.equal(scope.props.hidden, true);
+  assert.equal(always.props.title, choices.scopeLine('Builder', action));
+  assert.equal(textOf(scope), always.props.title);
+  assert.equal(find(tree, n => n.props['aria-expanded'] !== undefined).props.title, `Runs on ${LOCAL_HOST_NAME}`);
 });
 test('edits, spend, risky, multiline, and long (>160 char) details start open', () => {
   const cases = [

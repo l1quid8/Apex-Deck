@@ -142,7 +142,7 @@ export async function runMultiHostSmoke(win) {
     await page(`__deck.backend.machines.get('at').roomState=window.__loadRoomState;__deck.backend.machines.connection('at').setStatus({kind:'connected',hostId:'fixture'});return true;`);
   }
   await approval('smoke-rejected',Date.now()+60000);
-  assert.equal(await page(`return ${pane('server-thread')}.querySelector('.approval-host').textContent`),'Runs on Production-Frankfurt-Primary-01');
+  assert.equal(await page(`return ${pane('server-thread')}.querySelector('.approval-compact-toggle').title`),'Runs on Production-Frankfurt-Primary-01');
   await page(`${pane('server-thread')}.querySelector('[data-answer="once"]').click();return true;`);
   await until('rejected approval permits retry',()=>page(`return ${pane('server-thread')}.querySelector('.approval [role="alert"]')&&!${pane('server-thread')}.querySelector('[data-answer="once"]').disabled`));
   await shot('approval-rejected-retry');

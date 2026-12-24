@@ -2378,7 +2378,7 @@ button.icon.small { min-width: 26px; min-height: 26px; }
   align-items: center;
   justify-content: center;
   gap: 8px 12px;
-  padding: 8px 12px 4px;
+  padding: 8px 12px;
   min-height: 44px;
 }
 .approval-compact-toggle {
@@ -2483,37 +2483,14 @@ button.icon.small { min-width: 26px; min-height: 26px; }
   line-height: 1.4;
   text-align: center;
 }
-.approval-compact-meta .approval-note,
 .approval-compact-meta .approval-deadline {
   margin-left: 0;
   font-size: 12px;
   color: var(--muted);
   white-space: normal;
 }
-.approval-compact-swap {
-  display: grid;
-  align-items: center;
-  justify-items: center;
-  max-width: 100%;
-}
-.approval-compact-swap > * {
-  grid-area: 1 / 1;
+.approval-compact-meta .approval-scope {
   margin: 0;
-  padding: 0;
-  transition: opacity .12s;
-}
-.approval-compact-swap > .faded {
-  opacity: 0;
-  pointer-events: none;
-}
-.approval-compact-risky-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 2px 8px;
-}
-.approval-compact-risky-meta .approval-scope {
   padding: 0;
 }
 .approval-compact-panel {
@@ -2544,8 +2521,7 @@ button.icon.small { min-width: 26px; min-height: 26px; }
   text-align: center;
 }
 @media (prefers-reduced-motion: reduce) {
-  .approval-compact-chevron,
-  .approval-compact-swap > * {
+  .approval-compact-chevron {
     transition: none;
   }
 }
