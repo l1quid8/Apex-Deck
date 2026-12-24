@@ -82,6 +82,7 @@ async fn serve(paths: HostPaths, socket: PathBuf, options: ServeOptions, _lock: 
     let token = identity::random_hex(32);
     files::write_private(&paths.data.join("daemon-token"), &format!("{token}\n"))?;
     let daemon = Daemon::start(&paths, Some(token))?;
+    daemon.host.clean_up_leftover_phone();
     if let Err(why) = daemon.require_confinement().await {
         tracing::warn!("Linux device access is unavailable: {why}");
     }

@@ -13,6 +13,10 @@ name = "apex_remote"
 # staticlib for iOS, cdylib (libapex_remote.so) for Android, rlib for tests.
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# A built-in stand-in host for the phone memory test. Never in an app build.
+soak = []
+
 [dependencies]
 apex-pairing = { path = "../apex-pairing" }
 base64 = "0.22"

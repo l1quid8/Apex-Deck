@@ -87,3 +87,108 @@ export function seenMark(messages: SeenMessage[], saved: number | undefined): nu
   const newest = messages[messages.length - 1].seq;
   return newest === saved ? null : newest;
 }
+
+/** Where you were reading a thread: the reply at the top of the screen and how far into it you were. */
+export type ReadingPlace = { seq: number; gap: number };
+
+/**
+ * Where a thread opens. Back at the reply you were reading when it is there; "wait" while the
+ * thread's replies are still loading and that one hasn't arrived yet; otherwise at the newest message.
+ * There is no answer that leaves the thread where the screen happened to be, which was the top.
+ */
+export function placeToRestore(kept: ReadingPlace | undefined, seqs: readonly number[]): ReadingPlace | "wait" | "end" {
+  if (!kept) return "end";
+  if (seqs.includes(kept.seq)) return kept;
+  // A later reply is already here, so that one is gone (taken back, or no longer in the thread).
+  return seqs.some((seq) => seq > kept.seq) ? "end" : "wait";
+}
+
+/** A message element's vertical bounds, in the same coordinates as the scroller's top edge. */
+export interface SeqBox {
+  seq: number;
+  top: number;
+  bottom: number;
+}
+
+/**
+ * Pick the reading anchor from message bounds inside a scroller: the first
+ * message still visible below `viewTop` (ignoring a 1px sliver above the fold)
+ * and its offset from `viewTop`.
+ */
+export function pickReadingPlace(boxes: readonly SeqBox[], viewTop: number): ReadingPlace | null {
+  const first = boxes.find((box) => Number.isFinite(box.seq) && box.bottom > viewTop + 1);
+  if (!first) return null;
+  return { seq: first.seq, gap: first.top - viewTop };
+}
+
+/** New scrollTop that places a message whose top is `boxTop` at `gap` pixels below `viewTop`. */
+export function restoreScrollTop(scrollTop: number, boxTop: number, viewTop: number, gap: number): number {
+  return scrollTop + (boxTop - viewTop - gap);
+}
+
+/**
+ * Read the current reading anchor from a scroller using bounding rects, so
+ * nested `[data-seq]` nodes (desktop bot bubbles) and flat rows (mobile) share
+ * one coordinate calculation. Returns null when sitting at the bottom.
+ */
+export function readReadingPlace(scroller: {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  getBoundingClientRect(): { top: number };
+  querySelectorAll(selector: string): Iterable<{ dataset: { seq?: string }; getBoundingClientRect(): { top: number; bottom: number } }>;
+}): ReadingPlace | null {
+  if (isAtBottom(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight)) return null;
+  const viewTop = scroller.getBoundingClientRect().top;
+  const boxes: SeqBox[] = [];
+  for (const el of scroller.querySelectorAll("[data-seq]")) {
+    const seq = Number(el.dataset.seq);
+    if (!Number.isFinite(seq)) continue;
+    const rect = el.getBoundingClientRect();
+    boxes.push({ seq, top: rect.top, bottom: rect.bottom });
+  }
+  return pickReadingPlace(boxes, viewTop);
+}
+
+/**
+ * Restore a saved reading anchor inside a scroller. Returns false when the
+ * target `[data-seq]` element is not currently rendered.
+ */
+export function applyReadingPlace(
+  scroller: {
+    scrollTop: number;
+    getBoundingClientRect(): { top: number };
+    querySelector(selector: string): { getBoundingClientRect(): { top: number } } | null;
+  },
+  place: ReadingPlace,
+): boolean {
+  const el = scroller.querySelector(`[data-seq="${place.seq}"]`);
+  if (!el) return false;
+  scroller.scrollTop = restoreScrollTop(
+    scroller.scrollTop,
+    el.getBoundingClientRect().top,
+    scroller.getBoundingClientRect().top,
+    place.gap,
+  );
+  return true;
+}
+
+/** The parts of an element the wheel check reads. */
+export interface ScrollNode {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  parentElement: ScrollNode | null;
+}
+
+/**
+ * Whether an upward wheel that started on `target` is taken by a scrollable box
+ * nested inside `scroller` (a box that can still scroll up), so the transcript
+ * itself does not move and should keep following the newest output.
+ */
+export function nestedScrollTakesWheelUp<T extends ScrollNode>(target: T | null, scroller: T, overflowY: (node: T) => string): boolean {
+  for (let node: ScrollNode | null = target; node && node !== scroller; node = node.parentElement) {
+    if (node.scrollTop > 0 && node.scrollHeight > node.clientHeight && /^(auto|scroll|overlay)$/.test(overflowY(node as T))) return true;
+  }
+  return false;
+}

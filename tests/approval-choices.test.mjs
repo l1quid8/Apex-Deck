@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { APPROVAL_CHOICES, answerLabel, choicesFor, decisionFor, kindLabel, scopeLine, showsScope } from "../src/approvalChoices.ts";
+import { APPROVAL_CHOICES, answerLabel, choicesFor, decisionFor, kindLabel, requestLabel, scopeLine, showsScope } from "../src/approvalChoices.ts";
 import { cardLabel } from "../src/approvals.ts";
 
 test("every card offers Allow once, Always allow and Deny", () => {
@@ -18,6 +18,8 @@ const tweet = { kind: "tool", title: "x-mcp: post_tweet", detail: "{}", risky: t
 test("a risky card says it can spend money or publish", () => {
   assert.equal(kindLabel(tweet), "Wants to call an MCP tool · can spend money or publish");
   assert.equal(kindLabel({ kind: "command", title: "Run a command", detail: "ls" }), "Wants to run a command");
+  assert.equal(requestLabel("Builder", { kind: "command", title: "Run a command", detail: "ls" }), "Builder wants to run a command");
+  assert.equal(requestLabel("Builder", tweet), "Builder wants to call an MCP tool · can spend money or publish");
   assert.equal(kindLabel({ kind: "edit", title: "Edit a.ts", detail: "", risky: false }), "Wants to change a file");
   assert.equal(kindLabel({ kind: "other", title: "node_repl asks permission", detail: "x", risky: true }), "Wants permission · can spend money or publish");
 });

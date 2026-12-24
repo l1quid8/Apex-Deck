@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useBackLayer } from '../backLayers.ts';
 import { PersonalBrowser } from '../PersonalBrowser';
 import type { PersonalLane } from '../personalAssistant';
 import type { LinkView } from '../phoneRules';
@@ -42,6 +43,7 @@ export function AlfredAvatarMenu({ name, avatar, computers, homeRouteId, startsO
     setOpen(false);
     setComputersOpen(false);
   };
+  useBackLayer(close, open);
   const choose = (action: () => void) => {
     close();
     trigger.current?.focus({ preventScroll: true });
@@ -120,6 +122,7 @@ function MenuIcon({ children }: { children: ReactNode }) {
 
 export function AlfredBrowserDialog({ lane, onClose }: { lane: PersonalLane; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  useBackLayer(onClose);
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();

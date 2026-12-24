@@ -142,14 +142,14 @@ export async function runMultiHostSmoke(win) {
     await page(`__deck.backend.machines.get('at').roomState=window.__loadRoomState;__deck.backend.machines.connection('at').setStatus({kind:'connected',hostId:'fixture'});return true;`);
   }
   await approval('smoke-rejected',Date.now()+60000);
-  assert.equal(await page(`return ${pane('server-thread')}.querySelector('.approval-host').textContent`),'Runs on Production-Frankfurt-Primary-01');
+  assert.equal(await page(`return ${pane('server-thread')}.querySelector('.approval-compact-toggle').title`),'Runs on Production-Frankfurt-Primary-01');
   await page(`${pane('server-thread')}.querySelector('[data-answer="once"]').click();return true;`);
   await until('rejected approval permits retry',()=>page(`return ${pane('server-thread')}.querySelector('.approval [role="alert"]')&&!${pane('server-thread')}.querySelector('[data-answer="once"]').disabled`));
   await shot('approval-rejected-retry');
   await type('server-thread','@bot offline draft kept');
   fs.writeFileSync(path.join(root,'offline'),'1');process.kill(Number(fs.readFileSync(path.join(root,'attach.pid'),'utf8')),'SIGTERM');
   await until('only remote paused',()=>page(`const p=${pane('server-thread')};const send=p.querySelector('[aria-label="Send"]');return __deck.backend.machines.connection('at').get().status.kind==='reconnecting'&&(send?send.disabled:Boolean(p.querySelector('[aria-label="Stop all"]')))`));
-  assert.equal(await page(`return [...${pane('server-thread')}.querySelectorAll('.approval button')].every(b=>b.disabled)`),true);
+  assert.equal(await page(`return [...${pane('server-thread')}.querySelectorAll('.approval [data-answer]')].every(b=>b.disabled)`),true);
   // The server's dot goes gray and its project card says so, with Retry.
   assert.equal(await page(`return document.querySelector('${serverRow} .hdot').classList.contains('off')`),true);
   await hover(`${serverRow} .ws-name`);
@@ -187,7 +187,7 @@ export async function runMultiHostSmoke(win) {
   const bytes=await page(`return [...new Uint8Array(await ${remoteBackend}.readAttachment(${JSON.stringify(upload)}))]`);
   assert.equal(Buffer.from(bytes).toString(),'remote upload proof');
   await approval('smoke-expired',Date.now()-1000);
-  assert.equal(await page(`return [...${pane('server-thread')}.querySelectorAll('.approval button')].every(b=>b.disabled)`),true);
+  assert.equal(await page(`return [...${pane('server-thread')}.querySelectorAll('.approval [data-answer]')].every(b=>b.disabled)`),true);
   await shot('approval-expired');
   const macPinned='.pane-row.flat[data-pane-row="mac-thread"]';
   await page(`document.querySelector('${macPinned} [aria-haspopup=menu]').click();return true;`);

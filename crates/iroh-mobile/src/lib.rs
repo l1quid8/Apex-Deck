@@ -353,6 +353,10 @@ impl Bridge {
 
     /// Connect to a paired host. Returns the handle before dialing.
     pub fn connect(&self, host: &str, addrs: &[String]) -> Result<u64, String> {
+        #[cfg(feature = "soak")]
+        if let Some(plan) = host.strip_prefix("soak:") {
+            return soak::start(self, plan);
+        }
         let (mode, endpoint) = self.endpoint()?;
         let host: PublicKey = host.parse().map_err(|_| "hostEndpointId isn't an endpoint ID".to_string())?;
         let addr = target(host, addrs, mode, self.0.relay.as_ref())?;
@@ -820,6 +824,9 @@ pub unsafe extern "C" fn apex_remote_string_free(s: *mut std::ffi::c_char) {
 
 #[cfg(target_os = "android")]
 mod android;
+
+#[cfg(feature = "soak")]
+mod soak;
 
 #[cfg(test)]
 mod tests;

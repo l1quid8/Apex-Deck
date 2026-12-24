@@ -1,5 +1,6 @@
 import type * as Wire from "./generated/protocol.ts";
 import type { NextStep, ProposedAction, TodoItem } from "./generated/protocol.ts";
+import type { ThreadPull } from "./pullRequest.ts";
 export type {
   Access, AgentTool, ChangeRecord, Compaction, FileChange, Geometry as PhoneGeometry, Key as PhoneKey,
   MediaSettings, NextStep, PlanRunState, PlanRunStep, PlanStepState, ProposedAction, QuestionEnd,
@@ -264,6 +265,8 @@ export interface FolderListing {
   files: string[];
   /** The folder held more than the host sends, and the rest were left out. */
   truncated: boolean;
+  /** Every drive on a Windows host, like `D:\`. Missing elsewhere, and from an older apex-daemon. */
+  drives?: string[];
 }
 
 export type FilePreview =
@@ -313,8 +316,8 @@ export interface Pane {
   lastSeenSeq?: number;
   /** Explicit one-level parent thread ID (omitted for top-level roots). */
   parentId?: string;
-  /** True once a pull request has been sent from this thread. */
-  hasPr?: true;
+  /** The newest pull request sent from this thread. */
+  pr?: ThreadPull;
   /** A thread put away: closed, and listed only under Archived. */
   archived?: true;
   /** Marked unread; cleared when the thread is opened. */
@@ -393,7 +396,7 @@ export type PhoneControl = Exclude<Wire.Control, { kind: "volume" | "location" }
   | (Extract<Wire.Control, { kind: "volume" }> & { direction: "up" | "down" })
   | Required<Extract<Wire.Control, { kind: "location" }>>;
 export interface PhoneControlReply { status: PhoneStatus; message: string; path: string | null }
-export interface PhoneStatus { orientation?: number | null; pixelWidth?: number; pixelHeight?: number; pointWidth?: number; pointHeight?: number; transitioning?: boolean; inputReady?: boolean; geometry?: Wire.Geometry; displays?: number; model?: string | null; runtime?: string | null; appearance?: string | null; textSize?: string | null; contrast?: boolean | null; recording?: string | null; lastCapture?: string | null; on: boolean; starting: boolean; device: string | null; udid: string | null; holder: PhoneHolder; width: number; height: number; problem: string | null }
+export interface PhoneStatus { orientation?: number | null; pixelWidth?: number; pixelHeight?: number; pointWidth?: number; pointHeight?: number; transitioning?: boolean; inputReady?: boolean; geometry?: Wire.Geometry; displays?: number; model?: string | null; runtime?: string | null; appearance?: string | null; textSize?: string | null; contrast?: boolean | null; recording?: string | null; lastCapture?: string | null; on: boolean; starting: boolean; /** Shutting down; not off until confirmed. */ stopping?: boolean; /** Not in use, but not confirmed shut down. */ mayBeRunning?: boolean; device: string | null; udid: string | null; holder: PhoneHolder; width: number; height: number; problem: string | null }
 /** One picture of the phone's screen: a base64 JPEG. */
 export interface PhoneFrame { seq: number; image: string; width: number; height: number }
 export interface PhoneView { status: PhoneStatus; frame: PhoneFrame | null }

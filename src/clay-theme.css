@@ -4,8 +4,8 @@
    untouched. Surfaces are opaque (no blur, no backdrop glow), bot replies
    set in a reading serif, and one hue-derived accent stays readable as
    text in both modes: light with dark ink on Ember, dark with light ink
-   on Paper. Approval cards deliberately keep the shared amber safety
-   treatment in glass-theme.css. */
+   on Paper. Approval card theme rules live in glass-theme.css so Clay
+   keeps its palette rules cleanly separated. */
 :root[data-deck-theme="clay"] {
   --deck-bg: #262421;
   --deck-panel: 30 28 26;
@@ -196,7 +196,7 @@
 /* Serif covers reply text only, never the controls that ride inside a
    bubble (approvals, steps, file strips, code-head buttons). The reply
    body is always a direct child of the bubble, so the child combinator
-   is what keeps a plan approval's Markdown in the safety treatment. */
+   is what keeps approval Markdown in the UI font. */
 :root[data-deck-theme="clay"] .bubble.bot > :is(.md, .draft-text) {
   font-family: var(--deck-font-reading);
   font-size: var(--deck-reading-size);
@@ -449,9 +449,6 @@
 :root[data-deck-theme="clay"] .dot.working {
   background: var(--deck-accent-text);
   box-shadow: 0 0 0 3px var(--deck-accent-soft);
-}
-:root[data-deck-theme="clay"] .pane-row-pr.working {
-  color: var(--deck-accent-text);
 }
 :root[data-deck-theme="clay"] .dot.needs_input { border-radius: 1px; transform: rotate(45deg) scale(.92); }
 :root[data-deck-theme="clay"] .dot.failed { border-radius: 1px; }

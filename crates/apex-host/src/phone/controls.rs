@@ -918,12 +918,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn native_hid_keeps_one_service_alive_across_commands_and_closes_on_stop() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("deck-hid-session-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("fake-xcrun");
-        std::fs::write(&program, "#!/bin/sh\nwhile read line; do echo OK; done\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::phone::tests::write_fixture_tool(
+            &program,
+            "#!/bin/sh\n[ \"$1\" = --fixture-ready ] && exit 0\nwhile read line; do echo OK; done\n",
+        );
         let mut session = HidSession::spawn(&program, "U", Path::new("helper")).unwrap();
         let pid = session.child.id();
         session.send("angle 0").await.unwrap();

@@ -13,6 +13,7 @@ import { openVoiceAudio, playVoiceSample } from "../voice/audio.ts";
 import { defaultVoiceOf, preferenceFor, readVoiceSettings, voiceFor } from "../voice/settings.ts";
 import { createThreadVoiceBridge } from "../voice/threadBridge.ts";
 import { createPersonalVoiceBridge } from "../voice/personalBridge.ts";
+import { isVoiceCallAvailable } from "./capabilities.ts";
 import { machineVoice, type PhoneTouched } from "./machineVoice.ts";
 import type { CallLook } from "../voice/callView.ts";
 import type {
@@ -372,7 +373,7 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
   return {
     controller,
     candidates,
-    canCall: (id) => deps.host(id)?.canCall() ?? false,
+    canCall: (id) => isVoiceCallAvailable() && (deps.host(id)?.canCall() ?? false),
     settings: () => settings,
     settingsFor,
     look: (hostId) => settingsFor(hostId).look,

@@ -17,11 +17,14 @@ function blockedByMedia(): "off" | "static" | "live" {
 
 /** The glyph field behind an empty surface. Renders nothing when disabled
  *  or when the environment asks for no decoration. */
-export function LandingTexture({ settings }: { settings: LandingTextureSettings }) {
+export function LandingTexture({ settings, visible = true }: { settings: LandingTextureSettings; visible?: boolean }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const modeRef = useRef<"off" | "static" | "live">("off");
   const rendererRef = useRef<ReturnType<typeof createLandingRenderer>>(null);
 
   useEffect(() => {
@@ -38,6 +41,8 @@ export function LandingTexture({ settings }: { settings: LandingTextureSettings 
     const renderer = createLandingRenderer(canvas, settingsRef.current);
     if (!renderer) return;
     rendererRef.current = renderer;
+    modeRef.current = mode;
+    renderer.setVisible(visibleRef.current);
 
     const resize = () => {
       // Measure the wrap, not the host: the wrap is what the canvas fills, and
@@ -83,6 +88,7 @@ export function LandingTexture({ settings }: { settings: LandingTextureSettings 
       host.removeEventListener("pointerleave", onLeave);
       renderer.destroy();
       rendererRef.current = null;
+      modeRef.current = "off";
     };
   }, [settings.enabled]);
 
@@ -90,6 +96,14 @@ export function LandingTexture({ settings }: { settings: LandingTextureSettings 
   useEffect(() => {
     rendererRef.current?.setSettings(settings);
   }, [settings]);
+
+  // Pause the render loop when the hosting pane is hidden or off-screen.
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    renderer.setVisible(visible);
+    if (visible && modeRef.current === "static") renderer.drawStatic();
+  }, [visible]);
 
   if (!settings.enabled) return null;
   return (

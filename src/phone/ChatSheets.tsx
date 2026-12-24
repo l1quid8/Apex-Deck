@@ -11,7 +11,7 @@ import type { Access, FolderListing, ParticipantConfig } from "../types";
 import { botNames, type ChatEntry, type ChatProfile, type LegacyChat } from "../chatCatalog";
 import { projectSubThreads, topLevelThreadCount } from "../subThreads.ts";
 import { startingBots } from "./chatRoutes";
-import { createFolderUnsupported } from "../typedPath";
+import { createFolderUnsupported, driveRows } from "../typedPath";
 import { ArrowLeft, Check, ChevronRight, Folder, Lock, MessageSquare, Plus } from "./icons";
 
 const words = (error: unknown) => String(error).replace(/^Error: /, "");
@@ -275,6 +275,15 @@ export function ChatWhereBody(props: {
   </>;
 }
 
+/** The drives on a Windows machine, above its folders. Nothing when there is only one. */
+export function DrivePicker({ listing, disabled, onOpen }: { listing: FolderListing; disabled?: boolean; onOpen(path: string): void }) {
+  const drives = driveRows(listing);
+  if (!drives.length) return null;
+  return <div className="ph-segment ph-drives" role="radiogroup" aria-label="Drive">{drives.map((drive) => (
+    <button key={drive.path} type="button" role="radio" aria-checked={drive.current} disabled={disabled} onClick={() => onOpen(drive.path)}>{drive.name}</button>
+  ))}</div>;
+}
+
 // ---- Move to a Work thread ---------------------------------------------------------------------
 
 const ACCESS: { id: Access; text: string }[] = [{ id: "read", text: "Read-only" }, { id: "ask", text: "Ask" }, { id: "edits", text: "Edit" }, { id: "full", text: "Full" }];
@@ -348,6 +357,7 @@ export function MoveToWorkBody(props: {
     <p className="ph-sheet-text">Pick a folder on <b>{props.machine.name}</b>. The Work thread starts with this chat's messages and the same agents. This chat keeps a link to it.</p>
     {props.machine.status !== "online" && <p className="ph-sheet-text ph-amber">{props.machine.name} isn't connected. Folders show once it's back.</p>}
     {listing && <p className="ph-path">{listing.path}</p>}
+    {listing && <DrivePicker listing={listing} disabled={state.busy || props.machine.status !== "online"} onOpen={(path) => { setState((now) => ({ ...now, error: "" })); void open(path); }} />}
     {listing && <div className="ph-list">
       {props.createFolder && !createUnsupported && !creating && (
         <button type="button" className="ph-srow" disabled={state.busy || props.machine.status !== "online"} onClick={() => { setCreating(true); setNewFolderName(""); setState((now) => ({ ...now, error: "" })); }}>

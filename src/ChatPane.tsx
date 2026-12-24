@@ -70,7 +70,7 @@ import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from ".
 import { nameForModel, uniqueName } from "./quickAdd";
 import { agentLabel, copiesUnderOriginals, copyOriginalId } from "./copyNames";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
-import { Fragment, memo, type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, type CSSProperties, type ReactNode, type WheelEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { ComposerMenu, type ComposerMenuHandle } from "./ComposerTools";
 import { appendToolToken, findTrigger, insertAt } from "./composerMenu";
@@ -160,7 +160,7 @@ import { AttachedMedia } from "./AttachedImages";
 import type { MediaRead } from "./media/useMediaUrl";
 import { LinkedMedia } from "./media/LinkedMedia";
 import { saveTldr, splitTldr, tldrFor, wiggle, withTldr } from "./tldr";
-import { cardsOutOfView, firstUnseen, isAtBottom, newPill, owners, seenList, seenMark, unseenCount, waitingLine, type CardBox } from "./transcriptPlace";
+import { applyReadingPlace, cardsOutOfView, firstUnseen, isAtBottom, nestedScrollTakesWheelUp, newPill, owners, placeToRestore, readReadingPlace, seenList, seenMark, unseenCount, waitingLine, type CardBox, type ReadingPlace } from "./transcriptPlace";
 import { exampleRows, recipientName, pickLead, namedIn, keptNames, hasMention, asksOnlyNewCopyOf } from "./recipients";
 import { askerOf, hopNotice, letLabel, liveActions, retryFor, stillHere, type NoticeAction } from "./noticeActions";
 import { parseComposer, parseQueueEdit, postable, type Command } from "./commands";
@@ -686,6 +686,9 @@ const MessageStamp = memo(function MessageStamp({ at, today }: { at: number; tod
 /** No renames to apply: one array, so the default never looks like a change. */
 const NO_RENAMES: CopyRename[] = [];
 
+/** Where each thread was last scrolled (session-scoped, keyed by host and pane id). */
+const savedReadingPlaces = new Map<string, ReadingPlace>();
+
 export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
@@ -976,6 +979,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
 
   const noticeKey = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
+  const transcriptContent = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const composerMounted = !dock || (dock.target && !!dock.slot);
   const savedInput = useRef<{ start: number; end: number; direction: "forward" | "backward" | "none"; scroll: number; height: string; text: string } | null>(null);
@@ -1059,6 +1063,14 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   /** Whether the transcript sat at its bottom when it was last scrolled. New
    *  content follows only then; scrolled up, the transcript keeps your place. */
   const stuck = useRef(true);
+  /** True after an upward wheel/scroll while still near the bottom, so streaming does not pull back down. */
+  const manualUp = useRef(false);
+  /** Last scrollTop observed by settle or scroll handler, to distinguish upward vs downward movement. */
+  const lastScrollTop = useRef(0);
+  /** Preference key whose saved reading place has already been restored (or resolved to bottom/divider). */
+  const restoredPlaceFor = useRef<string | null>(null);
+  /** Set while the transcript is hidden (clientHeight === 0), so showing it restores a saved spot. */
+  const wasHidden = useRef(false);
   /** Bot replies that arrived while you were scrolled up. */
   const [unread, setUnread] = useState(0);
   /** The chat's root element; its pane's size decides what fits. */
@@ -1691,31 +1703,76 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     return read;
   }, [replyReaders, pane.id, backend]);
 
+  const pinToBottom = () => {
+    manualUp.current = false;
+    stuck.current = true;
+    savedReadingPlaces.delete(preferenceKey);
+    restoredPlaceFor.current = preferenceKey;
+  };
+  const rememberDesktopPlace = () => {
+    const el = scroller.current;
+    if (!el || el.clientHeight === 0 || restoredPlaceFor.current !== preferenceKey) return;
+    if (stuck.current) { savedReadingPlaces.delete(preferenceKey); return; }
+    const place = readReadingPlace(el);
+    if (place) savedReadingPlaces.set(preferenceKey, place);
+    else savedReadingPlaces.delete(preferenceKey);
+  };
   /** Bring the transcript to where it should be after anything changed in it. */
   const settle = useRef(() => {});
   settle.current = () => {
     const el = scroller.current;
     // A hidden pane cannot scroll; the resize when it is shown settles it.
-    if (!el || el.clientHeight === 0) return;
+    if (!el || el.clientHeight === 0) {
+      wasHidden.current = true;
+      return;
+    }
+    if (wasHidden.current) {
+      wasHidden.current = false;
+      if (savedReadingPlaces.has(preferenceKey)) restoredPlaceFor.current = null;
+    }
+    if (restoredPlaceFor.current !== preferenceKey) {
+      const kept = savedReadingPlaces.get(preferenceKey);
+      const seqs = messagesOf(entriesRef.current).map((m) => m.seq);
+      const place = placeToRestore(kept, seqs);
+      if (place === "wait") { measureCards(); return; }
+      restoredPlaceFor.current = preferenceKey;
+      if (place !== "end" && applyReadingPlace(el, place)) {
+        // Your saved reading spot beats the "New since you looked" divider.
+        opening.current = false;
+        manualUp.current = false;
+        lastScrollTop.current = el.scrollTop;
+        stuck.current = isAtBottom(el.scrollTop, el.scrollHeight, el.clientHeight);
+        if (stuck.current) { savedReadingPlaces.delete(preferenceKey); setUnread(0); }
+        measureCards();
+        return;
+      }
+      if (kept) savedReadingPlaces.delete(preferenceKey);
+    }
     const mark = opening.current ? el.querySelector<HTMLElement>(".unseen-divider") : null;
     if (mark) {
       // A thread with replies you missed opens at its divider, just below the top.
       opening.current = false;
+      manualUp.current = false;
       el.scrollTop += mark.getBoundingClientRect().top - el.getBoundingClientRect().top - 12;
+      lastScrollTop.current = el.scrollTop;
       stuck.current = isAtBottom(el.scrollTop, el.scrollHeight, el.clientHeight);
       if (stuck.current) setUnread(0);
-    } else if (stuck.current) el.scrollTop = el.scrollHeight;
+    } else if (stuck.current) {
+      el.scrollTop = el.scrollHeight;
+      lastScrollTop.current = el.scrollTop;
+    }
     measureCards();
   };
   // Before paint, so following the bottom never flickers.
-  useLayoutEffect(() => settle.current(), [entries, drafts, asks, dividerAt, visible]);
-  // Showing the pane, or a composer that grows, changes the transcript's
-  // height without any scrolling: stay at the bottom if you were there.
+  useLayoutEffect(() => settle.current(), [entries, drafts, working, turnProgress, asks, dividerAt, visible]);
+  // Showing the pane, a composer that grows, or content expanding inside the
+  // transcript changes heights without scrolling: stay at the bottom if you were there.
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
     const observer = new ResizeObserver(() => settle.current());
     observer.observe(el);
+    if (transcriptContent.current) observer.observe(transcriptContent.current);
     return () => observer.disconnect();
   }, [profileMode]);
   /** While you watch the bottom of the thread, everything in it counts as seen. */
@@ -1737,15 +1794,27 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     wasWatching.current = watching;
   }, [watching]);
   useEffect(() => markSeen.current(), [entries, watching]);
+  const onTranscriptWheel = (event: WheelEvent<HTMLDivElement>) => {
+    const el = scroller.current;
+    if (!el || event.deltaY >= 0 || el.scrollHeight <= el.clientHeight) return;
+    // A scrolled box inside the transcript (command output, a long code block) takes this wheel itself.
+    if (nestedScrollTakesWheelUp(event.target as Element, el, (node) => getComputedStyle(node).overflowY)) return;
+    manualUp.current = true;
+    stuck.current = false;
+  };
   const onTranscriptScroll = () => {
     const el = scroller.current;
     if (!el || el.clientHeight === 0) return;
-    stuck.current = isAtBottom(el.scrollTop, el.scrollHeight, el.clientHeight);
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (el.scrollTop > lastScrollTop.current + 1 || gap <= 4) manualUp.current = false;
+    lastScrollTop.current = el.scrollTop;
+    stuck.current = isAtBottom(el.scrollTop, el.scrollHeight, el.clientHeight) && !manualUp.current;
+    rememberDesktopPlace();
     if (stuck.current) { setUnread(0); markSeen.current(); }
     measureCards();
   };
   const jumpToLatest = () => {
-    stuck.current = true;
+    pinToBottom();
     setUnread(0);
     settle.current();
   };
@@ -1896,6 +1965,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
         setEntries([]);
         setPins(pinsAfterClear);
         setDividerAt(null);
+        pinToBottom();
+        setUnread(0);
         // Messages count from 0 again; nothing in the cleared thread is new.
         lastSeenRef.current = -1;
         onSeen?.(pane.id, -1);
@@ -2178,7 +2249,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const message = moreDetailsText(pickedQuote(picked), participants);
     setPicked(null);
     window.getSelection()?.removeAllRanges();
-    stuck.current = true;
+    pinToBottom();
     if (talkOnly && onChatSend) {
       try { onChatSend(message); } catch (error) { notify(String(error), 'error'); }
     } else void turnQueue.send(message).catch((error) => notify(String(error), "error"));
@@ -2254,7 +2325,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       if (problem) notify(problem, "error");
       else if (request.files.length) notify(`Put back ${request.files.length === 1 ? request.files[0] : `${request.files.length} files`}.`, "info");
       if (kind === "revert" && request.chat && showComposer()) { setText(message.text); input.current?.focus(); }
-      if (kind === "retry" && bot) { stuck.current = true; turnQueue.turn([bot], null); }
+      if (kind === "retry" && bot) { pinToBottom(); turnQueue.turn([bot], null); }
     }).catch((error) => notify(`Could not ${kind}: ${String(error)}`, "error"));
   };
   const answerGoBack = (always: boolean) => {
@@ -3230,7 +3301,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       try {
         const sentSkills = [...selectedSkills];
         onChatSend(withTldr(replyText(postable(parsed.text), replies.length ? replies : null, participants), tldr), sentSkills.length ? sentSkills : undefined);
-        setText(''); setReplies([]); setSelectedSkills([]); stuck.current = true;
+        setText(''); setReplies([]); setSelectedSkills([]); pinToBottom();
       } catch (error) { notify(String(error), 'error'); }
       return;
     }
@@ -3250,7 +3321,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     if (participants.length === 0) return;
     // Sending takes you to the bottom, where your message and the replies land,
     // and clears "New since you looked".
-    stuck.current = true;
+    pinToBottom();
     setUnread(0);
     setDividerAt(null);
     const lead = replyLead(parsed.text, replies, participants);
@@ -4379,7 +4450,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
 
       {profileMode && !adding && <div className="agent-library">
         {participants.length === 0 && <div className="empty agents-empty">
-          <LandingTexture settings={landingTexture} />
+          <LandingTexture settings={landingTexture} visible={visible} />
           <h3>No agents yet</h3>
           <p>Build one from scratch — give it a name, a model, and a brief.</p>
           <div className="starters-foot">
@@ -4396,7 +4467,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
 
       {!profileMode && <div className="chat-body" ref={chatBody}>
       <MediaPinContext.Provider value={mediaPins.pin}>
-      <div className="transcript" ref={scroller} onScroll={() => { setPicked(null); onTranscriptScroll(); }}
+      <div className="transcript" ref={scroller} onScroll={() => { setPicked(null); onTranscriptScroll(); }} onWheel={onTranscriptWheel}
         onMouseUp={() => requestAnimationFrame(pickSelection)} onKeyUp={(e) => e.shiftKey && pickSelection()}
         onMouseDown={(e) => { if (!(e.target as Element).closest(".selection-actions")) setPicked(null); }}>
         {picked && <SelectionActions x={picked.x} y={picked.y} canExplain={ready && participants.length > 0} onAdd={addPicked} onExplain={explainPicked} onSubThread={onSubThread && !chatReadOnly ? subThreadPicked : undefined} subThreadBlocked={subThreadBlocked} />}
@@ -4404,9 +4475,10 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
           { key: "new", label: START_NEW_SUB_THREAD, onSelect: () => void askSubThread({ anchor: subThreadPick.anchor, quote: subThreadPick.quote }) },
           ...(subThreads ?? []).map((target, index) => ({ key: `into:${target.id}`, label: `↳ ${target.title}`, side: subThreadUsed(target) || undefined, separated: index === 0, onSelect: () => void askSubThread({ quote: subThreadPick.quote, into: target.id }) })),
         ]} />, document.body)}
+        <div className="transcript-content" ref={transcriptContent}>
         {landing && (
           <div className={`empty${quickAdd === "dock" ? " away" : ""}`}>
-            <LandingTexture settings={landingTexture} />
+            <LandingTexture settings={landingTexture} visible={visible} />
             <div className="empty-copy">
               <div className="empty-emblem"><DeckIcon name="chat" size={26} /></div>
               <span className="eyebrow">A fresh perspective starts here</span>
@@ -4686,6 +4758,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
           </div>;
         })}
         {gitCardSeq === -1 && <div className="git-changes-slot git-changes-slot-standalone" ref={setGitCardTarget} />}
+        </div>
       </div>
       </MediaPinContext.Provider>
       {!profileMode && (unread > 0 || cardsAway.length > 0) && <div className="transcript-pills">

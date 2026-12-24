@@ -238,6 +238,8 @@ html[data-platform="windows"] .titlebar {
 .folder-bar { display: flex; gap: 6px; margin-top: 6px; }
 .folder-bar button { min-width: 32px; padding: 0 8px; }
 .folder-bar input { flex: 1; min-width: 0; }
+.folder-drives { flex-wrap: wrap; }
+.folder-drives button.selected { border-color: var(--mint); color: var(--mint); }
 .folder-list {
   list-style: none;
   margin: 4px 0 0;
@@ -472,38 +474,13 @@ html[data-platform="windows"] .titlebar {
   background: transparent;
   border: 1px solid var(--muted);
 }
-.pane-row-pr {
-  width: 13px;
-  height: 13px;
-  margin-inline: -3px;
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--muted);
-}
-.pane-row.focused .pane-row-pr.idle,
-.pane-row.on-canvas .pane-row-pr.idle {
-  color: color-mix(in srgb, var(--text) 72%, var(--muted));
-}
-.pane-row-pr.working {
-  color: var(--accent);
-}
-.pane-row-pr.needs,
-.pane-row-pr.needs_input {
-  color: var(--warn);
-  animation: pr-needs-you 1.6s ease-in-out infinite;
-}
-.pane-row-pr.failed {
-  color: var(--danger);
-}
-.pane-row-pr.done {
-  color: var(--brand-cyan);
-}
-@keyframes pr-needs-you {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.45; }
-}
+/* A thread's pull request, under its title. It hangs into extra bottom padding, so the row still centres the
+   dot, flags and buttons on the title's line. */
+.pane-row.has-pull { --pull-line: 16px; padding-bottom: calc(6px + var(--pull-line)); }
+.pane-row .pane-row-pull { position: absolute; top: 100%; left: -6px; display: flex; align-items: center; height: 19px; min-height: 0; padding: 0 6px; border: 0; background: transparent; }
+.pane-row .pane-row-pull .pull-mark { font-size: 11px; }
+.pane-row .pane-row-pull:hover:not(:disabled) { background: transparent; }
+.pane-row .pane-row-pull:hover .pull-mark { color: var(--text); }
 
 .canvas {
   flex: 1;
@@ -1006,8 +983,14 @@ html[data-platform="windows"] .titlebar {
   padding: 24px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
   scroll-padding: 24px;
+}
+.transcript-content {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
 }
 .empty {
   margin: auto;
@@ -2317,7 +2300,7 @@ button.icon.small { min-width: 26px; min-height: 26px; }
   white-space: nowrap;
 }
 @media (prefers-reduced-motion: reduce) {
-  .dot.needs_input, .pane-row-pr.needs, .pane-row-pr.needs_input { animation: none; }
+  .dot.needs_input { animation: none; }
 }
 
 /* Anchor message menus to completed responses. */
@@ -2375,10 +2358,176 @@ button.icon.small { min-width: 26px; min-height: 26px; }
   margin: 10px 0 2px;
   border: 1px solid color-mix(in srgb, var(--warn) 55%, transparent);
   border-radius: 10px;
-  background: color-mix(in srgb, var(--warn) 7%, var(--bg));
+  background: var(--panel);
   overflow: hidden;
   min-width: min(520px, 60vw);
   white-space: normal;
+}
+.approval.approval-compact-card {
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  margin: 10px auto 2px;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.approval-compact-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  min-height: 44px;
+}
+.approval-compact-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: max(6px, calc(var(--radius) - 4px));
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: center;
+  cursor: pointer;
+}
+.approval-compact-toggle:hover {
+  background: var(--panel-2);
+}
+.approval-compact-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.approval-compact-chevron {
+  flex: 0 0 auto;
+  color: var(--muted);
+  transition: transform .12s ease;
+}
+.approval-compact-toggle[aria-expanded="true"] .approval-compact-chevron {
+  transform: rotate(90deg);
+}
+.approval-compact-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.approval-compact-card .approval-kind {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--warn);
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.approval-compact-title {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text);
+  font-weight: 600;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.approval-compact-card .approval-actions {
+  flex: 0 0 auto;
+  justify-content: center;
+  padding: 0;
+  gap: 6px;
+}
+.approval-compact-card .approval-actions button {
+  padding: 5px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.approval-compact-card .approval-actions button[data-answer="once"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.approval-compact-card .approval-actions button[data-answer="always"] {
+  background: transparent;
+  border-color: var(--deck-edge, var(--line));
+  color: var(--text);
+}
+.approval-compact-card .approval-actions button[data-answer="deny"] {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  color: var(--danger);
+}
+.approval-compact-card .approval-actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.approval-compact-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 10px;
+  padding: 0 12px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: center;
+}
+.approval-compact-meta .approval-deadline {
+  margin-left: 0;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: normal;
+}
+.approval-compact-meta .approval-scope {
+  margin: 0;
+  padding: 0;
+}
+.approval-compact-panel {
+  /* The row sets the card's width, so opening the details never widens it. */
+  contain: inline-size;
+  margin: 0 10px 10px;
+  border: 0;
+  border-radius: max(6px, calc(var(--radius) - 4px));
+  background: var(--deck-code, var(--bg));
+  overflow: hidden;
+  text-align: left;
+}
+.approval-compact-panel[hidden] {
+  display: none;
+}
+.approval-compact-panel .approval-detail,
+.approval-compact-panel .diff {
+  border: 0;
+  background: var(--deck-code, var(--bg));
+  color: var(--text);
+  text-align: left;
+}
+.approval-compact-card .approval-error {
+  margin: 0;
+  padding: 0 12px 10px;
+  color: var(--danger);
+  font-size: 12px;
+  text-align: center;
+}
+@media (prefers-reduced-motion: reduce) {
+  .approval-compact-chevron {
+    transition: none;
+  }
 }
 .approval-head {
   display: flex;
@@ -4229,7 +4378,7 @@ button.mod-status:hover { color: var(--text); }
 .pane-row.flat { padding-left: 10px; }
 /* Sub-threads: the parent's disclosure sits in the row's left padding, so its dot and title stay in line with
    its siblings. A child puts a muted ↳ where sibling dots start, then its own dot and title. No rails. */
-.pane-row > .sub-thread-toggle { position: absolute; left: 5px; top: 50%; width: 16px; height: 16px; margin-top: -8px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 4px; background: none; color: inherit; opacity: .72; font-size: 10px; line-height: 1; }
+.pane-row > .sub-thread-toggle { position: absolute; left: 5px; top: calc(50% - var(--pull-line, 0px) / 2); width: 16px; height: 16px; margin-top: -8px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 4px; background: none; color: inherit; opacity: .72; font-size: 10px; line-height: 1; }
 .pane-row > .sub-thread-toggle:hover:not(:disabled) { opacity: 1; background: color-mix(in srgb, var(--text) 10%, transparent); }
 .pane-row > .sub-thread-mark { flex: none; margin-right: -2px; opacity: .72; }
 .pane-row:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
@@ -4240,7 +4389,8 @@ button.mod-status:hover { color: var(--text); }
 .pane-row.on-canvas .pane-row-title { color: var(--text); }
 .pane-row.unread .pane-row-title { color: var(--text); font-weight: 600; }
 .unread-mark { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--accent); }
-.pane-row-clip { flex: 1 1 0; min-width: 0; overflow: hidden; }
+.pane-row-main { position: relative; flex: 1 1 0; min-width: 0; }
+.pane-row-clip { display: block; flex: 1 1 0; min-width: 0; overflow: hidden; }
 .pane-row-clip > .pane-row-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane-row:hover .pane-row-clip > .pane-row-title, .pane-row.lit .pane-row-clip > .pane-row-title { display: inline-block; overflow: visible; text-overflow: clip; transform: translateX(var(--shift, 0px)); transition: transform 2.2s linear .3s; }
 .no-threads { padding: 2px 10px 8px 37px; color: color-mix(in srgb, var(--muted) 62%, transparent); font-size: 12px; }
@@ -4667,7 +4817,7 @@ button.mod-status:hover { color: var(--text); }
   scroll-padding-bottom: 24px;
 }
 
-.thread-chat.thread-landing .transcript > .empty {
+.thread-chat.thread-landing .transcript-content > .empty {
   flex-shrink: 0;
 }
 

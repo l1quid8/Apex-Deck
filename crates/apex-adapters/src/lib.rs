@@ -749,10 +749,7 @@ mod summarizer_route_tests {
     #[test]
     fn only_a_jailed_host_moves_compact_to_the_own_login() {
         use std::os::unix::fs::PermissionsExt;
-        let _held = linux_jail::TEST_LOCK.lock().unwrap();
-        struct Reset;
-        impl Drop for Reset { fn drop(&mut self) { linux_jail::set_forced_for_test(false); } }
-        let _reset = Reset;
+        if linux_jail::reran_alone() { return; }
         let root = std::env::temp_dir().join(format!("summarizer-route-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let empty = root.join("empty");

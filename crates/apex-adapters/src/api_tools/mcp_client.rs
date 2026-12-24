@@ -935,9 +935,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn cached_link_not_reused_across_levels_or_after_drop() {
-        // This test launches a Read connection; do not observe another test's
-        // process-wide forced jail failure while exercising the cache key.
-        let _lock = crate::linux_jail::TEST_LOCK.lock().unwrap();
         let script = r#"
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -996,7 +993,7 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn jailed_mcp_refuses_when_jail_fails_or_http_below_full() {
-        let _lock = crate::linux_jail::TEST_LOCK.lock().unwrap();
+        if crate::linux_jail::reran_alone() { return; }
         crate::linux_jail::set_forced_for_test(true);
         crate::linux_jail::set_state_for_test(Some(crate::linux_jail::JailState::Fails("mcp jail fail".into())));
 
@@ -1014,8 +1011,5 @@ done
             Ok(_) => panic!("expected error"),
         };
         assert_eq!(err, "HTTP MCP servers are unavailable below Full access");
-
-        crate::linux_jail::set_forced_for_test(false);
-        crate::linux_jail::set_state_for_test(None);
     }
 }

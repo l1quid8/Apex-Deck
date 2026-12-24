@@ -3,6 +3,7 @@ use apex_core::Speaker;
 
 use crate::pr_watch::{self, Act, Observation, OwnerState};
 use crate::thread_git::{self, Phase, Workflow};
+use crate::thread_pulls::PullState;
 
 impl Host {
     pub(super) fn start_pr_watcher(self: &Arc<Self>) {
@@ -68,7 +69,7 @@ impl Host {
                     return Ok(());
                 };
                 w = self.thread_git.set_pr(room, &w, pr)?;
-                self.mark_thread_pr_sent(room);
+                self.note_workflow_pull(room, &w);
             }
             thread_git::observe_pr(&self.paths.data, &w).await?
         };
@@ -180,6 +181,7 @@ impl Host {
                 && folder.repo == w.repo
                 && same_folder(Path::new(&w.root), &folder.path)
         });
+        self.note_thread_pull(room, w.repo.clone(), pr, Some(PullState::Closed));
         let context = format!("{} · https://github.com/{}/pull/{pr}", w.branch, w.repo);
         let closed = format!("{} **PR #{pr} was closed without merging.**", crate::deck_notes::CLOSED);
         let path = crate::assistant_git::external_path(Path::new(&w.root));

@@ -41,6 +41,7 @@ const START_EVERY: Duration = Duration::from_millis(500);
 /// Reading the screen size while turning on: how many tries, and the pause between them.
 const MEASURE_TRIES: u32 = 5;
 const MEASURE_GAP: Duration = Duration::from_secs(3);
+const STOP_INTERRUPTED: &str = "Turning off was interrupted. Try Turn off again.";
 const STREAM_CHUNK: usize = 64 * 1024;
 const STREAM_RETRY: Duration = Duration::from_secs(1);
 
@@ -66,6 +67,10 @@ enum Power {
     Off,
     Starting,
     On,
+    /// `simctl shutdown` is running.
+    Stopping,
+    /// Not in use, but nothing confirmed that the simulator is shut down.
+    Unsure,
 }
 
 struct State {
@@ -80,6 +85,10 @@ struct State {
     /// How many times `start` has begun turning the phone on. A start that
     /// was turned off midway sees a newer number, or `Off`, and gives up.
     starts: u64,
+    /// The latest start got as far as asking the simulator to boot.
+    boot_asked: bool,
+    /// Deck is exiting: nothing may turn the phone on any more.
+    closing: bool,
 }
 
 pub struct Phone {
@@ -118,6 +127,19 @@ impl Drop for HumanInput<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state();
         if state.starts == self.1 { state.lock.end_human_input(self.0.now()); }
+    }
+}
+
+/// Holds `Power::Stopping`. If the shutdown is dropped before it reports (its
+/// request was cancelled, say), the phone doesn't stay "turning off" forever.
+struct TurningOff<'a>(&'a Phone);
+impl Drop for TurningOff<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        if state.power == Power::Stopping {
+            state.power = Power::Unsure;
+            state.problem = Some(STOP_INTERRUPTED.into());
+        }
     }
 }
 
@@ -182,6 +204,8 @@ impl Phone {
                 problem: None,
                 stream: None,
                 starts: 0,
+                boot_asked: false,
+                closing: false,
             }),
             frame: Arc::new(Mutex::new(None)),
             seq: Arc::new(AtomicU64::new(0)),
@@ -214,6 +238,8 @@ impl Phone {
         let status = Status {
             on: state.power == Power::On,
             starting: state.power == Power::Starting,
+            stopping: state.power == Power::Stopping,
+            may_be_running: state.power == Power::Unsure,
             device: state.device.as_ref().map(|d| d.name.clone()),
             udid: state.device.as_ref().map(|d| d.udid.clone()),
             holder: state.lock.view(self.now()), width, height,
@@ -239,12 +265,14 @@ impl Phone {
         View { status, frame }
     }
 
-    /// Starts turning the phone on in the background. Does nothing while it's starting or on.
+    /// Starts turning the phone on in the background. Does nothing while it's
+    /// starting or on, or once Deck is exiting. During a shutdown, it boots after it.
     pub fn start(self: &Arc<Self>) -> Status {
         let begun = {
             let mut state = self.state();
-            if state.power == Power::Off {
+            if !matches!(state.power, Power::Starting | Power::On) && !state.closing {
                 state.extra.unconfirmed = false;
+                state.boot_asked = false;
                 state.power = Power::Starting;
                 state.problem = None;
                 state.starts += 1;
@@ -284,12 +312,12 @@ impl Phone {
                     // Not reached: `None` means a stop or a newer start came first.
                     Ok(None) => state.power = Power::Off,
                     Err(problem) => {
-                        state.power = Power::Off;
+                        state.power = if state.boot_asked { Power::Unsure } else { Power::Off };
                         state.problem = Some(problem);
                     }
                 }
                 None
-            } else if state.power == Power::Off {
+            } else if state.starts == start {
                 // Turned off while starting: don't leave the simulator running.
                 state.device.as_ref().map(|d| d.udid.clone())
             } else {
@@ -300,7 +328,12 @@ impl Phone {
         if let Some(udid) = leftover {
             let _shutting = self.shutting_down.lock().await;
             // A new start may have arrived while the shutdown barrier was busy.
-            let still_off = { let state = self.state(); state.power == Power::Off && state.starts == start };
+            let still_off = {
+                let mut state = self.state();
+                let still_off = state.power != Power::Starting && state.starts == start;
+                if still_off { state.power = Power::Stopping; }
+                still_off
+            };
             if still_off { let _ = self.shut_down_locked(&udid).await; }
         }
     }
@@ -325,8 +358,10 @@ impl Phone {
         }
         // Right after Turn off, wait for the shutdown to finish before booting.
         drop(self.shutting_down.lock().await);
-        if !self.is_current(start) {
-            return Ok(None);
+        {
+            let mut state = self.state();
+            if state.power != Power::Starting || state.starts != start { return Ok(None); }
+            state.boot_asked = true;
         }
         simctl(&tools.xcrun, &["bootstatus", &saved.udid, "-b"], axe::BOOT_LIMIT).await?;
         let listing = simctl(&tools.xcrun, &["io", &saved.udid, "enumerate"], axe::SIMCTL_LIMIT).await?;
@@ -401,12 +436,78 @@ impl Phone {
         Ok(saved)
     }
 
-    /// `simctl shutdown`, counting an already shut down simulator as done.
+    fn xcrun(&self) -> PathBuf {
+        self.state().tools.as_ref().map_or_else(|| PathBuf::from(XCRUN), |t| t.xcrun.clone())
+    }
+
+    /// `simctl shutdown`, with the power already `Stopping` and `shutting_down`
+    /// held. An already shut down or deleted simulator counts as done. A start
+    /// that arrived meanwhile keeps its own power state.
     async fn shut_down_locked(&self, udid: &str) -> Result<(), String> {
-        let xcrun = self.state().tools.as_ref().map_or_else(|| PathBuf::from(XCRUN), |t| t.xcrun.clone());
-        match simctl(&xcrun, &["shutdown", udid], axe::SIMCTL_LIMIT).await {
-            Err(problem) if !problem.contains("current state: Shutdown") => Err(problem),
+        let _turning_off = TurningOff(self);
+        let result = match simctl(&self.xcrun(), &["shutdown", udid], axe::SIMCTL_LIMIT).await {
+            Err(problem) if !problem.contains("current state: Shutdown") && !problem.contains("Invalid device") => Err(problem),
             _ => Ok(()),
+        };
+        let mut state = self.state();
+        if state.power == Power::Stopping {
+            state.problem = result.as_ref().err().map(|problem| format!("The phone couldn't be turned off and may still be running. {problem}"));
+            state.power = if result.is_ok() { Power::Off } else { Power::Unsure };
+        }
+        result
+    }
+
+    /// Shuts down this data folder's simulator if an earlier run left it
+    /// booted, as a crash does. Call once, after taking the data folder's lock.
+    /// Simulators made for anything else are never touched.
+    pub async fn clean_up_leftover(&self) {
+        let _shutting = self.shutting_down.lock().await;
+        let ours = device::device_name(&self.data);
+        let Some(saved) = device::load(&self.data.join("phone")).filter(|d| d.name.starts_with(&ours)) else { return };
+        let listed = match simctl(&self.xcrun(), &["list", "-j", "devices"], axe::SIMCTL_LIMIT).await {
+            Ok(listed) => listed,
+            Err(problem) => {
+                eprintln!("DIAGNOSTIC phone: couldn't check for a simulator left running: {problem}");
+                return;
+            }
+        };
+        if !device::is_running(&listed, &saved.udid) { return; }
+        {
+            let mut state = self.state();
+            // Someone turned the phone on first, so it's in use now.
+            if state.starts > 0 || state.closing { return; }
+            state.power = Power::Stopping;
+        }
+        match self.shut_down_locked(&saved.udid).await {
+            Ok(()) => eprintln!("DIAGNOSTIC phone: shut down a simulator left running by an earlier run"),
+            Err(problem) => eprintln!("DIAGNOSTIC phone: a simulator left running couldn't be shut down: {problem}"),
+        }
+    }
+
+    /// Deck is exiting: refuse new starts and shut the simulator down, within `limit`.
+    /// What doesn't finish in time is left for the next run's `clean_up_leftover`.
+    pub async fn close(&self, limit: Duration) {
+        let idle = {
+            let mut state = self.state();
+            state.closing = true;
+            state.power == Power::Off
+        };
+        let closing = async {
+            if !idle {
+                // Finishing a recording can take longer than there is, and the
+                // simulator matters more.
+                let _ = tokio::time::timeout(limit / 3, self.stop_recording()).await;
+                if let Err(problem) = self.stop_inner().await {
+                    eprintln!("DIAGNOSTIC phone: couldn't be turned off on exit: {problem}");
+                }
+            }
+            // A cancelled start shuts down what it booted before letting go of
+            // `starting`; a startup cleanup still running holds `shutting_down`.
+            drop(self.starting.lock().await);
+            drop(self.shutting_down.lock().await);
+        };
+        if tokio::time::timeout(limit, closing).await.is_err() {
+            eprintln!("DIAGNOSTIC phone: still turning off when Deck had to exit");
         }
     }
 
@@ -421,13 +522,15 @@ impl Phone {
     async fn stop_inner(&self) -> Result<Status, String> {
         let recording_result = self.stop_recording().await;
         self.stop_hid().await;
-        // Reserve shutdown before publishing Off, so a new start cannot boot
+        // Reserve shutdown before publishing Stopping, so a new start cannot boot
         // between this stop's stream cleanup and simulator shutdown.
         let _shutting = self.shutting_down.lock().await;
-        // Off first, so a start still in progress gives up instead of turning it on.
+        // Stopping first, so a start still in progress gives up instead of turning it on.
+        let _turning_off = TurningOff(self);
         let (stream, udid) = {
             let mut state = self.state();
-            state.power = Power::Off;
+            state.power = Power::Stopping;
+            state.problem = None;
             state.extra.transitioning = false;
             state.extra.unconfirmed = false;
             state.extra.preferred_display = None;
@@ -445,6 +548,8 @@ impl Phone {
         let shutdown_result = if let Some(udid) = udid {
             self.shut_down_locked(&udid).await
         } else {
+            let mut state = self.state();
+            if state.power == Power::Stopping { state.power = Power::Off; }
             Ok(())
         };
         match (recording_result, shutdown_result) {
@@ -760,7 +865,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn write_fixture_tool(path: &std::path::Path, script: &str) {
+    pub(super) fn write_fixture_tool(path: &std::path::Path, script: &str) {
         std::fs::write(path, script).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         // A concurrent fork can inherit the write descriptor until it execs.
@@ -1014,7 +1119,7 @@ esac
             result = &mut stop => panic!("stop bypassed shutdown barrier: {result:?}"),
             _ = tokio::time::sleep(Duration::from_millis(20)) => {},
         }
-        assert!(phone.status().on, "Off must not be published before reserving shutdown");
+        assert!(phone.status().on, "Stopping must not be published before reserving shutdown");
         drop(barrier);
         assert!(!stop.await.unwrap().on);
         assert!(phone.view(0).frame.is_none());
@@ -1182,6 +1287,216 @@ esac
         let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools);
         on(&phone).await;
         assert!(phone.human(Input::Type { text: "héllo".into() }).await.unwrap_err().starts_with("Only plain keyboard characters"));
+    }
+
+    /// Adds a case to the fake `xcrun`, ahead of its catch-all.
+    fn also(tools: &Tools, case: &str) {
+        let script = std::fs::read_to_string(&tools.xcrun).unwrap().replace("  *) : ;;", &format!("  {case}\n  *) : ;;"));
+        write_fixture_tool(&tools.xcrun, &script);
+    }
+
+    /// A phone saved by an earlier run whose simulator is in `state`, next to
+    /// a simulator of the person's own that is booted.
+    fn left_over(name: &str, state: &str) -> (PathBuf, Tools) {
+        let (data, tools) = fake(name);
+        let device = device::device_name(&data);
+        device::save(&data.join("phone"), &SavedDevice { udid: "FAKE-UDID".into(), name: device.clone(), points: Some((402.0, 874.0)) }).unwrap();
+        let bin = tools.xcrun.parent().unwrap();
+        std::fs::write(bin.join("devices-after.json"), format!(
+            r#"{{"devices":{{"RT":[{{"udid":"MINE","name":"iPhone 17 Pro","state":"Booted"}},{{"udid":"FAKE-UDID","name":"{device}","state":"{state}"}}]}}}}"#
+        )).unwrap();
+        std::fs::write(bin.join("created"), "").unwrap();
+        (data, tools)
+    }
+
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        for _ in 0..250 {
+            if check() { return; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_shuts_the_simulator_down_and_refuses_new_starts() {
+        let (data, tools) = fake("close");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        on(&phone).await;
+        phone.close(Duration::from_secs(5)).await;
+        assert!(calls(&tools).contains("xcrun simctl shutdown FAKE-UDID"));
+        let status = phone.start();
+        assert!(!status.on && !status.starting, "a start was accepted while Deck was exiting");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_a_phone_that_was_never_on_runs_nothing() {
+        let (data, tools) = left_over("close-off", "Shutdown");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        phone.close(Duration::from_secs(5)).await;
+        assert_eq!(calls(&tools), "");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_gives_up_at_its_limit_when_shutdown_hangs() {
+        let (data, tools) = fake("close-slow");
+        also(&tools, "simctl\\ shutdown*) exec sleep 30 ;;");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        on(&phone).await;
+        let began = Instant::now();
+        phone.close(Duration::from_millis(600)).await;
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        assert!(calls(&tools).contains("xcrun simctl shutdown FAKE-UDID"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_still_shuts_down_when_a_recording_will_not_finish() {
+        let (data, tools) = fake("close-recording");
+        also(&tools, "simctl\\ io*recordVideo*) trap '' INT; echo 'Recording started' >&2; while :; do sleep 0.1; done ;;");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        on(&phone).await;
+        phone.human_control(Control::Recording { active: true }).await.unwrap();
+        phone.close(Duration::from_secs(3)).await;
+        assert!(calls(&tools).contains("xcrun simctl shutdown FAKE-UDID"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_while_turning_on_shuts_down_what_booted() {
+        let (data, tools) = fake("close-booting");
+        also(&tools, "simctl\\ bootstatus*) sleep 0.5; echo booted >> \"$dir/calls.log\" ;;");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        phone.start();
+        until("the boot began", || calls(&tools).contains("simctl bootstatus")).await;
+        phone.close(Duration::from_secs(5)).await;
+        let log = calls(&tools);
+        let booted = log.find("booted").expect("close returned before the boot ended");
+        assert!(log[booted..].contains("simctl shutdown FAKE-UDID"), "{log}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_simulator_left_running_is_shut_down_at_startup() {
+        let (data, tools) = left_over("leftover", "Booted");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        phone.clean_up_leftover().await;
+        let log = calls(&tools);
+        assert!(log.contains("xcrun simctl shutdown FAKE-UDID"), "{log}");
+        assert_eq!(log.matches("simctl shutdown").count(), 1, "another simulator was touched: {log}");
+        let status = phone.status();
+        assert!(!status.on && !status.stopping && !status.may_be_running && status.problem.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_leaves_a_shut_down_simulator_alone() {
+        let (data, tools) = left_over("leftover-off", "Shutdown");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        phone.clean_up_leftover().await;
+        assert!(!calls(&tools).contains("simctl shutdown"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_never_touches_a_simulator_deck_did_not_make_for_this_folder() {
+        let (data, tools) = left_over("leftover-other", "Booted");
+        // A data folder copied from another one still names that one's simulator.
+        device::save(&data.join("phone"), &SavedDevice { udid: "MINE".into(), name: "Apex Deck Phone zzzz".into(), points: None }).unwrap();
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        phone.clean_up_leftover().await;
+        assert!(!calls(&tools).contains("simctl shutdown"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_without_a_saved_phone_runs_nothing() {
+        let (data, tools) = fake("leftover-none");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        phone.clean_up_leftover().await;
+        assert_eq!(calls(&tools), "");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_during_startup_cleanup_boots_after_it() {
+        let (data, tools) = left_over("leftover-start", "Booted");
+        also(&tools, "simctl\\ shutdown*) while [ ! -f \"$dir/release\" ]; do sleep 0.02; done; echo down >> \"$dir/calls.log\" ;;");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        let cleaning = { let phone = Arc::clone(&phone); tokio::spawn(async move { phone.clean_up_leftover().await }) };
+        until("the cleanup began", || calls(&tools).contains("simctl shutdown")).await;
+        assert!(phone.status().stopping);
+        phone.start();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!calls(&tools).contains("bootstatus"), "booted under a shutdown");
+        std::fs::write(tools.xcrun.parent().unwrap().join("release"), "").unwrap();
+        cleaning.await.unwrap();
+        on(&phone).await;
+        let log = calls(&tools);
+        assert!(log.find("down\n") < log.find("bootstatus"), "{log}");
+        assert_eq!(log.matches("simctl shutdown").count(), 1, "{log}");
+        phone.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_cleanup_skips_a_phone_already_turned_on() {
+        let (data, tools) = left_over("leftover-late", "Booted");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        on(&phone).await;
+        phone.clean_up_leftover().await;
+        assert!(phone.status().on);
+        assert!(!calls(&tools).contains("simctl shutdown"));
+        phone.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn off_is_shown_only_after_shutdown_is_confirmed() {
+        let (data, tools) = fake("stopping");
+        also(&tools, "simctl\\ shutdown*) while [ ! -f \"$dir/release\" ]; do sleep 0.02; done ;;");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        on(&phone).await;
+        let stopping = { let phone = Arc::clone(&phone); tokio::spawn(async move { phone.stop().await }) };
+        until("the shutdown began", || calls(&tools).contains("simctl shutdown")).await;
+        let status = phone.status();
+        assert!(!status.on && status.stopping);
+        std::fs::write(tools.xcrun.parent().unwrap().join("release"), "").unwrap();
+        let status = stopping.await.unwrap().unwrap();
+        assert!(!status.on && !status.stopping && !status.may_be_running);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_shutdown_is_not_off_and_can_be_retried() {
+        let (data, tools) = fake("stop-fails");
+        also(&tools, "simctl\\ shutdown*) [ -f \"$dir/release\" ] || { echo 'shutdown failed' >&2; exit 1; } ;;");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        on(&phone).await;
+        phone.stop().await.unwrap_err();
+        let status = phone.status();
+        assert!(!status.on && !status.stopping && status.may_be_running);
+        assert!(status.problem.unwrap().contains("shutdown failed"));
+        std::fs::write(tools.xcrun.parent().unwrap().join("release"), "").unwrap();
+        let status = phone.stop().await.unwrap();
+        assert!(!status.may_be_running && status.problem.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_cancelled_midway_is_not_left_stopping() {
+        let (data, tools) = fake("stop-cancelled");
+        also(&tools, "simctl\\ shutdown*) [ -f \"$dir/release\" ] || exec sleep 30 ;;");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        on(&phone).await;
+        let stopping = { let phone = Arc::clone(&phone); tokio::spawn(async move { phone.stop().await }) };
+        until("the shutdown began", || calls(&tools).contains("simctl shutdown")).await;
+        stopping.abort();
+        let _ = stopping.await;
+        let status = phone.status();
+        assert!(!status.stopping && status.may_be_running, "{status:?}");
+        std::fs::write(tools.xcrun.parent().unwrap().join("release"), "").unwrap();
+        phone.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_that_fails_after_booting_is_not_off() {
+        let (data, tools) = fake("boot-then-fail");
+        also(&tools, "simctl\\ io*enumerate*) echo 'no screens' >&2; exit 1 ;;");
+        let phone = Phone::with_tools(data, tokio::runtime::Handle::current(), tools.clone());
+        phone.start();
+        until("the start failed", || phone.status().problem.is_some()).await;
+        assert!(phone.status().may_be_running, "the simulator was booted and nothing shut it down");
+        phone.close(Duration::from_secs(5)).await;
+        assert!(calls(&tools).contains("xcrun simctl shutdown FAKE-UDID"));
     }
 
     /// Run by hand on a Mac with Xcode: `cargo test -p apex-host --lib phone::tests::real -- --ignored`

@@ -257,9 +257,26 @@
 .ph-tl-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 17px; line-height: 1.4; letter-spacing: -0.35px; }
 .ph-tl-name.unread { font-weight: 600; }
 .ph-tl-age { flex: none; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+/* A pull request, first on the line under the title, then whatever else that line says. The row and the tap
+   target share columns, so the target lies over the mark however far the row is indented: the empty ::before
+   makes the first column the row's own left padding. It stops short of the title, which opens the thread. */
+.ph-tl-row { display: grid; grid-template-columns: auto auto minmax(0, 1fr); }
+.ph-tl-row > .ph-tl-thread.ph-tl-thread { display: grid; grid-area: 1 / 1 / 2 / -1; grid-template-columns: subgrid; }
+.ph-tl-row > .ph-tl-thread::before { content: ""; grid-area: 1 / 1; }
+.ph-tl-row .ph-tl-l1 { grid-area: 1 / 1 / 2 / -1; }
+.ph-tl-row .pull-mark { grid-area: 2 / 2; margin-top: 1px; font-size: 14px; line-height: 1.4; }
+.ph-tl-row .pull-mark::after { content: "·"; margin: 0 5px 0 2px; }
+.ph-tl-row .pull-mark:last-child::after { visibility: hidden; }
+.ph-tl-row .ph-tl-l2 { grid-area: 2 / 3; }
+.ph-tl-pull.ph-tl-pull { position: relative; grid-area: 1 / 2; align-self: end; height: 32px; min-height: 0; margin: 0 0 0 -11px; padding: 0; border: 0; border-radius: 10px; background: transparent; }
+.ph-tl-pull.ph-tl-pull:hover:not(:active) { background: transparent; } /* iOS keeps a tapped button hovered */
+.ph-tl-pull:active { background: color-mix(in srgb, var(--text) 10%, transparent) !important; }
 .ph-tl-l2 { display: flex; align-items: center; gap: 5px; margin-top: 1px; font-size: 14px; line-height: 1.4; color: var(--muted); white-space: nowrap; overflow: hidden; }
 .ph-tl-l2 > span { flex: none; }
-.ph-tl-l2 > .ph-tl-where { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ph-tl-l2 > .ph-tl-where, .ph-tl-l2 > .ph-tl-work { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Beside who is working, the project gives way first: a smaller share would still shorten the agents' words
+   by a hair, which costs them a letter. It never leaves a bare "in". */
+.ph-tl-l2 > .ph-tl-work ~ .ph-tl-where { flex-shrink: 99999; min-width: 2em; }
 .ph-tl-l2 .ph-host-icon { padding: 0; }
 .ph-tl-wait { color: var(--amber); }
 .ph-tl-work { color: var(--mint); }
@@ -326,19 +343,24 @@
 /* iOS keeps :hover on the last button touched, and the Mac themes fill a hovered button, so a tapped tab, row or
    heading stayed grey. Touch has no hover, so these keep their own background (a press still shows). */
 @media (hover: none) {
-  .ph-app :is(.ph-list > button, .ph-assistant-row > button, .ph-group > .ph-srow, .ph-tl-thread, .ph-tl-fold, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
+  .ph-app :is(.ph-list > button, .ph-assistant-row > button, .ph-group > .ph-srow, .ph-tl-thread, .ph-tl-fold, .ph-tl-p, .ph-tl-archived, .ph-back, .ph-head .ph-icon, .ph-nav .ph-icon, .ph-nav-title, .ph-section-action, .ph-list-add, .ph-term-resume, .ph-wt-sheet-list > .ph-srow, .ph-wt-head .ph-icon, .ph-empty-tree, .ph-jump, .ph-ai, .ph-ai-link, .ph-call-mic, .ph-dictate-mic, .ph-more-mic, .ph-dictate-error-dismiss, .ph-call-dot-banner-tap):hover:not(:active) { background-color: transparent; }
 }
 
 .ph-empty { padding: 44px 10px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .ph-empty h3 { color: var(--text); margin: 10px 0 4px; }
 .ph-empty p { font-size: 13px; }
+/* Where a new thread starts: plain text under the question, tall enough to tap. */
+.ph-empty-tree.ph-empty-tree { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; min-height: 44px; margin-top: 2px; padding: 0 12px; border: 0; background: transparent; color: var(--text); font-size: 15px; font-weight: 500; }
+.ph-empty-tree span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-empty-tree svg { flex: none; color: var(--muted); }
+.ph-empty-tree:active, .ph-empty-tree:disabled { opacity: .6; }
 /* A thread on its way. Both lines wait a moment before showing, so a quick load never flickers them. */
 .ph-loading { animation: ph-show-late 0s linear 0.35s both; }
 .ph-loading.failed { animation: none; }
 .ph-loading button { margin-top: 8px; }
 .ph-stale { position: sticky; top: 0; z-index: 2; width: fit-content; max-width: 100%; padding: 4px 12px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); font-size: 12px; text-align: center; animation: ph-show-late 0s linear 0.6s both; }
 .ph-stale.failed { animation: none; }
-.ph-chat > .ph-stale { margin: 0 auto 8px; }
+.ph-chat .ph-stale { margin: 0 auto 8px; }
 .ph-stale button { margin: 0 0 0 6px; padding: 0; border: 0; background: none; color: var(--accent, var(--text)); font: inherit; text-decoration: underline; }
 @keyframes ph-show-late { from { visibility: hidden; } to { visibility: visible; } }
 
@@ -363,6 +385,8 @@
 /* The project never shrinks (a name longer than the whole line ends in …, leaving room for the two icons);
    the machine takes what's left. ThreadView drops the machine when less than 5.5em is left. */
 .ph-context-project { flex: none; max-width: calc(100% - 36px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-context-tree { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-context:has(.ph-context-tree) .ph-context-machine { flex: none; }
 .ph-context-machine { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Where this thread sits among the open ones: one dot each, the one on screen lit. Dots instead of
    "3 of 9", and nothing to tap — a swipe is what moves you. They shrink towards a 2px floor as the
@@ -434,10 +458,11 @@
 
 /* Deck's approval card, sized for a thumb. */
 .ph-approval { margin: 14px 0; }
-.ph-approval .approval { border-radius: 17px; border-color: color-mix(in srgb, var(--amber) 40%, transparent); }
+.ph-approval .approval { border-radius: 17px; }
+.ph-approval .approval.approval-compact-card { border: 0; }
 .ph-approval .approval-actions { flex-wrap: wrap; gap: 8px; }
 .ph-approval .approval-actions button { flex: 1 1 40%; min-height: 48px; font-size: 15px; }
-.ph-approval .approval-actions button.ghost { flex-basis: 100%; color: var(--mint); border: 0; }
+.ph-approval .approval-actions button.ghost { flex-basis: 100%; }
 .ph-approval pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 
 /* The composer: + for files and tools, then the message box, as in Messages. */
@@ -750,6 +775,8 @@
 .ph-after-key { margin-top: 12px; }
 .ph-segment { display: flex; gap: 4px; padding: 3px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; margin-bottom: 14px; }
 .ph-segment button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 9px !important; background: transparent; color: var(--muted); }
+.ph-drives { flex-wrap: wrap; }
+.ph-drives button { min-width: 56px; }
 .ph-segment button[aria-checked="true"] { background: var(--panel-2); color: var(--mint); font-weight: 600; }
 
 /* The question form and Plan on the phone: thumb-sized, nothing to hover. */
@@ -1427,6 +1454,8 @@
 
 .ph-term-root { display: flex; min-height: 100%; flex-direction: column; gap: 10px; color: var(--text); }
 .ph-term-root[hidden] { display: none; }
+.ph-term-machine { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.ph-term-machine select { min-width: 0; min-height: 44px; }
 /* The Code home flows like the other tabs, so its label margins collapse the same way. */
 .ph-term-root:not(.viewing):not([hidden]) { display: block; }
 /* An open terminal fills the page, so the keys sit on the tabs and the box gets every row left over. */

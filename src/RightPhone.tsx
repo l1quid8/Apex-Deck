@@ -198,11 +198,11 @@ export function RightPhone({ phone, visible, initial }: { phone?: PhoneApi; visi
   const alert = words ? <p role="alert" className="right-phone-alert">{words}</p> : null;
 
   if (!status) return <div className="right-phone">{alert}</div>;
-  if (!status.on && !status.starting) {
+  if (!status.on && !status.starting && !status.stopping) {
     return <div className="right-phone">
       <h3>Phone</h3>
       <p className="muted">One simulated iPhone that you and the agents share. The first start takes about a minute.</p>
-      <div className="right-phone-actions"><button onClick={() => act(() => api.start())}>Turn on</button></div>
+      <div className="right-phone-actions"><button onClick={() => act(() => api.start())}>Turn on</button>{status.mayBeRunning && <button onClick={() => act(() => api.stop())}>Turn off</button>}</div>
       {alert}
     </div>;
   }

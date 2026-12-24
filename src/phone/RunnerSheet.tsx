@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useBackLayer } from '../backLayers.ts';
 import { formatInterval, type RunnerActionTag, type RunnerSnapshot } from '../runner/types.ts';
 import { runnerView } from '../runner/viewModel.ts';
 import { RunnerControlsView } from '../runner/RunnerControlsView.tsx';
@@ -54,6 +55,7 @@ export function RunnerSheet({ snapshot, hostNowOffsetMs, onAction, onReviewChang
   const closeRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const titleId = useId();
+  useBackLayer(onClose);
 
   const terminal = runnerIsTerminal(snapshot);
   const label = snapshot.kind === 'goal' ? 'Goal' : 'Loop';

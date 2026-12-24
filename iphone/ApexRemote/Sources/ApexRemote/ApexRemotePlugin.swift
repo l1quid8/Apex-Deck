@@ -76,7 +76,12 @@ final class EventSink {
 /// The C callback. `ctx` is the retained `EventSink`.
 private let onRemoteEvent: apex_remote_event_cb = { ctx, json in
     guard let ctx = ctx, let json = json else { return }
-    Unmanaged<EventSink>.fromOpaque(ctx).takeUnretainedValue().deliver(String(cString: json))
+    // Rust's threads live as long as the app and have no autorelease pool of
+    // their own, so whatever Foundation autoreleases here (a copy of every
+    // message) would otherwise never be freed.
+    autoreleasepool {
+        Unmanaged<EventSink>.fromOpaque(ctx).takeUnretainedValue().deliver(String(cString: json))
+    }
 }
 
 /// Registration with Rust. Every step runs on one serial queue, so a shutdown

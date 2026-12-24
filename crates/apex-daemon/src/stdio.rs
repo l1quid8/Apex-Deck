@@ -142,6 +142,7 @@ fn run_in_process(paths: HostPaths, _lock: DataLock, stdin: File, stdout: File) 
             tracing::warn!("Linux device access is unavailable: {why}");
         }
         let host = Arc::clone(&daemon.host);
+        host.clean_up_leftover_phone();
         tracing::info!("running the host in this process; its work stops when this connection closes");
         let (input, output) = protocol::lines(tokio::fs::File::from_std(stdin), tokio::fs::File::from_std(stdout));
         tokio::select! {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createFolderUnsupported, folderRows, listingUnsupported, pathPromptStore } from '../src/typedPath.ts';
+import { createFolderUnsupported, driveRows, folderRows, listingUnsupported, pathPromptStore, plainListing } from '../src/typedPath.ts';
 
 const listing = { path: '/srv', parent: '/', folders: ['.git', 'app', 'logs'], files: ['.env', 'notes.md'], truncated: false };
 
@@ -21,6 +21,40 @@ test('names starting with a dot show only when asked', () => {
 
 test('paths in the top folder have one slash', () => {
   assert.deepEqual(folderRows({ ...listing, path: '/', parent: null }, 'directory', false)[0], { name: 'app', path: '/app', folder: true });
+});
+
+test('a Windows host offers its drives, with the one shown marked', () => {
+  const drives = ['C:\\', 'D:\\'];
+  const expected = [{ name: 'C:', path: 'C:\\', current: false }, { name: 'D:', path: 'D:\\', current: true }];
+  assert.deepEqual(driveRows({ ...listing, path: '\\\\?\\D:\\work', drives }), expected);
+  assert.deepEqual(driveRows({ ...listing, path: 'd:\\work', drives }), expected);
+  // A network folder is on none of them, so all are offered.
+  assert.deepEqual(driveRows({ ...listing, path: '\\\\?\\UNC\\nas\\share', drives }).map(row => row.current), [false, false]);
+});
+
+test('Windows paths are plain, and rows in them use backslashes', () => {
+  const plain = plainListing({ ...listing, path: '\\\\?\\D:\\work', parent: '\\\\?\\D:\\' });
+  assert.equal(plain.path, 'D:\\work');
+  assert.equal(plain.parent, 'D:\\');
+  assert.equal(folderRows(plain, 'directory', false)[0].path, 'D:\\work\\app');
+  assert.equal(folderRows({ ...plain, path: 'D:\\' }, 'directory', false)[0].path, 'D:\\app');
+  assert.equal(plainListing({ ...listing, path: '\\\\?\\UNC\\nas\\share' }).path, '\\\\nas\\share');
+  assert.deepEqual(plainListing(listing), listing);
+  assert.equal(plainListing({ ...listing, parent: null }).parent, null);
+});
+
+test('after a pick on a drive, the next question opens on that drive', () => {
+  const prompts = pathPromptStore();
+  for (const [picked, start] of [['D:\\work', 'D:\\'], ['D:\\', 'D:\\'], ['D:\\work\\app', 'D:\\work']]) {
+    prompts.ask({ kind: 'directory', title: 'Add a workspace folder' });
+    prompts.answer(picked);
+    assert.equal(prompts.startAt(), start);
+  }
+});
+
+test('no drives show when there is nowhere else to go, or the host sends none', () => {
+  assert.deepEqual(driveRows({ ...listing, path: '\\\\?\\C:\\', drives: ['C:\\'] }), []);
+  assert.deepEqual(driveRows(listing), []);
 });
 
 test('a daemon from before folder listing is told apart from a folder that cannot be opened', () => {

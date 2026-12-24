@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { availableCount, clockCountdown, exactDeadline, liveCredits, outcomeLine, resetAsk, SOON_SECONDS, type ResetOutcome } from "../resetCredits.ts";
+import { useBackLayer } from "../backLayers.ts";
 import type { PlanWindow, ResetCredit, ResetCredits } from "../types";
 import { ChevronDown, ChevronUp } from "./icons";
 
@@ -39,6 +40,7 @@ export function PhoneResets({ credits, windows, provider, offline, embedded = fa
   const [status, setStatus] = useState<{ text: string; good: boolean } | null>(null);
   const live = liveCredits(credits, now);
   const count = availableCount(credits, now);
+  useBackLayer(() => { if (!busy) setAsking(undefined); }, asking !== undefined && (count > 0 || status !== null));
   if (count === 0 && !status) return null;
   const first = live[0];
   const rowLabel = label ?? (embedded ? `${provider} resets` : "Resets");
