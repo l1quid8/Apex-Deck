@@ -20,6 +20,9 @@ export async function loadRoomState(backend: Backend, id: string, participants: 
   return { snapshot, active: [], approvals: [], live: false };
 }
 
+/** The machine deleted this room for good. It never opens that id again, so only a new id can start a thread. */
+export const roomDeletedForGood = (error: unknown) => /this thread was permanently deleted/i.test(String(error));
+
 export const WAITING_FOR_OWNER = "Waiting for Deck…";
 
 /** Structured check for the attach-mode waiting state. The component keys its

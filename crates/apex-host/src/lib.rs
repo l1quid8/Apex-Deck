@@ -23,6 +23,7 @@ mod triage_review_ledger;
 mod plan_refresh;
 mod deck_notes;
 pub mod pr_watch;
+pub mod thread_pulls;
 pub mod command_wake;
 pub mod task_branches;
 mod low_disk;

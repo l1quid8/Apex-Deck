@@ -2,6 +2,7 @@
 // with only a headless Linux box still has them. The phone merges those lists and keeps the
 // merged copy, so chats and the Work threads made from them still show while a machine is off.
 
+import { readPull, type ThreadPull } from "./pullRequest.ts";
 import type { Message, ParticipantConfig } from "./types.ts";
 
 export interface ChatBot { id: string; name: string }
@@ -34,8 +35,8 @@ export interface ChatEntry {
   profiles: Record<string, string>;
   /** Explicit one-level parent room ID (omitted for top-level roots). */
   parentId?: string;
-  /** True once a pull request has been sent from this thread. */
-  hasPr?: true;
+  /** The newest pull request sent from this thread. */
+  pr?: ThreadPull;
 }
 export interface ChatCatalog {
   version: 1;
@@ -74,6 +75,7 @@ function entry(hostId: string, raw: unknown): ChatEntry | null {
   const moved = record(raw.movedTo) && text(raw.movedTo.host) && text(raw.movedTo.room) ? { host: raw.movedTo.host as string, room: raw.movedTo.room as string } : null;
   const rawParent = typeof raw.parentId === "string" ? raw.parentId.trim() : "";
   const parentId = rawParent && rawParent !== raw.id && rawParent.length <= 160 ? rawParent : undefined;
+  const pr = readPull(raw.pr);
   const profiles = record(raw.profiles) ? Object.fromEntries(Object.entries(raw.profiles).filter((pair): pair is [string, string] => typeof pair[1] === "string" && pair[1].length > 0)) : {};
   return {
     hostId,
@@ -97,7 +99,7 @@ function entry(hostId: string, raw: unknown): ChatEntry | null {
     movedTo: moved,
     profiles,
     ...(parentId ? { parentId } : {}),
-    ...(raw.hasPr === true ? { hasPr: true as const } : {}),
+    ...(pr ? { pr } : {}),
   };
 }
 

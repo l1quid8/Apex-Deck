@@ -98,6 +98,7 @@ import { chooseOutcome, pickerMatches, pickerRows, workInRows, type PickerRow } 
 import { buildNotice, dotState, helperNotice } from "../hostFacts";
 import type { HostConnection } from "../hostConnections";
 import { workspaceFamily, workspaceHost } from "../hostSession";
+import { PullMark } from "../PullMark";
 import { openPhoneHost, type PhoneHost } from "../phoneBackend";
 import { PhoneTerminal } from "./PhoneTerminal";
 import { phoneShell } from "../phoneShell";
@@ -128,7 +129,7 @@ import { PairSheet } from "./PairSheet";
 import { PhoneLibrary } from "./PhoneLibrary";
 import { ComposerPanel, type ComposerAttachment } from "./ComposerPanel";
 import { composerPlanDisabledReason, readCapturedFiles, readClipboardFiles, setPlanBeforeContinuation } from "./composerPanelModel";
-import { ThreadList } from "./ThreadList";
+import { ThreadList, WithPull } from "./ThreadList";
 import { chatOutboxRows, chatRights, chatRoute, machineThreadKey, pickOpenPane, projectChats, threadKey, type ChatRights } from "./chatRoutes";
 import { parseAbandon, promoteHolds, promoteKey, promoteRequest, readPromoteTickets, settleForPromote, withoutTicket, writePromoteTickets } from "../chatPromote.ts";
 import { CHAT_CATALOG_KEY, LEGACY_GATEWAY_KEY, LEGACY_HISTORY_KEY, botNames, chatRows, chatTitle, findRoom, legacyChats, legacyEntries, newChatStart, parseChatEntry, parseChatList, parseChatProfiles, promotedWork, readCatalog, rememberLast, withListedChatResponse, withoutHosts, withRoom, type ChatCatalog, type ChatEntry, type ChatProfile, type LegacyChat } from "../chatCatalog";
@@ -170,7 +171,7 @@ import { identityFor, parsePairingLink, scansAtLaunch, startPairing, withPairedM
 import { createPairingGate, openIncomingLinks, reserveLocal, routePairingLink, settlePairing, shouldAutoScan, takeScan, type LinkOutcome, type PairingGate } from "./incomingLinks";
 import { ScanCodeButton } from "./ScanCodeButton";
 import { qrScanner } from "./remotePlugin";
-import { createRoomRecovery, createRoomTotalsRefresh, loadRoomState, logMessageCollision, messageCollision, representedRoomEvent, trackShownNumbers } from "../roomRecovery";
+import { createRoomRecovery, createRoomTotalsRefresh, loadRoomState, logMessageCollision, messageCollision, representedRoomEvent, roomDeletedForGood, trackShownNumbers } from "../roomRecovery";
 import { phoneTrace, roughKb } from "./phoneTrace";
 import { copyAge, createThreadCopies, loadRetryDelay, RESUME_CHECK_MS, SLOW_LOAD_MS, whenSlow } from "./threadCopies";
 import { ConnectionLog } from "./ConnectionLog";
@@ -185,18 +186,19 @@ import { AutoCompactSetting } from "../AutoCompactSetting";
 import { AgentsOpenPullRequestsSetting } from "../AgentsOpenPullRequestsSetting";
 import { decisionPlace, visibleReply } from "../replyDecision";
 import { PhoneThreadGit } from "./PhoneThreadGit";
-import { WorktreesPane, copyNeedsYou, useWorktrees } from "./WorktreesPane";
-import { newBelow } from "./worktrees";
+import { WorktreeSheet, WorktreesPane, copyNeedsYou, useWorktrees } from "./WorktreesPane";
+import { draftWorktrees, newBelow, samePath, tailPath, worktreeName } from "./worktrees";
+import { mountWorktree } from "../worktreeMount";
 import { copyText } from "../copyText";
 import { historyHasAttachments, placeThread, MoveRefused } from "../threadMove";
 import { mergePlan, percent } from "../battery";
 import { planKey, planOf, planRefreshEvery } from "../plans";
 import { DEFAULT_REPLY_NAMES, modelSetting, modelWords, replyHeading, REPLY_NAME_CHOICES, type ReplyNames } from "../replyNames";
-import type { Access, AgentTool, ApiModel, AppSession, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace } from "../types";
+import type { Access, AgentTool, ApiModel, AppSession, FolderListing, Message, ModelChoice, NextStep, Pane, ParticipantConfig, PlanWindow, ResetCredits, RoomEvent, RoomOptions, RoomSnapshot, RoomState, Speed, TokenTotals, ToolServer, TurnPolicy, Workspace, Worktree } from "../types";
 import { createFolderUnsupported } from "../typedPath";
 import { addFolders } from "../workspaces";
 import {
-  ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, Globe, Laptop, Lock, MessageSquare,
+  ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
   SectionGrid, SectionThread, More, Paperclip, Plug, Plus, Settings, X,
 } from "./icons";
 import { PhoneResets } from "./PhoneResets";
@@ -249,10 +251,14 @@ type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code
 type Draft = { text: string; files: ComposerAttachment[]; skills?: string[] };
 /** A message on its way, as it was in the box: its text and files, and the quotes with their Send to. */
 type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean };
-type Pending = { id: string; workspaceId: string; agents?: string[] };
+type Pending = {
+  id: string; workspaceId: string; agents?: string[];
+  /** The worktree chosen to start in. Unset means the project's own folder. */
+  tree?: string;
+};
 type Ask = { paneId: string; workspaceId: string };
 const NO_PROFILES: ParticipantConfig[] = [];
-type SheetKind = "project" | "where" | "tools";
+type SheetKind = "project" | "where" | "worktree" | "tools";
 /** A bot in the open thread, with the pattern and colour it has on the desktop. */
 type Person = { id: string; display_name: string; look: { seed: string; color: string } };
 const NO_CUTS: PhoneCuts = {};
@@ -1245,7 +1251,7 @@ export function PhoneApp() {
   /** Where the open thread's draft, quotes and TL;DR are kept: its machine and its id, so a same-id thread
    *  on another machine never shares them. */
   const openKey = openPane ? threadKey(openPane, openHostId) : openId;
-  const openPath = openPane?.executionPath ?? openPane?.mount ?? openWorkspace?.path ?? "";
+  const openPath = openPane?.executionPath ?? openPane?.mount ?? (viewingPending ? pending?.tree : undefined) ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
   const openSkillsBackend = openHostId ? phoneHost(openHostId)?.backend : undefined;
   const mySkills = useMySkills(openSkillsBackend, openLink?.status === "online");
@@ -2191,7 +2197,8 @@ export function PhoneApp() {
     const action = pressNewThread(pending ? { workspaceId: pending.workspaceId, text: draftFor(pending.id).text, files: draftFor(pending.id).files.length } : null, workspace.id);
     if (action === "blocked" && pending) { setNotice("Send or clear the draft you already started."); openThread(pending.id); return; }
     const id = action === "move" && pending ? pending.id : (pending?.workspaceId === workspace.id ? pending.id : `draft-${Date.now().toString(36)}`);
-    setPending({ id, workspaceId: workspace.id, agents: pending?.id === id ? pending.agents : undefined });
+    const same = pending?.id === id ? pending : null;
+    setPending({ id, workspaceId: workspace.id, agents: same?.agents, tree: same?.workspaceId === workspace.id ? same.tree : undefined });
     if (!drafts[id]) setDraft(id, emptyDraft());
     setOpenHost(null);
     setOpenId(id);
@@ -2540,7 +2547,8 @@ export function PhoneApp() {
         if (!admission.ok) { setNotice(admission.reason); return; }
         if (!pendingAgents.length) { setNotice("Choose an agent before sending this thread's first message."); setMenu({ kind: "draft-bots" }); return; }
         const previous = pendingRoomIds.current[pending.id];
-        const made = previous?.workspaceId === pending.workspaceId ? previous : { id: `pane-${crypto.randomUUID()}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" };
+        const fresh = (): Pane => ({ id: `pane-${crypto.randomUUID()}`, workspaceId: pending.workspaceId, kind: "chat" as const, title: "New thread" });
+        let made: Pane = previous?.workspaceId === pending.workspaceId ? previous : fresh();
         pendingRoomIds.current[pending.id] = made;
         // Open the room before saving or showing it, so a second open keeps the chosen agents.
         const useHostProfiles = profileHostId && host.supports("work_profile_ids_v1");
@@ -2548,11 +2556,35 @@ export function PhoneApp() {
           throw new Error("Update the VPS helper to start a Work thread with a saved API agent. Your draft is still here.");
         }
         const newThread = await machineNewThread(host.backend);
-        const snapshot = useHostProfiles
+        const open = async (id: string) => useHostProfiles
           ? await host.backend.call<RoomSnapshot>("room_create", {
-              id: made.id, participants: { profiles: pendingAgents.map(agent => agent.id) }, options: newThread, cwd: openPath,
+              id, participants: { profiles: pendingAgents.map(agent => agent.id) }, options: newThread, cwd: openWorkspace.path,
             })
-          : (await loadRoomState(host.backend, made.id, pendingAgents, newThread, openPath)).snapshot;
+          : (await loadRoomState(host.backend, id, pendingAgents, newThread, openWorkspace.path)).snapshot;
+        let snapshot: RoomSnapshot;
+        try { snapshot = await open(made.id); }
+        catch (error) {
+          // An earlier Send's empty thread was removed, but the answer never got here: start again under a new id.
+          if (made !== previous || !roomDeletedForGood(error)) throw error;
+          pendingRoomIds.current[pending.id] = made = fresh();
+          snapshot = await open(made.id);
+        }
+        // Opened in its project, then mounted, as the Worktrees pane does: opened straight in the worktree, its
+        // machine would list that folder as another project.
+        if (pending.tree || made.mount) {
+          const tree = pending.tree;
+          // Kept before asking. If the answer is lost, the next Send still puts the thread where it is wanted.
+          pendingRoomIds.current[pending.id] = made = { ...made, mount: tree ?? made.mount };
+          try {
+            const cwd = await mountWorktree(host.backend, made.id, tree ?? openWorkspace.path, newThread);
+            pendingRoomIds.current[pending.id] = made = { ...made, mount: tree ? cwd : undefined };
+          } catch (error) {
+            // Nothing was said in it, so the empty thread doesn't stay in the list.
+            await host.backend.roomDelete(made.id).then(() => { delete pendingRoomIds.current[pending.id]; }, () => {});
+            void worktreeState.load();
+            throw new Error(`Couldn’t start in ${tree ? folderName(tree) : openWorkspace.name}: ${words(error).replace(/\.?$/, ".")} Your draft is still here.`);
+          }
+        }
         await setPlanBeforeContinuation(
           made.id,
           pendingDraftPlans[pending.id] ?? false,
@@ -3352,7 +3384,8 @@ export function PhoneApp() {
     if (!pending) return;
     const gate = canStartOn(target);
     if (!gate.ok) { setNotice(gate.reason); return; }
-    if (pending.workspaceId !== target.id) setPending({ ...pending, workspaceId: target.id });
+    // A worktree belongs to one project on one machine, so another starts in its own folder.
+    if (pending.workspaceId !== target.id) setPending({ ...pending, workspaceId: target.id, tree: undefined });
     setSheet(null);
     setNotice("");
   }
@@ -3540,8 +3573,14 @@ export function PhoneApp() {
   const gitHost = openPane && !openChat && !viewingPending && !openPane.assistantTaskId && openPath ? phoneHost(openHostId) : null;
   const worktreeHost = openPane && !openChat && !openWork && !viewingPending && !openPane.assistantTaskId && openWorkspace?.path ? phoneHost(openHostId) : null;
   const worktreesShown = Boolean(worktreeHost);
-  const worktreeState = useWorktrees(worktreeHost?.backend ?? null, openWorkspace?.path ?? "", openPane?.id ?? "", worktreesShown && openLink?.status === "online",
-    Object.keys(openRoom?.working ?? {}).length > 0, openRoom?.cwd);
+  // A new thread reads the same list, to offer where it starts.
+  const treesHost = worktreeHost ?? (viewingPending && openWorkspace?.path ? phoneHost(openHostId) : null);
+  const worktreeState = useWorktrees(treesHost?.backend ?? null, openWorkspace?.path ?? "", openPane?.id ?? pending?.id ?? "", treesHost !== null && openLink?.status === "online",
+    Object.keys(openRoom?.working ?? {}).length > 0, viewingPending ? pending?.tree : openRoom?.cwd);
+  const worktrees = worktreeState.listing?.items ?? [];
+  const draftTrees = viewingPending ? draftWorktrees(worktrees, openWorkspace?.path ?? "", pending?.tree) : null;
+  /** The worktree an existing thread works in. Null in the project's own folder. */
+  const threadTree = worktreeHost && !samePath(worktreeState.mounted, openWorkspace?.path ?? "") ? worktrees.find((item) => samePath(item.path, worktreeState.mounted)) ?? null : null;
   const openQueue = openPane ? queued[queueKey(openHostId, openPane.id)] : undefined;
   const queuedRows = openQueue && openLink ? queuedViews(openQueue.items, Object.keys(openRoom?.working ?? {}), openQueue.paused, openQueue.lost,
     (pid) => openRoom?.participants.find((p) => p.id === pid)?.display_name ?? pid, openLink.name) : [];
@@ -3642,11 +3681,12 @@ export function PhoneApp() {
     rows: promotedWork(chatView, hostId)
       .filter(row => !panes.some(pane => pane.id === row.id && sessionHost(pane) === hostId))
       .map((row) => (
-      <button key={row.id} type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
+      <WithPull key={row.id} pull={row.pr}><button type="button" className="ph-tl-thread" onClick={() => openChatRow(row)}
         onContextMenu={(event) => { event.preventDefault(); setChatSheet({ kind: "work-menu", hostId: row.hostId, id: row.id }); }}>
         <span className="ph-tl-l1"><span className="ph-tl-name">{row.title}</span><span className="ph-tl-age">{row.updatedAt ? ageWords(Date.now() - row.updatedAt) : "New"}</span></span>
         <span className="ph-tl-l2"><span className="ph-tl-where">{row.promotedFrom ? "From a chat · " : "Work · "}{row.folderName ?? row.cwd}</span></span>
-      </button>
+        {row.pr && <PullMark pull={row.pr} />}
+      </button></WithPull>
     )),
   })).filter((item) => item.rows.length > 0);
   /** The chat a sheet acts on: the one it was opened for from the list, else the open chat. */
@@ -3862,6 +3902,8 @@ export function PhoneApp() {
             project={openChat ? "Chat" : openWorkspace.name}
             machine={openLink.name}
             path={openPath}
+            worktree={threadTree && worktreeName(threadTree)}
+            startIn={draftTrees?.label ?? null}
             kind={openLink.kind}
             link={openLink}
             cardHostId={cardHostId}
@@ -4489,7 +4531,7 @@ export function PhoneApp() {
           </Sheet>;
         })()}
         {sheet && openWorkspace && openLink && (
-          <Sheet title={sheet === "project" ? "Project" : sheet === "where" ? "Where this runs" : "Tools"} onClose={() => setSheet(null)} variant={sheet === "where" ? "location" : undefined}>
+          <Sheet title={sheet === "project" ? "Project" : sheet === "worktree" ? "Worktree" : sheet === "where" ? "Where this runs" : "Tools"} onClose={() => setSheet(null)} variant={sheet === "where" ? "location" : undefined}>
             {sheet === "project" && <ProjectSheet rows={pickerRows(workspaces, panes, openWorkspace.id, (id) => linkOf(id)?.status !== "online")} links={links} query={query} machineIcon={machineIcon} onQuery={setQuery} onPick={pickWhere} />}
             {sheet === "where" && (
               <WorkSheet
@@ -4502,7 +4544,12 @@ export function PhoneApp() {
                 onPick={pickWhere}
                 onBrowse={(hostId) => { void openBrowse(hostId, openWorkspace, openPane?.id ?? null); setSheet(null); }}
                 onProject={() => openSheet("project")}
+                worktree={threadTree}
               />
+            )}
+            {sheet === "worktree" && draftTrees && (
+              <WorktreeSheet state={worktreeState} choices={draftTrees.choices} current={draftTrees.current} project={openWorkspace.path} query={query} onQuery={setQuery}
+                onPick={(item) => { setPending((now) => now && { ...now, tree: samePath(item.path, openWorkspace.path) ? undefined : item.path }); setSheet(null); }} />
             )}
             {sheet === "tools" && (() => {
               const selectedSkills = draft.skills ?? [];
@@ -5362,6 +5409,10 @@ function ThreadView(props: {
   call?: (button: boolean) => ReactNode;
   callSlot: { live: boolean; hint: string };
   title: string; draftThread: boolean; project: string; machine: string; path: string; kind: MachineKind; link: LinkView;
+  /** The worktree this thread works in. Null in the project's own folder. */
+  worktree: string | null;
+  /** Where a new thread will start, to change under the opening question. Null when there is only the project's folder. */
+  startIn: string | null;
   cardHostId?: string; cardEpoch: string; cardSessionFresh: boolean;
   hostIcon: ReactNode; started: boolean; covered: boolean;
   messages: Message[]; approvals: { id: string; request: string; action: import("../types").ProposedAction }[];
@@ -5706,8 +5757,10 @@ function ThreadView(props: {
   };
   // The title's second line: the project always shows in full, and the machine shortens into the room left.
   // When not even 5.5em is left, the machine drops out; tapping the title still names it in "Where this runs".
+  // A worktree comes last, on the same terms, once the machine shows in full.
   const contextRef = useRef<HTMLParagraphElement>(null);
   const [machineFits, setMachineFits] = useState(true);
+  const [treeFits, setTreeFits] = useState(true);
   useLayoutEffect(() => {
     const line = contextRef.current;
     if (!line) return;
@@ -5716,17 +5769,20 @@ function ThreadView(props: {
       const project = parts.find((part) => part.classList.contains("ph-context-project"));
       if (!project) return;
       const style = getComputedStyle(line);
-      const icons = parts.filter((part) => !part.classList.contains("ph-context-project") && !part.classList.contains("ph-context-machine"))
+      const icons = parts.filter((part) => !part.classList.contains("ph-context-project") && !part.classList.contains("ph-context-machine") && !part.classList.contains("ph-context-tree"))
         .reduce((sum, part) => sum + part.getBoundingClientRect().width, 0);
       // Three gaps once the machine is in: icon, project, machine, chevron.
-      const room = line.clientWidth - icons - project.scrollWidth - 3 * (parseFloat(style.columnGap) || 0);
-      setMachineFits(room >= 5.5 * parseFloat(style.fontSize));
+      const gap = parseFloat(style.columnGap) || 0, least = 5.5 * parseFloat(style.fontSize);
+      const room = line.clientWidth - icons - project.scrollWidth - 3 * gap;
+      setMachineFits(room >= least);
+      const machine = parts.find((part) => part.classList.contains("ph-context-machine"));
+      setTreeFits(machine !== undefined && room - machine.scrollWidth - gap >= least);
     };
     fit();
     const watch = new ResizeObserver(fit);
     watch.observe(line);
     return () => watch.disconnect();
-  }, [props.project, props.machine, props.started, props.swipe.place?.of]);
+  }, [props.project, props.machine, props.started, props.swipe.place?.of, props.worktree, machineFits]);
   // ---- Swiping to the thread on either side ----------------------------------------------------
   // The Code tab's own detector (swipeIntent, in swipeRelease), so a thumb works the same in both.
   // The messages follow the finger a quarter of the way, as a terminal does, and the thread on that
@@ -5828,13 +5884,14 @@ function ThreadView(props: {
       <header className="ph-nav" inert={props.covered}>
         <button type="button" className="ph-icon ph-nav-back" aria-label={props.backLabel ?? "Back to Threads"} onClick={props.onBack}><ChevronLeft size={26} /></button>
         {/* Tap the title for project and machine, like the model picker in the ChatGPT app. */}
-        <button type="button" className="ph-nav-title" aria-label={`${props.draftThread ? "New thread" : props.title}. ${props.project} on ${props.machine}${among}. Change where this runs`} onClick={() => props.onSheet("where")}>
+        <button type="button" className="ph-nav-title" aria-label={`${props.draftThread ? "New thread" : props.title}. ${props.project} on ${props.machine}${props.worktree ? `, worktree ${props.worktree}` : ""}${among}. Change where this runs`} onClick={() => props.onSheet("where")}>
           {dots}
           <h2>{props.draftThread ? "New thread" : props.title}</h2>
           <p ref={contextRef} className="ph-context">
             {props.started ? <Lock size={11} /> : props.hostIcon}
             <span className="ph-context-project">{props.project}</span>
             {machineFits && <span className="ph-context-machine">· {props.machine}</span>}
+            {machineFits && treeFits && props.worktree && <span className="ph-context-tree">· {props.worktree.split("/").pop()}</span>}
             <ChevronDown size={12} />
           </p>
         </button>
@@ -5966,6 +6023,9 @@ function ThreadView(props: {
             <MessageSquare size={30} />
             <h3>{props.chat ? "Start the group chat" : "What are we working on?"}</h3>
             <p>{props.chat ? `${props.participants.map((who) => who.display_name).join(" · ") || "No agents yet"} · ${props.machine}` : <>{props.project} · {props.machine}{props.path && <><br />{props.path}</>}</>}</p>
+            {props.startIn && <button type="button" className="ph-empty-tree" aria-label={`Worktree ${props.startIn}. Choose another`} disabled={props.sending} onClick={() => props.onSheet("worktree")}>
+              <GitBranch size={16} /><span>{props.startIn}</span><ChevronDown size={14} />
+            </button>}
           </div>
         )}
         {/* Each message, then its actions under it: a bot's at the left, yours at the right, as on the desktop. */}
@@ -6322,7 +6382,9 @@ function ProjectSheet({ rows, links, query, machineIcon, onQuery, onPick }: { ro
   );
 }
 
-function WorkSheet({ rows, links, workspaces, project, stays, machineIcon, onPick, onBrowse, onProject }: {
+function WorkSheet({ rows, links, workspaces, project, stays, machineIcon, onPick, onBrowse, onProject, worktree }: {
+  /** The worktree an existing thread works in, to read only: ⋯ → Worktrees changes it. */
+  worktree: Worktree | null;
   rows: ReturnType<typeof workInRows>; links: LinkView[]; workspaces: Workspace[]; project: string; stays: string | null;
   machineIcon(hostId: string, size?: number): ReactNode; onPick(workspace: Workspace): void; onBrowse(hostId: string): void; onProject(): void;
 }) {
@@ -6351,6 +6413,13 @@ function WorkSheet({ rows, links, workspaces, project, stays, machineIcon, onPic
           );
         })}</div>
       </div>
+      {worktree && <div className="ph-group ph-location-group">
+        <div className="ph-location-label">Worktree</div>
+        <div className="ph-location-choice">
+          <span className="ph-location-badge"><GitBranch size={20} /></span>
+          <span className="ph-location-copy"><strong>{worktreeName(worktree)}</strong><small>{tailPath(worktree.path)}</small></span>
+        </div>
+      </div>}
       {stays && <p className="ph-location-note ph-location-lock"><Lock size={14} /> <span>This thread stays on {stays}. Choose another to start a new thread or fork.</span></p>}
       <p className="ph-location-note">Files stay on each machine.</p>
     </div>
