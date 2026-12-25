@@ -8,7 +8,7 @@ permissions:
 jobs:
   numbers:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -20,9 +20,22 @@ jobs:
         with: { node-version: 24, cache: npm }
       - run: npm ci
       - run: node -e "import('electron').then((m) => console.log(m.default))"
-      - run: git checkout 04f2ba19 -- src
-      - run: node scripts/measure-busy-chats.mjs
-        timeout-minutes: 3
-      - run: git checkout ${{ github.sha }} -- src
-      - run: node scripts/measure-busy-chats.mjs
-        timeout-minutes: 3
+      - shell: bash
+        run: |
+          for v in 04f2ba19 77bb14ad ${{ github.sha }}; do
+            git rm -rq --cached src && rm -rf src && git checkout $v -- src
+            echo "BENCH $v"; node scripts/measure-busy-chats.mjs --browser
+            [ $v = 77bb14ad ] || node scripts/measure-busy-chats.mjs
+          done
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: node -e "import('electron').then((m) => console.log(m.default))"
+      - run: npx tsc --noEmit
+      - run: node --experimental-strip-types --test --test-concurrency=1 tests/busy-chat-cost.test.mjs tests/busy-chat-units.test.mjs tests/thinking-indicator.test.mjs tests/generated-ui-card.test.mjs tests/browser-view-map.test.mjs
