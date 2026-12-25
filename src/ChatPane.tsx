@@ -2378,7 +2378,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
           </label>
         </li>)}
       </ul>}
-      {showFiles && plan.skipped.length > 0 && <p>Too big to save, so left as they are: {plan.skipped.join(", ")}</p>}
+      {showFiles && plan.skipped.length > 0 && <p>Not saved then, so left as they are: {plan.skipped.join(", ")}</p>}
       {plan.effects.length > 0 && <p className="goback-effects">Can't be undone: {plan.effects.map((effect, i) => <span key={i}><code>{effect.command}</code> ({agentName(effect.by)}){i < plan.effects.length - 1 ? ", " : ""}</span>)}</p>}
       {kind === "revert" && scope !== "files" && <p>Your message goes back in the box, unsent.</p>}
       <div className="row">

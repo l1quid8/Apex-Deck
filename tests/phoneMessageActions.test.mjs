@@ -154,7 +154,7 @@ test("Revert offers what goes back, and your message returns to the box", () => 
 
 test("it names what can't be undone, and files too big to save", () => {
   const html = ask("retry", bot, { skipped: ["big.bin"], effects: [{ command: "npm publish", by: "null" }] });
-  assert.match(html, /Too big to save, so left as they are: big\.bin/);
+  assert.match(html, /Not saved then, so left as they are: big\.bin/);
   assert.match(html, /Can&#x27;t be undone: <span><code>npm publish<\/code> \(Null\)<\/span>/);
 });
 

@@ -407,18 +407,31 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
+    /// Run `test` again in a process of its own, for tests that take a lock
+    /// back right after releasing it. Parallel tests spawn subprocesses, and
+    /// between fork and exec those children can briefly hold our lock even when
+    /// FD_CLOEXEC is set. True in the process that only started the other one.
+    fn ran_alone(test: &str) -> bool {
+        const ALONE: &str = "APEX_UNIT_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return false;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("ownership::tests::{test}"), "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
     #[test]
     fn readonly_descriptors_conflict_and_are_close_on_exec() {
-        // Parallel tests spawn subprocesses. Between fork and exec those
-        // children can briefly hold our lock even when FD_CLOEXEC is set.
-        const CHILD: &str = "APEX_UNIT_TEST_READONLY_LOCK";
-        if std::env::var_os(CHILD).is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "ownership::tests::readonly_descriptors_conflict_and_are_close_on_exec"])
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if ran_alone("readonly_descriptors_conflict_and_are_close_on_exec") {
             return;
         }
         let fixture = Fixture::new();
@@ -452,6 +465,9 @@ mod tests {
     }
     #[test]
     fn failed_second_scope_drops_first_without_publishing() {
+        if ran_alone("failed_second_scope_drops_first_without_publishing") {
+            return;
+        }
         let fixture = Fixture::new();
         let saved = fixture.data.join("saved-chats-v1");
         let blocker = fixture.prepare(saved.to_str().unwrap()).unwrap();
@@ -470,6 +486,9 @@ mod tests {
     }
     #[test]
     fn second_scope_service_failure_also_rolls_back_first() {
+        if ran_alone("second_scope_service_failure_also_rolls_back_first") {
+            return;
+        }
         let fixture = Fixture::new();
         let result = HostOwnership::acquire_with(&fixture.data, |folder| {
             if folder.ends_with("saved-chats-v1") {
@@ -505,6 +524,9 @@ mod tests {
     }
     #[test]
     fn in_flight_authority_guard_keeps_kernel_lock_until_request_finishes() {
+        if ran_alone("in_flight_authority_guard_keeps_kernel_lock_until_request_finishes") {
+            return;
+        }
         let fixture = Fixture::new();
         let host = fixture.acquire().unwrap();
         let request = require(&fixture.data).unwrap();
