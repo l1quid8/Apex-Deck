@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-        ref: [888201c6c29a5b566e89cd6b150002606e3f4b89]
+        ref: [3d0eb056a3e77cd04b8667bba377318046e7af0b]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -28,7 +28,7 @@ jobs:
         working-directory: app
       - run: node -e "import('electron').then(m => console.log(m.default))"
         working-directory: app
-      - run: cp ../bench-src/bench/measure-typing.mjs scripts/ && node scripts/measure-typing.mjs --profile
+      - run: cp ../bench-src/bench/measure-typing.mjs scripts/ && node scripts/measure-typing.mjs --profile --trace
         working-directory: app
         env: { SHOTS: '${{ github.workspace }}/shots' }
       - uses: actions/upload-artifact@v4

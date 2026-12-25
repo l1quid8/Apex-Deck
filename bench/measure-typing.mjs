@@ -97,6 +97,23 @@ async function inElectron() {
     const per = (key) => ((m1[key] - m0[key]) / words.length * 1000).toFixed(1);
     const row = rows[test.name] = { shown: shown.join('/'), 'key to paint ms': human.median.toFixed(0), 'worst key': human.worst.toFixed(0), 'main ms/key': per('TaskDuration'), script: per('ScriptDuration'), layout: per('LayoutDuration'), style: per('RecalcStyleDuration'), 'long task': human.longest.toFixed(0), 'asks/key': (human.targets / words.length).toFixed(1) };
     await shot('typed');
+    if (process.argv.includes('--trace')) {
+      const { contentTracing } = await import('electron');
+      await contentTracing.startRecording({ included_categories: ['devtools.timeline', 'blink', 'disabled-by-default-devtools.timeline', 'disabled-by-default-devtools.timeline.invalidationTracking', 'disabled-by-default-blink.debug.layout'] });
+      for (let i = 0; i < 20; i++) { void press('x'); await sleep(100); }
+      const file = await contentTracing.stopRecording();
+      const events = JSON.parse(fs.readFileSync(file, 'utf8')).traceEvents.filter((e) => e.pid === win.webContents.getOSProcessId());
+      const sums = new Map(), why = new Map(); let elements = 0, layouts = [];
+      for (const e of events) {
+        if (e.ph === 'X' && e.dur) { const at = sums.get(e.name) ?? [0, 0]; sums.set(e.name, [at[0] + e.dur / 1000, at[1] + 1]); }
+        if (e.name === 'UpdateLayoutTree') elements += e.args.elementCount ?? 0;
+        if (e.name === 'Layout' && e.args.beginData) layouts.push(`${e.args.beginData.dirtyObjects}/${e.args.beginData.totalObjects}`);
+        if (/Invalidat/.test(e.name) && e.args.data) { const d = e.args.data; const key = [e.name, d.nodeName, d.reason, d.extraData, d.selectorPart, d.invalidatedSelectorId, d.changedAttribute ?? d.changedClass ?? d.changedPseudo].filter(Boolean).join(' | '); why.set(key, (why.get(key) ?? 0) + 1); }
+      }
+      console.log(`\n${test.name}: trace of 20 keys. elements restyled ${elements}, layouts ${layouts.slice(0, 12).join(' ')}`);
+      for (const [name, [ms, n]] of [...sums].sort((x, y) => y[1][0] - x[1][0]).slice(0, 30)) console.log(`  TRACE ${(ms / 20).toFixed(2).padStart(8)} ms/key ${(n / 20).toFixed(1)}x  ${name}`);
+      for (const [key, n] of [...why].sort((x, y) => y[1] - x[1]).slice(0, 25)) console.log(`  WHY ${n}  ${key}`);
+    }
     // A burst, as an automated typist sends it: 336 characters at once.
     await run(`gap=0;long.length=0;window.start=performance.now();window.total=${field}.value.length+336;window.done=new Promise(r=>{const see=()=>{if(${field}.value.length>=total){const c=new MessageChannel();c.port1.onmessage=()=>r(performance.now()-start);c.port2.postMessage(0);}else requestAnimationFrame(see);};see();});return 0`);
     if (profile) { await debug.sendCommand('Profiler.enable'); await debug.sendCommand('Profiler.start'); }
