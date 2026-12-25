@@ -54,12 +54,36 @@ pub struct LinuxReleaseManifest {
 }
 
 impl LinuxReleaseManifest {
+    /// Where this release stands among its channel's releases, for the update
+    /// floor: Nightly counts builds, Stable packs its X.Y.Z version in order.
+    pub(crate) fn release_order(&self) -> Result<u64, String> {
+        match (self.channel, self.build_number) {
+            (ReleaseChannel::Nightly, Some(build @ 1..=MAX_BUILD_NUMBER)) => Ok(build),
+            (ReleaseChannel::Stable, None) => {
+                stable_order(&self.version).ok_or_else(|| "Stable releases need an X.Y.Z version".into())
+            }
+            _ => Err("Invalid Linux release build number".into()),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn nightly_identity(&self) -> Option<serde_json::Value> {
         self.build_number.map(|build_number| {
             serde_json::json!({"channel":self.channel,"version":self.version,"commit":self.commit,"buildNumber":build_number})
         })
     }
+}
+
+fn stable_order(version: &str) -> Option<u64> {
+    let mut order = 0;
+    let mut parts = version.split('.');
+    for _ in 0..3 {
+        let part = parts.next()?;
+        // One spelling per version: digits only, no sign and no leading zero.
+        let number: u16 = part.parse().ok().filter(|n: &u16| n.to_string() == part)?;
+        order = order << 16 | u64::from(number);
+    }
+    (parts.next().is_none() && order != 0).then_some(order)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -91,10 +115,7 @@ fn verify_with_key<R: Read + Seek>(
     if manifest.channel != ReleaseChannel::current() {
         return Err("Wrong Linux release channel".into());
     }
-    match (manifest.channel, manifest.build_number) {
-        (ReleaseChannel::Stable, None) | (ReleaseChannel::Nightly, Some(1..=MAX_BUILD_NUMBER)) => (),
-        _ => return Err("Invalid Linux release build number".into()),
-    }
+    manifest.release_order()?;
     if !matches!(arch, "arm64" | "x64") || manifest.arch != arch {
         return Err("Wrong payload architecture".into());
     }
@@ -554,6 +575,16 @@ mod tests {
             true,
             &mut Cursor::new(archive),
         )
+    }
+    #[test]
+    fn stable_versions_order_like_versions() {
+        let order = |v| stable_order(v);
+        for (older, newer) in [("1.2.0", "1.2.1"), ("1.2.9", "1.2.10"), ("1.9.9", "1.10.0"), ("1.65535.65535", "2.0.0")] {
+            assert!(order(older).unwrap() < order(newer).unwrap(), "{older} < {newer}");
+        }
+        for bad in ["", "0.0.0", "1.2", "1.2.3.4", "1.2.x", "1.2.0-beta.1", "01.2.0", "+1.2.0", "1.2.65536", "1..2"] {
+            assert_eq!(order(bad), None, "{bad}");
+        }
     }
     #[test]
     fn signed_payload_is_verified() {

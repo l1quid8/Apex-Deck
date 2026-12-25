@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, verify, createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -106,4 +106,52 @@ test('an unsigned production bundle seals with a committed key into the shape th
     assert.equal(JSON.parse(manifestBytes).evaluation, false);
     assert.equal(statSync(path.join(top, 'apex-deck-install')).mode & 0o777, 0o755);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Stable updates from a bundle like Nightly; only Nightly downloads', { skip: process.platform !== 'linux' }, () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'apex-installer-update-'));
+  try {
+    // Runs the real cmd_update with the root-only steps replaced by a log.
+    const update = (channel, ...args) => {
+      const text = renderInstaller(template, { channel, arch: 'x64' });
+      const start = text.indexOf('cmd_update() {');
+      const body = text.slice(start, text.indexOf('\n}\n', start) + 3);
+      const script = `set -euo pipefail
+CHANNEL=${channel} PRODUCT='Apex Deck' ARCH=x64 INSTALLER=${root}/link TREE=${root}/tree
+mkdir -p "$TREE/resources/linux"; touch "$TREE/resources/linux/fetch-nightly.py"; ln -sfn "$TREE" "$INSTALLER"
+say() { :; }; die() { echo "$*" >&2; exit 1; }; usage() { exit 2; }; require_host() { :; }
+manager_tree() { echo /manager; }; work_dir() { mktemp -d ${root}/work.XXXXXX; }
+copy_release() { echo "copy $1"; }; python3() { echo download; }; stage() { echo "$TREE"; }
+broker() { echo "$2"; }; pin_manager() { echo pin; }; install_launcher() { echo launcher; }
+${body}cmd_update "$@"`;
+      return execFileSync('bash', ['-c', script, 'apex-deck-install', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim().split('\n');
+    };
+    const done = ['activate-linux-release', 'pin', 'launcher'];
+    assert.deepEqual(update('stable', '/new'), ['copy /new', ...done]);
+    assert.deepEqual(update('nightly', '/new'), ['copy /new', ...done]);
+    assert.deepEqual(update('nightly'), ['download', ...done]);
+    assert.throws(() => update('stable'), (error) => {
+      assert.match(error.stderr, /download and extract the newer Apex Deck installer, then run: sudo apex-deck-install update EXTRACTED_BUNDLE/);
+      assert.equal(error.stdout, '', 'nothing runs before the refusal');
+      return true;
+    });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('rollback and repair ask for Python 3 before they change anything', { skip: process.platform !== 'linux' }, () => {
+  const text = renderInstaller(template, { channel: 'stable', arch: 'x64' });
+  const start = text.indexOf('cmd_restore() {');
+  const body = text.slice(start, text.indexOf('\n}\n', start) + 3);
+  const restore = (python) => spawnSync('/bin/bash', ['-c', `set -euo pipefail
+INSTALLER=/none AUTHORITY=/none PRODUCT='Apex Deck'
+say() { echo "$*"; }; die() { echo "$*" >&2; exit 1; }; require_host() { :; }
+manager_tree() { echo /manager; }; active_tree() { echo /opt/tree-1; }; broker() { echo "$2"; }
+pin_manager() { :; }; install_launcher() { echo launcher; }
+${python ? 'python3() { echo other; }' : 'PATH=/none'}
+${body}cmd_restore rollback-linux-release`], { encoding: 'utf8' });
+  assert.equal(restore(true).stdout, 'rollback-linux-release\nlauncher\nRestored Apex Deck at /opt/tree-1.\n');
+  const refused = restore(false);
+  assert.equal(refused.status, 1);
+  assert.equal(refused.stdout, '', 'nothing runs before the refusal');
+  assert.match(refused.stderr, /Python 3 is required/);
 });

@@ -1,6 +1,7 @@
-# Installed-mode acceptance for the protected Linux Nightly bundle. Hosted
+# Installed-mode acceptance for the protected Linux bundles. Hosted
 # ubuntu-24.04 runners are VMs with systemd as PID 1 and kernel >= 6.5, so the
-# real installer, broker and supervised UI run here, on both architectures.
+# real installer, broker and supervised UI run here: Nightly on both
+# architectures, and Stable on x64 for its own names and version order.
 #
 # Pull requests use an evaluation broker built with a throwaway key generated
 # in this job; that key never leaves the runner and is never a release key.
@@ -53,10 +54,16 @@ jobs:
             arch: x64
           - os: ubuntu-24.04-arm
             arch: arm64
+        channel: [nightly]
+        include:
+          - target:
+              os: ubuntu-24.04
+              arch: x64
+            channel: stable
     runs-on: ${{ matrix.target.os }}
     timeout-minutes: 75
     env:
-      APEX_CHANNEL: nightly
+      APEX_CHANNEL: ${{ matrix.channel }}
       APEX_BUILD_NUMBER: ${{ github.run_id }}
     steps:
       - uses: actions/checkout@v5
@@ -79,7 +86,7 @@ jobs:
       - run: npm ci
       - run: python3 -B tests/linux-nightly-fetch.py
       - run: node --test tests/package-linux-installer.test.mjs tests/seal-linux-installer.test.mjs tests/package-linux.test.mjs tests/desktop-linux-saves.test.mjs
-      - name: Build the Nightly AppImage and its unpacked tree
+      - name: Build the AppImage and its unpacked tree
         run: npm run desktop:linux
       - name: Build an evaluation broker with a throwaway key
         shell: bash
@@ -96,16 +103,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          unpacked=$(ls -d release/nightly/linux*-unpacked)
+          out=release; [[ "$APEX_CHANNEL" == stable ]] || out=release/nightly
+          unpacked=$(ls -d "$out"/linux*-unpacked)
+          metadata=$(ls "$out"/*.AppImage.json)
           node scripts/package-linux-installer.mjs --unpacked "$unpacked" \
             --provenance target-evaluation/release/apex-provenance \
-            --appimage-json "$(ls release/nightly/*.AppImage.json)" \
+            --appimage-json "$metadata" \
             --out release/installer --evaluation-key "$EVALUATION_KEY"
-          export APEX_BUILD_NUMBER=$((APEX_BUILD_NUMBER + 1))
-          npm run desktop:linux
+          if [[ "$APEX_CHANNEL" == stable ]]; then
+            # Stable orders releases by version, so the same app ships as the next patch.
+            node -e 'const fs = require("fs"), file = process.argv[1], meta = JSON.parse(fs.readFileSync(file));
+              meta.version = meta.version.replace(/\d+$/, (patch) => Number(patch) + 1);
+              fs.writeFileSync(file, JSON.stringify(meta));' "$metadata"
+          else
+            export APEX_BUILD_NUMBER=$((APEX_BUILD_NUMBER + 1))
+            npm run desktop:linux
+          fi
           node scripts/package-linux-installer.mjs --unpacked "$unpacked" \
             --provenance target-evaluation/release/apex-provenance \
-            --appimage-json "$(ls release/nightly/*.AppImage.json)" \
+            --appimage-json "$metadata" \
             --out release/installer-update --evaluation-key "$EVALUATION_KEY"
           rm -f "$EVALUATION_KEY"
           cd release/installer && sha256sum --check ./*.sha256
@@ -117,11 +133,11 @@ jobs:
         run: sudo chown root:root /opt && sudo chmod go-w /opt
       - name: Installed-mode acceptance
         timeout-minutes: 35
-        run: sudo --preserve-env=CI scripts/linux-installed/acceptance.sh release/installer/*.linux-installer.tar "$RUNNER_TEMP/evidence" release/installer-update/*.linux-installer.tar
+        run: sudo --preserve-env=CI,APEX_CHANNEL scripts/linux-installed/acceptance.sh release/installer/*.linux-installer.tar "$RUNNER_TEMP/evidence" release/installer-update/*.linux-installer.tar
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: linux-installed-evidence-${{ matrix.target.arch }}
+          name: linux-installed-evidence-${{ matrix.channel }}-${{ matrix.target.arch }}
           path: ${{ runner.temp }}/evidence
           if-no-files-found: warn
           retention-days: 14

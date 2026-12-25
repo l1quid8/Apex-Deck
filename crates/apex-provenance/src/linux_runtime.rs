@@ -96,11 +96,7 @@ impl Context {
         if unsafe { libc::geteuid() } != 0 {
             return Err("Linux broker requires administrator service".into());
         }
-        if std::fs::symlink_metadata(Path::new(ROOT).join("installation.pending")).is_ok() {
-            return Err(
-                "Incomplete installation persistence; administrator recovery required".into(),
-            );
-        }
+        linux_activation::ensure_no_pending(Path::new(ROOT))?;
         let state = Activation::restore(&root_file_limit(
             &Path::new(ROOT).join("installation.json"),
             16384,
@@ -147,11 +143,7 @@ impl Context {
         Ok(guard)
     }
     pub fn selected(&self) -> Result<(), String> {
-        match std::fs::symlink_metadata(Path::new(ROOT).join("installation.pending")) {
-            Ok(_) => return Err("Incomplete installation persistence".into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.to_string()),
-        }
+        linux_activation::ensure_no_pending(Path::new(ROOT))?;
         let state = Activation::restore(&root_file_limit(
             &Path::new(ROOT).join("installation.json"),
             16384,

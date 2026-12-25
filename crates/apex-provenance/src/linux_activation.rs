@@ -328,7 +328,9 @@ impl Store {
     }
     /// Administrator recovery after independently verifying the selected tree.
     /// Complete pending records contribute their epoch even before rename.
-    /// Torn records require investigation, never deletion or initialization.
+    /// A pending record that can't be read was altered, since `persist` only
+    /// puts complete ones there: it requires investigation, never deletion or
+    /// initialization.
     pub fn recover_interrupted(candidate: Descriptor) -> Result<Self, String> {
         let root = Path::new(LINUX_ROOT);
         Self::check_root(root)?;
@@ -353,7 +355,9 @@ impl Store {
                 pending
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if current.phase == Phase::Ready {
+                // An unfinished write was never selected, so no service ever
+                // ran under what it says. The last complete state still holds.
+                if current.phase == Phase::Ready && !exists(&root.join(UNFINISHED))? {
                     return Err("No interrupted activation".into());
                 }
                 current
@@ -484,12 +488,23 @@ impl Store {
     }
 }
 
-fn ensure_no_pending(root: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(root.join("installation.pending")) {
-        Ok(_) => Err("Incomplete installation write; admissions closed. Explicit recovery must preserve the pending epoch.".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+/// Where a state is written before it is complete. Power loss or a full disk
+/// can leave part of one here, and the next write replaces it.
+const UNFINISHED: &str = "installation.unfinished";
+
+fn exists(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!("Cannot inspect installation transaction: {error}")),
     }
+}
+
+pub(crate) fn ensure_no_pending(root: &Path) -> Result<(), String> {
+    if exists(&root.join("installation.pending"))? || exists(&root.join(UNFINISHED))? {
+        return Err("Incomplete installation write; admissions closed. Explicit recovery must preserve the pending epoch.".into());
+    }
+    Ok(())
 }
 
 fn persist(
@@ -497,24 +512,34 @@ fn persist(
     bytes: &[u8],
     mut boundary: impl FnMut(u8) -> Result<(), String>,
 ) -> Result<(), String> {
-    let temporary = root.join("installation.pending");
+    let pending = root.join("installation.pending");
+    match std::fs::symlink_metadata(&pending) {
+        Ok(meta) if !meta.is_file() => return Err("Refusing substituted installation state".into()),
+        _ => (),
+    }
+    let unfinished = root.join(UNFINISHED);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&temporary)
+        .open(&unfinished)
         .map_err(|e| e.to_string())?;
     file.write_all(bytes).map_err(|e| e.to_string())?;
     boundary(0)?;
     file.sync_all().map_err(|e| e.to_string())?;
+    let sync_root = || {
+        std::fs::File::open(root)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())
+    };
+    std::fs::rename(&unfinished, &pending).map_err(|e| e.to_string())?;
+    sync_root()?;
     boundary(1)?;
-    std::fs::rename(&temporary, root.join("installation.json")).map_err(|e| e.to_string())?;
+    std::fs::rename(&pending, root.join("installation.json")).map_err(|e| e.to_string())?;
     boundary(2)?;
-    std::fs::File::open(root)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())?;
+    sync_root()?;
     boundary(3)
 }
 
@@ -605,9 +630,12 @@ mod tests {
         let root = fixture();
         let victim = root.join("victim");
         std::fs::write(&victim, b"unchanged").unwrap();
-        std::os::unix::fs::symlink(&victim, root.join("installation.pending")).unwrap();
-        assert!(persist(&root, b"{}", |_| Ok(())).is_err());
-        assert_eq!(std::fs::read(victim).unwrap(), b"unchanged");
+        for name in ["installation.pending", UNFINISHED] {
+            std::os::unix::fs::symlink(&victim, root.join(name)).unwrap();
+            assert!(persist(&root, b"{}", |_| Ok(())).is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -808,6 +836,11 @@ mod tests {
                 .epoch,
             3
         );
+        // An altered pending record is never skipped over.
+        let complete = std::fs::read(root.join("installation.pending")).unwrap();
+        std::fs::write(root.join("installation.pending"), &complete[..9]).unwrap();
+        assert!(Store::recover_at(&root, candidate()).is_err());
+        std::fs::write(root.join("installation.pending"), complete).unwrap();
         let mut store = Store::recover_at(&root, candidate()).unwrap();
         assert_eq!(store.state().unwrap().epoch, 4);
         assert!(store.state().unwrap().admitted().is_err());
@@ -817,6 +850,23 @@ mod tests {
         let store = Store::open_at(&root).unwrap();
         assert_eq!(store.state().unwrap().admitted().unwrap().epoch, 4);
         drop(store);
+        // Power loss or a full disk can cut a write short, whatever phase it
+        // was leaving. Recovery starts again from the last complete state.
+        assert!(Store::recover_at(&root, candidate()).is_err(), "nothing was interrupted");
+        for epoch in [5, 6] {
+            std::fs::write(root.join(UNFINISHED), b"{\"schema\":1,\"ep").unwrap();
+            assert!(admitted_at(&root).is_err());
+            assert!(Store::open_at(&root).is_err());
+            assert!(Store::initialize_at(&root).is_err());
+            let store = Store::recover_at(&root, candidate()).unwrap();
+            assert_eq!(store.state().unwrap().epoch, epoch);
+            assert!(store.state().unwrap().admitted().is_err());
+        }
+        let mut store = Store::open_at(&root).unwrap();
+        store.services_stopped().unwrap();
+        store.healthy().unwrap();
+        drop(store);
+        assert_eq!(admitted_at(&root).unwrap().descriptor().epoch, 6);
         assert_eq!(
             std::fs::read(root.join("journal.json")).unwrap(),
             b"consumed receipts and revocations"
