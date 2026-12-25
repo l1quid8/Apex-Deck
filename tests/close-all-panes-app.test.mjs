@@ -27,16 +27,17 @@ async function getBackend() {
 
 test('Close all in the real App: one live question for terminals, and the side terminal keeps running', { timeout: 200000 }, async () => {
   await withAppearanceApp('close-all-panes', String.raw`
+    // The map's slot around each pane has the same id, so count the panes themselves.
     const deck=async(section,panes,more={})=>{
       const session={version:1,workspaces:[{id:'a',name:'Alpha',path:'/demo/alpha'},{id:'b',name:'Beta',path:'/demo/beta'}],panes,profiles:[],profileRevision:0,activeWorkspace:'a',focusedPane:panes[0].id,section,
         arrangements:{[':'+section]:{mode:'grid',order:panes.map(p=>p.id),zoom:1,focusShare:.58}},rightPanel:{open:false,full:false,tabs:[],active:'dashboard'},canvasVersion:1,...more};
       await win.loadURL(new URL('/branding/mark.svg',win.webContents.getURL()).href);
       await run('localStorage.clear();localStorage.setItem("apex-deck.demo.session.v1",'+JSON.stringify(JSON.stringify(session))+')');
       await load();
-      await until('document.querySelectorAll("[data-pane-id]").length==='+panes.length,'the panes of '+section);
+      await until('document.querySelectorAll(".pane[data-pane-id]").length==='+panes.length,'the panes of '+section);
     };
     const closeAll='document.querySelector("[aria-label=\\"Close all panes\\"]")';
-    const panes='[...document.querySelectorAll("[data-pane-id]")].filter(p=>p.getClientRects().length).map(p=>p.dataset.paneId)';
+    const panes='[...document.querySelectorAll(".pane[data-pane-id]")].filter(p=>p.getClientRects().length).map(p=>p.dataset.paneId)';
     const title='document.querySelector("#confirm-title")?.textContent';
     const answer=async label=>{await run('[...document.querySelectorAll(".confirm-actions button")].find(b=>b.textContent==='+JSON.stringify(label)+').click()');await frame();};
     const terminal=(id,name)=>({id,workspaceId:'a',kind:'terminal',title:name});
@@ -60,7 +61,7 @@ test('Close all in the real App: one live question for terminals, and the side t
     await until(title+'==="2 terminals are still running."');
     await run('window.typeInto("one:1","exit\\r")');
     await until(title+'==="Two is still running."','the question to leave out the terminal that ended');
-    assert.equal(await run('document.activeElement.textContent'),'Keep open');
+    await until('document.activeElement.textContent==="Keep open"','the changed question to start on Keep open');
     await answer('End and close');
     await until('window.killed.length===1');
     assert.deepEqual(await run('window.killed'),['two:1']);
@@ -70,7 +71,7 @@ test('Close all in the real App: one live question for terminals, and the side t
     await deck('code',[{id:'web',workspaceId:'a',kind:'preview',title:'Web',url:'http://localhost:9/'}]);
     await until('!'+closeAll+'.disabled');
     const full='document.querySelector("[data-pane-id=web] [aria-label=\\"Full window\\"]")';
-    await until('!!'+full);await run(full+'.click()');
+    await until('!!'+full+'&&!'+full+'.disabled');await run(full+'.click()');
     await until(closeAll+'.disabled');
     await run('document.querySelector("[data-pane-id=web] [aria-label=\\"Back to the deck\\"]").click()');
     await until('!'+closeAll+'.disabled');
