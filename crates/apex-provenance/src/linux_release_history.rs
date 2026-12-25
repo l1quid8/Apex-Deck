@@ -7,6 +7,7 @@ use std::path::Path;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
+    /// The Nightly build number, or a Stable version packed in order.
     build: u64,
     descriptor: Descriptor,
 }
@@ -14,10 +15,7 @@ struct Release {
 impl Release {
     fn verified(candidate: &VerifiedCandidate) -> Result<Self, String> {
         Ok(Self {
-            build: candidate
-                .manifest()
-                .build_number
-                .ok_or("Missing Nightly build number")?,
+            build: candidate.manifest().release_order()?,
             descriptor: candidate.descriptor().clone(),
         })
     }
@@ -86,7 +84,7 @@ impl History {
                 let name = entry.map_err(|e| e.to_string())?.file_name();
                 if selected.is_none_or(|d| name.to_str() != Some(&d.manifest_sha256)) {
                     return Err(
-                        "Cannot reconstruct absent Nightly history from multiple releases".into(),
+                        "Cannot reconstruct absent release history from multiple releases".into(),
                     );
                 }
             }
@@ -115,7 +113,10 @@ impl History {
 
     pub(super) fn target(&self, action: Action) -> Result<&Descriptor, String> {
         let release = match action {
-            Action::Rollback if self.pending.is_some() => self.current.as_ref(),
+            // Undo an update that never became healthy.
+            Action::Rollback if self.pending.is_some() && !self.repair_failed() => {
+                self.current.as_ref()
+            }
             Action::Rollback => self.previous.as_ref(),
             Action::Repair => self.pending.as_ref().or(self.current.as_ref()),
             Action::Activate => None,
@@ -123,6 +124,13 @@ impl History {
         release
             .map(|r| &r.descriptor)
             .ok_or_else(|| "No recorded release for this operation".into())
+    }
+
+    /// The current release was being repaired and never became healthy. Nothing
+    /// else is half installed, so rollback goes to the release before it, and
+    /// a newer release may replace it.
+    pub(super) fn repair_failed(&self) -> bool {
+        self.pending.is_some() && self.pending == self.current
     }
 
     pub(super) fn already_current(&self, candidate: &VerifiedCandidate) -> bool {
@@ -144,16 +152,16 @@ impl History {
 
     fn select(&mut self, next: Release, action: Action) -> Result<(), String> {
         if action == Action::Activate {
-            if self.pending.is_some() {
+            if self.pending.is_some() && !self.repair_failed() {
                 return Err("Interrupted update requires repair or rollback".into());
             }
             if self.current.as_ref() == Some(&next) {
-                return Err("This Nightly build is already installed".into());
+                return Err("This release is already installed".into());
             }
             if let Some(high) = &self.highest {
                 if next.build < high.build || (next.build == high.build && next != *high) {
                     return Err(
-                        "Nightly build is below the highest accepted release or conflicts with it"
+                        "Release is below the highest accepted release or conflicts with it"
                             .into(),
                     );
                 }
@@ -188,6 +196,40 @@ mod tests {
                 epoch: 0,
             },
         }
+    }
+    #[test]
+    fn a_failed_repair_of_the_current_release_can_be_rolled_back_or_replaced() {
+        let installed = |builds: &[u64]| {
+            let mut h = History::default();
+            for n in builds {
+                h.select(build(*n), Action::Activate).unwrap();
+                h.healthy();
+            }
+            // The repair starts and never reports healthy.
+            h.select(build(*builds.last().unwrap()), Action::Repair).unwrap();
+            h
+        };
+        let mut h = installed(&[3, 5]);
+        assert_eq!(h.target(Action::Rollback).unwrap(), &build(3).descriptor);
+        assert_eq!(h.target(Action::Repair).unwrap(), &build(5).descriptor);
+        h.select(build(3), Action::Rollback).unwrap();
+        // That rollback can fail too, and then goes back the other way.
+        assert_eq!(h.target(Action::Rollback).unwrap(), &build(5).descriptor);
+        assert!(h.select(build(6), Action::Activate).is_err());
+        h.select(build(3), Action::Repair).unwrap();
+        h.healthy();
+        assert_eq!(h.current, Some(build(3)));
+        assert!(h.select(build(4), Action::Activate).is_err(), "the floor stays");
+
+        // With nothing before it, a newer release is the way out.
+        let mut h = installed(&[3]);
+        assert!(h.target(Action::Rollback).is_err());
+        assert!(h.select(build(2), Action::Activate).is_err());
+        assert!(h.select(build(3), Action::Activate).is_err());
+        h.select(build(4), Action::Activate).unwrap();
+        assert_eq!(h.target(Action::Rollback).unwrap(), &build(3).descriptor);
+        h.healthy();
+        assert_eq!((h.current, h.previous), (Some(build(4)), Some(build(3))));
     }
     #[test]
     fn failed_upgrade_and_rollback_preserve_floor_and_exact_identity() {

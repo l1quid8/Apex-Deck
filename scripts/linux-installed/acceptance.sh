@@ -17,7 +17,12 @@ export LANG=C LC_ALL=C
 
 BUNDLE=$(realpath "$1"); EVIDENCE=$(realpath -m "$2")
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-SLUG=apex-deck-nightly
+# The bundle's channel: Nightly unless the build says Stable.
+if [[ ${APEX_CHANNEL:-nightly} == stable ]]; then
+  SLUG=apex-deck APP_ID=dev.apexdeck.app PRODUCT='Apex Deck'
+else
+  SLUG=apex-deck-nightly APP_ID=dev.apexdeck.app.nightly PRODUCT='Apex Deck Nightly'
+fi
 SERVICE=$SLUG-provenance.service
 TESTER=${APEX_ACCEPTANCE_USER:-apextest}
 DISPLAY_NUM=:99
@@ -33,15 +38,22 @@ collect() {
   systemctl --no-pager status "$SERVICE" "$SLUG-daemon@*" >"$EVIDENCE/units.txt" 2>&1
   # shellcheck disable=SC2024 # root writes the evidence file
   [[ -n ${UID_T:-} ]] && sudo -u "$TESTER" DISPLAY=$DISPLAY_NUM xwd -root -silent 2>/dev/null >"$EVIDENCE/screen.xwd"
-  local data="$(getent passwd "$TESTER" | cut -d: -f6)/.local/share/dev.apexdeck.app.nightly"
+  local data="$(getent passwd "$TESTER" | cut -d: -f6)/.local/share/$APP_ID"
   stat -c '%U:%G %a %n' "$data" "$data/saved-chats-v1" >"$EVIDENCE/scope-modes.txt" 2>&1
   # The host's project list: tells a project the UI never showed from one it never added.
   find "$data" -maxdepth 3 -name 'lifecycle-v1.json' -exec cp {} "$EVIDENCE/" \; 2>/dev/null
   find "$data" -maxdepth 3 -printf '%M %u %s %p\n' >"$EVIDENCE/data-files.txt" 2>&1
   cp /tmp/apex-acceptance-*.log /tmp/apex-acceptance-*.xwd "$EVIDENCE/" 2>/dev/null
   chmod -R a+rX "$EVIDENCE"
+  # The reason a run failed, in the job's own log as well as in the evidence.
+  if (( status != 0 )); then
+    for file in "$EVIDENCE"/apex-acceptance-launcher.log "$EVIDENCE"/units.txt "$EVIDENCE"/journal.txt "$EVIDENCE"/user-journal.txt "$EVIDENCE"/apparmor.txt; do
+      printf '\n--- %s\n' "$(basename "$file")" >&2
+      tail -n 60 "$file" >&2
+    done
+  fi
 }
-trap collect EXIT
+trap 'status=$?; collect' EXIT
 
 step "Prepare a desktop account and its user manager (as a login would)"
 id "$TESTER" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$TESTER"
@@ -92,8 +104,8 @@ step "Check services, launcher assets and refusal to install over authority"
 systemctl is-active --quiet "$SERVICE" || fail "broker is not active"
 systemctl is-active --quiet "$SLUG-daemon@$UID_T.service" || fail "desktop engine is not active"
 test -x /usr/local/bin/$SLUG && test -x /usr/local/sbin/$SLUG-install
-desktop-file-validate /usr/local/share/applications/dev.apexdeck.app.nightly.desktop
-ls /usr/local/share/icons/hicolor/*/apps/dev.apexdeck.app.nightly.png >/dev/null
+desktop-file-validate /usr/local/share/applications/$APP_ID.desktop
+ls /usr/local/share/icons/hicolor/*/apps/$APP_ID.png >/dev/null
 # The agent jail's own bubblewrap: root-owned, only the enrolled account may run it.
 JAIL_DIR=/var/lib/$SLUG-jail
 [[ "$(stat -c '%U:%G %a' $JAIL_DIR $JAIL_DIR/bwrap)" == \
@@ -114,15 +126,17 @@ as_user gdbus wait --session --timeout 30 org.a11y.Bus
 as_user busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true
 DRIVER=/usr/local/libexec/apex-installed-test/ui-driver.py
 install -D -m 0755 "$HERE/ui-driver.py" "$DRIVER"
+# Only the driver gets this: the app refuses to start with an APEX_ variable set.
+drive() { as_user APEX_UI_WINDOW="$PRODUCT" "$DRIVER" "$@"; }
 
 broker_pid() { systemctl show -p MainPID --value "$SERVICE"; }
 launch_ui() {
   echo "launching the UI"
   as_user timeout 120 /usr/local/bin/$SLUG >>/tmp/apex-acceptance-launcher.log 2>&1 || true
-  as_user "$DRIVER" wait-window --timeout 120 || fail "UI window did not appear"
+  drive wait-window --timeout 120 || fail "UI window did not appear"
   # The window must belong to the broker's supervised launch, not the launcher.
   local window pid parent
-  window=$(as_user xdotool search --onlyvisible --name '^Apex Deck Nightly$' | head -1)
+  window=$(as_user xdotool search --onlyvisible --name "^$PRODUCT\$" | head -1)
   pid=$(as_user xdotool getwindowpid "$window")
   parent=$(ps -o ppid= -p "$pid" | tr -d ' ')
   [[ $parent == "$(broker_pid)" ]] || fail "UI pid $pid has parent $parent, not the broker $(broker_pid)"
@@ -133,8 +147,8 @@ MARKERS=$(as_user sh -c 'mktemp -d "$HOME/apex-markers.XXXXXX"')
 
 step "Launch through the broker; Allow once runs the request, Deny does not"
 launch_ui
-as_user "$DRIVER" approve --marker "$MARKERS/allowed-1"
-as_user "$DRIVER" deny --marker "$MARKERS/denied-1"
+drive approve --marker "$MARKERS/allowed-1"
+drive deny --marker "$MARKERS/denied-1"
 [[ -f $MARKERS/allowed-1 ]] || fail "Allow once did not run the request"
 [[ ! -e $MARKERS/denied-1 ]] || fail "Deny still ran the request"
 
@@ -149,7 +163,7 @@ for _ in $(seq 100); do [[ -z $OLD_UI ]] || ! kill -0 "$OLD_UI" 2>/dev/null && b
 [[ -z $OLD_UI ]] || ! kill -0 "$OLD_UI" 2>/dev/null || fail "old UI survived broker restart"
 [[ "$(sha256sum /var/lib/$SLUG-provenance/public-key)" == "$KEY_BEFORE" ]] || fail "authority key changed"
 launch_ui
-as_user "$DRIVER" approve --marker "$MARKERS/allowed-2"
+drive approve --marker "$MARKERS/allowed-2"
 [[ -f $MARKERS/allowed-2 ]] || fail "approval after restart did not run"
 [[ ! -e $MARKERS/denied-1 ]] || fail "denied request ran after restart"
 
@@ -163,11 +177,40 @@ if [[ -n ${3:-} ]]; then
   selected_release() {
     python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s["phase"]=="ready"; print(s["active"]["manifestSha256"])' "/var/lib/$SLUG-provenance/installation.json"
   }
+  # Every approval and denial the broker recorded, one a line.
+  approvals() {
+    python3 -I - "/var/lib/$SLUG-provenance" <<'PY' | sort
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+journal = json.loads((root / "journal.json").read_bytes())
+entries = journal["entries"]
+log = root / "journal.log"
+for line in log.read_bytes().splitlines() if log.exists() else []:
+    change = json.loads(line)
+    if change["g"] == journal["logGeneration"]:
+        entries.update(change.get("e", {}))
+for key, entry in entries.items():
+    if entry["claimed"]:
+        print(json.dumps([key, entry["receipt"]], sort_keys=True))
+PY
+  }
+  approvals >"$WORK/approvals"
+  [[ $(wc -l <"$WORK/approvals") -ge 3 ]] || fail "the approvals given before the update were not recorded"
+  kept_approvals() {
+    [[ -z "$(comm -23 "$WORK/approvals" <(approvals))" ]] || fail "$1 lost earlier approvals"
+  }
   first_id=$(sha256sum "$FIRST/release/manifest.json" | cut -d' ' -f1)
   next_id=$(sha256sum "$NEXT/release/manifest.json" | cut -d' ' -f1)
   [[ $first_id != "$next_id" && $(selected_release) == "$first_id" ]] || fail "unexpected initial release"
+  if [[ $SLUG == apex-deck ]]; then
+    # Stable has no feed: it says how to update and changes nothing.
+    if "$ADMIN" update >/tmp/apex-acceptance-no-bundle.log 2>&1; then fail "Stable updated without a bundle"; fi
+    grep -q 'update EXTRACTED_BUNDLE' /tmp/apex-acceptance-no-bundle.log || fail "wrong Stable update instructions"
+    [[ $(selected_release) == "$first_id" ]] || fail "refused update changed the selected release"
+  fi
   "$ADMIN" update "$NEXT"
   [[ $(selected_release) == "$next_id" ]] || fail "new build was not selected"
+  kept_approvals "the update"
   if "$ADMIN" update "$FIRST" > /tmp/apex-acceptance-downgrade.log 2>&1; then
     fail "update accepted an older build"
   fi
@@ -175,11 +218,37 @@ if [[ -n ${3:-} ]]; then
   [[ $(selected_release) == "$next_id" ]] || fail "downgrade refusal changed the selected release"
   "$ADMIN" rollback
   [[ $(selected_release) == "$first_id" ]] || fail "rollback did not restore the first release"
+  kept_approvals "the rollback"
   launch_ui
-  as_user "$DRIVER" approve --marker "$MARKERS/after-rollback"
+  drive approve --marker "$MARKERS/after-rollback"
   [[ -f $MARKERS/after-rollback ]] || fail "rollback interrupted approvals"
   "$ADMIN" update "$NEXT"
   [[ $(selected_release) == "$next_id" ]] || fail "reapply did not restore the newer release"
+  kept_approvals "the second update"
+
+  step "Repair after a write that was cut short, then roll back from a repair that failed"
+  AUTHORITY=/var/lib/$SLUG-provenance
+  (umask 077 && printf '{"schema":1,"ep' >"$AUTHORITY/installation.unfinished")
+  "$ADMIN" repair
+  [[ $(selected_release) == "$next_id" && ! -e $AUTHORITY/installation.unfinished ]] || fail "repair did not recover from an unfinished write"
+  kept_approvals "the repair"
+  # What a repair of the current release leaves when it never becomes healthy.
+  python3 -I - "$AUTHORITY/release-history.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r+") as file:
+    history = json.load(file)
+    history["pending"] = history["current"]
+    file.seek(0)
+    file.truncate()
+    json.dump(history, file)
+PY
+  (umask 077 && echo pending >"$AUTHORITY/service.pending")
+  "$ADMIN" rollback
+  [[ $(selected_release) == "$first_id" ]] || fail "rollback after a failed repair did not restore the first release"
+  kept_approvals "the rollback after a failed repair"
+  launch_ui
+  drive approve --marker "$MARKERS/after-failed-repair"
+  [[ -f $MARKERS/after-failed-repair ]] || fail "rollback after a failed repair interrupted approvals"
   [[ "$(sha256sum /var/lib/$SLUG-provenance/public-key)" == "$KEY_BEFORE" ]] || fail "update replaced authority"
 fi
 
