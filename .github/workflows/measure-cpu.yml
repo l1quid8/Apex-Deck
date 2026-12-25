@@ -6,28 +6,41 @@ on:
 permissions:
   contents: read
 jobs:
-  look:
-    runs-on: windows-latest
+  mac:
+    runs-on: macos-latest
     timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: node -e "import('electron').then((m) => console.log(m.default))"
+      - run: git checkout cecb0f3 -- src && node scripts/measure-busy-chats.mjs && git checkout ${{ github.sha }} -- src && node scripts/measure-busy-chats.mjs
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: node scripts/partition-app-tests.mjs run --bucket linux-unit --concurrency 4
+  shards:
+    runs-on: windows-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        part: [look, script, tests]
+        shard: [1, 2, 3]
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
+        with: { fetch-depth: 0 }
       - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
+        with: { node-version: 24, cache: npm }
       - run: npm ci
       - run: node -e "import('electron').then((m) => console.log(m.default))"
-      - if: matrix.part == 'look'
-        env:
-          LOOK: '1'
-        run: git checkout cecb0f3 -- src && node bench/run.mjs before 6 && git checkout ${{ github.sha }} -- src && node bench/run.mjs after 6 && node bench/compare.mjs
-      - if: matrix.part == 'script'
-        run: git checkout cecb0f3 -- src && node scripts/measure-busy-chats.mjs && git checkout ${{ github.sha }} -- src && node scripts/measure-busy-chats.mjs --profile
-      - if: matrix.part == 'tests'
-        run: npx tsc --noEmit && node --experimental-strip-types --test --test-concurrency=1 tests/busy-chat-cost.test.mjs tests/busy-chat-units.test.mjs tests/thinking-indicator.test.mjs tests/particle-activity-dom.test.mjs tests/phone-companion-browser.test.mjs
+      - run: node scripts/partition-app-tests.mjs run --bucket windows-shard --shard ${{ matrix.shard }} --total-shards 3 --concurrency 1
