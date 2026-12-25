@@ -23,6 +23,10 @@ struct Inner {
     signed_out: bool,
     /// The login changes to this account, with these credits, during the next read.
     switches_to: Option<(String, Vec<(String, Option<u64>)>)>,
+    /// The same, just as the next try is sent.
+    switches_at_try: Option<(String, Vec<(String, Option<u64>)>)>,
+    /// The key another computer used a credit with.
+    elsewhere: Option<String>,
     answers: VecDeque<Result<ResetOutcome, ResetFailure>>,
     /// How long each spend takes.
     slow: u64,
@@ -98,11 +102,17 @@ impl Provider for Fake {
     }
     async fn spend(&self, _: AgentTool, account: &str, credit: &str, key: &str) -> Result<ResetOutcome, ResetFailure> {
         let mut inner = self.0.lock().unwrap();
+        if let Some((next, credits)) = inner.switches_at_try.take() {
+            (inner.account, inner.credits) = (next, credits);
+            return Err(ResetFailure { why: "another account".into(), limited: false, unspent: true });
+        }
         assert_eq!(inner.account, account, "a try goes to the account it was made for");
         let at = inner.now;
         inner.spends.push((at, credit.to_string(), key.to_string()));
         inner.now += inner.slow;
-        inner.answers.pop_front().unwrap_or(Ok(ResetOutcome::Reset))
+        let listed = inner.credits.iter().any(|(id, _)| id == credit);
+        let usual = if inner.elsewhere.as_deref() == Some(key) { ResetOutcome::AlreadyRedeemed } else if listed { ResetOutcome::Reset } else { ResetOutcome::NoCredit };
+        inner.answers.pop_front().unwrap_or(Ok(usual))
     }
 }
 
@@ -186,7 +196,7 @@ async fn a_clear_refusal_moves_to_a_new_key_and_is_reported_once() {
 #[tokio::test]
 async fn a_rate_limit_waits_a_minute() {
     let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
-    fake.answer([Err(ResetFailure { why: "too fast".into(), limited: true }), failed("x"), Ok(ResetOutcome::Reset)]);
+    fake.answer([Err(ResetFailure { why: "too fast".into(), limited: true, unspent: true }), failed("x"), Ok(ResetOutcome::Reset)]);
     let auto = on(&dir);
     run(&auto, &fake, END - 300, END + 30).await;
     assert_eq!(fake.times(), [300, 240, 225]);
@@ -374,7 +384,7 @@ fn sign_in(fake: &Fake, account: &str, credits: &[(&str, u64)]) {
 #[tokio::test]
 async fn a_credit_the_person_used_after_deck_was_turned_away_is_not_called_unused() {
     let turned_away: [Result<ResetOutcome, ResetFailure>; 2] =
-        [Ok(ResetOutcome::NothingToReset), Err(ResetFailure { why: "too fast".into(), limited: true })];
+        [Ok(ResetOutcome::NothingToReset), Err(ResetFailure { why: "too fast".into(), limited: true, unspent: true })];
     for answer in turned_away {
         let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
         fake.answer([answer]);
@@ -458,8 +468,10 @@ async fn turning_it_on_does_not_report_what_passed_while_it_was_off() {
 async fn a_credit_that_was_going_to_be_skipped_is_not_reported_as_missed() {
     // Deck closes or sleeps after using the first of two.
     let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END)), ("b", Some(END + 100)), ("later", Some(END + 9000))]));
-    on(&dir).round(&fake).await;
+    let auto = on(&dir);
+    auto.round(&fake).await;
     assert_eq!(fake.spends().len(), 1);
+    assert_eq!(auto.view().done.len(), 2, "the second is finished right away");
     let auto = on(&dir);
     auto.round(fake.at(END + 500)).await;
     assert_eq!(kinds(&auto), [AutoResetKind::Used]);
@@ -473,25 +485,46 @@ async fn a_credit_that_was_going_to_be_skipped_is_not_reported_as_missed() {
     auto.round(&fake).await;
     sign_in(&fake, "", &[("b", END + 100)]);
     auto.round(fake.at(END - 290)).await;
+    assert_eq!(auto.view().done.len(), 2);
     auto.round(fake.at(END + 500)).await;
     assert_eq!(kinds(&auto), [AutoResetKind::Used]);
 }
 
+/// What the first version saved for Codex: no account, and no time of the try.
+fn saved_by_the_first_version(dir: &TestDataDir, credits: &[(&str, u64, &str, bool)]) {
+    let credits: serde_json::Map<String, serde_json::Value> = credits.iter().map(|(credit, at, stage, unsure)| (
+        id_of(CODEX, "", credit, *at),
+        serde_json::json!({ "tool": CODEX, "credit": credit, "expires_at": at, "stage": stage, "watched": true, "round": 0, "unsure": unsure, "last": "nothing" }),
+    )).collect();
+    let record = serde_json::json!({ "enabled": null, "noticed": true, "credits": credits, "results": [] });
+    std::fs::write(dir.path().join("auto-resets.json"), record.to_string()).unwrap();
+}
+
 #[tokio::test]
 async fn a_reset_an_older_version_used_still_counts_after_an_update() {
+    // Used, or tried with no answer before it closed.
+    for (stage, unsure) in [("used", false), ("waiting", true)] {
+        let dir = TestDataDir::new();
+        saved_by_the_first_version(&dir, &[("a", END, stage, unsure), ("b", END + 60, "waiting", false), ("later", END + 9000, "waiting", false)]);
+        let fake = Fake::new(END - 200, &[]);
+        sign_in(&fake, "first", &[("b", END + 60), ("later", END + 9000)]);
+        let auto = on(&dir);
+        run(&auto, &fake, END - 200, END + 90).await;
+        assert!(fake.spends().iter().all(|s| s.1 == "a"), "b is skipped, as a was just used: {:?}", fake.spends());
+        // One it knew of keeps its turn, once.
+        run(&auto, &fake, END + 8600, END + 9100).await;
+        assert_eq!(fake.spends().iter().filter(|s| s.1 == "later").count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_reset_an_older_version_used_does_not_skip_another_accounts() {
     let dir = TestDataDir::new();
-    // The older version saved Codex credits without an account.
-    let fake = Fake::new(END - 300, &[("a", Some(END)), ("b", Some(END + 60)), ("later", Some(END + 9000))]);
-    on(&dir).round(&fake).await;
-    assert_eq!(fake.spends().len(), 1);
-    sign_in(&fake, "first", &[("b", END + 60), ("later", END + 9000)]);
-    let auto = on(&dir);
-    run(&auto, &fake, END - 280, END + 90).await;
-    assert_eq!(fake.spends().len(), 1, "b is skipped, as a was just used");
-    // One it only knew of isn't tried twice either.
-    run(&auto, &fake, END + 8600, END + 9100).await;
-    assert_eq!(fake.spends().len(), 2);
-    assert_eq!(kinds(&auto), [AutoResetKind::Used, AutoResetKind::Used]);
+    saved_by_the_first_version(&dir, &[("a", END, "used", false)]);
+    let fake = Fake::new(END - 200, &[]);
+    sign_in(&fake, "second", &[("x", END + 60)]);
+    run(&on(&dir), &fake, END - 200, END + 90).await;
+    assert_eq!(fake.spends().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["x"]);
 }
 
 #[tokio::test]
@@ -671,54 +704,56 @@ async fn after_a_restart_another_accounts_used_reset_hides_nothing() {
 #[tokio::test]
 async fn another_computers_use_finishes_the_rest_of_the_stack() {
     let stack = [("a", Some(END)), ("b", Some(END + 60)), ("later", Some(END + 9000))];
-    // Its use is learned from the answer. A different answer means it had
-    // moved on to another key.
-    for answer in [ResetOutcome::AlreadyRedeemed, ResetOutcome::NoCredit] {
-        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &stack));
-        fake.answer([Ok(answer)]);
+    // It is learned from the answer to this computer's try, or, when the credit
+    // has already left the list, by asking about it with the shared key.
+    for listed in [true, false] {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &stack));
         let auto = on(&dir);
+        auto.round(&fake).await;
+        fake.0.lock().unwrap().elsewhere = Some(key_of(&id_of(CODEX, "", "a", END), 0));
+        if !listed {
+            fake.0.lock().unwrap().credits.remove(0);
+        }
         run(&auto, &fake, END - 300, END + 90).await;
         assert_eq!(fake.spends().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["a"]);
         assert!(auto.view().results.is_empty(), "{:?}", auto.view().results);
+        // One that expires much later still gets its turn.
+        run(&auto, &fake, END + 8600, END + 9100).await;
+        assert_eq!(fake.spends().last().unwrap().1, "later");
     }
-    // Or from the list, read just before the try.
-    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &stack));
+}
+
+#[tokio::test]
+async fn one_that_left_the_list_does_not_skip_the_rest() {
+    let used = |fake: &Fake| fake.spends().iter().map(|s| (s.1.clone(), END - s.0)).collect::<Vec<_>>();
+    // Not used by Deck anywhere: asked about once, and the next goes ahead.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END)), ("b", Some(END + 60))]));
     let auto = on(&dir);
     auto.round(&fake).await;
     fake.0.lock().unwrap().credits.remove(0);
     run(&auto, &fake, END - 300, END + 90).await;
-    assert!(fake.spends().is_empty(), "{:?}", fake.spends());
-    assert!(auto.view().results.is_empty(), "{:?}", auto.view().results);
-    // One that expires much later still gets its turn.
-    run(&auto, &fake, END + 8600, END + 9100).await;
-    assert_eq!(fake.spends().len(), 1);
-}
+    assert_eq!(used(&fake), [("a".to_string(), 240), ("b".to_string(), 239)]);
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
 
-#[tokio::test]
-async fn one_gone_for_another_reason_does_not_skip_the_rest() {
-    // Used long ago, while this computer slept.
+    // Still there but with nothing to reset: the next isn't kept waiting.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END)), ("b", Some(END + 60))]));
+    fake.answer([Ok(ResetOutcome::NothingToReset)]);
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    fake.0.lock().unwrap().credits.remove(0);
+    run(&auto, &fake, END - 300, END + 90).await;
+    assert_eq!(used(&fake), [("a".to_string(), 240), ("b".to_string(), 225)]);
+
+    // Gone long before, while this computer slept: not worth asking.
     let day = 24 * 60 * 60;
     let (dir, fake) = (TestDataDir::new(), Fake::new(END - day, &[("a", Some(END)), ("b", Some(END + 60))]));
     let auto = on(&dir);
     auto.round(&fake).await;
     fake.0.lock().unwrap().credits.remove(0);
     run(&auto, &fake, END - 300, END + 90).await;
-    assert_eq!(fake.spends().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["b"]);
+    assert_eq!(used(&fake), [("b".to_string(), 240)]);
 
-    // Its deadline moved, or the provider let go of it a little early.
-    for (now, moved) in [(END - 300, Some(("a", END + day))), (END - 10, None)] {
-        let (dir, fake) = (TestDataDir::new(), Fake::new(now - 100, &[("a", Some(END)), ("b", Some(END + 60))]));
-        fake.answer((0..40).map(|_| Ok(ResetOutcome::NothingToReset)));
-        let auto = on(&dir);
-        run(&auto, &fake, now - 100, now - 1).await;
-        fake.answer([]);
-        sign_in(&fake, "", &[("b", END + 60)].into_iter().chain(moved).collect::<Vec<_>>());
-        run(&auto, &fake, now, END + 90).await;
-        assert_eq!(fake.spends().last().unwrap().1, "b");
-        assert_eq!(kinds(&auto), [AutoResetKind::Used]);
-    }
-
-    // A list that was briefly empty says nothing about the rest.
+    // A list that was briefly empty.
     let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END)), ("b", Some(END + 60))]));
     let auto = on(&dir);
     auto.round(&fake).await;
@@ -727,13 +762,123 @@ async fn one_gone_for_another_reason_does_not_skip_the_rest() {
     assert!(fake.spends().is_empty());
     sign_in(&fake, "", &[("a", END), ("b", END + 60)]);
     run(&auto, &fake, END - 180, END + 90).await;
-    assert_eq!(fake.spends().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["a"]);
+    assert_eq!(used(&fake), [("a".to_string(), 180)]);
+}
+
+#[tokio::test]
+async fn an_answer_that_nothing_is_there_is_not_a_use() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END)), ("b", Some(END + 60))]));
+    fake.answer([Ok(ResetOutcome::NoCredit)]);
+    let auto = on(&dir);
+    run(&auto, &fake, END - 300, END + 90).await;
+    assert_eq!(fake.spends().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn an_unclear_try_counts_as_a_use_even_after_a_crash() {
+    for back in [END - 100, END + 5, END + 500] {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 120, &[("a", Some(END)), ("b", Some(END + 200)), ("c", Some(END - 60))]));
+        // What is saved before a try is all that a crash leaves.
+        fake.answer([failed("crashed")]);
+        on(&dir).round(&fake).await;
+        assert_eq!(fake.spends()[0].1, "c");
+        // It had gone through.
+        sign_in(&fake, "", &[("a", END), ("b", END + 200)]);
+        fake.0.lock().unwrap().elsewhere = Some(fake.spends()[0].2.clone());
+        let auto = on(&dir);
+        run(&auto, &fake, back, END + 510).await;
+        assert!(fake.spends().iter().all(|s| s.1 == "c"), "{:?}", fake.spends());
+        assert_eq!(kinds(&auto), [if back < END { AutoResetKind::Used } else { AutoResetKind::Failed }]);
+    }
+}
+
+#[tokio::test]
+async fn an_unclear_try_is_not_repeated_once_the_deadline_moved() {
+    let day = 24 * 60 * 60;
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.answer([failed("timeout")]);
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    sign_in(&fake, "", &[("a", END + day)]);
+    run(&auto, &fake, END - 290, END + 90).await;
+    assert_eq!(fake.spends().len(), 1);
+    run(&auto, &fake, END + day - 400, END + day + 30).await;
+    assert_eq!(fake.spends().iter().map(|s| s.0).collect::<Vec<_>>(), [END - 300, END + day - 300]);
+}
+
+#[tokio::test]
+async fn a_reset_used_by_hand_counts_as_a_use() {
+    // Claude keeps listing one grant with fewer left; Codex lists the others.
+    for left in ["a", "b"] {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END)), (left, Some(END))]));
+        let auto = on(&dir);
+        auto.round(&fake).await;
+        auto.used_by_hand(CODEX, "", Some("a"), END - 310);
+        sign_in(&fake, "", &[(left, END)]);
+        // Closing Deck doesn't forget it.
+        let auto = on(&dir);
+        run(&auto, &fake, END - 305, END + 30).await;
+        assert!(fake.spends().is_empty(), "{:?}", fake.spends());
+        assert!(auto.view().results.is_empty(), "{:?}", auto.view().results);
+    }
+    // One used well before, or on another account, changes nothing.
+    for (account, at) in [("", END - 1000), ("other", END - 310)] {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+        let auto = on(&dir);
+        auto.round(&fake).await;
+        auto.used_by_hand(CODEX, account, Some("a"), at);
+        run(&auto, &fake, END - 305, END + 30).await;
+        assert_eq!(fake.spends().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_login_that_changes_at_the_try_does_not_hold_up_the_new_account() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[]));
+    let auto = on(&dir);
+    sign_in(&fake, "first", &[("a", END)]);
+    auto.round(&fake).await;
+    fake.0.lock().unwrap().switches_at_try = Some(("second".into(), vec![("b".into(), Some(END))]));
+    run(&auto, &fake, END - 20, END + 30).await;
+    let keys: Vec<String> = fake.spends().into_iter().map(|s| s.2).collect();
+    assert_eq!(keys, [key_of(&id_of(CODEX, "second", "b", END), 0)]);
+
+    // Nor does a minute's wait that the provider asked of the first account.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 50, &[]));
+    let auto = on(&dir);
+    sign_in(&fake, "first", &[("a", END)]);
+    fake.answer([Err(ResetFailure { why: "too fast".into(), limited: true, unspent: true })]);
+    auto.round(&fake).await;
+    sign_in(&fake, "second", &[("b", END)]);
+    run(&auto, &fake, END - 40, END + 30).await;
+    assert_eq!(fake.spends().iter().map(|s| (s.1.as_str(), END - s.0)).collect::<Vec<_>>(), [("a", 50), ("b", 40)]);
+}
+
+#[tokio::test]
+async fn signing_in_later_is_noticed_and_signing_out_hides_what_was_done() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 900, &[]));
+    fake.0.lock().unwrap().signed_out = true;
+    let auto = on(&dir);
+    auto.look_up_accounts(&fake).await;
+    auto.round(&fake).await;
+    {
+        let mut inner = fake.0.lock().unwrap();
+        (inner.signed_out, inner.account) = (false, "first".into());
+        inner.credits = vec![("a".into(), Some(END))];
+    }
+    // Nothing else reads the plan.
+    run(&auto, &fake, END - 890, END - 200).await;
+    assert_eq!(fake.times(), [300]);
+    assert_eq!(auto.view().done.len(), 1);
+    fake.0.lock().unwrap().signed_out = true;
+    assert!(auto.round(&fake).await);
+    assert!(auto.view().done.is_empty());
 }
 
 #[tokio::test]
 async fn turning_it_off_after_a_refusal_ends_its_notices() {
-    let limited = || Err(ResetFailure { why: "too fast".into(), limited: true });
-    for (answer, left) in [(Ok(ResetOutcome::NothingToReset), vec![]), (limited(), vec![]), (failed("timeout"), vec![AutoResetKind::Failed])] {
+    let turned_away = |limited| Err(ResetFailure { why: "not sent".into(), limited, unspent: true });
+    for (answer, left) in [(Ok(ResetOutcome::NothingToReset), vec![]), (turned_away(true), vec![]), (turned_away(false), vec![]), (failed("timeout"), vec![AutoResetKind::Failed])] {
         let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
         fake.answer([answer]);
         let auto = on(&dir);
@@ -743,6 +888,32 @@ async fn turning_it_off_after_a_refusal_ends_its_notices() {
         // Only one that may have been spent is still worth saying.
         assert_eq!(kinds(&auto), left);
     }
+}
+
+#[tokio::test]
+async fn turning_it_on_waits_for_a_new_list() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    auto.set(false, fake.now()).unwrap();
+    fake.0.lock().unwrap().read_fails = true;
+    auto.set(true, fake.at(END - 280).now()).unwrap();
+    run(&auto, &fake, END - 280, END - 100).await;
+    assert!(fake.spends().is_empty());
+    fake.0.lock().unwrap().read_fails = false;
+    run(&auto, &fake, END - 90, END + 30).await;
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+
+    // One that never comes is said.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.set(false, fake.now()).unwrap();
+    auto.round(&fake).await;
+    fake.0.lock().unwrap().read_fails = true;
+    auto.set(true, fake.at(END - 280).now()).unwrap();
+    run(&auto, &fake, END - 280, END + 30).await;
+    assert!(fake.spends().is_empty());
+    assert_eq!(auto.view().results[0].text, "Deck couldn't confirm a Codex reset before it expired: the list of resets couldn't be read.");
 }
 
 #[tokio::test]

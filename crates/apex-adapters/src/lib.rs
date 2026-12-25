@@ -556,24 +556,30 @@ pub use codex_server::ResetOutcome;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResetFailure {
     pub why: String,
-    /// The provider turned the request away for coming too soon, or it was
-    /// never sent, so nothing was spent and the next try should wait.
+    /// The provider turned the request away for coming too soon, so the next
+    /// try should wait.
     pub limited: bool,
+    /// Nothing can have been spent: the request was turned away or never sent.
+    pub unspent: bool,
 }
 
 impl ResetFailure {
     pub(crate) fn limited(why: impl Into<String>) -> Self {
-        Self { why: why.into(), limited: true }
+        Self { limited: true, ..Self::unspent(why) }
+    }
+
+    pub(crate) fn unspent(why: impl Into<String>) -> Self {
+        Self { why: why.into(), limited: false, unspent: true }
     }
 
     pub(crate) fn other_account() -> Self {
-        Self::limited("another account is signed in now.")
+        Self::unspent("another account is signed in now.")
     }
 }
 
 impl From<String> for ResetFailure {
     fn from(why: String) -> Self {
-        Self { why, limited: false }
+        Self { why, limited: false, unspent: false }
     }
 }
 
@@ -639,30 +645,34 @@ pub async fn reset_account(tool: AgentTool) -> Option<String> {
 /// again with the same key after a failure can't spend a second credit, and
 /// a fresh one is made when it is `None`. Gives what happened and, when the
 /// plan could be read after, where it stands now, which is also what the
-/// next `plan_usage` gives. With `account`, nothing is sent unless that is
-/// who is signed in.
-pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&str>, account: Option<&str>, context: &BuildContext) -> Result<(ResetOutcome, Option<PlanUsage>), ResetFailure> {
+/// next `plan_usage` gives, and last whose reset it was, unless the login
+/// changed so that it can't be said. With `account`, nothing is sent unless
+/// that is who is signed in.
+pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&str>, account: Option<&str>, context: &BuildContext) -> Result<(ResetOutcome, Option<PlanUsage>, Option<String>), ResetFailure> {
     let key = key.map_or_else(attempt_key, str::to_string);
     let signed_in = reset_account(tool).await;
     if account.is_some() && signed_in.as_deref() != account {
         return Err(ResetFailure::other_account());
     }
     let (outcome, mut plan) = match tool {
-        AgentTool::Codex => codex_server::consume_reset(start_codex_server(context)?, credit, &key).await.map_err(|why| {
-            let limited = why.contains("429") || why.to_lowercase().contains("too many requests");
-            ResetFailure { why, limited }
-        })?,
+        AgentTool::Codex => {
+            let server = start_codex_server(context).map_err(ResetFailure::unspent)?;
+            codex_server::consume_reset(server, credit, &key).await.map_err(|failure| {
+                let limited = failure.why.contains("429") || failure.why.to_lowercase().contains("too many requests");
+                if limited { ResetFailure::limited(failure.why) } else { failure }
+            })?
+        }
         AgentTool::ClaudeCode => {
             // Claude needs a grant named; without one, use the one it lists first.
             let grant = credit
                 .map(str::to_string)
                 .or_else(|| plan_cache::last(tool)?.reset_credits?.credits.first().map(|c| c.id.clone()))
-                .ok_or("Claude has no usage reset to use")?;
-            let outcome = claude_usage::consume_reset(&grant, &key, account).await?;
+                .ok_or_else(|| ResetFailure::unspent("Claude has no usage reset to use"))?;
+            let outcome = claude_usage::consume_reset(&grant, &key, signed_in.as_deref()).await?;
             let plan = if outcome == ResetOutcome::NothingToReset { None } else { claude_usage::read_plan().await.ok() };
             (outcome, plan)
         }
-        _ => return Err("only Codex and Claude offer usage resets".into()),
+        _ => return Err(ResetFailure::unspent("only Codex and Claude offer usage resets")),
     };
     if outcome == ResetOutcome::Reset {
         // The windows started over even if reading them after failed: try
@@ -674,10 +684,13 @@ pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&
             };
         }
     }
-    if let Some(account) = signed_in {
+    let same_login = reset_account(tool).await == signed_in;
+    // Claude's request names its account. Codex's goes to whoever is signed in.
+    let whose = signed_in.filter(|_| same_login || tool == AgentTool::ClaudeCode);
+    if let Some(account) = &whose {
         match plan.as_ref().and_then(|plan| plan.reset_credits.clone()) {
-            Some(credits) if reset_account(tool).await.as_ref() == Some(&account) => plan_cache::note_credits(tool, &account, credits),
-            _ if outcome == ResetOutcome::Reset => plan_cache::credit_spent(tool, &account, credit),
+            Some(credits) if same_login => plan_cache::note_credits(tool, account, credits),
+            _ if outcome == ResetOutcome::Reset => plan_cache::credit_spent(tool, account, credit),
             _ => {}
         }
     }
@@ -705,7 +718,7 @@ pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&
     if let Some(plan) = plan.as_ref() {
         plan_cache::remember(plan);
     }
-    Ok((outcome, plan))
+    Ok((outcome, plan, whose))
 }
 
 /// A fresh UUID-shaped key for one reset attempt.

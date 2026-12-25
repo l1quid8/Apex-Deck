@@ -370,22 +370,23 @@ impl Host {
         credit: Option<String>,
         key: Option<String>,
     ) -> Result<UsageResetReply, String> {
-        let reply = self.spend_reset(tool, credit.clone(), key, None).await?;
-        self.note_reset_by_hand(tool, credit.as_deref(), reply.outcome).await;
+        let (reply, whose) = self.spend_reset(tool, credit.clone(), key, None).await?;
+        self.note_reset_by_hand(tool, whose.as_deref(), credit.as_deref(), reply.outcome);
         Ok(reply)
     }
 
     /// `usage_plan_reset`, keeping why it failed for a caller that tries again.
-    /// With `account`, nothing is sent unless that is who is signed in.
+    /// With `account`, nothing is sent unless that is who is signed in. Gives
+    /// whose reset it was too, when that is known.
     pub(crate) async fn spend_reset(
         &self,
         tool: AgentTool,
         credit: Option<String>,
         key: Option<String>,
         account: Option<&str>,
-    ) -> Result<UsageResetReply, apex_adapters::ResetFailure> {
+    ) -> Result<(UsageResetReply, Option<String>), apex_adapters::ResetFailure> {
         let context = self.usage_build_context();
-        let (outcome, plan) = apex_adapters::use_plan_reset(
+        let (outcome, plan, whose) = apex_adapters::use_plan_reset(
             tool,
             credit.as_deref(),
             key.as_deref(),
@@ -399,10 +400,10 @@ impl Host {
                 self.room_event(&id, RoomEvent::plan(plan));
             }
         }
-        Ok(UsageResetReply {
+        Ok((UsageResetReply {
             outcome: outcome.into(),
             plan,
-        })
+        }, whose))
     }
 }
 

@@ -137,10 +137,11 @@ fn request_id_ok(id: &str) -> bool {
 pub(crate) async fn consume_reset(grant: &str, request: &str, account: Option<&str>) -> Result<ResetOutcome, ResetFailure> {
     const SIGN_IN: &str = "Sign in to Claude Code again to use resets.";
     if !grant_id_ok(grant) || !request_id_ok(request) {
-        return Err("Claude gave a malformed reset credit.".into());
+        return Err(ResetFailure::unspent("Claude gave a malformed reset credit."));
     }
-    let token = access_token().await.ok_or(SIGN_IN)?;
-    let organization = organization().await.ok_or(SIGN_IN)?;
+    let sign_in = || ResetFailure::unspent(SIGN_IN);
+    let token = access_token().await.ok_or_else(sign_in)?;
+    let organization = organization().await.ok_or_else(sign_in)?;
     if account.is_some_and(|account| account != organization) {
         return Err(ResetFailure::other_account());
     }
@@ -153,10 +154,14 @@ pub(crate) async fn consume_reset(grant: &str, request: &str, account: Option<&s
         .timeout(Duration::from_secs(25))
         .send()
         .await
-        .map_err(|e| format!("Claude could not use the reset: {e}"))?;
+        .map_err(|e| {
+            let why = format!("Claude could not use the reset: {e}");
+            // Never got through, so nothing was asked.
+            if e.is_connect() { ResetFailure::unspent(why) } else { why.into() }
+        })?;
     match reply.status() {
         reqwest::StatusCode::TOO_MANY_REQUESTS => return Err(ResetFailure::limited("Claude is rate limiting resets. Try again soon.")),
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => return Err(SIGN_IN.into()),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => return Err(sign_in()),
         _ => {}
     }
     let body: Value = reply
@@ -165,7 +170,7 @@ pub(crate) async fn consume_reset(grant: &str, request: &str, account: Option<&s
         .json()
         .await
         .map_err(|e| format!("Claude could not use the reset: {e}"))?;
-    claim_outcome(&body).map_err(|why| ResetFailure { why, limited: body["result"] == "cooldown" })
+    claim_outcome(&body).map_err(|why| if body["result"] == "cooldown" { ResetFailure::limited(why) } else { why.into() })
 }
 
 /// What a `reset_rate_limits` answer says happened.
