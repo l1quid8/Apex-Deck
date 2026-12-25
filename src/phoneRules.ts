@@ -349,6 +349,10 @@ export interface MeterRow {
   /** "36k of 200k tokens", "Resets in 2h14m", or why there is no figure yet. */
   detail: string;
   low: boolean;
+  /** Actual reset deadline for a live, provider-reported usage window. */
+  resetsAt?: number;
+  /** Period shorthand for the compact phone menu; arbitrary provider names remain intact. */
+  compactLabel?: string;
 }
 
 /** Whether a bot's tool reports its context window at all. */
@@ -393,6 +397,10 @@ export function botMeters(
       value: `${percent(left)}%`,
       detail: w.resets_at != null ? `Resets in ${countdown(w.resets_at, nowSeconds)}` : "",
       low: isLow(left),
+      ...(w.resets_at != null ? { resetsAt: w.resets_at } : {}),
+      compactLabel: w.window_minutes != null && w.window_minutes > 0
+        ? w.window_minutes % 1440 === 0 ? `${w.window_minutes / 1440}d` : w.window_minutes % 60 === 0 ? `${w.window_minutes / 60}h` : `${w.window_minutes}m`
+        : name,
     });
   }
   return rows;

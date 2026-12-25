@@ -20,7 +20,7 @@ function useSeconds(): number {
 /** The bot sheet's Resets group: the count and the next expiry, opening in
  *  place into one row per credit, each counting down to the second with its
  *  exact deadline under it (a phone has no hover). Use asks in place first. */
-export function PhoneResets({ credits, windows, provider, tool, backend, offline, embedded = false, label, use }: {
+export function PhoneResets({ credits, windows, provider, tool, backend, offline, embedded = false, compact = false, label, use }: {
   credits: ResetCredits;
   windows: PlanWindow[];
   /** The provider's name, such as "Codex". */
@@ -32,6 +32,8 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
   offline: string;
   /** Render attached inside a provider usage card without a detached section header. */
   embedded?: boolean;
+  /** iOS agent quick menu: summary beside usage; expanded controls span both columns. */
+  compact?: boolean;
   /** Row label override, e.g. "Claude resets". Defaults to `${provider} resets` when embedded, or "Resets" standalone. */
   label?: string;
   /** Spend `credit`, or the provider's pick when null. */
@@ -50,6 +52,8 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
   if (count === 0 && !status) return null;
   const first = live[0];
   const rowLabel = label ?? (embedded ? `${provider} resets` : "Resets");
+  const expanded = open || asking !== undefined;
+  const toggle = () => { setOpen((was) => !(was || asking !== undefined)); setAsking(undefined); setStatus(null); };
 
   const confirm = (credit: ResetCredit | null) => {
     setBusy(true);
@@ -80,17 +84,7 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
     );
   };
 
-  return <>
-    {!embedded && <div className="ph-section">Usage resets</div>}
-    <div className={embedded ? "ph-resets ph-resets-in-card" : "ph-group ph-resets"}>
-      <button type="button" className="ph-srow" aria-expanded={open || asking !== undefined} disabled={count === 0} onClick={() => { setOpen((was) => !(was || asking !== undefined)); setAsking(undefined); setStatus(null); }}>
-        <span className="ph-grow"><strong>{rowLabel}</strong>
-          {first?.expires_at != null && <small className="ph-reset-next">Next expires <time dateTime={new Date(first.expires_at * 1000).toISOString()}>{clockCountdown(first.expires_at, now)}</time></small>}
-        </span>
-        <span className="ph-reset-pill">{count}</span>
-        <span className="ph-srow-icon ph-muted-icon">{open || asking !== undefined ? <ChevronUp size={18} /> : <ChevronDown size={18} />}</span>
-      </button>
-      {asking !== undefined ? (() => { const words = resetAsk(windows, asking, provider, now); return (
+  const details = asking !== undefined ? (() => { const words = resetAsk(windows, asking, provider, now); return (
         <div className="ph-reset-confirm" role="alertdialog" aria-label={`Reset ${provider} usage`}>
           <p><strong>Reset {provider} usage now?</strong></p>
           {words.usage && <p>{words.usage.name} is <b>{words.usage.used}% used</b>{words.usage.after}</p>}
@@ -115,10 +109,33 @@ export function PhoneResets({ credits, windows, provider, tool, backend, offline
               }}><span /></button>
           </div>
         )}
-      </>}
-    </div>
-    {(status || (offline && open)) && <p className={`ph-sheet-text ph-turn-note ${status?.good ? "ph-mint" : "ph-amber"}`} role="status">
+      </>;
+  const feedback = (status || (offline && open)) && <p className={`ph-sheet-text ph-turn-note ${status?.good ? "ph-mint" : "ph-amber"}`} role="status">
       {status ? status.text : `${offline}. Resets can be used once it's back.`}
-    </p>}
+    </p>;
+
+  if (compact) return <>
+    <button type="button" className="ph-reset-bank-summary" aria-label={`Banked resets, ${count} left${first?.expires_at != null ? `, next expires ${exactDeadline(first.expires_at)}` : ""}`} aria-expanded={expanded} disabled={count === 0} onClick={toggle}>
+      <span className="ph-bank-heading">Banked resets {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</span>
+      <strong className="ph-bank-count">{count}</strong>
+      {first?.expires_at != null ? <span className="ph-bank-next">Next expires <time dateTime={new Date(first.expires_at * 1000).toISOString()} title={exactDeadline(first.expires_at)}>{clockCountdown(first.expires_at, now)}</time></span> : <span className="ph-bank-next">{first ? "No expiry" : count > 0 ? "Expiry not given" : "No available resets"}</span>}
+    </button>
+    {expanded && <div className="ph-resets ph-bank-details">{details}</div>}
+    {feedback}
+  </>;
+
+  return <>
+    {!embedded && <div className="ph-section">Usage resets</div>}
+    <div className={embedded ? "ph-resets ph-resets-in-card" : "ph-group ph-resets"}>
+      <button type="button" className="ph-srow" aria-expanded={expanded} disabled={count === 0} onClick={toggle}>
+        <span className="ph-grow"><strong>{rowLabel}</strong>
+          {first?.expires_at != null && <small className="ph-reset-next">Next expires <time dateTime={new Date(first.expires_at * 1000).toISOString()}>{clockCountdown(first.expires_at, now)}</time></small>}
+        </span>
+        <span className="ph-reset-pill">{count}</span>
+        <span className="ph-srow-icon ph-muted-icon">{expanded ? <ChevronUp size={18} /> : <ChevronDown size={18} />}</span>
+      </button>
+      {details}
+    </div>
+    {feedback}
   </>;
 }
