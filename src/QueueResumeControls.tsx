@@ -22,7 +22,7 @@ export function QueueRowResume({ queue, item, hold, nameOf, disabled }: {
 }) {
   if (!hold || hold === "behind") return null;
   if (hold === "connection") return <><i className="q-sep" /><button type="button" disabled={disabled} onClick={() => queue.resume()}>Resume</button></>;
-  return item.to.filter(id => queue.paused.has(id) || queue.isParticipantHalted(id)).map(id =>
+  return item.to.filter(id => item.held || queue.paused.has(id) || queue.isParticipantHalted(id)).map(id =>
     <Fragment key={id}>
       <i className="q-sep" />
       <button type="button" disabled={disabled} aria-label={`Resume ${nameOf(id)}`} onClick={() => queue.resume(id)}>

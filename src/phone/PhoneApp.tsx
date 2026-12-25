@@ -63,7 +63,7 @@ import { usePersonalAssistants } from "../usePersonalAssistants.ts";
 import { PhoneTasks } from "./PhoneTasks";
 import { formatAppBuildLine, formatDevServerLine } from "./buildSummary";
 import { collectPhoneTasks, phoneTaskBackend, phoneTasksNeedAttention, phonePersonalTaskSources, phoneHandoffTasks, handoffQuestionThread, onAlfredThreadRoute, backReturnsToAlfred, type AlfredThreadRoute } from "./taskFeed.ts";
-import { currentAssistantRegistry, emptyAssistantRegistry, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
+import { currentAssistantRegistry, emptyAssistantRegistry, jobThreadProps, mergeAssistantPanes, reduceAssistantSnapshot, type AssistantRegistryState, type AssistantVisiblePane } from "../assistantRegistry";
 import { ReasoningSlider } from "../ReasoningSlider";
 import { SPEED_OPTIONS, speedHint } from "../speed";
 import { accessOptions } from "../accessChange";
@@ -1883,6 +1883,8 @@ export function PhoneApp() {
   }
   const voiceRoomsRef = useRef({ panes, workspaces });
   voiceRoomsRef.current = { panes, workspaces };
+  const jobsRef = useRef(visibleAssistantRegistry);
+  jobsRef.current = visibleAssistantRegistry;
   const resolvePersonalVoiceRoute = (hostId: string, roomId: string) => {
     const owner = personalCollection.hosts.find(home => home.routeHostId === hostId)?.hostId;
     const connection = phoneHost(hostId)?.connection.get().status;
@@ -1993,9 +1995,10 @@ export function PhoneApp() {
       if (sent) { takeBack(hostId, paneId, text); return new Error(`${words(error)}. Your message is back in the box.`); }
       return error;
     };
-    const sharedWork = () => !voiceRoomsRef.current.panes.some(pane => pane.id === paneId && pane.assistantTaskId && pane.hostId === hostId);
+    const jobPane = () => voiceRoomsRef.current.panes.find(pane => pane.id === paneId && pane.assistantTaskId && pane.hostId === hostId);
+    const sharedWork = () => !jobPane();
     const sharedDelivery = () => sharedWork() && !!host()?.supports("participant_holds_v1");
-    const postMessage = async (text: string, to: string[], voice?: { requestId: string }, item?: ParticipantMessage, skills?: string[], oneOff?: true) => {
+    const postMessage = async (text: string, to: string[], voice?: { requestId: string }, item?: ParticipantMessage, skills?: string[], reopenAfter?: number, oneOff?: true) => {
       const key = `${queueKey(hostId, paneId)}\u0000${text}`;
       const chosenSkills = skills ?? item?.skills ?? item?.hostOptions?.skills;
       try {
@@ -2020,7 +2023,7 @@ export function PhoneApp() {
           queuedDrafts.current.delete(key);
           return reply;
         }
-        await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills, oneOff);
+        await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills, reopenAfter, oneOff);
       } catch (error) {
         if (item?.hostWireText && error instanceof Error && error.message === LOST) throw error;
         if (voice) { phoneVoice.failed(hostId,paneId,to[0],voice.requestId,error); throw error; }
@@ -2038,10 +2041,10 @@ export function PhoneApp() {
         const sticky = own ? queuedSticky(text, own.participants, own.policy, queue.items) : null;
         return sticky ?? backend().roomTargets(paneId, text);
       },
-      async (text, to, kind, hops, voice, oneOff, _parts, skills) => {
+      async (text, to, kind, hops, voice, oneOff, _parts, skills, reopenAfter) => {
         // Retry asks the bot again on the chat as it is, posting nothing, as on the desktop.
         if (kind === "turn") { await backend().roomTurn(paneId, to, hops ?? null); return; }
-        await postMessage(text, to, voice, undefined, skills, oneOff);
+        await postMessage(text, to, voice, undefined, skills, reopenAfter, oneOff);
       },
       (id) => backend().roomStop(paneId, id),
       (items) => setQueued((all) => ({ ...all, [queueKey(hostId, paneId)]: { items, paused: [...queue.paused], lost: queue.connectionPaused } })),
@@ -2058,6 +2061,8 @@ export function PhoneApp() {
         newCopyOnly: item => { const own = ownRoom(); return !!own && asksOnlyNewCopyOf(item.text, own.participants, item.to[0]); },
       },
     );
+    queue.job = () => { const pane = jobPane(); return pane && jobThreadProps(jobsRef.current, pane).jobReopenAfter; };
+    queue.interrupt = () => { const pane = jobPane(); return backend().roomStop(paneId, undefined, (pane && jobThreadProps(jobsRef.current, pane).jobAttempt) ?? 0); };
     for (const id of busyRef.current[queueKey(hostId, paneId)] ?? []) queue.started(id);
     queues.current.set(queueKey(hostId, paneId), queue);
     const shown = roomRef.current;
@@ -2557,6 +2562,9 @@ export function PhoneApp() {
     if (!gate.enabled) { if (gate.reason) setNotice(gate.reason); return; }
     const host = phoneHost(openLink.id);
     if (!host) return;
+    // Files upload before the message goes. Whether it may reopen this job is settled now, so that
+    // stopping the job meanwhile still holds.
+    const reopenAfter = openPane?.assistantTaskId ? jobThreadProps(jobsRef.current, openPane).jobReopenAfter ?? null : undefined;
     // One send at a time: a second tap must not post twice or start a second thread.
     sendingRef.current = true;
     stick(true);
@@ -2682,7 +2690,7 @@ export function PhoneApp() {
       queuedDrafts.current.set(key, entry);
       try {
         if (talk?.to) await postTalk(host, sentPane.id, body, talk.to);
-        else await queueFor(sentPane.id, host.machine.id).send(body, "message", sentSkills.length ? { routing: body, parts: { typed: draft.text, paths, tldr: tldrOf(sentBox) }, servers: [], skills: sentSkills } : undefined);
+        else await queueFor(sentPane.id, host.machine.id).send(body, "message", sentSkills.length ? { routing: body, parts: { typed: draft.text, paths, tldr: tldrOf(sentBox) }, servers: [], skills: sentSkills } : undefined, reopenAfter);
       }
       catch (error) { queuedDrafts.current.delete(key); throw error; }
       finally { entry.inBox = false; }
@@ -4109,6 +4117,7 @@ export function PhoneApp() {
             }}
             queued={queuedRows}
             queueing={queueing}
+            composerHint={openPane ? jobThreadProps(visibleAssistantRegistry, openPane).composerHint : null}
             steerAsk={steerAsk}
             onSteerAsk={setSteerAsk}
             onSteer={(item) => openPane && steerNow(openPane.id, item)}
@@ -5588,6 +5597,8 @@ function ThreadView(props: {
   onHoldAction(participant: string, pauseId: string, action: PhoneHoldAction): Promise<void>;
   /** Everyone the next message goes to is mid-reply, so Send queues it. */
   queueing: boolean;
+  /** What a message here would do, shown in the empty box in place of the usual words. */
+  composerHint?: string | null;
   /** The queued message whose Steer now is asking first. */
   steerAsk: number | null; onSteerAsk(id: number | null): void; onSteer(id: number): void;
   onRetryQueued(id: number): void; onUnqueue(id: number): void; onRemoveQueued(id: number): void; onResume(): void;
@@ -6467,7 +6478,7 @@ function ThreadView(props: {
                 event.preventDefault();
                 props.onPasteFiles(files);
               }}
-              placeholder={props.callSlot.live ? props.callSlot.hint : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : heldTarget ? `Hold for ${heldTarget}…` : queueCopy ? queueCopy.placeholder : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
+              placeholder={props.callSlot.live ? props.callSlot.hint : props.quotes.length ? "e.g. Check this against the tests and say what breaks" : props.plan ? "Plan with the agents — nothing gets changed…" : heldTarget ? `Hold for ${heldTarget}…` : queueCopy ? queueCopy.placeholder : props.composerHint ? props.composerHint : props.tldr ? (props.to ? `TL;DR to ${props.to}…` : "TL;DR: short answers…") : props.to ? `Message ${props.to}…` : "Message the group…"}
               onChange={(event) => { composerHistory.setText(event.target.value); setCaret(event.target.selectionStart); }}
               onKeyDown={(event) => {
                 if (picking && picking.picks.length > 0) return;

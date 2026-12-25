@@ -101,6 +101,13 @@ impl Host {
         Ok(out)
     }
 
+    /// Read the monitors while none of them can change, for work that has to
+    /// be over before one is replaced.
+    pub(crate) fn holding_monitors<T>(&self, work: impl FnOnce(&[ProjectMonitor]) -> Result<T, String>) -> Result<T, String> {
+        let _held = MONITORS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        work(&self.store().monitors()?.unwrap_or_default().monitors)
+    }
+
     pub(crate) fn change_monitor(&self, workspace_id: &str, change: impl FnOnce(&mut ProjectMonitor, u64) -> Result<(), String>) -> Result<ProjectMonitor, String> {
         self.change_monitor_owned(workspace_id, None, change)
     }

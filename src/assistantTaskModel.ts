@@ -52,7 +52,7 @@ export interface AssistantTask {
   /** Present when this record was imported from an older copy. Never presented as verified. */
   legacy?: import('./legacyImport').LegacyMarker | null;
   result: string | null;
-  resultData?: { deletedAtMs?: number; startProblem?: { atMs: number; reason: string }; reviewDiff?: string; checks?: unknown[]; checkResults?: unknown[]; exclusions?: string[]; executionPath?: string; baselineCommit?: string; resultCommit?: string; pendingApprovals?: unknown[]; pendingQuestions?: unknown[]; startup?: unknown; startupPreflight?: unknown; integrationPlan?: unknown; applyJournal?: string; archivedAtMs?: number; dismissedAtMs?: number; worktreeDiskBytes?: number; spendLimitMicros?: number | null; budgetPaused?: boolean; taskHistory?: TaskHistoryEntry[] } | null;
+  resultData?: { deletedAtMs?: number; reopenable?: boolean; reopenBlocked?: boolean; startProblem?: { atMs: number; reason: string }; reviewDiff?: string; checks?: unknown[]; checkResults?: unknown[]; exclusions?: string[]; executionPath?: string; baselineCommit?: string; resultCommit?: string; pendingApprovals?: unknown[]; pendingQuestions?: unknown[]; startup?: unknown; startupPreflight?: unknown; integrationPlan?: unknown; applyJournal?: string; archivedAtMs?: number; dismissedAtMs?: number; worktreeDiskBytes?: number; spendLimitMicros?: number | null; budgetPaused?: boolean; taskHistory?: TaskHistoryEntry[] } | null;
   revision: number;
   mode: AssistantTaskMode;
   usage: TaskUsage | null;
@@ -207,6 +207,33 @@ export function taskChatRemovalBlock(task: Pick<AssistantTask, 'status' | 'resul
   if (!isTerminalTask(task.status)) return 'This task is still going. Stop it in Tasks first.';
   if (isArchivedTask(task)) return null;
   return typeof task.resultData?.deletedAtMs === 'number' ? 'Restore this deleted task in Tasks first.' : 'This task can still continue. Finish or cancel it in Tasks first.';
+}
+
+/** How many attempts a stopped or finished job had, when a message in its thread would start it again.
+ * Its machine says so (`reopenable`): one that can't do it, or that no longer has the thread, doesn't. */
+export function reopenAfterAttempts(task: Pick<AssistantTask, 'status' | 'resultData'> & Partial<Pick<AssistantTask, 'attempts'>> | undefined): number | null {
+  if (task?.resultData?.reopenable !== true || (task.status !== 'cancelled' && task.status !== 'done')) return null;
+  return task.attempts?.length || null;
+}
+
+/** A job that ran and was stopped. Retry starts it again in the same worker thread. */
+export function canReopenTask(task: Pick<AssistantTask, 'status' | 'resultData'> & Partial<Pick<AssistantTask, 'attempts'>>): boolean {
+  return task.status === 'cancelled' && reopenAfterAttempts(task) !== null;
+}
+
+/** Why a stopped or finished job doesn't offer to reopen: nothing on a job that is over can raise its limit. */
+export function reopenBlockedReason(task: Pick<AssistantTask, 'resultData'>): string | null {
+  return task.resultData?.reopenBlocked === true
+    ? "This job reached its spend limit, or its cost wasn't reported, so it can't be reopened. Ask for the rest as a new job." : null;
+}
+
+/** What writing in a job's own thread does right now, for its empty message box. Null leaves the usual words. */
+export function taskThreadHint(task: Parameters<typeof reopenAfterAttempts>[0]): string | null {
+  if (!task || typeof task.resultData?.deletedAtMs === 'number') return null;
+  if (isArchivedTask(task)) return "This job is archived, so it can't run again.";
+  if (reopenBlockedReason(task)) return "This job can't be reopened: it reached its spend limit, or its cost wasn't reported.";
+  if (reopenAfterAttempts(task) === null) return null;
+  return `This job is ${task.status === 'done' ? 'finished' : 'stopped'}. Send a message to reopen it.`;
 }
 
 export function shouldSuggestArchive(task: Pick<AssistantTask, 'mode' | 'status' | 'updatedAtMs' | 'resultData'>, nowMs = Date.now()): boolean {

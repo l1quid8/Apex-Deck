@@ -201,3 +201,17 @@ export function fitTabs(labelWidths: number[], activeIndex: number, avail: numbe
   if (activeIndex >= slots && activeIndex < n) { shown[slots - 1] = false; shown[activeIndex] = true; }
   return { fit, shown };
 }
+
+/** The project the side terminal is in, and the sidebar's project when it was chosen. */
+export interface SideProject { project: string | null; active: string | null }
+
+/**
+ * Which project the side terminal shows. It follows the pane in use. With no pane
+ * in use it stays where it is until another project is picked: moving it ends what
+ * it is running, so closing panes must not.
+ */
+export function sideTerminalProject(last: SideProject | null, focused: string | null, active: string | null, listed: (project: string) => boolean): SideProject {
+  if (focused) return { project: focused, active };
+  if (last?.project && last.active === active && listed(last.project)) return last;
+  return { project: active, active };
+}

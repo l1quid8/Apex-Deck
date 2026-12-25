@@ -7,10 +7,13 @@ export async function postFromPhone(
   voice?: { requestId: string },
   respectParticipantHolds = false,
   skills?: string[],
+  reopenAfterAttempts?: number,
   /** Who an untagged message goes to stays as it was. */
   keepDefault = false,
 ): Promise<void> {
-  if (voice) {
+  if (reopenAfterAttempts && !voice)
+    await backend.roomPostTo(paneId, text, to, undefined, undefined, keepDefault, respectParticipantHolds, skills, reopenAfterAttempts);
+  else if (voice) {
     if (skills?.length)
       await backend.roomPostTo(
         paneId,
