@@ -98,8 +98,7 @@ struct ShareInboxStoreChecks {
         precondition(bounded.first?.text == "note 4")
         precondition(bounded.last?.text == "note \(ShareInboxStore.maxQueuedBatches + 3)")
 
-        // 7. Overflow pruning drops oldest unassigned batches before older assigned drafts,
-        //    and never deletes a brand-new share even when all existing batches are assigned.
+        // 7. Overflow pruning drops the oldest unplaced shares and never one placed in a draft.
         for batch in bounded {
             try store.consume(batchId: batch.id)
         }
@@ -120,13 +119,14 @@ struct ShareInboxStoreChecks {
             )
         }
         let afterUnassignedOverflow = store.listBatches()
-        precondition(afterUnassignedOverflow.count == ShareInboxStore.maxQueuedBatches)
+        precondition(afterUnassignedOverflow.count == ShareInboxStore.maxQueuedBatches + 1)
+        precondition(store.pendingCount() == ShareInboxStore.maxQueuedBatches)
         precondition(afterUnassignedOverflow.contains(where: { $0.id == pinnedOld.id }))
         precondition(!afterUnassignedOverflow.contains(where: { $0.text == "unassigned 1" }))
-        precondition(!afterUnassignedOverflow.contains(where: { $0.text == "unassigned 2" }))
+        precondition(afterUnassignedOverflow.contains(where: { $0.text == "unassigned 2" }))
         precondition(afterUnassignedOverflow.contains(where: { $0.text == "unassigned \(ShareInboxStore.maxQueuedBatches + 1)" }))
 
-        // Assign every remaining batch, then save one brand-new share: oldest assigned gets pruned, new share survives.
+        // Place every remaining share in a draft, then save a new one: every draft keeps its share.
         for batch in afterUnassignedOverflow where batch.assigned == nil {
             _ = try store.assign(
                 batchId: batch.id,
@@ -138,10 +138,44 @@ struct ShareInboxStoreChecks {
             files: [],
             now: Date(timeIntervalSince1970: 1_700_003_000)
         )
-        let afterAllAssignedOverflow = store.listBatches()
-        precondition(afterAllAssignedOverflow.count == ShareInboxStore.maxQueuedBatches)
-        precondition(afterAllAssignedOverflow.contains(where: { $0.id == brandNew.id }))
-        precondition(!afterAllAssignedOverflow.contains(where: { $0.id == pinnedOld.id }))
+        let afterAllAssigned = store.listBatches()
+        precondition(afterAllAssigned.count == afterUnassignedOverflow.count + 1)
+        precondition(afterAllAssigned.contains(where: { $0.id == pinnedOld.id }))
+
+        // 8. A share placed after pruning picked it, but before it was removed, stays.
+        _ = try store.assign(batchId: brandNew.id, destination: dest)
+        store.evictIfStillWaiting(batchId: brandNew.id)
+        precondition(store.listBatches().contains(where: { $0.id == brandNew.id && $0.assigned == dest }))
+        _ = try store.assign(batchId: brandNew.id, destination: nil)
+        store.evictIfStillWaiting(batchId: brandNew.id)
+        precondition(!store.listBatches().contains(where: { $0.id == brandNew.id }))
+
+        // 9. Repeated dots in a name don't fail the share.
+        let dotted = try store.saveBatch(text: "", files: [ShareInputFile(name: "report..final...pdf", type: "application/pdf", data: pngBytes)])
+        precondition(dotted.files[0].name == "report.final.pdf")
+        let dottedBytes = try store.readFileData(batchId: dotted.id, storedName: dotted.files[0].storedName)
+        precondition(dottedBytes == pngBytes)
+
+        // 10. Only a file that is really gone is reported as gone. An unreadable manifest is not.
+        func readCode(_ batchId: String, _ storedName: String) -> String {
+            do { _ = try store.readFileData(batchId: batchId, storedName: storedName); return "read" }
+            catch { return (error as? ShareInboxError)?.permanentReadCode ?? "later" }
+        }
+        precondition(readCode(dotted.id, "09-unknown.pdf") == "FILE_MISSING")
+        precondition(readCode("unknown-batch", "00-a.pdf") == "FILE_MISSING")
+        precondition(readCode(dotted.id, "../a.pdf") == "FILE_REFUSED")
+        try Data("not json".utf8).write(to: root.appendingPathComponent(dotted.id).appendingPathComponent("manifest.json"))
+        precondition(readCode(dotted.id, dotted.files[0].storedName) == "later")
+
+        // 11. The size limits are answered from sizes alone, before anything is read.
+        var budget = ShareBudget()
+        precondition(budget.answer(forBytes: ShareInboxStore.maxFileBytes) == .fits)
+        precondition(budget.answer(forBytes: ShareInboxStore.maxFileBytes + 1) == .fileTooLarge)
+        for _ in 0..<3 { budget.take(ShareInboxStore.maxFileBytes) }
+        precondition(budget.answer(forBytes: ShareInboxStore.maxFileBytes) == .totalReached)
+        precondition(budget.answer(forBytes: 1_000) == .fits)
+        while budget.files < ShareInboxStore.maxFilesPerBatch { budget.take(1) }
+        precondition(budget.answer(forBytes: 1) == .tooManyFiles)
 
         print("Passed ShareInboxStore atomic save, sanitization, traversal guard, assign/unassign/consume, limits and bounds")
     }

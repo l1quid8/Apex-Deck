@@ -22,6 +22,38 @@ public enum ShareInboxError: Error, LocalizedError {
         case .fileMissing: return "Shared file not found."
         }
     }
+
+    /// Set when reading again can never help. shareInbox.ts drops a file only for these.
+    public var permanentReadCode: String? {
+        switch self {
+        case .fileMissing: return "FILE_MISSING"
+        case .fileTooLarge, .invalidIdentifier: return "FILE_REFUSED"
+        default: return nil
+        }
+    }
+}
+
+/// Counts what a share has taken in so far. Asked with a file's size before the file is read, so nothing
+/// over the limits is ever in the extension's small memory.
+public struct ShareBudget {
+    public enum Answer: Equatable { case fits, fileTooLarge, totalReached, tooManyFiles }
+
+    public private(set) var files = 0
+    public private(set) var bytes = 0
+
+    public init() {}
+
+    public func answer(forBytes size: Int) -> Answer {
+        if files >= ShareInboxStore.maxFilesPerBatch { return .tooManyFiles }
+        if size > ShareInboxStore.maxFileBytes { return .fileTooLarge }
+        if bytes + size > ShareInboxStore.maxTotalBytes { return .totalReached }
+        return .fits
+    }
+
+    public mutating func take(_ size: Int) {
+        files += 1
+        bytes += size
+    }
 }
 
 public struct ShareDestination: Codable, Equatable {
@@ -169,6 +201,8 @@ public final class ShareInboxStore {
             }
         }
         while cleaned.contains("--") { cleaned = cleaned.replacingOccurrences(of: "--", with: "-") }
+        // `isSafeToken` refuses "..", and one such name would fail the whole share.
+        while cleaned.contains("..") { cleaned = cleaned.replacingOccurrences(of: "..", with: ".") }
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "-."))
         if cleaned.count > 80 {
             cleaned = String(cleaned.suffix(80)).trimmingCharacters(in: CharacterSet(charactersIn: "-."))
@@ -343,9 +377,10 @@ public final class ShareInboxStore {
         }
         let batchDir = rootDirectory.appendingPathComponent(batchId, isDirectory: true)
         let manifestURL = batchDir.appendingPathComponent("manifest.json")
-        guard let manifestData = try? Data(contentsOf: manifestURL),
-              let manifest = try? JSONDecoder().decode(ShareBatchManifest.self, from: manifestData),
-              manifest.files.contains(where: { $0.storedName == storedName }) else {
+        guard fm.fileExists(atPath: manifestURL.path) else { throw ShareInboxError.fileMissing }
+        // A manifest that can't be read right now is thrown as it is: that isn't the same as a missing file.
+        let manifest = try JSONDecoder().decode(ShareBatchManifest.self, from: Data(contentsOf: manifestURL))
+        guard manifest.files.contains(where: { $0.storedName == storedName }) else {
             throw ShareInboxError.fileMissing
         }
         let fileURL = batchDir.appendingPathComponent("files", isDirectory: true).appendingPathComponent(storedName)
@@ -383,16 +418,29 @@ public final class ShareInboxStore {
         }
     }
 
+    /// Keeps the number of shares nobody has placed yet bounded, oldest out first and never the new one.
+    /// A share placed in a draft is never pruned: it goes when that draft is sent or cleared.
     private func pruneExcessBatches(keeping newestId: String) {
-        let batches = listBatches()
-        guard batches.count > Self.maxQueuedBatches else { return }
-        let excess = batches.count - Self.maxQueuedBatches
-        // Prefer pruning oldest unassigned batches first (never the brand-new share),
-        // then oldest assigned batches only if still over the limit.
-        let evictable = batches.filter { $0.id != newestId }
-        let candidates = evictable.filter { $0.assigned == nil } + evictable.filter { $0.assigned != nil }
-        for stale in candidates.prefix(excess) {
-            try? consume(batchId: stale.id)
+        let waiting = listBatches().filter { $0.assigned == nil }
+        guard waiting.count > Self.maxQueuedBatches else { return }
+        for stale in waiting.filter({ $0.id != newestId }).prefix(waiting.count - Self.maxQueuedBatches) {
+            evictIfStillWaiting(batchId: stale.id)
+        }
+    }
+
+    /// The app can place a share while the extension is pruning. Moving the folder aside first means the
+    /// app can no longer change it, so what the manifest says then is final.
+    func evictIfStillWaiting(batchId: String) {
+        guard Self.isSafeToken(batchId) else { return }
+        let dir = rootDirectory.appendingPathComponent(batchId, isDirectory: true)
+        let aside = rootDirectory.appendingPathComponent(".tmp-evict-\(batchId)", isDirectory: true)
+        guard (try? fm.moveItem(at: dir, to: aside)) != nil else { return }
+        if let data = try? Data(contentsOf: aside.appendingPathComponent("manifest.json")),
+           let latest = try? JSONDecoder().decode(ShareBatchManifest.self, from: data),
+           latest.assigned == nil {
+            try? fm.removeItem(at: aside)
+        } else {
+            try? fm.moveItem(at: aside, to: dir)
         }
     }
 

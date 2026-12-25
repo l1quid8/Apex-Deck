@@ -51,9 +51,13 @@ const plugin = registerPlugin<ShareInboxBridge>(PLUGIN_NAME);
 
 export const shareInboxPresent = () => Capacitor.isPluginAvailable(PLUGIN_NAME);
 
-/** Appends a shared note under whatever is already in the box; never replaces existing text. */
-export const joinNote = (box: string, note: string): string =>
-  [box.trimEnd(), note.trim()].filter(Boolean).join("\n\n");
+/** Appends a shared note under whatever is already in the box; never replaces existing text.
+ *  A note that would open the message with a slash is escaped, so shared words never run as a command. */
+export const joinNote = (box: string, note: string): string => {
+  const before = box.trimEnd();
+  const words = note.trim();
+  return [before, !before.trim() && words.startsWith("/") ? `/${words}` : words].filter(Boolean).join("\n\n");
+};
 
 /** Appends shared attachments without duplicating items that already share the same id. */
 export function mergeSharedFiles(
@@ -142,35 +146,38 @@ export async function listShareBatches(bridge: Pick<ShareInboxBridge, "list"> | 
   }
 }
 
+/** A share's contents, "empty" when nothing in it can ever be read, or "later" when it couldn't be read this time. */
+export type LoadedShare = SharedNote | "empty" | "later";
+
+/** Refusals that trying again won't change. The native side sends them as error codes (ShareInboxPlugin.swift). */
+const GONE_FOR_GOOD = new Set(["FILE_MISSING", "FILE_REFUSED"]);
+
+/** Reads a share's files. Only a file the inbox says is gone for good is dropped: the app locking, or a
+ *  read that failed once, leaves the whole share for later. */
 export async function loadSharedBatch(
   batch: NativeShareBatch,
   bridge: Pick<ShareInboxBridge, "readFile"> | null = shareInboxPresent() ? plugin : null,
-): Promise<SharedNote | null> {
+): Promise<LoadedShare> {
+  if (!bridge) return "later";
   const files: ComposerAttachment[] = [];
   const warnings = [...batch.warnings];
   for (const entry of batch.files) {
-    if (!bridge) {
-      warnings.push(`Couldn’t load ${entry.name}.`);
-      continue;
-    }
+    let base64: unknown;
     try {
-      const result = await bridge.readFile({ batchId: batch.id, storedName: entry.storedName });
-      if (typeof result?.base64 !== "string") {
-        warnings.push(`Couldn’t load ${entry.name}.`);
-        continue;
-      }
-      files.push({
-        id: `share:${batch.id}:${entry.id}`,
-        name: entry.name,
-        type: entry.type,
-        bytes: base64ToBytes(result.base64),
-        shareBatchId: batch.id,
-      });
-    } catch {
-      warnings.push(`Couldn’t load ${entry.name}.`);
+      base64 = (await bridge.readFile({ batchId: batch.id, storedName: entry.storedName }))?.base64;
+    } catch (error) {
+      if (!GONE_FOR_GOOD.has(String((error as { code?: unknown } | null)?.code ?? ""))) return "later";
     }
+    if (typeof base64 !== "string") { warnings.push(`Couldn’t load ${entry.name}.`); continue; }
+    files.push({
+      id: `share:${batch.id}:${entry.id}`,
+      name: entry.name,
+      type: entry.type,
+      bytes: base64ToBytes(base64),
+      shareBatchId: batch.id,
+    });
   }
-  if (!batch.text.trim() && files.length === 0) return null;
+  if (!batch.text.trim() && files.length === 0) return "empty";
   return {
     batchId: batch.id,
     text: batch.text,

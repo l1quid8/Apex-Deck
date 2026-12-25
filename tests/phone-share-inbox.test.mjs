@@ -224,6 +224,16 @@ test("Xcode project and entitlements wire AskApexDeck Action Extension across St
   assert.ok(pluginSwift.includes("!AppLock.shared.locked"), "ShareInboxPlugin must respect AppLock");
 });
 
+test("a file read while the app was open is not handed over once it has locked", () => {
+  const swift = read("iphone/App/App/ShareInboxPlugin.swift");
+  const answer = swift.slice(swift.indexOf("try store.readFileData("), swift.indexOf('call.resolve(["base64"'));
+  assert.match(answer, /DispatchQueue\.main\.async \{[\s\S]*guard !AppLock\.shared\.locked else \{\s*call\.reject\("App is locked\.", "LOCKED"\)\s*return/);
+  // The codes that let the web app drop a file are the ones the store sends for a file that is gone.
+  const codes = [...read("iphone/App/Shared/ShareInboxStore.swift").matchAll(/return "(FILE_\w+)"/g)].map((match) => match[1]);
+  const dropped = read("src/phone/shareInbox.ts").match(/GONE_FOR_GOOD = new Set\(\[([^\]]*)\]/)[1].match(/\w+/g);
+  assert.deepEqual(codes.sort(), dropped.sort());
+});
+
 test("native ShareInboxStore Swift checks pass", { skip: process.platform !== "darwin" }, () => {
   const tmpBin = path.join(os.tmpdir(), `share-inbox-check-${process.pid}-${Date.now()}`);
   try {

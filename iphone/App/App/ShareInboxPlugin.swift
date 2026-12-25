@@ -96,7 +96,7 @@ public final class ApexShareInboxPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         DispatchQueue.main.async {
             guard !AppLock.shared.locked else {
-                call.reject("App is locked.")
+                call.reject("App is locked.", "LOCKED")
                 return
             }
             guard let store = self.openStore() else {
@@ -108,11 +108,17 @@ public final class ApexShareInboxPlugin: CAPPlugin, CAPBridgedPlugin {
                     let data = try store.readFileData(batchId: batchId, storedName: storedName)
                     let base64 = data.base64EncodedString()
                     DispatchQueue.main.async {
+                        // The app can lock while the file is being read, so ask again before handing it over.
+                        guard !AppLock.shared.locked else {
+                            call.reject("App is locked.", "LOCKED")
+                            return
+                        }
                         call.resolve(["base64": base64])
                     }
                 } catch {
                     DispatchQueue.main.async {
-                        call.reject(error.localizedDescription)
+                        // Only these codes mean the file can never be read. The web app keeps the share for any other.
+                        call.reject(error.localizedDescription, (error as? ShareInboxError)?.permanentReadCode)
                     }
                 }
             }
@@ -138,7 +144,7 @@ public final class ApexShareInboxPlugin: CAPPlugin, CAPBridgedPlugin {
         )
         DispatchQueue.main.async {
             guard !AppLock.shared.locked else {
-                call.reject("App is locked.")
+                call.reject("App is locked.", "LOCKED")
                 return
             }
             guard let store = self.openStore() else {
@@ -161,7 +167,7 @@ public final class ApexShareInboxPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         DispatchQueue.main.async {
             guard !AppLock.shared.locked else {
-                call.reject("App is locked.")
+                call.reject("App is locked.", "LOCKED")
                 return
             }
             guard let store = self.openStore() else {
@@ -184,7 +190,7 @@ public final class ApexShareInboxPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         DispatchQueue.main.async {
             guard !AppLock.shared.locked else {
-                call.reject("App is locked.")
+                call.reject("App is locked.", "LOCKED")
                 return
             }
             guard let store = self.openStore() else {

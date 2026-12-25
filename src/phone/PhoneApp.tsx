@@ -99,7 +99,8 @@ import { flushSync } from "react-dom";
 import { assistantComposerDraftFor, prefillAssistantComposer, setAssistantComposerField } from "../assistantComposerDrafts.ts";
 import { alfredTextDraftFor } from "./alfredTextDraft.ts";
 import { DraftFiles, joinNote, SharePicker, type SharedNote } from "./SharePicker";
-import { assignShareBatch, consumeShareBatch, listShareBatches, loadSharedBatch, mergeSharedFiles, unassignShareBatch, watchShareInbox } from "./shareInbox";
+import { listShareBatches, loadSharedBatch, mergeSharedFiles, watchShareInbox, type ShareDestination } from "./shareInbox";
+import { ShareDrafts } from "./shareDrafts";
 import { buildNotice, dotState, helperNotice } from "../hostFacts";
 import type { HostConnection } from "../hostConnections";
 import { workspaceFamily, workspaceHost } from "../hostSession";
@@ -258,7 +259,7 @@ async function machineNewThread(backend: PhoneHost["backend"]): Promise<RoomOpti
 type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
 type Draft = { text: string; files: ComposerAttachment[]; skills?: string[] };
 /** A message on its way, as it was in the box: its text and files, and the quotes with their Send to. */
-type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean; shareBatchIds?: string[] };
+type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean };
 type Pending = {
   id: string; workspaceId: string; agents?: string[];
   /** The worktree chosen to start in. Unset means the project's own folder. */
@@ -702,28 +703,30 @@ export function PhoneApp() {
   /** The project removed a moment ago, with what Undo needs. Cleared when its time runs out. */
   const [projectUndo, setProjectUndo] = useState<{ undo: RemovedProject; name: string } | null>(null);
   const projectUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
   const [pending, setPending] = useState<Pending | null>(null);
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
   const [pendingShares, setPendingShares] = useState<SharedNote[]>([]);
   const shared = pendingShares[0] ?? null;
   const [shareUndo, setShareUndo] = useState<SharedNote | null>(null);
   const shareUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shareUndoRef = useRef<SharedNote | null>(null);
   shareUndoRef.current = shareUndo;
-  const assignedShares = useRef(new Map<string, { kind: "alfred" | "new" | "thread"; key: string }>());
-  const hydratedShareIds = useRef(new Set<string>());
+  /** Where each shared note went and what is left of it, kept across restarts. */
+  const shareDraftsRef = useRef<ShareDrafts | null>(null);
+  const shareDrafts = (shareDraftsRef.current ??= new ShareDrafts());
+  /** Shares already on screen, in a box or being asked about. */
+  const shownShareIds = useRef(new Set<string>());
   const loadingShareIds = useRef(new Set<string>());
-  const pendingAlfredShares = useRef(new Map<string, SharedNote>());
-  const alfredSendingRef = useRef(false);
+  const shareReadTries = useRef(new Map<string, number>());
+  /** Shares placed with an assistant that isn't connected yet. */
+  const waitingAlfredShares = useRef(new Map<string, { note: SharedNote; to: ShareDestination }>());
+  /** Shares going out with the message each assistant is being sent. */
+  const heldAlfredShares = useRef(new Map<string, string[]>());
   const syncShareInboxRef = useRef<() => Promise<void>>(async () => {});
-  const consumeShares = (ids: readonly (string | undefined)[]) => {
-    const unique = [...new Set(ids.filter((id): id is string => Boolean(id)))];
-    for (const id of unique) {
-      assignedShares.current.delete(id);
-      hydratedShareIds.current.delete(id);
-      pendingAlfredShares.current.delete(id);
-      void consumeShareBatch(id);
-    }
-  };
+  const discardShare = (note: SharedNote) => { if (note.batchId) void shareDrafts.finish([note.batchId]); };
   const dropShared = () => {
     if (!shared) return;
     if (shareUndoTimer.current) {
@@ -731,16 +734,15 @@ export function PhoneApp() {
       shareUndoTimer.current = null;
     }
     // Any previous undo item that was still waiting is now permanently discarded.
-    if (shareUndoRef.current?.batchId) consumeShares([shareUndoRef.current.batchId]);
+    if (shareUndoRef.current) discardShare(shareUndoRef.current);
     const dismissed = shared;
     setPendingShares((list) => list.filter((item) => item !== dismissed));
     setShareUndo(dismissed);
     shareUndoTimer.current = setTimeout(() => {
       shareUndoTimer.current = null;
-      setShareUndo((current) => {
-        if (current === dismissed && dismissed.batchId) consumeShares([dismissed.batchId]);
-        return current === dismissed ? null : current;
-      });
+      if (shareUndoRef.current !== dismissed) return;
+      discardShare(dismissed);
+      setShareUndo(null);
     }, UNDO_MS);
   };
   const undoDropShared = () => {
@@ -2007,6 +2009,7 @@ export function PhoneApp() {
     const back = sent?.draft ?? { text: splitTldr(text).text, files: [] };
     const box = threadKey({ id: paneId }, hostId);
     queuedDrafts.current.delete(key);
+    shareDrafts.returned(key, true);
     setDrafts((all) => ({ ...all, [box]: giveBack(all[box] ?? emptyDraft(), back) }));
     if (sent?.quotes.length) setQuotes((all) => ({ ...all, [box]: quotesBack(all[box] ?? [], sent.quotes) }));
   }
@@ -2055,9 +2058,8 @@ export function PhoneApp() {
         if (item?.hostMessageId) {
           item.hostWireText ??= text;
           const reply = await api.call<{ state: string; recipients?: string[] }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions, ...(chosenSkills?.length ? { skills: chosenSkills } : {}) });
-          const delivered = queuedDrafts.current.get(key);
           queuedDrafts.current.delete(key);
-          if (delivered?.shareBatchIds?.length) consumeShares(delivered.shareBatchIds);
+          shareDrafts.delivered(key);
           return reply;
         }
         await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills);
@@ -2066,9 +2068,8 @@ export function PhoneApp() {
         if (voice) { phoneVoice.failed(hostId,paneId,to[0],voice.requestId,error); throw error; }
         throw unsentDraft(text, to, error);
       }
-      const delivered = queuedDrafts.current.get(key);
       queuedDrafts.current.delete(key);
-      if (delivered?.shareBatchIds?.length) consumeShares(delivered.shareBatchIds);
+      shareDrafts.delivered(key);
       return { state: "running" };
     };
     // This thread's own bots and rule, never another machine's room that shares its id. Offscreen, the last
@@ -2282,33 +2283,31 @@ export function PhoneApp() {
     box?.setSelectionRange(box.value.length, box.value.length);
     if (box) box.scrollTop = box.scrollHeight;
   };
-  const intoBox = (box: string, note: SharedNote, avoidDuplicateText = false) => setDrafts((all) => {
+  const intoBox = (box: string, note: SharedNote, saved = "") => setDrafts((all) => {
     const now = all[box] ?? emptyDraft();
-    const nextText = avoidDuplicateText && note.text.trim() && now.text.includes(note.text.trim())
-      ? now.text
-      : joinNote(now.text, note.text);
-    return { ...all, [box]: { ...now, text: nextText, files: mergeSharedFiles(now.files, note.files) } };
+    // Words typed since a restart win over the ones saved before it.
+    return { ...all, [box]: { ...now, text: joinNote(now.text.trim() ? now.text : saved, note.text), files: mergeSharedFiles(now.files, note.files) } };
   });
-  const applySharedToAlfred = (lane: NonNullable<typeof personal>, note: SharedNote, open: boolean, avoidDuplicateText = false) => {
+  const alfredText = (key: string) => assistantComposerDraftFor(key)?.fields.get("text") as string | undefined ?? alfredTextDraftFor(key).text;
+  const applySharedToAlfred = (lane: NonNullable<typeof personal>, note: SharedNote, open: boolean) => {
     const key = lane.draftKey;
     if (!key) return;
-    const already = assistantComposerDraftFor(key)?.fields.get("text") as string | undefined ?? alfredTextDraftFor(key).text;
-    type Item = { id: string; name?: string; busy: boolean; path?: string; error?: string; shareBatchId?: string };
-    const items = () => assistantComposerDraftFor(key)?.fields.get("attachments") as Item[] | undefined ?? [];
-    const existingIds = new Set(items().map((item) => item.id));
+    const items = assistantComposerDraftFor(key)?.fields.get("attachments") as { id: string }[] | undefined ?? [];
+    const existingIds = new Set(items.map((item) => item.id));
     const freshFiles = note.files.filter((file) => !existingIds.has(file.id));
     const apply = () => {
-      const nextText = avoidDuplicateText && note.text.trim() && already.includes(note.text.trim())
-        ? already
-        : joinNote(already, note.text);
+      const nextText = joinNote(alfredText(key), note.text);
+      // Saved before the share is marked as placed, so its words are never in neither.
       alfredTextDraftFor(key).change(nextText);
-      prefillAssistantComposer(key, nextText);
+      alfredTextDraftFor(key).flush();
+      // Files first: the box must not look empty in between. They stay on the phone until Send.
       if (freshFiles.length) {
-        setAssistantComposerField(key, "attachments", [...items(), ...freshFiles.map((file) => {
+        setAssistantComposerField(key, "attachments", [...items, ...freshFiles.map((file) => {
           const kept = new File([file.bytes as BlobPart], file.name, { type: file.type });
-          return { id: file.id, name: file.name, file: kept, save: lane.saveAttachment, preview: isImage(file.name) ? URL.createObjectURL(kept) : undefined, busy: true, shareBatchId: note.batchId };
+          return { id: file.id, name: file.name, file: kept, save: lane.saveAttachment, preview: isImage(file.name) ? URL.createObjectURL(kept) : undefined, busy: false, held: true };
         })]);
       }
+      prefillAssistantComposer(key, nextText);
       if (open) {
         setPendingShares((list) => list.filter((item) => item !== note));
         setOpenId(null);
@@ -2316,24 +2315,19 @@ export function PhoneApp() {
       }
     };
     if (open) flushSync(apply); else apply();
-    for (const file of freshFiles) {
-      void lane.saveAttachment(file.name, file.bytes).then(
-        (path) => setAssistantComposerField(key, "attachments", items().map((item) => item.id === file.id ? { ...item, path, busy: false } : item)),
-        (error) => setAssistantComposerField(key, "attachments", items().map((item) => item.id === file.id ? { ...item, busy: false, error: String(error) } : item)),
-      );
-    }
     if (open) typeAfterShare();
+  };
+  /** Puts a share that waited for its assistant back into that assistant's box. */
+  const restoreToAlfred = (lane: NonNullable<typeof personal>, note: SharedNote, to: ShareDestination) => {
+    const left = shareDrafts.restore(note, to, alfredText(to.key));
+    if (left) applySharedToAlfred(lane, left.note, false); else discardShare(note);
   };
   function shareToThread(pane: AssistantVisiblePane) {
     if (!shared) return;
     const note = shared;
     const hostId = sessionHost(pane);
     const box = threadKey(pane, hostId);
-    if (note.batchId) {
-      assignedShares.current.set(note.batchId, { kind: "thread", key: box });
-      hydratedShareIds.current.add(note.batchId);
-      void assignShareBatch(note.batchId, { kind: "thread", key: box, hostId, paneId: pane.id });
-    }
+    shareDrafts.place(note, { kind: "thread", key: box, hostId, paneId: pane.id });
     flushSync(() => {
       intoBox(box, note);
       setPendingShares((list) => list.filter((item) => item !== note));
@@ -2348,11 +2342,7 @@ export function PhoneApp() {
     flushSync(() => {
       const id = startIn(workspace);
       if (id) {
-        if (note.batchId) {
-          assignedShares.current.set(note.batchId, { kind: "new", key: id });
-          hydratedShareIds.current.add(note.batchId);
-          void assignShareBatch(note.batchId, { kind: "new", key: id, workspaceId: workspace.id });
-        }
+        shareDrafts.place(note, { kind: "new", key: id, hostId: workspaceHost(workspace), workspaceId: workspace.id }, { workspaceId: workspace.id });
         intoBox(id, note);
         setPendingShares((list) => list.filter((item) => item !== note));
       }
@@ -2363,57 +2353,55 @@ export function PhoneApp() {
     const lane = personal;
     if (!shared || !lane?.draftKey) return;
     const note = shared;
-    if (note.batchId) {
-      assignedShares.current.set(note.batchId, { kind: "alfred", key: lane.draftKey });
-      hydratedShareIds.current.add(note.batchId);
-      void assignShareBatch(note.batchId, { kind: "alfred", key: lane.draftKey });
-    }
+    shareDrafts.place(note, { kind: "alfred", key: lane.draftKey, ...(lane.routeHostId ? { hostId: lane.routeHostId } : {}) });
     applySharedToAlfred(lane, note, true);
   }
 
+  /** Puts a share back where it was before the app closed. False when that place is gone. */
+  const putShareBack = (note: SharedNote, to: ShareDestination): boolean => {
+    if (to.hostId && !machines.some((machine) => machine.id === to.hostId)) return false;
+    if (to.kind === "alfred") {
+      if (personal?.draftKey === to.key && !personal.offline) restoreToAlfred(personal, note, to);
+      else waitingAlfredShares.current.set(note.batchId!, { note, to });
+      return true;
+    }
+    if (to.kind === "thread" && !panes.some((pane) => pane.id === to.paneId && sessionHost(pane) === to.hostId)) return false;
+    if (to.kind === "new") {
+      const start = shareDrafts.startOf(to.key) ?? (to.workspaceId ? { workspaceId: to.workspaceId } : undefined);
+      const current = pendingRef.current;
+      if (!start || !workspaces.some((item) => item.id === start.workspaceId) || (current && current.id !== to.key)) return false;
+      if (!current) { pendingRef.current = { id: to.key, ...start }; setPending(pendingRef.current); }
+    }
+    const left = shareDrafts.restore(note, to, draftsRef.current[to.key]?.text ?? "");
+    if (left) intoBox(to.key, left.note, left.saved); else discardShare(note);
+    return true;
+  };
   // Drain the iOS App Group share inbox on startup, foreground, unlock, and incoming share URLs.
-  // Assigned batches restore back into their message boxes so app restarts never lose an unsent share.
+  // Placed shares go back into their message boxes, so an app restart never loses an unsent share.
   syncShareInboxRef.current = async () => {
     const batches = await listShareBatches();
-    if (!batches.length) return;
+    void shareDrafts.clearDone();
     const freshPending: SharedNote[] = [];
+    let tryAgain = false;
+    const known = (id: string) => shareDrafts.isDone(id) || shownShareIds.current.has(id) || shareUndoRef.current?.batchId === id;
     for (const batch of batches) {
-      if (hydratedShareIds.current.has(batch.id) || loadingShareIds.current.has(batch.id)) continue;
-      if (shareUndoRef.current?.batchId === batch.id) continue;
+      if (known(batch.id) || loadingShareIds.current.has(batch.id)) continue;
       loadingShareIds.current.add(batch.id);
-      let loaded: SharedNote | null = null;
-      try {
-        loaded = await loadSharedBatch(batch);
-      } finally {
-        loadingShareIds.current.delete(batch.id);
-      }
-      if (!loaded) {
-        void consumeShareBatch(batch.id);
+      const loaded = await loadSharedBatch(batch).finally(() => { loadingShareIds.current.delete(batch.id); });
+      if (loaded === "empty") { void shareDrafts.finish([batch.id]); continue; }
+      if (loaded === "later") {
+        const tries = (shareReadTries.current.get(batch.id) ?? 0) + 1;
+        shareReadTries.current.set(batch.id, tries);
+        if (tries < 3) tryAgain = true;
+        else if (tries === 3) setNotice("Something you shared couldn’t be opened yet. It’s still saved, and Deck will try again.");
         continue;
       }
-      if (hydratedShareIds.current.has(batch.id) || shareUndoRef.current?.batchId === batch.id) continue;
-      hydratedShareIds.current.add(batch.id);
-      if (!batch.assigned) {
-        freshPending.push(loaded);
-      } else if (batch.assigned.kind === "thread") {
-        assignedShares.current.set(batch.id, { kind: "thread", key: batch.assigned.key });
-        intoBox(batch.assigned.key, loaded, true);
-      } else if (batch.assigned.kind === "new") {
-        const draftId = batch.assigned.key;
-        const workspaceId = batch.assigned.workspaceId;
-        assignedShares.current.set(batch.id, { kind: "new", key: draftId });
-        if (workspaceId) {
-          setPending((current) => current ?? { id: draftId, workspaceId });
-        }
-        intoBox(draftId, loaded, true);
-      } else if (batch.assigned.kind === "alfred") {
-        assignedShares.current.set(batch.id, { kind: "alfred", key: batch.assigned.key });
-        if (personal?.draftKey === batch.assigned.key && !personal.offline) {
-          applySharedToAlfred(personal, loaded, false, true);
-        } else {
-          pendingAlfredShares.current.set(batch.id, loaded);
-        }
-      }
+      if (known(batch.id)) continue;
+      shownShareIds.current.add(batch.id);
+      const to = shareDrafts.destination(batch.id, batch.assigned);
+      if (to && putShareBack(loaded, to)) continue;
+      if (to) void shareDrafts.takeOut((item) => item.key === to.key);
+      freshPending.push(shareDrafts.remaining(loaded));
     }
     if (freshPending.length) {
       setPendingShares((list) => {
@@ -2422,6 +2410,15 @@ export function PhoneApp() {
         return added.length ? [...list, ...added] : list;
       });
     }
+    if (tryAgain) setTimeout(() => { void syncShareInboxRef.current(); }, 1500);
+  };
+  /** A thread, project or machine was removed: ask again where its unsent shares should go. */
+  const reofferShares = (gone: (to: ShareDestination) => boolean) => {
+    void shareDrafts.takeOut(gone).then((ids) => {
+      if (!ids.length) return;
+      for (const id of ids) { shownShareIds.current.delete(id); waitingAlfredShares.current.delete(id); }
+      void syncShareInboxRef.current();
+    });
   };
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -2434,59 +2431,49 @@ export function PhoneApp() {
     return () => { live = false; stop?.(); };
   }, []);
   useEffect(() => {
-    if (!personal?.draftKey || personal.offline || !pendingAlfredShares.current.size) return;
-    for (const [batchId, note] of [...pendingAlfredShares.current.entries()]) {
-      if (note.assigned?.key === personal.draftKey) {
-        pendingAlfredShares.current.delete(batchId);
-        applySharedToAlfred(personal, note, false, true);
-      }
+    if (!personal?.draftKey || personal.offline || !waitingAlfredShares.current.size) return;
+    for (const [id, { note, to }] of [...waitingAlfredShares.current]) {
+      if (to.key !== personal.draftKey) continue;
+      waitingAlfredShares.current.delete(id);
+      restoreToAlfred(personal, note, to);
     }
   }, [personal]);
   useEffect(() => {
     const key = personal?.draftKey;
-    if (!key) return;
-    const draft = assistantComposerDraftFor(key);
-    if (!draft) return;
-    const checkCleared = () => {
-      if (alfredSendingRef.current) return;
-      const text = (draft.fields.get("text") as string | undefined) ?? "";
-      const attachments = (draft.fields.get("attachments") as { shareBatchId?: string }[] | undefined) ?? [];
-      if (text.trim()) return;
-      const toConsume: string[] = [];
-      for (const [batchId, info] of assignedShares.current.entries()) {
-        if (info.kind !== "alfred" || info.key !== key) continue;
-        if (pendingAlfredShares.current.has(batchId)) continue;
-        if (!attachments.some((item) => item.shareBatchId === batchId)) toConsume.push(batchId);
+    const draft = key ? assistantComposerDraftFor(key) : null;
+    if (!key || !draft) return;
+    const changed = () => {
+      if (draft.fields.get("sending") === true) {
+        if (!heldAlfredShares.current.has(key)) heldAlfredShares.current.set(key, shareDrafts.hold(key));
+        return;
       }
-      if (toConsume.length) consumeShares(toConsume);
+      shareDrafts.release(heldAlfredShares.current.get(key) ?? []);
+      heldAlfredShares.current.delete(key);
+      const attachments = draft.fields.get("attachments") as { id: string }[] | undefined ?? [];
+      shareDrafts.boxChanged(key, alfredText(key), attachments.map((item) => item.id), false);
     };
-    const fields = ["text", "attachments"] as const;
+    const fields = ["text", "attachments", "sending"] as const;
     for (const field of fields) {
       const set = draft.listeners.get(field) ?? new Set();
       draft.listeners.set(field, set);
-      set.add(checkCleared);
+      set.add(changed);
     }
+    changed();
     return () => {
-      for (const field of fields) draft.listeners.get(field)?.delete(checkCleared);
+      for (const field of fields) draft.listeners.get(field)?.delete(changed);
     };
   }, [personal?.draftKey]);
-  // If a user manually empties a thread/new draft box (and nothing from it is still queued to send), release its stored share batch.
+  // What is left of a share follows its box: files taken out stay out, and an emptied box lets go of it.
+  const checkShareBoxes = () => {
+    for (const key of shareDrafts.threadBoxes()) {
+      const box = draftsRef.current[key];
+      shareDrafts.boxChanged(key, box?.text ?? "", box?.files.map((file) => file.id) ?? []);
+    }
+  };
+  useEffect(checkShareBoxes, [drafts]);
   useEffect(() => {
-    if (!assignedShares.current.size) return;
-    const inFlightIds = new Set<string>();
-    for (const queued of queuedDrafts.current.values()) {
-      for (const id of queued.shareBatchIds ?? []) inFlightIds.add(id);
-    }
-    const toConsume: string[] = [];
-    for (const [batchId, info] of assignedShares.current.entries()) {
-      if (info.kind === "alfred" || inFlightIds.has(batchId)) continue;
-      const box = drafts[info.key];
-      if (!box || (!box.text.trim() && box.files.length === 0)) {
-        toConsume.push(batchId);
-      }
-    }
-    if (toConsume.length) consumeShares(toConsume);
-  }, [drafts]);
+    if (pending) shareDrafts.setStart(pending.id, { workspaceId: pending.workspaceId, agents: pending.agents, tree: pending.tree });
+  }, [pending]);
 
   // Saved steps per finished reply: the index says which replies have them; a reply's own steps load when its line is opened.
   // Retry and Revert cut a thread back, so they forget the steps from there and look again.
@@ -2817,6 +2804,9 @@ export function PhoneApp() {
     sendingRef.current = true;
     stick(true);
     setSending(true);
+    // The shares in the box now go with this message. One that lands while it is sending waits for the next.
+    const sentShares = shareDrafts.hold(box);
+    let sharesQueued = false;
     try {
       const serverCatalog = host.machine.kind === "server" && host.supports("chat_rooms");
       let pane = openPane;
@@ -2889,6 +2879,7 @@ export function PhoneApp() {
         // was still a draft go there, which is where the box now reads them from.
         const madeBox = threadKey(made, host.machine.id);
         movedRef.current[pending.id] = madeBox;
+        shareDrafts.move(pending.id, { kind: "thread", key: madeBox, hostId: host.machine.id, paneId: made.id });
         setDrafts((all) => { const next = { ...all, [madeBox]: all[pending.id] ?? draft }; delete next[pending.id]; return next; });
         if (tldrOf(pending.id)) { setTldr(madeBox, true); setTldr(pending.id, false); }
         setPending(null);
@@ -2905,12 +2896,6 @@ export function PhoneApp() {
       const sentPane = pane;
       // The box key for the thread that actually gets this, which is a new thread when the draft started one.
       const sentBox = threadKey(sentPane, host.machine.id);
-      for (const [batchId, info] of assignedShares.current.entries()) {
-        if (movedRef.current[info.key] === sentBox) {
-          assignedShares.current.set(batchId, { kind: "thread", key: sentBox });
-          void assignShareBatch(batchId, { kind: "thread", key: sentBox, hostId: host.machine.id, paneId: sentPane.id });
-        }
-      }
       if (participants.length === 0) { setNotice("This thread has no agents yet, so nothing would answer. Add one from Agents in the thread’s ⋯ menu."); return; }
       const parsed=parseComposer(draft.text.trim());
       if ('command' in parsed) {
@@ -2934,20 +2919,18 @@ export function PhoneApp() {
       // A bot still working gets it once it finishes; until then it waits on the phone as "Queued".
       // This resolves once the machine has it, or once it is queued; until then the box keeps it.
       const sentSkills = [...(draft.skills ?? [])];
-      const sentShareBatchIds = [...new Set([
-        ...draft.files.map((file) => file.shareBatchId).filter((id): id is string => Boolean(id)),
-        ...[...assignedShares.current.entries()].filter(([, info]) => info.key === sentBox).map(([id]) => id),
-      ])];
       const key = `${queueKey(host.machine.id, sentPane.id)}\u0000${body}`;
-      const entry: QueuedDraft = { draft, quotes: sentQuotes, inBox: true, imageWarning: imageNotice?.text, shareBatchIds: sentShareBatchIds.length ? sentShareBatchIds : undefined };
+      const entry: QueuedDraft = { draft, quotes: sentQuotes, inBox: true, imageWarning: imageNotice?.text };
       queuedDrafts.current.set(key, entry);
+      shareDrafts.queue(key, sentShares);
+      sharesQueued = true;
       try {
         await queueFor(sentPane.id, host.machine.id).send(body, "message", sentSkills.length ? { routing: body, parts: { typed: draft.text, paths, tldr: tldrOf(sentBox) }, servers: [], skills: sentSkills } : undefined);
       }
-      catch (error) { queuedDrafts.current.delete(key); throw error; }
+      catch (error) { queuedDrafts.current.delete(key); shareDrafts.returned(key); throw error; }
       finally { entry.inBox = false; }
       // Refused: it never left the box, and the notice says so.
-      if (entry.failed) { queuedDrafts.current.delete(key); return; }
+      if (entry.failed) { queuedDrafts.current.delete(key); shareDrafts.returned(key); return; }
       // Clear only what was sent; anything typed, attached or quoted while it was sending stays.
       setDrafts((all) => {
         const now = all[sentBox] ?? emptyDraft();
@@ -2968,6 +2951,8 @@ export function PhoneApp() {
     } catch (error) {
       setNotice(words(error));
     } finally {
+      if (!sharesQueued) shareDrafts.release(sentShares);
+      checkShareBoxes();
       sendingRef.current = false;
       setSending(false);
     }
@@ -3355,6 +3340,7 @@ export function PhoneApp() {
       return;
     }
     if (openId === pane.id || (preview?.memberIds ?? []).includes(openId ?? "")) setOpenId(null);
+    reofferShares((to) => to.kind === "thread" && to.hostId === hostId && [pane.id, ...preview?.memberIds ?? []].includes(to.paneId ?? ""));
     // A deleted thread must leave the open set too, or a swipe would land on a page that opens nothing.
     setOpenThreads((list) => {
       let next = withoutOpenThread(list, threadKey({ id: pane.id, hostId }, hostId));
@@ -3401,17 +3387,11 @@ export function PhoneApp() {
     const { undo } = made;
     if (openWorkspace?.id === id) setOpenId(null);
     if (pending?.workspaceId === id) {
-      const savedShares = [...assignedShares.current.entries()]
-        .filter(([, info]) => info.key === pending.id)
-        .map(([batchId]) => batchId);
-      for (const batchId of savedShares) {
-        assignedShares.current.delete(batchId);
-        hydratedShareIds.current.delete(batchId);
-        void unassignShareBatch(batchId).then(() => { void syncShareInboxRef.current(); });
-      }
       setPending(null);
       setDrafts((all) => { const next = { ...all }; delete next[pending.id]; return next; });
     }
+    const removedPanes = panes.filter((pane) => pane.workspaceId === id).map((pane) => pane.id);
+    reofferShares((to) => to.kind === "new" ? to.workspaceId === id || to.key === (pending?.workspaceId === id ? pending.id : "") : to.kind === "thread" && removedPanes.includes(to.paneId ?? ""));
     setProjectUndo({ undo, name: undo.workspace.name });
     if (projectUndoTimer.current) clearTimeout(projectUndoTimer.current);
     projectUndoTimer.current = setTimeout(() => setProjectUndo(null), UNDO_MS);
@@ -4206,19 +4186,10 @@ export function PhoneApp() {
               monitors={[]} personal={personal ? {
                 ...personal,
                 send: async (...args) => {
-                  alfredSendingRef.current = true;
-                  try {
-                    const result = await personal.send(...args);
-                    if (personal.draftKey) {
-                      const alfredBatchIds = [...assignedShares.current.entries()]
-                        .filter(([, info]) => info.kind === "alfred" && info.key === personal.draftKey)
-                        .map(([batchId]) => batchId);
-                      if (alfredBatchIds.length) consumeShares(alfredBatchIds);
-                    }
-                    return result;
-                  } finally {
-                    alfredSendingRef.current = false;
-                  }
+                  const result = await personal.send(...args);
+                  const sent = personal.draftKey ? heldAlfredShares.current.get(personal.draftKey) : undefined;
+                  if (sent?.length) void shareDrafts.finish(sent);
+                  return result;
                 },
               } : personal}
               serverStatusByLane={{ personal: 'Use Connections for integrations; direct tool commands are unavailable here.' }}
@@ -4638,6 +4609,7 @@ export function PhoneApp() {
                 } catch { /* the old key stays until storage works */ }
               }
               setMachines((list) => removeMachine(list, id));
+              reofferShares((to) => to.hostId === id);
               setSelectedMachineId(null);
               setTab("machines");
             }}

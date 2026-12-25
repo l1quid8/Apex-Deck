@@ -8,18 +8,56 @@ struct ExtractedSharePayload {
     var warnings: [String]
 }
 
+/// The files a share has taken in, held to the store's limits as they arrive.
+final class ShareIntake {
+    private(set) var files: [ShareInputFile] = []
+    private(set) var warnings: [String] = []
+    private var budget = ShareBudget()
+    private var saidTooMany = false
+
+    /// False once no more files fit, so the next ones aren't even opened.
+    var takesMoreFiles: Bool {
+        guard budget.answer(forBytes: 0) == .tooManyFiles else { return true }
+        if !saidTooMany {
+            saidTooMany = true
+            warn("Only the first \(ShareInboxStore.maxFilesPerBatch) files were included.")
+        }
+        return false
+    }
+
+    /// Whether a file of this size may be read. Says why when it may not.
+    func admits(_ name: String, bytes: Int) -> Bool {
+        guard takesMoreFiles else { return false }
+        switch budget.answer(forBytes: bytes) {
+        case .fits: return true
+        case .totalReached: warn("\(name) wasn’t attached (total share limit reached).")
+        default: warn("\(name) wasn’t attached (over 5 MB).")
+        }
+        return false
+    }
+
+    func add(_ file: ShareInputFile) {
+        guard admits(file.name, bytes: file.data.count) else { return }
+        budget.take(file.data.count)
+        files.append(file)
+    }
+
+    func warn(_ message: String) { warnings.append(message) }
+}
+
 /// Extracts text, URLs, embedded RTFD note images, photos, and files from `NSExtensionItem`s
 /// while staying well inside iOS App Extension memory limits (~120 MB).
 enum SharePayloadExtractor {
     /// Re-encode/downscale oversized images so they fit cleanly under `ShareInboxStore.maxFileBytes` (5.5 MB).
     private static let imageTargetBytes = 4_500_000
     private static let maxImageDimension: CGFloat = 2400
+    /// A picture with more pixels is made smaller before it is encoded; encoding it whole could run out of memory.
+    private static let maxEncodedPixels: CGFloat = 12_000_000
 
     static func extract(from extensionItems: [Any]) async -> ExtractedSharePayload {
         var textParts: [String] = []
         var urlParts: [String] = []
-        var files: [ShareInputFile] = []
-        var warnings: [String] = []
+        let intake = ShareIntake()
 
         func appendText(_ raw: String?) {
             guard let raw else { return }
@@ -46,14 +84,14 @@ enum SharePayloadExtractor {
             var itemProducedContent = false
 
             for provider in providers {
+                let filesBefore = intake.files.count
                 let handled = await extractProvider(
                     provider,
                     appendText: { appendText($0); itemProducedContent = true },
                     appendURL: { appendURL($0); itemProducedContent = true },
-                    appendFile: { files.append($0); itemProducedContent = true },
-                    appendWarning: { warnings.append($0) }
+                    intake: intake
                 )
-                if handled { itemProducedContent = true }
+                if handled || intake.files.count > filesBefore { itemProducedContent = true }
             }
 
             // Fallback to NSExtensionItem metadata when no attachment provided text.
@@ -73,8 +111,8 @@ enum SharePayloadExtractor {
 
         return ExtractedSharePayload(
             text: textParts.joined(separator: "\n\n"),
-            files: files,
-            warnings: warnings
+            files: intake.files,
+            warnings: intake.warnings
         )
     }
 
@@ -82,13 +120,12 @@ enum SharePayloadExtractor {
         _ provider: NSItemProvider,
         appendText: (String) -> Void,
         appendURL: (URL) -> Void,
-        appendFile: (ShareInputFile) -> Void,
-        appendWarning: (String) -> Void
+        intake: ShareIntake
     ) async -> Bool {
         // 1. Flat RTFD (Apple Notes rich notes with inline screenshots + text)
         if provider.hasItemConformingToTypeIdentifier(UTType.flatRTFD.identifier) {
             if await extractRTFD(provider: provider, typeId: UTType.flatRTFD.identifier,
-                                 appendText: appendText, appendFile: appendFile, appendWarning: appendWarning) {
+                                 appendText: appendText, intake: intake) {
                 return true
             }
         }
@@ -96,7 +133,7 @@ enum SharePayloadExtractor {
         // 2. Images (Photos, screenshots, UIImage attachments)
         if let imageType = firstConformingType(provider, to: .image) {
             if await extractImage(provider: provider, typeId: imageType,
-                                  appendFile: appendFile, appendWarning: appendWarning) {
+                                  intake: intake) {
                 return true
             }
         }
@@ -106,7 +143,7 @@ enum SharePayloadExtractor {
         // is attached as a file instead of pasting `file:///...` as text.
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             if await extractFileURL(provider: provider, typeId: UTType.fileURL.identifier,
-                                    appendFile: appendFile, appendWarning: appendWarning) {
+                                    intake: intake) {
                 return true
             }
         }
@@ -117,7 +154,7 @@ enum SharePayloadExtractor {
                 if let url = value as? URL {
                     if url.isFileURL {
                         return ingestFileURL(url, suggestedName: provider.suggestedName,
-                                             appendFile: appendFile, appendWarning: appendWarning)
+                                             intake: intake)
                     } else {
                         appendURL(url)
                         return true
@@ -138,7 +175,7 @@ enum SharePayloadExtractor {
             if let value = try? await provider.loadItem(forTypeIdentifier: textType) {
                 if let url = value as? URL, url.isFileURL {
                     return ingestFileURL(url, suggestedName: provider.suggestedName,
-                                         appendFile: appendFile, appendWarning: appendWarning)
+                                         intake: intake)
                 }
                 if let str = value as? String {
                     appendText(str)
@@ -176,12 +213,38 @@ enum SharePayloadExtractor {
         // 7. Generic file/data fallback (e.g. PDF or binary provider without public.file-url)
         if let firstType = provider.registeredTypeIdentifiers.first {
             if await extractFileURL(provider: provider, typeId: firstType,
-                                    appendFile: appendFile, appendWarning: appendWarning) {
+                                    intake: intake) {
                 return true
             }
         }
 
         return false
+    }
+
+    /// Has the provider write its item to a file of our own, so its size is known before any of it is in memory.
+    /// The caller removes the returned file's folder.
+    private static func loadFile(_ provider: NSItemProvider, typeId: String) async -> URL? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+            _ = provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, _ in
+                // The provider deletes its file when this returns.
+                guard let url else { continuation.resume(returning: nil); return }
+                let folder = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("share-\(UUID().uuidString)", isDirectory: true)
+                let own = folder.appendingPathComponent(url.lastPathComponent)
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try FileManager.default.moveItem(at: url, to: own)
+                    continuation.resume(returning: own)
+                } catch {
+                    try? FileManager.default.removeItem(at: folder)
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func discard(_ url: URL) {
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
     }
 
     private static func firstConformingType(_ provider: NSItemProvider, to target: UTType) -> String? {
@@ -197,20 +260,27 @@ enum SharePayloadExtractor {
         provider: NSItemProvider,
         typeId: String,
         appendText: (String) -> Void,
-        appendFile: (ShareInputFile) -> Void,
-        appendWarning: (String) -> Void
+        intake: ShareIntake
     ) async -> Bool {
-        guard let value = try? await provider.loadItem(forTypeIdentifier: typeId) else { return false }
         let data: Data?
-        if let raw = value as? Data {
-            data = raw
-        } else if let url = value as? URL, url.isFileURL {
-            guard isFileSizeAllowed(url, name: url.lastPathComponent, limit: ShareInboxStore.maxTotalBytes, appendWarning: appendWarning) else {
+        if let url = await loadFile(provider, typeId: typeId) {
+            defer { discard(url) }
+            guard isFileSizeAllowed(url, name: url.lastPathComponent, limit: ShareInboxStore.maxTotalBytes, intake: intake) else {
                 return false
             }
             data = try? Data(contentsOf: url)
         } else {
-            data = nil
+            guard let value = try? await provider.loadItem(forTypeIdentifier: typeId) else { return false }
+            if let raw = value as? Data {
+                data = raw
+            } else if let url = value as? URL, url.isFileURL {
+                guard isFileSizeAllowed(url, name: url.lastPathComponent, limit: ShareInboxStore.maxTotalBytes, intake: intake) else {
+                    return false
+                }
+                data = try? Data(contentsOf: url)
+            } else {
+                data = nil
+            }
         }
         guard let data,
               let attributed = try? NSAttributedString(
@@ -229,25 +299,26 @@ enum SharePayloadExtractor {
         }
 
         var attachmentIndex = 0
-        attributed.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attributed.length)) { value, _, _ in
+        attributed.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attributed.length)) { value, _, stop in
             guard let attachment = value as? NSTextAttachment else { return }
+            guard intake.takesMoreFiles else { stop.pointee = true; return }
             attachmentIndex += 1
             let fallbackName = attachment.fileWrapper?.preferredFilename ?? "note-image-\(attachmentIndex).png"
             if let contents = attachment.fileWrapper?.regularFileContents, !contents.isEmpty {
                 let mime = mimeType(forFilename: fallbackName, utType: attachment.fileType)
                 if mime.hasPrefix("image/"), contents.count > imageTargetBytes,
                    let compressed = compressImageData(contents, name: fallbackName) {
-                    appendFile(compressed)
+                    intake.add(compressed)
                     produced = true
                 } else if contents.count <= ShareInboxStore.maxFileBytes {
-                    appendFile(ShareInputFile(name: fallbackName, type: mime, data: contents))
+                    intake.add(ShareInputFile(name: fallbackName, type: mime, data: contents))
                     produced = true
                 } else {
-                    appendWarning("\(fallbackName) wasn’t attached (over 5 MB).")
+                    intake.warn("\(fallbackName) wasn’t attached (over 5 MB).")
                 }
             } else if let image = attachment.image ?? attachment.image(forBounds: attachment.bounds, textContainer: nil, characterIndex: 0) {
                 if let encoded = encodeUIImage(image, baseName: "note-image-\(attachmentIndex)") {
-                    appendFile(encoded)
+                    intake.add(encoded)
                     produced = true
                 }
             }
@@ -258,17 +329,24 @@ enum SharePayloadExtractor {
     private static func extractImage(
         provider: NSItemProvider,
         typeId: String,
-        appendFile: (ShareInputFile) -> Void,
-        appendWarning: (String) -> Void
+        intake: ShareIntake
     ) async -> Bool {
+        guard intake.takesMoreFiles else { return true }
+        if let url = await loadFile(provider, typeId: typeId) {
+            defer { discard(url) }
+            // Some apps hand over a live image, which has no picture file to write. Those are loaded below.
+            if isPicture(url) {
+                return ingestImageFile(url, suggestedName: provider.suggestedName, typeId: typeId, intake: intake)
+            }
+        }
         guard let value = try? await provider.loadItem(forTypeIdentifier: typeId) else { return false }
         if let url = value as? URL, url.isFileURL {
             return ingestImageFile(url, suggestedName: provider.suggestedName, typeId: typeId,
-                                   appendFile: appendFile, appendWarning: appendWarning)
+                                   intake: intake)
         }
         if let image = value as? UIImage {
             if let encoded = encodeUIImage(image, baseName: provider.suggestedName ?? "image") {
-                appendFile(encoded)
+                intake.add(encoded)
                 return true
             }
             return false
@@ -277,38 +355,48 @@ enum SharePayloadExtractor {
             let name = provider.suggestedName ?? defaultImageName(for: typeId)
             let mime = mimeType(forFilename: name, utType: typeId)
             if data.count <= imageTargetBytes {
-                appendFile(ShareInputFile(name: name, type: mime, data: data))
+                intake.add(ShareInputFile(name: name, type: mime, data: data))
                 return true
             }
             if let compressed = compressImageData(data, name: name) {
-                appendFile(compressed)
+                intake.add(compressed)
                 return true
             }
-            appendWarning("\(name) wasn’t attached (over 5 MB).")
+            intake.warn("\(name) wasn’t attached (over 5 MB).")
             return true
         }
         return false
     }
 
+    private static func isPicture(_ url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return false }
+        return CGImageSourceGetType(source) != nil && CGImageSourceGetCount(source) > 0
+    }
+
     private static func extractFileURL(
         provider: NSItemProvider,
         typeId: String,
-        appendFile: (ShareInputFile) -> Void,
-        appendWarning: (String) -> Void
+        intake: ShareIntake
     ) async -> Bool {
+        guard intake.takesMoreFiles else { return true }
+        // A file URL is only an address. Anything else is content, whose size has to be known first.
+        if typeId != UTType.fileURL.identifier, let url = await loadFile(provider, typeId: typeId) {
+            defer { discard(url) }
+            return ingestFileURL(url, suggestedName: provider.suggestedName, typeId: typeId, intake: intake)
+        }
         guard let value = try? await provider.loadItem(forTypeIdentifier: typeId) else { return false }
         if let url = value as? URL, url.isFileURL {
             return ingestFileURL(url, suggestedName: provider.suggestedName, typeId: typeId,
-                                 appendFile: appendFile, appendWarning: appendWarning)
+                                 intake: intake)
         }
         if let data = value as? Data {
             let name = provider.suggestedName ?? "file"
             let mime = mimeType(forFilename: name, utType: typeId)
             guard data.count <= ShareInboxStore.maxFileBytes else {
-                appendWarning("\(name) wasn’t attached (over 5 MB).")
+                intake.warn("\(name) wasn’t attached (over 5 MB).")
                 return true
             }
-            appendFile(ShareInputFile(name: name, type: mime, data: data))
+            intake.add(ShareInputFile(name: name, type: mime, data: data))
             return true
         }
         return false
@@ -318,8 +406,7 @@ enum SharePayloadExtractor {
         _ url: URL,
         suggestedName: String?,
         typeId: String? = nil,
-        appendFile: (ShareInputFile) -> Void,
-        appendWarning: (String) -> Void
+        intake: ShareIntake
     ) -> Bool {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -329,17 +416,15 @@ enum SharePayloadExtractor {
 
         if mime.hasPrefix("image/") {
             return ingestImageFile(url, suggestedName: filename, typeId: typeId,
-                                   appendFile: appendFile, appendWarning: appendWarning)
+                                   intake: intake)
         }
 
-        guard isFileSizeAllowed(url, name: filename, limit: ShareInboxStore.maxFileBytes, appendWarning: appendWarning) else {
-            return true
-        }
+        guard intake.admits(filename, bytes: fileSize(url)) else { return true }
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
-            appendWarning("Couldn’t read \(filename).")
+            intake.warn("Couldn’t read \(filename).")
             return true
         }
-        appendFile(ShareInputFile(name: filename, type: mime, data: data))
+        intake.add(ShareInputFile(name: filename, type: mime, data: data))
         return true
     }
 
@@ -347,36 +432,39 @@ enum SharePayloadExtractor {
         _ url: URL,
         suggestedName: String?,
         typeId: String?,
-        appendFile: (ShareInputFile) -> Void,
-        appendWarning: (String) -> Void
+        intake: ShareIntake
     ) -> Bool {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
         let filename = url.lastPathComponent.isEmpty ? (suggestedName ?? defaultImageName(for: typeId)) : url.lastPathComponent
         let mime = mimeType(forFilename: filename, utType: typeId)
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard intake.takesMoreFiles else { return true }
+        let size = fileSize(url)
 
         if size > 0 && size <= imageTargetBytes, let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
-            appendFile(ShareInputFile(name: filename, type: mime, data: data))
+            intake.add(ShareInputFile(name: filename, type: mime, data: data))
             return true
         }
 
         // Low-memory CGImageSource thumbnail downsample so huge camera photos don't OOM the extension.
         if let compressed = downsampleImageFile(url, name: filename) {
-            appendFile(compressed)
+            intake.add(compressed)
             return true
         }
 
-        appendWarning("\(filename) wasn’t attached (over 5 MB).")
+        intake.warn("\(filename) wasn’t attached (over 5 MB).")
         return true
     }
 
-    private static func isFileSizeAllowed(_ url: URL, name: String, limit: Int, appendWarning: (String) -> Void) -> Bool {
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        if size > limit {
+    private static func fileSize(_ url: URL) -> Int {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+    }
+
+    private static func isFileSizeAllowed(_ url: URL, name: String, limit: Int, intake: ShareIntake) -> Bool {
+        if fileSize(url) > limit {
             let limitMB = max(1, limit / 1_000_000)
-            appendWarning("\(name) wasn’t attached (over \(limitMB) MB).")
+            intake.warn("\(name) wasn’t attached (over \(limitMB) MB).")
             return false
         }
         return true
@@ -385,12 +473,14 @@ enum SharePayloadExtractor {
     private static func encodeUIImage(_ image: UIImage, baseName: String) -> ShareInputFile? {
         let stem = URL(fileURLWithPath: baseName).deletingPathExtension().lastPathComponent
         let safeStem = stem.isEmpty ? "image" : stem
-        if let png = image.pngData(), png.count <= imageTargetBytes {
-            return ShareInputFile(name: "\(safeStem).png", type: "image/png", data: png)
-        }
-        for quality in [CGFloat(0.85), 0.72, 0.55] {
-            if let jpeg = image.jpegData(compressionQuality: quality), jpeg.count <= ShareInboxStore.maxFileBytes {
-                return ShareInputFile(name: "\(safeStem).jpg", type: "image/jpeg", data: jpeg)
+        if image.size.width * image.scale * image.size.height * image.scale <= maxEncodedPixels {
+            if let png = image.pngData(), png.count <= imageTargetBytes {
+                return ShareInputFile(name: "\(safeStem).png", type: "image/png", data: png)
+            }
+            for quality in [CGFloat(0.85), 0.72, 0.55] {
+                if let jpeg = image.jpegData(compressionQuality: quality), jpeg.count <= ShareInboxStore.maxFileBytes {
+                    return ShareInputFile(name: "\(safeStem).jpg", type: "image/jpeg", data: jpeg)
+                }
             }
         }
         // Final fallback: resize to maxImageDimension and JPEG compress.
