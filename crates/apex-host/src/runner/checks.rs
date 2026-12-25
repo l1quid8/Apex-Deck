@@ -31,7 +31,9 @@ pub fn prepare_check(data: &std::path::Path, check: &ConfiguredCheck, cwd: &std:
     use tokio::io::AsyncReadExt;
     check.validate()?;
     let cwd = cwd.canonicalize().map_err(|e|e.to_string())?;
-    let mut cmd = crate::project_process::tokio_command_in(data, &check.argv[0], &cwd)?;
+    // On Windows npm is `npm.cmd`, which a bare name does not start.
+    let program = apex_adapters::executable_program(&check.argv[0], crate::agents::login_path().as_deref());
+    let mut cmd = crate::project_process::tokio_command_in(data, program.to_str().ok_or("check program is not valid text")?, &cwd)?;
     cmd.args(&check.argv[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
     std::fs::create_dir_all(process_dir).map_err(|e|e.to_string())?;
     let process_dir=process_dir.canonicalize().map_err(|e|e.to_string())?;
@@ -160,6 +162,19 @@ mod tests {
         }
         assert!(!data.join("escaped-check").exists(), "configured check wrote protected host data");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn configured_check_starts_npm_by_its_bare_name() {
+        let root = std::env::temp_dir().join(format!("runner-npm-check-{}", std::process::id()));
+        let project = root.join("project");
+        let data = root.join("data");
+        std::fs::create_dir_all(&project).unwrap();
+        let check = ConfiguredCheck { id: "npm".into(), argv: vec!["npm".into(), "--version".into()], timeout_ms: Some(120_000) };
+        let result = run_check(&data, &check, &project, &data.join("processes"), std::future::pending()).await.unwrap();
+        assert!(matches!(&result, VerificationResult::Passed { output } if output.trim().starts_with(|c: char| c.is_ascii_digit())), "{result:?}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

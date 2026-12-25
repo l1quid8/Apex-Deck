@@ -3364,7 +3364,9 @@ async fn run_check(project_data: &std::path::Path,
     if program.contains('/') || program.contains('\\') || program.trim().is_empty() {
         return Err("Check command must name a program on PATH.".into());
     }
-    let mut command = crate::project_process::tokio_command_in(project_data, program, cwd)?;
+    // On Windows npm is `npm.cmd`, which a bare name does not start.
+    let found = apex_adapters::executable_program(program, crate::agents::login_path().as_deref());
+    let mut command = crate::project_process::tokio_command_in(project_data, found.to_str().ok_or("The check program's path is not valid text.")?, cwd)?;
     command
         .args(args)
         .current_dir(cwd)
@@ -3847,6 +3849,24 @@ mod tests {
         assert_eq!(result["exitCode"], 9);
         assert_eq!(result["stdout"], "check-output");
         assert_eq!(std::fs::read_dir(process_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verification_check_starts_npm_by_its_bare_name() {
+        let f = fixture();
+        let process_dir =
+            crate::assistant_isolation::operation_process_dir(&f.data, "npm-check").unwrap();
+        let result = f
+            .runtime
+            .block_on(run_check(&f.data,
+                &f.root,
+                &["npm".into(), "--version".into()],
+                None,
+                &process_dir,
+            ))
+            .unwrap();
+        assert_eq!(result["success"], true, "{result}");
     }
 
     #[test]
