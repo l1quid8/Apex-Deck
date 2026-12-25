@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { runnerAsked, runnerNote } from '../src/runner/notes.ts';
+import { runnerNote, saidSince } from '../src/runner/notes.ts';
 
 const note = (text, id = 'apex-agent') => ({ seq: 7, speaker: { kind: 'bot', id }, text });
 const read = (text) => runnerNote(note(text));
@@ -52,16 +52,19 @@ test('anything else stays exactly as it was written', () => {
   assert.equal(runnerNote(note('Goal started: Fix it'), [{ id: 'apex-agent' }]), null, 'so is a real agent with that id');
 });
 
-test('a bare yes answers the run only right after its question', () => {
-  const run = { id: 'r', replySeqs: [3, 7] };
-  const asked = (text, id, seq = 7, state = run) => runnerAsked(state, { seq, speaker: { kind: 'bot', id }, text });
-  assert.equal(asked("Still working on the goal after 30 turns in. Keep going, or end it and I'll summarize. [Runner r checked in]", 'apex-agent'), true);
-  assert.equal(asked("Still working on the goal after 30 turns in. Keep going, or end it and I'll summarize. [Runner old checked in]", 'apex-agent'), false, 'an earlier run');
-  assert.equal(asked('Goal started: Fix it', 'apex-agent'), false);
-  assert.equal(asked('The retry tests pass now.', 'claude'), true, 'its own last reply, right before it paused');
-  assert.equal(asked('Should I use the staging key?', 'claude'), false, 'that yes is for the agent');
-  assert.equal(asked('The docs are updated.', 'claude', 9), false, 'an ordinary reply since');
-  assert.equal(runnerAsked(run, { seq: 9, speaker: { kind: 'human' }, text: 'ok' }), false);
-  assert.equal(runnerAsked(null, { seq: 7, speaker: { kind: 'bot', id: 'claude' }, text: 'Done.' }), false);
-  assert.equal(runnerAsked(run, null), false);
+test('what was said last decides who a bare yes is for', () => {
+  const run = { id: 'r', workers: ['claude'], replySeqs: [3, 7] };
+  const since = (text, id = 'claude', seq = 9) => saidSince(run, { seq, speaker: { kind: 'bot', id }, text });
+  assert.equal(since("Still working on the goal after 30 turns in. Keep going, or end it and I'll summarize. [Runner r checked in]", 'apex-agent'), 'nothing');
+  assert.equal(since('Goal started: Should the retry be longer?', 'apex-agent'), 'nothing', 'its first turn failed, so the question on screen is all there is');
+  assert.equal(saidSince(run, { seq: 9, speaker: { kind: 'human' }, text: 'What is left?' }), 'nothing', 'nobody has answered since');
+  assert.equal(since('The retry tests pass now.', 'claude', 7), 'nothing', 'its own last reply, right before it paused');
+  assert.equal(since('The docs are updated.'), 'something', 'an ordinary reply since');
+
+  assert.equal(since('Two tests are left. Want me to skip the flaky one?'), 'a question');
+  assert.equal(since('Should I use the staging key?', 'claude', 7), 'a question', 'even in its own reply');
+  assert.equal(since('**Shall I go on?**\n\nThe rest is done.'), 'a question');
+  assert.equal(since('I looked at the docs.', 'codex'), 'a question', 'that one is not the run\'s to answer for');
+  assert.equal(saidSince(run, null), 'a question', 'nothing to go by');
+  for (const text of ['See https://example.com/list?page=2 for the rest.', 'I changed `ready ? a : b` there.', '```ts\nconst x = ready ? a : b;\n```\nThat was it.']) assert.equal(since(text), 'something', text);
 });

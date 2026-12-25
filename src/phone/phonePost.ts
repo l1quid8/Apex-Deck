@@ -7,6 +7,8 @@ export async function postFromPhone(
   voice?: { requestId: string },
   respectParticipantHolds = false,
   skills?: string[],
+  /** Who an untagged message goes to stays as it was. */
+  keepDefault = false,
 ): Promise<void> {
   if (voice) {
     if (skills?.length)
@@ -26,8 +28,8 @@ export async function postFromPhone(
         max_bot_hops: 0,
       });
   } else if (skills?.length)
-    await backend.roomPostTo(paneId, text, to, undefined, undefined, false, respectParticipantHolds, skills);
-  else if (respectParticipantHolds)
-    await backend.roomPostTo(paneId, text, to, undefined, undefined, false, true);
+    await backend.roomPostTo(paneId, text, to, undefined, undefined, keepDefault, respectParticipantHolds, skills);
+  else if (respectParticipantHolds || keepDefault)
+    await backend.roomPostTo(paneId, text, to, undefined, undefined, keepDefault, respectParticipantHolds);
   else await backend.roomPostTo(paneId, text, to);
 }

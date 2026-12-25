@@ -97,7 +97,7 @@ export function runnerAsk(snapshot: RunnerSnapshot | null): RunnerAsk | null {
     case 'provider_usage':
       return ask('Usage limit', 'Usage limit hit. Try again?', 'I ran into a usage limit on my plan, so I stopped.', 'Should I try again?');
     case 'provider_error':
-      return ask('Hit an error', 'Hit an error. Try again?', 'My last turn failed before I could finish it.', 'Should I try again?');
+      return ask('Hit an error', 'Hit an error. Try again?', "My last turn didn't finish properly, so I stopped.", 'Should I try again?');
     case 'recovery':
       return ask('Paused', 'Pick it back up?', 'Deck restarted while I was working on this.', 'Should I pick it back up?');
     case 'configuration':

@@ -17,6 +17,7 @@ test('an offered goal or loop hands over the task without its cadence, and never
 
 // The real App on its demo backend, plus an in-memory host for goals and loops. `roomRunnersList`
 // stays empty, as it does for a thread on another machine: the panel must follow the chat itself.
+// Like the real host, a message moves a run along while it is on, and a stale revision is a conflict.
 const runnerHost = {
   name: 'runner-host', enforce: 'pre',
   transform(code, id) {
@@ -29,24 +30,44 @@ Object.assign(window, { runs, calls });
 const tell = (room: string) => { for (const cb of heard) cb(room, runs[room] ?? null); };
 (window as any).setRun = (room: string, change: any) => { runs[room] = { ...runs[room], ...change, revision: runs[room].revision + 1 }; tell(room); };
 async function getBackend() {
-  const base: any = await demoBackend();
+  const base: any = await demoBackend(), post = base.roomPostTo, onEvent = base.onRoomEvent;
+  const roomEvents = new Set<any>(); const seqs: Record<string, number> = {};
+  const nextSeq = (room: string) => (seqs[room] = (seqs[room] ?? 100) + 1);
+  const say = (room: string, speaker: any, text: string) => {
+    const event = { type: 'message_added', message: { seq: nextSeq(room), speaker, text, at: Date.now() } };
+    for (const cb of roomEvents) cb(room, event);
+  };
   return Object.assign(base, {
+    onRoomEvent: async (cb: any) => {
+      const wrap = (room: string, event: any) => cb(room, event.type === 'message_added' ? { ...event, message: { ...event.message, seq: nextSeq(room) } } : event);
+      roomEvents.add(cb);
+      const off = await onEvent(wrap);
+      return () => { roomEvents.delete(cb); off(); };
+    },
+    roomPostTo: async (room: string, ...rest: any[]) => {
+      if ((window as any).failPosts) { (window as any).failPosts--; throw Error('request timed out'); }
+      await post(room, ...rest);
+      if (['running', 'scheduled'].includes(runs[room]?.phase)) (window as any).setRun(room, { generation: runs[room].generation + 1 });
+    },
     roomRunnerState: async (room: string) => runs[room] ?? null,
     roomRunnersList: async () => ({}),
     onRoomRunnerChanged: async (cb: any) => { heard.add(cb); return () => heard.delete(cb); },
     roomRunnerStart: async (room: string, _id: string, _rev: number, _req: string, start: any) => {
       calls.push({ start: JSON.parse(JSON.stringify({ kind: start.kind, objective: start.objective, prompt: start.prompt, intervalSeconds: start.intervalSeconds })) });
+      const every = start.intervalSeconds % 3600 === 0 ? start.intervalSeconds / 3600 + 'h' : start.intervalSeconds % 60 === 0 ? start.intervalSeconds / 60 + 'm' : start.intervalSeconds + 's';
+      say(room, { kind: 'bot', id: 'apex-agent' }, start.kind === 'loop' ? 'Loop started (every ' + every + '): ' + start.prompt : 'Goal started: ' + start.objective);
       runs[room] = { ...start, id: 'run-' + calls.length, roomId: room, revision: 1, generation: 1, phase: start.kind === 'loop' ? 'scheduled' : 'running', reason: 'none', limitKind: null,
         checkpoint: null, usage: { turns: 0, invocations: 0, costMicros: 0, unknownCostTurns: 0, elapsedMs: 0 }, startedAt: Date.now(), deadlineAt: Date.now() + 1e8, nextRunAt: Date.now() + 6e5 };
       tell(room); return { applied: runs[room] };
     },
-    roomRunnerAction: async (room: string, _id: string, _rev: number, _req: string, payload: any) => {
+    roomRunnerAction: async (room: string, _id: string, rev: number, _req: string, payload: any) => {
+      if (rev !== runs[room].revision) { (window as any).conflicts = ((window as any).conflicts ?? 0) + 1; return { conflict: runs[room] }; }
       calls.push(payload.action);
       const change = payload.action === 'pause' ? { phase: 'paused', reason: 'human' }
         : payload.action === 'resume' ? { phase: runs[room].kind === 'loop' ? 'scheduled' : 'running', reason: 'none', limitKind: null }
         : payload.action === 'end' ? { phase: 'ended' } : payload.action === 'dismiss' ? { dismissed: true }
         : payload.action === 'update_interval' ? { intervalSeconds: payload.intervalSeconds }
-        : payload.action === 'update_limits' ? { limits: payload.limits, limitKind: null } : {};
+        : payload.action === 'update_limits' ? { limits: payload.limits, limitKind: null, reason: 'human' } : {};
       (window as any).setRun(room, change); return { applied: runs[room] };
     },
   });
@@ -125,6 +146,11 @@ test('desktop: a loop and a goal are offered, steered by talking to them, and ea
     await reads('run-0','Needs you');
     await until('!!document.querySelector("[role=tab][aria-label=\\"Loop: Needs your answer\\"]")','the tab flags the wait');
     await run('window.setRun("run-0",{phase:"scheduled",reason:"none"})');
+    // The words reach a loop that is on before their edit does, and move it along on the way.
+    await say('run-0','every hour');
+    await until(inSlot+'.textContent.includes("Runs every hour")');
+    assert.deepEqual(await calls(),['update_interval']);
+    assert.ok(await run('window.conflicts')>0,'the edit met the newer run, and was asked again');
 
     // Another thread in front has its own run, and a goal has its own tab next to the loop's.
     await front('run-1');
@@ -141,11 +167,16 @@ test('desktop: a loop and a goal are offered, steered by talking to them, and ea
 
     // It asks in its agent's own voice. A button there says the same words as typing them.
     const asks='[data-pane-id=run-1] .runner-asking';
+    const heard='document.querySelector("[data-pane-id=run-1] .runner-live-region")';
+    assert.equal(await run('(window.heard='+heard+').textContent'),'Goal: Working');
     await run('window.setRun("run-1",{phase:"paused",reason:"limit",limitKind:"check_in"})');
     await until('!!document.querySelector('+JSON.stringify(asks)+')');
     await reads('run-1','Checking in');
+    assert.equal(await run('window.heard==='+heard+'&&window.heard.textContent'),'Goal: Keep going?','a screen reader hears the same region change');
     await shot('runner-check-in');
+    await run(button(asks,'Keep going')+'.focus()');
     await press(asks,'Keep going');
+    await until('document.activeElement==='+box,'the keyboard to carry on from the message box');
     await posted('run-1','Keep going');
     await reads('run-1','Goal · Working');
     await until('!document.querySelector('+JSON.stringify(asks)+')');
@@ -153,6 +184,20 @@ test('desktop: a loop and a goal are offered, steered by talking to them, and ea
     await run('window.setRun("run-1",{phase:"paused",reason:"limit",limitKind:"check_in"})');
     await until('!!document.querySelector('+JSON.stringify(asks)+')');
     await say('run-1','ok, keep going');
+    await reads('run-1','Goal · Working');
+    assert.deepEqual(await calls(),['resume']);
+
+    // Words that didn't send do nothing yet. Retry gets them there, and then they do what they say.
+    await run('window.setRun("run-1",{phase:"paused",reason:"limit",limitKind:"check_in"});window.failPosts=1');
+    await until('!!document.querySelector('+JSON.stringify(asks)+')');
+    await type('yes, but skip the footer');
+    await run(box+'.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))');
+    const unsent='[data-pane-id=run-1] .queued-inline';
+    await until('!!'+button(unsent,'Retry send'),'the unsent message to be kept');
+    assert.deepEqual(await calls(),[]);
+    assert.equal(await run('window.runs["run-1"].phase'),'paused');
+    await press(unsent,'Retry send');
+    await posted('run-1','yes, but skip the footer');
     await reads('run-1','Goal · Working');
     assert.deepEqual(await calls(),['resume']);
 
@@ -169,6 +214,7 @@ test('desktop: a loop and a goal are offered, steered by talking to them, and ea
 
     await press(slot,'End goal');assert.deepEqual(await calls(),[],'End asks first');
     await press(slot,'End goal');await until('!'+pill('run-1'));
+    assert.equal(await run(heard+'.textContent'),'Goal ended');
     await press(slot,'Dismiss');await until(inSlot+'.textContent.includes("No goal in this thread.")');
     assert.deepEqual(await calls(),['end','dismiss']);
     assert.equal(await run('window.runs["run-0"].phase'),'scheduled','the other thread kept its loop');

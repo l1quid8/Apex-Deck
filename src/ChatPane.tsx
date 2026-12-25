@@ -3302,16 +3302,32 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     if (snapshot) setRunner(snapshot);
     if (notice) notify(notice, failed ? "error" : "info");
   };
-  /** Whether the words made it into the thread, so what they ask for can follow. */
-  const said = (id: number) => !["failed", "removed"].includes(turnQueue.status(id));
+  /**
+   * Do what the words ask once they are in the thread. Words that failed to send do it when Retry gets
+   * them there, unless they were changed or taken away first. Returns what there is to wait for by now.
+   */
+  const onceSaid = (id: number, act: () => Promise<RunnerOutcome>) => {
+    const words = () => turnQueue.items.find(item => item.id === id)?.text;
+    const first = words();
+    let acting: Promise<void> | undefined;
+    const stop = turnQueue.watch(id, state => {
+      const changed = (state === "waiting" || state === "failed") && words() !== first;
+      if (!changed && !["posted", "removed", "closed", "unknown"].includes(state)) return;
+      queueMicrotask(() => stop());
+      if (state === "posted") acting = act().then(showOutcome);
+    });
+    return acting;
+  };
   /** Answer the run's question with a button: it is said in the thread, then done. */
   const answerRunner = (answer: RunnerAnswer) => {
     if (!runner || admittingOwn.current || !ready || chatReadOnly || chatBlocked) return;
     const { to, act } = runnerAnswerTalk(backend, pane.id, runner, answer, participants);
     pinToBottom();
+    // The buttons go away with the question, so the keyboard carries on from the message box.
+    if (document.activeElement?.closest(".runner-question")) showComposer();
     admittingOwn.current = true; setOwnSending(true);
-    const { done } = submitDraft({ body: answer.text, routing: answer.text, lead: "", servers: [], replies: null, paths: [], files: [], tldr: false, to }, false);
-    void done.then(async id => { if (said(id)) showOutcome(await act()); })
+    const { done } = submitDraft({ body: answer.text, routing: answer.text, lead: "", servers: [], replies: null, paths: [], files: [], tldr: false, to: canPickAgent ? to : null }, false);
+    void done.then(id => onceSaid(id, act))
       .catch(error => notify(String(error), "error"))
       .finally(() => { admittingOwn.current = false; setOwnSending(false); });
   };
@@ -3356,7 +3372,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const talk = runner && !sendable.length && !replies.length && !sentSkills.length ? runnerTalk(backend, pane.id, runner, parsed.text, { people: participants, last: lastMessage, busy }) : null;
     admittingOwn.current = true; setOwnSending(true);
     if (talk?.first) showOutcome(await talk.act());
-    const { done } = submitDraft({ body: parsed.text, routing: replyWith(parsed.text, replies, lead), lead, servers: parseServerRequests(text).map(s => s.name), skills: sentSkills, replies, paths: sendable.map(a => a.path!), files: [], imageWarning: draftImageNotice?.text, tldr, to: talk?.to ?? null }, false);
+    const { done } = submitDraft({ body: parsed.text, routing: replyWith(parsed.text, replies, lead), lead, servers: parseServerRequests(text).map(s => s.name), skills: sentSkills, replies, paths: sendable.map(a => a.path!), files: [], imageWarning: draftImageNotice?.text, tldr, to: talk && canPickAgent ? talk.to : null }, false);
     if (tldr) wiggle(field.current);
     setSendingFirst(true);
     void done.then(id => {
@@ -3368,7 +3384,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       const item = turnQueue.items.find(queuedItem => queuedItem.id === id);
       if (steer && item) askToSteer(item);
       if (item) void current.current.phone?.chatQueued(pane.id).catch(() => {});
-      return talk && !talk.first && said(id) ? talk.act().then(showOutcome) : undefined;
+      return talk && !talk.first ? onceSaid(id, talk.act) : undefined;
     }).catch(error => { setSendingFirst(false); notify(String(error), "error"); })
       .finally(() => { admittingOwn.current = false; setOwnSending(false); });
   };
@@ -4785,7 +4801,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             {item.parts && (item.parts.paths.length > 0 || item.parts.tldr) && <span className="q-added">{[item.parts.paths.length ? `+ ${item.parts.paths.length} attachment${item.parts.paths.length === 1 ? "" : "s"}` : "", item.parts.tldr ? "TL;DR" : ""].filter(Boolean).join(" · ")}</span>}
             {(item.unmade || item.refused) && <span className="q-why">{item.refused ?? (turnQueue.status(item.id) === "preparing" ? "Preparing…" : item.failure ?? "Not sent")}</span>}
             <div className="q-meta">
-              <span className="q-for">{item.unmade || item.refused ? "Not sent for" : item.failed ? "Send unconfirmed for" : hold === "connection" ? "Waiting for the connection for" : hold && !sharedHold ? "Paused for" : "Queued for"} {item.to.slice(0, 1).map((id) => <Avatar key={id} seed={appearance(id).seed} color={color(id)} size="sm" />)}<span>{who}</span>{hold && hold !== "connection" && !sharedHold && <span className="q-why"> · {HOLD_REASON[hold]}</span>}</span>
+              <span className="q-for">{item.unmade || item.refused ? "Not sent" : item.failed ? "Send unconfirmed" : hold === "connection" ? "Waiting for the connection" : hold && !sharedHold ? "Paused" : "Queued"}{who && " for"} {item.to.slice(0, 1).map((id) => <Avatar key={id} seed={appearance(id).seed} color={color(id)} size="sm" />)}<span>{who}</span>{hold && hold !== "connection" && !sharedHold && <span className="q-why"> · {HOLD_REASON[hold]}</span>}</span>
               <QueueRowResume queue={turnQueue} item={item} hold={hold} nameOf={agentName} disabled={!ready || chatReadOnly} />
               {steerable && <><i className="q-sep" /><button type="button" title={`Send to ${who} now, mid-turn (⌘↵)`} onClick={() => askToSteer(item)}>Steer <SteerArrow /></button></>}
               <i className="q-sep" />

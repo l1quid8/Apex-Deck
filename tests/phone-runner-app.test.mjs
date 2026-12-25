@@ -9,8 +9,16 @@ const machine = {
   run: null,
 };
 
-/** Runs in the page: one goal or loop, kept in memory. It reports each change the way the daemon does. */
+/**
+ * Runs in the page: one goal or loop, kept in memory. Like the daemon, it reports each change, a
+ * message moves a run along while it is on, and a stale revision is a conflict.
+ */
 const commands = (host) => {
+  const say = host.say;
+  host.say = (id, speaker, text) => {
+    say(id, speaker, text);
+    if (speaker.kind === 'human' && host.run?.phase === 'running') host.setRun({ generation: host.run.generation + 1 });
+  };
   host.setRun = (change) => {
     host.run = { ...host.run, ...change, revision: (host.run?.revision ?? 0) + 1 };
     host.emit('room-runner-changed', { room: 'room', snapshot: host.run });
@@ -25,11 +33,13 @@ const commands = (host) => {
         usage: { turns: 0, invocations: 0, costMicros: 0, unknownCostTurns: 0, elapsedMs: 0 }, startedAt: Date.now(), deadlineAt: Date.now() + 1e8, nextRunAt: null });
       return { applied: host.run };
     },
-    room_runner_action: ({ action: { action, limits } }) => {
+    room_runner_action: ({ expectedRevision, action: { action, limits } }) => {
+      if (expectedRevision !== host.run.revision) return { conflict: host.run };
       host.calls.push([action]);
-      host.setRun({ pause: { phase: 'paused', reason: 'human' }, resume: { phase: 'running', reason: 'none', limitKind: null }, update_limits: { limits, limitKind: null } }[action]);
+      host.setRun({ pause: { phase: 'paused', reason: 'human' }, resume: { phase: 'running', reason: 'none', limitKind: null }, update_limits: { limits, limitKind: null, reason: 'human' } }[action]);
       return { applied: host.run };
     },
+    post_capabilities: () => (host.old ? {} : { keep_default_v1: true }),
   };
 };
 
@@ -86,6 +96,12 @@ test('phone: a goal is offered when you say it, and run by talking to it', { tim
     await until('!document.querySelector(".rs-sheet")');
     await reads('.rs-pill','Working');
     assert.deepEqual(await calls(),[['post','Keep going with another $5.00',[]],['update_limits'],['resume']]);
+
+    // A machine too old to take words nobody has to answer gets them like any other message.
+    await run('window.host.old=true');
+    await type('pause');await send();
+    await reads('.runner-line','Paused');
+    assert.deepEqual(await calls(),[['pause'],['post','pause',['claude']]]);
 
     await run('window.host.setRun({phase:"completed"});window.host.say("room",{kind:"bot",id:"apex-agent"},"Goal finished · 4 turns · 4 calls · $0.42.\\nThe login bug is fixed.\\nReported by the agent, not independently checked. [Runner run-1 completed]")');
     await reads('.runner-note','Goal finished after 4 turns');

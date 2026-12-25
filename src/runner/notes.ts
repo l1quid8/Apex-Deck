@@ -1,5 +1,6 @@
 import type { Message } from '../types.ts';
 import { counted, spokenEvery, spokenTime } from './ask.ts';
+import { stripRunnerReport } from './report.ts';
 import type { RunnerKind, RunnerSnapshot } from './types.ts';
 
 /**
@@ -44,13 +45,20 @@ export function runnerNote(message: Pick<Message, 'speaker' | 'text'>, participa
   return null;
 }
 
+/** What has been said since the run last had its say: what a bare "yes" or "stop" could be about instead. */
+export type SaidSince = 'nothing' | 'something' | 'a question';
+
+/** A question in the prose: not a web address, and not one in code. */
+const asks = (text: string) => /\?(?=[)\]"'*_”’]*(?:\s|$))/.test(stripRunnerReport(text).replace(/```[\s\S]*?```|`[^`\n]*`/g, ''));
+
 /**
- * Whether Deck's question about this run is the last thing said, so a bare "yes" can only mean it.
- * A reply of the run's own counts unless it asks something itself.
+ * The person's own words and Deck's notes leave the run as the only thing to answer, and so does the
+ * run's own report. An agent that asks something, or one the run doesn't use, is waiting for an
+ * answer of its own. With no last message to go by, assume that too.
  */
-export function runnerAsked(snapshot: RunnerSnapshot | null, last: Pick<Message, 'speaker' | 'text' | 'seq'> | null | undefined, participants: readonly { id: string }[] = []): boolean {
-  if (!snapshot || !last) return false;
-  const note = runnerNote(last, participants);
-  if (note) return note.event !== 'started' && note.id === snapshot.id;
-  return !!snapshot.replySeqs?.includes(last.seq) && !last.text.includes('?');
+export function saidSince(snapshot: RunnerSnapshot, last: Pick<Message, 'speaker' | 'text' | 'seq'> | null | undefined, participants: readonly { id: string }[] = []): SaidSince {
+  if (!last) return 'a question';
+  if (last.speaker.kind !== 'bot' || runnerNote(last, participants)) return 'nothing';
+  if (!snapshot.workers.includes(last.speaker.id) || asks(last.text)) return 'a question';
+  return snapshot.replySeqs?.includes(last.seq) ? 'nothing' : 'something';
 }

@@ -1995,7 +1995,7 @@ export function PhoneApp() {
     };
     const sharedWork = () => !voiceRoomsRef.current.panes.some(pane => pane.id === paneId && pane.assistantTaskId && pane.hostId === hostId);
     const sharedDelivery = () => sharedWork() && !!host()?.supports("participant_holds_v1");
-    const postMessage = async (text: string, to: string[], voice?: { requestId: string }, item?: ParticipantMessage, skills?: string[]) => {
+    const postMessage = async (text: string, to: string[], voice?: { requestId: string }, item?: ParticipantMessage, skills?: string[], oneOff?: true) => {
       const key = `${queueKey(hostId, paneId)}\u0000${text}`;
       const chosenSkills = skills ?? item?.skills ?? item?.hostOptions?.skills;
       try {
@@ -2016,11 +2016,11 @@ export function PhoneApp() {
         }
         if (item?.hostMessageId) {
           item.hostWireText ??= text;
-          const reply = await api.call<{ state: string; recipients?: string[] }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions, ...(chosenSkills?.length ? { skills: chosenSkills } : {}) });
+          const reply = await api.call<{ state: string; recipients?: string[] }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions, ...(item.oneOff && { keepDefault: true }), ...(chosenSkills?.length ? { skills: chosenSkills } : {}) });
           queuedDrafts.current.delete(key);
           return reply;
         }
-        await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills);
+        await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills, oneOff);
       } catch (error) {
         if (item?.hostWireText && error instanceof Error && error.message === LOST) throw error;
         if (voice) { phoneVoice.failed(hostId,paneId,to[0],voice.requestId,error); throw error; }
@@ -2038,10 +2038,10 @@ export function PhoneApp() {
         const sticky = own ? queuedSticky(text, own.participants, own.policy, queue.items) : null;
         return sticky ?? backend().roomTargets(paneId, text);
       },
-      async (text, to, kind, hops, voice, _oneOff, _parts, skills) => {
+      async (text, to, kind, hops, voice, oneOff, _parts, skills) => {
         // Retry asks the bot again on the chat as it is, posting nothing, as on the desktop.
         if (kind === "turn") { await backend().roomTurn(paneId, to, hops ?? null); return; }
-        await postMessage(text, to, voice, undefined, skills);
+        await postMessage(text, to, voice, undefined, skills, oneOff);
       },
       (id) => backend().roomStop(paneId, id),
       (items) => setQueued((all) => ({ ...all, [queueKey(hostId, paneId)]: { items, paused: [...queue.paused], lost: queue.connectionPaused } })),
@@ -2714,9 +2714,17 @@ export function PhoneApp() {
     }
   }
 
-  /** Post words meant for a goal or loop. An instruction asks nobody to answer: the run reads it on its next turn. */
-  const postTalk = (host: NonNullable<ReturnType<typeof phoneHost>>, paneId: string, text: string, to: string[]) =>
-    to.length ? queueFor(paneId, host.machine.id).sendTo(text, to) : host.backend.roomPostTo(paneId, text, [], undefined, undefined, true);
+  /**
+   * Post words meant for a goal or loop, leaving who your next message goes to as it was. An
+   * instruction asks nobody to answer, because the run reads it on its next turn. A machine too old
+   * for that treats it like any other message.
+   */
+  const postTalk = async (host: NonNullable<ReturnType<typeof phoneHost>>, paneId: string, text: string, to: string[]): Promise<number | void> => {
+    const queue = queueFor(paneId, host.machine.id);
+    const can = await host.backend.postCapabilities?.().catch(() => null);
+    if (!can?.keep_default_v1) return queue.send(text);
+    return to.length ? queue.sendOnce(text, to) : host.backend.roomPostTo(paneId, text, [], undefined, undefined, true);
+  };
 
   /** Answer a goal's or loop's question with a button: it is said in the thread, then done. */
   async function answerRunner(answer: RunnerAnswer) {

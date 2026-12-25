@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { runnerAsk } from '../src/runner/ask.ts';
 import { runnerAnswerTalk, runnerTalk, runThreadName } from '../src/runner/talk.ts';
 import { defaultLimitsForKind } from '../src/runner/types.ts';
 
@@ -10,20 +11,35 @@ const run = (over = {}) => ({
   usage: { turns: 3, invocations: 3, costMicros: null, unknownCostTurns: 0, elapsedMs: 60_000 }, startedAt: 1, deadlineAt: 2, ...over,
 });
 const checkIn = (over = {}) => run({ phase: 'paused', reason: 'limit', limitKind: 'check_in', ...over });
-/** A host that applies every action, or answers with `replies` first. */
-const host = (state, replies = []) => {
+/**
+ * One run, kept the way the real host keeps it: a stale revision is a conflict, a used-up limit can't
+ * be resumed, and a message arriving while the run is on moves it along. `moved` is what the run
+ * turned into by the time of each action, or an error the machine gives instead.
+ */
+const host = (state, moved = []) => {
   const calls = [];
   let now = state;
-  return { calls, roomRunnerAction: async (room, id, revision, _request, { action, limits, intervalSeconds }) => {
-    calls.push({ room, id, revision, action, ...(limits && { limits }), ...(intervalSeconds && { intervalSeconds }) });
-    const reply = replies.shift();
-    if (reply instanceof Error) throw reply;
-    if (reply) { now = reply; return { conflict: reply }; }
-    now = { ...now, revision: now.revision + 1, ...(action === 'resume' && { phase: 'running', reason: 'none', limitKind: null }), ...(action === 'pause' && { phase: 'paused', reason: 'human' }), ...(action === 'end' && { phase: 'ended' }), ...(limits && { limits, limitKind: null }), ...(intervalSeconds && { intervalSeconds }) };
-    return { applied: now };
-  } };
+  const usedUp = ({ limits, usage }) => (limits.maxCostMicros && usage.costMicros >= limits.maxCostMicros ? 'cost' : limits.maxInvocations && usage.invocations >= limits.maxInvocations ? 'invocations' : null);
+  return {
+    calls,
+    hears() { if (!['paused', 'completed', 'ended'].includes(now.phase)) now = { ...now, revision: now.revision + 1, generation: now.generation + 1 }; },
+    roomRunnerAction: async (room, id, revision, _request, { action, limits, intervalSeconds }) => {
+      calls.push({ room, id, revision, action, ...(limits && { limits }), ...(intervalSeconds && { intervalSeconds }) });
+      const next = moved.shift();
+      if (next instanceof Error) throw next;
+      if (next) now = next;
+      if (revision !== now.revision) return { conflict: now };
+      if (action === 'resume' && usedUp(now)) throw Error('Raise the call cap before resuming');
+      const change = { pause: { phase: 'paused', reason: 'human' }, resume: { phase: 'running', reason: 'none', limitKind: null }, end: { phase: 'ended' }, update_interval: { intervalSeconds } }[action]
+        ?? { limits, limitKind: usedUp({ ...now, limits }), reason: usedUp({ ...now, limits }) ? 'limit' : 'human' };
+      now = { ...now, ...change, revision: now.revision + 1 };
+      return { applied: now };
+    },
+  };
 };
-const talk = (backend, state, text, over = {}) => runnerTalk(backend, 'room-1', state, text, { people: [claude], ...over });
+/** Said right after one of Deck's own notes about the run, unless `last` says otherwise. */
+const note = { seq: 9, speaker: { kind: 'bot', id: 'apex-agent' }, text: 'Goal started: Fix the checkout tests' };
+const talk = (backend, state, text, over = {}) => runnerTalk(backend, 'room-1', state, text, { people: [claude], last: note, ...over });
 
 test('ordinary chat is only chat', () => {
   assert.equal(talk(host(run()), run(), 'What did you change in the retry code?'), null);
@@ -57,17 +73,37 @@ test('asking for a summary goes to the agent whose run it is', () => {
   assert.equal(talk(host(state), state, '@claude stop here and summarize', { people: [codex, claude] }).to, null, 'a name in the words already chooses');
 });
 
-test('a new schedule says so after the words, and a paused loop stays paused', async () => {
-  const loop = run({ kind: 'loop', phase: 'scheduled', objective: undefined, prompt: 'Check CI', intervalSeconds: 600 });
-  const backend = host(loop);
+const checkCi = (over = {}) => run({ kind: 'loop', phase: 'scheduled', objective: undefined, prompt: 'Check CI', intervalSeconds: 600, ...over });
+
+test('a new schedule follows the words, which themselves move the loop along', async () => {
+  const loop = checkCi(), backend = host(loop);
   const said = talk(backend, loop, 'every 30 minutes instead');
   assert.equal(said.first, false);
-  assert.deepEqual(await said.act(), { snapshot: { ...loop, revision: 5, intervalSeconds: 1800 }, notice: 'This loop now runs every 30 minutes.' });
+  backend.hears();
+  assert.deepEqual(await said.act(), { snapshot: { ...loop, revision: 6, generation: 2, intervalSeconds: 1800 }, notice: 'This loop now runs every 30 minutes.' });
+  assert.deepEqual(backend.calls.map((call) => [call.action, call.revision]), [['update_interval', 4], ['update_interval', 5]]);
+});
+
+test('a paused loop takes a new schedule, stays paused, and does not claim to be running', async () => {
+  const loop = checkCi({ phase: 'paused', reason: 'human' }), backend = host(loop);
+  const { snapshot, notice } = await talk(backend, loop, 'every 30 minutes instead').act();
+  assert.deepEqual([snapshot.phase, snapshot.intervalSeconds, notice], ['paused', 1800, "Once it's going again, this loop will run every 30 minutes."]);
   assert.deepEqual(backend.calls.map((call) => call.action), ['update_interval'], 'and never resumes by itself');
 });
 
+test('a pause that names its end is told it has none', async () => {
+  assert.equal((await talk(host(run()), run(), 'pause until 5pm').act()).notice, 'This goal stays paused until you say “keep going”.');
+});
+
+test('an answer to the agent\'s own question is left for the agent', () => {
+  const asks = (text) => ({ seq: 11, speaker: { kind: 'bot', id: 'claude' }, text });
+  for (const text of ['yes', 'no', 'cancel', 'wrap it up']) assert.equal(talk(host(checkIn()), checkIn(), text, { last: asks('Two tests are left. Want me to skip the flaky one?') }), null, text);
+  assert.equal(talk(host(checkCi()), checkCi(), 'every 30 seconds', { last: asks('How often should the widget refresh?') }), null);
+  assert.ok(talk(host(checkIn()), checkIn(), 'yes', { last: asks('Two tests are left: login and export.') }), 'one that asks nothing leaves the question on screen');
+});
+
 test('what a loop cannot do is said, not sent', async () => {
-  const loop = run({ kind: 'loop', phase: 'scheduled', objective: undefined, prompt: 'Check CI', intervalSeconds: 600 });
+  const loop = checkCi();
   const backend = host(loop);
   const said = talk(backend, loop, 'run every 2 days');
   assert.deepEqual(said.to, []);
@@ -108,6 +144,15 @@ test('adding to a budget raises it once and then resumes, and a conflict spends 
   const raced = host(spent, [{ ...spent, revision: 9 }]);
   assert.match((await runnerAnswerTalk(raced, 'room-1', spent, add, [claude]).act()).notice, /nothing changed/);
   assert.deepEqual(raced.calls.map((call) => call.action), ['update_limits'], 'never tried again without asking');
+});
+
+test('a second limit that is also used up is asked about next, not run into', async () => {
+  const spent = run({ phase: 'paused', reason: 'limit', limitKind: 'cost', limits: { ...defaultLimitsForKind('goal'), maxCostMicros: 5_000_000, maxInvocations: 120 }, usage: { ...run().usage, costMicros: 5_000_000, invocations: 120 } });
+  const backend = host(spent);
+  const { snapshot, notice, failed } = await runnerAnswerTalk(backend, 'room-1', spent, { text: 'Keep going with another $5.00', action: 'add' }, [claude]).act();
+  assert.deepEqual(backend.calls.map((call) => call.action), ['update_limits']);
+  assert.deepEqual([notice, failed], [undefined, undefined]);
+  assert.equal(runnerAsk(snapshot).question, 'Should I keep going with another 120 calls?');
 });
 
 test('a thread a goal starts is named after the goal, unless it has a name', () => {

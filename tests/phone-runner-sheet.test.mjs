@@ -9,6 +9,7 @@ const { renderToStaticMarkup } = await import("react-dom/server");
 const { RunnerSheet, sheetDragOffset, sheetDragDismissed } = await import("../src/phone/RunnerSheet.tsx");
 const { runnerStatus } = await import("../src/runner/ask.ts");
 const { RunnerStartBar } = await import("../src/runner/RunnerStartBar.tsx");
+const { RunnerProgressLine } = await import("../src/runner/RunnerProgressLine.tsx");
 const { parseIntervalSeconds } = await import("../src/runner/types.ts");
 
 const noop = () => {};
@@ -137,6 +138,20 @@ test("the transcript uses RunnerProgressLine and the header pill opens the sheet
   assert.equal((phone.match(/onRunnerSheet\(true\)/g) ?? []).length, 2);
 });
 
+test("what a run is doing is still read out once its line has gone", () => {
+  const line = (over) => renderToStaticMarkup(React.createElement(RunnerProgressLine, { snapshot: snapshot(over), hostNowOffsetMs: 0 }));
+  const heard = (over) => /^<span class="runner-live-region" role="status">([^<]*)<\/span>/.exec(line(over))?.[1];
+  assert.equal(heard({}), "Goal: Working");
+  assert.match(line({}), /class="runner-line"/);
+  for (const [over, words] of [
+    [{ phase: "paused", reason: "limit", limitKind: "check_in" }, "Goal: Keep going?"], [{ phase: "paused", reason: "stuck" }, "Goal: Stuck. Keep trying?"],
+    [{ phase: "completed" }, "Goal finished"], [{ kind: "loop", phase: "ended" }, "Loop ended"],
+  ]) {
+    assert.equal(heard(over), words);
+    assert.doesNotMatch(line(over), /class="runner-line"/, "the question or the note says it on screen");
+  }
+});
+
 test("a run's replies are ordinary replies, and its question comes in its agent's bubble", () => {
   assert.doesNotMatch(phone, /RunnerWork/, "nothing folds a run's replies away");
   assert.match(phone, /const runnerQuestion = props\.runner && !\(props\.runner\.workers\[0\] in props\.working\) \? runnerAsk\(props\.runner\) : null;/);
@@ -147,6 +162,7 @@ test("words that steer a run are posted for it to read, and never name the threa
   const send = phone.slice(phone.indexOf("async function send() {"), phone.indexOf("/** Answer the question on the form"));
   assert.match(send, /runner\?\.roomId === sentPane\.id && !draft\.files\.length && !sentQuotes\.length && !sentSkills\.length/);
   assert.match(send, /host\.backend\.roomPostTo\(paneId, text, \[\], undefined, undefined, true\)/, "nobody is asked to answer, and the default recipient stays");
+  assert.match(send, /to\.length \? queue\.sendOnce\(text, to\)/, "nor does asking one agent change it");
   assert.match(send, /const title = !talk && /);
 });
 

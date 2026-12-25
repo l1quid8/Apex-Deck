@@ -3,8 +3,8 @@ import { hasMention } from '../recipients.ts';
 import { mentionFor, type Mentionable } from '../slug.ts';
 import { spokenEvery, type RunnerAnswer } from './ask.ts';
 import { applyRunnerAnswer, applyRunnerReply } from './client.ts';
-import { runnerAsked } from './notes.ts';
-import { detectRunnerReply } from './reply.ts';
+import { saidSince } from './notes.ts';
+import { detectRunnerReply, type RunnerReply } from './reply.ts';
 import type { RunnerSnapshot } from './types.ts';
 
 type Transport = Parameters<typeof applyRunnerReply>[0];
@@ -23,13 +23,20 @@ export interface RunnerTalk {
 
 const VERB = { resume: 'continue', add: 'continue', pause: 'pause', end: 'end', interval: 'reschedule' } as const;
 
-const carryOut = (run: RunnerSnapshot, action: keyof typeof VERB, apply: () => ReturnType<typeof applyRunnerReply>, after?: string) => async (): Promise<RunnerOutcome> => {
+const carryOut = (run: RunnerSnapshot, action: keyof typeof VERB, apply: () => ReturnType<typeof applyRunnerReply>, after?: (now: RunnerSnapshot | null) => string | undefined) => async (): Promise<RunnerOutcome> => {
   try {
     const { snapshot, done } = await apply();
-    return { snapshot, notice: done ? after : `This ${run.kind} had already moved on, so nothing changed.` };
+    return { snapshot, notice: done ? after?.(snapshot) : `This ${run.kind} had already moved on, so nothing changed.` };
   } catch (error) {
     return { notice: `Couldn't ${VERB[action]} this ${run.kind}: ${String(error).replace(/^Error: /, '')}`, failed: true };
   }
+};
+
+/** What the run's own line in the thread doesn't show by itself. */
+const worthSaying = (run: RunnerSnapshot, reply: RunnerReply) => (now: RunnerSnapshot | null): string | undefined => {
+  if (reply.action === 'pause' && reply.timed) return `This ${run.kind} stays paused until you say “keep going”.`;
+  if (reply.action !== 'interval') return undefined;
+  return now?.phase === 'paused' ? `Once it's going again, this loop will run ${spokenEvery(reply.seconds)}.` : `This loop now runs ${spokenEvery(reply.seconds)}.`;
 };
 
 /** The run's own agent, where another one could answer instead. */
@@ -45,14 +52,14 @@ export function runnerTalk(backend: Transport, room: string, run: RunnerSnapshot
   busy?: boolean;
 }): RunnerTalk | null {
   const workers = people.filter((who) => run.workers.includes(who.id)).flatMap((who) => [who.display_name, mentionFor(who)]);
-  const reply = detectRunnerReply(text, run, { workers, asked: runnerAsked(run, last, people), busy });
+  const reply = detectRunnerReply(text, run, { workers, since: saidSince(run, last, people), busy });
   if (!reply) return null;
   if (reply.action === 'none') return { to: [], first: false, act: async () => ({ notice: reply.problem }) };
   const stops = reply.action === 'pause' || reply.action === 'end';
   return {
     to: !(stops && reply.more) ? [] : hasMention(text, people) ? null : itsAgent(run, people),
     first: stops && run.phase !== 'paused',
-    act: carryOut(run, reply.action, () => applyRunnerReply(backend, room, run, reply), reply.action === 'interval' ? `This loop now runs ${spokenEvery(reply.seconds)}.` : undefined),
+    act: carryOut(run, reply.action, () => applyRunnerReply(backend, room, run, reply), worthSaying(run, reply)),
   };
 }
 

@@ -94,5 +94,7 @@ export async function applyRunnerAnswer(backend: Transport, room: string, snapsh
   if (!more) throw Error(`This ${snapshot.kind} can't be given any more. End it and start again.`);
   const raised = await mutateRunnerDetailed(backend, room, snapshot, 'update_limits', more.limits);
   if (!raised.applied) return { snapshot: raised.conflict, done: false };
+  // The other limit can be used up as well. The run asks about that one next, so there is nothing to resume yet.
+  if (raised.applied.limitKind === 'cost' || raised.applied.limitKind === 'invocations') return { snapshot: raised.applied, done: true };
   return applyRunnerReply(backend, room, raised.applied, { action: 'resume' });
 }
