@@ -34,6 +34,8 @@ import { withTldr } from './tldr';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Markdown } from './Markdown';
+import { attachedImages } from './attachments';
+import { PhonePictures } from './phone/PhonePictures';
 import { LegacyBadge } from './LegacyImportScreen';
 import './apex-agent-panel.css';
 import './assistant-tasks.css';
@@ -1145,7 +1147,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           </span>) } : null;
           const personalBody = <>
             <small className={`apex-agent-message-meta${phoneTab && lanes.length <= 1 && !item.legacy && item.kind !== 'helper' && item.role !== 'system' ? ' alfred-dot-redundant-author' : ''}`}>{embedded&&item.role==='assistant'&&assistantAvatar}{item.role === 'human' ? 'You' : item.role === 'system' ? 'App' : personal!.name}{lanes.length > 1 && <> · <button type="button" className="apex-agent-project-tag" onClick={() => { setFocus(PERSONAL); setDraftFallback(PERSONAL); }} title={`Reply to ${personal!.name}`}>{personal!.hostName}</button></>}{item.legacy && <LegacyBadge />}{item.kind === 'helper' && <span className="apex-agent-helper-label">Helper</span>}{embedded&&item.role==='assistant'&&<time>{clock(item.at)}</time>}</small>
-            {item.role === 'human' ? <p>{message.text}</p> : <>
+            {item.role === 'human' ? <><p>{message.text}</p>{phone && phoneAssistantBackend && <PhonePictures paths={attachedImages(message.text)} read={phoneAssistantBackend.readAttachment} blocked={personal!.offline ? `${personal!.hostName} is offline.` : null} />}</> : <>
               {(!attachedHandoffs.length || Boolean(message.text?.trim())) && <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>}
               {attachedHandoffs.map((job, index) => <div className="assistant-handoff-attached" key={job.id}>{handoffPill(job, message.text?.trim() ? '' : index === 0 ? undefined : '')}<HandoffTaskQuestion task={job} lane={personal!} onOpenQuestion={onOpenQuestion} /></div>)}
             </>}

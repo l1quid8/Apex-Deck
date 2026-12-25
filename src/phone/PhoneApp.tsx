@@ -95,6 +95,11 @@ import "../deck-skills.css";
 import { threadHistoryTexts } from "../composerHistory";
 import { useComposerHistory } from "../useComposerHistory";
 import { chooseOutcome, pickerMatches, pickerRows, workInRows, type PickerRow } from "../destinations";
+import { flushSync } from "react-dom";
+import { assistantComposerDraftFor, prefillAssistantComposer, setAssistantComposerField } from "../assistantComposerDrafts.ts";
+import { alfredTextDraftFor } from "./alfredTextDraft.ts";
+import { DraftFiles, joinNote, SharePicker, type SharedNote } from "./SharePicker";
+import { assignShareBatch, consumeShareBatch, listShareBatches, loadSharedBatch, mergeSharedFiles, unassignShareBatch, watchShareInbox } from "./shareInbox";
 import { buildNotice, dotState, helperNotice } from "../hostFacts";
 import type { HostConnection } from "../hostConnections";
 import { workspaceFamily, workspaceHost } from "../hostSession";
@@ -201,7 +206,7 @@ import { createFolderUnsupported } from "../typedPath";
 import { addFolders } from "../workspaces";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
-  SectionGrid, SectionThread, More, Paperclip, Plug, Plus, Settings, X,
+  SectionGrid, SectionThread, More, Plug, Plus, Settings, X,
 } from "./icons";
 import { PhoneResets } from "./PhoneResets";
 import { AutoResetNotices } from "../AutoResetNotices";
@@ -253,7 +258,7 @@ async function machineNewThread(backend: PhoneHost["backend"]): Promise<RoomOpti
 type Tab = "alfred" | "more" | "review" | "tasks" | "threads" | "agents" | "code" | "library" | "usage" | "finance" | "machines" | "machine" | "computer" | "app-permissions" | "settings" | "appearance" | "log";
 type Draft = { text: string; files: ComposerAttachment[]; skills?: string[] };
 /** A message on its way, as it was in the box: its text and files, and the quotes with their Send to. */
-type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean };
+type QueuedDraft = { draft: Draft; quotes: ReplyQuote[]; inBox: boolean; imageWarning?: string; failed?: boolean; shareBatchIds?: string[] };
 type Pending = {
   id: string; workspaceId: string; agents?: string[];
   /** The worktree chosen to start in. Unset means the project's own folder. */
@@ -698,6 +703,53 @@ export function PhoneApp() {
   const [projectUndo, setProjectUndo] = useState<{ undo: RemovedProject; name: string } | null>(null);
   const projectUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
+  const [pendingShares, setPendingShares] = useState<SharedNote[]>([]);
+  const shared = pendingShares[0] ?? null;
+  const [shareUndo, setShareUndo] = useState<SharedNote | null>(null);
+  const shareUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shareUndoRef = useRef<SharedNote | null>(null);
+  shareUndoRef.current = shareUndo;
+  const assignedShares = useRef(new Map<string, { kind: "alfred" | "new" | "thread"; key: string }>());
+  const hydratedShareIds = useRef(new Set<string>());
+  const loadingShareIds = useRef(new Set<string>());
+  const pendingAlfredShares = useRef(new Map<string, SharedNote>());
+  const alfredSendingRef = useRef(false);
+  const syncShareInboxRef = useRef<() => Promise<void>>(async () => {});
+  const consumeShares = (ids: readonly (string | undefined)[]) => {
+    const unique = [...new Set(ids.filter((id): id is string => Boolean(id)))];
+    for (const id of unique) {
+      assignedShares.current.delete(id);
+      hydratedShareIds.current.delete(id);
+      pendingAlfredShares.current.delete(id);
+      void consumeShareBatch(id);
+    }
+  };
+  const dropShared = () => {
+    if (!shared) return;
+    if (shareUndoTimer.current) {
+      clearTimeout(shareUndoTimer.current);
+      shareUndoTimer.current = null;
+    }
+    // Any previous undo item that was still waiting is now permanently discarded.
+    if (shareUndoRef.current?.batchId) consumeShares([shareUndoRef.current.batchId]);
+    const dismissed = shared;
+    setPendingShares((list) => list.filter((item) => item !== dismissed));
+    setShareUndo(dismissed);
+    shareUndoTimer.current = setTimeout(() => {
+      shareUndoTimer.current = null;
+      setShareUndo((current) => {
+        if (current === dismissed && dismissed.batchId) consumeShares([dismissed.batchId]);
+        return current === dismissed ? null : current;
+      });
+    }, UNDO_MS);
+  };
+  const undoDropShared = () => {
+    const restored = shareUndoRef.current;
+    if (!restored) return;
+    if (shareUndoTimer.current) { clearTimeout(shareUndoTimer.current); shareUndoTimer.current = null; }
+    setShareUndo(null);
+    setPendingShares((list) => [restored, ...list.filter((item) => !restored.batchId || item.batchId !== restored.batchId)]);
+  };
   // TL;DR mode is a per-thread switch, kept on the phone like the desktop keeps it per chat.
   const [tldrs, setTldrs] = useState<Record<string, boolean>>({});
   const tldrOf = (id: string | null) => id !== null && (tldrs[id] ?? loadTldr(id));
@@ -734,6 +786,7 @@ export function PhoneApp() {
       refuse: (message) => setNotice(message),
       invalid: (message) => setNotice(message),
       broken: (message) => setNotice(message),
+      onShare: () => { void syncShareInboxRef.current(); },
     }, gateRef.current!);
     let live = true;
     void opened.launch.then((url) => {
@@ -2002,7 +2055,9 @@ export function PhoneApp() {
         if (item?.hostMessageId) {
           item.hostWireText ??= text;
           const reply = await api.call<{ state: string; recipients?: string[] }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions, ...(chosenSkills?.length ? { skills: chosenSkills } : {}) });
+          const delivered = queuedDrafts.current.get(key);
           queuedDrafts.current.delete(key);
+          if (delivered?.shareBatchIds?.length) consumeShares(delivered.shareBatchIds);
           return reply;
         }
         await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills);
@@ -2011,7 +2066,9 @@ export function PhoneApp() {
         if (voice) { phoneVoice.failed(hostId,paneId,to[0],voice.requestId,error); throw error; }
         throw unsentDraft(text, to, error);
       }
+      const delivered = queuedDrafts.current.get(key);
       queuedDrafts.current.delete(key);
+      if (delivered?.shareBatchIds?.length) consumeShares(delivered.shareBatchIds);
       return { state: "running" };
     };
     // This thread's own bots and rule, never another machine's room that shares its id. Offscreen, the last
@@ -2215,7 +2272,221 @@ export function PhoneApp() {
     setTab("threads");
     setMenu(null);
     setNotice("");
+    return id;
   }
+
+  // The box is ready to type in, with the cursor after your words. The tap that picked the place opens the keyboard.
+  const typeAfterShare = () => {
+    const box = document.querySelector<HTMLTextAreaElement>(".ph-composer textarea, .apex-agent-all-input");
+    box?.focus({ preventScroll: true });
+    box?.setSelectionRange(box.value.length, box.value.length);
+    if (box) box.scrollTop = box.scrollHeight;
+  };
+  const intoBox = (box: string, note: SharedNote, avoidDuplicateText = false) => setDrafts((all) => {
+    const now = all[box] ?? emptyDraft();
+    const nextText = avoidDuplicateText && note.text.trim() && now.text.includes(note.text.trim())
+      ? now.text
+      : joinNote(now.text, note.text);
+    return { ...all, [box]: { ...now, text: nextText, files: mergeSharedFiles(now.files, note.files) } };
+  });
+  const applySharedToAlfred = (lane: NonNullable<typeof personal>, note: SharedNote, open: boolean, avoidDuplicateText = false) => {
+    const key = lane.draftKey;
+    if (!key) return;
+    const already = assistantComposerDraftFor(key)?.fields.get("text") as string | undefined ?? alfredTextDraftFor(key).text;
+    type Item = { id: string; name?: string; busy: boolean; path?: string; error?: string; shareBatchId?: string };
+    const items = () => assistantComposerDraftFor(key)?.fields.get("attachments") as Item[] | undefined ?? [];
+    const existingIds = new Set(items().map((item) => item.id));
+    const freshFiles = note.files.filter((file) => !existingIds.has(file.id));
+    const apply = () => {
+      const nextText = avoidDuplicateText && note.text.trim() && already.includes(note.text.trim())
+        ? already
+        : joinNote(already, note.text);
+      alfredTextDraftFor(key).change(nextText);
+      prefillAssistantComposer(key, nextText);
+      if (freshFiles.length) {
+        setAssistantComposerField(key, "attachments", [...items(), ...freshFiles.map((file) => {
+          const kept = new File([file.bytes as BlobPart], file.name, { type: file.type });
+          return { id: file.id, name: file.name, file: kept, save: lane.saveAttachment, preview: isImage(file.name) ? URL.createObjectURL(kept) : undefined, busy: true, shareBatchId: note.batchId };
+        })]);
+      }
+      if (open) {
+        setPendingShares((list) => list.filter((item) => item !== note));
+        setOpenId(null);
+        openAlfred();
+      }
+    };
+    if (open) flushSync(apply); else apply();
+    for (const file of freshFiles) {
+      void lane.saveAttachment(file.name, file.bytes).then(
+        (path) => setAssistantComposerField(key, "attachments", items().map((item) => item.id === file.id ? { ...item, path, busy: false } : item)),
+        (error) => setAssistantComposerField(key, "attachments", items().map((item) => item.id === file.id ? { ...item, busy: false, error: String(error) } : item)),
+      );
+    }
+    if (open) typeAfterShare();
+  };
+  function shareToThread(pane: AssistantVisiblePane) {
+    if (!shared) return;
+    const note = shared;
+    const hostId = sessionHost(pane);
+    const box = threadKey(pane, hostId);
+    if (note.batchId) {
+      assignedShares.current.set(note.batchId, { kind: "thread", key: box });
+      hydratedShareIds.current.add(note.batchId);
+      void assignShareBatch(note.batchId, { kind: "thread", key: box, hostId, paneId: pane.id });
+    }
+    flushSync(() => {
+      intoBox(box, note);
+      setPendingShares((list) => list.filter((item) => item !== note));
+      openThread(pane.id);
+      if (hostId) setOpenHost(hostId);
+    });
+    typeAfterShare();
+  }
+  function shareToNew(workspace: Workspace) {
+    if (!shared) return;
+    const note = shared;
+    flushSync(() => {
+      const id = startIn(workspace);
+      if (id) {
+        if (note.batchId) {
+          assignedShares.current.set(note.batchId, { kind: "new", key: id });
+          hydratedShareIds.current.add(note.batchId);
+          void assignShareBatch(note.batchId, { kind: "new", key: id, workspaceId: workspace.id });
+        }
+        intoBox(id, note);
+        setPendingShares((list) => list.filter((item) => item !== note));
+      }
+    });
+    typeAfterShare();
+  }
+  function shareToAlfred() {
+    const lane = personal;
+    if (!shared || !lane?.draftKey) return;
+    const note = shared;
+    if (note.batchId) {
+      assignedShares.current.set(note.batchId, { kind: "alfred", key: lane.draftKey });
+      hydratedShareIds.current.add(note.batchId);
+      void assignShareBatch(note.batchId, { kind: "alfred", key: lane.draftKey });
+    }
+    applySharedToAlfred(lane, note, true);
+  }
+
+  // Drain the iOS App Group share inbox on startup, foreground, unlock, and incoming share URLs.
+  // Assigned batches restore back into their message boxes so app restarts never lose an unsent share.
+  syncShareInboxRef.current = async () => {
+    const batches = await listShareBatches();
+    if (!batches.length) return;
+    const freshPending: SharedNote[] = [];
+    for (const batch of batches) {
+      if (hydratedShareIds.current.has(batch.id) || loadingShareIds.current.has(batch.id)) continue;
+      if (shareUndoRef.current?.batchId === batch.id) continue;
+      loadingShareIds.current.add(batch.id);
+      let loaded: SharedNote | null = null;
+      try {
+        loaded = await loadSharedBatch(batch);
+      } finally {
+        loadingShareIds.current.delete(batch.id);
+      }
+      if (!loaded) {
+        void consumeShareBatch(batch.id);
+        continue;
+      }
+      if (hydratedShareIds.current.has(batch.id) || shareUndoRef.current?.batchId === batch.id) continue;
+      hydratedShareIds.current.add(batch.id);
+      if (!batch.assigned) {
+        freshPending.push(loaded);
+      } else if (batch.assigned.kind === "thread") {
+        assignedShares.current.set(batch.id, { kind: "thread", key: batch.assigned.key });
+        intoBox(batch.assigned.key, loaded, true);
+      } else if (batch.assigned.kind === "new") {
+        const draftId = batch.assigned.key;
+        const workspaceId = batch.assigned.workspaceId;
+        assignedShares.current.set(batch.id, { kind: "new", key: draftId });
+        if (workspaceId) {
+          setPending((current) => current ?? { id: draftId, workspaceId });
+        }
+        intoBox(draftId, loaded, true);
+      } else if (batch.assigned.kind === "alfred") {
+        assignedShares.current.set(batch.id, { kind: "alfred", key: batch.assigned.key });
+        if (personal?.draftKey === batch.assigned.key && !personal.offline) {
+          applySharedToAlfred(personal, loaded, false, true);
+        } else {
+          pendingAlfredShares.current.set(batch.id, loaded);
+        }
+      }
+    }
+    if (freshPending.length) {
+      setPendingShares((list) => {
+        const seen = new Set(list.map((item) => item.batchId).filter(Boolean));
+        const added = freshPending.filter((item) => !item.batchId || !seen.has(item.batchId));
+        return added.length ? [...list, ...added] : list;
+      });
+    }
+  };
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let stop: (() => void) | null = null;
+    let live = true;
+    void syncShareInboxRef.current();
+    void watchShareInbox(() => { void syncShareInboxRef.current(); }).then((unwatch) => {
+      if (live) stop = unwatch; else unwatch();
+    });
+    return () => { live = false; stop?.(); };
+  }, []);
+  useEffect(() => {
+    if (!personal?.draftKey || personal.offline || !pendingAlfredShares.current.size) return;
+    for (const [batchId, note] of [...pendingAlfredShares.current.entries()]) {
+      if (note.assigned?.key === personal.draftKey) {
+        pendingAlfredShares.current.delete(batchId);
+        applySharedToAlfred(personal, note, false, true);
+      }
+    }
+  }, [personal]);
+  useEffect(() => {
+    const key = personal?.draftKey;
+    if (!key) return;
+    const draft = assistantComposerDraftFor(key);
+    if (!draft) return;
+    const checkCleared = () => {
+      if (alfredSendingRef.current) return;
+      const text = (draft.fields.get("text") as string | undefined) ?? "";
+      const attachments = (draft.fields.get("attachments") as { shareBatchId?: string }[] | undefined) ?? [];
+      if (text.trim()) return;
+      const toConsume: string[] = [];
+      for (const [batchId, info] of assignedShares.current.entries()) {
+        if (info.kind !== "alfred" || info.key !== key) continue;
+        if (pendingAlfredShares.current.has(batchId)) continue;
+        if (!attachments.some((item) => item.shareBatchId === batchId)) toConsume.push(batchId);
+      }
+      if (toConsume.length) consumeShares(toConsume);
+    };
+    const fields = ["text", "attachments"] as const;
+    for (const field of fields) {
+      const set = draft.listeners.get(field) ?? new Set();
+      draft.listeners.set(field, set);
+      set.add(checkCleared);
+    }
+    return () => {
+      for (const field of fields) draft.listeners.get(field)?.delete(checkCleared);
+    };
+  }, [personal?.draftKey]);
+  // If a user manually empties a thread/new draft box (and nothing from it is still queued to send), release its stored share batch.
+  useEffect(() => {
+    if (!assignedShares.current.size) return;
+    const inFlightIds = new Set<string>();
+    for (const queued of queuedDrafts.current.values()) {
+      for (const id of queued.shareBatchIds ?? []) inFlightIds.add(id);
+    }
+    const toConsume: string[] = [];
+    for (const [batchId, info] of assignedShares.current.entries()) {
+      if (info.kind === "alfred" || inFlightIds.has(batchId)) continue;
+      const box = drafts[info.key];
+      if (!box || (!box.text.trim() && box.files.length === 0)) {
+        toConsume.push(batchId);
+      }
+    }
+    if (toConsume.length) consumeShares(toConsume);
+  }, [drafts]);
 
   // Saved steps per finished reply: the index says which replies have them; a reply's own steps load when its line is opened.
   // Retry and Revert cut a thread back, so they forget the steps from there and look again.
@@ -2634,6 +2905,12 @@ export function PhoneApp() {
       const sentPane = pane;
       // The box key for the thread that actually gets this, which is a new thread when the draft started one.
       const sentBox = threadKey(sentPane, host.machine.id);
+      for (const [batchId, info] of assignedShares.current.entries()) {
+        if (movedRef.current[info.key] === sentBox) {
+          assignedShares.current.set(batchId, { kind: "thread", key: sentBox });
+          void assignShareBatch(batchId, { kind: "thread", key: sentBox, hostId: host.machine.id, paneId: sentPane.id });
+        }
+      }
       if (participants.length === 0) { setNotice("This thread has no agents yet, so nothing would answer. Add one from Agents in the thread’s ⋯ menu."); return; }
       const parsed=parseComposer(draft.text.trim());
       if ('command' in parsed) {
@@ -2657,8 +2934,12 @@ export function PhoneApp() {
       // A bot still working gets it once it finishes; until then it waits on the phone as "Queued".
       // This resolves once the machine has it, or once it is queued; until then the box keeps it.
       const sentSkills = [...(draft.skills ?? [])];
+      const sentShareBatchIds = [...new Set([
+        ...draft.files.map((file) => file.shareBatchId).filter((id): id is string => Boolean(id)),
+        ...[...assignedShares.current.entries()].filter(([, info]) => info.key === sentBox).map(([id]) => id),
+      ])];
       const key = `${queueKey(host.machine.id, sentPane.id)}\u0000${body}`;
-      const entry: QueuedDraft = { draft, quotes: sentQuotes, inBox: true, imageWarning: imageNotice?.text };
+      const entry: QueuedDraft = { draft, quotes: sentQuotes, inBox: true, imageWarning: imageNotice?.text, shareBatchIds: sentShareBatchIds.length ? sentShareBatchIds : undefined };
       queuedDrafts.current.set(key, entry);
       try {
         await queueFor(sentPane.id, host.machine.id).send(body, "message", sentSkills.length ? { routing: body, parts: { typed: draft.text, paths, tldr: tldrOf(sentBox) }, servers: [], skills: sentSkills } : undefined);
@@ -3120,6 +3401,14 @@ export function PhoneApp() {
     const { undo } = made;
     if (openWorkspace?.id === id) setOpenId(null);
     if (pending?.workspaceId === id) {
+      const savedShares = [...assignedShares.current.entries()]
+        .filter(([, info]) => info.key === pending.id)
+        .map(([batchId]) => batchId);
+      for (const batchId of savedShares) {
+        assignedShares.current.delete(batchId);
+        hydratedShareIds.current.delete(batchId);
+        void unassignShareBatch(batchId).then(() => { void syncShareInboxRef.current(); });
+      }
       setPending(null);
       setDrafts((all) => { const next = { ...all }; delete next[pending.id]; return next; });
     }
@@ -3635,7 +3924,7 @@ export function PhoneApp() {
     ? linkedQuestionForm(openRoom.asks, openRoom.runId, linkedQuestion) : { kind: "none" as const };
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
   const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
-  const covered = showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  const covered = shared !== null || showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
   // These two aren't Sheets, so they join Back's layers here.
   useBackLayer(() => setRunnerDiff(null), runnerDiff !== null);
   useBackLayer(() => setAssistantWorkspaceId(null), Boolean(assistantWorkspace && assistantWorkspaceHost));
@@ -3914,7 +4203,24 @@ export function PhoneApp() {
               phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
               onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
-              monitors={[]} personal={personal}
+              monitors={[]} personal={personal ? {
+                ...personal,
+                send: async (...args) => {
+                  alfredSendingRef.current = true;
+                  try {
+                    const result = await personal.send(...args);
+                    if (personal.draftKey) {
+                      const alfredBatchIds = [...assignedShares.current.entries()]
+                        .filter(([, info]) => info.kind === "alfred" && info.key === personal.draftKey)
+                        .map(([batchId]) => batchId);
+                      if (alfredBatchIds.length) consumeShares(alfredBatchIds);
+                    }
+                    return result;
+                  } finally {
+                    alfredSendingRef.current = false;
+                  }
+                },
+              } : personal}
               serverStatusByLane={{ personal: 'Use Connections for integrations; direct tool commands are unavailable here.' }}
               onReply={async () => {}} onMutate={async () => {}}
               onReact={(laneId, messageId, emoji, enabled) => laneId === 'personal' && personal ? personal.react(messageId, emoji, enabled) : Promise.reject(new Error('That assistant lane is unavailable.'))}
@@ -4491,9 +4797,65 @@ export function PhoneApp() {
             );
           })}
         </nav>}
-        {!inChat && !notice && !projectUndo && (
+        {!inChat && !notice && !projectUndo && !shareUndo && (
           <div className="ph-auto-resets">
             <AutoResetNotices card="ph-auto-reset" hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online").map(host => ({ id: host.machine.id, name: host.machine.name, backend: host.backend }))} />
+          </div>
+        )}
+        {shared && (() => {
+          const started = pending && draftVisible(draftFor(pending.id).text, draftFor(pending.id).files.length) ? workspaces.find((item) => item.id === pending.workspaceId) : undefined;
+          const place = started ?? pickerRows(workspaces, panes, "", (id) => linkOf(id)?.status !== "online").find((item) => !item.offline)?.workspace;
+          const gate = place
+            ? canStartOn(place)
+            : {
+                ok: false as const,
+                reason: machines.length === 0
+                  ? "Pair a machine first."
+                  : links.some((l) => l.status === "connecting")
+                    ? "Connecting to your machine…"
+                    : "Your machine is offline.",
+              };
+          return (
+            <Sheet title="Send to" onClose={dropShared}>
+              <SharePicker
+                note={shared}
+                threads={panes.filter((pane) => pane.kind === "chat" && !pane.archived && linkOf(sessionHost(pane)) !== null)}
+                alfred={{
+                  name: alfredName,
+                  avatar: alfredAvatar || <Avatar seed={alfredFallback.seed} color={alfredFallback.color} size="sm" />,
+                  ready: Boolean(personal?.assistant && !personal.offline),
+                  detail: !personal?.assistant ? "Looking for your assistant…" : personal.offline ? `${personal.hostName} is offline` : `Your assistant on ${personal.hostName}`,
+                }}
+                fresh={{
+                  ready: gate.ok,
+                  detail: !place || !gate.ok ? (gate.ok ? "" : gate.reason) : started ? `Adds to your unsent draft in ${place.name}` : `${place.name} on ${hostOf(place)?.name ?? ""}`,
+                }}
+                workspaceOf={(pane) => workspaces.find((item) => item.id === pane.workspaceId)}
+                hostOf={sessionHost}
+                hostName={(id) => linkOf(id)?.name ?? id}
+                stateOf={(pane) => {
+                  const hostId = sessionHost(pane);
+                  const at = machineThreadKey(hostId, pane.id);
+                  return threadState({
+                    down: machineNote(linkOf(hostId)).down,
+                    waiting: (waiting[at]?.length ?? 0) > 0,
+                    working: (busy[at] ?? []).map((id) => rosterFor(hostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id),
+                    unread: Boolean(pane.unread),
+                  });
+                }}
+                machineIcon={machineIcon}
+                now={Date.now()}
+                onAlfred={shareToAlfred}
+                onNew={() => place && shareToNew(place)}
+                onThread={shareToThread}
+              />
+            </Sheet>
+          );
+        })()}
+        {shareUndo && (
+          <div className={`ph-undo${notice ? " ph-undo-up" : ""}`} role="status">
+            <span>Shared note removed.</span>
+            <button type="button" onClick={undoDropShared}>Undo</button>
           </div>
         )}
         {projectUndo && (
@@ -6353,11 +6715,7 @@ function ThreadView(props: {
           </div>
         )}
         {props.draft.files.length > 0 && (
-          <div className="ph-chips">
-            {props.draft.files.map((file) => (
-              <span key={file.id} className="ph-chip"><Paperclip size={13} />{file.name}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => props.onRemoveFile(file.id)}><X size={14} /></button></span>
-            ))}
-          </div>
+          <DraftFiles files={props.draft.files} onRemove={props.onRemoveFile} />
         )}
         {props.form}
         {props.plan && <button type="button" className="plan-chip ph-plan" aria-label="Plan is on. Turn it off" onClick={props.onStopPlanning}><span aria-hidden="true">◇</span><span className="plan-chip-label">Plan</span><span className="plan-chip-x" aria-hidden="true">✕</span></button>}

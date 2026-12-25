@@ -1,7 +1,9 @@
 // Use with xcodebuild -scheme App -configuration Debug -xcconfig iphone/dev-app.xcconfig.
 // Add APEX_DEV_SERVER_URL=https://<host>.ts.net:8443 to enable Tailscale HMR in Dev builds.
 // Keep the original separate test app identifier so installs retain its device data.
-PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.vpstest
+APEX_BASE_BUNDLE_IDENTIFIER = dev.apexdeck.phone.vpstest
+PRODUCT_BUNDLE_IDENTIFIER = $(APEX_BASE_BUNDLE_IDENTIFIER)$(APEX_BUNDLE_SUFFIX)
+APP_GROUP_ID = group.dev.apexdeck.phone.vpstest
 APP_DISPLAY_NAME = Apex Deck - Dev
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIconDev
 APP_URL_SCHEME = apexdeck-dev
