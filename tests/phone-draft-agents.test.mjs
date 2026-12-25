@@ -48,7 +48,7 @@ test('the first Send creates the room with the chosen agents and an empty select
         }
         assert.equal(method,'chat_update_meta'); env.registered=args;
       }},machine:{id:machine}},
-      NEW_THREAD:{}, async machineNewThread() { return { ...env.NEW_THREAD }; }, pendingDraftPlans:{}, movedRef:{current:{}},
+      NEW_THREAD:{}, async machineNewThread() { return { ...env.NEW_THREAD }; }, pendingDraftPlans:{}, movedRef:{current:{}}, shareDrafts:{move(){}},
       draft:{text:'hello',files:[]}, saved:{panes:[]}, drafts:{draft:{text:'hello',files:[]}},
       async loadRoomState(_backend,id,agents) { opened.push(agents); return {snapshot:{participants:agents,transcript:[]}}; },
       async setPlanBeforeContinuation(_id,_enabled,_set,save) { await save(); },

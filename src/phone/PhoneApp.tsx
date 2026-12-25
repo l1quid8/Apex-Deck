@@ -100,6 +100,12 @@ import "../deck-skills.css";
 import { threadHistoryTexts } from "../composerHistory";
 import { useComposerHistory } from "../useComposerHistory";
 import { chooseOutcome, pickerMatches, pickerRows, workInRows, type PickerRow } from "../destinations";
+import { flushSync } from "react-dom";
+import { assistantComposerDraftFor, prefillAssistantComposer, setAssistantComposerField } from "../assistantComposerDrafts.ts";
+import { alfredTextDraftFor } from "./alfredTextDraft.ts";
+import { DraftFiles, joinNote, SharePicker, type SharedNote } from "./SharePicker";
+import { listShareBatches, loadSharedBatch, mergeSharedFiles, watchShareInbox, type ShareDestination } from "./shareInbox";
+import { ShareDrafts } from "./shareDrafts";
 import { buildNotice, dotState, helperNotice } from "../hostFacts";
 import type { HostConnection } from "../hostConnections";
 import { workspaceFamily, workspaceHost } from "../hostSession";
@@ -144,7 +150,8 @@ import { MediaPinContext } from "../media/MediaView";
 import { usePhonePins } from "../media/artifactPins";
 import { LockRow } from "./LockRow";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
-import { canNavigateThreadCitation, isThreadCitationUrl, ONE_LEVEL_MAX, parseThreadCitationLink, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadTarget } from "../subThreads";
+import { canNavigateThreadCitation, isThreadCitationUrl, messageAtOrigin, noteStartedHere, ONE_LEVEL_MAX, originRef, parentThread, type ParentThread, type ParsedThreadCitationLink, parseOriginRef, parseThreadCitationLink, placeSubThreads, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadRow, type SubThreadTarget } from "../subThreads";
+import { ParentThreadLink, SubThreadLinks } from "../SubThreadLinks";
 import { AgentSheet } from "./AgentSheet";
 import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
@@ -206,7 +213,7 @@ import { createFolderUnsupported } from "../typedPath";
 import { addFolders } from "../workspaces";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
-  SectionGrid, SectionThread, More, Paperclip, Plug, Plus, Settings, X,
+  SectionGrid, SectionThread, More, Plug, Plus, Settings, X,
 } from "./icons";
 import { PhoneResets } from "./PhoneResets";
 import { AutoResetNotices } from "../AutoResetNotices";
@@ -299,6 +306,8 @@ type Room = {
   pins: string[];
   /** Where /compact cut in: the models see `summary` instead of the messages before `upto`. A saved one does not say who wrote it. */
   compaction: { by: string | null; summary: string; upto: number } | null;
+  /** What this sub-thread was started from, as its machine saved it. */
+  startedFrom?: RoomSnapshot["subThreadSeed"];
   /** The folder the thread works in, as its machine said when it loaded. */
   cwd?: string | null;
   /** The copy kept from the last visit, shown while the fresh one loads. It has no approvals, questions or
@@ -702,7 +711,55 @@ export function PhoneApp() {
   /** The project removed a moment ago, with what Undo needs. Cleared when its time runs out. */
   const [projectUndo, setProjectUndo] = useState<{ undo: RemovedProject; name: string } | null>(null);
   const projectUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
   const [pending, setPending] = useState<Pending | null>(null);
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+  const [pendingShares, setPendingShares] = useState<SharedNote[]>([]);
+  const shared = pendingShares[0] ?? null;
+  const [shareUndo, setShareUndo] = useState<SharedNote | null>(null);
+  const shareUndoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shareUndoRef = useRef<SharedNote | null>(null);
+  shareUndoRef.current = shareUndo;
+  /** Where each shared note went and what is left of it, kept across restarts. */
+  const shareDraftsRef = useRef<ShareDrafts | null>(null);
+  const shareDrafts = (shareDraftsRef.current ??= new ShareDrafts());
+  /** Shares already on screen, in a box or being asked about. */
+  const shownShareIds = useRef(new Set<string>());
+  const loadingShareIds = useRef(new Set<string>());
+  const shareReadTries = useRef(new Map<string, number>());
+  /** Shares placed with an assistant that isn't connected yet. */
+  const waitingAlfredShares = useRef(new Map<string, { note: SharedNote; to: ShareDestination }>());
+  /** Shares going out with the message each assistant is being sent. */
+  const heldAlfredShares = useRef(new Map<string, string[]>());
+  const syncShareInboxRef = useRef<() => Promise<void>>(async () => {});
+  const discardShare = (note: SharedNote) => { if (note.batchId) void shareDrafts.finish([note.batchId]); };
+  const dropShared = () => {
+    if (!shared) return;
+    if (shareUndoTimer.current) {
+      clearTimeout(shareUndoTimer.current);
+      shareUndoTimer.current = null;
+    }
+    // Any previous undo item that was still waiting is now permanently discarded.
+    if (shareUndoRef.current) discardShare(shareUndoRef.current);
+    const dismissed = shared;
+    setPendingShares((list) => list.filter((item) => item !== dismissed));
+    setShareUndo(dismissed);
+    shareUndoTimer.current = setTimeout(() => {
+      shareUndoTimer.current = null;
+      if (shareUndoRef.current !== dismissed) return;
+      discardShare(dismissed);
+      setShareUndo(null);
+    }, UNDO_MS);
+  };
+  const undoDropShared = () => {
+    const restored = shareUndoRef.current;
+    if (!restored) return;
+    if (shareUndoTimer.current) { clearTimeout(shareUndoTimer.current); shareUndoTimer.current = null; }
+    setShareUndo(null);
+    setPendingShares((list) => [restored, ...list.filter((item) => !restored.batchId || item.batchId !== restored.batchId)]);
+  };
   // TL;DR mode is a per-thread switch, kept on the phone like the desktop keeps it per chat.
   const [tldrs, setTldrs] = useState<Record<string, boolean>>({});
   const tldrOf = (id: string | null) => id !== null && (tldrs[id] ?? loadTldr(id));
@@ -739,6 +796,7 @@ export function PhoneApp() {
       refuse: (message) => setNotice(message),
       invalid: (message) => setNotice(message),
       broken: (message) => setNotice(message),
+      onShare: () => { void syncShareInboxRef.current(); },
     }, gateRef.current!);
     let live = true;
     void opened.launch.then((url) => {
@@ -818,6 +876,8 @@ export function PhoneApp() {
   const [subThreadPick, setSubThreadPick] = useState<null | { key: string; parent: AssistantVisiblePane; hostId: string; anchor?: SubThreadAnchor; quote: ReplyQuote; targets: SubThreadTarget[] }>(null);
   /** A sub-thread is being made; a second tap does nothing. */
   const subThreadBusy = useRef(false);
+  /** Where each sub-thread started on this phone came from, until its machine lists it. */
+  const startedHere = useRef<StartedHere>(new Map());
   /** A pin or unpin is on its way; one at a time, as on the desktop. */
   const { actions: pinActions, pending: pinning } = useThreadPinActions();
   const [approvalStays, setApprovalStays] = useState<Record<string, boolean>>({});
@@ -1971,6 +2031,7 @@ export function PhoneApp() {
     const back = sent?.draft ?? { text: splitTldr(text).text, files: [] };
     const box = threadKey({ id: paneId }, hostId);
     queuedDrafts.current.delete(key);
+    shareDrafts.returned(key, true);
     setDrafts((all) => ({ ...all, [box]: giveBack(all[box] ?? emptyDraft(), back) }));
     if (sent?.quotes.length) setQuotes((all) => ({ ...all, [box]: quotesBack(all[box] ?? [], sent.quotes) }));
   }
@@ -2021,6 +2082,7 @@ export function PhoneApp() {
           item.hostWireText ??= text;
           const reply = await api.call<{ state: string; recipients?: string[] }>("room_hold_post", { id: paneId, participant: to[0], messageId: item.hostMessageId, text: item.hostWireText, ...item.hostOptions, ...(item.oneOff && { keepDefault: true }), ...(chosenSkills?.length ? { skills: chosenSkills } : {}) });
           queuedDrafts.current.delete(key);
+          shareDrafts.delivered(key);
           return reply;
         }
         await postFromPhone(api, paneId, text, to, voice, sharedDelivery() && to.length > 1, chosenSkills, reopenAfter, oneOff);
@@ -2030,6 +2092,7 @@ export function PhoneApp() {
         throw unsentDraft(text, to, error);
       }
       queuedDrafts.current.delete(key);
+      shareDrafts.delivered(key);
       return { state: "running" };
     };
     // This thread's own bots and rule, never another machine's room that shares its id. Offscreen, the last
@@ -2191,6 +2254,8 @@ export function PhoneApp() {
   }
 
   const searchJump = useRef<{ machineId: string; target: MessageTarget } | null>(null);
+  /** The parent's reply to land on once it opens, from a sub-thread's ↰. */
+  const replyJump = useRef<{ hostId: string; room: string; originSeq: number } | null>(null);
   function openSearchHit(hit: MergedHit) {
     const { target, machineId } = hit;
     if (target.type !== "message" && target.type !== "room") return;
@@ -2235,7 +2300,207 @@ export function PhoneApp() {
     setTab("threads");
     setMenu(null);
     setNotice("");
+    return id;
   }
+
+  // The box is ready to type in, with the cursor after your words. The tap that picked the place opens the keyboard.
+  const typeAfterShare = () => {
+    const box = document.querySelector<HTMLTextAreaElement>(".ph-composer textarea, .apex-agent-all-input");
+    box?.focus({ preventScroll: true });
+    box?.setSelectionRange(box.value.length, box.value.length);
+    if (box) box.scrollTop = box.scrollHeight;
+  };
+  const intoBox = (box: string, note: SharedNote, saved = "") => setDrafts((all) => {
+    const now = all[box] ?? emptyDraft();
+    // Words typed since a restart win over the ones saved before it.
+    return { ...all, [box]: { ...now, text: joinNote(now.text.trim() ? now.text : saved, note.text), files: mergeSharedFiles(now.files, note.files) } };
+  });
+  const alfredText = (key: string) => assistantComposerDraftFor(key)?.fields.get("text") as string | undefined ?? alfredTextDraftFor(key).text;
+  const applySharedToAlfred = (lane: NonNullable<typeof personal>, note: SharedNote, open: boolean) => {
+    const key = lane.draftKey;
+    if (!key) return;
+    const items = assistantComposerDraftFor(key)?.fields.get("attachments") as { id: string }[] | undefined ?? [];
+    const existingIds = new Set(items.map((item) => item.id));
+    const freshFiles = note.files.filter((file) => !existingIds.has(file.id));
+    const apply = () => {
+      const nextText = joinNote(alfredText(key), note.text);
+      // Saved before the share is marked as placed, so its words are never in neither.
+      alfredTextDraftFor(key).change(nextText);
+      alfredTextDraftFor(key).flush();
+      // Files first: the box must not look empty in between. They stay on the phone until Send.
+      if (freshFiles.length) {
+        setAssistantComposerField(key, "attachments", [...items, ...freshFiles.map((file) => {
+          const kept = new File([file.bytes as BlobPart], file.name, { type: file.type });
+          return { id: file.id, name: file.name, file: kept, save: lane.saveAttachment, preview: isImage(file.name) ? URL.createObjectURL(kept) : undefined, busy: false, held: true };
+        })]);
+      }
+      prefillAssistantComposer(key, nextText);
+      if (open) {
+        setPendingShares((list) => list.filter((item) => item !== note));
+        setOpenId(null);
+        openAlfred();
+      }
+    };
+    if (open) flushSync(apply); else apply();
+    if (open) typeAfterShare();
+  };
+  /** Puts a share that waited for its assistant back into that assistant's box. */
+  const restoreToAlfred = (lane: NonNullable<typeof personal>, note: SharedNote, to: ShareDestination) => {
+    const left = shareDrafts.restore(note, to, alfredText(to.key));
+    if (left) applySharedToAlfred(lane, left.note, false); else discardShare(note);
+  };
+  function shareToThread(pane: AssistantVisiblePane) {
+    if (!shared) return;
+    const note = shared;
+    const hostId = sessionHost(pane);
+    const box = threadKey(pane, hostId);
+    shareDrafts.place(note, { kind: "thread", key: box, hostId, paneId: pane.id });
+    flushSync(() => {
+      intoBox(box, note);
+      setPendingShares((list) => list.filter((item) => item !== note));
+      openThread(pane.id);
+      if (hostId) setOpenHost(hostId);
+    });
+    typeAfterShare();
+  }
+  function shareToNew(workspace: Workspace) {
+    if (!shared) return;
+    const note = shared;
+    flushSync(() => {
+      const id = startIn(workspace);
+      if (id) {
+        shareDrafts.place(note, { kind: "new", key: id, hostId: workspaceHost(workspace), workspaceId: workspace.id }, { workspaceId: workspace.id });
+        intoBox(id, note);
+        setPendingShares((list) => list.filter((item) => item !== note));
+      }
+    });
+    typeAfterShare();
+  }
+  function shareToAlfred() {
+    const lane = personal;
+    if (!shared || !lane?.draftKey) return;
+    const note = shared;
+    shareDrafts.place(note, { kind: "alfred", key: lane.draftKey, ...(lane.routeHostId ? { hostId: lane.routeHostId } : {}) });
+    applySharedToAlfred(lane, note, true);
+  }
+
+  /** Puts a share back where it was before the app closed. False when that place is gone. */
+  const putShareBack = (note: SharedNote, to: ShareDestination): boolean => {
+    if (to.hostId && !machines.some((machine) => machine.id === to.hostId)) return false;
+    if (to.kind === "alfred") {
+      if (personal?.draftKey === to.key && !personal.offline) restoreToAlfred(personal, note, to);
+      else waitingAlfredShares.current.set(note.batchId!, { note, to });
+      return true;
+    }
+    if (to.kind === "thread" && !panes.some((pane) => pane.id === to.paneId && sessionHost(pane) === to.hostId)) return false;
+    if (to.kind === "new") {
+      const start = shareDrafts.startOf(to.key) ?? (to.workspaceId ? { workspaceId: to.workspaceId } : undefined);
+      const current = pendingRef.current;
+      if (!start || !workspaces.some((item) => item.id === start.workspaceId) || (current && current.id !== to.key)) return false;
+      if (!current) { pendingRef.current = { id: to.key, ...start }; setPending(pendingRef.current); }
+    }
+    const left = shareDrafts.restore(note, to, draftsRef.current[to.key]?.text ?? "");
+    if (left) intoBox(to.key, left.note, left.saved); else discardShare(note);
+    return true;
+  };
+  // Drain the iOS App Group share inbox on startup, foreground, unlock, and incoming share URLs.
+  // Placed shares go back into their message boxes, so an app restart never loses an unsent share.
+  syncShareInboxRef.current = async () => {
+    const batches = await listShareBatches();
+    void shareDrafts.clearDone();
+    const freshPending: SharedNote[] = [];
+    let tryAgain = false;
+    const known = (id: string) => shareDrafts.isDone(id) || shownShareIds.current.has(id) || shareUndoRef.current?.batchId === id;
+    for (const batch of batches) {
+      if (known(batch.id) || loadingShareIds.current.has(batch.id)) continue;
+      loadingShareIds.current.add(batch.id);
+      const loaded = await loadSharedBatch(batch).finally(() => { loadingShareIds.current.delete(batch.id); });
+      if (loaded === "empty") { void shareDrafts.finish([batch.id]); continue; }
+      if (loaded === "later") {
+        const tries = (shareReadTries.current.get(batch.id) ?? 0) + 1;
+        shareReadTries.current.set(batch.id, tries);
+        if (tries < 3) tryAgain = true;
+        else if (tries === 3) setNotice("Something you shared couldn’t be opened yet. It’s still saved, and Deck will try again.");
+        continue;
+      }
+      if (known(batch.id)) continue;
+      shownShareIds.current.add(batch.id);
+      const to = shareDrafts.destination(batch.id, batch.assigned);
+      if (to && putShareBack(loaded, to)) continue;
+      if (to) void shareDrafts.takeOut((item) => item.key === to.key);
+      freshPending.push(shareDrafts.remaining(loaded));
+    }
+    if (freshPending.length) {
+      setPendingShares((list) => {
+        const seen = new Set(list.map((item) => item.batchId).filter(Boolean));
+        const added = freshPending.filter((item) => !item.batchId || !seen.has(item.batchId));
+        return added.length ? [...list, ...added] : list;
+      });
+    }
+    if (tryAgain) setTimeout(() => { void syncShareInboxRef.current(); }, 1500);
+  };
+  /** A thread, project or machine was removed: ask again where its unsent shares should go. */
+  const reofferShares = (gone: (to: ShareDestination) => boolean) => {
+    void shareDrafts.takeOut(gone).then((ids) => {
+      if (!ids.length) return;
+      for (const id of ids) { shownShareIds.current.delete(id); waitingAlfredShares.current.delete(id); }
+      void syncShareInboxRef.current();
+    });
+  };
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let stop: (() => void) | null = null;
+    let live = true;
+    void syncShareInboxRef.current();
+    void watchShareInbox(() => { void syncShareInboxRef.current(); }).then((unwatch) => {
+      if (live) stop = unwatch; else unwatch();
+    });
+    return () => { live = false; stop?.(); };
+  }, []);
+  useEffect(() => {
+    if (!personal?.draftKey || personal.offline || !waitingAlfredShares.current.size) return;
+    for (const [id, { note, to }] of [...waitingAlfredShares.current]) {
+      if (to.key !== personal.draftKey) continue;
+      waitingAlfredShares.current.delete(id);
+      restoreToAlfred(personal, note, to);
+    }
+  }, [personal]);
+  useEffect(() => {
+    const key = personal?.draftKey;
+    const draft = key ? assistantComposerDraftFor(key) : null;
+    if (!key || !draft) return;
+    const changed = () => {
+      if (draft.fields.get("sending") === true) {
+        if (!heldAlfredShares.current.has(key)) heldAlfredShares.current.set(key, shareDrafts.hold(key));
+        return;
+      }
+      shareDrafts.release(heldAlfredShares.current.get(key) ?? []);
+      heldAlfredShares.current.delete(key);
+      const attachments = draft.fields.get("attachments") as { id: string }[] | undefined ?? [];
+      shareDrafts.boxChanged(key, alfredText(key), attachments.map((item) => item.id), false);
+    };
+    const fields = ["text", "attachments", "sending"] as const;
+    for (const field of fields) {
+      const set = draft.listeners.get(field) ?? new Set();
+      draft.listeners.set(field, set);
+      set.add(changed);
+    }
+    changed();
+    return () => {
+      for (const field of fields) draft.listeners.get(field)?.delete(changed);
+    };
+  }, [personal?.draftKey]);
+  // What is left of a share follows its box: files taken out stay out, and an emptied box lets go of it.
+  const checkShareBoxes = () => {
+    for (const key of shareDrafts.threadBoxes()) {
+      const box = draftsRef.current[key];
+      shareDrafts.boxChanged(key, box?.text ?? "", box?.files.map((file) => file.id) ?? []);
+    }
+  };
+  useEffect(checkShareBoxes, [drafts]);
+  useEffect(() => {
+    if (pending) shareDrafts.setStart(pending.id, { workspaceId: pending.workspaceId, agents: pending.agents, tree: pending.tree });
+  }, [pending]);
 
   // Saved steps per finished reply: the index says which replies have them; a reply's own steps load when its line is opened.
   // Retry and Revert cut a thread back, so they forget the steps from there and look again.
@@ -2271,7 +2536,7 @@ export function PhoneApp() {
       if (kept && kept.machine.id === openHostId && kept.room === openPane.id) {
         const snap = kept.snapshot;
         setRoom({ id: openPane.id, hostId: openHostId, messages: snap.transcript, approvals: [], participants: snap.participants.map(toPerson), asks: NO_ASKS, plan: false, policy: snap.options.policy,
-          working: {}, configs: snap.participants, fill: {}, plans: {}, credits: {}, used: snap.usage ?? {}, pins: snap.pins ?? [], compaction: snap.compaction ? { by: null, ...snap.compaction } : null });
+          working: {}, configs: snap.participants, fill: {}, plans: {}, credits: {}, used: snap.usage ?? {}, pins: snap.pins ?? [], compaction: snap.compaction ? { by: null, ...snap.compaction } : null, startedFrom: snap.subThreadSeed ?? null });
         return;
       }
       const shown = roomRef.current;
@@ -2356,6 +2621,7 @@ export function PhoneApp() {
         used: state.snapshot.usage ?? {},
         pins: state.snapshot.pins ?? [],
         compaction: state.snapshot.compaction ? { by: null, ...state.snapshot.compaction } : null,
+        startedFrom: state.snapshot.subThreadSeed ?? null,
         cwd: state.cwd ?? null,
       }));
       // Connection log: how long the phone takes to draw the thread once it has it.
@@ -2569,6 +2835,9 @@ export function PhoneApp() {
     sendingRef.current = true;
     stick(true);
     setSending(true);
+    // The shares in the box now go with this message. One that lands while it is sending waits for the next.
+    const sentShares = shareDrafts.hold(box);
+    let sharesQueued = false;
     try {
       const serverCatalog = host.machine.kind === "server" && host.supports("chat_rooms");
       let pane = openPane;
@@ -2641,6 +2910,7 @@ export function PhoneApp() {
         // was still a draft go there, which is where the box now reads them from.
         const madeBox = threadKey(made, host.machine.id);
         movedRef.current[pending.id] = madeBox;
+        shareDrafts.move(pending.id, { kind: "thread", key: madeBox, hostId: host.machine.id, paneId: made.id });
         setDrafts((all) => { const next = { ...all, [madeBox]: all[pending.id] ?? draft }; delete next[pending.id]; return next; });
         if (tldrOf(pending.id)) { setTldr(madeBox, true); setTldr(pending.id, false); }
         setPending(null);
@@ -2688,14 +2958,16 @@ export function PhoneApp() {
       const key = `${queueKey(host.machine.id, sentPane.id)}\u0000${body}`;
       const entry: QueuedDraft = { draft, quotes: sentQuotes, inBox: true, imageWarning: imageNotice?.text };
       queuedDrafts.current.set(key, entry);
+      shareDrafts.queue(key, sentShares);
+      sharesQueued = true;
       try {
         if (talk?.to) await postTalk(host, sentPane.id, body, talk.to);
         else await queueFor(sentPane.id, host.machine.id).send(body, "message", sentSkills.length ? { routing: body, parts: { typed: draft.text, paths, tldr: tldrOf(sentBox) }, servers: [], skills: sentSkills } : undefined, reopenAfter);
       }
-      catch (error) { queuedDrafts.current.delete(key); throw error; }
+      catch (error) { queuedDrafts.current.delete(key); shareDrafts.returned(key); throw error; }
       finally { entry.inBox = false; }
       // Refused: it never left the box, and the notice says so.
-      if (entry.failed) { queuedDrafts.current.delete(key); return; }
+      if (entry.failed) { queuedDrafts.current.delete(key); shareDrafts.returned(key); return; }
       // Clear only what was sent; anything typed, attached or quoted while it was sending stays.
       setDrafts((all) => {
         const now = all[sentBox] ?? emptyDraft();
@@ -2717,6 +2989,8 @@ export function PhoneApp() {
     } catch (error) {
       setNotice(words(error));
     } finally {
+      if (!sharesQueued) shareDrafts.release(sentShares);
+      checkShareBoxes();
       sendingRef.current = false;
       setSending(false);
     }
@@ -3138,6 +3412,7 @@ export function PhoneApp() {
       return;
     }
     if (openId === pane.id || (preview?.memberIds ?? []).includes(openId ?? "")) setOpenId(null);
+    reofferShares((to) => to.kind === "thread" && to.hostId === hostId && [pane.id, ...preview?.memberIds ?? []].includes(to.paneId ?? ""));
     // A deleted thread must leave the open set too, or a swipe would land on a page that opens nothing.
     setOpenThreads((list) => {
       let next = withoutOpenThread(list, threadKey({ id: pane.id, hostId }, hostId));
@@ -3187,6 +3462,8 @@ export function PhoneApp() {
       setPending(null);
       setDrafts((all) => { const next = { ...all }; delete next[pending.id]; return next; });
     }
+    const removedPanes = panes.filter((pane) => pane.workspaceId === id).map((pane) => pane.id);
+    reofferShares((to) => to.kind === "new" ? to.workspaceId === id || to.key === (pending?.workspaceId === id ? pending.id : "") : to.kind === "thread" && removedPanes.includes(to.paneId ?? ""));
     setProjectUndo({ undo, name: undo.workspace.name });
     if (projectUndoTimer.current) clearTimeout(projectUndoTimer.current);
     projectUndoTimer.current = setTimeout(() => setProjectUndo(null), UNDO_MS);
@@ -3230,6 +3507,7 @@ export function PhoneApp() {
     try {
       // The anchor is both numbers or neither.
       await host.backend.call("sub_thread_create", { parentId: parent.id, id, ...(request.anchor ? { fromSeq: request.anchor.fromSeq, fromOriginSeq: request.anchor.fromOriginSeq } : {}) });
+      noteStartedHere(startedHere.current, hId, id, request.anchor);
       let childHost = hId;
       if (!serverCatalog) {
         const child: Pane = { id, workspaceId: parent.workspaceId, kind: "chat", title: "New sub-thread", parentId: parent.id, activeAt: Date.now(), ...(parent.mount ? { mount: parent.mount } : {}) };
@@ -3270,11 +3548,21 @@ export function PhoneApp() {
       return;
     }
     const quote = partQuote(message, part, nameIn);
-    const saved = panes.map((pane) => ({ ...pane, hostId: sessionHost(pane) }));
-    const listed = (chatView.hosts[hostId]?.rooms ?? []).filter((row) => !row.movedTo && !saved.some((pane) => pane.id === row.id && pane.hostId === row.hostId));
-    const targets = subThreadTargets([...saved, ...listed], hostId, parent.id);
+    const targets = subThreadTargets(threadRows(hostId), hostId, parent.id);
     if (!targets.length) { void subThreadFrom(parent, { anchor, quote }); return; }
     setSubThreadPick({ key: threadKey(parent, hostId), parent, hostId, anchor, quote, targets });
+  }
+
+  /** One machine's threads for finding a parent or sub-threads: the saved list, with what the machine says
+   *  of each, then the rows only the machine lists. */
+  function threadRows(hostId: string): SubThreadRow[] {
+    const listed = new Map((chatView.hosts[hostId]?.rooms ?? []).filter((row) => !row.movedTo).map((row) => [row.id, row]));
+    const saved = panes.filter((pane) => sessionHost(pane) === hostId).map((pane): SubThreadRow => {
+      const row = listed.get(pane.id);
+      listed.delete(pane.id);
+      return { ...pane, hostId, parentId: pane.parentId ?? row?.parentId, trashedAt: row?.trashedAt, ...startedAtPlace(row, startedHere.current, hostId, pane.id) };
+    });
+    return [...saved, ...listed.values()];
   }
 
   /** Add the quote to an existing sub-thread's box, leaving what was typed there, and open it. */
@@ -3283,6 +3571,27 @@ export function PhoneApp() {
     addSubThreadQuote(threadKey({ id }, hostId), quote);
     if (panes.some((pane) => pane.id === id && sessionHost(pane) === hostId)) openThread(id);
     else openChatRow({ hostId, id });
+  }
+
+  /** Open the open thread's parent or one of its sub-threads: a ↰ or ↳ link, or a source under a reply. */
+  function openLinkedThread(target: ParsedThreadCitationLink) {
+    const host = openHostId || "local";
+    const sourceId = openPane?.id ?? openChat?.id ?? "";
+    if (!canNavigateThreadCitation(host, sourceId, target.roomId, threadRows(host))) {
+      setNotice("Source unavailable.");
+      return;
+    }
+    // A thread this phone has no screen for, as an archived one only its machine lists, must not close this one.
+    if (!pickOpenPane(panes, chatPlaces.panes, target.roomId, host, sessionHost)) {
+      setNotice(findRoom(chatView, host, target.roomId)?.archived ? "That thread is archived. Unarchive it to open it." : "Source unavailable.");
+      return;
+    }
+    const originSeq = parseOriginRef(target.messageRef);
+    replyJump.current = originSeq === null ? null : { hostId: host, room: target.roomId, originSeq };
+    if (panes.some((pane) => pane.id === target.roomId && sessionHost(pane) === host)) openThread(target.roomId);
+    else openChatRow({ hostId: host, id: target.roomId });
+    // Two machines can each have a thread with this id: open the one on this machine.
+    setOpenHost(host);
   }
 
   /** Fork from one message on the same machine and project: the new thread keeps the history up to and including it. */
@@ -3605,6 +3914,23 @@ export function PhoneApp() {
     if (searchHighlightTimer.current !== null) window.clearTimeout(searchHighlightTimer.current);
     searchHighlightNode.current?.classList.remove("search-found");
   }, []);
+  /** Bring a message to the middle of the open thread and outline it for a moment. */
+  const landOn = (element: HTMLElement) => {
+    stick(false);
+    element.scrollIntoView({ block: "center" });
+    if (searchHighlightTimer.current !== null) window.clearTimeout(searchHighlightTimer.current);
+    searchHighlightNode.current?.classList.remove("search-found");
+    const mark = element.querySelector<HTMLElement>(":scope > .ph-msg") ?? element;
+    mark.classList.remove("search-found");
+    void mark.offsetWidth;
+    mark.classList.add("search-found");
+    searchHighlightNode.current = mark;
+    searchHighlightTimer.current = window.setTimeout(() => {
+      mark.classList.remove("search-found");
+      if (searchHighlightNode.current === mark) searchHighlightNode.current = null;
+      searchHighlightTimer.current = null;
+    }, 2400);
+  };
   useEffect(() => {
     const jump = searchJump.current;
     if (!jump) return;
@@ -3617,23 +3943,29 @@ export function PhoneApp() {
     const names = new Map(openRoom.participants.map(person => [person.id, person.display_name]));
     const match = resolveMessage(openRoom.messages, jump.target, names);
     const element = "seq" in match ? document.querySelector<HTMLElement>(`.ph-said[data-seq="${match.seq}"]`) : null;
-    if (element) {
-      stick(false);
-      element.scrollIntoView({ block: "center" });
-      if (searchHighlightTimer.current !== null) window.clearTimeout(searchHighlightTimer.current);
-      searchHighlightNode.current?.classList.remove("search-found");
-      const mark = element.querySelector<HTMLElement>(":scope > .ph-msg") ?? element;
-      mark.classList.remove("search-found");
-      void mark.offsetWidth;
-      mark.classList.add("search-found");
-      searchHighlightNode.current = mark;
-      searchHighlightTimer.current = window.setTimeout(() => {
-        mark.classList.remove("search-found");
-        if (searchHighlightNode.current === mark) searchHighlightNode.current = null;
-        searchHighlightTimer.current = null;
-      }, 2400);
-    } else setNotice("The original message is no longer available at this location.");
+    if (element) landOn(element);
+    else setNotice("The original message is no longer available at this location.");
   }, [tab, openId, openHost, openRoom]);
+  // A sub-thread's ↰ lands on the reply it was started from, once the parent has loaded. If that reply was
+  // reverted away the parent just opens.
+  useEffect(() => {
+    const jump = replyJump.current;
+    if (!jump) return;
+    if (tab !== "threads" || openId !== jump.room || openHostId !== jump.hostId) { replyJump.current = null; return; }
+    if (!openRoom || openRoom.stale) return;
+    replyJump.current = null;
+    const reply = messageAtOrigin(openRoom.messages, jump.originSeq);
+    const element = reply && document.querySelector<HTMLElement>(`.ph-said[data-seq="${reply.seq}"]`);
+    if (element) landOn(element);
+  }, [tab, openId, openHostId, openRoom]);
+  const openParentId = openPane && !openPane.assistantTaskId ? openPane.parentId ?? openChat?.parentId ?? openWork?.parentId ?? findRoom(chatView, openHostId, openPane.id)?.parentId : undefined;
+  // The links between the open thread and its parent or sub-threads. They stay while the machine is away.
+  const openLinks = useMemo(() => {
+    if (!openPane || openPane.assistantTaskId || viewingPending) return null;
+    const rows = threadRows(openHostId);
+    return { subThreads: subThreadTargets(rows, openHostId, openPane.id), parent: parentThread(rows, openHostId, openPane.id, openParentId) };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panes, workspaces, chatView, openPane?.id, openHostId, openParentId, viewingPending]);
   /** Pin, Retry, Revert and Fork wait for the fresh thread: the copy on screen may be behind the machine. */
   const stillUpdating = () => {
     if (!roomRef.current?.stale) return false;
@@ -3706,7 +4038,7 @@ export function PhoneApp() {
     ? linkedQuestionForm(openRoom.asks, openRoom.runId, linkedQuestion) : { kind: "none" as const };
   const showAlfredConversation = tab === "alfred" && Boolean(personal?.assistant || personal?.problem);
   const showQuestionSheet = tab === "alfred" && !!questionLink && !questionLink.choice && !!linkedWorkerHost && !linkedWorkerPane;
-  const covered = showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
+  const covered = shared !== null || showQuestionSheet || chatSheet !== null || composerOpen || sheet !== null || menu !== null || ask !== null || browse !== null || botSheet !== null || pairing !== null || assistantWorkspaceId !== null || Boolean(handoffDetail) || agentSheet !== null || worktreesOpen || subThreadPick !== null;
   // These two aren't Sheets, so they join Back's layers here.
   useBackLayer(() => setRunnerDiff(null), runnerDiff !== null);
   useBackLayer(() => setAssistantWorkspaceId(null), Boolean(assistantWorkspace && assistantWorkspaceHost));
@@ -3985,7 +4317,15 @@ export function PhoneApp() {
               phoneTasks={{ count: waitingTaskCount, onOpen: () => { tasksReturn.current = "alfred"; setOpenId(null); setTab("tasks"); } }}
               onOpenQuestion={personalRef ? target => setQuestionLink({ ...target, assistant: personalRef }) : undefined}
               offlineWorkspaceIds={assistantProjects.filter(project => project.link?.status !== 'online' || !project.allowed || !!assistantRegistryErrors[project.workspace.id]).map(project => project.workspace.id)}
-              monitors={[]} personal={personal}
+              monitors={[]} personal={personal ? {
+                ...personal,
+                send: async (...args) => {
+                  const result = await personal.send(...args);
+                  const sent = personal.draftKey ? heldAlfredShares.current.get(personal.draftKey) : undefined;
+                  if (sent?.length) void shareDrafts.finish(sent);
+                  return result;
+                },
+              } : personal}
               serverStatusByLane={{ personal: 'Use Connections for integrations; direct tool commands are unavailable here.' }}
               onReply={async () => {}} onMutate={async () => {}}
               onReact={(laneId, messageId, emoji, enabled) => laneId === 'personal' && personal ? personal.react(messageId, emoji, enabled) : Promise.reject(new Error('That assistant lane is unavailable.'))}
@@ -4041,6 +4381,7 @@ export function PhoneApp() {
             hostIcon={machineIcon(openLink.id, 15)}
             started={started}
             messages={openRoom ? openRoom.messages : []}
+            loaded={openRoom !== null}
             load={!viewingPending && openPane && threadLoad?.key === queueKey(openHostId, openPane.id) ? threadLoad : null}
             stale={openRoom?.stale === true}
             onRetryLoad={() => retryThreadLoad.current()}
@@ -4220,36 +4561,16 @@ export function PhoneApp() {
             onOpenLink={(target) => {
               if (isThreadCitationUrl(target)) {
                 const parsed = parseThreadCitationLink(target);
-                const sourceHost = openHostId || "local";
-                const sourceId = openPane?.id ?? openChat?.id ?? "";
-                if (!parsed || !sourceId) { setNotice("Source unavailable."); return; }
-                const allRows: Array<{ id: string; hostId: string; parentId?: string; trashedAt?: number | null }> = [
-                  ...(chatView.hosts[sourceHost]?.rooms ?? []).map((row) => ({ id: row.id, hostId: row.hostId, parentId: row.parentId, trashedAt: row.trashedAt })),
-                  ...panes.map((pane) => {
-                    const ws = workspaces.find((item) => item.id === pane.workspaceId);
-                    return { id: pane.id, hostId: ws ? workspaceHost(ws) : "local", parentId: pane.parentId, trashedAt: null };
-                  }),
-                ];
-                if (!canNavigateThreadCitation(sourceHost, sourceId, parsed.roomId, allRows)) {
-                  setNotice("Source unavailable.");
-                  return;
-                }
-                const targetChat = findRoom(chatView, sourceHost, parsed.roomId);
-                const targetPane = panes.find((item) => {
-                  const ws = workspaces.find((w) => w.id === item.workspaceId);
-                  return item.id === parsed.roomId && (ws ? workspaceHost(ws) : "local") === sourceHost;
-                });
-                if (targetChat && targetChat.kind === "chat") {
-                  openChatRow(targetChat);
-                } else if (targetPane) {
-                  openThread(targetPane.id);
-                } else {
-                  setNotice("Source unavailable.");
-                }
+                if (parsed) openLinkedThread(parsed);
+                else setNotice("Source unavailable.");
                 return;
               }
               if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener");
             }}
+            startedFrom={openRoom?.startedFrom}
+            parentThread={openLinks?.parent}
+            subThreads={openLinks?.subThreads}
+            onOpenThread={openLinkedThread}
             chat={chatExtras}
           />
           </MediaPinContext.Provider>
@@ -4404,6 +4725,7 @@ export function PhoneApp() {
                 } catch { /* the old key stays until storage works */ }
               }
               setMachines((list) => removeMachine(list, id));
+              reofferShares((to) => to.hostId === id);
               setSelectedMachineId(null);
               setTab("machines");
             }}
@@ -4563,9 +4885,65 @@ export function PhoneApp() {
             );
           })}
         </nav>}
-        {!inChat && !notice && !projectUndo && (
+        {!inChat && !notice && !projectUndo && !shareUndo && (
           <div className="ph-auto-resets">
             <AutoResetNotices card="ph-auto-reset" hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online").map(host => ({ id: host.machine.id, name: host.machine.name, backend: host.backend }))} />
+          </div>
+        )}
+        {shared && (() => {
+          const started = pending && draftVisible(draftFor(pending.id).text, draftFor(pending.id).files.length) ? workspaces.find((item) => item.id === pending.workspaceId) : undefined;
+          const place = started ?? pickerRows(workspaces, panes, "", (id) => linkOf(id)?.status !== "online").find((item) => !item.offline)?.workspace;
+          const gate = place
+            ? canStartOn(place)
+            : {
+                ok: false as const,
+                reason: machines.length === 0
+                  ? "Pair a machine first."
+                  : links.some((l) => l.status === "connecting")
+                    ? "Connecting to your machine…"
+                    : "Your machine is offline.",
+              };
+          return (
+            <Sheet title="Send to" onClose={dropShared}>
+              <SharePicker
+                note={shared}
+                threads={panes.filter((pane) => pane.kind === "chat" && !pane.archived && linkOf(sessionHost(pane)) !== null)}
+                alfred={{
+                  name: alfredName,
+                  avatar: alfredAvatar || <Avatar seed={alfredFallback.seed} color={alfredFallback.color} size="sm" />,
+                  ready: Boolean(personal?.assistant && !personal.offline),
+                  detail: !personal?.assistant ? "Looking for your assistant…" : personal.offline ? `${personal.hostName} is offline` : `Your assistant on ${personal.hostName}`,
+                }}
+                fresh={{
+                  ready: gate.ok,
+                  detail: !place || !gate.ok ? (gate.ok ? "" : gate.reason) : started ? `Adds to your unsent draft in ${place.name}` : `${place.name} on ${hostOf(place)?.name ?? ""}`,
+                }}
+                workspaceOf={(pane) => workspaces.find((item) => item.id === pane.workspaceId)}
+                hostOf={sessionHost}
+                hostName={(id) => linkOf(id)?.name ?? id}
+                stateOf={(pane) => {
+                  const hostId = sessionHost(pane);
+                  const at = machineThreadKey(hostId, pane.id);
+                  return threadState({
+                    down: machineNote(linkOf(hostId)).down,
+                    waiting: (waiting[at]?.length ?? 0) > 0,
+                    working: (busy[at] ?? []).map((id) => rosterFor(hostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id),
+                    unread: Boolean(pane.unread),
+                  });
+                }}
+                machineIcon={machineIcon}
+                now={Date.now()}
+                onAlfred={shareToAlfred}
+                onNew={() => place && shareToNew(place)}
+                onThread={shareToThread}
+              />
+            </Sheet>
+          );
+        })()}
+        {shareUndo && (
+          <div className={`ph-undo${notice ? " ph-undo-up" : ""}`} role="status">
+            <span>Shared note removed.</span>
+            <button type="button" onClick={undoDropShared}>Undo</button>
           </div>
         )}
         {projectUndo && (
@@ -5644,6 +6022,13 @@ function ThreadView(props: {
   chat?: ChatThreadExtras;
   /** Open a web link or internal linked-thread citation (`apex-thread://...`). */
   onOpenLink?: (target: string) => void;
+  /** The ↰ link at the top of a sub-thread and what it was started from; the ↳ links to this thread's own. */
+  parentThread?: ParentThread;
+  startedFrom?: Room["startedFrom"];
+  subThreads?: SubThreadTarget[];
+  /** The conversation is here, from its machine or a saved copy, though it may be empty. */
+  loaded: boolean;
+  onOpenThread(target: ParsedThreadCitationLink): void;
   /** An agent copy in the Worktrees pane (opened from ⋯) needs you: ⋯ wears an amber dot. */
   worktreesNeedYou?: boolean;
 }) {
@@ -5651,6 +6036,12 @@ function ThreadView(props: {
     if (props.onOpenLink) { props.onOpenLink(target); return; }
     if (/^https?:/i.test(target)) window.open(target, "_blank", "noopener");
   };
+  const linksReady = !props.load || props.messages.length > 0;
+  // Until the thread itself is here there's nothing to place the ↳ links by, also when its machine is off and no copy was kept.
+  const placedSubThreads = useMemo(() => props.loaded && props.subThreads?.length ? placeSubThreads(props.messages, props.subThreads) : null, [props.messages, props.subThreads, props.loaded]);
+  const subThreadLinks = (key: string, targets: readonly SubThreadTarget[] | undefined) => targets?.length
+    ? [<SubThreadLinks key={key} targets={targets} onOpen={(roomId) => props.onOpenThread({ roomId, messageRef: null })} />] : [];
+  const linksAfter = (message: Message) => subThreadLinks(`sub-links-${message.seq}`, placedSubThreads?.after.get(message.seq));
   const paused = props.link.status !== "online";
   const decisionBackend = props.suggestionHost?.backend ?? null;
   const latest = props.messages.at(-1);
@@ -5815,6 +6206,11 @@ function ThreadView(props: {
     if (jumpTimerRef.current !== null) { window.clearTimeout(jumpTimerRef.current); jumpTimerRef.current = null; }
   };
   useEffect(() => () => clearJump(), []);
+  /** Opening the quote at the top is reading it: don't follow the end past its start. Folded, go by where you are. */
+  const onStartedFrom = (open: boolean) => {
+    if (open) { props.onScrolled(false); return; }
+    requestAnimationFrame(() => { const box = chatRef.current; if (box) props.onScrolled(isAtBottom(box.scrollTop, box.scrollHeight, box.clientHeight)); });
+  };
   const resizedRef = useRef(props.onResized);
   resizedRef.current = props.onResized;
   useEffect(() => {
@@ -6127,6 +6523,8 @@ function ThreadView(props: {
           props.onScrolled(near);
         }}>
         <div ref={chatContentRef} className="ph-chat-content">
+        {props.parentThread && linksReady && <ParentThreadLink parent={props.parentThread} seed={props.startedFrom} onQuote={onStartedFrom}
+          onOpen={() => { const { id } = props.parentThread!; props.onOpenThread({ roomId: id, messageRef: props.startedFrom?.parentId === id ? originRef(props.startedFrom.branchOriginSeq) : null }); }} />}
         {props.fork && <p className="ph-banner">{forkLine(props.fork, props.messages.length, props.approvalStays)}</p>}
         {!paused && props.link.mismatch && (
           <div className="ph-banner warn" role="status">
@@ -6168,6 +6566,7 @@ function ThreadView(props: {
             </button>}
           </div>
         )}
+        {subThreadLinks("sub-links-first", placedSubThreads?.first)}
         {/* Each message, then its actions under it: a bot's at the left, yours at the right, as on the desktop. */}
         {props.messages.flatMap((message,index)=>{
           const note=runnerNote(message,props.participants);
@@ -6232,7 +6631,7 @@ function ThreadView(props: {
           </section>
         );
           const cutIn=props.compaction&&index===props.compaction.upto?[compactedLine(props.compaction)]:[];
-          return [...cutIn,renderMessage(message)];
+          return [...cutIn,renderMessage(message),...linksAfter(message)];
         })}
         {props.compaction && props.compaction.upto >= props.messages.length && compactedLine(props.compaction)}
         {/* Cut off mid-reply: what it had written stays, dimmed, until its reply lands, even after a reload. */}
@@ -6429,11 +6828,7 @@ function ThreadView(props: {
           </div>
         )}
         {props.draft.files.length > 0 && (
-          <div className="ph-chips">
-            {props.draft.files.map((file) => (
-              <span key={file.id} className="ph-chip"><Paperclip size={13} />{file.name}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => props.onRemoveFile(file.id)}><X size={14} /></button></span>
-            ))}
-          </div>
+          <DraftFiles files={props.draft.files} onRemove={props.onRemoveFile} />
         )}
         {props.form}
         {props.plan && <button type="button" className="plan-chip ph-plan" aria-label="Plan is on. Turn it off" onClick={props.onStopPlanning}><span aria-hidden="true">◇</span><span className="plan-chip-label">Plan</span><span className="plan-chip-x" aria-hidden="true">✕</span></button>}

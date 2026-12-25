@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { ONE_LEVEL_MAX, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets } from "../src/subThreads.ts";
+import { noteStartedHere, ONE_LEVEL_MAX, startedAtPlace, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets } from "../src/subThreads.ts";
 import { threadKey } from "../src/phone/chatRoutes.ts";
 import { withQuote } from "../src/phone/messageTools.ts";
 
@@ -32,7 +32,7 @@ function phone({ kind = "mac", caps = [SUB_THREADS_CAPABILITY, SUB_THREADS_ANCHO
   };
   const saved = panes ?? [{ id: "p1", workspaceId: "w1", title: "Parent" }];
   const deps = {
-    subThreadBusy: { current: false }, panes: saved, chatView: { hosts: { [hostId]: { rooms } } },
+    subThreadBusy: { current: false }, startedHere: { current: new Map() }, noteStartedHere, startedAtPlace, panes: saved, chatView: { hosts: { [hostId]: { rooms } } },
     sessionHost: (pane) => pane.hostId ?? hostId,
     findRoom: (view, h, id) => view.hosts[h]?.rooms.find((row) => row.id === id) ?? null,
     phoneHost: () => host, toLink: (status) => status, setNotice: (text) => log.notices.push(text),
@@ -118,7 +118,7 @@ test("existing sub-threads are offered, and adding to one only quotes and opens 
   p.subThreadFromMessage(p.parent, bot, "part");
   await settle();
   assert.deepEqual(p.log.calls, []);
-  assert.deepEqual(p.log.picked.targets, [{ id: "s1", title: "Old" }]);
+  assert.deepEqual(p.log.picked.targets, [{ id: "s1", title: "Old", placeUnknown: true }]);
   p.addToSubThread("local", "s1", p.log.picked.quote);
   assert.deepEqual(Object.keys(p.log.quotes), [threadKey({ id: "s1" }, "local")]);
   assert.deepEqual(p.log.opened, [["thread", "s1"]]);

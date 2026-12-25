@@ -27,7 +27,12 @@ function HostNotices({ host, named, card }: { host: AutoResetHost; named: boolea
         <button type="button" onClick={() => run(seenAutoResets(host.backend, true, []))}>Got it</button>
       </div>
     )}
-    {problem && <div className={`${card} auto-reset-notice`} role="alert"><span>Couldn't save that: {problem}</span></div>}
+    {problem && (
+      <div className={`${card} auto-reset-notice`} role="alert">
+        <span>{where}Couldn't save that: {problem}</span>
+        <button type="button" onClick={() => setProblem("")}>Got it</button>
+      </div>
+    )}
   </>;
 }
 

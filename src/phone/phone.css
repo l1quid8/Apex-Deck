@@ -1148,6 +1148,11 @@
    A touch screen shows the row all the time; a mouse shows it while the message is hovered, as on the desktop. */
 .ph-said { margin-bottom: 12px; }
 .ph-said > .ph-msg { margin-bottom: 2px; }
+/* The ↰ and ↳ links to a sub-thread's parent and a thread's sub-threads, tall enough to tap. */
+.ph-chat-content .sub-links { max-width: 100%; margin: 0 0 12px; }
+.ph-chat-content .ph-said + .sub-links { margin-top: -10px; }
+.ph-chat-content .sub-link { min-height: 44px; gap: 8px; padding: 8px; font-size: 14px; }
+.ph-chat-content .sub-link-quote { min-height: 44px; margin: 0 0 0 5px; padding: 2px 0 2px 12px; font-size: 13.5px; }
 .ph-said > .message-actions { flex-wrap: nowrap; gap: 0; }
 .ph-said.mine > .message-actions { justify-content: flex-end; text-align: end; }
 .ph-said :is(.message-primary-actions, .message-action-items) { flex: none; flex-wrap: nowrap; gap: 0; }
