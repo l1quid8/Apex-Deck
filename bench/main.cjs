@@ -53,14 +53,16 @@ app.whenReady().then(async () => {
       const { top, inclusive, ...rest } = results[name]; console.log(tag, '|', name, JSON.stringify(rest)); if (top) console.log('  self:', top.join('\n        ')); if (inclusive) console.log('  inclusive:', inclusive.join('\n        '));
     };
     const trace = async (name) => {
-      await contentTracing.startRecording({ included_categories: ['devtools.timeline', 'disabled-by-default-devtools.timeline', 'cc', 'blink', 'viz'] });
+      await contentTracing.startRecording({ included_categories: ['devtools.timeline', 'disabled-by-default-devtools.timeline', 'cc', 'blink', 'blink.animations', 'viz'] });
       await sleep(3000);
       const file = await contentTracing.stopRecording(path.join(out, tag + '-' + name + '.trace.json'));
       const { traceEvents } = JSON.parse(fs.readFileSync(file, 'utf8'));
       const names = new Map(); for (const e of traceEvents) if (e.ph === 'M' && e.name === 'thread_name') names.set(e.pid + ':' + e.tid, e.args.name);
       const renderer = win.webContents.getOSProcessId(); const sum = new Map();
       for (const e of traceEvents) if (e.ph === 'X' && e.pid === renderer) { const k = (names.get(e.pid + ':' + e.tid) ?? '?') + ' | ' + e.name; const s = sum.get(k) ?? [0, 0]; s[0] += e.dur ?? 0; s[1]++; sum.set(k, s); }
-      console.log('TRACE', name); for (const [k, [d, n]] of [...sum].sort((a, b) => b[1][0] - a[1][0]).slice(0, 34)) console.log('   ', (d / 30000).toFixed(1) + '%', 'x' + n, k);
+      console.log('TRACE', name);
+      const why = new Map(); for (const e of traceEvents) if (e.name === 'Animation' && e.args?.data) { const d = e.args.data; const k = JSON.stringify({ n: d.displayName ?? d.name, state: d.state, failed: d.compositeFailed, un: d.unsupportedProperties }); why.set(k, (why.get(k) ?? 0) + 1); }
+      for (const [k, n] of why) console.log('    ANIM x' + n, k); for (const [k, [d, n]] of [...sum].sort((a, b) => b[1][0] - a[1][0]).slice(0, 34)) console.log('   ', (d / 30000).toFixed(1) + '%', 'x' + n, k);
       fs.rmSync(file, { force: true });
     };
     await run('countFrames(true)'); const f0 = await run('window.frames'); await sleep(2000); console.log('screen refresh', ((await run('window.frames')) - f0) / 2); await run('countFrames(false)');
@@ -72,7 +74,7 @@ app.whenReady().then(async () => {
     console.log('animations', JSON.stringify(await run('Object.entries(document.getAnimations().reduce((o,a)=>{const k=(a.animationName||"js")+" "+a.effect.target.className;o[k]=(o[k]||0)+1;return o},{}))')));
     fs.writeFileSync(path.join(out, tag + '-busy.png'), (await win.webContents.capturePage()).toPNG());
     await measure('busy', { profile: true });
-    await trace('busy');
+    await run('css(".thinking-glyph{display:none!important}")'); await run('css("")'); await trace('busy');
     await run('css(".lc-phrase,.lc-shine *,.lc-shine *::before,.identicon i{animation:none!important}");off.raf=true'); await measure('everything still', { profile: true }); await run('css("");rafOn()');
     await run('css(".identicon i{animation:none!important}")'); await measure('busy, no avatar wave'); await run('css("")');
     // Real replies: about 25 pieces of text a second, a new message after each, the way an agent streams.
