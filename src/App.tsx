@@ -2701,17 +2701,18 @@ export function App() {
    * ended or started again since: that one stays, with its output. Every start is a new
    * run object, while its number begins again when the pane is mounted again.
    */
-  const closingNow = closeAllPlan(visiblePanes.filter((pane) => closingAll?.some(({ id, run }) => id === pane.id && runs[id] === run)).map(paneNow));
-  const closingWords = JSON.stringify(closingNow.question);
+  const closingNow = closingAll && closeAllPlan(visiblePanes.filter((pane) => closingAll.some(({ id, run }) => id === pane.id && runs[id] === run)).map(paneNow));
+  const closingWords = JSON.stringify(closingNow?.question);
   const endAsked = useRef(() => {});
   endAsked.current = () => {
+    if (!closingNow) return;
     for (const id of closingNow.ask) endPane(id);
     if (closingNow.stay.length) toast(stayedOpen(closingNow.stay.length));
   };
   // The same words keep the same question, so the dialog only goes back to Cancel when they change.
-  const closingQuestion = useMemo<Question | null>(() => closingNow.question && { ...closingNow.question, onConfirm: () => endAsked.current() }, [closingWords]); // eslint-disable-line react-hooks/exhaustive-deps
+  const closingQuestion = useMemo<Question | null>(() => closingNow?.question ? { ...closingNow.question, onConfirm: () => endAsked.current() } : null, [closingWords]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (!closingAll || closingQuestion) return;
+    if (!closingNow || closingQuestion) return;
     setClosingAll(null);
     if (closingNow.stay.length) toast(stayedOpen(closingNow.stay.length));
   }, [closingAll, closingQuestion]); // eslint-disable-line react-hooks/exhaustive-deps
