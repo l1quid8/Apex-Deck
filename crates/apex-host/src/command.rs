@@ -386,6 +386,12 @@ pub enum Command {
         host_id: String,
         name: String,
         folder: String,
+        #[serde(default)]
+        link_id: Option<String>,
+        #[serde(default)]
+        carrier_id: Option<String>,
+        #[serde(default)]
+        os: Option<String>,
     },
     PersonalMachineUnlink {
         assistant_id: String,
@@ -405,8 +411,27 @@ pub enum Command {
         assistant_id: String,
         assistant_host_id: String,
         folder: String,
+        #[serde(default)]
+        link_id: Option<String>,
+        #[serde(default)]
+        alfred_endpoint_id: Option<String>,
+        #[serde(default)]
+        alfred_addrs: Vec<String>,
     },
     PersonalMachineAllowed {},
+    PersonalRemoteProjectsSet {
+        assistant_id: String,
+        assistant_host_id: String,
+        projects: Vec<crate::personal_settings::AllowedRemoteProject>,
+    },
+    PersonalMachineDisallow {
+        assistant_id: String,
+        assistant_host_id: String,
+    },
+    PersonalLinkKey {
+        assistant_id: String,
+        assistant_host_id: String,
+    },
     PersonalExecuteLocal {
         assistant_id: String,
         assistant_host_id: String,
@@ -1631,6 +1656,8 @@ impl Command {
             | PersonalMachineUnlink { .. }
             | PersonalMachineClaim { .. }
             | PersonalMachineAllow { .. }
+            | PersonalRemoteProjectsSet { .. }
+            | PersonalMachineDisallow { .. }
             | PersonalBrowserSession { .. }
             | ComputerSetup { .. }
             | ComputerSetEnabled { .. }
@@ -1794,6 +1821,7 @@ impl Command {
             | PersonalPushRegister { .. }
             | PersonalMachineResult { .. }
             | PersonalMachineAllowed { .. }
+            | PersonalLinkKey { .. }
             | PersonalExecuteLocal { .. }
             | PersonalConnectors { .. }
             | PersonalBrowserView { .. }
@@ -2103,15 +2131,19 @@ impl Host {
     /// Session context is supplied by the authenticated transport, never from
     /// a command argument or durable room setting. This host does not execute UI.
     pub async fn call_from(self: &Arc<Self>, command: Command, caller: Caller) -> Result<Value, String> {
+        self.call_from_inner(command, caller, false).await
+    }
+
+    async fn call_from_inner(self: &Arc<Self>, command: Command, caller: Caller, from_device: bool) -> Result<Value, String> {
         #[cfg(feature="test-support")]
         if crate::test_support::isolated(self.data_dir())
             && !matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. }) {
-            return self.dispatch_command(command,caller).await;
+            return self.dispatch_command(command, caller, from_device).await;
         }
         #[cfg(all(debug_assertions, feature = "dev-hmr"))]
         if crate::dev_hmr::is_registered(self.data_dir()) {
             if crate::dev_hmr::admits_command(&command) {
-                return self.dispatch_command(command, caller).await;
+                return self.dispatch_command(command, caller, from_device).await;
             }
             return Err("Broker receipts and standalone backend stop are disabled in unprivileged Dev HMR mode.".into());
         }
@@ -2145,7 +2177,7 @@ impl Host {
             command if needs_receipt(&command)? => return Err("A protected provenance receipt from the installed Apex UI is required; local socket and CLI access do not establish human origin.".into()),
             command => command,
         };
-        let result=self.dispatch_command(command,caller).await;
+        let result=self.dispatch_command(command, caller, from_device).await;
         if let Some(key)=source_key {
             let folder=self.data_dir().to_path_buf();
             let reason=result.as_ref().err().cloned();
@@ -2162,6 +2194,23 @@ impl Host {
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
+        if matches!(
+            command,
+            Command::PersonalRemoteProjectsSet { .. }
+                | Command::PersonalMachineDisallow { .. }
+                | Command::PersonalLinkKey { .. }
+        ) {
+            return Err("Machine thread link permissions and keys can only be changed on this machine itself.".into());
+        }
+        if matches!(
+            &command,
+            Command::PersonalMachineAllow { link_id, alfred_endpoint_id, alfred_addrs, .. }
+                if link_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || alfred_endpoint_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || !alfred_addrs.is_empty()
+        ) {
+            return Err("Another device cannot add or change a thread link on this machine.".into());
+        }
         if matches!(command, Command::ProvenanceExecute { .. }) { return Err("A paired phone cannot execute desktop receipts".into()); }
         // Linux has no signed Mac broker. Preserve its existing public command
         // gate: ordinary reads/chat work, protected commands still need a receipt.
@@ -2173,27 +2222,27 @@ impl Host {
             // receipt to check here, so the machine's own folder list is the
             // authorization — see `apex-daemon allow-root`.
             if self.device_folder_command(&command)? {
-                return self.dispatch_command(command, caller).await;
+                return self.dispatch_command(command, caller, true).await;
             }
             // The daemon already checked this device's full grant, and it's all a receipt would prove here.
             if matches!(command, Command::PersonalBrowserSession {}) {
-                return self.dispatch_command(command, caller).await;
+                return self.dispatch_command(command, caller, true).await;
             }
-            return self.call_from(command, caller).await;
+            return self.call_from_inner(command, caller, true).await;
         }
         #[cfg(feature="test-support")]
-        if crate::test_support::isolated(self.data_dir()) { return self.dispatch_command(command, caller).await; }
+        if crate::test_support::isolated(self.data_dir()) { return self.dispatch_command(command, caller, true).await; }
         #[cfg(all(debug_assertions, feature = "dev-hmr"))]
-        if crate::dev_hmr::is_registered(self.data_dir()) { return self.call_from(command, caller).await; }
+        if crate::dev_hmr::is_registered(self.data_dir()) { return self.call_from_inner(command, caller, true).await; }
         let assistant_room = match intent["args"]["id"].as_str() {
             Some(id) => self.assistant_tasks.execution(id).map_err(|e| e.to_string())?.is_some(),
             None => false,
         };
         let protected = command.requires_provenance() || (assistant_room && matches!(command, Command::RoomPost { .. } | Command::RoomPostTo { .. } | Command::RoomTurn { .. }));
-        if !protected { return self.call_from(command, caller).await; }
+        if !protected { return self.call_from_inner(command, caller, true).await; }
         let folder = self.data_dir().to_path_buf();
         let receipt = blocking(move || apex_provenance::io::consume_device(&folder, &endpoint, &session, request_id, intent, assistant_room)).await?;
-        let result = self.dispatch_command(command, caller).await;
+        let result = self.dispatch_command(command, caller, true).await;
         let folder = self.data_dir().to_path_buf();
         let reason = result.as_ref().err().cloned();
         blocking(move || apex_provenance::io::finish(&folder, &receipt.key, reason.as_deref())).await
@@ -2212,6 +2261,23 @@ impl Host {
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
+        if matches!(
+            command,
+            Command::PersonalRemoteProjectsSet { .. }
+                | Command::PersonalMachineDisallow { .. }
+                | Command::PersonalLinkKey { .. }
+        ) {
+            return Err("Machine thread link permissions and keys can only be changed on this machine itself.".into());
+        }
+        if matches!(
+            &command,
+            Command::PersonalMachineAllow { link_id, alfred_endpoint_id, alfred_addrs, .. }
+                if link_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || alfred_endpoint_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || !alfred_addrs.is_empty()
+        ) {
+            return Err("Another device cannot add or change a thread link on this machine.".into());
+        }
         if matches!(command, Command::ProvenanceExecute { .. }) {
             return Err("A paired phone cannot execute desktop receipts".into());
         }
@@ -2228,7 +2294,7 @@ impl Host {
                 // Folder picks retain the machine's explicit allowed-root
                 // boundary; that allow-list never supplies raise authority.
                 self.device_folder_command(&command)?;
-                self.dispatch_command(command, caller).await
+                self.dispatch_command(command, caller, true).await
             }
         }
     }
@@ -2256,7 +2322,7 @@ impl Host {
                 return self.call_from(command, caller).await;
             }
         }
-        self.dispatch_command(command, caller).await
+        self.dispatch_command(command, caller, false).await
     }
 
     // Tests of downstream behavior explicitly assume a previously verified UI
@@ -2269,6 +2335,7 @@ impl Host {
         self.dispatch_command(
             command,
             Caller::in_process(apex_core::GeneratedUiCapability::Unsupported),
+            false,
         )
         .await
     }
@@ -2278,7 +2345,7 @@ impl Host {
         command: Command,
         capability: apex_core::GeneratedUiCapability,
     ) -> Result<Value, String> {
-        self.dispatch_command(command, Caller::in_process(capability))
+        self.dispatch_command(command, Caller::in_process(capability), false)
             .await
     }
     /// As if the installed UI's proof had been checked, for the connection
@@ -2296,6 +2363,7 @@ impl Host {
                 session: Some(Arc::from(session)),
                 cancel: None,
             },
+            false,
         )
         .await
     }
@@ -2303,6 +2371,7 @@ impl Host {
         self: &Arc<Self>,
         command: Command,
         caller: Caller,
+        from_device: bool,
     ) -> Result<Value, String> {
         use Command::*;
         let capability = caller.capability;
@@ -2652,7 +2721,18 @@ impl Host {
                 host_id,
                 name,
                 folder,
-            } => reply(self.personal_machine_link(&assistant_id, &host_id, &name, &folder)?),
+                link_id,
+                carrier_id,
+                os,
+            } => reply(self.personal_machine_link_with(
+                &assistant_id,
+                &host_id,
+                &name,
+                &folder,
+                link_id.as_deref(),
+                carrier_id.as_deref(),
+                os.as_deref(),
+            )?),
             PersonalMachineUnlink {
                 assistant_id,
                 host_id,
@@ -2670,16 +2750,85 @@ impl Host {
                 assistant_id,
                 assistant_host_id,
                 folder,
+                link_id,
+                alfred_endpoint_id,
+                alfred_addrs,
             } => {
                 let host = Arc::clone(self);
                 reply(
                     blocking(move || {
-                        host.personal_machine_allow(&assistant_id, &assistant_host_id, &folder)
+                        if from_device {
+                            host.personal_machine_allow_from_device(
+                                &assistant_id,
+                                &assistant_host_id,
+                                &folder,
+                                link_id.as_deref(),
+                                alfred_endpoint_id.as_deref(),
+                                &alfred_addrs,
+                            )
+                        } else {
+                            host.personal_machine_allow_with_link(
+                                &assistant_id,
+                                &assistant_host_id,
+                                &folder,
+                                link_id.as_deref(),
+                                alfred_endpoint_id.as_deref(),
+                                alfred_addrs,
+                            )
+                        }
                     })
                     .await?,
                 )
             }
             PersonalMachineAllowed {} => reply(self.personal_machine_allowed()?),
+            PersonalRemoteProjectsSet {
+                assistant_id,
+                assistant_host_id,
+                projects,
+            } => {
+                if from_device {
+                    return Err("Machine thread link permissions can only be changed on this machine itself.".into());
+                }
+                let host = Arc::clone(self);
+                reply(
+                    blocking(move || {
+                        host.personal_remote_projects_set(
+                            &assistant_id,
+                            &assistant_host_id,
+                            projects,
+                        )
+                    })
+                    .await?,
+                )
+            }
+            PersonalMachineDisallow {
+                assistant_id,
+                assistant_host_id,
+            } => {
+                if from_device {
+                    return Err("Turning off a remote assistant can only be done on this machine itself.".into());
+                }
+                let host = Arc::clone(self);
+                reply(
+                    blocking(move || {
+                        host.personal_machine_disallow(&assistant_id, &assistant_host_id)
+                    })
+                    .await?,
+                )
+            }
+            PersonalLinkKey {
+                assistant_id,
+                assistant_host_id,
+            } => {
+                if from_device {
+                    return Err("Machine link keys can only be read on this machine itself.".into());
+                }
+                let host = Arc::clone(self);
+                reply(
+                    blocking(move || host.personal_link_key(&assistant_id, &assistant_host_id))
+                        .await?,
+                )
+            }
             PersonalExecuteLocal {
                 assistant_id,
                 assistant_host_id,
@@ -4373,8 +4522,11 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 321);
+        assert_eq!(names.len(), 324);
         for name in [
+            "personal_remote_projects_set",
+            "personal_machine_disallow",
+            "personal_link_key",
             "worktree_managed",
             "folder_create",
             "settings_telemetry_layer_set",

@@ -1349,6 +1349,61 @@ impl AssistantTasks {
         save_mutation(&self.inner,&mut document,before)?;Ok(count)
     }
 
+    /// When this machine turns off a remote assistant, cancel every unstarted
+    /// task owned by that remote assistant and mark any already-started task as
+    /// detached so it carries on as an ordinary thread without reporting back.
+    pub(crate) fn cancel_unstarted_for_remote_owner(
+        &self,
+        assistant: &crate::personal_workspace::AssistantRef,
+        reason: &str,
+    ) -> Result<(Vec<String>, Vec<String>, std::collections::BTreeSet<String>), TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let at = now_ms();
+        let mut cancelled = Vec::new();
+        let mut detached = Vec::new();
+        let mut workspaces = std::collections::BTreeSet::new();
+        for task in document.tasks.values_mut().filter(|task| {
+            task.lineage
+                .as_ref()
+                .is_some_and(|lineage| lineage.assistant == *assistant)
+        }) {
+            if matches!(
+                task.status,
+                TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Failed | TaskStatus::Interrupted
+            ) {
+                continue;
+            }
+            if task.attempts.is_empty() {
+                task.status = TaskStatus::Cancelled;
+                task.control.desired_state = DesiredState::Cancelled;
+                task.control.control_revision += 1;
+                task.revision += 1;
+                task.updated_at_ms = at;
+                task.result = Some(reason.to_owned());
+                cancelled.push(task.id.clone());
+                workspaces.insert(task.workspace_id.clone());
+            } else {
+                let data = task.result_data.get_or_insert_with(|| serde_json::json!({}));
+                if !data.is_object() {
+                    *data = serde_json::json!({});
+                }
+                if data["remoteDetached"].as_bool() != Some(true) {
+                    data["remoteDetached"] = serde_json::json!(true);
+                    data["remoteDetachedAtMs"] = serde_json::json!(at);
+                    task.revision += 1;
+                    task.updated_at_ms = at;
+                }
+                detached.push(task.id.clone());
+                workspaces.insert(task.workspace_id.clone());
+            }
+        }
+        if !cancelled.is_empty() || !detached.is_empty() {
+            save_mutation(&self.inner, &mut document, before)?;
+        }
+        Ok((cancelled, detached, workspaces))
+    }
+
 
 
     pub fn execution(&self, thread_id: &str) -> Result<Option<ExecutionEntry>, TaskError> {

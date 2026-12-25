@@ -399,6 +399,10 @@ pub struct PersonalAssistant {
     /// Other machines this assistant may run things on, and where.
     #[serde(default)]
     pub machines: Vec<MachineLink>,
+    /// Remote thread jobs waiting on, sent to, or tracked on linked machines.
+    /// Stored here so Alfred's reply announcement and the job commit in one save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_jobs: Vec<crate::personal_remote::RemoteJob>,
     /// Phones that get its notices as pushes.
     #[serde(default)]
     pub push_devices: Vec<PushDevice>,
@@ -430,6 +434,18 @@ pub struct MachineLink {
     pub folder: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confined_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<crate::personal_remote::RemoteProjectInfo>,
+    #[serde(default)]
+    pub threads_capable: bool,
 }
 
 /// Where a reply's outside words came from.
@@ -542,6 +558,9 @@ pub struct FrozenDelegation {
     /// one question Deck asked), so admission needn't re-read work intent.
     #[serde(default)]
     pub human_confirmed: bool,
+    /// Present when this frozen delegation targets a linked remote machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<crate::personal_remote::FrozenRemoteDelegation>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -969,6 +988,7 @@ impl PersonalAssistant {
     /// Settled events beyond the limit are dropped oldest first. Pending ones never are.
     fn prune_events(&mut self) {
         let mut referenced: std::collections::BTreeSet<_> = self.tasks.iter().map(|task|task.from_event.clone()).collect();
+        referenced.extend(self.remote_jobs.iter().filter(|job| !job.state.is_terminal()).map(|job| job.source_event_id.clone()));
         referenced.extend(self.responsibilities.iter().filter(|r| r.live()).map(|r| r.source_event_id.clone()));
         if let Some(draft) = &self.responsibility_draft { referenced.insert(draft.source_event_id.clone()); }
         // The task ledger can still contain an unreleased gate after source
@@ -1140,6 +1160,8 @@ pub struct PersonalAssistantView {
     pub costs: Vec<CostEntry>,
     #[serde(default)]
     pub machines: Vec<MachineLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_jobs: Vec<crate::personal_remote::RemoteJob>,
     #[serde(default)]
     pub push_devices: Vec<PushDevice>,
     #[serde(default)]
@@ -1188,6 +1210,7 @@ impl From<&PersonalAssistant> for PersonalAssistantView {
             notices: a.notices.clone(),
             costs: a.costs.clone(),
             machines: a.machines.clone(),
+            remote_jobs: a.remote_jobs.clone(),
             push_devices: a.push_devices.clone(),
             announcement_receipts: a.announcement_receipts.clone(),
             pending_handoffs: a.pending_handoffs.clone(),
@@ -1421,7 +1444,7 @@ impl crate::Host {
                 look: None, timezone: utc(), utc_offset_minutes: 0, quiet_hours: None,
                 modes: ActionModes::default(), permissions: permissions::PermissionPolicy::default(), conversation_from: 0, rules: vec![], budget: Budget::default(), privacy: Privacy::default(),
                 context_budget_chars: default_context_budget(), facts: vec![], schedules: vec![], notices: vec![], costs: vec![],
-                machines: vec![], push_devices: vec![], announcement_receipts: Default::default(),
+                machines: vec![], remote_jobs: vec![], push_devices: vec![], announcement_receipts: Default::default(),
                 pending_handoffs: vec![],
             };
             let mut assistant = assistant;

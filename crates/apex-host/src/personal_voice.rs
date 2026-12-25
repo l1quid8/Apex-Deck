@@ -19,6 +19,7 @@ impl Host {
             // Share the personal lock with publication/release and the task
             // claim. This includes already-published, never-started children.
             self.assistant_tasks.cancel_unstarted_announcements(id,event_id).map_err(|e|e.to_string())?;
+            crate::personal_remote::cancel_unstarted_remote_jobs_for_event(a, event_id, now());
             a.post("system","update","Reply stopped by you. Any project work that had not started was cancelled.".into(),None,Some(event_id.into()),now());
             a.counters.event+=1;
             a.events.push(PersonalEvent{id:format!("pe-{}",a.counters.event),request_id:request.into(),source:EventSource::Internal{what},received_at:now(),state:EventState::Done,attempts:0,error:None,spend_approved:false,computer_started:false, admin_started:false,saved_reply:None});

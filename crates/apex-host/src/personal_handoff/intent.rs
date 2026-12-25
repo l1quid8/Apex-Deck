@@ -327,16 +327,109 @@ fn tidy_title(raw: &str) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
+/// A linked machine that the human may name in a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineCandidate {
+    pub host_id: String,
+    pub name: String,
+    pub os: Option<String>,
+}
+
+/// Which linked machine the human's words selected, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineChoice {
+    None,
+    One(String),
+    Ambiguous(Vec<String>),
+}
+
+/// Match a machine from the human's own words: the link's name, plus "Mac",
+/// "MacBook" and "laptop" for macOS ("laptop" counts ONLY when exactly one Mac
+/// is linked), and "PC", "Windows" and "Windows machine" for Windows.
+pub fn machine_pick(text: &str, machines: &[MachineCandidate]) -> MachineChoice {
+    if machines.is_empty() {
+        return MachineChoice::None;
+    }
+    let folded = fold(text);
+    // 1. Exact link name matches win over generic OS cues.
+    let by_name: Vec<&MachineCandidate> = machines
+        .iter()
+        .filter(|m| {
+            let name = fold(m.name.trim());
+            !name.is_empty() && phrase_occurs(&folded, &name)
+        })
+        .collect();
+    if by_name.len() == 1 {
+        return MachineChoice::One(by_name[0].host_id.clone());
+    }
+    if by_name.len() > 1 {
+        // Prefer the longest matching name when one name contains another ("MacBook Pro" vs "MacBook").
+        let longest = by_name.iter().map(|m| m.name.trim().len()).max().unwrap_or(0);
+        let best: Vec<&MachineCandidate> = by_name
+            .iter()
+            .copied()
+            .filter(|m| m.name.trim().len() == longest)
+            .collect();
+        if best.len() == 1 {
+            return MachineChoice::One(best[0].host_id.clone());
+        }
+        return MachineChoice::Ambiguous(best.into_iter().map(|m| m.name.clone()).collect());
+    }
+
+    // 2. OS cues: "mac", "macbook", "laptop" (only when exactly 1 Mac is linked);
+    //    "pc", "windows", "windows machine" for Windows.
+    let mac_count = machines
+        .iter()
+        .filter(|m| m.os.as_deref().is_some_and(|os| os.eq_ignore_ascii_case("macos")))
+        .count();
+    let wants_mac = phrase_occurs(&folded, "mac")
+        || phrase_occurs(&folded, "macbook")
+        || (mac_count == 1 && phrase_occurs(&folded, "laptop"));
+    let wants_windows = phrase_occurs(&folded, "windows machine")
+        || phrase_occurs(&folded, "windows")
+        || phrase_occurs(&folded, "pc");
+
+    let mut matched: Vec<&MachineCandidate> = Vec::new();
+    for m in machines {
+        let is_mac = m.os.as_deref().is_some_and(|os| os.eq_ignore_ascii_case("macos"));
+        let is_win = m.os.as_deref().is_some_and(|os| os.eq_ignore_ascii_case("windows"));
+        if (wants_mac && is_mac) || (wants_windows && is_win) {
+            matched.push(m);
+        }
+    }
+    match matched.as_slice() {
+        [] => MachineChoice::None,
+        [one] => MachineChoice::One(one.host_id.clone()),
+        many => MachineChoice::Ambiguous(many.iter().map(|m| m.name.clone()).collect()),
+    }
+}
+
+/// Every distinct project id named in `text` ("in apex-deck", "for hem", "on tiles").
+pub fn project_picks(text: &str, projects: &[Named]) -> Vec<String> {
+    let folded = fold(text);
+    let mut ids = Vec::new();
+    for p in projects {
+        let name = fold(&p.name);
+        if name.is_empty() {
+            continue;
+        }
+        let matched = ["in ", "for ", "on ", "to ", "at "]
+            .iter()
+            .any(|cue| phrase_occurs(&folded, &format!("{cue}{name}")))
+            || folded.trim_start().starts_with(&format!("{name},"))
+            || folded.trim_start().starts_with(&format!("{name}:"))
+            || folded.contains(&format!("{name}/"));
+        if matched && !ids.contains(&p.id) {
+            ids.push(p.id.clone());
+        }
+    }
+    ids
+}
+
 /// "in apex-deck", "for hem", "on tiles": a project the human named.
 pub fn project_pick(text: &str, projects: &[Named]) -> Option<String> {
-    let folded = fold(text);
-    let found = projects.iter().filter(|p| {
-        let name = fold(&p.name);
-        ["in ", "for ", "on ", "to ", "at "].iter().any(|cue| phrase_occurs(&folded, &format!("{cue}{name}")))
-            || folded.trim_start().starts_with(&format!("{name},")) || folded.trim_start().starts_with(&format!("{name}:"))
-            || folded.contains(&format!("{name}/"))
-    }).collect::<Vec<_>>();
-    (found.len() == 1).then(|| found[0].id.clone())
+    let found = project_picks(text, projects);
+    (found.len() == 1).then(|| found[0].clone())
 }
 
 /// A whole-message answer that names exactly one of `choices` ("apex-deck",

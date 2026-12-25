@@ -1154,23 +1154,160 @@ impl Host {
         room.and_then(|room| room.snapshot.participants.iter().find(|profile| profile.id.to_string() == id).map(|profile| profile.display_name.clone())).unwrap_or(id)
     }
 
-    /// The project's saved name, or its folder name.
+    /// The project's saved name, or its folder name (local projects only).
     pub(crate) fn delegation_project(&self, project: &crate::personal_workspace::ProjectRef) -> String {
         let saved = self.session().ok().flatten().and_then(|session| session.workspaces).unwrap_or_default();
         let name = saved.iter().find(|ws| ws["id"].as_str() == Some(&project.workspace_id)).and_then(|ws| ws["name"].as_str()).map(str::to_owned);
         name.unwrap_or_else(|| std::path::Path::new(&project.cwd).file_name().map_or_else(|| project.cwd.clone(), |name| name.to_string_lossy().into_owned()))
     }
 
-    /// Capture identity without connecting a project. The saved preparation
-    /// reserves a stable owner for a coordinator that does not exist yet.
-    /// `require_intent` is false only for a job the host itself resolved from
-    /// the human's words or that the human confirmed by tapping Start.
-    fn capture_personal_handoff(&self,a:&PersonalAssistant,event_id:&str,project:&crate::personal_workspace::ProjectRef,outside:bool,require_intent:bool)->Result<(crate::assistant_tasks::TaskOwner,u64,bool),String> {
-        if outside || a.archived_at.is_some() || project.host_id!=a.host_id {return Err("I had read other content just now, so I can't start work from this reply.".into());}
-        let event=a.events.iter().find(|e|e.id==event_id).ok_or("your original message is no longer available.")?;
-        let EventSource::Human {text,..}=&event.source else {return Err("only your own message can start work.".into());};
-        if !a.messages.iter().any(|m|m.role=="human" && m.event_id.as_deref()==Some(event_id) && m.legacy.is_none() && m.text==*text) {return Err("only your own message can start work.".into());}
-        if require_intent && !crate::personal_handoff::intent::requests_work(text) {return Err("your message didn't ask me to start anything.".into());}
+    /// Project display label for either a local project or a remote machine
+    /// project. Never calls `Path::file_name` on a remote path.
+    pub(crate) fn delegation_project_for(&self, assistant: &PersonalAssistant, project: &crate::personal_workspace::ProjectRef) -> String {
+        if project.host_id != assistant.host_id {
+            return crate::personal_remote::remote_project_label(assistant, project);
+        }
+        self.delegation_project(project)
+    }
+
+    fn validate_remote_workers(
+        rp: &crate::personal_remote::RemoteProjectInfo,
+        destination: &crate::assistant_tasks::TaskDestination,
+        mode: crate::assistant_tasks::TaskMode,
+    ) -> Result<(), String> {
+        if !matches!(mode, crate::assistant_tasks::TaskMode::Isolated | crate::assistant_tasks::TaskMode::ReadOnly) {
+            return Err("Remote jobs only allow isolated or read-only mode.".into());
+        }
+        if destination.workers.is_empty() || destination.workers.len() > 10 {
+            return Err("Choose between 1 and 10 workers.".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for id in &destination.workers {
+            if id.trim().is_empty() || !seen.insert(id.as_str()) {
+                return Err("Worker list contains an empty or duplicate id.".into());
+            }
+        }
+        if destination.new_thread {
+            for id in &destination.workers {
+                let agent = rp
+                    .agents
+                    .iter()
+                    .find(|a| a.id == *id)
+                    .ok_or_else(|| format!("Worker `{id}` is not a saved agent on that machine."))?;
+                if mode == crate::assistant_tasks::TaskMode::Isolated && !agent.isolated_capable {
+                    return Err(format!("{} can't work in a separate copy.", agent.name));
+                }
+            }
+            return Ok(());
+        }
+        let thread_id = destination
+            .thread_id
+            .as_deref()
+            .ok_or("Choose an existing thread or a new thread.")?;
+        let thread = rp
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .ok_or("That thread is not available on the remote project.")?;
+        for id in &destination.workers {
+            if !thread.workers.iter().any(|w| w.id == *id) {
+                return Err(format!("Worker `{id}` is not in that remote thread."));
+            }
+        }
+        if mode == crate::assistant_tasks::TaskMode::Isolated {
+            if let Some(blocked) = thread.workers.iter().find(|w| !w.isolated_capable) {
+                return Err(format!("{} can't work in a separate copy.", blocked.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Capture identity without connecting a project. Local projects keep the
+    /// exact present path; remote projects validate the linked machine project
+    /// and freeze Alfred's ceiling for atomic `RemoteJob` creation.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_personal_handoff(
+        &self,
+        a: &PersonalAssistant,
+        event_id: &str,
+        project: &crate::personal_workspace::ProjectRef,
+        destination: &crate::assistant_tasks::TaskDestination,
+        mode: crate::assistant_tasks::TaskMode,
+        outside: bool,
+        require_intent: bool,
+        reply_cost_micros: u64,
+    ) -> Result<(crate::assistant_tasks::TaskOwner, u64, bool, Option<crate::personal_remote::FrozenRemoteDelegation>), String> {
+        if outside || a.archived_at.is_some() {
+            return Err("I had read other content just now, so I can't start work from this reply.".into());
+        }
+        let event = a.events.iter().find(|e| e.id == event_id).ok_or("your original message is no longer available.")?;
+        if event.state == EventState::Failed || reply_stopped(a, event_id) {
+            return Err("The originating reply was stopped or failed.".into());
+        }
+        let EventSource::Human { text, .. } = &event.source else {
+            return Err("only your own message can start work.".into());
+        };
+        if !a.messages.iter().any(|m| m.role == "human" && m.event_id.as_deref() == Some(event_id) && m.legacy.is_none() && m.outside.is_none() && m.text == *text) {
+            return Err("only your own message can start work.".into());
+        }
+        if require_intent && !crate::personal_handoff::intent::requests_work(text) {
+            return Err("your message didn't ask me to start anything.".into());
+        }
+        if project.host_id != a.host_id {
+            if a.paused {
+                return Err("I'm paused, so I can't start work.".into());
+            }
+            let (link, rp) = crate::personal_remote::find_remote_project(a, project)
+                .ok_or("that remote project isn't enabled on a linked machine.")?;
+            let link_id = link
+                .link_id
+                .clone()
+                .filter(|id| crate::personal_remote::is_valid_link_id(id))
+                .ok_or("That machine isn't linked for threads.")?;
+            let effective_mode = crate::assistant_delegation::human_handoff_mode(text, mode);
+            if a.workspace_config_version.is_some()
+                && a.profile.as_ref().is_some_and(|p| p.access == apex_core::Access::Read)
+                && effective_mode != crate::assistant_tasks::TaskMode::ReadOnly
+            {
+                return Err("This assistant's saved Project tools access is read-only.".into());
+            }
+            Self::validate_remote_workers(rp, destination, effective_mode)?;
+            let at = now();
+            let (budget_day, spend_limit_micros) = if let Some(limit) = a.budget.daily_limit_micros {
+                let day = a.local_day_start(at);
+                let spent = self.effective_personal_spent_today(a, at).saturating_add(reply_cost_micros);
+                let remaining = limit.saturating_sub(spent);
+                if remaining == 0 {
+                    return Err("Today's daily budget is exhausted. Change the budget before delegating.".into());
+                }
+                (Some(day), Some(remaining))
+            } else {
+                (None, None)
+            };
+            let standing = crate::personal::permissions::full_access(a) && !a.paused && a.archived_at.is_none();
+            let ceiling = crate::personal_remote::AlfredCeiling::from_assistant(
+                a,
+                effective_mode,
+                &destination.workers,
+                standing,
+                budget_day,
+                spend_limit_micros,
+            );
+            ceiling.check_mode(effective_mode)?;
+            ceiling.check_workers(&destination.workers)?;
+            let owner = crate::assistant_tasks::TaskOwner {
+                workspace_id: project.workspace_id.clone(),
+                cwd: project.cwd.clone(),
+                host_id: project.host_id.clone(),
+                conversation_id: format!("remote-{}-{event_id}", project.workspace_id),
+            };
+            return Ok((
+                owner,
+                1,
+                standing,
+                Some(crate::personal_remote::FrozenRemoteDelegation { link_id, ceiling }),
+            ));
+        }
         let binding=a.projects.iter().find(|b|b.project==*project && b.tools!=crate::personal_workspace::ProjectTools::Off).ok_or("that project isn't assigned to me.")?;
         if self.validate_project_binding(a,binding.clone())?.project!=*project {return Err("Project identity changed.".into());}
         let standing=crate::personal::permissions::full_access(a) && binding.tools==crate::personal_workspace::ProjectTools::Full;
@@ -1180,7 +1317,7 @@ impl Host {
             // the desktop and phone recognise it as this project's coordinator.
             None=>(crate::assistant_tasks::TaskOwner {workspace_id:project.workspace_id.clone(),cwd:project.cwd.clone(),host_id:self.coordinator_host_for(project)?,conversation_id:format!("apex-agent-{}-{event_id}",project.workspace_id)},1),
         };
-        Ok((owner,revision,standing))
+        Ok((owner,revision,standing,None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1243,23 +1380,31 @@ impl Host {
             EventSource::Human{text,..}=>Some(text.as_str()), _=>None,
         });
         let reference=crate::personal_workspace::AssistantRef {host_id:initial.host_id.clone(),assistant_id:assistant_id.into()};
+        let reply_cost_micros = cost.micros.unwrap_or(0);
         if let Some((project,destination,brief,mode))=resolved {
             let delegation_id=format!("{event_id}:0");
-            match self.capture_personal_handoff(&initial,event_id,&project,false,false) {
-                Ok((owner,revision,standing_allowed))=>frozen.push(crate::personal::FrozenDelegation {
+            match self.capture_personal_handoff(&initial,event_id,&project,&destination,mode,false,false,reply_cost_micros) {
+                Ok((owner,revision,standing_allowed,remote))=>frozen.push(crate::personal::FrozenDelegation {
                     request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,
                     brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),
-                    owner,revision,standing_allowed,human_confirmed:false,
+                    owner,revision,standing_allowed,human_confirmed:false,remote,
                 }),
                 Err(error)=>{handoff_failed=true;reply.reply=format!("I couldn't start that job: {error}");}
             }
         }
+        // Resolve the human's machine choice against ALL proposed delegations
+        // BEFORE admitting any single job (Correction 7).
+        if several {
+            let proposed_projects: Vec<_> = reply.delegations.iter().take(3).map(|d| d.project.clone()).collect();
+            if let Err(question) = self.check_multi_delegation_machine_choice(&initial, event_id, &proposed_projects) {
+                reply.delegations.clear();
+                reply.bad_delegations = 0;
+                host_written = true;
+                reply.reply = question;
+            }
+        }
         for (index,proposed) in reply.delegations.iter().take(3).enumerate() {
             let delegation_id=format!("{event_id}:{index}");
-            let (owner,revision,standing_allowed)=match self.capture_personal_handoff(&initial,event_id,&proposed.project,seen.any(),true) {
-                Ok(captured)=>captured,
-                Err(error)=>{refusals.push(error);continue;}
-            };
             let mode=human_request.map_or(proposed.mode,|text|crate::assistant_delegation::human_handoff_mode(text,proposed.mode));
             // Several jobs at once get the single-job guards: your project, your
             // agents, and agents that can run the mode. Ids replace names here.
@@ -1267,12 +1412,16 @@ impl Host {
                 Ok(destination)=>destination,
                 Err(error)=>{refusals.push(error);continue;}
             };
+            let (owner,revision,standing_allowed,remote)=match self.capture_personal_handoff(&initial,event_id,&proposed.project,&destination,mode,seen.any(),true,reply_cost_micros) {
+                Ok(captured)=>captured,
+                Err(error)=>{refusals.push(error);continue;}
+            };
             frozen.push(crate::personal::FrozenDelegation {
                 request_id:crate::assistant_delegation::delegation_request_id(&reference,&delegation_id),delegation_id,
                 brief:proposed.brief.clone(),destination,mode,
                 review_criteria:proposed.review_criteria.clone(),project:proposed.project.clone(),
                 announcement_id:format!("ann-{event_id}:{index}"),
-                owner,revision,standing_allowed,human_confirmed:false,
+                owner,revision,standing_allowed,human_confirmed:false,remote,
             });
         }
         let mut text=reply.reply.trim().to_owned();
@@ -1324,10 +1473,14 @@ impl Host {
         if reply_stopped(&initial,event_id) || event.state==EventState::Failed {self.reconcile_personal_handoff_announcements()?;return Ok(());}
         if event.state==EventState::Done {self.reconcile_personal_handoff_announcements()?;return Ok(());}
         if !matches!(event.state,EventState::Received|EventState::Processing) {return Ok(());}
-        let mut admitted=Vec::new();let mut failures=Vec::new();
+        let mut admitted=Vec::new();let mut failures=Vec::new();let mut pending_remote=Vec::new();
         for frozen in &prepared.delegations {
             let current=self.personal_get(assistant_id)?;
             if reply_stopped(&current,event_id) || !current.events.iter().any(|e|e.id==event_id && matches!(e.state,EventState::Received|EventState::Processing)) {break;}
+            if frozen.remote.is_some() || frozen.project.host_id != current.host_id {
+                pending_remote.push(frozen.clone());
+                continue;
+            }
             let input=crate::assistant_delegation::DelegationInput {
                 assistant_id:assistant_id.into(),project:frozen.project.clone(),source_event_id:event_id.into(),delegation_id:frozen.delegation_id.clone(),
                 brief:frozen.brief.clone(),destination:frozen.destination.clone(),mode:frozen.mode,review_criteria:frozen.review_criteria.clone(),expected_revision:current.revision,
@@ -1383,28 +1536,118 @@ impl Host {
             let Some(event)=a.events.iter_mut().find(|e|e.id==event_id) else {return Ok(())};
             if !matches!(event.state,EventState::Received|EventState::Processing) || event.saved_reply.as_ref()!=Some(&prepared) {return Ok(());}
             let is_human = matches!(event.source, EventSource::Human { .. });
+            let human_original = match &event.source {
+                EventSource::Human { text, .. } => Some(text.clone()),
+                _ => None,
+            };
             event.state=EventState::Done;event.error=None;
             let at=now();
             if recovered_control {a.post("system","update","The worker is still waiting. Use its explicit Stop or Continue control.".into(),None,Some(event_id.into()),at);}
             if prepared.cost.purpose!="handoff" {a.add_cost(prepared.cost.clone());}
+            // Admit remote jobs in the SAME atomic save as Alfred's reply,
+            // never storing them in `AssistantTasks` on Alfred's host.
+            let mut all_admitted = admitted.clone();
+            let mut all_failures = failures.clone();
+            for frozen in &pending_remote {
+                let project_label = self.delegation_project_for(a, &frozen.project);
+                if let Some(existing) = a.remote_jobs.iter().find(|j| j.id == frozen.request_id) {
+                    if existing.matches_handoff(&frozen.project, event_id, &frozen.brief, &frozen.destination, frozen.mode) {
+                        all_admitted.push((frozen.clone(), existing.id.clone(), existing.ceiling.auto_start));
+                    } else {
+                        all_failures.push(format!("I couldn't start the job in {project_label}: A changed remote job cannot reuse an existing job id."));
+                    }
+                    continue;
+                }
+                let admit_result: Result<crate::personal_remote::RemoteJob, String> = (|| {
+                    let frozen_remote = frozen.remote.as_ref().ok_or("Remote delegation metadata is missing.")?;
+                    if a.paused {
+                        return Err("I'm paused, so I can't start work.".into());
+                    }
+                    let original_request = human_original
+                        .as_deref()
+                        .ok_or("Only a verified human message may start remote work.")?;
+                    if !a.messages.iter().any(|m| m.role == "human" && m.event_id.as_deref() == Some(event_id) && m.legacy.is_none() && m.outside.is_none() && m.text == original_request) {
+                        return Err("Only a verified human message may start remote work.".into());
+                    }
+                    let (link, rp) = crate::personal_remote::find_remote_project(a, &frozen.project)
+                        .ok_or("That remote project is no longer enabled on a linked machine.")?;
+                    if link.link_id.as_deref() != Some(frozen_remote.link_id.as_str()) {
+                        return Err("The remote machine's link changed before the job could be saved.".into());
+                    }
+                    Self::validate_remote_workers(rp, &frozen.destination, frozen.mode)?;
+                    let (budget_day, live_remaining) = if let Some(limit) = a.budget.daily_limit_micros {
+                        let day = a.local_day_start(at);
+                        let spent = self.effective_personal_spent_today(a, at);
+                        let rem = limit.saturating_sub(spent);
+                        if rem == 0 {
+                            return Err("Today's daily budget is exhausted or reserved.".into());
+                        }
+                        (Some(day), Some(rem))
+                    } else {
+                        (None, None)
+                    };
+                    let live_standing = crate::personal::permissions::full_access(a) && !a.paused && a.archived_at.is_none();
+                    let live_ceiling = crate::personal_remote::AlfredCeiling::from_assistant(
+                        a,
+                        frozen.mode,
+                        &frozen.destination.workers,
+                        live_standing,
+                        budget_day,
+                        live_remaining,
+                    );
+                    // Recovery may ONLY tighten Alfred's frozen ceiling, never loosen it.
+                    let effective_ceiling = frozen_remote.ceiling.tighten(&live_ceiling);
+                    effective_ceiling.check_mode(frozen.mode)?;
+                    effective_ceiling.check_workers(&frozen.destination.workers)?;
+                    Ok(crate::personal_remote::RemoteJob::new(crate::personal_remote::NewRemoteJob {
+                        id: frozen.request_id.clone(),
+                        link_id: frozen_remote.link_id.clone(),
+                        host_id: frozen.project.host_id.clone(),
+                        project: frozen.project.clone(),
+                        source_event_id: event_id.into(),
+                        delegation_id: frozen.delegation_id.clone(),
+                        announcement_id: frozen.announcement_id.clone(),
+                        original_request: original_request.to_owned(),
+                        brief: frozen.brief.clone(),
+                        destination: frozen.destination.clone(),
+                        mode: frozen.mode,
+                        review_criteria: frozen.review_criteria.clone(),
+                        spend_limit_micros: effective_ceiling.spend_limit_micros,
+                        budget_day: effective_ceiling.budget_day,
+                        ceiling: effective_ceiling,
+                        created_at: at,
+                    }))
+                })();
+                match admit_result {
+                    Ok(job) => {
+                        let auto_start = job.ceiling.auto_start;
+                        let job_id = job.id.clone();
+                        a.remote_jobs.push(job);
+                        all_admitted.push((frozen.clone(), job_id, auto_start));
+                    }
+                    Err(error) => {
+                        all_failures.push(format!("I couldn't start the job in {project_label}: {error}"));
+                    }
+                }
+            }
             // A host line in place of the reply keeps what was left out of it.
             let noted=|line:String|if prepared.dropped_notice.is_empty() {line} else {format!("{}\n\n{line}",prepared.dropped_notice)};
-            let text=if failures.is_empty() {prepared.reply.clone()} else if admitted.is_empty() {noted(failures.join("\n"))} else {format!("{}\n{}",prepared.reply,failures.join("\n"))};
+            let text=if all_failures.is_empty() {prepared.reply.clone()} else if all_admitted.is_empty() {noted(all_failures.join("\n"))} else {format!("{}\n{}",prepared.reply,all_failures.join("\n"))};
             // The publication referenced by gates always has a real message id.
             let text=if text.trim().is_empty() {"The project work is ready.".into()} else {text};
             // The model wrote its reply expecting the task to start. If the app
             // turns the task down, that reply would claim work that never began.
-            let refused=if admitted.is_empty() {proposed_task.as_ref().and_then(|task|task_refusal(a,tools,task,room.as_ref()))} else {None};
+            let refused=if all_admitted.is_empty() {proposed_task.as_ref().and_then(|task|task_refusal(a,tools,task,room.as_ref()))} else {None};
             // The reason follows in the app's own "No task was made" line.
             let text=if refused.is_some() {noted("I couldn't start that, so nothing is running.".to_owned())} else {text};
-            if prepared.screen {a.post_outside(OutsideSource::Screen,text,Some(event_id.into()),at);} else {let kind=if refused.is_some() || prepared.handoff_failed || !failures.is_empty() {"delegation_failed"} else {"chat"};let task_id=if admitted.len()==1 {Some(admitted[0].1.clone())} else {None};a.post("assistant",kind,text,task_id,Some(event_id.into()),at);if prepared.read_outside {if let Some(posted)=a.messages.last_mut() {posted.outside=Some(OutsideSource::Report);}}}
+            if prepared.screen {a.post_outside(OutsideSource::Screen,text,Some(event_id.into()),at);} else {let kind=if refused.is_some() || prepared.handoff_failed || !all_failures.is_empty() {"delegation_failed"} else {"chat"};let task_id=if all_admitted.len()==1 {Some(all_admitted[0].1.clone())} else {None};a.post("assistant",kind,text,task_id,Some(event_id.into()),at);if prepared.read_outside {if let Some(posted)=a.messages.last_mut() {posted.outside=Some(OutsideSource::Report);}}}
             let message = a.messages.last_mut().expect("the reply was just appended");
             message.step_count = prepared.step_count;
             if message.text == prepared.reply {
                 message.next_steps.clone_from(&prepared.next_steps);
             }
             let message_id = message.id.clone();
-            for (frozen,task_id,_) in &admitted {
+            for (frozen,task_id,_) in &all_admitted {
                 a.announcement_receipts.insert(frozen.announcement_id.clone(),crate::personal::AnnouncementReceipt {task_id:task_id.clone(),message_id:message_id.clone()});
             }
             let allowed_facts: Vec<ProposedFact> = if prepared.outside {
@@ -1459,6 +1702,24 @@ impl Host {
     pub fn reconcile_personal_handoff_announcements(&self)->Result<(),String> {
         let tasks=self.assistant_tasks.list(None).map_err(|e|e.to_string())?;
         self.change_personal(|assistants| {
+            for a in assistants.iter_mut() {
+                let stopped_or_failed: Vec<String> = a
+                    .remote_jobs
+                    .iter()
+                    .filter(|j| !j.state.is_terminal())
+                    .map(|j| j.source_event_id.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .filter(|event_id| {
+                        reply_stopped(a, event_id)
+                            || a.events.iter().any(|e| &e.id == event_id && e.state == EventState::Failed)
+                            || a.archived_at.is_some()
+                    })
+                    .collect();
+                for event_id in stopped_or_failed {
+                    crate::personal_remote::cancel_unstarted_remote_jobs_for_event(a, &event_id, now());
+                }
+            }
             for snapshot in tasks {
                 let Some(gate)=snapshot.announcement_gate.as_ref() else {continue};
                 let Some(a)=assistants.iter().find(|a|a.id==gate.assistant_id) else {continue};
@@ -1477,13 +1738,36 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_resolved_personal_handoff(self:&Arc<Self>,assistant_id:&str,event_id:&str,brief:String,project:crate::personal_workspace::ProjectRef,destination:crate::assistant_tasks::TaskDestination,mode:crate::assistant_tasks::TaskMode,reply_text:String)->Result<String,String> {
+    pub(crate) fn commit_resolved_personal_handoff(self:&Arc<Self>,assistant_id:&str,event_id:&str,brief:String,project:crate::personal_workspace::ProjectRef,destination:crate::assistant_tasks::TaskDestination,mode:crate::assistant_tasks::TaskMode,reply_text:String)->Result<crate::personal_remote::HandoffOutcome,String> {
         let a=self.personal_get(assistant_id)?;
         let reference=crate::personal_workspace::AssistantRef {host_id:a.host_id.clone(),assistant_id:assistant_id.into()};
         let delegation_id=format!("{event_id}:0");let request_id=crate::assistant_delegation::delegation_request_id(&reference,&delegation_id);
-        if let Some((saved,task))=self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())? {
-            if saved.brief!=brief || saved.destination!=destination || saved.mode!=mode || saved.lineage.as_ref().is_none_or(|lineage|lineage.project!=project || lineage.source_event_id!=event_id || lineage.assistant!=reference) {return Err("This handoff already has a different destination or brief.".into());}
-            return Ok(task.id);
+        let lookup_outcome = |assistant: &PersonalAssistant| -> Result<Option<crate::personal_remote::HandoffOutcome>, String> {
+            if let Some((saved, task)) = self.assistant_tasks.handoff_for_request(&request_id).map_err(|e| e.to_string())? {
+                if saved.brief != brief || saved.destination != destination || saved.mode != mode || saved.lineage.as_ref().is_none_or(|lineage| lineage.project != project || lineage.source_event_id != event_id || lineage.assistant != reference) {
+                    return Err("This handoff already has a different destination or brief.".into());
+                }
+                let standing_trust = task.result_data.as_ref().is_some_and(|d| d["standingTrust"] == true);
+                return Ok(Some(crate::personal_remote::HandoffOutcome::LocalTask {
+                    task_id: task.id,
+                    task_revision: Some(task.revision),
+                    standing_trust,
+                }));
+            }
+            if let Some(job) = assistant.remote_jobs.iter().find(|j| j.id == request_id) {
+                if !job.matches_handoff(&project, event_id, &brief, &destination, mode) {
+                    return Err("This handoff already has a different destination or brief.".into());
+                }
+                return Ok(Some(crate::personal_remote::HandoffOutcome::RemoteJob {
+                    job_id: job.id.clone(),
+                    host_id: job.host_id.clone(),
+                    link_id: job.link_id.clone(),
+                }));
+            }
+            Ok(None)
+        };
+        if let Some(existing) = lookup_outcome(&a)? {
+            return Ok(existing);
         }
         let event=a.events.iter().find(|e|e.id==event_id).ok_or("Original request unavailable.")?;
         let EventSource::Human {text,..}=&event.source else {return Err("A handoff requires its original human request.".into())};
@@ -1491,33 +1775,40 @@ impl Host {
         let asked=text.clone();
         // A start the host made from the picker that admitted nothing (say the
         // worker was unavailable) must not lock the request: the corrected choice
-        // replaces it. Model replies and anything already admitted keep their
-        // saved recovery truth.
-        let admitted_any=|saved:&crate::personal::PreparedPersonalReply|->Result<bool,String> {
-            for id in &saved.delegated_request_ids {if self.assistant_tasks.handoff_for_request(id).map_err(|e|e.to_string())?.is_some() {return Ok(true)}}
+        // replaces it. Model replies and anything already admitted (local task
+        // OR remote job) keep their saved recovery truth.
+        let admitted_any=|assistant: &PersonalAssistant, saved:&crate::personal::PreparedPersonalReply|->Result<bool,String> {
+            for id in &saved.delegated_request_ids {
+                if self.assistant_tasks.handoff_for_request(id).map_err(|e|e.to_string())?.is_some()
+                    || assistant.remote_jobs.iter().any(|j| j.id == *id)
+                {
+                    return Ok(true);
+                }
+            }
             Ok(false)
         };
-        let failed_start=|e:&crate::personal::PersonalEvent|->Result<bool,String> {
+        let failed_start=|assistant: &PersonalAssistant, e:&crate::personal::PersonalEvent|->Result<bool,String> {
             match e.saved_reply.as_ref().filter(|saved|!saved.delegations.is_empty()) {
-                Some(saved) if saved.cost.purpose=="handoff" && e.state==EventState::Done => Ok(!admitted_any(saved)?),
+                Some(saved) if saved.cost.purpose=="handoff" && e.state==EventState::Done => Ok(!admitted_any(assistant, saved)?),
                 _=>Ok(false),
             }
         };
-        let retryable=failed_start(event)?;
+        let retryable=failed_start(&a, event)?;
         if let Some(saved)=event.saved_reply.as_ref().filter(|saved|!saved.delegations.is_empty() && !retryable) {
             let frozen=saved.delegations.first().unwrap();
             if frozen.project!=project || frozen.brief!=brief || frozen.destination!=destination || frozen.mode!=mode {return Err("This handoff already has a different saved preparation.".into());}
             self.recover_saved_reply(&WorkerTools::real(self.data_dir()),assistant_id,event_id,&asked,saved.clone(),context::Seen {screen:false,report:false})?;
-            return self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())?.map(|(_,task)|task.id).ok_or("The saved handoff could not be admitted.".into());
+            let latest = self.personal_get(assistant_id)?;
+            return lookup_outcome(&latest)?.ok_or("The saved handoff could not be admitted.".into());
         }
-        let (owner,revision,standing_allowed)=self.capture_personal_handoff(&a,event_id,&project,false,false)?;
-        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,handoff_failed:false,read_outside:false,needs_ok:false,waiting_reply:String::new(),dropped_notice:String::new(),delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief,destination,mode,review_criteria:vec![],project,announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed,human_confirmed:true}]};
+        let (owner,revision,standing_allowed,remote)=self.capture_personal_handoff(&a,event_id,&project,&destination,mode,false,false,0)?;
+        let prepared=crate::personal::PreparedPersonalReply {reply:reply_text,step_count:None,next_steps:vec![],cost:CostEntry {at:now(),purpose:"handoff".into(),kind:"text".into(),source:crate::personal::CostSource::Reported,micros:Some(0),input_tokens:None,output_tokens:None,bytes_out:0,endpoint:String::new()},remember:vec![],forget:vec![],helpers:vec![],proposed_task:None,proposed_schedule:None,screen:false,outside:false,handoff_failed:false,read_outside:false,needs_ok:false,waiting_reply:String::new(),dropped_notice:String::new(),delegated_request_ids:vec![request_id.clone()],delegations:vec![crate::personal::FrozenDelegation {delegation_id,request_id:request_id.clone(),brief:brief.clone(),destination:destination.clone(),mode,review_criteria:vec![],project:project.clone(),announcement_id:format!("ann-{event_id}:0"),owner,revision,standing_allowed,human_confirmed:true,remote}]};
         self.change_assistant(assistant_id,|a| {
             if reply_stopped(a,event_id) {return Err("Reply stopped by you.".into());}
+            let replace=retryable && a.events.iter().find(|e|e.id==event_id).is_some_and(|e|failed_start(a,e).unwrap_or(false));
             let e=a.events.iter_mut().find(|e|e.id==event_id).ok_or("Original request unavailable.")?;
             // Decide again under the lock: a concurrent start may have replaced or
             // admitted the preparation since it was inspected.
-            let replace=retryable && failed_start(e)?;
             if let Some(saved)=e.saved_reply.as_ref().filter(|s|!s.delegations.is_empty() && !replace) {if saved!=&prepared {return Err("This handoff already has a saved preparation.".into());}}
             else if replace {e.saved_reply=Some(prepared.clone());e.state=EventState::Processing;}
             else {if e.state!=EventState::Done {return Err("The original reply has not settled yet.".into());}e.saved_reply=Some(prepared.clone());e.state=EventState::Processing;}
@@ -1525,7 +1816,8 @@ impl Host {
         })?;
         let saved=self.personal_get(assistant_id)?.events.into_iter().find(|e|e.id==event_id).and_then(|e|e.saved_reply).ok_or("Saved handoff unavailable.")?;
         self.recover_saved_reply(&WorkerTools::real(self.data_dir()),assistant_id,event_id,&asked,saved,context::Seen {screen:false,report:false})?;
-        self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())?.map(|(_,task)|task.id).ok_or("The handoff could not be admitted; its failure is saved in the conversation.".into())
+        let latest = self.personal_get(assistant_id)?;
+        lookup_outcome(&latest)?.ok_or("The handoff could not be admitted; its failure is saved in the conversation.".into())
     }
 
     /// The gateway: everything is re-checked in one locked read right before
@@ -2165,6 +2457,7 @@ fn tick_assistant(assistant: &mut PersonalAssistant, local_id: &str, at: u64) ->
     }
 
     machine::expire_remote(assistant, local_id, at);
+    let remote_job_due = crate::personal_remote::expire_remote_jobs(assistant, at);
     let pushes = notify::deliver_due(assistant, at);
 
     let timers = assistant.tasks.iter().filter_map(|t| match (&t.status, &t.wait) { (TaskStatus::Waiting, Some(TaskWait::Timer { at })) => Some(*at), _ => None });
@@ -2172,7 +2465,7 @@ fn tick_assistant(assistant: &mut PersonalAssistant, local_id: &str, at: u64) ->
         .filter_map(|t| t.operation.as_ref()?.plan.as_ref()?.deadline_at)
         .flat_map(|d| [d.saturating_sub(AT_RISK_MS), d]).filter(|d| *d > at);
     let schedules = assistant.schedules.iter().filter(|s| s.status == ScheduleStatus::Active).filter_map(|s| s.next_at);
-    let next = timers.chain(deadlines).chain(schedules).chain(notify::next_due(assistant)).min();
+    let next = timers.chain(deadlines).chain(schedules).chain(notify::next_due(assistant)).chain(remote_job_due).min();
     (next, pushes)
 }
 

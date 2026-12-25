@@ -56,7 +56,25 @@ fn serialize_assistant_view<S: serde::Serializer>(assistant: &PersonalAssistant,
     crate::personal::PersonalAssistantView::from(assistant).serialize(serializer)
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteProjectTools {
+    #[default]
+    Ask,
+    Full,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AllowedRemoteProject {
+    pub workspace_id: String,
+    pub cwd: String,
+    pub tools: RemoteProjectTools,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineAllow {
     /// This machine's id, to link it on the assistant's host.
@@ -66,6 +84,82 @@ pub struct MachineAllow {
     /// The machine the assistant lives on.
     pub assistant_host_id: String,
     pub folder: String,
+    /// Random link identifier minted by this machine when linked for threads.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub link_id: String,
+    /// Alfred's host endpoint id, used by this machine's daemon carrier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alfred_endpoint_id: Option<String>,
+    /// Direct address hints for reaching Alfred's host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alfred_addrs: Vec<String>,
+    /// Projects on this machine that this assistant may start threads in.
+    /// Empty for legacy single-command allows, granting no right to start threads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<AllowedRemoteProject>,
+}
+
+impl MachineAllow {
+    pub fn has_thread_link(&self) -> bool {
+        !self.link_id.is_empty()
+            || self.alfred_endpoint_id.is_some()
+            || !self.alfred_addrs.is_empty()
+            || !self.projects.is_empty()
+    }
+}
+
+fn read_linux_trust_epoch(data_dir: &std::path::Path) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let bytes = std::fs::read(data_dir.join("host-trust.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if value["trusted"].as_bool() != Some(true) {
+        return None;
+    }
+    value["epoch"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn clean_alfred_addrs(addrs: Vec<String>) -> Result<Vec<String>, String> {
+    if addrs.len() > 32 {
+        return Err("Too many Alfred addresses.".into());
+    }
+    let mut cleaned = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return Err("Invalid Alfred address.".into());
+        }
+        if !cleaned.iter().any(|existing| existing == trimmed) {
+            cleaned.push(trimmed.to_owned());
+        }
+    }
+    Ok(cleaned)
+}
+
+fn expand_local_folder(folder: &str) -> Result<String, String> {
+    let folder = match folder.trim().strip_prefix("~/") {
+        Some(rest) => {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .ok_or("This machine has no home folder set.")?;
+            std::path::PathBuf::from(home).join(rest)
+        }
+        None => std::path::PathBuf::from(folder.trim()),
+    };
+    if !folder.is_absolute() {
+        return Err("The folder must be a full path on this machine.".into());
+    }
+    std::fs::create_dir_all(&folder).map_err(|e| format!("Could not make the folder: {e}"))?;
+    Ok(folder
+        .canonicalize()
+        .map_err(|e| format!("Could not open the folder: {e}"))?
+        .to_string_lossy()
+        .into_owned())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -270,21 +364,128 @@ impl crate::Host {
     /// Let the assistant use another machine, in one folder there, only
     /// while that machine is connected.
     pub fn personal_machine_link(&self, id: &str, host_id: &str, name: &str, folder: &str) -> Result<Changed, String> {
+        self.personal_machine_link_with(id, host_id, name, folder, None, None, None)
+    }
+
+    pub fn personal_machine_link_with(
+        &self,
+        id: &str,
+        host_id: &str,
+        name: &str,
+        folder: &str,
+        link_id: Option<&str>,
+        carrier_id: Option<&str>,
+        os: Option<&str>,
+    ) -> Result<Changed, String> {
         let (host_id, name, folder) = (host_id.trim(), name.trim(), folder.trim());
-        if host_id.is_empty() || name.is_empty() || name.len() > 64 || !folder.starts_with('/') { return Err("Linking a machine needs its id, a name and a full folder path.".into()); }
-        self.changed(id, |assistant| {
-            if host_id == assistant.host_id { return Err("The assistant already lives on this machine.".into()); }
+        if host_id.is_empty()
+            || !crate::personal_remote::bounded_id(host_id)
+            || name.is_empty()
+            || name.len() > 64
+            || name.chars().any(char::is_control)
+            || !crate::personal_remote::is_valid_remote_absolute_path(folder)
+        {
+            return Err("Linking a machine needs its id, a name and a full folder path.".into());
+        }
+        let link_id = match link_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(value) => {
+                if !crate::personal_remote::is_valid_link_id(value) {
+                    return Err("That machine link id is invalid.".into());
+                }
+                Some(value.to_owned())
+            }
+            None => None,
+        };
+        let carrier_id = match carrier_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(value) => {
+                if !crate::personal_remote::is_valid_endpoint_id(value) {
+                    return Err("That machine carrier id is invalid.".into());
+                }
+                if link_id.is_none() {
+                    return Err("A machine carrier id requires a link id.".into());
+                }
+                self.check_carrier_not_device(value)?;
+                Some(value.to_owned())
+            }
+            None => None,
+        };
+        let os = match os.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+            Some(value) if matches!(value.as_str(), "macos" | "windows" | "linux") => Some(value),
+            Some(_) => return Err("Machine OS must be macos, windows, or linux.".into()),
+            None => None,
+        };
+        let confined_epoch = link_id
+            .as_ref()
+            .and_then(|_| read_linux_trust_epoch(self.data_dir()));
+        let threads_capable = link_id.is_some() && carrier_id.is_some();
+        let _machine_guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let updated = self.change_personal(|assistants| {
+            // Ensure carrier_id and link_id are never shared across two different links.
+            if let Some(cid) = carrier_id.as_deref() {
+                if assistants.iter().any(|a| {
+                    a.machines.iter().any(|m| {
+                        !(a.id == id && m.host_id == host_id)
+                            && m.carrier_id.as_deref() == Some(cid)
+                    })
+                }) {
+                    return Err("That machine carrier key is already linked elsewhere.".into());
+                }
+            }
+            if let Some(lid) = link_id.as_deref() {
+                if assistants.iter().any(|a| {
+                    a.machines.iter().any(|m| {
+                        !(a.id == id && m.host_id == host_id)
+                            && m.link_id.as_deref() == Some(lid)
+                    })
+                }) {
+                    return Err("That machine link id is already in use.".into());
+                }
+            }
+            let assistant = assistants
+                .iter_mut()
+                .find(|a| a.id == id)
+                .ok_or("That assistant doesn't exist on this machine.")?;
+            if assistant.archived_at.is_some() {
+                return Err("This assistant is archived. Restore it before changing linked machines.".into());
+            }
+            if host_id == assistant.host_id {
+                return Err("The assistant already lives on this machine.".into());
+            }
+            let before = assistant.clone();
+            crate::personal_remote::settle_remote_jobs_for_unlinked_host(
+                assistant,
+                host_id,
+                link_id.as_deref(),
+                now(),
+            );
             assistant.machines.retain(|m| m.host_id != host_id);
-            assistant.machines.push(MachineLink { host_id: host_id.to_owned(), name: name.to_owned(), folder: folder.to_owned(), last_seen: None });
-            Ok(())
-        })
+            assistant.machines.push(MachineLink {
+                host_id: host_id.to_owned(),
+                name: name.to_owned(),
+                folder: folder.to_owned(),
+                last_seen: None,
+                link_id,
+                carrier_id,
+                os,
+                confined_epoch,
+                projects: Vec::new(),
+                threads_capable,
+            });
+            if *assistant != before {
+                assistant.revision += 1;
+            }
+            Ok(assistant.clone())
+        })?;
+        Ok(Changed { assistant: updated })
     }
 
     pub fn personal_machine_unlink(&self, id: &str, host_id: &str) -> Result<Changed, String> {
+        let _machine_guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.changed(id, |assistant| {
             let before = assistant.machines.len();
             assistant.machines.retain(|m| m.host_id != host_id);
             if before == assistant.machines.len() { return Err("That machine isn't linked.".into()); }
+            crate::personal_remote::settle_remote_jobs_for_unlinked_host(assistant, host_id, None, now());
             Ok(())
         })
     }
@@ -296,15 +497,121 @@ impl crate::Host {
     /// On this machine: let a remote assistant run commands here, in one
     /// folder. The remote host's approval is necessary but not enough.
     pub fn personal_machine_allow(&self, assistant_id: &str, assistant_host_id: &str, folder: &str) -> Result<MachineAllow, String> {
-        let folder = match folder.trim().strip_prefix("~/") {
-            Some(rest) => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("This machine has no home folder set.")?).join(rest),
-            None => std::path::PathBuf::from(folder.trim()),
+        self.personal_machine_allow_with_link(assistant_id, assistant_host_id, folder, None, None, Vec::new())
+    }
+
+    /// Local protected call: save either a legacy single-command allow (when no
+    /// thread-link fields are provided) or a thread-capable link (activating a
+    /// per-link key and starting with an empty project list).
+    pub fn personal_machine_allow_with_link(
+        &self,
+        assistant_id: &str,
+        assistant_host_id: &str,
+        folder: &str,
+        link_id: Option<&str>,
+        alfred_endpoint_id: Option<&str>,
+        alfred_addrs: Vec<String>,
+    ) -> Result<MachineAllow, String> {
+        let assistant_id = assistant_id.trim();
+        let assistant_host_id = assistant_host_id.trim();
+        if !crate::personal_remote::bounded_id(assistant_id)
+            || !crate::personal_remote::bounded_id(assistant_host_id)
+        {
+            return Err("Allowing an assistant needs its id and host id.".into());
+        }
+        let local_host_id = self.local_host_id()?;
+        let folder = expand_local_folder(folder)?;
+        let link_id = link_id.map(str::trim).filter(|s| !s.is_empty());
+        let alfred_endpoint_id = alfred_endpoint_id.map(str::trim).filter(|s| !s.is_empty());
+        let has_link_fields = link_id.is_some() || alfred_endpoint_id.is_some() || !alfred_addrs.is_empty();
+        let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (final_link_id, final_endpoint, final_addrs) = if has_link_fields {
+            let endpoint = alfred_endpoint_id
+                .filter(|id| crate::personal_remote::is_valid_endpoint_id(id))
+                .ok_or("Linking for threads requires Alfred's valid endpoint id.")?
+                .to_owned();
+            let addrs = clean_alfred_addrs(alfred_addrs)?;
+            let activated = self.activate_link_key_locked(assistant_id, assistant_host_id, link_id)?;
+            (activated, Some(endpoint), addrs)
+        } else {
+            self.remove_link_keys_locked(assistant_id, assistant_host_id)?;
+            (String::new(), None, Vec::new())
         };
-        if !folder.is_absolute() { return Err("The folder must be a full path on this machine.".into()); }
-        std::fs::create_dir_all(&folder).map_err(|e| format!("Could not make the folder: {e}"))?;
-        let folder = folder.canonicalize().map_err(|e| format!("Could not open the folder: {e}"))?.to_string_lossy().into_owned();
-        let allow = MachineAllow { host_id: self.local_host_id()?, assistant_id: assistant_id.into(), assistant_host_id: assistant_host_id.into(), folder };
+        let allow = MachineAllow {
+            host_id: local_host_id,
+            assistant_id: assistant_id.into(),
+            assistant_host_id: assistant_host_id.into(),
+            folder,
+            link_id: final_link_id,
+            alfred_endpoint_id: final_endpoint,
+            alfred_addrs: final_addrs,
+            projects: Vec::new(),
+        };
         let mut allows = self.machine_allows()?;
+        allows.allows.retain(|a| !(a.assistant_id == allow.assistant_id && a.assistant_host_id == allow.assistant_host_id));
+        allows.allows.push(allow.clone());
+        self.store().save_personal_machine(&allows)?;
+        Ok(allow)
+    }
+
+    /// Paired-device path for `personal_machine_allow`: keeps ONLY the legacy
+    /// single-command folder setting. Never lets another device add, keep alive
+    /// or widen projects or a thread link on this machine.
+    pub(crate) fn personal_machine_allow_from_device(
+        &self,
+        assistant_id: &str,
+        assistant_host_id: &str,
+        folder: &str,
+        link_id: Option<&str>,
+        alfred_endpoint_id: Option<&str>,
+        alfred_addrs: &[String],
+    ) -> Result<MachineAllow, String> {
+        if link_id.is_some_and(|s| !s.trim().is_empty())
+            || alfred_endpoint_id.is_some_and(|s| !s.trim().is_empty())
+            || !alfred_addrs.is_empty()
+        {
+            return Err("Another device cannot add or change a thread link on this machine.".into());
+        }
+        let assistant_id = assistant_id.trim();
+        let assistant_host_id = assistant_host_id.trim();
+        if !crate::personal_remote::bounded_id(assistant_id)
+            || !crate::personal_remote::bounded_id(assistant_host_id)
+        {
+            return Err("Allowing an assistant needs its id and host id.".into());
+        }
+        let local_host_id = self.local_host_id()?;
+        let folder = expand_local_folder(folder)?;
+        let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut allows = self.machine_allows()?;
+        if allows.allows.iter().any(|a| {
+            a.assistant_id == assistant_id
+                && a.assistant_host_id == assistant_host_id
+                && a.has_thread_link()
+        }) {
+            return Err(
+                "A paired device cannot modify or keep alive an existing thread link or project permission on this machine."
+                    .into(),
+            );
+        }
+        let ledger = self.store().personal_link_keys()?.unwrap_or_default();
+        if ledger.keys.iter().any(|k| {
+            k.active && k.assistant_id == assistant_id && k.assistant_host_id == assistant_host_id
+        }) {
+            return Err(
+                "A paired device cannot modify an assistant with an active thread link key on this machine."
+                    .into(),
+            );
+        }
+        let allow = MachineAllow {
+            host_id: local_host_id,
+            assistant_id: assistant_id.into(),
+            assistant_host_id: assistant_host_id.into(),
+            folder,
+            link_id: String::new(),
+            alfred_endpoint_id: None,
+            alfred_addrs: Vec::new(),
+            projects: Vec::new(),
+        };
         allows.allows.retain(|a| !(a.assistant_id == allow.assistant_id && a.assistant_host_id == allow.assistant_host_id));
         allows.allows.push(allow.clone());
         self.store().save_personal_machine(&allows)?;

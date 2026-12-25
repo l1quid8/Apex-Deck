@@ -638,7 +638,11 @@ test('desktop main daemon:send enforces this desktop\'s own saved host and tier 
     'personal_sendblue_test',
     'personal_sendblue_disconnect',
     'personal_machine_allow',
+    'personal_remote_projects_set',
+    'personal_machine_disallow',
   ]) {
+    assert.equal(mod.protectedCommands.has(cmd), true, `${cmd} must be protected`);
+    assert.equal(mod.pairedFullRemoteCommands.has(cmd), false, `${cmd} must never be in pairedFullRemoteCommands`);
     for (const hostId of ['h-full', 'h-ssh']) {
       replies.length = 0;
       await send(hostId, { id: 15, cmd, args: {} });
@@ -648,6 +652,7 @@ test('desktop main daemon:send enforces this desktop\'s own saved host and tier 
       assert.doesNotMatch(replies[0].frame.err, /pair this machine/i);
     }
   }
+  assert.equal(mod.pairedFullRemoteCommands.has('personal_link_key'), false, 'personal_link_key must never be in pairedFullRemoteCommands');
 
   // An invented protected personal_* command is refused on paired Full through daemon:send.
   mod.protectedCommands.add('personal_something_new');

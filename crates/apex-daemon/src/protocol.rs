@@ -912,6 +912,26 @@ where
                             _ if trust != Trust::Local && matches!(&*command, Command::AgentSkill { .. }) => {
                                 Err("not allowed from a remote connection".into())
                             }
+                            _ if trust != Trust::Local && matches!(
+                                &*command,
+                                Command::PersonalRemoteProjectsSet { .. }
+                                    | Command::PersonalMachineDisallow { .. }
+                                    | Command::PersonalLinkKey { .. }
+                            ) => {
+                                Err("Machine thread link permissions and keys can only be changed on this machine itself.".into())
+                            }
+                            _ if trust != Trust::Local && matches!(
+                                &*command,
+                                Command::PersonalMachineAllow { link_id, alfred_endpoint_id, alfred_addrs, .. }
+                                    if link_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                                        || alfred_endpoint_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                                        || !alfred_addrs.is_empty()
+                            ) => {
+                                Err("Another device cannot add or change a thread link on this machine.".into())
+                            }
+                            _ if trust == Trust::Token && matches!(&*command, Command::PersonalMachineAllow { .. }) => {
+                                Err("Machine permissions cannot be changed over a token connection.".into())
+                            }
                             _ if daemon.uses_linux_device_policy() && matches!(&*command, Command::PrintTurn { grant: Some(_), .. }) => {
                                 Err(apex_host::print_mode::exit_error(10, apex_host::print_grants::LINUX_UNAVAILABLE))
                             }

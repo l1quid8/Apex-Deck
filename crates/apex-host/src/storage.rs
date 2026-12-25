@@ -34,6 +34,15 @@ impl VersionedDocument for MachineGrantsDocument {
     }];
 }
 
+#[derive(Serialize, Deserialize)]
+struct PersonalLinkKeysDocument {
+    version: u32,
+    #[serde(flatten)]
+    keys: crate::personal_remote::PersonalLinkKeys,
+}
+
+impl VersionedDocument for PersonalLinkKeysDocument {}
+
 impl VersionedDocument for crate::personal::PersonalDocument {
     const FIRST_VERSION: u32 = 0;
     const MIGRATIONS: &'static [crate::authority_file::Migration] = &[|bytes| {
@@ -875,6 +884,17 @@ impl Store {
     pub fn save_personal_machine(&self, allows: &crate::personal_settings::MachineAllows) -> Result<(), String> {
         MachineGrantsDocument { version: 1, grants: allows.clone() }
             .write_to(&self.root.join("personal-machine.json")).map_err(|e| e.to_string())
+    }
+
+    /// Per-link carrier keys kept in their own protected ledger on this machine.
+    pub fn personal_link_keys(&self) -> Result<Option<crate::personal_remote::PersonalLinkKeys>, String> {
+        PersonalLinkKeysDocument::read_optional(&self.root.join("personal-link-keys-v1.json"))
+            .map(|doc| doc.map(|d| d.keys)).map_err(|e| e.to_string())
+    }
+
+    pub fn save_personal_link_keys(&self, keys: &crate::personal_remote::PersonalLinkKeys) -> Result<(), String> {
+        PersonalLinkKeysDocument { version: 1, keys: keys.clone() }
+            .write_to(&self.root.join("personal-link-keys-v1.json")).map_err(|e| e.to_string())
     }
 
     /// The folder every saved file lives in.

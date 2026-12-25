@@ -134,6 +134,10 @@ pub struct HandoffSelectReceipt {
     pub draft: Option<PendingHandoff>,
     pub task_id: Option<String>,
     pub task_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<crate::personal_remote::HandoffOutcome>,
     pub duplicate: bool,
 }
 
@@ -421,6 +425,7 @@ mod tests {
             notices: vec![],
             costs: vec![],
             machines: vec![],
+            remote_jobs: vec![],
             push_devices: vec![],
             announcement_receipts: Default::default(),
             archived_at: None,
@@ -481,6 +486,7 @@ mod tests {
             notices: vec![],
             costs: vec![],
             machines: vec![],
+            remote_jobs: vec![],
             push_devices: vec![],
             announcement_receipts: Default::default(),
             archived_at: None,
@@ -561,6 +567,7 @@ mod tests {
             notices: vec![],
             costs: vec![],
             machines: vec![],
+            remote_jobs: vec![],
             push_devices: vec![],
             announcement_receipts: Default::default(),
             archived_at: None,
@@ -641,6 +648,7 @@ mod tests {
             notices: vec![],
             costs: vec![],
             machines: vec![],
+            remote_jobs: vec![],
             push_devices: vec![],
             announcement_receipts: Default::default(),
             archived_at: None,
@@ -758,6 +766,8 @@ impl crate::Host {
         let kind=classify_plain_reply(text);
         let tasks=self.assistant_tasks.list(None).map_err(|e|e.to_string())?.into_iter().filter(|t|t.lineage.as_ref().is_some_and(|l|l.assistant.assistant_id==assistant.id&&l.assistant.host_id==assistant.host_id)
             && !matches!(t.status,crate::assistant_tasks::TaskStatus::Done|crate::assistant_tasks::TaskStatus::Cancelled|crate::assistant_tasks::TaskStatus::Failed|crate::assistant_tasks::TaskStatus::Interrupted|crate::assistant_tasks::TaskStatus::ReadyForReview|crate::assistant_tasks::TaskStatus::Applying)).collect::<Vec<_>>();
+        let remote_jobs=assistant.remote_jobs.iter().filter(|j|!j.state.is_terminal() && j.stop_requested_at.is_none()).cloned().collect::<Vec<_>>();
+        let active_count=tasks.len()+remote_jobs.len();
         // A handoff still being set up is the open question, so a cancel goes to
         // it first. Cancelling a draft starts and stops nothing.
         let pending=assistant.pending_handoffs.len()==1;
@@ -768,15 +778,14 @@ impl crate::Host {
             let draft=&assistant.pending_handoffs[0];
             self.personal_reply_cancel(&assistant.id,&format!("draft-stop:{}",event.id),&draft.source_event_id)?;
             self.change_assistant(&assistant.id,|a|{a.pending_handoffs.retain(|d|d.id!=draft.id);Ok(())})?;
-            Some(if tasks.is_empty() {"The pending handoff was cancelled. No worker was started."} else {"The pending handoff was cancelled. No worker was started for it, and your other task is unchanged."}.into())
+            Some(if active_count==0 {"The pending handoff was cancelled. No worker was started."} else {"The pending handoff was cancelled. No worker was started for it, and your other task is unchanged."}.into())
         } else if follow.is_some() {
             follow
-        } else if kind!=PlainReply::Other && !tasks.is_empty() {
+        } else if kind!=PlainReply::Other && active_count>0 {
             if pending {
                 Some("Choose whether you mean the pending handoff or the active task before changing either.".into())
-            } else if tasks.len()!=1 {Some("Choose which task you mean before stopping or continuing it.".into())}
-            else {
-                let task=&tasks[0];
+            } else if active_count!=1 {Some("Choose which task you mean before stopping or continuing it.".into())}
+            else if let Some(task)=tasks.first() {
                 let question=if kind==PlainReply::Continue {self.personal_handoff_question_impl(&assistant.id,&task.id)?} else {None};
                 if kind==PlainReply::Continue && question.as_ref().is_none_or(|q|!q.can_continue) {
                     // A yes with no worker question waiting is for Alfred (say, to his offer).
@@ -784,6 +793,14 @@ impl crate::Host {
                 }
                 let receipt=self.personal_handoff_control_impl(HandoffControlInput{assistant_id:assistant.id.clone(),request_id:format!("plain:{}",event.id),task_id:task.id.clone(),expected_task_revision:task.revision,action:if kind==PlainReply::Stop {HandoffControlAction::Stop}else{HandoffControlAction::Continue},question_id:question.as_ref().map(|q|q.question_id.clone()),expected_question_revision:question.as_ref().map(|q|q.question_revision),destination:None,confirmation:None}).await?;
                 Some(match receipt.outcome {ControlOutcome::Stopped=>"The task has stopped.",ControlOutcome::Stopping=>"The task is stopping; cleanup has not finished.",ControlOutcome::Continued=>"Your answer reached the waiting worker.",_=>"The task had already settled."}.into())
+            } else {
+                let remote=&remote_jobs[0];
+                if kind==PlainReply::Continue {
+                    return Ok(false);
+                }
+                let (_,settled)=self.stop_remote_job(&assistant.id,&remote.id)?;
+                let machine=crate::personal_remote::remote_machine_name(assistant,&remote.host_id);
+                Some(if settled {format!("The remote job on {machine} has stopped.")} else {format!("Stopping the remote job on {machine}.")})
             }
         } else if pending {
             let draft=&assistant.pending_handoffs[0];
@@ -855,11 +872,19 @@ impl crate::Host {
             let remembered_project:ProjectRef=serde_json::from_value(saved["project"].clone()).ok()?;
             if project.as_ref()!=Some(&remembered_project) {return None}
             let destination:TaskDestination=serde_json::from_value(saved["destination"].clone()).ok()?;
+            if remembered_project.host_id != assistant.host_id {
+                let (_, rp) = crate::personal_remote::find_remote_project(&assistant, &remembered_project)?;
+                if destination.new_thread {
+                    return destination.workers.iter().all(|id| rp.agents.iter().any(|a| &a.id == id)).then_some(destination);
+                }
+                let thread = rp.threads.iter().find(|t| destination.thread_id.as_ref() == Some(&t.id))?;
+                return destination.workers.iter().all(|id| thread.workers.iter().any(|w| &w.id == id)).then_some(destination);
+            }
             let room=rooms.iter().find(|r|r.project==remembered_project&&destination.thread_id.as_ref()==Some(&r.thread))?;
             destination.workers.iter().all(|id|room.workers.iter().any(|(worker,_)|worker==id)).then_some(destination)
         });
         let mut destination=proposed.destination.clone().or_else(||focused.filter(|r|project.as_ref()==Some(&r.project)).map(|r|TaskDestination{thread_id:Some(r.thread.clone()),workers:vec![],new_thread:false,new_thread_title:None})).or(remembered);
-        if let Some(destination)=destination.as_mut() {self.settle_destination_workers(&assistant,destination)?;}
+        if let Some(destination)=destination.as_mut() {self.settle_destination_workers_for(&assistant,project.as_ref(),destination)?;}
         let workers=destination.as_ref().map(|d|d.workers.as_slice()).unwrap_or_default();
         let Some(missing)=missing_slot_for(project.as_ref(),destination.as_ref(),workers) else {return Err("A complete destination should use ordinary delegation admission.".into())};
         let draft=PendingHandoff{id:format!("handoff-{event_id}"),revision:1,source_event_id:event_id.into(),original_request:text.clone(),brief:proposed.brief.clone(),mode:crate::assistant_delegation::human_handoff_mode(text,proposed.mode),project,destination,missing,plan:None,confirm_required:false,selection_event_ids:vec![],assistant_id:assistant.id.clone(),host_id:assistant.host_id.clone(),created_at_ms:crate::personal::now(),updated_at_ms:crate::personal::now()};
@@ -877,13 +902,31 @@ impl crate::Host {
     }
 
     fn checked_handoff_project(&self, assistant:&PersonalAssistant, project:&ProjectRef) -> Result<(),String> {
+        if project.host_id != assistant.host_id {
+            crate::personal_remote::find_remote_project(assistant, project)
+                .ok_or("Remote project is not available on a linked machine.")?;
+            return Ok(());
+        }
         let binding=assistant.projects.iter().find(|b|b.project==*project && b.tools!=crate::personal_workspace::ProjectTools::Off).ok_or("Project is not available to this assistant.")?;
         if self.validate_project_binding(assistant,binding.clone())?.project!=*project {return Err("Project identity changed.".into())} Ok(())
     }
 
     /// The workers admission accepts for this destination, or None while no
     /// thread is chosen yet.
-    fn destination_worker_choices(&self, assistant:&PersonalAssistant, destination:&TaskDestination) -> Result<Option<Vec<WorkerChoice>>,String> {
+    fn destination_worker_choices(&self, assistant:&PersonalAssistant, project: Option<&ProjectRef>, destination:&TaskDestination) -> Result<Option<Vec<WorkerChoice>>,String> {
+        if let Some(remote_project) = project.filter(|p| p.host_id != assistant.host_id) {
+            let Some((_, rp)) = crate::personal_remote::find_remote_project(assistant, remote_project) else {
+                return Ok(Some(Vec::new()));
+            };
+            if destination.new_thread {
+                return Ok(Some(rp.agents.iter().map(|a| WorkerChoice { id: a.id.clone(), name: a.name.clone() }).collect()));
+            }
+            let Some(thread) = destination.thread_id.as_deref() else { return Ok(None) };
+            let workers = rp.threads.iter().find(|t| t.id == thread)
+                .map(|t| t.workers.iter().map(|w| WorkerChoice { id: w.id.clone(), name: w.name.clone() }).collect())
+                .unwrap_or_default();
+            return Ok(Some(workers));
+        }
         if destination.new_thread {
             return Ok(Some(self.saved_handoff_profiles()?.into_iter().filter(|p|crate::personal_worker::endpoint_refusal(assistant,p).is_none())
                 .map(|p|WorkerChoice{id:p.id.to_string(),name:p.display_name}).collect()));
@@ -895,9 +938,9 @@ impl crate::Host {
 
     /// Replace Alfred's worker words with saved ids. If any word is unknown or
     /// ambiguous the list is cleared, so the worker question is asked instead.
-    pub(crate) fn settle_destination_workers(&self, assistant:&PersonalAssistant, destination:&mut TaskDestination) -> Result<(),String> {
+    pub(crate) fn settle_destination_workers_for(&self, assistant:&PersonalAssistant, project: Option<&ProjectRef>, destination:&mut TaskDestination) -> Result<(),String> {
         if destination.workers.is_empty() {return Ok(())}
-        let Some(choices)=self.destination_worker_choices(assistant,destination)? else {return Ok(())};
+        let Some(choices)=self.destination_worker_choices(assistant,project,destination)? else {return Ok(())};
         destination.workers=resolve_worker_words(&choices,&destination.workers).unwrap_or_default();
         Ok(())
     }
@@ -905,7 +948,51 @@ impl crate::Host {
     pub(crate) fn personal_handoff_options_impl(&self, assistant_id:&str,draft_id:&str) -> Result<HandoffOptions,String> {
         let assistant=self.personal_get(assistant_id)?;
         let draft=assistant.pending_handoffs.iter().find(|d|d.id==draft_id && d.assistant_id==assistant.id && d.host_id==assistant.host_id).ok_or("Draft is no longer available.")?;
-        let projects=assistant.projects.iter().filter(|b|self.checked_handoff_project(&assistant,&b.project).is_ok()).map(|b|ProjectChoice{project:b.project.clone(),label:std::path::Path::new(&b.project.cwd).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||b.project.cwd.clone())}).collect();
+        let mut projects: Vec<ProjectChoice>=assistant.projects.iter().filter(|b|self.checked_handoff_project(&assistant,&b.project).is_ok()).map(|b|ProjectChoice{project:b.project.clone(),label:std::path::Path::new(&b.project.cwd).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||b.project.cwd.clone())}).collect();
+        for link in &assistant.machines {
+            if !link.link_id.as_deref().is_some_and(crate::personal_remote::is_valid_link_id) {
+                continue;
+            }
+            for rp in &link.projects {
+                if !crate::personal_remote::is_valid_remote_absolute_path(&rp.cwd) {
+                    continue;
+                }
+                let label = if rp.name.trim().is_empty() { rp.workspace_id.clone() } else { rp.name.trim().to_owned() };
+                projects.push(ProjectChoice {
+                    project: ProjectRef { host_id: link.host_id.clone(), workspace_id: rp.workspace_id.clone(), cwd: rp.cwd.clone() },
+                    label,
+                });
+            }
+        }
+        if let Some(remote_project) = draft.project.as_ref().filter(|p| p.host_id != assistant.host_id) {
+            let Some((_, rp)) = crate::personal_remote::find_remote_project(&assistant, remote_project) else {
+                return Ok(HandoffOptions { projects, threads: vec![], workers: vec![] });
+            };
+            let threads = rp.threads.iter().map(|t| ThreadChoice { id: t.id.clone(), title: t.title.clone() }).collect();
+            let selected = if draft.destination.as_ref().is_some_and(|d| !d.new_thread) {
+                draft.destination.as_ref().and_then(|d| d.thread_id.as_ref())
+            } else {
+                None
+            };
+            let new_thread = draft.destination.as_ref().is_some_and(|d| d.new_thread);
+            let mut workers = Vec::<WorkerChoice>::new();
+            if !new_thread {
+                for rt in rp.threads.iter().filter(|t| selected.is_none_or(|id| id == &t.id)) {
+                    for w in &rt.workers {
+                        if !workers.iter().any(|existing| existing.id == w.id) {
+                            workers.push(WorkerChoice { id: w.id.clone(), name: w.name.clone() });
+                        }
+                    }
+                }
+            } else {
+                for agent in &rp.agents {
+                    if !workers.iter().any(|existing| existing.id == agent.id) {
+                        workers.push(WorkerChoice { id: agent.id.clone(), name: agent.name.clone() });
+                    }
+                }
+            }
+            return Ok(HandoffOptions { projects, threads, workers });
+        }
         let rooms=self.personal_rooms(&assistant)?.into_iter().filter(|r|draft.project.as_ref()==Some(&r.project)).collect::<Vec<_>>();
         let threads=rooms.iter().map(|r|ThreadChoice{id:r.thread.clone(),title:r.title.clone()}).collect();
         let selected=if draft.destination.as_ref().is_some_and(|d|!d.new_thread) {draft.destination.as_ref().and_then(|d|d.thread_id.as_ref())} else {None};
@@ -931,9 +1018,16 @@ impl crate::Host {
                 if previous!=input {return Err("Selection request id belongs to a different selection.".into())}
                 receipt.duplicate=true;return Ok(receipt);
             }
-            let task_id=self.personal_handoff_tap(&input.assistant_id,&input.draft_id,input.expected_draft_revision,input.selection==HandoffSelection::Confirm)?;
-            let task=match &task_id {Some(id)=>self.assistant_tasks.get(id).map_err(|e|e.to_string())?,None=>None};
-            let receipt=HandoffSelectReceipt{draft:None,task_id:task.as_ref().map(|t|t.id.clone()),task_revision:task.as_ref().map(|t|t.revision),duplicate:false};
+            let outcome=self.personal_handoff_tap(&input.assistant_id,&input.draft_id,input.expected_draft_revision,input.selection==HandoffSelection::Confirm)?;
+            let receipt=match outcome {
+                Some(ref out @ crate::personal_remote::HandoffOutcome::LocalTask { ref task_id, task_revision, .. }) => {
+                    HandoffSelectReceipt{draft:None,task_id:Some(task_id.clone()),task_revision,remote_job_id:None,outcome:Some(out.clone()),duplicate:false}
+                }
+                Some(ref out @ crate::personal_remote::HandoffOutcome::RemoteJob { ref job_id, .. }) => {
+                    HandoffSelectReceipt{draft:None,task_id:None,task_revision:None,remote_job_id:Some(job_id.clone()),outcome:Some(out.clone()),duplicate:false}
+                }
+                None => HandoffSelectReceipt{draft:None,task_id:None,task_revision:None,remote_job_id:None,outcome:None,duplicate:false},
+            };
             self.change_assistant(&input.assistant_id,|a|{
                 let records=a.extra.entry("handoffSelectReceipts").or_insert_with(||serde_json::json!({}));
                 records.as_object_mut().ok_or("Invalid selection receipts.")?.insert(receipt_key.clone(),serde_json::json!([input,receipt]));Ok(())
@@ -948,7 +1042,7 @@ impl crate::Host {
             let draft=snapshot.pending_handoffs.iter().find(|d|d.id==input.draft_id).ok_or("Draft not found.")?;
             let mut updated=apply_selection(&snapshot,draft,&input)?;
             if matches!(input.selection,HandoffSelection::Thread{..}|HandoffSelection::NewThread{..}) {
-                if let Some(destination)=updated.destination.as_mut() {self.settle_destination_workers(&snapshot,destination)?;}
+                if let Some(destination)=updated.destination.as_mut() {self.settle_destination_workers_for(&snapshot,updated.project.as_ref(),destination)?;}
             }
             if let Some(project)=&updated.project {self.checked_handoff_project(&snapshot,project)?;}
             let options=self.personal_handoff_options_impl(&input.assistant_id,&draft.id)?;
@@ -958,7 +1052,7 @@ impl crate::Host {
                 _=>{}
             }
             updated.revision+=1;updated.updated_at_ms=crate::personal::now();updated.selection_event_ids.push(input.request_id.clone());
-            let receipt=HandoffSelectReceipt{draft:Some(updated.clone()),task_id:None,task_revision:None,duplicate:false};
+            let receipt=HandoffSelectReceipt{draft:Some(updated.clone()),task_id:None,task_revision:None,remote_job_id:None,outcome:None,duplicate:false};
             self.change_assistant(&input.assistant_id,|a|{
                 let current=a.pending_handoffs.iter_mut().find(|d|d.id==input.draft_id).ok_or("Draft not found.")?;
                 if current.revision!=input.expected_draft_revision {return Err("Draft revision is stale.".into())} *current=updated.clone();
@@ -966,7 +1060,7 @@ impl crate::Host {
                 records.as_object_mut().ok_or("Invalid selection receipts.")?.insert(receipt_key.clone(),serde_json::json!([input,receipt]));Ok(())
             })?; receipt
         };
-        if receipt.task_id.is_some() {return Ok(receipt)}
+        if receipt.task_id.is_some() || receipt.remote_job_id.is_some() || receipt.outcome.is_some() {return Ok(receipt)}
         // A replayed selection cannot revive a handoff that was cancelled or set aside.
         if !self.personal_get(&input.assistant_id)?.pending_handoffs.iter().any(|d|d.id==input.draft_id) {return Err("That handoff was cancelled or replaced.".into())}
         let Some(draft)=receipt.draft.as_ref() else {return Ok(receipt)};
@@ -975,16 +1069,38 @@ impl crate::Host {
         if draft.missing!=HandoffSlot::Workers || missing_slot_for(Some(&project),Some(&destination),&destination.workers).is_some() {return Ok(receipt)}
         let named=self.personal_handoff_options_impl(&input.assistant_id,&draft.id)?;
         let team=destination.workers.iter().map(|id|named.workers.iter().find(|w|w.id==*id).map(|w|w.name.clone()).unwrap_or_else(||id.clone())).collect::<Vec<_>>();
-        let sentence=format!("I'll hand this to {} in {}.",team.join(" and "),std::path::Path::new(&project.cwd).file_name().map(|s|s.to_string_lossy().into_owned()).unwrap_or_else(||project.cwd.clone()));
-        let task_id=self.commit_resolved_personal_handoff(&input.assistant_id,&draft.source_event_id,draft.brief.clone(),project.clone(),destination,draft.mode,sentence)?;
-        let task=self.assistant_tasks.get(&task_id).map_err(|e|e.to_string())?.ok_or("Admitted task receipt is unavailable.")?;
-        receipt.task_id=Some(task.id);receipt.task_revision=Some(task.revision);receipt.draft=None;
-        self.change_assistant(&input.assistant_id,|a|{
-            a.pending_handoffs.retain(|d|d.id!=input.draft_id);
-            if !matches!(task.status,crate::assistant_tasks::TaskStatus::Proposed|crate::assistant_tasks::TaskStatus::NeedsClarification) {a.extra.insert("lastHandoffDestination".into(),serde_json::json!({"project":project,"destination":task.destination}));}
-            let records=a.extra.entry("handoffSelectReceipts").or_insert_with(||serde_json::json!({}));
-            records.as_object_mut().ok_or("Invalid selection receipts.")?.insert(receipt_key.clone(),serde_json::json!([input,receipt]));Ok(())
-        })?;Ok(receipt)
+        let project_label=self.delegation_project_for(&snapshot,&project);
+        let sentence=if project.host_id != snapshot.host_id {
+            format!("I'll hand this to {} in {} on {}.",team.join(" and "),project_label,crate::personal_remote::remote_machine_name(&snapshot,&project.host_id))
+        } else {
+            format!("I'll hand this to {} in {}.",team.join(" and "),project_label)
+        };
+        let outcome=self.commit_resolved_personal_handoff(&input.assistant_id,&draft.source_event_id,draft.brief.clone(),project.clone(),destination.clone(),draft.mode,sentence)?;
+        match &outcome {
+            crate::personal_remote::HandoffOutcome::LocalTask { task_id, .. } => {
+                let task=self.assistant_tasks.get(task_id).map_err(|e|e.to_string())?.ok_or("Admitted task receipt is unavailable.")?;
+                receipt.task_id=Some(task.id);receipt.task_revision=Some(task.revision);receipt.remote_job_id=None;receipt.outcome=Some(outcome.clone());receipt.draft=None;
+                let remember_dest=!matches!(task.status,crate::assistant_tasks::TaskStatus::Proposed|crate::assistant_tasks::TaskStatus::NeedsClarification);
+                self.change_assistant(&input.assistant_id,|a|{
+                    a.pending_handoffs.retain(|d|d.id!=input.draft_id);
+                    if remember_dest {a.extra.insert("lastHandoffDestination".into(),serde_json::json!({"project":project,"destination":task.destination}));}
+                    let records=a.extra.entry("handoffSelectReceipts").or_insert_with(||serde_json::json!({}));
+                    records.as_object_mut().ok_or("Invalid selection receipts.")?.insert(receipt_key.clone(),serde_json::json!([input,receipt]));Ok(())
+                })?;
+            }
+            crate::personal_remote::HandoffOutcome::RemoteJob { job_id, .. } => {
+                let latest=self.personal_get(&input.assistant_id)?;
+                let job=latest.remote_jobs.iter().find(|j|j.id==*job_id).cloned().ok_or("Admitted remote job receipt is unavailable.")?;
+                receipt.task_id=None;receipt.task_revision=None;receipt.remote_job_id=Some(job.id.clone());receipt.outcome=Some(outcome.clone());receipt.draft=None;
+                self.change_assistant(&input.assistant_id,|a|{
+                    a.pending_handoffs.retain(|d|d.id!=input.draft_id);
+                    a.extra.insert("lastHandoffDestination".into(),serde_json::json!({"project":project,"destination":job.destination}));
+                    let records=a.extra.entry("handoffSelectReceipts").or_insert_with(||serde_json::json!({}));
+                    records.as_object_mut().ok_or("Invalid selection receipts.")?.insert(receipt_key.clone(),serde_json::json!([input,receipt]));Ok(())
+                })?;
+            }
+        }
+        Ok(receipt)
     }
 
     pub(crate) fn personal_handoff_question_impl(self:&std::sync::Arc<Self>,assistant_id:&str,task_id:&str)->Result<Option<HandoffQuestion>,String> {
@@ -1006,16 +1122,49 @@ impl crate::Host {
     pub(crate) async fn personal_handoff_control_impl(self: &std::sync::Arc<Self>, input: HandoffControlInput) -> Result<HandoffControlReceipt, String> {
         if input.request_id.is_empty() || input.request_id.len() > 128 || !input.request_id.bytes().all(|b|b.is_ascii_alphanumeric() || b"-_:".contains(&b)) { return Err("Invalid control request id.".into()); }
         let assistant = self.personal_get(&input.assistant_id)?;
-        let task = self.assistant_tasks.get(&input.task_id).map_err(|e| e.to_string())?.ok_or("Task not found.")?;
-        let lineage = task.lineage.as_ref().ok_or("This task is not owned by a personal assistant.")?;
-        if lineage.assistant.assistant_id != assistant.id || lineage.assistant.host_id != assistant.host_id {
-            return Err("Task belongs to a different assistant or machine.".into());
-        }
         let receipt_key = format!("handoff-control:{}", input.request_id);
         if let Some(saved) = assistant.extra.get("handoffControlReceipts").and_then(|v|v.get(&receipt_key)) {
             let (previous, receipt): (HandoffControlInput, HandoffControlReceipt) = serde_json::from_value(saved.clone()).map_err(|e|e.to_string())?;
             if previous != input { return Err("Control request id already belongs to another action.".into()); }
             return Ok(receipt);
+        }
+        let Some(task) = self.assistant_tasks.get(&input.task_id).map_err(|e| e.to_string())? else {
+            if let Some(remote) = assistant.remote_jobs.iter().find(|j| j.id == input.task_id) {
+                if input.action != HandoffControlAction::Stop {
+                    return Err("Only Stop is supported for a remote job through this control.".into());
+                }
+                if remote.machine_revision != input.expected_task_revision {
+                    return Err("Remote job revision is stale.".into());
+                }
+                let (updated, settled) = self.stop_remote_job(&assistant.id, &remote.id)?;
+                let outcome = if settled {
+                    if updated.state == crate::personal_remote::RemoteJobState::Cancelled || updated.state == crate::personal_remote::RemoteJobState::Stopped {
+                        ControlOutcome::Stopped
+                    } else {
+                        ControlOutcome::AlreadySettled
+                    }
+                } else {
+                    ControlOutcome::Stopping
+                };
+                let receipt = HandoffControlReceipt {
+                    task_id: updated.id.clone(),
+                    control_revision: updated.machine_revision,
+                    run_id: updated.run_id.clone(),
+                    outcome,
+                    observed_progress: None,
+                };
+                self.change_assistant(&assistant.id, |current| {
+                    let records = current.extra.entry("handoffControlReceipts").or_insert_with(|| serde_json::json!({}));
+                    records.as_object_mut().ok_or("Invalid control receipt store.")?.insert(receipt_key.clone(), serde_json::json!([input, receipt]));
+                    Ok(())
+                })?;
+                return Ok(receipt);
+            }
+            return Err("Task not found.".into());
+        };
+        let lineage = task.lineage.as_ref().ok_or("This task is not owned by a personal assistant.")?;
+        if lineage.assistant.assistant_id != assistant.id || lineage.assistant.host_id != assistant.host_id {
+            return Err("Task belongs to a different assistant or machine.".into());
         }
         if task.revision != input.expected_task_revision { return Err("Task revision is stale.".into()); }
         if task.result_data.as_ref().is_some_and(|d|d["deletedAtMs"].is_number()) { return Err("Restore this task before acting.".into()); }

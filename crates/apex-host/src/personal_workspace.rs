@@ -360,7 +360,7 @@ impl Host {
         Ok(profile)
     }
 
-    fn validate_project_identity(&self, mut project: ProjectRef) -> Result<ProjectRef, String> {
+    pub(crate) fn validate_project_identity(&self, mut project: ProjectRef) -> Result<ProjectRef, String> {
         let local = self.local_host_id()?;
         let workspaces = self
             .session()?

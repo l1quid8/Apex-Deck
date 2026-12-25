@@ -69,6 +69,13 @@ export type AgentAppearance = {
  */
 export type AgentTool = "claude_code" | "codex" | "gemini" | "grok" | "muse";
 
+export type AllowedRemoteProject = {
+  cwd: string;
+  name?: string | null;
+  tools: RemoteProjectTools;
+  workspaceId: string;
+};
+
 /** Something the person chose "Always allow" for. Saved with the thread. */
 export type AllowedRule = {
   allowed_at?: number;
@@ -888,6 +895,8 @@ export type QuietHours = {
   /** "22:00" local time. */
   start: string;
 };
+
+export type RemoteProjectTools = "ask" | "full";
 
 /** One usage reset a provider granted. */
 export type ResetCredit = {
@@ -2163,9 +2172,12 @@ export type Command = {
 } | {
   args: {
     assistantId: string;
+    carrierId?: string | null;
     folder: string;
     hostId: string;
+    linkId?: string | null;
     name: string;
+    os?: string | null;
   };
   cmd: "personal_machine_link";
 } | {
@@ -2193,14 +2205,36 @@ export type Command = {
   cmd: "personal_machine_result";
 } | {
   args: {
+    alfredAddrs?: Array<string>;
+    alfredEndpointId?: string | null;
     assistantHostId: string;
     assistantId: string;
     folder: string;
+    linkId?: string | null;
   };
   cmd: "personal_machine_allow";
 } | {
   args: Record<string, never>;
   cmd: "personal_machine_allowed";
+} | {
+  args: {
+    assistantHostId: string;
+    assistantId: string;
+    projects: Array<AllowedRemoteProject>;
+  };
+  cmd: "personal_remote_projects_set";
+} | {
+  args: {
+    assistantHostId: string;
+    assistantId: string;
+  };
+  cmd: "personal_machine_disallow";
+} | {
+  args: {
+    assistantHostId: string;
+    assistantId: string;
+  };
+  cmd: "personal_link_key";
 } | {
   args: {
     assistantHostId: string;
@@ -4929,22 +4963,36 @@ export interface Commands {
     selection: HandoffSelection;
     slot: HandoffSlot;
   };
+  personal_link_key: {
+    assistantHostId: string;
+    assistantId: string;
+  };
   personal_list: Record<string, never>;
   personal_machine_allow: {
+    alfredAddrs?: Array<string>;
+    alfredEndpointId?: string | null;
     assistantHostId: string;
     assistantId: string;
     folder: string;
+    linkId?: string | null;
   };
   personal_machine_allowed: Record<string, never>;
   personal_machine_claim: {
     assistantId: string;
     hostId: string;
   };
+  personal_machine_disallow: {
+    assistantHostId: string;
+    assistantId: string;
+  };
   personal_machine_link: {
     assistantId: string;
+    carrierId?: string | null;
     folder: string;
     hostId: string;
+    linkId?: string | null;
     name: string;
+    os?: string | null;
   };
   personal_machine_result: {
     assistantId: string;
@@ -5035,6 +5083,11 @@ export interface Commands {
     emoji: string;
     enabled: boolean;
     messageId: string;
+  };
+  personal_remote_projects_set: {
+    assistantHostId: string;
+    assistantId: string;
+    projects: Array<AllowedRemoteProject>;
   };
   personal_reply_cancel: {
     assistantId: string;

@@ -140,11 +140,13 @@ fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profi
         }
     }
     let now=crate::personal::now();
-    let remaining=assistant.budget.daily_limit_micros.map(|limit|limit.saturating_sub(assistant.spent_today(now)));
+    let day=assistant.local_day_start(now);
+    let used=assistant.spent_today(now).saturating_add(crate::personal_remote::remote_budget_committed(assistant,day,None));
+    let remaining=assistant.budget.daily_limit_micros.map(|limit|limit.saturating_sub(used));
     if remaining==Some(0) {return Err("Today's daily budget is exhausted. Change the budget before delegating.".into())}
     Ok(Some(crate::assistant_tasks::StandingHandoffAuthority {
         policy_hash:standing_policy_hash(assistant),worker_hash:standing_worker_hash(profiles,mode),
-        budget_day:assistant.local_day_start(now),remaining_budget_micros:remaining,
+        budget_day:day,remaining_budget_micros:remaining,
         unknown_cost_accepted:assistant.budget.unknown_cost_ok,
     }))
 }
@@ -349,7 +351,10 @@ impl crate::host::Host {
     /// usage without copying it into the assistant's own provider-cost ledger.
     pub(crate) fn effective_personal_spent_today(&self, assistant: &PersonalAssistant, at: u64) -> u64 {
         let reference=AssistantRef {host_id:assistant.host_id.clone(),assistant_id:assistant.id.clone()};
-        assistant.spent_today(at).saturating_add(self.assistant_tasks.standing_spent_or_reserved(&reference,assistant.local_day_start(at)))
+        let day=assistant.local_day_start(at);
+        assistant.spent_today(at)
+            .saturating_add(self.assistant_tasks.standing_spent_or_reserved(&reference,day))
+            .saturating_add(crate::personal_remote::remote_budget_committed(assistant,day,None))
     }
 
     pub(crate) fn validate_standing_delegation(&self, task: &crate::assistant_tasks::AssistantTask) -> Result<(),String> {

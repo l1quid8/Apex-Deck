@@ -35,10 +35,18 @@ pub fn command_needs(command: &Command) -> Need {
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
         | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
         | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
-        | PersonalMachineResult { .. } | PersonalMachineAllow { .. } | PersonalMachineAllowed {} | PersonalExecuteLocal { .. }
+        | PersonalMachineResult { .. } | PersonalMachineAllowed {} | PersonalExecuteLocal { .. }
         | PersonalConnectors {} | PersonalBrowserSession {} | PersonalBrowserView { .. } | PersonalBrowserTakeOver { .. } | PersonalBrowserInput { .. }
         | BrowserTabs { .. } | BrowserTabOpen { .. } | BrowserTabClose { .. } | BrowserTabControl { .. } | BrowserTabShare { .. } | BrowserTabFrame { .. }
         | BrowserTabInput { .. } | BrowserTabResize { .. } | BrowserTabUpload { .. } | BrowserTabStop { .. } => Need::Paired,
+        // Paired devices may still set a single-command folder with personal_machine_allow,
+        // but may NEVER supply thread-link fields or touch thread project permissions or link keys.
+        PersonalMachineAllow { link_id, alfred_endpoint_id, alfred_addrs, .. }
+            if link_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || alfred_endpoint_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || !alfred_addrs.is_empty() => Need::Never,
+        PersonalMachineAllow { .. } => Need::Paired,
+        PersonalRemoteProjectsSet { .. } | PersonalMachineDisallow { .. } | PersonalLinkKey { .. } => Need::Never,
         AssistantHandoffPrepare { .. } | AssistantOverview { .. } | AssistantMessage { .. } | AssistantTaskAction { .. } | ProjectTaskLifecycle { .. } => Need::Paired,
         RoomState { .. } => Need::Paired,
         RoomDiff { .. } | RoomGitStatus { .. } | RoomReplyDecision { .. } | RoomReplyDecisionDismiss { .. } => Need::Paired,
@@ -386,6 +394,9 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalMachineResult { .. } => None,
         PersonalMachineAllow { .. } => None,
         PersonalMachineAllowed {} => None,
+        PersonalRemoteProjectsSet { .. } => None,
+        PersonalMachineDisallow { .. } => None,
+        PersonalLinkKey { .. } => None,
         PersonalExecuteLocal { .. } => None,
         PersonalConnectors {} => None,
         PersonalBrowserSession {} => None,
@@ -665,6 +676,9 @@ pub(crate) mod tests {
             ("personal_machine_result", true, json!({ "assistantId": "asst-1", "hostId": "mac", "taskId": "pt-1", "opId": "o" })),
             ("personal_machine_allow", true, json!({ "assistantId": "asst-1", "assistantHostId": "vps", "folder": "/x" })),
             ("personal_machine_allowed", true, json!({})),
+            ("personal_remote_projects_set", false, json!({ "assistantId": "asst-1", "assistantHostId": "vps", "projects": [] })),
+            ("personal_machine_disallow", false, json!({ "assistantId": "asst-1", "assistantHostId": "vps" })),
+            ("personal_link_key", false, json!({ "assistantId": "asst-1", "assistantHostId": "vps" })),
             ("personal_connectors", true, json!({})),
             ("personal_sendblue_status", true, json!({ "assistantId": "asst-1" })),
             ("personal_sendblue_configure", true, json!({ "assistantId": "asst-1", "sendblueNumber": "+15551234567", "ownerNumber": "+15559876543", "enabled": true, "notices": "urgent" })),
@@ -964,6 +978,19 @@ pub(crate) mod tests {
     fn a_paired_device_receives_every_event_but_quit() {
         for (event, paired) in events() {
             assert_eq!(may_receive(&event), paired, "{}", event.name());
+        }
+    }
+
+    #[test]
+    fn paired_device_cannot_pass_thread_link_fields_to_personal_machine_allow() {
+        for args in [
+            json!({ "assistantId": "asst-1", "assistantHostId": "vps", "folder": "/x", "linkId": "l1" }),
+            json!({ "assistantId": "asst-1", "assistantHostId": "vps", "folder": "/x", "alfredEndpointId": "a".repeat(64) }),
+            json!({ "assistantId": "asst-1", "assistantHostId": "vps", "folder": "/x", "alfredAddrs": ["127.0.0.1:9999"] }),
+        ] {
+            let cmd = Command::from_json(json!({ "cmd": "personal_machine_allow", "args": args })).unwrap();
+            assert_eq!(command_needs(&cmd), Need::Never);
+            assert!(allowed(&cmd).is_err());
         }
     }
 

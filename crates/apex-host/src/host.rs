@@ -282,6 +282,7 @@ pub struct Host {
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
     pub(crate) monitor_clock: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) personal_wake: Arc<tokio::sync::Notify>,
+    pub(crate) personal_remote: crate::personal_remote::PersonalRemoteState,
     pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// One stop signal per running personal-assistant operation, keyed `<assistant>:<task>`.
@@ -622,6 +623,7 @@ impl Host {
             monitor_wake: Arc::new(tokio::sync::Notify::new()),
             monitor_clock: Mutex::new(None),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
+            personal_remote: Default::default(),
             personal_worker: Mutex::new(None),
             responsibility_clock: Mutex::default(),
             personal_stops: Mutex::default(),
