@@ -18,6 +18,8 @@ import { CALL_ENGINES, CALL_VOICES, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOI
 import { AssistantCapabilities } from './AssistantCapabilitiesSection';
 import { CALL_LOOKS, voiceLabel } from './voice/callView';
 import { VoiceSampleButton } from './voice/VoiceSampleButton';
+import { AlfredSettings } from './alfred/AlfredSettings';
+import type { Place } from './alfred/useAlfred';
 import './assistant-editor.css';
 
 export type AssistantCreation = { workspaceVersion:4; name:string; folder:string; profile:ParticipantConfig; look:ReturnType<typeof createAssistantAppearance>; projects:AssistantProjectBinding[]; avatarDraftId?:string; avatarGenerationId?:string; avatarAssetId?:string; firstBrief?:string };
@@ -39,9 +41,15 @@ function preferencePatch(record:PersonalAssistantRecord|null,draft:PreferenceDra
  if(draft.contextChars!==base.contextChars){const count=Number(draft.contextChars);if(!Number.isSafeInteger(count)||count<=0)throw new Error('Context budget must be a positive whole number of characters.');patch.contextBudgetChars=count;}
  return patch;
 }
-type EditorProps = { backend:Backend; profiles:ParticipantConfig[]; disabledProviders?:string[]; lane?:PersonalLane; hostId:string; projects:Workspace[]; onCreate?:(input:AssistantCreation)=>Promise<AssistantRef|void>; onSaved?:(created?:AssistantRef)=>void; onCommitted?:()=>void;onArchived?:()=>void; onOpenMemory?:()=>void;onPopOut?:()=>void;onOpenBrowser?:()=>void; machinePicker?:ReactNode; machineName?:string;voiceSettings?:VoiceSettings;onVoiceSettings?:(settings:VoiceSettings)=>void };
-/** A single editor for creation and Settings. The captured revision is retained after conflicts. */
-export function AssistantEditor({backend,profiles,disabledProviders=[],lane,hostId,projects,onCreate,onSaved,onCommitted,onArchived,onOpenBrowser,onPopOut,machinePicker,machineName,voiceSettings,onVoiceSettings}:EditorProps) {
+type EditorProps = { backend:Backend; profiles:ParticipantConfig[]; disabledProviders?:string[]; lane?:PersonalLane; hostId:string; projects:Workspace[]; onCreate?:(input:AssistantCreation)=>Promise<AssistantRef|void>; onSaved?:(created?:AssistantRef)=>void; onCommitted?:()=>void;onArchived?:()=>void; onOpenMemory?:()=>void;onOpenPlace?:(place:Place)=>void;onOpenThread?:(threadId:string)=>void;onPopOut?:()=>void;onOpenBrowser?:()=>void; machinePicker?:ReactNode; machineName?:string;voiceSettings?:VoiceSettings;onVoiceSettings?:(settings:VoiceSettings)=>void };
+/** Settings for an assistant that exists; the setup form for a new one. */
+export function AssistantEditor(props:EditorProps) {
+ const {lane,backend,machineName,onOpenPlace,onOpenMemory,onOpenThread,onArchived}=props;
+ if(lane?.assistant)return <AlfredSettings key={lane.assistant.id} lane={lane} backend={backend} machineName={machineName??lane.hostName} open={place=>place==='memory'&&!onOpenPlace?onOpenMemory?.():onOpenPlace?.(place)} openThread={id=>onOpenThread?.(id)} onRemoved={onArchived}/>;
+ return <AssistantCreator {...props}/>;
+}
+/** The captured revision is retained after conflicts. */
+function AssistantCreator({backend,profiles,disabledProviders=[],lane,hostId,projects,onCreate,onSaved,onCommitted,onArchived,onOpenBrowser,onPopOut,machinePicker,machineName,voiceSettings,onVoiceSettings}:EditorProps) {
  const [original] = useState(lane?.assistant ?? null);
  const lifetime=useRef(0);
  useEffect(()=>{lifetime.current++;return()=>{lifetime.current++;};},[backend,hostId,lane?.assistant?.id]);

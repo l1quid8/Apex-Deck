@@ -1,0 +1,7 @@
+/* Narrow or large text: the list drops under the words instead of squeezing them. */
+.ph-app .al-row:has(>:is([aria-label=Model],[aria-label=Thinking])){flex-wrap:wrap}
+.ph-app .al-row:has(>:is([aria-label=Model],[aria-label=Thinking]))>.settings-label{flex:1 1 9em}
+/* A taller tap area for the link inside the sentence, without moving the words. */
+.ph-app .al-model-link{padding-block:13px;margin-block:-13px}
+.al-row>:is([aria-label=Model],[aria-label=Thinking]){min-width:160px}
+.ph-app .al-row:has(>[aria-label=Model])>.settings-label{flex-basis:4em}

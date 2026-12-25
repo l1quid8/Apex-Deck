@@ -1,0 +1,11 @@
+.al-advanced-list{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.al-advanced-new{display:flex;flex-direction:column;gap:6px;min-width:0}
+.al-advanced-new input{width:100%}
+.al-advanced-new small{color:var(--danger);font-size:12px}
+.al-advanced-addresses>.al-row{border-top:1px solid var(--line)}
+.ph-app .al-advanced-new small{font-size:13px}
+.ph-app .al-advanced-list .al-chip>button{width:44px;height:44px}
+.al-advanced-list .al-chip{border-radius:22px}
+.al-advanced-remove .al-confirm{margin:0 14px 14px}
+.ph-app .al-advanced-remove .al-confirm{margin:0 0 13px}
+.al-advanced-add .al-button{display:inline-flex;align-items:center;gap:6px}

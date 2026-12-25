@@ -1,0 +1,6 @@
+.al-mac-form{display:flex;flex-direction:column;gap:8px;width:100%;min-width:0}
+.al-mac-form input{width:100%}
+.al-mac-actions{display:flex;flex-wrap:wrap;gap:8px}
+.al-mac-confirm{padding:0 16px 12px}
+.al-mac-confirm>.al-confirm{margin:0}
+.ph-app .al-mac-confirm{padding:0 0 12px}

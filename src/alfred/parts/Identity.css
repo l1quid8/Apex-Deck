@@ -1,0 +1,11 @@
+.al-identity-photo{position:relative;flex:none;display:grid;place-items:center;width:48px;height:48px;padding:0;border:0;border-radius:12px;background:none}
+.al-identity-photo .identicon{--cell:6px;width:48px;height:48px;object-fit:cover;background:color-mix(in srgb,var(--text) 5%,transparent)}
+.al-identity-camera{position:absolute;right:-4px;bottom:-4px;display:grid;place-items:center;width:18px;height:18px;border:1px solid var(--line);border-radius:50%;background:var(--panel);color:var(--muted)}
+.al-identity-name{flex:1}
+.al-identity-name>label{font-weight:600}
+.al-settings .al-identity-name textarea{min-height:0;resize:none;overflow:hidden}
+.al-settings textarea.al-identity-style{max-height:calc(7.5em + 16px);resize:none;overflow-y:auto}
+.ph-app .al-identity-photo,.ph-app .al-identity-photo .identicon{width:56px;height:56px}
+.ph-app .al-identity-photo .identicon{--cell:7px}
+.ph-app .al-settings textarea.al-identity-style{min-height:64px}
+.al-settings :is(.al-identity-name textarea,textarea.al-identity-style):disabled{opacity:.45}

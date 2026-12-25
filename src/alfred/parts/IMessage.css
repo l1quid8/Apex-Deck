@@ -1,0 +1,8 @@
+.al-imessage{display:flex;flex-direction:column;gap:20px;min-width:0}
+.al-imessage-form{display:flex;flex-direction:column;gap:14px;min-width:0}
+.al-imessage-form>button,.al-imessage-disconnect>button{align-self:flex-start}
+.al-imessage-disconnect{display:flex;flex-direction:column}
+.al-settings .al-imessage-error{color:var(--danger)}
+.ph-app .al-imessage{gap:26px}
+.ph-app .al-imessage-form>button{align-self:stretch}
+.ph-app .al-imessage .al-segments .seg{white-space:normal}
