@@ -21,7 +21,7 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
     ${body}
   </script></body></html>`;
   const phoneSource = fs.readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  const from = phoneSource.indexOf('  const landOn = ('), to = phoneSource.indexOf('  useEffect(() => {\n    const jump = searchJump.current;', from);
+  const from = phoneSource.indexOf('  const unfold = ('), to = phoneSource.indexOf('  useEffect(() => {\n    const jump = searchJump.current;', from);
   assert.ok(from >= 0 && to > from, "the phone's landing is where this test cuts it");
   const landing = transform(phoneSource.slice(from, to), { transforms: ['typescript'] }).code;
   const pages = {
