@@ -148,7 +148,8 @@ import { queueSync } from "./phoneQueue";
 import { handOffChoices, handOffLabel, moreDetailsText, partQuote, quoteFor, quoteTarget, replyText, replyLead, replyWith, type ReplyQuote } from "./reply";
 import { SelectionActions } from "./SelectionActions";
 import { MenuList } from "./Menu";
-import { START_NEW_SUB_THREAD, SUB_THREAD_FROM_REPLY, subThreadAnchor, subThreadUsed, type SubThreadRequest, type SubThreadTarget } from "./subThreads";
+import { messageAtOrigin, originRef, type ParentThread, parseOriginRef, placeSubThreads, START_NEW_SUB_THREAD, SUB_THREAD_FROM_REPLY, subThreadAnchor, subThreadUsed, type SubThreadRequest, type SubThreadTarget } from "./subThreads";
+import { ParentThreadLink, SubThreadLinks } from "./SubThreadLinks";
 import { checkingImages, imageInputNotice } from "./imageInput";
 import { attachedAudio, attachedImages, attachedVideos, attachmentName, isImage, replyAudio, replyImages, replyVideos, withAttachments, type Attachment } from "./attachments";
 import { mediaKind, priceLabel } from "./media";
@@ -194,7 +195,7 @@ import { composeWire } from "./wireText";
 import { Unsent } from "./turnQueue";
 import { interruptedWorkReplies } from "./workParticipantHolds";
 import { HostHeldRow, InterruptedReply } from "./HostHeldRow";
-import type { ParticipantHold } from "./generated/protocol";
+import type { ParticipantHold, SubThreadSeed } from "./generated/protocol";
 import { ParticipantPause, QueueRowResume } from "./QueueResumeControls";
 import type { PendingFile, QueueRef, ThreadSendApi } from "./threadSendApi";
 
@@ -279,8 +280,10 @@ interface Props {
   subThreadAnchors?: boolean;
   /** Why sub-threads are off here, such as "1-level max". */
   subThreadBlocked?: string;
-  /** This thread's live sub-threads, for the highlight menu. */
+  /** This thread's live sub-threads, for the highlight menu and the ↳ links in the conversation. */
   subThreads?: readonly SubThreadTarget[];
+  /** The thread this one was started under, for the ↰ link at the top of the conversation. */
+  parentThread?: ParentThread;
   /** Quotes sent here from the parent thread, added to the message box once per id. */
   incomingQuotes?: { id: string; quotes: ReplyQuote[] };
   onIncomingQuotesTaken?: (id: string) => void;
@@ -695,7 +698,7 @@ const NO_RENAMES: CopyRename[] = [];
 /** Where each thread was last scrolled (session-scoped, keyed by host and pane id). */
 const savedReadingPlaces = new Map<string, ReadingPlace>();
 
-export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, composerHint, jobReopenAfter, jobAttempt, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, incomingQuotes, onIncomingQuotesTaken }: Props) {
+export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = false, multiBlocked = false, onOpenMulti, onSendApi, dock, onWantComposer, onPlanRuns, onOpenPlan, talkOnly = false, chatDraft = "", onChatDraft, onChatSend, onManageSkills, onCreateSkill, chatBlocked, composerHint, jobReopenAfter, jobAttempt, chatReadOnly = false, onChatAddBot, chatDelivery, onChatParticipants, voiceSettings, onVoiceSettings, onVoiceFocus, runnerSlot, onOpenRunnerControls, pane, cwd, onFolder, onWorktrees, workspaceName = "", onStatus, onSeen, addRequest, agents, backend, focused, visible = true, onActivity, onSignal, onApprovals, onServer, onPreview, onFork, moveAsk, work, menuRequest, onMenuDone, reveal, onRevealed, onOpenThreadCitation, citationReveal, onCitationRevealed, onCopy, profiles, onProfilesChange, disabledProviders, newThread = { policy: "mention", max_bot_hops: null, status_emojis: false }, newBotAccess = "read", confirmSteer = true, onConfirmSteer, chipParts = ALL_PARTS, landingTexture = DEFAULT_LANDING_TEXTURE, thinkingIndicator = DEFAULT_THINKING_INDICATOR, workingPhrases, profileMode = false, copyRenames = NO_RENAMES, onCopyRenamed, details, artifactsHost, onOpenDesign, followArtifacts = false, countsSlot, attach = false, codeRunButtons = true, replyNames = DEFAULT_REPLY_NAMES, onOpenTerminal, onSubThread, subThreadAnchors = false, subThreadBlocked, subThreads, parentThread, incomingQuotes, onIncomingQuotesTaken }: Props) {
   // Hydrate on first display, then keep the DOM so switching chats preserves
   // selection, scroll position, expanded messages and loaded media.
   const transcriptMounted = useRef(visible);
@@ -706,6 +709,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
   const [participants, setParticipants] = useState<ParticipantConfig[]>(profileMode ? profiles : []);
   const [options, setOptions] = useState<RoomOptions>(newThread);
   const [entries, setEntries] = useState<Entry[]>([]);
+  /** What this sub-thread was started from, as its machine saved it. */
+  const [startedFrom, setStartedFrom] = useState<SubThreadSeed | null>(null);
   // Saved steps per finished reply: the index says which replies have them; a reply's own steps load when its line is opened.
   const [stepsIndex, setStepsIndex] = useState<import("./types").StepsIndex | null>(null);
   const [turnProgress, setTurnProgress] = useState<TurnProgressMap>({});
@@ -1586,6 +1591,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
         setParticipants(saved.participants);
         setOptions(saved.options);
         setPins(saved.pins ?? []);
+        setStartedFrom(saved.subThreadSeed ?? null);
         setAllowed(saved.allowed ?? []);
         setUsed(saved.usage ?? {});
         setContextFill(savedContext(pane.id));
@@ -1818,6 +1824,11 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     rememberDesktopPlace();
     if (stuck.current) { setUnread(0); markSeen.current(); }
     measureCards();
+  };
+  /** Opening the quote at the top is reading it: don't follow the end past its start. Folded, go by where you are. */
+  const onStartedFrom = (open: boolean) => {
+    if (open) { manualUp.current = true; stuck.current = false; }
+    else { manualUp.current = false; requestAnimationFrame(onTranscriptScroll); }
   };
   const jumpToLatest = () => {
     pinToBottom();
@@ -3471,6 +3482,10 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
       <span>Forked from “{pane.fork.title}” on {pane.fork.host}.{started ? "" : " The history is copied; nothing runs until you send."}{pane.fork.crossed ? ` Attachments in it stay on ${pane.fork.host}.` : ""}</span>
     </div>
   ) : null;
+  // The links between a sub-thread and its parent. A window that can't open the other thread shows none.
+  const placedSubThreads = useMemo(() => roomReady && subThreads?.length ? placeSubThreads(messagesOf(entries), subThreads) : null, [entries, subThreads, roomReady]);
+  const subThreadLinks = (key: string, targets: readonly SubThreadTarget[] | undefined) => targets?.length && onOpenThreadCitation
+    ? [<SubThreadLinks key={key} targets={targets} onOpen={(roomId) => onOpenThreadCitation({ roomId, messageRef: null })} />] : [];
   // The pane head's words (see headLine), and who is replying or stopped on a card, for App.
   const headBots: BotProgress[] = participants
     .filter((p) => working[p.id] && !asks[p.id]?.length)
@@ -3614,7 +3629,10 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     }
     let seq: number | null = null;
     const seqMatch = /^seq:(\d+)$/.exec(ref);
-    if (seqMatch) {
+    const origin = parseOriginRef(ref);
+    if (origin !== null) {
+      seq = messageAtOrigin(messagesOf(entries), origin)?.seq ?? null;
+    } else if (seqMatch) {
       seq = Number(seqMatch[1]);
     } else {
       const matched = entries.find(
@@ -3625,7 +3643,8 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     }
     const row = seq !== null ? scroller.current?.querySelector<HTMLElement>(`[data-seq="${seq}"]`) : null;
     if (!row) {
-      onCitationRevealed?.(citationReveal.id, true);
+      // A sub-thread's link still opened its parent; the reply it came from may just be reverted away.
+      onCitationRevealed?.(citationReveal.id, origin === null);
       return;
     }
     const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -4484,6 +4503,9 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
           ...(subThreads ?? []).map((target, index) => ({ key: `into:${target.id}`, label: `↳ ${target.title}`, side: subThreadUsed(target) || undefined, separated: index === 0, onSelect: () => void askSubThread({ quote: subThreadPick.quote, into: target.id }) })),
         ]} />, document.body)}
         <div className="transcript-content" ref={transcriptContent}>
+        {parentThread && roomReady && onOpenThreadCitation && <ParentThreadLink parent={parentThread} seed={startedFrom} onQuote={onStartedFrom}
+          onOpen={() => onOpenThreadCitation({ roomId: parentThread.id, messageRef: startedFrom?.parentId === parentThread.id ? originRef(startedFrom.branchOriginSeq) : null })} />}
+        {subThreadLinks("sub-links-first", placedSubThreads?.first)}
         {landing && (
           <div className={`empty${quickAdd === "dock" ? " away" : ""}`}>
             <LandingTexture settings={landingTexture} visible={visible} />
@@ -4606,6 +4628,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
                   const designs = onOpenDesign ? files.filter((file) => kindForPath(file.path) === "design") : [];
                   return <>{designs.map((design) => <DesignChip key={design.path} path={design.path} onOpen={path => openTurnDesign!(path, entry.message.seq)} />)}<ChangedFilesStrip files={files} expanded={Boolean(gitMenuRequest && gitCardSeq === entry.message.seq)} onOpenTurn={() => openTurnDiff(entry.message.seq)} />{slot}</>;
                 })()}
+                {subThreadLinks("sub-links", placedSubThreads?.after.get(entry.message.seq))}
                 {entry.message.seq === decisionSeq && decisionCard}
                 {inlineSteps && !busy && lastMessage?.seq === entry.message.seq && inlineSteps.by === entry.message.speaker.id &&
                   <ReplyNextSteps offer={inlineSteps} onStep={fillStep} />}
@@ -4616,7 +4639,11 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
           };
           const item=renderEntry(entry);
           // "New since you looked" goes above the first reply you have not seen.
-          const after = entry.kind === "message" && entry.message.seq === forkAfter ? [forkLine] : [];
+          const after = entry.kind === "message" ? [
+            // A reply shows its own, right under its text.
+            ...(entry.message.speaker.kind === "human" ? subThreadLinks(`sub-links-${entry.message.seq}`, placedSubThreads?.after.get(entry.message.seq)) : []),
+            ...(entry.message.seq === forkAfter ? [forkLine] : []),
+          ] : [];
           return entry.kind === "message" && entry.message.seq === dividerAt
             ? [<div key={`u${entry.message.seq}`} className="unseen-divider" role="separator" aria-label="New since you looked"><span>New since you looked</span></div>, item, ...after]
             : [item, ...after];

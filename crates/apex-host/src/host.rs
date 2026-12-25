@@ -21299,6 +21299,8 @@ mod assistant_permission_delivery_tests {
         assert_eq!((listed("c").branch_origin_seq, listed("parent").branch_origin_seq), (Some(11), None));
         let menu = create("menu", None).unwrap().sub_thread_seed.unwrap();
         assert_eq!((menu.parent_title.as_str(), menu.branch_origin_seq, menu.prompt, menu.reply), ("Auth", None, None, None));
+        // The parent places a link by when the sub-thread was started, so the list says it.
+        assert_eq!((listed("menu").sub_thread_started_at, listed("parent").sub_thread_started_at), (Some(menu.created_at), None));
 
         // The parent is renamed and emptied: the copy stays, and a retry still finds its sub-thread.
         host.chat_update_meta("parent".into(), Some("Renamed".into()), None, None).unwrap();
