@@ -4,7 +4,10 @@ import Foundation
 /// the lifetime, the voice path, whether any text leaves the Mac and for where, and what may act.
 enum ConsentCopy {
     static let sessionMinutes = 10
-    static let alwaysAsks = "sending, deleting, paying, installing, signing in or out, granting access, pasting or anything unclear"
+    /// Without Autopilot every one of these waits.
+    static let eachAction = "sending, deleting, paying, installing, signing in or out, granting access, pasting or anything unclear"
+    /// With Autopilot, what you ask for is the permission. Paying is the one thing that always shows a card.
+    static let onlyWhatYouAsk = "It sends, posts, deletes or installs only what you ask for, and always waits for ⌘↵ before paying."
 
     static func text(voice: VoiceMode, provider: CloudProvider, modelName: String?,
                      decide: Bool, supervised: Bool, screenshots: Bool = false, autopilot: Bool = false) -> String {
@@ -32,8 +35,8 @@ enum ConsentCopy {
             lines.append("It cannot click or type; it can only point.")
         } else {
             lines.append(autopilot
-                ? "Autopilot is on: it clicks, types, switches apps and restores minimized windows without asking. When it works out the steps itself, it still waits for ⌘↵ before \(alwaysAsks)."
-                : "It can click, type, switch apps and restore minimized windows. You press ⌘↵ before each action, including \(alwaysAsks).")
+                ? "Autopilot is on: it clicks, types, switches apps and restores minimized windows without asking. \(onlyWhatYouAsk)"
+                : "It can click, type, switch apps and restore minimized windows. You press ⌘↵ before each action, including \(eachAction).")
             lines.append("It never types passwords, codes or payment details.")
             if voice != .live { lines.append("Using the mouse or keyboard pauses it, and it may carry on a few seconds after you stop. Escape holds it until you tell it to go on. Stop ends it.") }
         }

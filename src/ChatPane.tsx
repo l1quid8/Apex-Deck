@@ -1,4 +1,5 @@
 import { useComposerHistory } from "./useComposerHistory";
+import { spendOnce } from "./resetCredits";
 import { threadHistoryTexts } from "./composerHistory";
 import { stepDraft } from "./phone/stepDraft";
 import { addTokenUsage } from "./tokenUsage";
@@ -3737,12 +3738,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const state = planStateOf(p);
     if (!provider || !state?.credits || !backend.roomPlanReset || accountOf(p) || gatewayPlan(p)) return null;
     const spend = backend.roomPlanReset;
-    return <QuickResets credits={state.credits} windows={state.windows} provider={AGENT_LABEL[provider]} tool={provider} backend={backend} use={(credit) => {
-      const which = credit?.id ?? "";
-      const key = resetKeys.current.get(which) ?? crypto.randomUUID();
-      resetKeys.current.set(which, key);
-      return spend(pane.id, provider, credit?.id ?? null, key).then((outcome) => { resetKeys.current.delete(which); return outcome; });
-    }} />;
+    return <QuickResets credits={state.credits} windows={state.windows} provider={AGENT_LABEL[provider]} tool={provider} backend={backend} use={(credit, account) =>
+      spendOnce(resetKeys.current, provider, credit, (key) => spend(pane.id, provider, credit?.id ?? null, key, account))} />;
   };
 
   /** The usage card for a chip: context, plan, session tokens, and a way to compact. */

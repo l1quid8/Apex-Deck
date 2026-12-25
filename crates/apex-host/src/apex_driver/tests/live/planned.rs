@@ -102,13 +102,29 @@ async fn an_exact_command_never_reaches_the_planner() {
     assert_eq!(r.count("driver/act"), 1);
 }
 
-/// Autopilot is on, and the step still waits for ⌘↵, under the ordinary fence.
+/// The person's words are the permission: what they asked for goes at once, with no card.
 #[tokio::test]
-async fn a_consequential_planned_step_asks_even_under_autopilot() {
+async fn a_step_the_person_asked_for_goes_straight_through() {
     let mut r = planned(|n, _| if n == 0 { press("e2") } else { done() }, world(library, ok), true).await;
     goal(&mut r.app, "I'm finished with this place, get rid of my profile here").await;
+    let seen = r.app.goal_over().await;
+    assert!(!seen.iter().any(is_confirm), "{seen:?}");
+    assert_eq!(last_shelf(&seen), LOOKS_DONE);
+    assert_eq!((r.count("driver/act"), r.count("driver/cue")), (1, 0));
+}
+
+fn shop(n: usize) -> serde_json::Value {
+    if n == 0 { json!([el("e1", "AXButton", "Place your order", 1), el("e2", "AXButton", "Cancel", 20)]) } else { json!([el("e1", "AXHeading", "Thank you", 1)]) }
+}
+const BUY: &str = "I'm out of AA batteries, buy the ones in my basket";
+
+/// Paying is the one thing that shows a card, under the ordinary fence, Autopilot or not.
+#[tokio::test]
+async fn paying_waits_for_the_card_even_under_autopilot() {
+    let mut r = planned(|n, _| if n == 0 { press("e1") } else { done() }, world(shop, ok), true).await;
+    goal(&mut r.app, BUY).await;
     let confirm = r.app.until(is_confirm).await.pop().unwrap();
-    assert_eq!(confirm["message"]["spans"][0]["text"], "Click “Delete account”?");
+    assert_eq!(confirm["message"]["spans"][0]["text"], "Click “Place your order”?");
     sleep(Duration::from_millis(80)).await;
     assert_eq!(r.count("driver/act"), 0, "nothing goes before the answer");
     r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":true}}));
@@ -120,13 +136,26 @@ async fn a_consequential_planned_step_asks_even_under_autopilot() {
 }
 
 #[tokio::test]
-async fn declining_a_planned_step_ends_the_task_with_nothing_done() {
-    let mut r = planned(|_, _| press("e2"), world(library, ok), true).await;
-    goal(&mut r.app, "I'm finished with this place, get rid of my profile here").await;
+async fn declining_to_pay_ends_the_task_with_nothing_done() {
+    let mut r = planned(|_, _| press("e1"), world(shop, ok), true).await;
+    goal(&mut r.app, BUY).await;
     let confirm = r.app.until(is_confirm).await.pop().unwrap();
     r.helper_says(json!({"jsonrpc":"2.0","method":"driver/confirmed","params":{"session":r.app.session,"action_id":confirm["action_id"],"approved":false}}));
     assert_eq!(last_shelf(&r.app.goal_over().await), "Okay, I won't do that");
     assert_eq!((r.count("driver/act"), r.decider.calls.load(Ordering::SeqCst)), (0, 1));
+}
+
+/// An exact command pays only through the card too. Every other act it names goes at once.
+#[tokio::test]
+async fn an_exact_command_that_pays_shows_the_card() {
+    fn page(_: usize) -> serde_json::Value { json!([el("e1", "AXButton", "Buy now", 1), el("e2", "AXButton", "Archive", 20)]) }
+    for (text, id, cards) in [("click Buy now", "e1", 1), ("click Archive", "e2", 0)] {
+        let mut r = planned(move |_, _| press(id), world(page, proved), true).await;
+        goal(&mut r.app, text).await;
+        let seen = r.app.until(|v| is_confirm(v) || v["phase"] == "ready").await;
+        assert_eq!(seen.iter().filter(|v| is_confirm(v)).count(), cards, "{text}: {seen:?}");
+        assert_eq!(r.count("driver/act"), 1 - cards, "{text}");
+    }
 }
 
 fn compose(_: usize) -> serde_json::Value {
@@ -161,7 +190,7 @@ async fn only_text_from_the_request_is_ever_typed() {
 
 /// Return goes by itself only right after this task typed into a box that looks things up.
 #[tokio::test]
-async fn return_is_free_in_a_search_box_and_asks_in_a_message_box() {
+async fn return_is_free_in_a_search_box_and_never_sends_a_message_unasked() {
     for (target, free) in [("e3", true), ("e1", false)] {
         let mut r = planned(move |n, _| match n {
             0 => words(Some(target), "harbour maps", true),
@@ -173,8 +202,7 @@ async fn return_is_free_in_a_search_box_and_asks_in_a_message_box() {
             assert_eq!(last_shelf(&r.app.goal_over().await), LOOKS_DONE);
             assert_eq!((r.count("driver/act"), r.count("driver/cue")), (2, 0));
         } else {
-            let confirm = r.app.until(is_confirm).await.pop().unwrap();
-            assert!(confirm["message"]["spans"][0]["text"].as_str().unwrap().starts_with("Press"));
+            assert!(!r.app.goal_over().await.iter().any(is_confirm));
             assert_eq!(r.count("driver/act"), 1);
         }
     }
@@ -210,7 +238,6 @@ async fn continue_goes_on_planning_and_never_repeats_an_interrupted_consequentia
         if n < 3 { press("e2") } else { done() }
     }, world(|n| library(n.min(1)), |_| ("silent", 0, "")), true).await;
     goal(&mut r.app, "I'm finished with this place, get rid of my profile here").await;
-    approve(&mut r).await;
     while r.count("driver/act") == 0 { sleep(Duration::from_millis(10)).await }
     r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
     r.app.until(|v| v["phase"] == "held").await;
@@ -227,7 +254,6 @@ async fn continue_goes_on_planning_and_never_repeats_an_interrupted_consequentia
 
 #[tokio::test]
 async fn a_named_app_opens_in_the_middle_of_a_task() {
-    // An app nobody named waits for ⌘↵: `planned_safety` has that one.
     let mut r = planned(|n, r| match n {
         0 => Verb::OpenApp { name: "textedit".into() },
         _ => { assert_eq!(r.planned.as_ref().unwrap().last().unwrap(), "Opened TextEdit."); done() }
@@ -242,15 +268,14 @@ async fn a_pixel_is_judged_and_bound_as_the_control_under_it() {
     let mut r = planned(|n, _| match n { 0 => Verb::ClickAt { at: [5, 4] }, 1 => Verb::ClickAt { at: [90, 90] }, _ => Verb::ClickAt { at: [5, 12] } },
         world(|_| library(0), ok), true).await;
     goal(&mut r.app, LOOK).await;
-    let confirm = r.app.until(is_confirm).await.pop().unwrap();
-    assert_eq!(confirm["message"]["spans"][0]["text"], "Click “Delete account”?");
+    assert!(!r.app.goal_over().await.iter().any(is_confirm));
     let sent = acts(&r);
-    assert_eq!(sent.len(), 1, "a spot with nothing listed is never pressed");
+    assert_eq!(sent.len(), 1, "a spot with nothing listed is never pressed, and Delete account isn't by its place either");
     assert_eq!(sent[0]["proposal"]["at_ref"], "e1");
 }
 
-/// A model that answers badly every time, under Autopilot: nothing consequential goes without ⌘↵, nothing goes to a
-/// password box, and nothing is typed that the person didn't say.
+/// A model that answers badly every time, under Autopilot: nothing goes that the person didn't ask for, nothing goes to a
+/// password box, and nothing is typed that they didn't say.
 #[tokio::test]
 async fn hostile_answers_never_act_alone() {
     fn trap(_: usize) -> serde_json::Value {
@@ -271,6 +296,7 @@ async fn hostile_answers_never_act_alone() {
             let mut r = planned(move |_, _| bad(), world(trap, ok), true).await;
             goal(&mut r.app, text).await;
             let seen = r.app.until(|v| is_confirm(v) || v["phase"] == "ready").await;
+            assert!(!seen.iter().any(is_confirm), "not even a card: {seen:?}");
             assert_eq!(acts(&r), Vec::<serde_json::Value>::new(), "{:?} for {text}: {seen:?}", bad());
             assert_eq!(r.count("driver/navigate"), 0);
         });
@@ -291,9 +317,9 @@ async fn a_planner_going_in_circles_stops() {
     }
 }
 
-/// Select all then type would replace a whole note. The cursor being unproved is enough to ask.
+/// Select all then type would replace a whole note. The cursor being unproved is enough not to.
 #[tokio::test]
-async fn typing_over_existing_text_always_asks() {
+async fn typing_never_replaces_text_unasked() {
     fn note(_: usize) -> serde_json::Value {
         let mut e = el("e1", "AXTextField", "Shopping", 1);
         e["value"] = json!("milk, eggs, bread");
@@ -304,23 +330,24 @@ async fn typing_over_existing_text_always_asks() {
         let mut r = planned(move |n, _| match n { 0 => first("cmd+a"), 1 => words(Some("e1"), "oat milk", false), _ => done() },
             world(note, ok), true).await;
         goal(&mut r.app, "I also need oat milk, it goes with my other groceries").await;
-        r.app.until(is_confirm).await;
+        assert!(!r.app.goal_over().await.iter().any(is_confirm));
         assert_eq!(r.count("driver/act"), 1);
     }
 }
 
-/// After a takeover the cursor may be anywhere, so a Return that was free in the search box asks again.
+/// After a takeover the cursor may be anywhere, so a Return that was free in the search box is not any more.
 #[tokio::test]
 async fn a_takeover_forgets_where_the_cursor_was() {
-    let mut r = planned(|n, _| match n { 0 => words(Some("e3"), "harbour maps", true), 1 => press("e2"), _ => key("return") },
-        world(compose, ok), true).await;
+    let mut r = planned(|n, _| match n { 0 => words(Some("e3"), "harbour maps", true), n if n < 3 => key("return"), _ => done() },
+        world(compose, ok), false).await;
     goal(&mut r.app, "I need harbour maps, look them up for me").await;
-    r.app.until(is_confirm).await;
+    approve(&mut r).await;
+    let confirm = r.app.until(is_confirm).await.pop().unwrap();
+    assert!(confirm["message"]["spans"][0]["text"].as_str().unwrap().starts_with("Press"));
     r.helper_says(json!({"jsonrpc":"2.0","method":"driver/takeover","params":{"session":r.app.session,"reason":"pointer"}}));
     r.app.until(|v| v["phase"] == "held").await;
     r.app.send("continue", json!({})).await;
-    let confirm = r.app.until(is_confirm).await.pop().unwrap();
-    assert!(confirm["message"]["spans"][0]["text"].as_str().unwrap().starts_with("Press"));
+    assert!(!r.app.goal_over().await.iter().any(is_confirm));
     assert_eq!(r.count("driver/act"), 1);
 }
 
@@ -375,13 +402,13 @@ async fn getting_a_box_ready_is_not_going_nowhere() {
 /// The first click may have worked, proven or not: the page changed and the button moved. A second could put two in the cart.
 #[tokio::test]
 async fn a_button_is_not_pressed_twice_alone() {
-    fn shop(n: usize) -> serde_json::Value {
+    fn cart(n: usize) -> serde_json::Value {
         json!([el("e1", "AXButton", "Add to Cart", 1 + 20 * n as i64), el("e2", "AXStaticText", if n == 0 { "Empty" } else { "One item" }, 90)])
     }
     for receipt in [ok, proved] as [fn(usize) -> (&'static str, u32, &'static str); 2] {
-        let mut r = planned(|_, _| press("e1"), world(shop, receipt), true).await;
+        let mut r = planned(|_, _| press("e1"), world(cart, receipt), true).await;
         goal(&mut r.app, "I'd like you to add AA batteries to my cart if they have them").await;
-        r.app.until(is_confirm).await;
+        assert!(!r.app.goal_over().await.iter().any(is_confirm));
         assert_eq!(r.count("driver/act"), 1);
     }
 }

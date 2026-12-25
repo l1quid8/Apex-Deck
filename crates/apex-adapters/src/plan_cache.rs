@@ -358,12 +358,12 @@ mod tests {
     fn reset_credits_stay_until_a_report_lists_new_ones() {
         let now = Instant::now();
         let mut slot = Slot::default();
-        let credits = apex_core::ResetCredits { available: 2, credits: vec![] };
+        let credits = apex_core::ResetCredits { available: 2, credits: vec![], account: None };
         slot.remember(now, &PlanUsage { reset_credits: Some(credits.clone()), ..plan(5, false) });
         slot.remember(now, &plan(9, false));
         slot.remember(now, &plan(12, true));
         assert_eq!(slot.last.as_ref().unwrap().reset_credits, Some(credits));
-        let fewer = apex_core::ResetCredits { available: 1, credits: vec![] };
+        let fewer = apex_core::ResetCredits { available: 1, credits: vec![], account: None };
         slot.remember(now, &PlanUsage { reset_credits: Some(fewer.clone()), ..plan(0, false) });
         assert_eq!(slot.last.as_ref().unwrap().reset_credits, Some(fewer));
     }
@@ -372,16 +372,16 @@ mod tests {
     fn a_spent_credit_leaves_only_its_own_accounts_list() {
         let provider = Provider::new();
         let credit = |id: &str| apex_core::ResetCredit { id: id.into(), title: None, description: None, granted_at: 0, expires_at: Some(9) };
-        let two = ResetCredits { available: 2, credits: vec![credit("a"), credit("b")] };
+        let two = ResetCredits { available: 2, credits: vec![credit("a"), credit("b")], account: None };
         for account in ["first", "second"] {
             provider.credits().insert(account.into(), (Instant::now(), two.clone()));
         }
         provider.credit_spent("first", Some("a"));
-        assert_eq!(provider.credits()["first"].1, ResetCredits { available: 1, credits: vec![credit("b")] });
+        assert_eq!(provider.credits()["first"].1, ResetCredits { available: 1, credits: vec![credit("b")], account: None });
         assert_eq!(provider.credits()["second"].1, two);
         // The provider picked one, so which are left is unknown.
         provider.credit_spent("second", None);
-        assert_eq!(provider.credits()["second"].1, ResetCredits { available: 1, credits: vec![] });
+        assert_eq!(provider.credits()["second"].1, ResetCredits { available: 1, credits: vec![], account: None });
     }
 
     #[tokio::test]

@@ -578,6 +578,10 @@ impl ResetFailure {
     pub(crate) fn other_account() -> Self {
         Self::unspent("another account is signed in now.")
     }
+
+    pub(crate) fn unknown_account() -> Self {
+        Self::unspent("Deck can't tell which account it belongs to. Nothing was used. Try again in a minute.")
+    }
 }
 
 impl From<String> for ResetFailure {
@@ -609,11 +613,41 @@ async fn attributed<T, E, A: std::future::Future<Output = Option<String>>>(accou
 
 /// Read `tool`'s plan, keeping its reset credits with the account they are for.
 async fn noting_credits<E>(tool: AgentTool, read: impl std::future::Future<Output = Result<PlanUsage, E>>) -> Result<PlanUsage, E> {
-    let (plan, account) = attributed(|| reset_account(tool), read).await?;
-    if let (Some(credits), Some(account)) = (&plan.reset_credits, account) {
-        plan_cache::note_credits(tool, &account, credits.clone());
+    let (mut plan, account) = attributed(|| reset_account(tool), read).await?;
+    if let Some(credits) = &mut plan.reset_credits {
+        // Codex's own server already said whose these are.
+        credits.account.get_or_insert_with(|| account_mark(tool, account.as_deref()));
+        if let Some(account) = account {
+            plan_cache::note_credits(tool, &account, credits.clone());
+        }
     }
     Ok(plan)
+}
+
+/// Stands in for `account` outside this machine, so its real id never leaves.
+/// An account that couldn't be told has a mark of its own, which no signed-in
+/// account shares.
+fn account_mark(tool: AgentTool, account: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let named = match account {
+        Some(account) => format!("{tool:?} is {account}"),
+        None => format!("{tool:?} unknown"),
+    };
+    Sha256::digest(named).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Refuse a reset shown with the mark `shown` unless that is who is signed in
+/// (`signed_in`), or when either can't be told. An app sends an empty mark for
+/// a reset that came without one. An older app sends none, and is taken at its word.
+fn shown_for(tool: AgentTool, shown: Option<&str>, signed_in: Option<&str>) -> Result<(), ResetFailure> {
+    let Some(shown) = shown else { return Ok(()) };
+    if signed_in.is_none() || shown.is_empty() || shown == account_mark(tool, None) {
+        return Err(ResetFailure::unknown_account());
+    }
+    if shown != account_mark(tool, signed_in) {
+        return Err(ResetFailure::other_account());
+    }
+    Ok(())
 }
 
 /// `account`'s reset credits from the last plan read for it, without reading,
@@ -650,17 +684,22 @@ pub async fn reset_account(tool: AgentTool) -> Option<String> {
 /// plan could be read after, where it stands now, which is also what the
 /// next `plan_usage` gives, and last whose reset it was, unless the login
 /// changed so that it can't be said. With `account`, nothing is sent unless
-/// that is who is signed in.
-pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&str>, account: Option<&str>, context: &BuildContext) -> Result<(ResetOutcome, Option<PlanUsage>, Option<String>), ResetFailure> {
+/// that is who is signed in. `shown` is the mark the credit was shown with
+/// (`ResetCredits::account`), and nothing is sent for another account's.
+pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&str>, account: Option<&str>, shown: Option<&str>, context: &BuildContext) -> Result<(ResetOutcome, Option<PlanUsage>, Option<String>), ResetFailure> {
     let key = key.map_or_else(attempt_key, str::to_string);
     let signed_in = reset_account(tool).await;
     if account.is_some() && signed_in.as_deref() != account {
         return Err(ResetFailure::other_account());
     }
+    if tool != AgentTool::Codex {
+        // Codex's server checks this itself, for the login it really uses.
+        shown_for(tool, shown, signed_in.as_deref())?;
+    }
     let (outcome, mut plan) = match tool {
         AgentTool::Codex => {
             let server = start_codex_server(context).map_err(ResetFailure::unspent)?;
-            codex_server::consume_reset(server, credit, &key).await.map_err(|failure| {
+            codex_server::consume_reset(server, credit, &key, account, shown).await.map_err(|failure| {
                 let limited = failure.why.contains("429") || failure.why.to_lowercase().contains("too many requests");
                 if limited { ResetFailure::limited(failure.why) } else { failure }
             })?
@@ -688,6 +727,9 @@ pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&
         }
     }
     let same_login = reset_account(tool).await == signed_in;
+    if let Some(credits) = plan.as_mut().and_then(|plan| plan.reset_credits.as_mut()) {
+        credits.account.get_or_insert_with(|| account_mark(tool, signed_in.as_deref().filter(|_| same_login)));
+    }
     // Claude's request names its account. Codex's goes to whoever is signed in.
     let whose = signed_in.filter(|_| same_login || tool == AgentTool::ClaudeCode);
     if let Some(account) = &whose {
@@ -816,7 +858,36 @@ pub use claude_session::list_servers_passive as claude_passive_tool_servers;
 
 #[cfg(test)]
 mod tests {
-    use super::Utf8Chunks;
+    use super::*;
+
+    #[test]
+    fn a_reset_shown_for_one_account_is_refused_on_another() {
+        let tool = AgentTool::ClaudeCode;
+        let shown = account_mark(tool, Some("first"));
+        assert_eq!(shown_for(tool, Some(&shown), Some("first")), Ok(()));
+        assert_eq!(shown_for(tool, Some(&shown), Some("second")), Err(ResetFailure::other_account()));
+        assert_eq!(shown_for(tool, Some(&shown), None), Err(ResetFailure::unknown_account()), "a login that can't be read is no proof");
+        // Credits read while the login changed fit nobody, even when it can't be told again.
+        for signed_in in [Some("second"), None] {
+            assert_eq!(shown_for(tool, Some(&account_mark(tool, None)), signed_in), Err(ResetFailure::unknown_account()));
+            assert_eq!(shown_for(tool, Some(""), signed_in), Err(ResetFailure::unknown_account()), "a list that came without a mark");
+        }
+        assert_eq!(shown_for(tool, None, Some("second")), Ok(()), "an older app sends no mark");
+        assert_eq!(shown, "05b6dd53df7c343a", "a mark means the same after an update");
+        assert!(!shown.contains("first"), "the account's own id is never shown");
+        assert_ne!(shown, account_mark(AgentTool::Codex, Some("first")));
+    }
+
+    #[tokio::test]
+    async fn another_accounts_reset_stops_before_the_provider_is_asked() {
+        // Grok offers no resets, so nothing here could spend one.
+        let context = BuildContext::default();
+        let refused = use_plan_reset(AgentTool::Grok, Some("c1"), None, None, Some("another"), &context).await.unwrap_err();
+        assert_eq!(refused, ResetFailure::other_account());
+        let mine = account_mark(AgentTool::Grok, reset_account(AgentTool::Grok).await.as_deref());
+        let asked = use_plan_reset(AgentTool::Grok, Some("c1"), None, None, Some(&mine), &context).await.unwrap_err();
+        assert!(asked.why.contains("only Codex and Claude"), "{}", asked.why);
+    }
 
     #[tokio::test]
     async fn an_answer_read_while_the_login_changed_belongs_to_nobody() {

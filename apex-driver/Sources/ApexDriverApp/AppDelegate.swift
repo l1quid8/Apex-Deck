@@ -651,7 +651,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             controller.setCapability("autopilot", on: false)
         } else if confirm("Turn on Autopilot?",
                           "ApexDriver will click, scroll, fill fields, switch apps and restore minimized windows without waiting for ⌘↵. " +
-                          "When it works out the steps itself, it still waits for ⌘↵ before \(ConsentCopy.alwaysAsks). " +
+                          "\(ConsentCopy.onlyWhatYouAsk) " +
                           "It never types passwords, codes or payment details. " +
                           "Moving the mouse, typing, Esc or Stop takes control back at once.", button: "Turn on") {
             controller.setCapability("autopilot", on: true)
