@@ -553,7 +553,9 @@ impl Host {
             // saved, but one that leaves a project out can't be honoured, so say so.
             let read_only = profile.as_ref().or(assistant.profile.as_ref()).is_some_and(|p| p.access == apex_core::Access::Read);
             if let Some(wanted) = input.projects.as_ref().filter(|_| !read_only) {
-                if assistant.projects.iter().any(|b| b.tools != ProjectTools::Off && !wanted.iter().any(|w| w.project == b.project && w.tools != ProjectTools::Off)) {
+                // By id: the app may spell the folder without following a link in its path.
+                let same = |a: &ProjectRef, b: &ProjectRef| a.host_id == b.host_id && a.workspace_id == b.workspace_id;
+                if assistant.projects.iter().any(|b| b.tools != ProjectTools::Off && !wanted.iter().any(|w| same(&w.project, &b.project) && w.tools != ProjectTools::Off)) {
                     return Err(format!("{} works in every project now, so one can't be turned off here. Nothing was saved. Update this app, or set its access to Read only.", assistant.name));
                 }
             }

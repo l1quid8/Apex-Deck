@@ -6289,8 +6289,9 @@ async fn a_full_access_schedule_keeps_running_after_an_update() {
     f.drain(&fake.tools()).await;
     let fire = f.get().schedules[0].next_at.unwrap();
     // As the older Deck saved it: no policy, and a marker over its own fields.
+    // An older rule to ask before changes would make each run ask, so there is none.
     f.host.change_assistant(&f.id, |a| {
-        a.policy = None;
+        a.policy = None; a.rules.clear();
         let earlier = crate::personal::permissions::earlier_full_policy_hash(a);
         let decision = a.schedules[0].decision.as_mut().unwrap();
         let mut binding: serde_json::Value = serde_json::from_str(decision.decided_by_event.as_deref().unwrap().strip_prefix("standingFull:").unwrap()).unwrap();

@@ -123,7 +123,7 @@ const QUIET_DAY: &str = "alfredQuietBriefDay";
 const LOOK_AGAIN_MS: u64 = 5 * 60_000;
 
 /// One brief a local day, at the set time or as soon after as the service is up.
-/// On a quiet morning it waits for the first thing that needs the user.
+/// On a quiet morning it waits for the first thing in a thread that needs the user.
 pub(super) fn tick(
     assistant: &mut PersonalAssistant,
     at: u64,
@@ -149,7 +149,8 @@ pub(super) fn tick(
     let Ok(home) = board(assistant) else { return Some(at + 60_000) };
     let quiet = assistant.extra.get(QUIET_DAY).and_then(serde_json::Value::as_u64) == Some(today);
     let nothing = if quiet {
-        home.needs.is_empty() && !home.jobs.iter().any(|job| job.needs_you)
+        // What he asks for himself is already in the chat, where he asked it.
+        home.needs.iter().all(|need| matches!(need.need, NeedKind::Alfred { .. }))
     } else {
         home.jobs.is_empty() && home.needs.is_empty() && home.finished.is_empty() && home.running.is_empty()
     };

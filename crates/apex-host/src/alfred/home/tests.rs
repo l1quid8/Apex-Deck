@@ -176,7 +176,7 @@ fn schedule_labels_follow_local_dates_across_daylight_saving() {
 
 #[test]
 fn a_quiet_morning_leaves_the_brief_for_the_first_thing_that_needs_the_user() {
-    let mut a = assistant();
+    let mut a = holding("approved", "x");
     a.policy = Some(Policy::default());
     let at = NOW + 9 * 3_600_000;
     let next = brief::tick(&mut a, at, |a| Ok(home_from(&[], a, at))).unwrap();
@@ -185,6 +185,10 @@ fn a_quiet_morning_leaves_the_brief_for_the_first_thing_that_needs_the_user() {
     // Work that only runs is no reason to write in the middle of the day.
     let later = at + 3_600_000;
     brief::tick(&mut a, later, |a| Ok(home_from(&[thread("run", ThreadState::Working, later)], a, later)));
+    assert!(a.messages.is_empty());
+    // Nor is a card he put in the chat himself.
+    a.schedules = holding("open", "x").schedules;
+    brief::tick(&mut a, later, |a| { let home = home_from(&[], a, later); assert_eq!(home.needs.len(), 1); Ok(home) });
     assert!(a.messages.is_empty());
     brief::tick(&mut a, later, |a| Ok(home_from(&[approval("ask", later, false)], a, later)));
     assert_eq!(a.messages.last().unwrap().card, Some(Card::Brief));
