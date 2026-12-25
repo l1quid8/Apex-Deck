@@ -66,13 +66,41 @@ app.whenReady().then(async () => {
       fs.rmSync(file, { force: true });
     };
     await run('countFrames(true)'); const f0 = await run('window.frames'); await sleep(2000); console.log('screen refresh', ((await run('window.frames')) - f0) / 2); await run('countFrames(false)');
-    await measure('idle');
+    await run('window.reply = ' + JSON.stringify(process.env.REPLY) + ';0');
+    if (!process.env.PROBE) await measure('idle');
     await run(`['a','b','c'].forEach((r) => { emitRoom(r, { type: 'turn_started', id: 'bot' });
       for (let i = 0; i < 12; i++) emitRoom(r, { type: 'work_step', id: 'bot', step: { key: 's' + i, parent: null, kind: 'command', label: 'Read file ' + i + '.ts', detail: 'cat file' + i, folder: null, output: i < 11 ? 'ok' : null, exit_code: i < 11 ? 0 : null, duration_ms: i < 11 ? 300 : null, status: i < 11 ? 'done' : 'running' } }); })`);
     await sleep(1500);
     console.log('working lines', await run('document.querySelectorAll(".working-line .thinking-glyph").length'), 'rows', await run('document.querySelectorAll(".message-row").length'));
     console.log('animations', JSON.stringify(await run('Object.entries(document.getAnimations().reduce((o,a)=>{const k=(a.animationName||"js")+" "+a.effect.target.className;o[k]=(o[k]||0)+1;return o},{}))')));
     fs.writeFileSync(path.join(out, tag + '-busy.png'), (await win.webContents.capturePage()).toPNG());
+    if (process.env.PROBE) {
+      const quick = async (name, css, raf) => { await run('css(' + JSON.stringify(css) + ')'); if (raf) await run('off.raf=true'); await sleep(500); const a = await metrics(), t = performance.now(); await sleep(2500); const b = await metrics(), sec = (performance.now() - t) / 1000;
+        console.log('PROBE', name, 'styles/s', Math.round((b.RecalcStyleCount - a.RecalcStyleCount) / sec), 'main', (((b.TaskDuration - a.TaskDuration) / sec) * 100).toFixed(1)); await run('css("")'); if (raf) await run('rafOn()'); };
+      const none = (sel) => sel + '{animation:none!important}';
+      const still = none('.lc-shine *,.lc-shine *::before') + none('.identicon i');
+      await quick('as is', '');
+      await quick('glyph only', still);
+      await quick('shimmer only', none('.identicon i'), true);
+      await quick('avatar only', none('.lc-shine *,.lc-shine *::before'), true);
+      await quick('shimmer without mask', none('.identicon i') + '.lc-shine > span{mask-image:none!important;-webkit-mask-image:none!important}', true);
+      await quick('shimmer band only', none('.identicon i') + none('.lc-shine *::before'), true);
+      await quick('shimmer in px', none('.identicon i') + '@keyframes p1{from{transform:translateX(-400px)}to{transform:none}}@keyframes p2{from{transform:translateX(400px)}to{transform:none}}.lc-shine > span{animation-name:p1!important}.lc-shine > span::before{animation-name:p2!important}', true);
+      await quick('shimmer, bubble opaque', none('.identicon i') + '.bubble.writing{opacity:1!important}', true);
+      await quick('avatar, bubble opaque', none('.lc-shine *,.lc-shine *::before') + '.bubble.writing{opacity:1!important}', true);
+      await quick('nothing', still, true);
+      const file0 = path.join(out, tag + '-anim.json');
+      await contentTracing.startRecording({ included_categories: ['devtools.timeline', 'blink.animations', 'disabled-by-default-devtools.timeline'] });
+      await run('css(".lc-shine{display:none!important}.identicon{display:none!important}")'); await sleep(200); await run('css("")'); await sleep(800);
+      await run(`['a','b','c'].forEach((r) => emitRoom(r, { type: 'delta', id: 'bot', text: reply ?? '' })); 0`).catch(() => {}); 
+      for (let i = 0; i < 20; i++) { await run(`['a','b','c'].forEach((r) => emitRoom(r, { type: 'delta', id: 'bot', text: 'more words ' })); 0`); await sleep(60); }
+      await contentTracing.stopRecording(file0);
+      const { traceEvents } = JSON.parse(fs.readFileSync(file0, 'utf8')); let shown = 0;
+      for (const e of traceEvents) if (e.name === 'Animation' && shown++ < 24) console.log('RAW', e.ph, JSON.stringify(e.args));
+      let l = 0; for (const e of traceEvents) if (e.name === 'Layout' && e.args?.beginData && l++ < 40) console.log('LAYOUT', (e.dur / 1000).toFixed(2) + 'ms', JSON.stringify({ d: e.args.beginData.dirtyObjects, t: e.args.beginData.totalObjects, p: e.args.beginData.partialLayout, roots: e.args.endData?.layoutRoots?.length }));
+      let u = 0; for (const e of traceEvents) if (e.name === 'UpdateLayoutTree' && u++ < 60 && u % 3 === 0) console.log('STYLE', (e.dur / 1000).toFixed(2) + 'ms', e.args.elementCount);
+      fs.rmSync(file0, { force: true }); app.exit(0); return;
+    }
     await measure('busy', { profile: true });
     await run('css(".thinking-glyph{display:none!important}")'); await run('css("")'); await trace('busy');
     await run('css(".lc-phrase,.lc-shine *,.lc-shine *::before,.identicon i{animation:none!important}");off.raf=true'); await measure('everything still', { profile: true }); await run('css("");rafOn()');
