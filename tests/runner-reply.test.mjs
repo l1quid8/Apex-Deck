@@ -42,7 +42,7 @@ test('ordinary chat never changes a paused run', () => {
 test('the question on screen takes a yes or a no, with or without more words', () => {
   each('resume', goal(checkIn), nothing, [
     'yes', 'Yes please', 'yes, please do', 'yep', 'yea', 'sure', 'ok', 'go ahead', 'yes, go for it', 'please do', '👍', 'sounds good', 'a bit longer', 'one more hour',
-    'yes, but skip the deploy', 'yes skip the footer', 'yeah, use the staging key', "sure, but don't touch the config", 'yes, wait for CI before you merge', "yes, that's right", "yes, let me know when it's done",
+    'yes, but skip the deploy', 'yes skip the footer', 'yeah, use the staging key', "sure, but don't touch the config", 'yes, wait for CI before you merge', "yes, that's right", "yes, let me know when it's done", 'yes, keep going and don\'t stop',
   ]);
   each('resume', goal({ phase: 'paused', reason: 'provider_error' }), nothing, ['yes', 'try again', 'yes, try again', 'retry', 'give it another go', 'yes, but use the other account']);
   each('resume', goal({ phase: 'paused', reason: 'blocked' }), nothing, ['yes']);
@@ -51,6 +51,8 @@ test('the question on screen takes a yes or a no, with or without more words', (
   each(null, goal(checkIn), nothing, [
     'yes, wait', 'yes wait', 'wait', 'wait, no', 'pause', 'stop for now', 'yes, stop for now', 'yes, but not yet', 'yes, but let me check first', 'yes, once CI is green', 'yes, tomorrow', 'not now', 'later',
     "yes, but don't resume", "yes, don't resume", "sure, but don't resume", "yes, go ahead, but don't resume", "yes, but don't continue", "yes, but don't do it yet", 'yes, but pause', 'yes, but stop for now', 'yes, but only if I approve',
+    'Yes, but keep it paused', 'yes, keep it paused', 'yes, but leave it paused', 'yes, but stay paused', 'yes, but leave it as is', 'yes, but keep the goal paused', 'yes, but put it on hold', 'keep going, but keep it paused', 'keep going with the staging key, but keep it paused',
+    'yes, but wait for approval', 'yes, wait for approval', 'yes, wait for confirmation', 'keep going, wait for approval', 'stop here and summarize, but wait for approval', "yes, I'll do it myself",
     "ok, I'll do it myself", 'sure, let me look first', 'no, use the other branch', 'stop, use the other approach', "what's left?", 'yes?', 'thanks', 'finish it',
   ]);
 });
@@ -92,6 +94,7 @@ test('a working run pauses for any way of saying stop, which can be undone', () 
   each('pause', goal(), { ...question, busy: true }, ['stop', 'wait']);
   each(null, goal(), busy, [
     'stop changing the config file', 'stop the server', 'stop asking me that', 'stop using tabs', 'stop when you get to step 3', 'stop it from crashing on launch', 'stop button is too small', "don't pause", "don't stop", 'should I stop?', 'stop?', 'stop, actually keep going',
+    'pause the goal, but wait for approval', "pause the goal, but don't do it yet", 'pause the goal, but keep it running',
     'wait for CI before you merge', 'wait until CI is green', "wait, that's the wrong file", 'hold the line', 'hold on to the old config', 'one second timeout is too short', "that's enough logging", 'the tests pause for ten seconds', 'pause the video on the landing page',
     'pause on hover', 'cancel the deployment', 'Cancel, Save and Delete should be right aligned', 'kill the server', 'abort the merge if it conflicts', 'wrap it in a try catch', 'wrap this up in a try/catch', 'wrap up the PR', 'finish it and summarize', 'keep going', 'yes', 'no',
   ]);
@@ -135,6 +138,7 @@ test('nothing said about code, and nothing taken back, ends a run', () => {
   }
   each(null, goal(), { ...nothing, busy: true }, [
     'end the goal, but not yet', "End the goal, but don't do it yet", "end the goal, don't do it yet", "end the goal, it is fine, but don't do it yet", "end the goal, but don't end it", 'end the goal, but not right now', 'end the goal, but wait until I approve', 'end the goal, but only if I approve',
+    'End the goal, but wait for approval', 'end the goal, wait for approval', 'end the goal and wait for approval', 'end the goal. Wait for approval.', 'end the goal, pending approval', 'end the goal, ask me first', 'end the goal, wait for confirmation', 'end the goal, but keep it running',
     'end the goal. Actually wait', 'end the goal when the tests pass', 'end the goal after this step', 'end the goal tomorrow', 'end the goal, if you can', "don't end the goal", 'you should end the goal',
     'drop goal and assist from the stats table', 'remove the goal and the assist columns', 'delete the goal, keep the assist', 'finish the goal', 'finish the goal and send me a summary', 'the end goal is speed', 'end the paragraph there', 'end this section with a summary',
   ]);
@@ -158,6 +162,7 @@ test('a loop takes a new schedule in plain words', () => {
     'make it 5 minutes', 'every test should pass', 'every hour the backup runs', 'every hour, I think', 'every 30 minutes?', 'check the CI every 5 minutes and email me', '30 minutes', 'every time it fails', 'it runs every hour',
     'update it every 30 seconds', 'go over it every day', 'do that every hour',
     'Change the loop to every 10 seconds, but only if I approve', 'change the loop to every 10 seconds, if I approve', 'change the loop to every 10 seconds. Only if I approve', "change the loop to every 10 seconds, but don't do it yet", 'change the loop to every 10 seconds, but not yet', 'set the schedule to 30 minutes, only if I approve', 'set the interval to 30 minutes, actually never mind',
+    'Change the loop to every 10 seconds, but wait for approval', 'change the loop to every 10 seconds, wait for approval', 'change the loop to every 10 seconds and wait for approval', 'change the loop to every 10 seconds. Wait for approval.', 'set the schedule to 30 minutes, wait for confirmation', 'change the loop to every 10 seconds, pending approval', 'change the loop to every 10 seconds, but check with me first',
   ]);
   each(null, goal(), nothing, ['every 30 minutes', 'hourly', 'make it hourly']);
 });

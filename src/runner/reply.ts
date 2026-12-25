@@ -102,13 +102,17 @@ const NO_AND = opens('no|nope|nah');
 /** "Another $5": only the button that names the amount can give it. */
 const MORE_ROOM = /^(?:(?:continue|keep going|go on|add|give (?:it|you)|take|spend|use)(?: with| for)? )?(?:(?:another|an extra|up to) )?\$?\d[\d.,]*(?: more)?(?: (?:dollars?|bucks|calls|model calls))?(?: more)?$/;
 
-const FILLER = '(?:(?:and|but|then|so|or|only|just|maybe|also|first|please|ok|no|still) )*';
-const CANCEL_ACTION = `${DONT}(?: (?:actually|really))?(?: (?:do (?:it|that|this)|resume|un-?pause|continue|keep (?:going|working|running|checking|watching|at it)|carry on|go on|start|run|end|cancel|kill|drop|scrap|abandon|delete|remove|change|switch|update|set|move|adjust|apply|let it (?:run|go|continue|resume))\\b|(?: (?:yet|now))?(?=$|[,.!;:]))`;
-const HOLD_BACK = `(?:pause|halt|hold off|stop)(?: (?:it|this|that|${THE} (?:goal|loop|run)|for now|now|here))?(?=$|[,.!;:])`;
-/** Takes it back: "end the goal. Actually, wait", "yes, but don't resume", "end the goal, but don't do it yet". */
-const TAKEN_BACK = new RegExp(`^${FILLER}(?:actually\\b|never ?mind\\b|nvm\\b|on second thoughts?\\b|not (?:yet|now|right now|today|tonight|until|till|before|without|unless|if|actually)\\b|only (?:if|when|after|once)\\b|unless\\b|provided(?: that)?\\b|pending (?:my |our )?approv|${CANCEL_ACTION}|${HOLD_BACK}|i (?:don'?t|do not) want (?:you )?to (?:do (?:it|that|this)|resume|continue|keep going|end|cancel|change|start|run)\\b|i'?d rather not\\b|(?:ask|check with|confirm with) (?:me|us) first(?=$|[,.!;:])|let me (?!know\\b)|give me ${A_BIT}|${TO_LOOK}|(?:wait|hold on|hold up|hang on)(?=$|[,.!;:]| (?:${A_BIT}|until\\b|till\\b|for (?:me|my|us|our)\\b)))`);
-/** Takes a pause back: "stop, actually keep going", "pause, but not yet", "pause, but only if I approve". */
-const PAUSE_TAKEN_BACK = new RegExp(`^${FILLER}(?:actually\\b|never ?mind\\b|nvm\\b|on second thoughts?\\b|not (?:yet|now|right now)\\b|only if\\b|${DONT} (?:pause|stop|halt)\\b)`);
+const FILLER = '(?:(?:and|but|then|so|or|only|just|maybe|also|first|please|ok|no|still|for now|right now) )*';
+const RUN_OBJ = `(?:it|this|that|${THE} (?:goal|loop|run|schedule|interval|cadence|timing)|things)`;
+const APPROVAL = `(?:(?:my|our|your|the|user|human|explicit|final|written) )?(?:approv(?:al|e|ed)?|confirm(?:ation|ed)?|permiss?ion|sign[- ]?off|go[- ]?ahead|green ?light|ok|okay|yes|say[- ]?so|consent|review|feedback|input|word|instructions?|signal|check[- ]?in)`;
+const CANCEL_ACTION = `${DONT}(?: (?:actually|really))?(?: (?:do (?:it|that|this)|act|proceed|execute|resume|un-?pause|continue|keep (?:going|working|running|checking|watching|at it)|carry on|go on|start|run|end|cancel|kill|drop|scrap|abandon|delete|remove|change|switch|update|set|move|adjust|apply|make (?:that|this|the) change|let ${RUN_OBJ} (?:run|go|continue|resume))\\b|(?: (?:yet|now))?(?=$|[,.!;:]))`;
+const HOLD_BACK = `(?:(?:keep|leave|hold) ${RUN_OBJ} (?:paused|stopped|halted|off|as is|as-is|where it is|on hold|alone|be|for now|unchanged|idle|waiting|still|put)\\b|(?:keep|stay|remain) (?:paused|stopped|halted|off|as is|as-is|on hold|unchanged|idle|waiting|put)\\b|(?:put|place) ${RUN_OBJ} on hold\\b|(?:pause|halt|stop)(?: (?:${RUN_OBJ}|for now|now|here|first|right now))?(?=$|[,.!;:]| (?:for|until|till|before|first|while)\\b)|hold off(?=$|[,.!;:]| (?:for|until|till|before|first|now|here)\\b| on (?:${RUN_OBJ}|doing|resuming|continuing|ending|canceling|cancelling|changing|updating|setting|starting|running|applying)\\b)|hold ${RUN_OBJ}(?=$|[,.!;:]| (?:there|here|for|until|till|before|first|now)\\b))`;
+const WAIT_GATE = `(?:wait(?:ing)?|hold on|hold up|hang on)(?=$|[,.!;:]| (?:${A_BIT}|first\\b|until\\b|till\\b|before\\b|after\\b|on (?:${RUN_OBJ}|doing|ending|resuming|changing|updating|running|starting|${APPROVAL})\\b|to (?:do|end|cancel|resume|continue|change|update|set|run|start|proceed|act)\\b|for (?:me|my|us|our|${APPROVAL})\\b))`;
+const APPROVAL_GATE = `(?:(?:ask|check|confirm)(?: (?:me|us)| with (?:me|us)| in)? (?:first|before)\\b|(?:need|needs|require|requires|get|getting|await|awaiting|pending|without) ${APPROVAL}\\b|(?:after|once|until|till|when|if|unless) (?:(?:i|we) (?:approve|confirm|check|review|look|verify|say|decide|agree|ok|okay|tell you)\\b|${APPROVAL}\\b)|before (?:you )?(?:do (?:it|that|this)|act|proceed|resume|un-?pause|continue|end|cancel|change|switch|update|set|apply|start|run)\\b)`;
+/** Takes it back: "end the goal. Actually, wait", "yes, but keep it paused", "end the goal, but wait for approval". */
+const TAKEN_BACK = new RegExp(`^${FILLER}(?:actually\\b|never ?mind\\b|nvm\\b|on second thoughts?\\b|forget (?:it|that|this)\\b|scratch that\\b|disregard(?: that)?\\b|cancel that\\b|(?:i'?m|i am|we'?re|we are) not sure\\b|not sure (?:yet|if|whether)\\b|maybe not\\b|probably not\\b|not (?:yet|now|right now|today|tonight|until|till|before|without|unless|if|actually|so fast|automatically|immediately|right away)\\b|only (?:if|when|after|once|with|pending|upon)\\b|unless\\b|provided(?: that)?\\b|assuming\\b|subject to\\b|depending on\\b|${CANCEL_ACTION}|${HOLD_BACK}|${WAIT_GATE}|${APPROVAL_GATE}|i (?:don'?t|do not) want (?:you )?to (?:do (?:it|that|this)|resume|continue|keep going|end|cancel|change|update|start|run)\\b|(?:i'?ll|i will) (?:do|handle|resume|end|change) (?:it|that|this) myself\\b|(?:i'?d |we'?d )?rather not\\b|better not\\b|no (?:changes?|action)(?: yet| now)?(?=$|[,.!;:])|(?:shouldn'?t|should not|mustn'?t|must not|cannot|can'?t) (?:do (?:it|that|this)|resume|continue|end|cancel|change|update|start|run)\\b|let me (?!know\\b)|give me ${A_BIT}|${TO_LOOK})`);
+/** Takes a pause back: "stop, actually keep going", "pause, but not yet", "pause, but wait for approval". */
+const PAUSE_TAKEN_BACK = new RegExp(`^${FILLER}(?:actually\\b|never ?mind\\b|nvm\\b|on second thoughts?\\b|forget (?:it|that|this)\\b|scratch that\\b|not (?:yet|now|right now|today|tonight|until|till|before|without|unless|if|actually)\\b|only (?:if|when|after|once)\\b|unless\\b|provided(?: that)?\\b|${DONT}(?: (?:actually|really))? (?:pause|stop|halt|do (?:it|that|this)|cancel|quit|kill)\\b|(?:keep ${RUN_OBJ}? (?:going|running|working)|keep going|carry on|continue|resume|un-?pause)\\b|wait(?:ing)? (?:for ${APPROVAL}|until (?:i|we) (?:approve|confirm|say))\\b|${APPROVAL_GATE})`);
 /** Puts it off, in the same breath: "keep going, once CI is green". */
 const PUT_OFF = new RegExp(`^${FILLER}(?:tomorrow|later|tonight|after|once|when|if|unless|until|till|as soon as|before|at \\d|in (?:${A_BIT}|a few|${A_TIME}))\\b`);
 /** A pause that names its end, unlike "for a minute", which only means "for now". */
@@ -136,13 +140,13 @@ function cadenceOf(said: string): number | null {
   const set = SET_SCHEDULE.exec(said);
   if (set) {
     const tail = opening('', set[3], set[4]);
-    return joinedBy(tail, '.', ',', 'and', 'but', 'then') && stands(tail) ? amount(set[1], set[2]) : null;
+    return joinedBy(tail, '.', ',', 'and', 'then') && stands(tail) ? amount(set[1], set[2]) : null;
   }
   const every = EVERY_ALONE.exec(said) ?? RUN_EVERY.exec(said);
   if (!every) return null;
   const [, count, unit, word, half, adverb, once, by, rest] = every;
   const tail = opening('', by, rest);
-  if (!joinedBy(tail, '.', ',', 'and', 'but', 'then') || !stands(tail)) return null;
+  if (!joinedBy(tail, '.', ',', 'and', 'then') || !stands(tail)) return null;
   if (count && unit) return amount(count, unit);
   return half ? 1800 : NAMED_CADENCE[word ?? adverb ?? once] ?? null;
 }
@@ -194,14 +198,34 @@ function read(said: string, pattern: RegExp | null): Opening | null {
   return phrase === undefined ? null : opening(phrase, by, rest);
 }
 
-/** Whether what follows leaves the instruction standing: not "…, but not yet", "…, but don't resume", or "… once CI is green". */
+/** Sub-clauses inside `rest`, split on punctuation or coordinating conjunctions, preserving whether `but` opened the clause. */
+function clausesOf(rest: string): Array<{ but: boolean; text: string }> {
+  const parts = rest.split(/([,.!;:]+|\s+(?:but|and|then))\s+/);
+  const out: Array<{ but: boolean; text: string }> = [];
+  for (let i = 2; i < parts.length; i += 2) {
+    const sep = parts[i - 1].trim();
+    const text = parts[i].trim();
+    if (text) out.push({ but: sep === 'but' || /^but\b/.test(text), text });
+  }
+  return out;
+}
+
+/** Whether what follows leaves the instruction standing: not "…, but keep it paused", "…, but wait for approval", or "… once CI is green". */
 function stands({ join, rest }: Opening): boolean {
-  if (!['.', ',', 'and', 'but', 'then'].includes(join)) return true;
-  if (TAKEN_BACK.test(rest) || (join !== '.' && PUT_OFF.test(rest))) return false;
-  for (const [, sep, clause] of rest.matchAll(/([,.!;:]+| but) ([^,.!;:]+)/g)) {
-    if (TAKEN_BACK.test(clause) || ((sep === ' but' || /^but\b/.test(clause)) && PUT_OFF.test(clause))) return false;
+  if (!rest) return true;
+  if (['.', ',', 'and', 'but', 'then'].includes(join)) {
+    if (TAKEN_BACK.test(rest) || (join !== '.' && PUT_OFF.test(rest))) return false;
+  }
+  for (const clause of clausesOf(rest)) {
+    if (TAKEN_BACK.test(clause.text) || (clause.but && PUT_OFF.test(clause.text))) return false;
   }
   return true;
+}
+
+function pauseStands(rest: string): boolean {
+  if (!rest) return true;
+  if (PAUSE_TAKEN_BACK.test(rest)) return false;
+  return !clausesOf(rest).some((clause) => PAUSE_TAKEN_BACK.test(clause.text));
 }
 const joinedBy = (opening: Opening, ...joins: string[]) => !opening.join || joins.includes(opening.join);
 /** "Stop here and summarize": the rest only asks for a last word. */
@@ -248,7 +272,7 @@ export function detectRunnerReply(text: string, snapshot: RunnerSnapshot | null,
   const ending = /\bshould\b/.test(full.slice(0, full.length - said.length)) ? null : words.drop?.test(said) ? { phrase: said, join: '', rest: '' } : read(said, words.end);
   // "End the loop and return the total" is about code.
   const aboutCode = snapshot.kind === 'loop' && !!ending && ['and', 'then'].includes(ending.join) && !asksForReport(ending) && !ending.rest.startsWith('start ');
-  if (ending && !aboutCode && joinedBy(ending, '.', ',', 'and', 'but', 'then') && stands(ending)) return end(ending.rest);
+  if (ending && !aboutCode && joinedBy(ending, '.', ',', 'and', 'then') && stands(ending)) return end(ending.rest);
   if (view.waiting) return null;
 
   if (snapshot.kind === 'loop' && (heard.named || (since !== 'a question' && (snapshot.phase === 'running' || !busy)))) {
@@ -266,15 +290,15 @@ export function detectRunnerReply(text: string, snapshot: RunnerSnapshot | null,
 function toWorking(run: RunnerSnapshot, { stages, said, named, since, busy }: Heard): RunnerReply | null {
   const running = run.phase === 'running';
   const endIt = read(said, END_IT);
-  if (endIt && (running || (!busy && since === 'nothing')) && stands(endIt)) return end(endIt.rest);
+  if (endIt && (running || (!busy && since === 'nothing')) && joinedBy(endIt, '.', ',', 'and', 'then') && stands(endIt)) return end(endIt.rest);
   const stop = read(said, WORDS[run.kind].stop);
-  if (stop && (named || running || (!busy && since !== 'a question')) && !PAUSE_TAKEN_BACK.test(stop.rest)) {
+  if (stop && (named || running || (!busy && since !== 'a question')) && pauseStands(stop.rest)) {
     const waits = /^(?:wait|hold on|let me)\b/.test(stop.rest) || (joinedBy(stop, 'and', 'then') && /\b(?:tomorrow|later|tonight)$/.test(stop.rest));
     if (waits || joinedBy(stop, '.', ',', 'but') || asksForReport(stop)) return pause({ more: !!stop.rest && !waits, timed: TIMED.test(stop.phrase) });
   }
   if (!running) return null;
   const wrap = read(said, WRAP_UP);
-  if (wrap && stands(wrap)) return pause({ more: true });
+  if (wrap && joinedBy(wrap, '.', ',', 'and', 'then') && stands(wrap)) return pause({ more: true });
   return stages.some((stage) => HOLD_ON.test(stage)) ? pause() : null;
 }
 
@@ -284,11 +308,11 @@ function toPaused(run: RunnerSnapshot, view: RunnerViewModel, { stages, said, si
   // A blocked run asks something of its agent's, so there bare words are for the agent.
   const about: SaidSince = asking && !busy && !(run.reason === 'blocked' && run.checkpoint?.blocker) ? since : 'a question';
   const endIt = read(said, END_IT), stop = read(said, WORDS[run.kind].stopHere);
-  if (endIt && stands(endIt) && !busy && (about !== 'a question' || (!asking && since === 'nothing'))) return end(endIt.rest);
+  if (endIt && joinedBy(endIt, '.', ',', 'and', 'then') && stands(endIt) && !busy && (about !== 'a question' || (!asking && since === 'nothing'))) return end(endIt.rest);
   if (about !== 'a question') {
-    if (stop && (!stop.join || asksForReport(stop))) return end(stop.rest);
+    if (stop && (!stop.join || asksForReport(stop)) && stands(stop)) return end(stop.rest);
     const wrap = read(said, WRAP_UP);
-    if (wrap && stands(wrap)) return end(true);
+    if (wrap && joinedBy(wrap, '.', ',', 'and', 'then') && stands(wrap)) return end(true);
   }
   // Once something else has been said, a "no" may be about that.
   if (about === 'nothing') {
