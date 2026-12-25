@@ -420,8 +420,7 @@
 /* The particle and its words in the phone working line. The particle is sized in
    em (thinkingGlyph.css), so it stays proportionate to the 13px words. */
 .ph-working .lc { flex: 1 1 auto; min-width: 0; font-size: 13px; }
-.ph-working.asking .lc[data-mode="waiting"] .lc-phrase,
-.ph-working .lc[data-mode="waiting"] .lc-phrase { --lc-shine-base: var(--amber); }
+.ph-working .lc[data-mode="waiting"] { --lc-shine-base: var(--amber); }
 /* The working line is one tap target that opens the bot's progress; Stop sits beside it. */
 .ph-working-toggle.ph-working-toggle { flex: 1; min-width: 0; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 0; background: transparent; border: 0; color: inherit; font: inherit; text-align: left; }
 .ph-working-toggle:active { opacity: .6; }
