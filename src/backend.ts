@@ -135,6 +135,12 @@ export interface Backend extends ArtifactUpdateStore {
   usageSnapshot?(): Promise<import("./types").UsageSnapshot>;
   /** Spend one of `tool`'s usage resets outside any thread, broadcasting updated plans to open rooms. */
   usagePlanReset?(tool: AgentTool, credit: string | null, key: string): Promise<import("./types").UsageResetReply>;
+  /** Whether this machine uses resets before they expire, and what came of it. */
+  autoResetsGet?(): Promise<import("./types").AutoResetsState>;
+  autoResetsSet?(enabled: boolean): Promise<import("./types").AutoResetsState>;
+  /** Put away the first-use notice, results by id, or both. */
+  autoResetsSeen?(notice: boolean, results: string[]): Promise<import("./types").AutoResetsState>;
+  onAutoResetsChanged?(cb: () => void): Promise<Unlisten>;
   /** BYOK Plaid Trial Finance snapshot (no secrets). */
   financeSnapshot?(): Promise<import("./types").FinanceSnapshot>;
   financeKeysSave?(clientId: string, secret: string): Promise<import("./types").FinanceSnapshot>;
@@ -486,6 +492,7 @@ function demoBackend(): Backend {
     },
     claude_code: { available: 1, credits: [{ id: "demo_grant", title: "Full reset", granted_at: 0, expires_at: hours(71) }] },
   };
+  let demoAutoResets: import("./types").AutoResetsState = { enabled: true, leadSeconds: 300, notice: false, done: [], results: [] };
   const creditsOf = (tool: AgentTool) => { const c = demoCredits[tool]; return c ? { ...c, credits: [...c.credits] } : undefined; };
   const reportContext = (room: string, p: ParticipantConfig, grow: number) => {
     if (p.backend.kind !== "agent") return;
@@ -885,6 +892,10 @@ function demoBackend(): Backend {
     apiQuote: async () => null,
     modelMetrics: async () => null,
     agentModels: async () => [],
+    // The demo shows the countdowns and the switch, and never uses a reset by itself.
+    autoResetsGet: async () => ({ ...demoAutoResets }),
+    autoResetsSet: async (enabled) => ({ ...(demoAutoResets = { ...demoAutoResets, enabled }) }),
+    autoResetsSeen: async () => ({ ...demoAutoResets }),
     roomPlanReset: async (room, tool, credit) => {
       await new Promise((resolve) => setTimeout(resolve, 500));
       const credits = demoCredits[tool];

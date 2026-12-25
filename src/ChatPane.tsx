@@ -3636,7 +3636,7 @@ export function ChatPane({ onRunner, tagThreads, onTagThread, multiWaiting = fal
     const state = planStateOf(p);
     if (!provider || !state?.credits || !backend.roomPlanReset || accountOf(p) || gatewayPlan(p)) return null;
     const spend = backend.roomPlanReset;
-    return <QuickResets credits={state.credits} windows={state.windows} provider={AGENT_LABEL[provider]} use={(credit) => {
+    return <QuickResets credits={state.credits} windows={state.windows} provider={AGENT_LABEL[provider]} tool={provider} backend={backend} use={(credit) => {
       const which = credit?.id ?? "";
       const key = resetKeys.current.get(which) ?? crypto.randomUUID();
       resetKeys.current.set(which, key);

@@ -77,6 +77,9 @@ pub enum HostEvent {
     /// Finance keys, linked banks, or synced transactions changed. Payload-free so financial data never enters event replay buffers.
     #[serde(rename = "finance-changed")]
     FinanceChanged {},
+    /// Automatic use of expiring usage resets changed. Clients reload with `auto_resets_get`.
+    #[serde(rename = "auto-resets-changed")]
+    AutoResetsChanged {},
     /// The person's skills or the skills preference changed. Clients reload with `skills_list`.
     #[serde(rename = "skills-changed")]
     SkillsChanged {},
@@ -100,6 +103,7 @@ impl HostEvent {
             HostEvent::SessionChanged(_) => "session-changed",
             HostEvent::SettingsChanged(_) => "settings-changed",
             HostEvent::FinanceChanged {} => "finance-changed",
+            HostEvent::AutoResetsChanged {} => "auto-resets-changed",
             HostEvent::SkillsChanged {} => "skills-changed",
         }
     }
