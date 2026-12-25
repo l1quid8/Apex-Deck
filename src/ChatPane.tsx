@@ -143,6 +143,7 @@ import { turnFilesFor } from "./turnChanges";
 import { nextReviewNumber, reviewDraft, reviewFileNames, reviewPatch, reviewPatches, reviewerRows } from "./review";
 import { RichText } from "./RichText";
 import { Markdown } from "./Markdown";
+import { StillWhileTyping, useTyping } from "./StillWhileTyping";
 import { PlanChip } from "./PlanChip";
 import { frontRun, planShowsChip, upsertRun } from "./planRunModel";
 import { PreparingCard } from "./interactiveAnswers/AnswerCard.tsx";
@@ -2692,7 +2693,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   /** "Discuss these settings": the snapshot goes in the message box, never straight to the bots. */
   const discussCard = (snapshot: string) => {
     if (!showComposer()) return;
-    const next = discussDraft(text, snapshot);
+    const next = discussDraft(apiState.current.text, snapshot);
     setText(next);
     setCaret(next.length);
     if (details?.overlay) details.close();
@@ -3095,6 +3096,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     [draftOwner, outgoing, queued]);
   const [resolvedRoute, setResolvedRoute] = useState<{ request: typeof routeRequest; ids: string[]; error?: string } | null>(null);
   const serverTargets = resolvedRoute?.ids ?? [];
+  // A key changes these three, and nothing the finished messages show: see StillWhileTyping.
+  const typing = useTyping(useMemo(() => ({}), [text, caret, resolvedRoute]));
   useEffect(() => {
     if (!ready || !participants.length) return;
     let live = true;
@@ -3231,7 +3234,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   /** Put a next step in the composer for editing. It tags no agent: the composer decides who gets it. */
   const fillStep = (step: NextStep, by: string) => {
     if (!showComposer()) return;
-    const next = stepDraft(text, step.prompt, participants.find(p => p.id === by));
+    const next = stepDraft(apiState.current.text, step.prompt, participants.find(p => p.id === by));
     setText(next);
     setCaret(next.length);
     wantedCaret.current = next.length;
@@ -4522,6 +4525,15 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const runnerQuestion = runner && !working[runner.workers[0]] ? runnerAsk(runner) : null;
   const reviewRunnerChanges = () => { setTurnPaths(runner?.changedPaths ?? []); setFocusPath(null); details?.show("changes"); loadDiff(); };
   const renderComposer = (content: React.ReactNode) => dock ? (dock.slot ? createPortal(content, dock.slot) : null) : content;
+  // What the finished messages show besides their text. When one of these changes together
+  // with a key, they are drawn at once. Each must stay the same object while nothing changed.
+  const shownWithMessages = [
+    entries, dividerAt, busy, working, stepsIndex, turnFiles, mountHistory, codeRuns.runs,
+    offer, questionState[pane.id], gitCardSeq, gitMenuRequest, interruptedReplies, runner, usedKeys,
+    participants, profiles, plans, contextFill, compactions, mySkills, placedSubThreads, subThreads, subThreadBlocked,
+    copied, messageMenu, goingBack, pins, unpinning, answers, artifacts, artifactsLoaded, panel, artifactsHost,
+    pane, cwd, backend, hostConnection.revision, goneBack, ready, focused, visible, chatReadOnly, codeRunButtons, today,
+  ];
   return (
     <div ref={root} data-bot-chip-style={chipParts.style ?? "classic"} className={`chat ${profileMode ? "" : `thread-chat${landing ? " thread-landing" : ""}`}`}>
       {!profileMode && <ConnectionBanner backend={backend} />}
@@ -4605,7 +4617,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           </div>
         )}
         {pane.fork && pane.fork.at === 0 && forkLine}
-        {transcriptMounted.current && entries.flatMap((entry) => {
+        {transcriptMounted.current && <StillWhileTyping typing={typing} now={shownWithMessages} draw={() => entries.flatMap((entry) => {
           const note = entry.kind === "message" ? runnerNote(entry.message, participants) : null;
           const renderEntry = () => {
             // The words that started a goal or loop are the person's own, so they read as theirs.
@@ -4729,7 +4741,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           return entry.kind === "message" && entry.message.seq === dividerAt
             ? [<div key={`u${entry.message.seq}`} className="unseen-divider" role="separator" aria-label="New since you looked"><span>New since you looked</span></div>, item, ...after]
             : [item, ...after];
-        })}
+        })} />}
         {decisionSeq === null && decisionCard}
         {Object.entries(turnProgress).filter(([, turn]) => turn.outcome).map(([id, turn]) => <InterruptedSteps key={`ended-${id}`} name={agentName(id)} turn={turn} renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />)}
         {transcriptMounted.current && liveReplies(([id, partial], turn) => {

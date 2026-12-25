@@ -275,7 +275,8 @@ dialog.studio-dialog label { display: block; margin-top: 10px; font-weight: 500;
 }
 
 /* Inside the preview frame. Layout only: every color comes from the theme. */
-html:has(.appearance-preview-page), html:has(.appearance-preview-page) body, html:has(.appearance-preview-page) #root { height: 100%; overflow: hidden; }
+/* A class, not html:has(...): that rule made the browser look through the whole app again at every key. */
+html.appearance-preview-document, html.appearance-preview-document body, html.appearance-preview-document #root { height: 100%; overflow: hidden; }
 .appearance-preview-page { height: 100%; min-height: 0; display: flex; font-size: 13px; }
 .preview-deck { flex: 1; min-width: 0; min-height: 0; display: flex; gap: var(--deck-gap, 0); }
 :root[data-deck-theme="glass"] .preview-deck, :root[data-deck-theme="flat"] .preview-deck, :root[data-deck-theme="classic"] .preview-deck { padding: 8px; gap: 8px; }
