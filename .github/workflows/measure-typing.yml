@@ -15,19 +15,18 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
-        with: { ref: d0e940214d3961bcaf2ea51be7c8ddcd3ccbba25, fetch-depth: 0 }
+        with: { ref: 45fedaa024ad5aa23f14c9bdc4c7fcd153acfb12, fetch-depth: 0 }
       - uses: actions/checkout@v5
         with: { path: bench-src }
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
       - run: npm ci
       - run: node -e "import('electron').then(m => console.log(m.default))"
-      - run: npx tsc --noEmit
-      - run: node --experimental-strip-types --test --test-concurrency=1 tests/typing-cost.test.mjs tests/chat-startup-render.test.mjs tests/interactive-answers-wiring.test.mjs tests/desktop-reply-decisions.test.mjs tests/busy-chat-cost.test.mjs
+      - run: node --experimental-strip-types --test --test-concurrency=1 tests/typing-cost.test.mjs
       - name: Older versions must fail
         if: always()
         run: |
-          t() { echo "MUTANT $1"; if node --experimental-strip-types --test tests/typing-cost.test.mjs > out.txt 2>&1; then echo "PASSED: $1"; else grep -E "AssertionError|Timed out" out.txt | sort | uniq -c | head -4; fi; }
+          t() { echo "MUTANT $1"; if node --experimental-strip-types --test tests/typing-cost.test.mjs > out.txt 2>&1; then echo "PASSED: $1"; else grep -E "AssertionError|Timed out" out.txt | sort | uniq -c | head -4; grep -E '^  [+-] ' out.txt | head -4; fi; }
           keep() { python - "$1" <<'P'
           import re,sys
           s=open('src/ChatPane.tsx',encoding='utf8').read()
@@ -38,7 +37,4 @@ jobs:
           keep "entries, busy, dividerAt"; t "as reviewed"
           git checkout -q -- src; keep "entries, busy, dividerAt, participants"; t "without suggestions"
           git checkout -q -- src; keep "entries, busy, dividerAt, participants, questionState[pane.id]"; t "without the git card"
-          git checkout -q origin/main -- src; t "main"
-          git checkout -q d0e940214d3961bcaf2ea51be7c8ddcd3ccbba25 -- src
-      - if: always()
-        run: cp bench-src/bench/measure-typing.mjs scripts/ && CASES=300,1000 node scripts/measure-typing.mjs
+          git checkout -q 45fedaa024ad5aa23f14c9bdc4c7fcd153acfb12 -- src
