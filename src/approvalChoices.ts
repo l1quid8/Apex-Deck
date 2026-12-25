@@ -11,9 +11,9 @@ export const ANSWER_LABEL: Record<Answer, { ask: string; done: string }> = {
   deny: { ask: "Deny", done: "Denied" },
 };
 
-/** The buttons a card shows. Starting the work after a plan, and spending money, are asked every time. */
+/** The buttons a card shows. Starting the work after a plan, spending money, and placing a trade are asked every time. */
 export function choicesFor(action: ProposedAction): Answer[] {
-  return action.kind === "plan" || action.kind === "spend" ? ["once", "deny"] : APPROVAL_CHOICES;
+  return action.kind === "plan" || action.kind === "spend" || action.every_time ? ["once", "deny"] : APPROVAL_CHOICES;
 }
 
 /** A button's words. A plan card's mean start the work, or keep planning. A spend card's mean make it, or don't. */
@@ -41,11 +41,15 @@ export async function sendApprovalAnswer(answer: Answer, send: (approve: boolean
 /** Said after the kind of action when it can cost money or go public. */
 export const RISKY_NOTE = " · can spend money or publish";
 
+/** Said on a trade, which has no Always allow. */
+export const EVERY_TIME_NOTE = " · a trade, asked every time";
+
 /** The card's small label: what kind of thing the bot wants, and whether it is risky. */
 export function kindLabel(action: ProposedAction): string {
   // A spend card always says so, so the risky note would only repeat it.
   if (action.kind === "spend") return "Wants to spend money";
   const kind = action.kind === "plan" ? "Has a plan" : action.kind === "edit" ? "Wants to change a file" : action.kind === "command" ? "Wants to run a command" : action.kind === "tool" ? "Wants to call an MCP tool" : "Wants permission";
+  if (action.every_time) return kind + EVERY_TIME_NOTE;
   return action.risky ? kind + RISKY_NOTE : kind;
 }
 
@@ -55,9 +59,9 @@ export function requestLabel(name: string, action: ProposedAction): string {
   return `${name} ${label[0].toLowerCase()}${label.slice(1)}`;
 }
 
-/** Whether a card says what Always allow would cover. Spend cards are never always-allowed, so they don't. */
+/** Whether a card says what Always allow would cover. Spend cards and trades are never always-allowed, so they don't. */
 export function showsScope(action: ProposedAction): boolean {
-  return action.kind !== "spend" && (Boolean(action.risky) || choicesFor(action).includes("always"));
+  return action.kind !== "spend" && !action.every_time && (Boolean(action.risky) || choicesFor(action).includes("always"));
 }
 
 /**

@@ -89,7 +89,7 @@ function sending(box, kind, tree) {
     worktreeState: { async load() { env.reads++; } },
     async saveSession(update) { env.saved = update(env.saved); },
     async refreshChats() { env.listed = Object.entries(box.rooms).map(([id, room]) => ({ id, kind: 'work', ...room })); return env.listed; },
-    threadTitleFromMessage: (text) => text, toPerson: (config) => config, threadKey: (pane, host) => `${host}:${pane.id}`, movedRef: { current: {} },
+    threadTitleFromMessage: (text) => text, toPerson: (config) => config, threadKey: (pane, host) => `${host}:${pane.id}`, movedRef: { current: {} }, shareDrafts: { move() {} },
     setDrafts: (update) => { env.drafts = update(env.drafts); }, tldrOf: () => false, setPending: (value) => { env.nextPending = value; }, setPendingDraftPlans() {},
     setOpenHost() {}, setOpenId: (id) => { env.openId = id; }, setNotice() {}, setMenu() {},
   };

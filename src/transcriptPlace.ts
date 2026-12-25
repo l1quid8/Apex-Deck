@@ -19,6 +19,15 @@ export function isAtBottom(scrollTop: number, scrollHeight: number, clientHeight
   return scrollHeight - scrollTop - clientHeight <= AT_BOTTOM_PX;
 }
 
+/**
+ * Whether a transcript that was following its end still does after a scroll event. Only moving up is
+ * someone leaving. Without that, the end moved: the pane got shorter (the side panel opened) or a
+ * reply arrived, and the transcript goes after it.
+ */
+export function stillFollowing(following: boolean, before: number, scrollTop: number, scrollHeight: number, clientHeight: number): boolean {
+  return isAtBottom(scrollTop, scrollHeight, clientHeight) || (following && scrollTop >= before - 1);
+}
+
 /** The pill that jumps down: "3 new · Jump to latest". */
 export function newPill(count: number): string {
   return `${count} new · Jump to latest`;

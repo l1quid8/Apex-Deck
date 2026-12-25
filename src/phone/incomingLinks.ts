@@ -127,6 +127,18 @@ export function shouldAutoScan(launchLink: string | null, machineCount: number, 
   return scansAtLaunch(machineCount, canScan);
 }
 
+/** True when an incoming URL is the iOS Action Extension handoff (e.g. apexdeck://share?batch=...). */
+export function isShareLink(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+    return (scheme === "apexdeck" || scheme === "apexdeck-nightly" || scheme === "apexdeck-dev")
+      && parsed.hostname.toLowerCase() === "share";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Start listening. `deliver` runs the existing pairing flow and resolves
  * when that attempt ends. Only "paired" is remembered for this session;
@@ -135,12 +147,13 @@ export function shouldAutoScan(launchLink: string | null, machineCount: number, 
 export function openIncomingLinks(
   app: IncomingApp,
   deliver: (url: string) => Promise<LinkOutcome>,
-  hooks: { refuse(message: string): void; invalid(message: string): void; broken?(message: string): void },
+  hooks: { refuse(message: string): void; invalid(message: string): void; broken?(message: string): void; onShare?(url: string): void },
   gate: PairingGate = createPairingGate((message) => hooks.refuse(message)),
 ): { launch: Promise<string | null>; close(): void } {
   let closed = false;
   let generation = 0;
   let seenPairing: string | null = null;
+  const seenShareUrls = new Set<string>();
   let resolveLaunch: (url: string | null) => void = () => {};
   let launchSettled = false;
   const launch = new Promise<string | null>((resolve) => { resolveLaunch = resolve; });
@@ -163,6 +176,13 @@ export function openIncomingLinks(
     if (closed) return;
     const url = raw.trim();
     if (!url) return;
+    if (isShareLink(url)) {
+      if (!seenPairing) seenPairing = url;
+      if (seenShareUrls.has(url)) return;
+      seenShareUrls.add(url);
+      hooks.onShare?.(url);
+      return;
+    }
     try {
       parsePairingLink(url);
     } catch (error) {

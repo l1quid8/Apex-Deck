@@ -68,6 +68,18 @@ pub struct ProposedAction {
     /// would cover, and the saved rule remembers it.
     #[serde(default)]
     pub risky: bool,
+    /// Asked every time, whatever the participant's access: placing, changing
+    /// or closing a trade (`trade::is_trade`). The card offers no "Always
+    /// allow", and a rule saved before this existed doesn't answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_time: bool,
+}
+
+impl ProposedAction {
+    /// Whether the person answers this one each time, with no saved rule.
+    pub fn asked_every_time(&self) -> bool {
+        self.every_time || self.kind.asked_every_time()
+    }
 }
 
 /// Something the person chose "Always allow" for. Saved with the thread.
@@ -151,9 +163,9 @@ pub enum Decision {
     Approve,
     /// Approve, and don't ask again about the same thing in this thread. The
     /// rule is saved with the thread and lasts until the person removes it
-    /// in thread details. Codex is told to remember it only for its own
-    /// session, which ends with the turn, so the saved list is the only
-    /// lasting record.
+    /// in thread details. Codex is told to remember it only for a question of
+    /// its own, never for a tool call, and only until its session ends with
+    /// the turn, so the saved list is the only lasting record.
     ApproveAlways,
     Reject,
 }
@@ -239,6 +251,7 @@ impl Approver for PrintApprover<'_> {
             detail: questions.into_iter().map(|q| q.question).collect::<Vec<_>>().join("\n"),
             expires_at: None,
             risky: false,
+            every_time: false,
         }).await;
         Answer::Skipped
     }
@@ -255,6 +268,17 @@ impl Approver for NoApprover {
     }
 }
 
+/// An id no other card or question has had, in any chat or run of Deck. A
+/// delayed answer, from a phone notification say, can outlive the desk that
+/// asked, and must not land on a newer card.
+fn request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static PROCESS_EPOCH: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+    });
+    format!("ask-{:x}-{:x}-{:x}", *PROCESS_EPOCH, std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Questions waiting for an answer: the id they were asked under, who asked,
 /// and the channel the answer goes back through.
 type Waiting<T> = Mutex<HashMap<String, (Option<ParticipantId>, oneshot::Sender<T>)>>;
@@ -263,7 +287,6 @@ type Waiting<T> = Mutex<HashMap<String, (Option<ParticipantId>, oneshot::Sender<
 #[derive(Default)]
 pub struct ApprovalDesk {
     waiting: Waiting<Decision>,
-    next: AtomicU64,
     /// "Always allow" answers, oldest first.
     always: Mutex<Vec<AllowedRule>>,
     /// Questions waiting for words, not a yes or no.
@@ -316,7 +339,7 @@ impl ApprovalDesk {
     }
 
     fn open_owned(&self, owner: Option<ParticipantId>) -> (String, oneshot::Receiver<Decision>) {
-        let id = format!("ask-{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
+        let id = request_id();
         let (sender, receiver) = oneshot::channel();
         self.waiting.lock().unwrap().insert(id.clone(), (owner, sender));
         (id, receiver)
@@ -326,13 +349,7 @@ impl ApprovalDesk {
     /// question is dropped (stop, or the desk goes away) the receiver gets
     /// an error, which callers show as dropped and tell the bot was skipped.
     pub fn open_question_for(&self, participant: ParticipantId) -> (String, oneshot::Receiver<Answer>) {
-        // A delayed phone notification can outlive this desk and its room.
-        static NEXT_QUESTION: AtomicU64 = AtomicU64::new(0);
-        static PROCESS_EPOCH: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
-        });
-        let sequence = NEXT_QUESTION.fetch_add(1, Ordering::Relaxed);
-        let id = format!("ask-{:x}-{:x}-{sequence:x}", *PROCESS_EPOCH, std::process::id());
+        let id = request_id();
         let (sender, receiver) = oneshot::channel();
         self.asking.lock().unwrap().insert(id.clone(), (Some(participant), sender));
         (id, receiver)
@@ -369,6 +386,19 @@ impl ApprovalDesk {
     /// The instruction left for `request`, once.
     pub fn take_plan_note(&self, request: &str) -> Option<String> {
         self.plan_notes.lock().unwrap().remove(request)
+    }
+
+    /// The one card waiting now.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> String {
+        let waiting = self.waiting.lock().unwrap();
+        assert_eq!(waiting.len(), 1);
+        waiting.keys().next().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_notes_left(&self) -> usize {
+        self.plan_notes.lock().unwrap().len()
     }
 
     /// Take a proposal down without an answer, as when the tool that asked
@@ -440,7 +470,7 @@ mod tests {
     #[test]
     fn a_rule_records_when_it_was_allowed_and_whether_it_was_risky() {
         let bot = ParticipantId::new("null");
-        let tweet = ProposedAction { kind: ActionKind::Tool, title: "x-mcp: post_tweet".into(), detail: "{}".into(), expires_at: None, risky: true };
+        let tweet = ProposedAction { kind: ActionKind::Tool, title: "x-mcp: post_tweet".into(), detail: "{}".into(), expires_at: None, risky: true, every_time: false };
         let before = now_seconds();
         let rule = AllowedRule::new(&bot, &tweet);
         assert!(rule.allowed_at >= before && rule.allowed_at <= now_seconds());
@@ -490,6 +520,14 @@ mod tests {
         assert!(desk.resolve(&second, Decision::Approve));
         assert!(!desk.resolve(&second, Decision::Reject), "already answered");
         assert!(!desk.resolve("ask-999", Decision::Approve), "never asked");
+        // Reopening a chat makes a new desk. A late answer to the old one's
+        // card must not reach whatever the new one asks first.
+        let (old, _) = ApprovalDesk::default().open();
+        let reopened = ApprovalDesk::default();
+        let (new, mut answer) = reopened.open();
+        assert_ne!(old, new);
+        assert!(!reopened.resolve(&old, Decision::Approve));
+        assert!(answer.try_recv().unwrap().is_none(), "still waiting");
         assert_eq!(block_on(second_answer), Ok(Decision::Approve));
 
         assert_eq!(desk.reject_all(), 1);
@@ -507,7 +545,7 @@ mod tests {
 
     #[test]
     fn with_nobody_to_ask_everything_is_rejected() {
-        let action = ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: "rm -rf /".into(), expires_at: None, risky: false };
+        let action = ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: "rm -rf /".into(), expires_at: None, risky: false, every_time: false };
         assert_eq!(block_on(NoApprover.decide(action)), Decision::Reject);
     }
 
@@ -516,9 +554,9 @@ mod tests {
         let desk = ApprovalDesk::default();
         let bot = ParticipantId::new("codex");
         let other_bot = ParticipantId::new("claude");
-        let app = |name: &str| ProposedAction { kind: ActionKind::Other, title: "cua_repl asks permission".into(), detail: format!("Allow Computer Use to use \"{name}\"?"), expires_at: None, risky: false };
-        let order = |qty: u32| ProposedAction { kind: ActionKind::Tool, title: "robinhood: place_order".into(), detail: format!("{{\"qty\":{qty}}}"), expires_at: None, risky: false };
-        let run = |cmd: &str| ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: cmd.into(), expires_at: None, risky: false };
+        let app = |name: &str| ProposedAction { kind: ActionKind::Other, title: "cua_repl asks permission".into(), detail: format!("Allow Computer Use to use \"{name}\"?"), expires_at: None, risky: false, every_time: false };
+        let order = |qty: u32| ProposedAction { kind: ActionKind::Tool, title: "robinhood: place_order".into(), detail: format!("{{\"qty\":{qty}}}"), expires_at: None, risky: false, every_time: false };
+        let run = |cmd: &str| ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: cmd.into(), expires_at: None, risky: false, every_time: false };
         assert!(desk.allow_always(&bot, &app("Brave Browser")));
         assert!(!desk.allow_always(&bot, &app("Brave Browser")), "already allowed");
         desk.allow_always(&bot, &order(1));
@@ -535,7 +573,7 @@ mod tests {
     fn allowed_rules_can_be_listed_restored_and_forgotten() {
         let desk = ApprovalDesk::default();
         let bot = ParticipantId::new("codex");
-        let run = |cmd: &str| ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: cmd.into(), expires_at: None, risky: false };
+        let run = |cmd: &str| ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: cmd.into(), expires_at: None, risky: false, every_time: false };
         desk.allow_always(&bot, &run("npm test"));
         desk.allow_always(&bot, &run("cargo test"));
         let saved = desk.allowed();

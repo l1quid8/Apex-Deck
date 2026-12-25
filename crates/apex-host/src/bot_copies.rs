@@ -47,7 +47,12 @@ pub struct BotCopy {
     pub bot: String,
     pub root: PathBuf,
     pub work: PathBuf,
+    /// Main as last merged into the copy; it moves with every merge.
     pub base: String,
+    /// The snapshot the copy was made from, which never moves. Older copies
+    /// have none, and `base` was the same until their first merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
     pub state: CopyState,
     /// The bot's display name, for notes. Older copies have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -378,8 +383,9 @@ fn cleanup_copy_artifacts(root: &Path, data: &Path, thread: &str, bot: &str, wor
     }
     let _ = crate::project_process::prune_worktrees(data, root);
 
-    let ref_name = format!("refs/apex-copies/{thread}/{bot}/base");
-    let _ = run_git(data, root, &[], &["update-ref", "-d", &ref_name]);
+    for name in ["base", "checking"] {
+        let _ = run_git(data, root, &[], &["update-ref", "-d", &format!("refs/apex-copies/{thread}/{bot}/{name}")]);
+    }
 
     let bot_dir = data.join("bot-copies").join(thread).join(bot);
     let _ = std::fs::remove_dir_all(&bot_dir);
@@ -500,6 +506,7 @@ pub fn create_copy(root: &Path, data: &Path, thread: &str, bot: &str) -> Result<
             bot: bot.to_string(),
             root: root.clone(),
             work: work.clone(),
+            start: Some(base.clone()),
             base,
             state: CopyState::Working,
             name: None,
@@ -574,11 +581,17 @@ pub enum FoldOutcome {
     Clean {
         files: Vec<String>,
         ignored_skipped: Vec<String>,
+        /// The snapshot of the copy these files were read from.
+        snapshot: String,
     },
     Conflicts {
         files: Vec<String>,
     },
     MainMoved,
+    /// The copy lost files Deck gave it, so nothing was copied. `back_to` is the
+    /// commit that brings them back; none once main was merged into the copy,
+    /// because the starting commit lacks what came with that.
+    LeftStart { back_to: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -761,6 +774,162 @@ fn check_unresolved_markers(work: &Path, files_to_check: &[String]) -> Vec<Strin
     still_conflicted
 }
 
+const LEFT_START: &str = "its copy no longer builds on the files Deck gave it, as after switching branches or a rebase, and copying that back could undo work in the main folder";
+
+/// What changes when Git switches or rewrites the checkout at `work`; `None`
+/// while Git is doing so. Git holds the index lock while it replaces files and
+/// moves HEAD last, so HEAD alone would still look right halfway through.
+fn checkout_stamp(git_dir: &Path) -> Option<impl PartialEq> {
+    if std::fs::symlink_metadata(git_dir.join("index.lock")).is_ok() {
+        return None;
+    }
+    let index = std::fs::metadata(git_dir.join("index")).ok().map(|m| (m.len(), m.modified().ok()));
+    let moves = std::fs::metadata(git_dir.join("logs/HEAD")).ok().map(|m| m.len());
+    Some((std::fs::read(git_dir.join("HEAD")).ok(), index, moves))
+}
+
+fn copy_git_dir(project_data: &Path, copy: &BotCopy) -> Result<PathBuf, String> {
+    run_git(project_data, &copy.work, &[], &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from)
+}
+
+/// The snapshot the copy was made from. Older copies didn't save it, but it is
+/// the first commit in their own log.
+fn start_of(git_dir: &Path, copy: &BotCopy) -> String {
+    copy.start.clone().unwrap_or_else(|| {
+        std::fs::read_to_string(git_dir.join("logs/HEAD")).ok()
+            .and_then(|log| log.split_whitespace().nth(1).filter(|id| id.len() >= 40).map(str::to_string))
+            .unwrap_or_else(|| copy.base.clone())
+    })
+}
+
+/// Whether the copy's index is another line of history while its HEAD is not:
+/// Git writes the files and the index of a branch before it moves HEAD, and a
+/// switch that stops in between leaves exactly that.
+fn half_switched(project_data: &Path, git_dir: &Path, work: &Path, base: &str, start: &str) -> Result<bool, String> {
+    if std::fs::symlink_metadata(git_dir.join("index")).is_err() {
+        return Ok(false);
+    }
+    let index = git_dir.join(format!("apex-copy-index-{}-{}", std::process::id(), SNAPSHOT_INDEX_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let _guard = TempIndexGuard(index.clone());
+    std::fs::copy(git_dir.join("index"), &index).map_err(|e| format!("Could not read its copy's index: {e}"))?;
+    // Fails for an unfinished merge, which no switch leaves behind.
+    let Ok(tree) = run_git(project_data, work, &[("GIT_INDEX_FILE", index.as_os_str())], &["write-tree"]) else {
+        return Ok(false);
+    };
+    for expected in ["HEAD", base] {
+        if run_git(project_data, work, &[], &["rev-parse", "--verify", &format!("{expected}^{{tree}}")])? == tree {
+            return Ok(false);
+        }
+    }
+    let log = run_git(project_data, work, &[], &["log", "--exclude=refs/apex-copies/*", "--all", "--reflog", "--max-count=100000", "--format=%T %H"])?;
+    let same: Vec<&str> = log.lines().filter_map(|line| line.strip_prefix(&tree)).map(str::trim).collect();
+    for commit in &same {
+        // The agent may have staged what it already committed on top of its start.
+        if run_git(project_data, work, &[], &["rev-list", "--max-count=1", start, "--not", commit])?.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(!same.is_empty())
+}
+
+/// Snapshot the copy for a fold; `None` when it left its starting snapshot.
+///
+/// A fold reads every file missing from the copy as one the agent deleted.
+/// That only holds while the copy still builds on the snapshot it started from:
+/// on another branch, the person's uncommitted files are missing because that
+/// branch never had them. The answer is about the very files returned, so a
+/// switch made meanwhile can't slip in between a check and the snapshot.
+fn snapshot_copy(project_data: &Path, copy: &BotCopy, git_dir: &Path, base: &str, start: &str) -> Result<Option<String>, String> {
+    let work = &copy.work;
+    let mut tries = 0;
+    let (snapshot, switching) = loop {
+        if let Some(before) = checkout_stamp(git_dir) {
+            let snapshot = snapshot_tree(project_data, work)?;
+            let switching = half_switched(project_data, git_dir, work, base, start)?;
+            if checkout_stamp(git_dir).is_some_and(|after| after == before) {
+                break (snapshot, switching);
+            }
+        }
+        tries += 1;
+        if tries == 10 {
+            return Err("Git is still changing its copy".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    // The snapshot's parent is the copy's HEAD. Git names the start only when
+    // the snapshot does not contain it.
+    let left = run_git(project_data, work, &[], &["rev-list", "--max-count=1", start, "--not", &snapshot])?;
+    Ok((left.is_empty() && !switching).then_some(snapshot))
+}
+
+/// Write `entry`'s new side to `path` under `dir`, or remove the file there.
+fn put_entry(project_data: &Path, root: &Path, dir: &Path, path: &str, entry: &DiffEntry) -> Result<(), String> {
+    let target = dir.join(path);
+    if entry.status == 'D' {
+        if target.exists() || target.is_symlink() {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("Could not remove {}: {e}", target.display()))?;
+        }
+        return Ok(());
+    }
+    let bytes = get_blob(project_data, root, &entry.new_sha)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create dir: {e}"))?;
+    }
+    if target.exists() || target.is_symlink() {
+        std::fs::remove_file(&target)
+            .map_err(|e| format!("Could not remove existing {}: {e}", target.display()))?;
+    }
+    if entry.new_mode == "120000" {
+        let link_target = String::from_utf8(bytes)
+            .map_err(|e| format!("Invalid utf-8 in symlink {}: {e}", target.display()))?;
+        file_symlink(Path::new(&link_target), &target)
+            .map_err(|e| format!("Could not symlink {}: {e}", target.display()))?;
+    } else {
+        std::fs::write(&target, bytes)
+            .map_err(|e| format!("Could not write {}: {e}", target.display()))?;
+        #[cfg(unix)]
+        if entry.new_mode == "100755" {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Could not set permissions on {}: {e}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Remember the copy as merged while the project check runs in it.
+fn begin_check(project_data: &Path, copy: &BotCopy, snapshot: &str) -> Result<(), String> {
+    let checking = format!("refs/apex-copies/{}/{}/checking", copy.thread, copy.bot);
+    run_git(project_data, &copy.root, &[], &["update-ref", &checking, snapshot]).map(|_| ())
+}
+
+/// Put back what the project check changed in the copy: a check may clean or
+/// rewrite files, and none of that is the agent's work. Also finishes a check
+/// that Deck was closed during; without one there is nothing to do.
+fn end_check(project_data: &Path, copy: &BotCopy) -> Result<(), String> {
+    let checking = format!("refs/apex-copies/{}/{}/checking", copy.thread, copy.bot);
+    let snapshot = run_git(project_data, &copy.root, &[], &["for-each-ref", "--format=%(objectname)", &checking])?;
+    if snapshot.is_empty() {
+        return Ok(());
+    }
+    let now = snapshot_tree(project_data, &copy.work)?;
+    let changed = diff_trees(project_data, &copy.root, &now, &snapshot)?;
+    #[cfg(windows)]
+    check_windows_materialization(&changed)?;
+    // Removals first: the check may have put a file where a folder was.
+    for removing in [true, false] {
+        for (path, entry) in &changed {
+            if (entry.status == 'D') != removing || SHARED_SHORTCUT_PATHS.contains(&path.as_str()) || path.starts_with("node_modules/")
+                || entry.old_mode == "160000" || entry.new_mode == "160000" {
+                continue;
+            }
+            put_entry(project_data, &copy.root, &copy.work, path, entry)?;
+        }
+    }
+    run_git(project_data, &copy.root, &[], &["update-ref", "-d", &checking]).map(|_| ())
+}
+
 pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldOutcome, String> {
     let root = verify_git_repo(project_data, &copy.root)?;
     let work = &copy.work;
@@ -775,11 +944,30 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
         files_to_check.extend(cf.clone());
     }
 
+    end_check(project_data, copy)?;
+    let git_dir = copy_git_dir(project_data, copy)?;
+    let start = start_of(&git_dir, copy);
+    let left_start = || FoldOutcome::LeftStart { back_to: (base == start).then(|| start.clone()) };
+
     let m_commit = snapshot_tree(project_data, &root)?;
-    let c_commit = snapshot_tree(project_data, work)?;
+    let Some(c_commit) = snapshot_copy(project_data, copy, &git_dir, &base, &start)? else {
+        return Ok(left_start());
+    };
 
     let diff_m = diff_trees(project_data, &root, &base, &m_commit)?;
     let diff_c = diff_trees(project_data, &root, &base, &c_commit)?;
+
+    // Main's changes were merged into the copy without a commit there, so going
+    // back to the start drops them, and they would look undone by the agent.
+    if base != start {
+        let undone = diff_trees(project_data, &root, &base, &start)?;
+        if diff_c.iter().any(|(path, c)| {
+            let same = |other: Option<&DiffEntry>| other.is_some_and(|o| o.new_sha == c.new_sha && o.new_mode == c.new_mode);
+            same(undone.get(path)) && !same(diff_m.get(path))
+        }) {
+            return Ok(left_start());
+        }
+    }
 
     if diff_m.is_empty() {
         let diff_after = diff_trees(project_data, &root, &m_commit, &c_commit)?;
@@ -798,6 +986,7 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
         return Ok(FoldOutcome::Clean {
             files,
             ignored_skipped: get_ignored_new_in_work(project_data, &root, work)?,
+            snapshot: c_commit,
         });
     }
 
@@ -825,44 +1014,7 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
             if m.old_mode == "160000" || m.new_mode == "160000" {
                 continue;
             }
-            let target = work.join(path);
-            if m.status == 'D' {
-                if target.exists() || target.is_symlink() {
-                    std::fs::remove_file(&target)
-                        .map_err(|e| format!("Could not remove {}: {e}", target.display()))?;
-                }
-            } else {
-                let bytes = get_blob(project_data, &root, &m.new_sha)?;
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("Could not create dir: {e}"))?;
-                }
-                if target.exists() || target.is_symlink() {
-                    std::fs::remove_file(&target)
-                        .map_err(|e| format!("Could not remove existing {}: {e}", target.display()))?;
-                }
-                if m.new_mode == "120000" {
-                    let link_target = String::from_utf8(bytes).map_err(|e| {
-                        format!("Invalid utf-8 in symlink {}: {e}", target.display())
-                    })?;
-                    file_symlink(Path::new(&link_target), &target)
-                        .map_err(|e| format!("Could not symlink {}: {e}", target.display()))?;
-                } else {
-                    std::fs::write(&target, bytes)
-                        .map_err(|e| format!("Could not write {}: {e}", target.display()))?;
-                    #[cfg(unix)]
-                    if m.new_mode == "100755" {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(
-                            &target,
-                            std::fs::Permissions::from_mode(0o755),
-                        )
-                        .map_err(|e| {
-                            format!("Could not set permissions on {}: {e}", target.display())
-                        })?;
-                    }
-                }
-            }
+            put_entry(project_data, &root, work, path, m)?;
         } else if let (None, Some(_c)) = (m_opt, c_opt) {
             continue;
         } else if let (Some(m), Some(c)) = (m_opt, c_opt) {
@@ -957,7 +1109,9 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
         return Ok(FoldOutcome::Conflicts { files: conflicts });
     }
 
-    let c_prime = snapshot_tree(project_data, work)?;
+    let Some(c_prime) = snapshot_copy(project_data, copy, &git_dir, &m_commit, &start)? else {
+        return Ok(FoldOutcome::LeftStart { back_to: None });
+    };
     let diff_after = diff_trees(project_data, &root, &m_commit, &c_prime)?;
     let mut files: Vec<String> = diff_after
         .keys()
@@ -976,10 +1130,14 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
     Ok(FoldOutcome::Clean {
         files,
         ignored_skipped,
+        snapshot: c_prime,
     })
 }
 
-pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy) -> Result<FoldOutcome, String> {
+/// `snapshot` is the copy as the merge left it. The project check runs in the
+/// copy after that, and what it removes or rewrites there is not the agent's
+/// work, so the copy's folder is not read again.
+pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy, snapshot: &str) -> Result<FoldOutcome, String> {
     let root = verify_git_repo(project_data, &copy.root)?;
     let work = &copy.work;
 
@@ -995,8 +1153,7 @@ pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy) -> Result<FoldOut
     }
 
     let base = run_git(project_data, &root, &[], &["rev-parse", "--verify", &base_ref])?;
-    let c_prime = snapshot_tree(project_data, work)?;
-    let diff = diff_trees(project_data, &root, &base, &c_prime)?;
+    let diff = diff_trees(project_data, &root, &base, snapshot)?;
 
     #[cfg(windows)]
     check_windows_materialization(&diff)?;
@@ -1074,6 +1231,7 @@ pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy) -> Result<FoldOut
     Ok(FoldOutcome::Clean {
         files,
         ignored_skipped,
+        snapshot: snapshot.to_string(),
     })
 }
 
@@ -1334,11 +1492,43 @@ impl FoldQueue {
                 self.mark_needs_you(copy, task, &format!("could not start reconcile turn: {e}"), files).await;
             }
         } else {
-            self.mark_needs_you(copy, task, "no reconcile starter available", files).await;
+            self.mark_needs_you(copy, task, reason, files).await;
         }
     }
 
+    /// Its agent can put the copy right while the starting snapshot still holds
+    /// every file. The person hears of it only if the agent can't or doesn't.
+    async fn send_back_to_start(&self, copy: &BotCopy, task: &FoldTask, back_to: Option<String>) {
+        // Files still waiting for a conflict fix stay on the list.
+        let files = match &copy.state {
+            CopyState::Reconciling { files, .. } => files.clone(),
+            _ => Vec::new(),
+        };
+        let Some(start) = back_to else {
+            self.mark_needs_you(copy, task, LEFT_START, &files).await;
+            return;
+        };
+        // The command names the copy, so it can't switch any other folder.
+        let work = crate::assistant_git::external_path(&copy.work).display().to_string();
+        let msg = format!(
+            "Your copy no longer builds on the commit it started from ({start}), as after switching branches or a rebase, so your changes were not copied to the main folder. Go back with `git -C \"{work}\" checkout --detach {start}`, make sure any changes you want to keep are in the files there, then end your turn. Don't delete files to get there, and don't run this in any other folder."
+        );
+        self.send_back(copy, task, LEFT_START, msg, &files).await;
+    }
+
+    async fn undo_check(&self, copy: &BotCopy) -> Result<(), String> {
+        let copy = copy.clone();
+        crate::project_process::spawn_blocking(&self.data, move |data| end_check(data, &copy)).await.map_err(|e| e.to_string())?
+    }
+
     async fn process_task(&self, task: FoldTask) {
+        // Deck may have been closed while a project check was changing the copy.
+        if task.copy.work.is_dir() {
+            if let Err(e) = self.undo_check(&task.copy).await {
+                self.mark_needs_you(&task.copy, &task, &e, &[]).await;
+                return;
+            }
+        }
         // Nothing to fold (its work went to a task branch, or there was none):
         // remove the copy without taking the editor slot or running the check.
         let (data, copy) = (self.data.clone(), task.copy.clone());
@@ -1392,10 +1582,21 @@ impl FoldQueue {
                 }
             };
             match merge_outcome {
-                FoldOutcome::Clean { .. } => {
+                FoldOutcome::Clean { snapshot, .. } => {
                     let check_cmd = crate::project_check::resolve_check(&self.data, &copy.root);
                     if let Some(cmd) = check_cmd {
-                        if let Some(output) = crate::project_check::check_blames_copy(&self.data, &copy.root, &copy.work, &cmd).await {
+                        let (copy_clone, merged) = (copy.clone(), snapshot.clone());
+                        let begun = crate::project_process::spawn_blocking(&self.data, move |data| begin_check(data, &copy_clone, &merged)).await;
+                        if let Err(e) = begun.map_err(|e| e.to_string()).and_then(|begun| begun) {
+                            self.mark_needs_you(&copy, &task, &e, &[]).await;
+                            break;
+                        }
+                        let blamed = crate::project_check::check_blames_copy(&self.data, &copy.root, &copy.work, &cmd).await;
+                        if let Err(e) = self.undo_check(&copy).await {
+                            self.mark_needs_you(&copy, &task, &e, &[]).await;
+                            break;
+                        }
+                        if let Some(output) = blamed {
                             let msg = format!(
                                 "The project check ({cmd}) fails with your changes but passes without them:\n{output}"
                             );
@@ -1404,7 +1605,7 @@ impl FoldQueue {
                         }
                     }
                     let copy_clone = copy.clone();
-                    let apply_res = crate::project_process::spawn_blocking(&self.data, move |data| apply_copy_to_main(data, &copy_clone)).await;
+                    let apply_res = crate::project_process::spawn_blocking(&self.data, move |data| apply_copy_to_main(data, &copy_clone, &snapshot)).await;
                     match apply_res {
                         Ok(Ok(FoldOutcome::Clean { files: applied, .. })) => {
                             let mut finished = copy.clone();
@@ -1449,6 +1650,10 @@ impl FoldQueue {
                             self.send_back(&copy, &task, "merge conflicts", msg, &files).await;
                             break;
                         }
+                        Ok(Ok(FoldOutcome::LeftStart { back_to })) => {
+                            self.send_back_to_start(&copy, &task, back_to).await;
+                            break;
+                        }
                         Ok(Err(e)) => {
                             self.mark_needs_you(&copy, &task, &e, &[]).await;
                             break;
@@ -1465,6 +1670,10 @@ impl FoldQueue {
                         files.join(", ")
                     );
                     self.send_back(&copy, &task, "merge conflicts", msg, &files).await;
+                    break;
+                }
+                FoldOutcome::LeftStart { back_to } => {
+                    self.send_back_to_start(&copy, &task, back_to).await;
                     break;
                 }
                 FoldOutcome::MainMoved => {
@@ -1555,6 +1764,12 @@ impl BotCopies {
         }
     }
 
+    /// Where the agent goes on in a copy it already has. On another branch the
+    /// thread's folder may be missing, and only a turn in the copy can fix that.
+    fn kept_dir(&self, copy: &BotCopy) -> Result<PathBuf, String> {
+        self.agent_dir(copy).or_else(|reason| if copy.work.is_dir() { Ok(copy.work.clone()) } else { Err(reason) })
+    }
+
     /// The agents' task folders: a turn runs in the agent's folder when it has one.
     pub fn with_task_branches(mut self, task_branches: Arc<crate::task_branches::TaskBranches>) -> Self {
         self.task_branches = Some(task_branches);
@@ -1593,7 +1808,7 @@ impl CopyProvider for BotCopies {
             {
                 let active = self.active.lock().unwrap();
                 if let Some(c) = active.get(id) {
-                    return self.agent_dir(c).ok().map(grant);
+                    return self.kept_dir(c).ok().map(grant);
                 }
             }
             let existing = {
@@ -1604,7 +1819,7 @@ impl CopyProvider for BotCopies {
             };
             if let Some(copy) = existing {
                 if adoptable(&copy.state) {
-                    let dir = self.agent_dir(&copy).ok();
+                    let dir = self.kept_dir(&copy).ok();
                     self.active.lock().unwrap().insert(id.clone(), copy);
                     return dir.map(grant);
                 }
@@ -1618,7 +1833,7 @@ impl CopyProvider for BotCopies {
             {
                 let active = self.active.lock().unwrap();
                 if let Some(c) = active.get(id) {
-                    return self.agent_dir(c);
+                    return self.kept_dir(c);
                 }
             }
             // The agent's last copy may still be folding back: wait for that to
@@ -1640,7 +1855,7 @@ impl CopyProvider for BotCopies {
             };
             if let Some(copy) = existing {
                 if adoptable(&copy.state) {
-                    let dir = self.agent_dir(&copy);
+                    let dir = self.kept_dir(&copy);
                     self.active.lock().unwrap().insert(id.clone(), copy);
                     return dir;
                 }
@@ -1880,7 +2095,7 @@ mod tests {
         crate::folder_trust::mark_tainted(&data, &copy.work).unwrap();
         // Accepting a folder permits Full bots only, never automatic project code.
         crate::folder_trust::accept(&data, &copy.work, None).unwrap();
-        let result = apply_copy_to_main(&data, &copy);
+        let result = apply_copy_to_main(&data, &copy, &copy.base);
         if !cfg!(target_os = "linux") { assert!(result.is_err(), "tainted fold must be refused until it can be jailed"); }
         assert!(!marker.exists(), "actual bot-copy fold executed planted fsmonitor outside its folder");
     }
@@ -2244,7 +2459,7 @@ mod tests {
             other => panic!("Expected Clean, got {:?}", other),
         }
 
-        let apply_outcome = apply_copy_to_main(&data, &copy).unwrap();
+        let apply_outcome = merged_then_apply(&data, &copy).unwrap();
         assert!(matches!(apply_outcome, FoldOutcome::Clean { .. }));
 
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a modified by bot");
@@ -2271,7 +2486,7 @@ mod tests {
         let outcome = merge_main_into_copy(&data, &copy).unwrap();
         assert!(matches!(outcome, FoldOutcome::Clean { .. }));
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         assert!(matches!(apply, FoldOutcome::Clean { .. }));
 
         let merged = fs::read_to_string(root.join("file.txt")).unwrap();
@@ -2352,7 +2567,7 @@ mod tests {
         let outcome = merge_main_into_copy(&data, &copy).unwrap();
         assert!(matches!(outcome, FoldOutcome::Clean { .. }));
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         assert!(matches!(apply, FoldOutcome::Clean { .. }));
 
         assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "identical\n");
@@ -2404,7 +2619,7 @@ mod tests {
         let outcome = merge_main_into_copy(&data, &copy).unwrap();
         assert!(matches!(outcome, FoldOutcome::Clean { .. }));
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         assert!(matches!(apply, FoldOutcome::Clean { .. }));
 
         assert_eq!(fs::read_to_string(root.join("bot.txt")).unwrap(), "bot changed\n");
@@ -2429,7 +2644,7 @@ mod tests {
         let outcome = merge_main_into_copy(&data, &copy).unwrap();
         assert!(matches!(outcome, FoldOutcome::Clean { .. }));
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         assert!(matches!(apply, FoldOutcome::Clean { .. }));
 
         let current_branch = run_git(&data, &root, &[], &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
@@ -2461,7 +2676,7 @@ mod tests {
             other => panic!("Expected Clean, got {:?}", other),
         }
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         match apply {
             FoldOutcome::Clean { ignored_skipped, .. } => {
                 assert!(ignored_skipped.contains(&".env".to_string()));
@@ -2486,7 +2701,7 @@ mod tests {
         // Main moves after merge
         fs::write(root.join("new_main.txt"), "main edit\n").unwrap();
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         assert_eq!(apply, FoldOutcome::MainMoved);
     }
 
@@ -2512,7 +2727,7 @@ mod tests {
         let outcome = merge_main_into_copy(&data, &copy).unwrap();
         assert!(matches!(outcome, FoldOutcome::Clean { .. }));
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         assert!(matches!(apply, FoldOutcome::Clean { .. }));
 
         let mtime_after = fs::metadata(root.join("untouched.txt")).unwrap().modified().unwrap();
@@ -2535,7 +2750,7 @@ mod tests {
         let outcome = merge_main_into_copy(&data, &copy).unwrap();
         assert!(matches!(outcome, FoldOutcome::Clean { .. }));
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         assert!(matches!(apply, FoldOutcome::Clean { .. }));
 
         assert!(root.join("node_modules").is_dir());
@@ -2563,7 +2778,7 @@ mod tests {
             other => panic!("Expected Clean, got {:?}", other),
         }
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         assert!(matches!(apply, FoldOutcome::Clean { .. }));
 
         assert_eq!(
@@ -2597,7 +2812,7 @@ mod tests {
         let outcome = merge_main_into_copy(&data, &copy).unwrap();
         assert!(matches!(outcome, FoldOutcome::Clean { .. }));
 
-        let apply = apply_copy_to_main(&data, &copy).unwrap();
+        let apply = merged_then_apply(&data, &copy).unwrap();
         assert!(matches!(apply, FoldOutcome::Clean { .. }));
 
         let link_working = root.join("link_working.txt");
@@ -2669,7 +2884,7 @@ mod tests {
         fs::write(copy.work.join("a.txt"), "after").unwrap();
         stage_directory_link_without_symlink_privileges(&data, &copy.work);
 
-        let error = apply_copy_to_main(&data, &copy).unwrap_err();
+        let error = merged_then_apply(&data, &copy).unwrap_err();
         assert!(error.contains("symlink materialization is not supported on Windows"), "{error}");
         assert_eq!(fs::read(root.join("z-link")).unwrap(), b"existing file");
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"before");
@@ -3169,6 +3384,313 @@ mod tests {
             fs::read_to_string(root.join("b_folded.txt")).unwrap(),
             "folded content\n"
         );
+    }
+
+    /// A repo whose `review` branch lacks `later.txt` and the person's
+    /// uncommitted work, with an agent's copy of its main folder.
+    fn copy_beside_a_review_branch(name: &str) -> (Temp, PathBuf, PathBuf, BotCopy) {
+        let (tmp, root, data) = init_repo(name);
+        let run = |args: &[&str]| {
+            let out = crate::project_process::fixture_git_command().arg("-C").arg(&root).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["branch", "review"]);
+        fs::write(root.join("later.txt"), "committed later\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "later"]);
+        fs::write(root.join("later.txt"), "uncommitted edit\n").unwrap();
+        fs::write(root.join("notes.txt"), "never committed\n").unwrap();
+        let copy = create_copy(&root, &data, "t1", "bot1").unwrap();
+        (tmp, root, data, copy)
+    }
+
+    /// Applies the copy as it is, as the fold queue does when no check changed it.
+    fn merged_then_apply(data: &Path, copy: &BotCopy) -> Result<FoldOutcome, String> {
+        apply_copy_to_main(data, copy, &snapshot_tree(data, &copy.work)?)
+    }
+
+    fn switch_copy(copy: &BotCopy, to: &str) {
+        let out = crate::project_process::fixture_git_command().arg("-C").arg(&copy.work).args(["checkout", "--detach", to]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[tokio::test]
+    async fn a_copy_left_on_another_branch_never_deletes_uncommitted_files() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("fold-switched");
+        switch_copy(&copy, "review");
+        assert!(!copy.work.join("notes.txt").exists());
+
+        let fold_queue = Arc::new(FoldQueue::new(data.clone()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = {
+            let ev = Arc::clone(&events);
+            Arc::new(move |e| ev.lock().unwrap().push(e))
+        };
+        let (_room, lookup) = open_room();
+        fold_queue.enqueue(FoldTask {
+            thread: "t1".into(),
+            copy: copy.clone(),
+            editor_handle: Arc::new(Mutex::new(None)),
+            event_sink: ev_sink,
+            reconcile: None,
+            room: Some(lookup),
+        });
+        fold_queue.wait_idle().await;
+
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).ok().as_deref(), Some("never committed\n"));
+        assert_eq!(fs::read_to_string(root.join("later.txt")).ok().as_deref(), Some("uncommitted edit\n"));
+        assert!(copy.work.exists(), "the copy is kept");
+        assert!(matches!(&load_copies(&data)[0].state, CopyState::NeedsYou { reason } if reason == LEFT_START));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(e, RoomEvent::MessageAdded { message } if message.text.contains("no longer builds on"))), "the person is told");
+    }
+
+    #[test]
+    fn a_merge_refuses_a_switched_copy_before_touching_it() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("merge-switched");
+        switch_copy(&copy, "review");
+        // The merge would write this into the copy.
+        fs::write(root.join("new.txt"), "added meanwhile\n").unwrap();
+        assert_eq!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::LeftStart { back_to: Some(copy.base.clone()) });
+        assert!(!copy.work.join("new.txt").exists());
+        assert_eq!(load_copies(&data)[0].base, copy.base);
+    }
+
+    #[test]
+    fn a_switch_after_the_merge_changes_nothing_in_main() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("apply-switched");
+        fs::write(copy.work.join("bot.txt"), "by the agent\n").unwrap();
+        let FoldOutcome::Clean { snapshot, .. } = merge_main_into_copy(&data, &copy).unwrap() else { panic!() };
+        switch_copy(&copy, "review");
+        assert!(matches!(apply_copy_to_main(&data, &copy, &snapshot).unwrap(), FoldOutcome::Clean { .. }));
+        assert_eq!(fs::read_to_string(root.join("bot.txt")).unwrap(), "by the agent\n");
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "never committed\n");
+        assert_eq!(fs::read_to_string(root.join("later.txt")).unwrap(), "uncommitted edit\n");
+    }
+
+    #[test]
+    fn a_fold_never_reads_a_copy_git_is_halfway_through_switching() {
+        let (_tmp, _root, data, copy) = copy_beside_a_review_branch("half-switched");
+        // Git replaces the files under its index lock and moves HEAD last.
+        let git_dir = PathBuf::from(run_git(&data, &copy.work, &[], &["rev-parse", "--absolute-git-dir"]).unwrap());
+        fs::write(git_dir.join("index.lock"), "").unwrap();
+        fs::remove_file(copy.work.join("notes.txt")).unwrap();
+        assert!(merge_main_into_copy(&data, &copy).unwrap_err().contains("Git is still changing its copy"));
+        fs::remove_file(git_dir.join("index.lock")).unwrap();
+        switch_copy(&copy, "review");
+        assert_eq!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::LeftStart { back_to: Some(copy.base.clone()) });
+    }
+
+    #[test]
+    fn a_switch_that_stopped_before_moving_head_is_refused() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("stopped-switch");
+        let git = |args: &[&str]| run_git(&data, &copy.work, &[], args).unwrap();
+        // Work the agent committed and then staged again is still its own.
+        fs::write(copy.work.join("bot.txt"), "by the agent\n").unwrap();
+        git(&["add", "bot.txt"]);
+        git(&["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "work"]);
+        git(&["reset", "-q", "--soft", &copy.base]);
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        // The files and index of the other branch, with HEAD still at the start.
+        git(&["read-tree", "--reset", "-u", "review"]);
+        assert_eq!(git(&["rev-parse", "HEAD"]), copy.base);
+        assert!(!copy.work.join("notes.txt").exists());
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::LeftStart { .. }));
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "never committed\n");
+    }
+
+    #[test]
+    fn going_back_to_the_start_never_undoes_what_main_gained_meanwhile() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("back-after-merge");
+        fs::write(copy.work.join("bot.txt"), "by the agent\n").unwrap();
+        fs::write(root.join("notes.txt"), "newer\n").unwrap();
+        fs::write(root.join("new.txt"), "added meanwhile\n").unwrap();
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        switch_copy_hard(&copy, "review");
+        // Nobody is told to go back to files that lack what was merged since.
+        assert_eq!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::LeftStart { back_to: None });
+        for lost in ["notes.txt", "new.txt"] {
+            switch_copy_hard(&copy, &copy.base);
+            for kept in ["notes.txt", "new.txt"].into_iter().filter(|kept| *kept != lost) {
+                fs::copy(root.join(kept), copy.work.join(kept)).unwrap();
+            }
+            assert_eq!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::LeftStart { back_to: None }, "{lost}");
+            let _ = fs::remove_file(copy.work.join("new.txt"));
+        }
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "newer\n");
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "added meanwhile\n");
+    }
+
+    fn switch_copy_hard(copy: &BotCopy, to: &str) {
+        let out = crate::project_process::fixture_git_command().arg("-C").arg(&copy.work).args(["checkout", "--force", "--detach", to]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = crate::project_process::fixture_git_command().arg("-C").arg(&copy.work).args(["clean", "-fdq", "-e", "bot.txt"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn a_copy_from_an_earlier_deck_finds_its_start_after_a_merge() {
+        let (_tmp, root, data, mut copy) = copy_beside_a_review_branch("older-copy");
+        let start = copy.start.take().unwrap();
+        fs::write(root.join("new.txt"), "added meanwhile\n").unwrap();
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        let saved = load_copies(&data).remove(0);
+        assert!(saved.start.is_none() && saved.base != start);
+        assert!(matches!(merge_main_into_copy(&data, &saved).unwrap(), FoldOutcome::Clean { .. }));
+        assert_eq!(start_of(&copy_git_dir(&data, &saved).unwrap(), &saved), start);
+    }
+
+    /// What a project check may do to the copy: undo edits, remove files, add its own.
+    fn check_that_cleans(copy: &BotCopy) {
+        for args in [&["checkout", "-q", "--", "."][..], &["clean", "-fdq"]] {
+            let out = crate::project_process::fixture_git_command().arg("-C").arg(&copy.work).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        fs::remove_file(copy.work.join("seed.txt")).unwrap();
+        fs::write(copy.work.join("report.txt"), "by the check\n").unwrap();
+    }
+
+    fn assert_only_the_agents_work_landed(root: &Path) {
+        let read = |name: &str| fs::read_to_string(root.join(name)).ok();
+        assert_eq!(read("seed.txt").as_deref(), Some("edited by the agent\n"));
+        assert_eq!(read("new.txt").as_deref(), Some("added meanwhile\n"));
+        assert_eq!(read("notes.txt").as_deref(), Some("never committed\n"));
+        assert_eq!(read("later.txt"), None, "what the agent deleted still goes");
+        assert_eq!(read("report.txt"), None);
+    }
+
+    #[test]
+    fn what_a_project_check_does_to_the_copy_never_reaches_main() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("check-cleans");
+        fs::remove_file(copy.work.join("later.txt")).unwrap();
+        fs::write(copy.work.join("seed.txt"), "edited by the agent\n").unwrap();
+        fs::write(root.join("new.txt"), "added meanwhile\n").unwrap();
+        let FoldOutcome::Clean { snapshot, .. } = merge_main_into_copy(&data, &copy).unwrap() else { panic!() };
+        begin_check(&data, &copy, &snapshot).unwrap();
+        check_that_cleans(&copy);
+        // Main moved during the check, so the merge runs again.
+        fs::write(root.join("moved.txt"), "moved\n").unwrap();
+        assert_eq!(apply_copy_to_main(&data, &copy, &snapshot).unwrap(), FoldOutcome::MainMoved);
+        let FoldOutcome::Clean { snapshot, .. } = merge_main_into_copy(&data, &copy).unwrap() else { panic!() };
+        // The next check cleans up too, and nothing puts it back before the apply.
+        check_that_cleans(&copy);
+        assert!(matches!(apply_copy_to_main(&data, &copy, &snapshot).unwrap(), FoldOutcome::Clean { .. }));
+        assert_only_the_agents_work_landed(&root);
+        assert!(root.join("moved.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_check_deck_was_closed_during_is_undone_first() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("check-stopped");
+        fs::remove_file(copy.work.join("later.txt")).unwrap();
+        fs::write(copy.work.join("seed.txt"), "edited by the agent\n").unwrap();
+        fs::write(root.join("new.txt"), "added meanwhile\n").unwrap();
+        let FoldOutcome::Clean { snapshot, .. } = merge_main_into_copy(&data, &copy).unwrap() else { panic!() };
+        begin_check(&data, &copy, &snapshot).unwrap();
+        check_that_cleans(&copy);
+        let fold_queue = Arc::new(FoldQueue::new(data.clone()));
+        fold_queue.enqueue(FoldTask {
+            thread: "t1".into(),
+            copy: recover_unfolded_copies(&data).remove(0),
+            editor_handle: Arc::new(Mutex::new(None)),
+            event_sink: Arc::new(|_| {}),
+            reconcile: None,
+            room: None,
+        });
+        fold_queue.wait_idle().await;
+        assert!(load_copies(&data).is_empty(), "{:?}", load_copies(&data));
+        assert_only_the_agents_work_landed(&root);
+        assert!(run_git(&data, &root, &[], &["for-each-ref", "refs/apex-copies"]).unwrap().is_empty(), "no refs are left behind");
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_folder_is_missing_on_the_branch_stays_in_its_copy() {
+        let (_tmp, root, data) = init_repo("missing-folder");
+        run_git(&data, &root, &[], &["branch", "review"]).unwrap();
+        fs::create_dir_all(root.join("crates/app")).unwrap();
+        fs::write(root.join("crates/app/main.rs"), "fn main() {}\n").unwrap();
+        let copy = create_copy(&root, &data, "t1", "bot1").unwrap();
+        switch_copy(&copy, "review");
+        let copies = BotCopies::new(data.clone(), "t1".into(), root.join("crates/app"), Arc::new(Mutex::new(None)), Arc::new(|_| {}), Arc::new(FoldQueue::new(data.clone())));
+        let id = ParticipantId::new("bot1");
+        // Read from disk first, then from memory.
+        for _ in 0..2 {
+            assert_eq!(copies.active_copy(&id).await.expect("never the shared folder").path, copy.work);
+            assert_eq!(copies.copy_for(&id).await.unwrap(), copy.work);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merged_copy_still_folds_after_a_restart() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("restart-merged");
+        fs::write(copy.work.join("bot.txt"), "by the agent\n").unwrap();
+        fs::write(root.join("new.txt"), "added meanwhile\n").unwrap();
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        // Deck stops here; what it reads back has the moved base.
+        let recovered = recover_unfolded_copies(&data).remove(0);
+        assert_ne!(recovered.base, copy.base);
+        let fold_queue = Arc::new(FoldQueue::new(data.clone()));
+        fold_queue.enqueue(FoldTask {
+            thread: "t1".into(),
+            copy: recovered,
+            editor_handle: Arc::new(Mutex::new(None)),
+            event_sink: Arc::new(|_| {}),
+            reconcile: None,
+            room: None,
+        });
+        fold_queue.wait_idle().await;
+        assert!(load_copies(&data).is_empty(), "{:?}", load_copies(&data));
+        assert_eq!(fs::read_to_string(root.join("bot.txt")).unwrap(), "by the agent\n");
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "added meanwhile\n");
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "never committed\n");
+    }
+
+    #[tokio::test]
+    async fn an_agent_told_to_go_back_can_still_fold() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("sent-back");
+        switch_copy(&copy, "review");
+        let told = Arc::new(Mutex::new(String::new()));
+        let starter: ReconcileStarter = {
+            let told = Arc::clone(&told);
+            Arc::new(move |_, _, message| {
+                *told.lock().unwrap() = message;
+                Box::pin(async { Ok(()) })
+            })
+        };
+        let fold_queue = Arc::new(FoldQueue::new(data.clone()));
+        let fold = |copy: BotCopy| fold_queue.enqueue(FoldTask {
+            thread: "t1".into(),
+            copy,
+            editor_handle: Arc::new(Mutex::new(None)),
+            event_sink: Arc::new(|_| {}),
+            reconcile: Some(Arc::clone(&starter)),
+            room: None,
+        });
+        fold(copy.clone());
+        fold_queue.wait_idle().await;
+        let command = format!("git -C \"{}\" checkout --detach {}", crate::assistant_git::external_path(&copy.work).display(), copy.base);
+        assert!(told.lock().unwrap().contains(&command), "the agent is told where to go back to, and in which folder");
+        let kept = load_copies(&data).remove(0);
+        assert!(adoptable(&kept.state), "its next turn runs in the same copy");
+
+        switch_copy(&copy, &copy.base);
+        fs::write(copy.work.join("bot.txt"), "by the agent\n").unwrap();
+        fold(kept);
+        fold_queue.wait_idle().await;
+        assert!(load_copies(&data).is_empty());
+        assert_eq!(fs::read_to_string(root.join("bot.txt")).unwrap(), "by the agent\n");
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "never committed\n");
+    }
+
+    #[test]
+    fn a_copy_switched_away_and_back_still_folds() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("fold-back");
+        switch_copy(&copy, "review");
+        switch_copy(&copy, &copy.base);
+        fs::write(copy.work.join("bot.txt"), "by the agent\n").unwrap();
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert!(matches!(merged_then_apply(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert_eq!(fs::read_to_string(root.join("bot.txt")).unwrap(), "by the agent\n");
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "never committed\n");
     }
 
     #[tokio::test]

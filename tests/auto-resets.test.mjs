@@ -40,7 +40,7 @@ const backend = {
   supports: (name) => name === 'auto_resets_v1',
   autoResetsGet: async () => state,
   autoResetsSet: async (enabled) => { window.calls.push(['set', enabled]); return save({ enabled, notice: false }); },
-  autoResetsSeen: async (notice, results) => { window.calls.push(['seen', notice, results]); return save({ notice: state.notice && !notice, results: state.results.filter(r => !results.includes(r.id)) }); },
+  autoResetsSeen: async (notice, results) => { if (window.full) throw new Error('disk full'); window.calls.push(['seen', notice, results]); return save({ notice: state.notice && !notice, results: state.results.filter(r => !results.includes(r.id)) }); },
   onAutoResetsChanged: async (cb) => { heard = cb; return () => {}; },
 };
 const old = { supports: () => false, autoResetsGet: async () => { window.calls.push(['old host asked']); throw new Error('unknown command'); } };
@@ -84,6 +84,13 @@ app.whenReady().then(async () => {
       $('#desk .quick-resets-trigger').click(); $('#phone .ph-srow').click(); $('#old .quick-resets-trigger').click();
       await wait(() => $('#desk .reset-auto') && $('#phone .ph-reset-auto'), 'both switches');
       out.desk = $('#desk').innerText; out.phone = $('#phone').innerText; out.old = $('#old').innerText;
+      window.full = true;
+      button('Got it', $('.auto-reset-notice:not(.first)')).click();
+      await wait(() => $('.auto-reset-notice[role=alert]'), 'the failed save');
+      out.problem = $('.auto-reset-notice[role=alert]').innerText;
+      button('Got it', $('.auto-reset-notice[role=alert]')).click();
+      await wait(() => !$('.auto-reset-notice[role=alert]'), 'the failed save to go');
+      window.full = false;
       button('Got it', $('.auto-reset-notice:not(.first)')).click();
       await wait(() => !document.body.innerText.includes('used automatically'), 'the result to go');
       $('#phone [role=switch]').click();
@@ -111,6 +118,7 @@ app.whenReady().then(async () => {
       assert.match(side, /Use resets before they expire/);
       assert.match(side, /Uses one 5 minutes before it would be lost\. Applies to this computer\./);
     }
+    assert.match(out.problem, /Couldn't save that: disk full/);
     assert.match(out.old, /Expires in 0[34]:/);
     assert.doesNotMatch(out.old, /Auto-uses|before they expire/);
     assert.match(out.off, /Expires in 0[34]:/);

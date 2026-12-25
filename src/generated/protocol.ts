@@ -843,6 +843,12 @@ export type ProposedAction = {
   /** The whole of it: the diff, the command, or the tool's arguments. */
   detail: string;
   /**
+   * Asked every time, whatever the participant's access: placing, changing
+   * or closing a trade (`trade::is_trade`). The card offers no "Always
+   * allow", and a rule saved before this existed doesn't answer it.
+   */
+  every_time?: boolean;
+  /**
    * When the asking tool gives up and denies it, in Unix milliseconds.
    * Only Codex MCP calls checked by Deck's hook have one; everything
    * else waits as long as the person takes.
@@ -3147,6 +3153,7 @@ export type Command = {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    reopenAfterAttempts?: number | null;
     respectParticipantHolds?: boolean;
     skills?: Array<string>;
     targets: Array<ParticipantId>;
@@ -3219,6 +3226,7 @@ export type Command = {
   args: {
     id: string;
     participant?: ParticipantId | null;
+    steerAttempt?: number | null;
   };
   cmd: "room_stop";
 } | {
@@ -5478,6 +5486,7 @@ export interface Commands {
     interactiveAnswers?: boolean | null;
     keepDefault?: boolean;
     maxBotHops?: number | null;
+    reopenAfterAttempts?: number | null;
     respectParticipantHolds?: boolean;
     skills?: Array<string>;
     targets: Array<ParticipantId>;
@@ -5553,6 +5562,7 @@ export interface Commands {
   room_stop: {
     id: string;
     participant?: ParticipantId | null;
+    steerAttempt?: number | null;
   };
   room_stop_request: {
     clientTurnId: string;

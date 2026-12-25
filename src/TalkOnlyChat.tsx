@@ -11,7 +11,7 @@ import { type ChatEntry, type ChatProfile } from './chatCatalog';
 import type { AgentInfo, ParticipantConfig, RoomSnapshot, RoomState } from './types';
 import type { AppSettings } from './settings';
 import { deckClipboard } from "./copyText";
-import { cleanParentId, ONE_LEVEL_MAX, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadTargets, type ParsedThreadCitationLink, type SubThreadRequest } from "./subThreads.ts";
+import { cleanParentId, ONE_LEVEL_MAX, parentThread, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadTargets, type ParsedThreadCitationLink, type SubThreadRequest } from "./subThreads.ts";
 import type { ReplyQuote } from "./reply.ts";
 
 interface Props {
@@ -96,7 +96,9 @@ export function TalkOnlyChat(props: Props) {
   const canCreateSubThread = !isChild && online && !row.promotedTo && raw?.supports?.(SUB_THREADS_CAPABILITY) === true;
   const offersSubThread = online && !row.promotedTo && raw?.supports?.(SUB_THREADS_CAPABILITY) === true;
   const subThreadAnchors = raw?.supports?.(SUB_THREADS_ANCHOR_CAPABILITY) === true;
-  const subThreads = offersSubThread ? subThreadTargets(chats.catalog.hosts[row.hostId]?.rooms ?? [], row.hostId, row.id) : undefined;
+  // The links between a chat and its sub-threads stay while the machine is away.
+  const rooms = chats.catalog.hosts[row.hostId]?.rooms ?? [];
+  const subThreads = subThreadTargets(rooms, row.hostId, row.id);
   // The ⋯ menu passes no request. A message's action passes one and shows a rejection itself.
   const createSubThread = async (request?: SubThreadRequest) => {
     if (!raw || !canCreateSubThread) {
@@ -104,7 +106,7 @@ export function TalkOnlyChat(props: Props) {
       return;
     }
     if (request?.into) {
-      if (!subThreads?.some(child => child.id === request.into)) throw new Error('That sub-thread is no longer available.');
+      if (!subThreads.some(child => child.id === request.into)) throw new Error('That sub-thread is no longer available.');
       if (request.quote) live.current.onQueueQuote?.(request.into, request.quote);
       live.current.onOpenChat(request.into);
       return;
@@ -152,7 +154,7 @@ export function TalkOnlyChat(props: Props) {
     {moving && <MoveToWorkDialog row={row} bots={bots} chats={chats} onClose={()=>setMoving(false)} onMoved={work=>{setMoving(false);onOpenWork(row,work.id,work);}} />}
     {adding && <div className="desktop-chat-banner">{adding.length ? adding.map(item=><button key={item.profile.id} onClick={()=>{setAdding(null);act(chats.addBot(row,item.profile.id));}}>{item.profile.display_name}</button>) : 'No other saved agents on this machine.'}<button className="ghost" onClick={()=>setAdding(null)}>Cancel</button></div>}
     {problem && <p className="chat-problem" role="status">{problem}</p>}
-    <div className="pane-body">{backend ? <ChatPane key={key} talkOnly attach onSubThread={offersSubThread ? createSubThread : undefined} subThreadAnchors={subThreadAnchors} subThreadBlocked={isChild ? ONE_LEVEL_MAX : undefined} subThreads={subThreads} incomingQuotes={props.incomingQuotes} onIncomingQuotesTaken={props.onIncomingQuotesTaken}
+    <div className="pane-body">{backend ? <ChatPane key={key} talkOnly attach onSubThread={offersSubThread ? createSubThread : undefined} subThreadAnchors={subThreadAnchors} subThreadBlocked={isChild ? ONE_LEVEL_MAX : undefined} subThreads={subThreads} parentThread={parentThread(rooms, row.hostId, row.id, row.parentId)} incomingQuotes={props.incomingQuotes} onIncomingQuotesTaken={props.onIncomingQuotesTaken}
       pane={{id:row.id,kind:'chat',workspaceId:'',title:row.title}} cwd="" backend={backend}
       chatDraft={props.draft} onChatDraft={props.onDraft} onChatSend={send} onManageSkills={props.onManageSkills} onCreateSkill={props.onCreateSkill} chatBlocked={blocked} chatReadOnly={!!row.promotedTo || !!ticket || moving} onChatAddBot={online?addBot:undefined} chatDelivery={delivery} onChatParticipants={setBots}
       agents={props.agents} profiles={props.profiles} onProfilesChange={props.onProfilesChange} disabledProviders={settings.disabledProviders} focused onActivity={()=>{}} onStatus={(_id,s)=>setStatus(s.text)}

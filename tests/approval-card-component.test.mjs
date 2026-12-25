@@ -119,3 +119,11 @@ test('spend card has no Always allow button and risky card always shows scope li
   assert.ok(scope);
   assert.ok(!String(scope.props.className).includes('faded'));
 });
+test('a trade opens with its inputs showing and has no Always allow button', () => {
+  const tree = harness({ kind: 'tool', title: 'robinhood: place_order', detail: '{"qty": 1}', risky: true, every_time: true }).render();
+  assert.equal(find(tree, n => n.props['data-answer'] === 'always'), null);
+  assert.ok(find(tree, n => n.props['data-answer'] === 'once'));
+  assert.ok(find(tree, n => n.props['data-answer'] === 'deny'));
+  const toggle = find(tree, n => n.type === 'button' && n.props['aria-expanded'] !== undefined);
+  assert.equal(toggle.props['aria-expanded'], true, 'the order is shown without a click');
+});

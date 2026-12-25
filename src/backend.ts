@@ -192,13 +192,15 @@ export interface Backend extends ArtifactUpdateStore {
   roomRefreshPlans(id: string): Promise<void>;
   /** Stop a working bot and run it again under the access just saved. */
   roomApplyAccess(id: string, participant: string): Promise<void>;
-  roomPostTo(id: string, text: string, targets: string[], interactiveAnswers?: boolean, voice?: { client_turn_id: string; max_bot_hops: 0 }, keepDefault?: boolean, respectParticipantHolds?: boolean, skills?: string[]): Promise<void>;
+  roomPostTo(id: string, text: string, targets: string[], interactiveAnswers?: boolean, voice?: { client_turn_id: string; max_bot_hops: 0 }, keepDefault?: boolean, respectParticipantHolds?: boolean, skills?: string[], reopenAfterAttempts?: number): Promise<void>;
   /** Run participants on the transcript as it is, one after another, without
    *  posting anything. `hops` caps the rounds of bots answering bots that may
    *  follow: null keeps the room's limit (which itself may be unlimited),
    *  0 buys exactly one reply each. */
   roomTurn(id: string, participants: string[], hops: number | null, interactiveAnswers?: boolean): Promise<void>;
-  roomStop(id: string, participant?: string): Promise<void>;
+  /** `steerAttempt` is for Steer in a job's own thread: how many attempts the job has. Every worker
+   * stops for the next message and the job isn't cancelled. */
+  roomStop(id: string, participant?: string, steerAttempt?: number): Promise<void>;
   voiceCapabilities?(): Promise<{voice_turn_correlation_v1:boolean}>;
   postCapabilities?(): Promise<{keep_default_v1:boolean; participant_holds_v1?: boolean}>;
   roomHoldPause?(id: string, participant: string): Promise<{pauseId: string}>;

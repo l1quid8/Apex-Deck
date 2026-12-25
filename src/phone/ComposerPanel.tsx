@@ -3,7 +3,7 @@ import { Camera, ChevronRight, Copy, Files, Folder, Image, Plan, Plug, X } from 
 import { useBackLayer } from "../backLayers";
 import { panelDrag, type PanelDetent } from "./composerPanelModel";
 
-export type ComposerAttachment = { id: string; name: string; bytes: Uint8Array; type?: string };
+export type ComposerAttachment = { id: string; name: string; bytes: Uint8Array; type?: string; shareBatchId?: string };
 export type ComposerPanelProps = {
   onClose(): void;
   onPaste?(): void;
