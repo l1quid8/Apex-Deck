@@ -10,7 +10,7 @@
 //! remote job commit in one atomic save and Alfred's local dispatcher never
 //! tries to run a remote machine's job.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::assistant_tasks::{TaskDestination, TaskMode, TaskStatus};
-use crate::personal::{now, MachineLink, PersonalAssistant};
+use crate::personal::{now, MachineLink, OutsideSource, PersonalAssistant};
 use crate::personal_settings::{AllowedRemoteProject, MachineAllow, RemoteProjectTools};
 use crate::personal_workspace::{AssistantRef, ProjectRef};
 use crate::Host;
@@ -27,17 +27,140 @@ use crate::Host;
 /// A remote job not accepted within 24 hours expires on both ends.
 pub const REMOTE_JOB_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// Maximum tolerated wall-clock skew between Alfred's host and a linked machine.
+/// Beyond this bound neither end trusts the other's clock for first-time acceptance
+/// or post-expiry acceptance claims.
+pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
+
+/// A linked machine counts as online if it synced within the last 20 seconds.
+pub const MACHINE_ONLINE_WINDOW_MS: u64 = 20_000;
+
+/// Persist `MachineLink.last_seen` to disk at most once per minute.
+pub const MACHINE_LAST_SEEN_PERSIST_MS: u64 = 60_000;
+
+/// Maximum wire frame size (bytes) accepted on a `Trust::Machine` connection.
+pub const MACHINE_MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON payload budget (bytes) for one sync request or response,
+/// leaving headroom below `MACHINE_MAX_FRAME_BYTES` for frame wrapper overhead.
+pub const MACHINE_SYNC_JSON_BUDGET: usize = 900_000;
+
+/// Maximum JSON size (bytes) of a single `RemoteJob` so it can always fit
+/// inside a `MachineSyncResponse` within `MACHINE_SYNC_JSON_BUDGET`.
+pub const MAX_SINGLE_REMOTE_JOB_BYTES: usize = MACHINE_SYNC_JSON_BUDGET - 4_096;
+
+/// Minimum interval between rebuilding a link's cached remote projects catalog.
+pub const REMOTE_PROJECTS_REBUILD_INTERVAL_MS: u64 = 5_000;
+
 /// Maximum pending (unactivated) per-link keys kept on a machine at once.
 const MAX_PENDING_LINK_KEYS: usize = 64;
 
 /// Maximum remote projects a machine can enable for one assistant.
 const MAX_REMOTE_PROJECTS: usize = 100;
 
-/// Host-local state for machine link permissions, keys and (later) sync/unlink serialization.
+/// Strict limits on every collection and text a linked machine can send.
+/// Over any limit is refused, never silently truncated.
+pub const MAX_SYNC_PROJECTS: usize = MAX_REMOTE_PROJECTS;
+pub const MAX_SYNC_THREADS_PER_PROJECT: usize = 200;
+pub const MAX_SYNC_AGENTS_PER_PROJECT: usize = 100;
+pub const MAX_SYNC_WORKERS_PER_THREAD: usize = 32;
+pub const MAX_SYNC_REPORTS: usize = 64;
+pub const MAX_SYNC_JOBS_PER_RESPONSE: usize = 64;
+pub const MAX_SYNC_STOPS_PER_RESPONSE: usize = 64;
+pub const MAX_SYNC_CONFIRMED_IDS: usize = 128;
+pub const MAX_SYNC_NAME_LEN: usize = 128;
+pub const MAX_SYNC_TITLE_LEN: usize = 200;
+pub const MAX_SYNC_REASON_LEN: usize = 1000;
+pub const MAX_SYNC_REPORT_TEXT_LEN: usize = 16_000;
+
+/// Authenticated identity of a linked machine looked up from its transport key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineLinkAuth {
+    pub assistant_id: String,
+    pub host_id: String,
+    pub link_id: String,
+    pub carrier_id: String,
+    pub confined_epoch: Option<String>,
+    pub name: String,
+}
+
+/// Live notifications for machine link revocation, takeover, and local permission changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MachineChange {
+    /// A link on Alfred's host was unlinked or replaced.
+    LinkRevoked {
+        link_id: String,
+        carrier_id: Option<String>,
+    },
+    /// A newer carrier connection superseded an older generation for `link_id`.
+    ConnectionSuperseded {
+        link_id: String,
+        generation: u64,
+    },
+    /// Local `personal-machine.json` or link keys changed on this machine.
+    LocalAllowChanged,
+    /// Local `personal-remote-inbox-v1.json` changed on this machine.
+    LocalInboxChanged {
+        link_id: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedProjectsCatalog {
+    pub(crate) projects: Vec<RemoteProjectInfo>,
+    pub(crate) projects_hash: String,
+    pub(crate) catalog_version: u64,
+    pub(crate) built_at_ms: u64,
+}
+
 #[derive(Default)]
+pub(crate) struct MachineLockState {
+    pub(crate) next_generation: u64,
+    pub(crate) active_generations: HashMap<String, u64>,
+    pub(crate) last_seen_saved: HashMap<String, u64>,
+    pub(crate) projects_cache: HashMap<String, CachedProjectsCatalog>,
+    pub(crate) report_send_seq: u64,
+    pub(crate) report_last_sent_seq: HashMap<(String, String), u64>,
+}
+
+type MachineChangeListener = std::sync::Arc<dyn Fn(&MachineChange) + Send + Sync>;
+
+/// Host-local state for machine link permissions, keys, connection generations and sync/unlink serialization.
+///
+/// Lock order: `machine_lock`, then `PERSONAL`, then `last_seen`.
+/// `last_seen` is always taken last and never held while calling anything else.
+/// `personal_list` must never take `machine_lock`.
 pub(crate) struct PersonalRemoteState {
-    /// Serializes machine permission, key, disallow, unlink and sync changes on this host.
-    pub(crate) machine_lock: Mutex<()>,
+    /// Serializes machine permission, key, disallow, unlink, generation and sync changes on this host.
+    pub(crate) machine_lock: Mutex<MachineLockState>,
+    /// In-memory `last_seen` times per link id; always taken last and never held while calling anything else.
+    pub(crate) last_seen: Mutex<HashMap<String, u64>>,
+    /// Fresh per-boot nonce so accepted unstarted remote jobs stay held after a restart
+    /// until a fresh sync confirms there is no stop.
+    pub(crate) boot_nonce: String,
+    /// Broadcast channel for revocation, takeover, and live carrier reload.
+    pub(crate) changes: tokio::sync::broadcast::Sender<MachineChange>,
+    /// Synchronous listeners invoked after `machine_lock` is released, so the carrier
+    /// needs zero background tasks when nothing is linked.
+    pub(crate) listeners: Mutex<Vec<MachineChangeListener>>,
+    /// Counts full link lookups against `personal-assistants.json` (used in tests).
+    pub(crate) link_lookups: std::sync::atomic::AtomicU64,
+}
+
+impl Default for PersonalRemoteState {
+    fn default() -> Self {
+        let mut bytes = [0u8; 16];
+        let _ = SystemRandom::new().fill(&mut bytes);
+        let (changes, _) = tokio::sync::broadcast::channel(128);
+        Self {
+            machine_lock: Mutex::new(MachineLockState::default()),
+            last_seen: Mutex::new(HashMap::new()),
+            boot_nonce: hex_encode(&bytes),
+            changes,
+            listeners: Mutex::new(Vec::new()),
+            link_lookups: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
 }
 
 /// Public identity returned by `personal_link_key`. Never includes the secret key.
@@ -58,8 +181,8 @@ pub struct DisallowReceipt {
 }
 
 /// One per-link Ed25519 key pair stored in this machine's protected ledger.
-/// The private half (`secret_hex`) never leaves the daemon.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// The private half (`secret_hex`) never leaves the daemon and is redacted from Debug.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalLinkKeyRecord {
     pub assistant_host_id: String,
@@ -71,6 +194,20 @@ pub struct PersonalLinkKeyRecord {
     pub public_id: String,
     pub active: bool,
     pub created_at: u64,
+}
+
+impl std::fmt::Debug for PersonalLinkKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersonalLinkKeyRecord")
+            .field("assistant_host_id", &self.assistant_host_id)
+            .field("assistant_id", &self.assistant_id)
+            .field("link_id", &self.link_id)
+            .field("secret_hex", &"[REDACTED]")
+            .field("public_id", &self.public_id)
+            .field("active", &self.active)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 /// Protected ledger of per-link carrier keys on this machine.
@@ -435,6 +572,9 @@ pub struct RemoteJob {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_requested_at: Option<u64>,
+    /// Timestamp when the linked machine confirmed receiving the stop order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_confirmed_at: Option<u64>,
     /// Frozen Alfred-side limits; the remote machine may only tighten them.
     #[serde(default)]
     pub ceiling: AlfredCeiling,
@@ -528,6 +668,7 @@ impl RemoteJob {
             machine_revision: 0,
             run_id: None,
             stop_requested_at: None,
+            stop_confirmed_at: None,
             ceiling: input.ceiling,
             budget_day: input.budget_day,
             reported_cost_micros: None,
@@ -542,6 +683,17 @@ impl RemoteJob {
         };
         job.content_hash = job.compute_content_hash();
         job
+    }
+
+    /// Check that this single job can fit inside one sync answer frame.
+    pub fn check_fits_wire_budget(&self) -> Result<(), String> {
+        let size = json_byte_len(self);
+        if size > MAX_SINGLE_REMOTE_JOB_BYTES {
+            return Err(format!(
+                "This remote job is too large to send to the linked machine ({size} bytes; maximum is {MAX_SINGLE_REMOTE_JOB_BYTES} bytes). Shorten the request or brief and try again."
+            ));
+        }
+        Ok(())
     }
 
     /// Canonical SHA-256 of the job's immutable definition.
@@ -592,11 +744,13 @@ impl RemoteJob {
     }
 
     /// Whether a transition from `self.state` to `next` is valid.
+    /// `Sent -> Settled` is permitted when `accepted_at` is present and before `expires_at`
+    /// (enforced in `apply_status_update`), so a lost `accepted` reply cannot wedge a finished job.
     pub fn can_transition_to(&self, next: RemoteJobState) -> bool {
         use RemoteJobState::*;
         match (self.state, next) {
             (Waiting, Sent | Cancelled | Expired) => true,
-            (Sent, Accepted | Refused | Stopped | Expired) => true,
+            (Sent, Accepted | Settled | Refused | Stopped | Expired) => true,
             (Accepted, Accepted | Settled | Stopped) => true,
             _ => false,
         }
@@ -648,43 +802,55 @@ impl RemoteJob {
     /// Older revisions (`update.revision <= self.machine_revision`) are ignored
     /// so latest state never regresses. Result and question receipts are tracked
     /// separately and are NEVER blocked by `machine_revision`.
+    /// On error, `self` is left completely untouched so a bad update can never
+    /// advance `machine_revision` or block subsequent valid updates.
     pub fn apply_status_update(&mut self, update: RemoteStatusUpdate) -> Result<bool, String> {
         if update.revision <= self.machine_revision {
             return Ok(false);
         }
+        let check_pre_expiry = |accepted_at: Option<u64>, sent_at: Option<u64>, expires_at: u64| -> Result<u64, String> {
+            let t = accepted_at.ok_or("Acceptance timestamp is required for this transition.")?;
+            if t >= expires_at {
+                return Err("Remote acceptance timestamp is past job expiry.".into());
+            }
+            if sent_at.is_some_and(|s| t.saturating_add(MAX_CLOCK_SKEW_MS) < s) {
+                return Err("Remote acceptance timestamp precedes when the job was sent.".into());
+            }
+            Ok(t)
+        };
         // After expiry, a job may never be accepted for the first time,
         // though a receipt proving acceptance BEFORE `expires_at` is allowed.
-        if self.state == RemoteJobState::Expired {
-            let accepted_in_time = update.accepted_at.is_some_and(|t| t < self.expires_at);
-            if !accepted_in_time {
-                return Err("Cannot accept a remote job after its expiry time.".into());
-            }
-            // Existing pre-expiry receipt: preserve state updates only for terminal settlement/stop.
+        let next_state = if self.state == RemoteJobState::Expired {
+            check_pre_expiry(self.accepted_at.or(update.accepted_at), self.sent_at, self.expires_at)?;
             if matches!(
                 update.state,
                 RemoteJobState::Accepted | RemoteJobState::Settled | RemoteJobState::Stopped
             ) {
-                self.state = update.state;
+                update.state
             } else {
                 return Ok(false);
             }
         } else {
-            if matches!(
-                update.state,
-                RemoteJobState::Accepted | RemoteJobState::Settled | RemoteJobState::Stopped
-            ) && self.accepted_at.is_none()
-                && update.accepted_at.is_some_and(|t| t >= self.expires_at)
-            {
-                return Err("Remote acceptance timestamp is past job expiry.".into());
-            }
             if !self.can_transition_to(update.state) {
                 return Err(format!(
                     "Invalid remote job transition from {:?} to {:?}.",
                     self.state, update.state
                 ));
             }
-            self.state = update.state;
-        }
+            if self.state == RemoteJobState::Sent && update.state == RemoteJobState::Settled {
+                check_pre_expiry(self.accepted_at.or(update.accepted_at), self.sent_at, self.expires_at)?;
+            } else if matches!(
+                update.state,
+                RemoteJobState::Accepted | RemoteJobState::Settled | RemoteJobState::Stopped
+            ) && self.accepted_at.is_none()
+            {
+                if let Some(t) = update.accepted_at {
+                    check_pre_expiry(Some(t), self.sent_at, self.expires_at)?;
+                }
+            }
+            update.state
+        };
+        self.state = next_state;
         self.machine_revision = update.revision;
         if let Some(task_id) = update.machine_task_id {
             self.machine_task_id = Some(task_id);
@@ -1074,6 +1240,602 @@ pub(crate) fn settle_remote_jobs_for_unlinked_host(
     }
 }
 
+/// Durable disposition of a remote job on the project machine (`personal-remote-inbox-v1.json`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteInboxDisposition {
+    /// Validated and accepted. Step 5 will create the thread / start execution once not held.
+    Accepted,
+    /// Refused by this machine.
+    Refused,
+    /// Stopped (either before arriving or after acceptance).
+    Stopped,
+}
+
+/// One remote job record persisted in `personal-remote-inbox-v1.json` on the project machine.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteInboxJob {
+    pub link_id: String,
+    pub assistant_host_id: String,
+    pub assistant_id: String,
+    pub job_id: String,
+    pub content_hash: String,
+    pub disposition: RemoteInboxDisposition,
+    /// Monotonic latest-state revision reported to Alfred's host (`machine_revision`).
+    pub revision: u64,
+    /// Latest revision confirmed by Alfred's host.
+    #[serde(default)]
+    pub confirmed_revision: u64,
+    /// Latest status revision rejected by Alfred's host; kept in inbox and never re-sent.
+    #[serde(default)]
+    pub rejected_revision: u64,
+    /// Job's own expiry timestamp from Alfred's host, used for safe post-expiry pruning.
+    #[serde(default)]
+    pub expires_at: u64,
+    pub reported_state: RemoteJobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<String>,
+    /// Step 5 seam: local execution metadata populated once Step 5 starts work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_status: Option<TaskStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_micros: Option<u64>,
+    #[serde(default)]
+    pub unknown_cost_turns: u64,
+    pub project: ProjectRef,
+    pub mode: TaskMode,
+    pub tools: RemoteProjectTools,
+    /// True after a restart for any accepted job that has not started (`run_id.is_none()`),
+    /// cleared only after a fresh sync on this boot confirms there is no stop for it.
+    #[serde(default)]
+    pub held_until_fresh_sync: bool,
+    /// Step 5 seam: true once Step 5 has created the thread / started execution.
+    #[serde(default)]
+    pub started: bool,
+    /// Per-boot nonce recorded when accepted or refreshed by a live sync on this boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_boot_id: Option<String>,
+    pub updated_at: u64,
+}
+
+/// Durable stop tombstone persisted even when the stopped `job_id` has not been seen yet,
+/// so a late or reordered copy of that job can never start.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStopTombstone {
+    pub link_id: String,
+    pub job_id: String,
+    pub stopped_at: u64,
+    #[serde(default)]
+    pub confirmed: bool,
+    /// Job's own `expires_at` when known; unknown jobs prune at `stopped_at + REMOTE_JOB_TTL_MS + MAX_CLOCK_SKEW_MS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+/// Unconfirmed result or question receipt queued on the project machine.
+/// Tracked completely independently of latest-state `revision`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePendingReceipt {
+    pub link_id: String,
+    pub report: MachineSyncReport,
+    /// True once Alfred's host rejected this receipt; kept in inbox and never re-sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
+    /// When this receipt was rejected (fallback pruning anchor when no job entry exists).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_at: Option<u64>,
+}
+
+impl RemoteInboxJob {
+    pub(crate) fn prune_after_ms(&self) -> u64 {
+        let base = if self.expires_at > 0 {
+            self.expires_at
+        } else {
+            self.updated_at.saturating_add(REMOTE_JOB_TTL_MS)
+        };
+        base.saturating_add(MAX_CLOCK_SKEW_MS)
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        matches!(
+            self.disposition,
+            RemoteInboxDisposition::Refused | RemoteInboxDisposition::Stopped
+        ) || self.reported_state.is_terminal()
+    }
+
+    pub(crate) fn last_revision_settled(&self) -> bool {
+        self.confirmed_revision.max(self.rejected_revision) >= self.revision
+    }
+}
+
+/// Protected durable inbox saved in `personal-remote-inbox-v1.json` on the project machine.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalRemoteInbox {
+    #[serde(default)]
+    pub jobs: Vec<RemoteInboxJob>,
+    #[serde(default)]
+    pub stopped_jobs: Vec<RemoteStopTombstone>,
+    #[serde(default)]
+    pub pending_receipts: Vec<RemotePendingReceipt>,
+    #[serde(default)]
+    pub alfred_paused: BTreeMap<String, bool>,
+}
+
+/// One report sent by a linked machine inside `personal_machine_sync`.
+/// Latest-state `Status` snapshots are strictly separate from `Result` and `Question` receipts.
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum MachineSyncReport {
+    Status {
+        report_id: String,
+        job_id: String,
+        revision: u64,
+        state: RemoteJobState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine_task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine_status: Option<TaskStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepted_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reported_cost_micros: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unknown_cost_turns: Option<u64>,
+    },
+    Result {
+        report_id: String,
+        job_id: String,
+        receipt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepted_at: Option<u64>,
+        text: String,
+    },
+    Question {
+        report_id: String,
+        job_id: String,
+        receipt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepted_at: Option<u64>,
+        text: String,
+    },
+}
+
+impl MachineSyncReport {
+    pub fn report_id(&self) -> &str {
+        match self {
+            Self::Status { report_id, .. }
+            | Self::Result { report_id, .. }
+            | Self::Question { report_id, .. } => report_id,
+        }
+    }
+
+    pub fn job_id(&self) -> &str {
+        match self {
+            Self::Status { job_id, .. }
+            | Self::Result { job_id, .. }
+            | Self::Question { job_id, .. } => job_id,
+        }
+    }
+}
+
+/// Arguments for `personal_machine_sync`. Deliberately carries NO `linkId`, `hostId`,
+/// `assistantId`, or `carrierId`: `deny_unknown_fields` refuses any attempt to supply them.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineSyncRequest {
+    /// Sent only when the project list changed since the previous pass on this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<RemoteProjectInfo>>,
+    /// True when threads were dropped from the end of `projects` to stay within the wire budget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub projects_shortened: bool,
+    /// Unconfirmed status snapshots, result receipts, and question receipts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<MachineSyncReport>,
+    /// Stop job ids this machine has durably tombstoned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_stop_ids: Vec<String>,
+    /// Project machine's wall clock in ms, for bounded clock-skew validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_ms: Option<u64>,
+}
+
+/// A stop order returned by Alfred's host in `MachineSyncResponse`.
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineSyncStop {
+    pub job_id: String,
+    pub stop_requested_at: u64,
+}
+
+/// Answer returned by Alfred's host for `personal_machine_sync`.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineSyncResponse {
+    #[serde(default)]
+    pub stops: Vec<MachineSyncStop>,
+    /// True when additional stops were left out due to count or size budget.
+    /// While true, no held job is released, no new job is offered/accepted, and
+    /// no stop record is marked confirmed merely because it is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_stops: bool,
+    #[serde(default)]
+    pub jobs: Vec<RemoteJob>,
+    /// True when additional waiting/sent jobs remain for an immediate next pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_jobs: bool,
+    #[serde(default)]
+    pub confirmed_report_ids: Vec<String>,
+    /// Report ids permanently refused (unknown/other-link job or invalid transition/receipt).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_report_ids: Vec<String>,
+    /// Stop ids from the request's `confirmedStopIds` that this sync processed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acked_stop_ids: Vec<String>,
+    pub alfred_paused: bool,
+    pub server_now_ms: u64,
+}
+
+/// Output of `Host::personal_remote_outbox`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteOutboxPass {
+    pub request: MachineSyncRequest,
+    pub projects_hash: String,
+    /// True when reports or confirmed stop ids were deferred for count or size budget
+    /// and the carrier should run an immediate next pass.
+    pub has_more: bool,
+}
+
+/// Output of `Host::personal_remote_apply`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteApplyOutcome {
+    pub applied: bool,
+    /// Step 5 seam: newly accepted job ids (not held) ready for thread creation / execution in Step 5.
+    pub accepted_job_ids: Vec<String>,
+    pub refused_job_ids: Vec<String>,
+    pub stopped_job_ids: Vec<String>,
+    pub rejected_changed_job_ids: Vec<String>,
+}
+
+/// Shorten `text` to at most `max_bytes` UTF-8 bytes on a valid character boundary,
+/// stripping disallowed control characters and trimming outer whitespace.
+pub(crate) fn shorten_utf8_bytes(text: &str, max_bytes: usize, allow_newlines: bool) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_control() && !(allow_newlines && matches!(c, '\n' | '\r' | '\t')) {
+            continue;
+        }
+        if out.is_empty() && c.is_whitespace() {
+            continue;
+        }
+        if out.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(c);
+    }
+    while out.chars().last().is_some_and(char::is_whitespace) {
+        out.pop();
+    }
+    out
+}
+
+/// Exact serialized JSON length in bytes without allocating a string.
+pub(crate) fn json_byte_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// Shorten `projects` to fit within `budget` JSON bytes by dropping threads from the end.
+/// Returns `true` if anything was dropped.
+fn shorten_projects_to_budget(projects: &mut Vec<RemoteProjectInfo>, budget: usize) -> bool {
+    let mut cur_bytes = json_byte_len(projects);
+    if cur_bytes <= budget {
+        return false;
+    }
+    let mut shortened = false;
+    for project in projects.iter_mut().rev() {
+        while cur_bytes > budget {
+            let Some(dropped) = project.threads.pop() else {
+                break;
+            };
+            cur_bytes = cur_bytes.saturating_sub(json_byte_len(&dropped) + 1);
+            shortened = true;
+        }
+        if cur_bytes <= budget {
+            break;
+        }
+    }
+    // Re-measure exactly and drop any remaining threads from the end if rounding left us over.
+    while json_byte_len(projects) > budget {
+        if let Some(project) = projects.iter_mut().rev().find(|p| !p.threads.is_empty()) {
+            project.threads.pop();
+            shortened = true;
+        } else if let Some(project) = projects.iter_mut().rev().find(|p| !p.agents.is_empty()) {
+            project.agents.pop();
+            shortened = true;
+        } else if projects.pop().is_some() {
+            shortened = true;
+        } else {
+            break;
+        }
+    }
+    shortened
+}
+
+/// Shared rule deciding whether a saved thread belongs to `project` (already validated and
+/// canonicalized by `validate_project_identity`). Used by both `build_remote_projects_catalog`
+/// and `validate_incoming_remote_job`, so anything offered is accepted.
+fn thread_belongs_to_project(
+    reader: &crate::storage::RoomReader<'_>,
+    thread_id: &str,
+    saved: &crate::storage::SavedRoom,
+    project: &ProjectRef,
+) -> Result<bool, String> {
+    if saved.snapshot.kind.is_chat() && saved.cwd.is_none() {
+        Ok(reader.assistant_project(thread_id)?.as_ref() == Some(project))
+    } else {
+        Ok(saved
+            .cwd
+            .as_deref()
+            .and_then(|cwd| std::path::Path::new(cwd).canonicalize().ok())
+            .as_deref()
+            == Some(std::path::Path::new(&project.cwd)))
+    }
+}
+
+fn validate_plain_label(value: &str, max_len: usize, field: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.len() > max_len || value.chars().any(char::is_control) {
+        return Err(format!("{field} is empty, contains control characters, or exceeds the limit."));
+    }
+    Ok(())
+}
+
+fn validate_report_text(value: &str, max_len: usize, field: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.len() > max_len {
+        return Err(format!("{field} is empty or exceeds the size limit."));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(format!("{field} contains disallowed control characters."));
+    }
+    Ok(())
+}
+
+/// Strictly validate all counts, ids, paths, and text lengths in a `MachineSyncRequest`.
+/// Over any limit is refused immediately, never silently truncated.
+pub fn validate_sync_request(request: &MachineSyncRequest) -> Result<(), String> {
+    if let Some(projects) = &request.projects {
+        if projects.len() > MAX_SYNC_PROJECTS {
+            return Err(format!(
+                "Too many projects in sync request (max {MAX_SYNC_PROJECTS})."
+            ));
+        }
+        let mut seen_projects = BTreeSet::new();
+        for p in projects {
+            if !bounded_id(&p.workspace_id) {
+                return Err("Invalid project workspace id in sync request.".into());
+            }
+            if !is_valid_remote_absolute_path(&p.cwd) {
+                return Err("Invalid project path in sync request.".into());
+            }
+            validate_plain_label(&p.name, MAX_SYNC_NAME_LEN, "Project name")?;
+            if !seen_projects.insert((p.workspace_id.as_str(), p.cwd.as_str())) {
+                return Err("Duplicate project entry in sync request.".into());
+            }
+            if p.threads.len() > MAX_SYNC_THREADS_PER_PROJECT {
+                return Err(format!(
+                    "Too many threads for one project (max {MAX_SYNC_THREADS_PER_PROJECT})."
+                ));
+            }
+            for t in &p.threads {
+                if !bounded_id(&t.id) {
+                    return Err("Invalid thread id in sync request.".into());
+                }
+                validate_plain_label(&t.title, MAX_SYNC_TITLE_LEN, "Thread title")?;
+                if t.workers.len() > MAX_SYNC_WORKERS_PER_THREAD {
+                    return Err(format!(
+                        "Too many workers in one thread (max {MAX_SYNC_WORKERS_PER_THREAD})."
+                    ));
+                }
+                for w in &t.workers {
+                    if !bounded_id(&w.id) {
+                        return Err("Invalid thread worker id in sync request.".into());
+                    }
+                    validate_plain_label(&w.name, MAX_SYNC_NAME_LEN, "Worker name")?;
+                }
+            }
+            if p.agents.len() > MAX_SYNC_AGENTS_PER_PROJECT {
+                return Err(format!(
+                    "Too many agents for one project (max {MAX_SYNC_AGENTS_PER_PROJECT})."
+                ));
+            }
+            for a in &p.agents {
+                if !bounded_id(&a.id) {
+                    return Err("Invalid agent id in sync request.".into());
+                }
+                validate_plain_label(&a.name, MAX_SYNC_NAME_LEN, "Agent name")?;
+            }
+        }
+    }
+    if request.reports.len() > MAX_SYNC_REPORTS {
+        return Err(format!(
+            "Too many reports in sync request (max {MAX_SYNC_REPORTS})."
+        ));
+    }
+    for report in &request.reports {
+        if !bounded_id(report.report_id()) || !bounded_id(report.job_id()) {
+            return Err("Invalid report id or job id in sync request.".into());
+        }
+        match report {
+            MachineSyncReport::Status {
+                machine_task_id,
+                thread_id,
+                run_id,
+                refusal_reason,
+                ..
+            } => {
+                if let Some(id) = machine_task_id {
+                    if !bounded_id(id) {
+                        return Err("Invalid machine task id in status report.".into());
+                    }
+                }
+                if let Some(id) = thread_id {
+                    if !bounded_id(id) {
+                        return Err("Invalid thread id in status report.".into());
+                    }
+                }
+                if let Some(id) = run_id {
+                    if !bounded_id(id) {
+                        return Err("Invalid run id in status report.".into());
+                    }
+                }
+                if let Some(reason) = refusal_reason {
+                    validate_report_text(reason, MAX_SYNC_REASON_LEN, "Refusal reason")?;
+                }
+            }
+            MachineSyncReport::Result {
+                receipt_id,
+                run_id,
+                text,
+                ..
+            } => {
+                if !bounded_id(receipt_id) {
+                    return Err("Invalid result receipt id.".into());
+                }
+                if let Some(id) = run_id {
+                    if !bounded_id(id) {
+                        return Err("Invalid run id in result report.".into());
+                    }
+                }
+                validate_report_text(text, MAX_SYNC_REPORT_TEXT_LEN, "Result report text")?;
+            }
+            MachineSyncReport::Question {
+                receipt_id,
+                run_id,
+                thread_id,
+                request_id,
+                text,
+                ..
+            } => {
+                if !bounded_id(receipt_id) {
+                    return Err("Invalid question receipt id.".into());
+                }
+                for opt in [run_id, thread_id, request_id] {
+                    if let Some(id) = opt {
+                        if !bounded_id(id) {
+                            return Err("Invalid identifier in question report.".into());
+                        }
+                    }
+                }
+                validate_report_text(text, MAX_SYNC_REPORT_TEXT_LEN, "Question report text")?;
+            }
+        }
+    }
+    if request.confirmed_stop_ids.len() > MAX_SYNC_CONFIRMED_IDS {
+        return Err(format!(
+            "Too many confirmed stop ids in sync request (max {MAX_SYNC_CONFIRMED_IDS})."
+        ));
+    }
+    for id in &request.confirmed_stop_ids {
+        if !bounded_id(id) {
+            return Err("Invalid confirmed stop id in sync request.".into());
+        }
+    }
+    Ok(())
+}
+
+fn parse_status_report_id(report_id: &str) -> Option<(&str, u64)> {
+    let rest = report_id.strip_prefix("status:")?;
+    let (job_id, rev) = rest.rsplit_once(':')?;
+    Some((job_id, rev.parse().ok()?))
+}
+
+fn check_registry_bytes_for_carrier(bytes: &[u8], carrier_id: &str) -> Result<(), String> {
+    let registry: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("Could not parse paired device list: {e}"))?;
+    if !registry.is_object() {
+        return Err("Paired device list is not a valid JSON object.".into());
+    }
+    let live = registry["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|d| d["endpointId"].as_str() == Some(carrier_id));
+    let revoked = registry["revoked"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|d| d["endpointId"].as_str() == Some(carrier_id));
+    if live || revoked {
+        return Err("A machine carrier key may never match a paired or revoked device id.".into());
+    }
+    Ok(())
+}
+
+/// Fail-closed check used when pairing or adding a device: refuses any `endpoint_id`
+/// that is currently in use as a live machine link's `carrier_id` in `data_dir`.
+pub fn check_id_not_live_carrier_in_dir(
+    data_dir: &std::path::Path,
+    endpoint_id: &str,
+) -> Result<(), String> {
+    // The same folder `Host::new` keeps its store in, not `data_dir` itself.
+    let store = crate::storage::Store::new(data_dir.join("saved-chats-v1"));
+    let doc = store.personal()?;
+    let Some(doc) = doc else {
+        return Ok(());
+    };
+    let in_use = doc.assistants.iter().any(|a| {
+        a.machines
+            .iter()
+            .any(|m| m.carrier_id.as_deref() == Some(endpoint_id))
+    });
+    if in_use {
+        return Err("That endpoint id is already in use as a linked machine carrier key.".into());
+    }
+    Ok(())
+}
+
 /// Check that a remote `MachineAllow` permits starting a job for `(assistant, link_id, project)`.
 pub fn check_machine_allow_for_job(
     allow: &MachineAllow,
@@ -1096,38 +1858,1738 @@ pub fn check_machine_allow_for_job(
 }
 
 impl Host {
-    /// Ensure a `carrier_id` does not match any paired device (live or revoked)
-    /// in `devices.json` on this host.
-    pub(crate) fn check_carrier_not_device(&self, carrier_id: &str) -> Result<(), String> {
-        let bytes = match crate::read_device_registry(self.data_dir()) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Also check plain `<data>/devices.json` (used on Linux and in daemon tests).
-                match std::fs::read(self.data_dir().join("devices.json")) {
-                    Ok(bytes) => Some(bytes),
-                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e2) => return Err(format!("Could not read paired device list: {e2}")),
-                }
-            }
-            Err(e) => return Err(format!("Could not read paired device list: {e}")),
+    pub(crate) fn notify_machine_change(&self, change: MachineChange) {
+        let _ = self.personal_remote.changes.send(change.clone());
+        let listeners = self
+            .personal_remote
+            .listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for listener in listeners {
+            listener(&change);
+        }
+    }
+
+    /// Register a synchronous listener for machine changes (called after `machine_lock` is released).
+    pub fn listen_machine_changes(
+        &self,
+        listener: impl Fn(&MachineChange) + Send + Sync + 'static,
+    ) {
+        self.personal_remote
+            .listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(std::sync::Arc::new(listener));
+    }
+
+    /// Subscribe to machine link revocations, connection takeovers, and live permission updates.
+    pub fn subscribe_machine_changes(&self) -> tokio::sync::broadcast::Receiver<MachineChange> {
+        self.personal_remote.changes.subscribe()
+    }
+
+    /// Run `f` under this host's `machine_lock` (never across an await or network call).
+    pub fn with_machine_lock<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .personal_remote
+            .machine_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        f()
+    }
+
+    /// Fail-closed check: refuse pairing/adding a device whose id is a live carrier id.
+    pub fn check_not_live_carrier(&self, endpoint_id: &str) -> Result<(), String> {
+        let doc = self.store().personal()?;
+        let Some(doc) = doc else {
+            return Ok(());
         };
-        let Some(bytes) = bytes else { return Ok(()) };
-        let registry: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Could not parse paired device list: {e}"))?;
-        let live = registry["devices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|d| d["endpointId"].as_str() == Some(carrier_id));
-        let revoked = registry["revoked"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|d| d["endpointId"].as_str() == Some(carrier_id));
-        if live || revoked {
-            return Err("A machine carrier key may never match a paired or revoked device id.".into());
+        let in_use = doc.assistants.iter().any(|a| {
+            a.machines
+                .iter()
+                .any(|m| m.carrier_id.as_deref() == Some(endpoint_id))
+        });
+        if in_use {
+            return Err("That endpoint id is already in use as a linked machine carrier key.".into());
         }
         Ok(())
+    }
+
+    /// Ensure a `carrier_id` does not match any paired device (live or revoked)
+    /// in `devices.json` on this host. Fails closed if the registry cannot be read.
+    pub(crate) fn check_carrier_not_device(&self, carrier_id: &str) -> Result<(), String> {
+        let mut checked_any = false;
+        match crate::read_device_registry(self.data_dir()) {
+            Ok(bytes) => {
+                check_registry_bytes_for_carrier(&bytes, carrier_id)?;
+                checked_any = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Could not read paired device list: {e}")),
+        }
+        let check_plain = !checked_any
+            || cfg!(any(test, feature = "test-support", target_os = "linux"))
+            || crate::authority_file::plain(self.data_dir());
+        if check_plain {
+            match std::fs::read(self.data_dir().join("devices.json")) {
+                Ok(bytes) => check_registry_bytes_for_carrier(&bytes, carrier_id)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Could not read paired device list: {e}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Overlay fresher in-memory `last_seen` timestamps onto `personal_list` views.
+    /// Locks ONLY `last_seen` (leaf lock; never takes `machine_lock`).
+    pub(crate) fn overlay_machine_last_seen(&self, assistants: &mut [PersonalAssistant]) {
+        let seen = self
+            .personal_remote
+            .last_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for assistant in assistants {
+            for link in &mut assistant.machines {
+                if let Some(lid) = link.link_id.as_deref() {
+                    if let Some(&mem_seen) = seen.get(lid) {
+                        if link.last_seen.is_none_or(|saved| mem_seen > saved) {
+                            link.last_seen = Some(mem_seen);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn machine_link_lookup_count(&self) -> u64 {
+        self.personal_remote
+            .link_lookups
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Look up an active, unarchived machine link by its authenticated transport `carrier_id`.
+    pub fn lookup_machine_link_by_carrier(
+        &self,
+        carrier_id: &str,
+    ) -> Result<Option<MachineLinkAuth>, String> {
+        if !is_valid_endpoint_id(carrier_id) {
+            return Ok(None);
+        }
+        self.personal_remote
+            .link_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _guard = self
+            .personal_remote
+            .machine_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(doc) = self.store().personal()? else {
+            return Ok(None);
+        };
+        for assistant in &doc.assistants {
+            if assistant.archived_at.is_some() {
+                continue;
+            }
+            for link in &assistant.machines {
+                if link.carrier_id.as_deref() == Some(carrier_id) {
+                    let Some(link_id) = link.link_id.as_deref().filter(|id| is_valid_link_id(id)) else {
+                        continue;
+                    };
+                    return Ok(Some(MachineLinkAuth {
+                        assistant_id: assistant.id.clone(),
+                        host_id: link.host_id.clone(),
+                        link_id: link_id.to_owned(),
+                        carrier_id: carrier_id.to_owned(),
+                        confined_epoch: link.confined_epoch.clone(),
+                        name: link.name.clone(),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Look up an exact `(link_id, carrier_id)` on an active, unarchived assistant.
+    pub fn lookup_machine_link(
+        &self,
+        link_id: &str,
+        carrier_id: &str,
+    ) -> Result<Option<MachineLinkAuth>, String> {
+        if !is_valid_link_id(link_id) || !is_valid_endpoint_id(carrier_id) {
+            return Ok(None);
+        }
+        self.personal_remote
+            .link_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _guard = self
+            .personal_remote
+            .machine_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(doc) = self.store().personal()? else {
+            return Ok(None);
+        };
+        for assistant in &doc.assistants {
+            if assistant.archived_at.is_some() {
+                continue;
+            }
+            for link in &assistant.machines {
+                if link.link_id.as_deref() == Some(link_id)
+                    && link.carrier_id.as_deref() == Some(carrier_id)
+                {
+                    return Ok(Some(MachineLinkAuth {
+                        assistant_id: assistant.id.clone(),
+                        host_id: link.host_id.clone(),
+                        link_id: link_id.to_owned(),
+                        carrier_id: carrier_id.to_owned(),
+                        confined_epoch: link.confined_epoch.clone(),
+                        name: link.name.clone(),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Register a new live carrier connection for `(link_id, carrier_id)`, returning its
+    /// monotonic generation and notifying any older live connection on `link_id` to close.
+    pub fn register_machine_connection(
+        &self,
+        link_id: &str,
+        carrier_id: &str,
+    ) -> Result<u64, String> {
+        let generation = {
+            let mut state = self
+                .personal_remote
+                .machine_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let doc = self.store().personal()?.ok_or("This machine link is not active.")?;
+            let found = doc.assistants.iter().any(|a| {
+                a.archived_at.is_none()
+                    && a.machines.iter().any(|m| {
+                        m.link_id.as_deref() == Some(link_id)
+                            && m.carrier_id.as_deref() == Some(carrier_id)
+                    })
+            });
+            if !found {
+                return Err("This machine link is no longer active.".into());
+            }
+            state.next_generation = state.next_generation.saturating_add(1);
+            let gen = state.next_generation;
+            state.active_generations.insert(link_id.to_owned(), gen);
+            gen
+        };
+        self.notify_machine_change(MachineChange::ConnectionSuperseded {
+            link_id: link_id.to_owned(),
+            generation,
+        });
+        Ok(generation)
+    }
+
+    /// Unregister `generation` for `link_id` if it is still the active generation.
+    pub fn unregister_machine_connection(&self, link_id: &str, generation: u64) {
+        let mut state = self
+            .personal_remote
+            .machine_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state.active_generations.get(link_id) == Some(&generation) {
+            state.active_generations.remove(link_id);
+        }
+    }
+
+    /// True if `generation` is still the active connection generation for `link_id`.
+    pub fn is_machine_generation_current(&self, link_id: &str, generation: u64) -> bool {
+        let state = self
+            .personal_remote
+            .machine_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.active_generations.get(link_id) == Some(&generation)
+    }
+
+    /// Latest `last_seen` timestamp for `link_id` (in-memory first, falling back to persisted).
+    pub fn machine_last_seen(&self, link_id: &str) -> Option<u64> {
+        let mem = {
+            let seen = self
+                .personal_remote
+                .last_seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            seen.get(link_id).copied()
+        };
+        if mem.is_some() {
+            return mem;
+        }
+        let doc = self.store().personal().ok()??;
+        doc.assistants
+            .iter()
+            .flat_map(|a| a.machines.iter())
+            .find(|m| m.link_id.as_deref() == Some(link_id))
+            .and_then(|m| m.last_seen)
+    }
+
+    /// True when `link_id` synced within the last `MACHINE_ONLINE_WINDOW_MS` (20 seconds).
+    pub fn is_machine_online(&self, link_id: &str, now_ms: u64) -> bool {
+        self.machine_last_seen(link_id)
+            .is_some_and(|seen| now_ms.saturating_sub(seen) < MACHINE_ONLINE_WINDOW_MS)
+    }
+
+    /// All saved thread-capable links on this project machine (for the local daemon carrier).
+    pub fn thread_link_allows(&self) -> Result<Vec<MachineAllow>, String> {
+        let _guard = self
+            .personal_remote
+            .machine_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let allows = self.store().personal_machine()?.unwrap_or_default();
+        Ok(allows
+            .allows
+            .into_iter()
+            .filter(|a| is_valid_link_id(&a.link_id) && a.alfred_endpoint_id.is_some())
+            .collect())
+    }
+
+    /// Alfred's host side of `personal_machine_sync`.
+    /// Called ONLY from the dedicated `Trust::Machine` protocol loop (never from `Host::call*`).
+    /// `link_id`, `carrier_id`, and `generation` come exclusively from the authenticated transport.
+    pub fn personal_machine_sync_verified<F>(
+        &self,
+        link_id: &str,
+        carrier_id: &str,
+        generation: Option<u64>,
+        request: MachineSyncRequest,
+        pre_save_check: F,
+    ) -> Result<MachineSyncResponse, String>
+    where
+        F: Fn(&MachineLink) -> Result<(), String>,
+    {
+        self.personal_machine_sync_verified_at(
+            link_id,
+            carrier_id,
+            generation,
+            request,
+            now(),
+            pre_save_check,
+        )
+    }
+
+    /// Time-injectable version of `personal_machine_sync_verified` for deterministic tests.
+    pub fn personal_machine_sync_verified_at<F>(
+        &self,
+        link_id: &str,
+        carrier_id: &str,
+        generation: Option<u64>,
+        request: MachineSyncRequest,
+        now_ms: u64,
+        pre_save_check: F,
+    ) -> Result<MachineSyncResponse, String>
+    where
+        F: Fn(&MachineLink) -> Result<(), String>,
+    {
+        if !is_valid_link_id(link_id) || !is_valid_endpoint_id(carrier_id) {
+            return Err("Invalid authenticated machine identity.".into());
+        }
+        validate_sync_request(&request)?;
+
+        let mut lock_state = self
+            .personal_remote
+            .machine_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(gen) = generation {
+            if lock_state.active_generations.get(link_id) != Some(&gen) {
+                return Err("This machine connection was replaced by a newer connection.".into());
+            }
+        }
+        let persist_last_seen = lock_state
+            .last_seen_saved
+            .get(link_id)
+            .is_none_or(|&prev| now_ms.saturating_sub(prev) >= MACHINE_LAST_SEEN_PERSIST_MS);
+
+        let mut persisted_seen = false;
+        let response = self.change_personal(|assistants| {
+            // Find the exact (link_id, carrier_id) pair across all unarchived assistants.
+            let mut found_idx: Option<(usize, usize)> = None;
+            for (ai, assistant) in assistants.iter().enumerate() {
+                for (mi, m) in assistant.machines.iter().enumerate() {
+                    if m.link_id.as_deref() == Some(link_id)
+                        && m.carrier_id.as_deref() == Some(carrier_id)
+                    {
+                        found_idx = Some((ai, mi));
+                        break;
+                    }
+                }
+                if found_idx.is_some() {
+                    break;
+                }
+            }
+            let Some((ai, mi)) = found_idx else {
+                return Err("This machine link is no longer active.".into());
+            };
+            if assistants[ai].archived_at.is_some() {
+                return Err("This assistant is archived.".into());
+            }
+            // Recheck device registry, carrier separation, Linux epoch, and confinement
+            // inside machine_lock + PERSONAL before saving anything.
+            pre_save_check(&assistants[ai].machines[mi])?;
+
+            let link_host_id = assistants[ai].machines[mi].host_id.clone();
+
+            let assistant = &mut assistants[ai];
+            let before = assistant.clone();
+
+            // Enforce 24-hour expiry on Waiting and Sent jobs before offering or processing reports.
+            expire_remote_jobs(assistant, now_ms);
+
+            // Check clock skew against Alfred's authoritative wall clock.
+            let clock_skew_bad = request
+                .clock_ms
+                .is_some_and(|peer| peer.abs_diff(now_ms) > MAX_CLOCK_SKEW_MS);
+
+            // Apply stop confirmations ONLY for this link's own jobs; ignore any stop id
+            // that is unknown or belongs elsewhere without failing the sync or leaking ownership.
+            let mut acked_stop_ids: Vec<String> = Vec::new();
+            let mut seen_acked_stops: BTreeSet<String> = BTreeSet::new();
+            for stop_id in &request.confirmed_stop_ids {
+                if seen_acked_stops.insert(stop_id.clone()) {
+                    acked_stop_ids.push(stop_id.clone());
+                }
+                if let Some(job) = assistant.remote_jobs.iter_mut().find(|j| {
+                    j.id == *stop_id && j.link_id == link_id && j.host_id == link_host_id
+                }) {
+                    if job.stop_requested_at.is_some() {
+                        job.stop_confirmed_at.get_or_insert(now_ms);
+                        if job.state == RemoteJobState::Sent {
+                            job.state = RemoteJobState::Stopped;
+                        }
+                    }
+                }
+            }
+
+            // Apply reports one by one. Unknown/other-link jobs and permanently refused updates
+            // are returned in `rejected_report_ids` (using the same answer whether unknown or
+            // belonging to another link) without failing the sync or changing anything.
+            // Reports held back ONLY because of clock skew are neither confirmed nor rejected.
+            let mut confirmed_report_ids: Vec<String> = Vec::new();
+            let mut rejected_report_ids: Vec<String> = Vec::new();
+            for report in request.reports {
+                match report {
+                    MachineSyncReport::Status {
+                        report_id,
+                        job_id,
+                        revision,
+                        state,
+                        machine_task_id,
+                        thread_id,
+                        run_id,
+                        machine_status,
+                        accepted_at,
+                        refusal_reason,
+                        reported_cost_micros,
+                        unknown_cost_turns,
+                    } => {
+                        let Some(job) = assistant.remote_jobs.iter_mut().find(|j| {
+                            j.id == job_id && j.link_id == link_id && j.host_id == link_host_id
+                        }) else {
+                            rejected_report_ids.push(report_id);
+                            continue;
+                        };
+                        if revision <= job.machine_revision {
+                            confirmed_report_ids.push(report_id);
+                            continue;
+                        }
+                        let first_time_acceptance = job.accepted_at.is_none()
+                            && matches!(state, RemoteJobState::Accepted | RemoteJobState::Settled);
+                        if first_time_acceptance && clock_skew_bad {
+                            // Held back ONLY because of clock skew: do NOT reject, try again later.
+                            continue;
+                        }
+                        if let Some(t) = accepted_at {
+                            if t > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+                                // Held back for clock skew: do NOT reject, try again later.
+                                continue;
+                            }
+                        }
+                        let update = RemoteStatusUpdate {
+                            revision,
+                            state,
+                            machine_task_id,
+                            thread_id,
+                            run_id,
+                            machine_status,
+                            accepted_at,
+                            refusal_reason,
+                            reported_cost_micros,
+                            unknown_cost_turns,
+                        };
+                        match job.apply_status_update(update) {
+                            Ok(_) => confirmed_report_ids.push(report_id),
+                            Err(_) => rejected_report_ids.push(report_id),
+                        }
+                    }
+                    MachineSyncReport::Result {
+                        report_id,
+                        job_id,
+                        receipt_id,
+                        run_id: _,
+                        accepted_at,
+                        text,
+                    } => {
+                        let Some(job_idx) = assistant.remote_jobs.iter().position(|j| {
+                            j.id == job_id && j.link_id == link_id && j.host_id == link_host_id
+                        }) else {
+                            rejected_report_ids.push(report_id);
+                            continue;
+                        };
+                        let needs_clock_check = assistant.remote_jobs[job_idx].state
+                            == RemoteJobState::Expired
+                            && assistant.remote_jobs[job_idx].accepted_at.is_none();
+                        if needs_clock_check && clock_skew_bad {
+                            continue;
+                        }
+                        if let Some(t) = accepted_at {
+                            if t > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+                                continue;
+                            }
+                        }
+                        let source_event_id = assistant.remote_jobs[job_idx].source_event_id.clone();
+                        let jid = assistant.remote_jobs[job_idx].id.clone();
+                        match assistant.remote_jobs[job_idx].record_result_receipt(&receipt_id, accepted_at) {
+                            Ok(true) => {
+                                // Save receipt and conversation change together as outside text!
+                                assistant.post_outside(
+                                    OutsideSource::Report,
+                                    text,
+                                    Some(source_event_id),
+                                    now_ms,
+                                );
+                                if let Some(msg) = assistant.messages.last_mut() {
+                                    msg.kind = "result".into();
+                                    msg.task_id = Some(jid);
+                                }
+                                confirmed_report_ids.push(report_id);
+                            }
+                            Ok(false) => {
+                                confirmed_report_ids.push(report_id);
+                            }
+                            Err(_) => {
+                                rejected_report_ids.push(report_id);
+                            }
+                        }
+                    }
+                    MachineSyncReport::Question {
+                        report_id,
+                        job_id,
+                        receipt_id,
+                        run_id,
+                        thread_id,
+                        request_id,
+                        accepted_at,
+                        text,
+                    } => {
+                        let Some(job_idx) = assistant.remote_jobs.iter().position(|j| {
+                            j.id == job_id && j.link_id == link_id && j.host_id == link_host_id
+                        }) else {
+                            rejected_report_ids.push(report_id);
+                            continue;
+                        };
+                        let needs_clock_check = assistant.remote_jobs[job_idx].state
+                            == RemoteJobState::Expired
+                            && assistant.remote_jobs[job_idx].accepted_at.is_none();
+                        if needs_clock_check && clock_skew_bad {
+                            continue;
+                        }
+                        if let Some(t) = accepted_at {
+                            if t > now_ms.saturating_add(MAX_CLOCK_SKEW_MS) {
+                                continue;
+                            }
+                        }
+                        let source_event_id = assistant.remote_jobs[job_idx].source_event_id.clone();
+                        let jid = assistant.remote_jobs[job_idx].id.clone();
+                        match assistant.remote_jobs[job_idx].record_question_receipt(&receipt_id, accepted_at) {
+                            Ok(true) => {
+                                // Save question receipt and outside-text update/notice together!
+                                assistant.post_outside(
+                                    OutsideSource::Report,
+                                    text,
+                                    Some(source_event_id),
+                                    now_ms,
+                                );
+                                if let Some(msg) = assistant.messages.last_mut() {
+                                    msg.kind = "update".into();
+                                    msg.task_id = Some(jid.clone());
+                                }
+                                let target = match (thread_id, run_id, request_id) {
+                                    (Some(room_id), Some(run_id), Some(req)) => {
+                                        Some(crate::personal_questions::WorkerQuestionNotice {
+                                            task_id: jid.clone(),
+                                            room_id,
+                                            host_id: link_host_id.clone(),
+                                            request: req,
+                                            run_id,
+                                        })
+                                    }
+                                    _ => None,
+                                };
+                                crate::personal_worker::notify::save_notice(
+                                    assistant,
+                                    "A worker on a linked machine has a question for you.".into(),
+                                    Some(jid),
+                                    true,
+                                    format!("remote-question:{job_id}:{receipt_id}"),
+                                    target,
+                                    now_ms,
+                                );
+                                confirmed_report_ids.push(report_id);
+                            }
+                            Ok(false) => {
+                                confirmed_report_ids.push(report_id);
+                            }
+                            Err(_) => {
+                                rejected_report_ids.push(report_id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Update advertised project list only when the machine sent a new one.
+            if let Some(projects) = request.projects {
+                assistant.machines[mi].projects = projects;
+                assistant.machines[mi].threads_capable = true;
+            }
+
+            // Persist last_seen at most once a minute (or on first ever sync).
+            if persist_last_seen || assistant.machines[mi].last_seen.is_none() {
+                assistant.machines[mi].last_seen = Some(now_ms);
+                persisted_seen = true;
+            }
+
+            // Build the response within `MACHINE_SYNC_JSON_BUDGET` (900,000 bytes).
+            // Collect unconfirmed stops FIRST; if any stop is left out for count or size,
+            // set `more_stops = true` and offer ZERO jobs in this answer.
+            let alfred_paused = assistant.paused;
+            let base_response = MachineSyncResponse {
+                stops: Vec::new(),
+                more_stops: true,
+                jobs: Vec::new(),
+                more_jobs: true,
+                confirmed_report_ids,
+                rejected_report_ids,
+                acked_stop_ids,
+                alfred_paused,
+                server_now_ms: now_ms,
+            };
+            let mut used_bytes = json_byte_len(&base_response);
+            let mut stops: Vec<MachineSyncStop> = Vec::new();
+            let mut more_stops = false;
+
+            for job in &assistant.remote_jobs {
+                if job.link_id != link_id || job.host_id != link_host_id || job.state.is_terminal() {
+                    continue;
+                }
+                let Some(stop_at) = job.stop_requested_at else {
+                    continue;
+                };
+                if job.stop_confirmed_at.is_some()
+                    || !matches!(job.state, RemoteJobState::Sent | RemoteJobState::Accepted)
+                {
+                    continue;
+                }
+                if stops.len() >= MAX_SYNC_STOPS_PER_RESPONSE {
+                    more_stops = true;
+                    break;
+                }
+                let stop = MachineSyncStop {
+                    job_id: job.id.clone(),
+                    stop_requested_at: stop_at,
+                };
+                let stop_bytes = json_byte_len(&stop) + 1;
+                if used_bytes.saturating_add(stop_bytes) > MACHINE_SYNC_JSON_BUDGET {
+                    more_stops = true;
+                    break;
+                }
+                used_bytes = used_bytes.saturating_add(stop_bytes);
+                stops.push(stop);
+            }
+
+            // Only offer jobs when all pending stops fit in this answer.
+            // Call `mark_sent` ONLY on a job that fits in this answer!
+            let mut outbound_jobs: Vec<RemoteJob> = Vec::new();
+            let mut more_jobs = false;
+            if !more_stops {
+                for job in &mut assistant.remote_jobs {
+                    if job.link_id != link_id
+                        || job.host_id != link_host_id
+                        || job.state.is_terminal()
+                        || job.stop_requested_at.is_some()
+                        || !job.state.is_unaccepted()
+                    {
+                        continue;
+                    }
+                    if job.state == RemoteJobState::Waiting && alfred_paused {
+                        continue;
+                    }
+                    if outbound_jobs.len() >= MAX_SYNC_JOBS_PER_RESPONSE {
+                        more_jobs = true;
+                        break;
+                    }
+                    let mut candidate = job.clone();
+                    if candidate.mark_sent(now_ms).is_err() {
+                        if now_ms >= job.expires_at && job.state.is_unaccepted() {
+                            job.state = RemoteJobState::Expired;
+                        }
+                        continue;
+                    }
+                    let candidate_bytes = json_byte_len(&candidate) + 1;
+                    if used_bytes.saturating_add(candidate_bytes) > MACHINE_SYNC_JSON_BUDGET {
+                        if outbound_jobs.is_empty()
+                            && stops.is_empty()
+                            && candidate.check_fits_wire_budget().is_err()
+                        {
+                            job.state = RemoteJobState::Refused;
+                            job.refusal_reason = Some(
+                                "This remote job is too large to send to the linked machine."
+                                    .into(),
+                            );
+                            continue;
+                        }
+                        more_jobs = true;
+                        break;
+                    }
+                    job.mark_sent(now_ms).expect("candidate already validated");
+                    used_bytes = used_bytes.saturating_add(candidate_bytes);
+                    outbound_jobs.push(job.clone());
+                }
+            }
+
+            if *assistant != before {
+                assistant.revision += 1;
+            }
+
+            Ok(MachineSyncResponse {
+                stops,
+                more_stops,
+                jobs: outbound_jobs,
+                more_jobs,
+                confirmed_report_ids: base_response.confirmed_report_ids,
+                rejected_report_ids: base_response.rejected_report_ids,
+                acked_stop_ids: base_response.acked_stop_ids,
+                alfred_paused,
+                server_now_ms: now_ms,
+            })
+        })?;
+
+        // Update in-memory last_seen after the save succeeded (lock order: machine_lock -> last_seen).
+        {
+            let mut seen = self
+                .personal_remote
+                .last_seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            seen.insert(link_id.to_owned(), now_ms);
+        }
+        if persisted_seen {
+            lock_state.last_seen_saved.insert(link_id.to_owned(), now_ms);
+        }
+        Ok(response)
+    }
+
+    /// Plain function (never a command): build the sync outbox for `link_id` on this project machine.
+    /// Applies `confirmed_report_ids` first, emits ONLY ticked projects (and only when changed),
+    /// plus unconfirmed status/result/question reports and stop confirmations.
+    pub fn personal_remote_outbox(
+        &self,
+        link_id: &str,
+        confirmed_report_ids: &[String],
+        last_projects_hash: Option<&str>,
+    ) -> Result<RemoteOutboxPass, String> {
+        self.personal_remote_outbox_at(link_id, confirmed_report_ids, last_projects_hash, now())
+    }
+
+    /// Time-injectable version of `personal_remote_outbox`.
+    pub fn personal_remote_outbox_at(
+        &self,
+        link_id: &str,
+        confirmed_report_ids: &[String],
+        last_projects_hash: Option<&str>,
+        now_ms: u64,
+    ) -> Result<RemoteOutboxPass, String> {
+        if !is_valid_link_id(link_id) {
+            return Err("Invalid link id.".into());
+        }
+        let local_host_id = self.local_host_id()?;
+        let mut lock_state = self
+            .personal_remote
+            .machine_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let allows = self.store().personal_machine()?.unwrap_or_default();
+        let allow = allows
+            .allows
+            .iter()
+            .find(|a| a.link_id == link_id && a.alfred_endpoint_id.is_some())
+            .cloned()
+            .ok_or("No saved link permission for this link id.")?;
+
+        let mut inbox = self.store().personal_remote_inbox()?.unwrap_or_default();
+        let mut inbox_changed = false;
+        if !confirmed_report_ids.is_empty() {
+            inbox_changed |= apply_confirmed_report_ids(&mut inbox, link_id, confirmed_report_ids);
+            for id in confirmed_report_ids {
+                lock_state
+                    .report_last_sent_seq
+                    .remove(&(link_id.to_owned(), id.clone()));
+            }
+        }
+        inbox_changed |= prune_remote_inbox(&mut inbox, now_ms);
+        if inbox_changed {
+            self.store().save_personal_remote_inbox(&inbox)?;
+        }
+
+        // Keep the project list cached in memory per link. Rebuild only after a dependency
+        // changed and at most once every 5 seconds.
+        let catalog_version = self.store().remote_catalog_version();
+        let cached = lock_state.projects_cache.get(link_id).cloned();
+        let should_rebuild = match &cached {
+            None => true,
+            Some(entry) => {
+                entry.catalog_version != catalog_version
+                    && now_ms.abs_diff(entry.built_at_ms)
+                        >= REMOTE_PROJECTS_REBUILD_INTERVAL_MS
+            }
+        };
+        let (projects, projects_hash) = if should_rebuild {
+            let built = self.build_remote_projects_catalog(&local_host_id, &allow.projects)?;
+            let projects_bytes = serde_json::to_vec(&built).unwrap_or_default();
+            let hash = format!("sha256:{:x}", Sha256::digest(&projects_bytes));
+            lock_state.projects_cache.insert(
+                link_id.to_owned(),
+                CachedProjectsCatalog {
+                    projects: built.clone(),
+                    projects_hash: hash.clone(),
+                    catalog_version,
+                    built_at_ms: now_ms,
+                },
+            );
+            (built, hash)
+        } else {
+            let entry = cached.expect("checked above");
+            (entry.projects, entry.projects_hash)
+        };
+
+        let mut request = MachineSyncRequest {
+            projects: None,
+            projects_shortened: false,
+            reports: Vec::new(),
+            confirmed_stop_ids: Vec::new(),
+            clock_ms: Some(now_ms),
+        };
+        let mut used_bytes = json_byte_len(&request);
+        let mut has_more = false;
+
+        // 1. Add unconfirmed stop ids first (bounded by count and size budget).
+        let unconfirmed_stops: Vec<String> = inbox
+            .stopped_jobs
+            .iter()
+            .filter(|s| s.link_id == link_id && !s.confirmed)
+            .map(|s| s.job_id.clone())
+            .collect();
+        for stop_id in &unconfirmed_stops {
+            if request.confirmed_stop_ids.len() >= MAX_SYNC_CONFIRMED_IDS {
+                has_more = true;
+                break;
+            }
+            let extra = json_byte_len(stop_id)
+                + if request.confirmed_stop_ids.is_empty() {
+                    24
+                } else {
+                    1
+                };
+            if used_bytes.saturating_add(extra) > MACHINE_SYNC_JSON_BUDGET {
+                has_more = true;
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(extra);
+            request.confirmed_stop_ids.push(stop_id.clone());
+        }
+
+        // 2. Include projects only when changed; drop threads from the end and set
+        //    `projectsShortened: true` if the project list does not fit the budget.
+        if last_projects_hash != Some(projects_hash.as_str()) {
+            let mut send_projects = projects;
+            let project_budget = MACHINE_SYNC_JSON_BUDGET.saturating_sub(used_bytes + 48);
+            if shorten_projects_to_budget(&mut send_projects, project_budget) {
+                request.projects_shortened = true;
+            }
+            request.projects = Some(send_projects);
+            used_bytes = json_byte_len(&request);
+        }
+
+        // 3. Collect unconfirmed, non-rejected status snapshots and receipts.
+        //    Rotate previously attempted reports (e.g. held back by clock skew) behind
+        //    unsent reports so a skewed report can never starve other reports.
+        let mut candidates: Vec<MachineSyncReport> = Vec::new();
+        for job in inbox.jobs.iter().filter(|j| j.link_id == link_id) {
+            let settled_rev = job.confirmed_revision.max(job.rejected_revision);
+            if job.revision > settled_rev {
+                let refusal_reason = job
+                    .refusal_reason
+                    .as_deref()
+                    .map(|r| shorten_utf8_bytes(r, MAX_SYNC_REASON_LEN, true))
+                    .filter(|r| !r.is_empty());
+                candidates.push(MachineSyncReport::Status {
+                    report_id: format!("status:{}:{}", job.job_id, job.revision),
+                    job_id: job.job_id.clone(),
+                    revision: job.revision,
+                    state: job.reported_state,
+                    machine_task_id: job.machine_task_id.clone(),
+                    thread_id: job.thread_id.clone(),
+                    run_id: job.run_id.clone(),
+                    machine_status: job.machine_status,
+                    accepted_at: job.accepted_at,
+                    refusal_reason,
+                    reported_cost_micros: job.reported_cost_micros,
+                    unknown_cost_turns: if job.unknown_cost_turns > 0 {
+                        Some(job.unknown_cost_turns)
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
+        for pending in inbox
+            .pending_receipts
+            .iter()
+            .filter(|p| p.link_id == link_id && !p.rejected)
+        {
+            candidates.push(pending.report.clone());
+        }
+
+        let live_candidate_ids: BTreeSet<String> = candidates
+            .iter()
+            .map(|r| r.report_id().to_owned())
+            .collect();
+        lock_state
+            .report_last_sent_seq
+            .retain(|(lid, rid), _| lid != link_id || live_candidate_ids.contains(rid));
+
+        let last_seq_snapshot = &lock_state.report_last_sent_seq;
+        candidates.sort_by_key(|r| {
+            last_seq_snapshot
+                .get(&(link_id.to_owned(), r.report_id().to_owned()))
+                .copied()
+                .unwrap_or(0)
+        });
+
+        for report in candidates {
+            if request.reports.len() >= MAX_SYNC_REPORTS {
+                has_more = true;
+                break;
+            }
+            let item_bytes =
+                json_byte_len(&report) + if request.reports.is_empty() { 14 } else { 1 };
+            if used_bytes.saturating_add(item_bytes) > MACHINE_SYNC_JSON_BUDGET {
+                has_more = true;
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(item_bytes);
+            request.reports.push(report);
+        }
+
+        // Exact final check so serialized JSON never exceeds `MACHINE_SYNC_JSON_BUDGET`.
+        while json_byte_len(&request) > MACHINE_SYNC_JSON_BUDGET && !request.reports.is_empty() {
+            request.reports.pop();
+            has_more = true;
+        }
+
+        for report in &request.reports {
+            lock_state.report_send_seq = lock_state.report_send_seq.saturating_add(1);
+            let seq = lock_state.report_send_seq;
+            lock_state
+                .report_last_sent_seq
+                .insert((link_id.to_owned(), report.report_id().to_owned()), seq);
+        }
+
+        Ok(RemoteOutboxPass {
+            request,
+            projects_hash,
+            has_more,
+        })
+    }
+
+    fn build_remote_projects_catalog(
+        &self,
+        local_host_id: &str,
+        allowed_projects: &[AllowedRemoteProject],
+    ) -> Result<Vec<RemoteProjectInfo>, String> {
+        let mut checked_projects: Vec<(AllowedRemoteProject, ProjectRef, String)> = Vec::new();
+        for ap in allowed_projects.iter().take(MAX_SYNC_PROJECTS) {
+            let candidate = ProjectRef {
+                host_id: local_host_id.to_owned(),
+                workspace_id: ap.workspace_id.clone(),
+                cwd: ap.cwd.clone(),
+            };
+            let Ok(checked) = self.validate_project_identity(candidate) else {
+                continue;
+            };
+            let raw_name = ap
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.delegation_project(&checked));
+            let name = shorten_utf8_bytes(&raw_name, MAX_SYNC_NAME_LEN, false);
+            if name.is_empty() {
+                continue;
+            }
+            checked_projects.push((ap.clone(), checked, name));
+        }
+        if checked_projects.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let saved_profiles = self.saved_handoff_profiles()?;
+        let agents: Vec<RemoteAgentInfo> = saved_profiles
+            .iter()
+            .take(MAX_SYNC_AGENTS_PER_PROJECT)
+            .map(|p| RemoteAgentInfo {
+                id: p.id.to_string(),
+                name: shorten_utf8_bytes(&p.display_name, MAX_SYNC_NAME_LEN, false),
+                isolated_capable: crate::assistant_isolation::isolated_capable(p),
+            })
+            .filter(|a| bounded_id(&a.id) && !a.name.is_empty())
+            .collect();
+
+        let session = self.store().session()?;
+        let mut pane_titles: HashMap<String, String> = HashMap::new();
+        let mut archived_panes: BTreeSet<String> = BTreeSet::new();
+        for pane in session
+            .as_ref()
+            .and_then(|s| s["panes"].as_array())
+            .into_iter()
+            .flatten()
+        {
+            if pane["archived"] == true {
+                if let Some(id) = pane["id"].as_str() {
+                    archived_panes.insert(id.to_owned());
+                }
+            } else if pane["kind"] == "chat" {
+                if let (Some(id), Some(title)) = (pane["id"].as_str(), pane["title"].as_str()) {
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() {
+                        pane_titles.insert(id.to_owned(), trimmed.to_owned());
+                    }
+                }
+            }
+        }
+
+        let saved_ids = self.store().room_ids()?;
+        let reader = self.store().room_reader()?;
+        let mut threads_by_project: Vec<Vec<RemoteThreadInfo>> =
+            vec![Vec::new(); checked_projects.len()];
+
+        // Read each saved room AT MOST ONCE per rebuild (never once per project),
+        // skipping any room that cannot be read cleanly.
+        for thread_id in &saved_ids {
+            if threads_by_project
+                .iter()
+                .all(|list| list.len() >= MAX_SYNC_THREADS_PER_PROJECT)
+            {
+                break;
+            }
+            if !bounded_id(thread_id)
+                || archived_panes.contains(thread_id)
+                || reader.meta(thread_id).is_some_and(|m| m.archived)
+                || self.require_not_trashed(thread_id).is_err()
+            {
+                continue;
+            }
+            let saved = match reader.room(thread_id) {
+                Ok(Some(r)) => r,
+                Ok(None) | Err(_) => continue,
+            };
+
+            let mut matched_idx: Option<usize> = None;
+            for (idx, (_, checked, _)) in checked_projects.iter().enumerate() {
+                if threads_by_project[idx].len() >= MAX_SYNC_THREADS_PER_PROJECT {
+                    continue;
+                }
+                match thread_belongs_to_project(&reader, thread_id, &saved, checked) {
+                    Ok(true) => {
+                        matched_idx = Some(idx);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        matched_idx = None;
+                        break;
+                    }
+                }
+            }
+            let Some(idx) = matched_idx else {
+                continue;
+            };
+
+            let workers: Vec<RemoteAgentInfo> = saved
+                .snapshot
+                .participants
+                .iter()
+                .filter(|p| crate::assistant_service::task_worker_eligible(p))
+                .take(MAX_SYNC_WORKERS_PER_THREAD)
+                .map(|p| RemoteAgentInfo {
+                    id: p.id.to_string(),
+                    name: shorten_utf8_bytes(&p.display_name, MAX_SYNC_NAME_LEN, false),
+                    isolated_capable: crate::assistant_isolation::isolated_capable(p),
+                })
+                .filter(|w| bounded_id(&w.id) && !w.name.is_empty())
+                .collect();
+            let raw_title = reader
+                .meta(thread_id)
+                .map(|m| m.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| pane_titles.get(thread_id).cloned())
+                .unwrap_or_else(|| thread_id.clone());
+            let title = shorten_utf8_bytes(&raw_title, MAX_SYNC_TITLE_LEN, false);
+            if title.is_empty() {
+                continue;
+            }
+            threads_by_project[idx].push(RemoteThreadInfo {
+                id: thread_id.clone(),
+                title,
+                workers,
+            });
+        }
+
+        let out = checked_projects
+            .into_iter()
+            .zip(threads_by_project)
+            .map(|((ap, checked, name), threads)| RemoteProjectInfo {
+                workspace_id: checked.workspace_id,
+                cwd: checked.cwd,
+                name,
+                tools: ap.tools,
+                threads,
+                agents: agents.clone(),
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// Plain function (never a command): apply a `MachineSyncResponse` on this project machine.
+    /// Applies stops BEFORE jobs, checks every permission/expiry/clock/mode/agent guard,
+    /// and saves durable inbox outcomes in `personal-remote-inbox-v1.json`.
+    ///
+    /// Step 4 boundary: does NOT create a thread or start work yet; Step 5 hooks into
+    /// `RemoteApplyOutcome.accepted_job_ids` and `RemoteInboxJob` where `!started && !held_until_fresh_sync`.
+    pub fn personal_remote_apply(
+        &self,
+        link_id: &str,
+        response: MachineSyncResponse,
+    ) -> Result<RemoteApplyOutcome, String> {
+        self.personal_remote_apply_at(link_id, response, now())
+    }
+
+    /// Time-injectable version of `personal_remote_apply`.
+    pub fn personal_remote_apply_at(
+        &self,
+        link_id: &str,
+        response: MachineSyncResponse,
+        now_ms: u64,
+    ) -> Result<RemoteApplyOutcome, String> {
+        if !is_valid_link_id(link_id) {
+            return Err("Invalid link id.".into());
+        }
+        if response.stops.len() > MAX_SYNC_STOPS_PER_RESPONSE {
+            return Err("Too many stops in sync answer.".into());
+        }
+        if response.jobs.len() > MAX_SYNC_JOBS_PER_RESPONSE {
+            return Err("Too many jobs in sync answer.".into());
+        }
+        if response.confirmed_report_ids.len() > MAX_SYNC_CONFIRMED_IDS {
+            return Err("Too many confirmed report ids in sync answer.".into());
+        }
+        if response.rejected_report_ids.len() > MAX_SYNC_CONFIRMED_IDS {
+            return Err("Too many rejected report ids in sync answer.".into());
+        }
+        if response.acked_stop_ids.len() > MAX_SYNC_CONFIRMED_IDS {
+            return Err("Too many acknowledged stop ids in sync answer.".into());
+        }
+        let local_host_id = self.local_host_id()?;
+        let mut outcome = RemoteApplyOutcome::default();
+        let mut inbox_changed = false;
+
+        {
+            let mut lock_state = self
+                .personal_remote
+                .machine_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let allows = self.store().personal_machine()?.unwrap_or_default();
+            let allow = allows
+                .allows
+                .iter()
+                .find(|a| a.link_id == link_id && a.alfred_endpoint_id.is_some())
+                .cloned()
+                .ok_or("This machine has no saved permission for that link id.")?;
+            let assistant_ref = AssistantRef {
+                host_id: allow.assistant_host_id.clone(),
+                assistant_id: allow.assistant_id.clone(),
+            };
+
+            let mut inbox = self.store().personal_remote_inbox()?.unwrap_or_default();
+
+            if !response.confirmed_report_ids.is_empty() {
+                inbox_changed |=
+                    apply_confirmed_report_ids(&mut inbox, link_id, &response.confirmed_report_ids);
+                for id in &response.confirmed_report_ids {
+                    lock_state
+                        .report_last_sent_seq
+                        .remove(&(link_id.to_owned(), id.clone()));
+                }
+            }
+            if !response.rejected_report_ids.is_empty() {
+                inbox_changed |= apply_rejected_report_ids(
+                    &mut inbox,
+                    link_id,
+                    &response.rejected_report_ids,
+                    now_ms,
+                );
+                for id in &response.rejected_report_ids {
+                    lock_state
+                        .report_last_sent_seq
+                        .remove(&(link_id.to_owned(), id.clone()));
+                }
+            }
+            if inbox.alfred_paused.get(link_id).copied() != Some(response.alfred_paused) {
+                inbox
+                    .alfred_paused
+                    .insert(link_id.to_owned(), response.alfred_paused);
+                inbox_changed = true;
+            }
+
+            // 1. Apply ALL stops BEFORE jobs, saving tombstones even for unknown ids
+            //    so a late or reordered job copy can never start.
+            let mut active_stop_ids: BTreeSet<String> = BTreeSet::new();
+            for stop in &response.stops {
+                if !bounded_id(&stop.job_id) {
+                    continue;
+                }
+                active_stop_ids.insert(stop.job_id.clone());
+                let known_expires = inbox
+                    .jobs
+                    .iter()
+                    .find(|j| j.link_id == link_id && j.job_id == stop.job_id && j.expires_at > 0)
+                    .map(|j| j.expires_at);
+                if let Some(existing_tomb) = inbox
+                    .stopped_jobs
+                    .iter_mut()
+                    .find(|s| s.link_id == link_id && s.job_id == stop.job_id)
+                {
+                    if existing_tomb.confirmed {
+                        existing_tomb.confirmed = false;
+                        inbox_changed = true;
+                    }
+                    if existing_tomb.expires_at.is_none() && known_expires.is_some() {
+                        existing_tomb.expires_at = known_expires;
+                        inbox_changed = true;
+                    }
+                } else {
+                    inbox.stopped_jobs.push(RemoteStopTombstone {
+                        link_id: link_id.to_owned(),
+                        job_id: stop.job_id.clone(),
+                        stopped_at: now_ms,
+                        confirmed: false,
+                        expires_at: known_expires,
+                    });
+                    inbox_changed = true;
+                    outcome.applied = true;
+                }
+                if let Some(entry) = inbox
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.link_id == link_id && j.job_id == stop.job_id)
+                {
+                    if !matches!(
+                        entry.disposition,
+                        RemoteInboxDisposition::Stopped | RemoteInboxDisposition::Refused
+                    ) && entry.reported_state != RemoteJobState::Settled
+                    {
+                        entry.disposition = RemoteInboxDisposition::Stopped;
+                        entry.reported_state = RemoteJobState::Stopped;
+                        entry.machine_status = Some(TaskStatus::Cancelled);
+                        entry.held_until_fresh_sync = false;
+                        entry.revision = entry.revision.saturating_add(1);
+                        entry.updated_at = now_ms;
+                        inbox_changed = true;
+                        outcome.applied = true;
+                        outcome.stopped_job_ids.push(stop.job_id.clone());
+                        // Step 5 seam: if `entry.started`, also cancel the local execution task/thread.
+                    }
+                }
+            }
+            if !response.more_stops {
+                for tomb in inbox.stopped_jobs.iter_mut().filter(|s| s.link_id == link_id) {
+                    if !active_stop_ids.contains(&tomb.job_id) && !tomb.confirmed {
+                        tomb.confirmed = true;
+                        inbox_changed = true;
+                    }
+                }
+            } else if !response.acked_stop_ids.is_empty() {
+                // While `moreStops` is true, NEVER mark a stop record confirmed merely because it
+                // is missing from this partial stop batch; only mark stops the host explicitly
+                // acknowledged from our `confirmedStopIds` (and did not re-send).
+                let acked: BTreeSet<&str> = response
+                    .acked_stop_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for tomb in inbox.stopped_jobs.iter_mut().filter(|s| s.link_id == link_id) {
+                    if !active_stop_ids.contains(&tomb.job_id)
+                        && acked.contains(tomb.job_id.as_str())
+                        && !tomb.confirmed
+                    {
+                        tomb.confirmed = true;
+                        inbox_changed = true;
+                    }
+                }
+            }
+
+            // 2. While `moreStops` is true, DO NOT release held jobs and DO NOT accept new jobs.
+            if !response.more_stops {
+                // Release restart-held accepted unstarted jobs on this link that survived
+                // this complete fresh sync without being stopped.
+                for entry in inbox.jobs.iter_mut().filter(|j| {
+                    j.link_id == link_id
+                        && j.disposition == RemoteInboxDisposition::Accepted
+                        && !j.started
+                        && j.run_id.is_none()
+                }) {
+                    if entry.held_until_fresh_sync
+                        || entry.accepted_boot_id.as_deref()
+                            != Some(self.personal_remote.boot_nonce.as_str())
+                    {
+                        entry.held_until_fresh_sync = false;
+                        entry.accepted_boot_id = Some(self.personal_remote.boot_nonce.clone());
+                        entry.updated_at = now_ms;
+                        inbox_changed = true;
+                    }
+                }
+
+                // 3. Process offered jobs AFTER stops.
+                for job in response.jobs {
+                    if !bounded_id(&job.id) {
+                        continue;
+                    }
+                    let content_hash = job.compute_content_hash();
+
+                    // A saved stop always beats a late copy of the job!
+                    if let Some(tomb) = inbox
+                        .stopped_jobs
+                        .iter_mut()
+                        .find(|s| s.link_id == link_id && s.job_id == job.id)
+                    {
+                        if tomb.expires_at.is_none() && job.expires_at > 0 {
+                            tomb.expires_at = Some(job.expires_at);
+                            inbox_changed = true;
+                        }
+                        if !inbox
+                            .jobs
+                            .iter()
+                            .any(|j| j.link_id == link_id && j.job_id == job.id)
+                        {
+                            inbox.jobs.push(RemoteInboxJob {
+                                link_id: link_id.to_owned(),
+                                assistant_host_id: allow.assistant_host_id.clone(),
+                                assistant_id: allow.assistant_id.clone(),
+                                job_id: job.id.clone(),
+                                content_hash,
+                                disposition: RemoteInboxDisposition::Stopped,
+                                revision: 1,
+                                confirmed_revision: 0,
+                                rejected_revision: 0,
+                                expires_at: job.expires_at,
+                                reported_state: RemoteJobState::Stopped,
+                                accepted_at: None,
+                                refusal_reason: Some("Stopped before starting.".into()),
+                                machine_task_id: None,
+                                thread_id: None,
+                                run_id: None,
+                                machine_status: Some(TaskStatus::Cancelled),
+                                reported_cost_micros: None,
+                                unknown_cost_turns: 0,
+                                project: job.project.clone(),
+                                mode: job.mode,
+                                tools: RemoteProjectTools::Ask,
+                                held_until_fresh_sync: false,
+                                started: false,
+                                accepted_boot_id: None,
+                                updated_at: now_ms,
+                            });
+                            inbox_changed = true;
+                            outcome.applied = true;
+                            outcome.stopped_job_ids.push(job.id.clone());
+                        }
+                        continue;
+                    }
+
+                    // Existing receipt for this job_id (even across re-links): refuse a mutated
+                    // job or link mismatch under a used id, otherwise stay idempotent and ensure
+                    // our outcome gets re-reported (unless Alfred already rejected it).
+                    if let Some(existing) = inbox.jobs.iter_mut().find(|j| j.job_id == job.id) {
+                        if existing.link_id != link_id || existing.content_hash != content_hash {
+                            outcome.rejected_changed_job_ids.push(job.id.clone());
+                            continue;
+                        }
+                        if existing.expires_at == 0 && job.expires_at > 0 {
+                            existing.expires_at = job.expires_at;
+                            inbox_changed = true;
+                        }
+                        if existing.confirmed_revision >= existing.revision
+                            && existing.rejected_revision < existing.revision
+                        {
+                            existing.confirmed_revision = existing.revision.saturating_sub(1);
+                            inbox_changed = true;
+                            outcome.applied = true;
+                        }
+                        continue;
+                    }
+
+                    // Brand-new job: validate every machine-side rule before accepting!
+                    match self.validate_incoming_remote_job(
+                        &allow,
+                        &assistant_ref,
+                        link_id,
+                        &local_host_id,
+                        &job,
+                        &content_hash,
+                        now_ms,
+                        response.server_now_ms,
+                    ) {
+                        Ok(tools) => {
+                            let auto_start =
+                                job.ceiling.may_auto_start(tools, response.alfred_paused);
+                            let initial_status = if auto_start {
+                                TaskStatus::Queued
+                            } else {
+                                TaskStatus::Proposed
+                            };
+                            // Step 5 seam: persist the accepted durable outcome ONLY; do NOT
+                            // create a thread or start work in Step 4.
+                            inbox.jobs.push(RemoteInboxJob {
+                                link_id: link_id.to_owned(),
+                                assistant_host_id: allow.assistant_host_id.clone(),
+                                assistant_id: allow.assistant_id.clone(),
+                                job_id: job.id.clone(),
+                                content_hash,
+                                disposition: RemoteInboxDisposition::Accepted,
+                                revision: 1,
+                                confirmed_revision: 0,
+                                rejected_revision: 0,
+                                expires_at: job.expires_at,
+                                reported_state: RemoteJobState::Accepted,
+                                accepted_at: Some(now_ms),
+                                refusal_reason: None,
+                                machine_task_id: None,
+                                thread_id: None,
+                                run_id: None,
+                                machine_status: Some(initial_status),
+                                reported_cost_micros: None,
+                                unknown_cost_turns: 0,
+                                project: job.project.clone(),
+                                mode: job.mode,
+                                tools,
+                                held_until_fresh_sync: false,
+                                started: false,
+                                accepted_boot_id: Some(self.personal_remote.boot_nonce.clone()),
+                                updated_at: now_ms,
+                            });
+                            inbox_changed = true;
+                            outcome.applied = true;
+                            outcome.accepted_job_ids.push(job.id.clone());
+                        }
+                        Err(reason) => {
+                            let bounded_reason =
+                                shorten_utf8_bytes(&reason, MAX_SYNC_REASON_LEN, true);
+                            let bounded_reason = if bounded_reason.is_empty() {
+                                "Job refused.".into()
+                            } else {
+                                bounded_reason
+                            };
+                            inbox.jobs.push(RemoteInboxJob {
+                                link_id: link_id.to_owned(),
+                                assistant_host_id: allow.assistant_host_id.clone(),
+                                assistant_id: allow.assistant_id.clone(),
+                                job_id: job.id.clone(),
+                                content_hash,
+                                disposition: RemoteInboxDisposition::Refused,
+                                revision: 1,
+                                confirmed_revision: 0,
+                                rejected_revision: 0,
+                                expires_at: job.expires_at,
+                                reported_state: RemoteJobState::Refused,
+                                accepted_at: None,
+                                refusal_reason: Some(bounded_reason),
+                                machine_task_id: None,
+                                thread_id: None,
+                                run_id: None,
+                                machine_status: None,
+                                reported_cost_micros: None,
+                                unknown_cost_turns: 0,
+                                project: job.project.clone(),
+                                mode: job.mode,
+                                tools: RemoteProjectTools::Ask,
+                                held_until_fresh_sync: false,
+                                started: false,
+                                accepted_boot_id: None,
+                                updated_at: now_ms,
+                            });
+                            inbox_changed = true;
+                            outcome.applied = true;
+                            outcome.refused_job_ids.push(job.id.clone());
+                        }
+                    }
+                }
+            }
+
+            inbox_changed |= prune_remote_inbox(&mut inbox, now_ms);
+
+            if inbox_changed {
+                self.store().save_personal_remote_inbox(&inbox)?;
+            }
+        }
+
+        if inbox_changed {
+            self.notify_machine_change(MachineChange::LocalInboxChanged {
+                link_id: link_id.to_owned(),
+            });
+        }
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_incoming_remote_job(
+        &self,
+        allow: &MachineAllow,
+        assistant_ref: &AssistantRef,
+        link_id: &str,
+        local_host_id: &str,
+        job: &RemoteJob,
+        computed_hash: &str,
+        local_now_ms: u64,
+        server_now_ms: u64,
+    ) -> Result<RemoteProjectTools, String> {
+        if job.link_id != link_id {
+            return Err("That job belongs to an old or unknown link id.".into());
+        }
+        if job.host_id != local_host_id || job.project.host_id != local_host_id {
+            return Err("That job targets a different machine.".into());
+        }
+        if !job.content_hash.is_empty() && job.content_hash != computed_hash {
+            return Err("That job's content hash does not match its payload.".into());
+        }
+        let tools = check_machine_allow_for_job(allow, assistant_ref, link_id, &job.project)?;
+        let checked_project = self.validate_project_identity(job.project.clone())?;
+
+        // Bounded clock skew & 24-hour expiry check on the receiving machine.
+        if job.expires_at <= job.created_at
+            || job.expires_at > job.created_at.saturating_add(REMOTE_JOB_TTL_MS)
+        {
+            return Err("That job has an invalid expiry window.".into());
+        }
+        if local_now_ms.abs_diff(server_now_ms) > MAX_CLOCK_SKEW_MS {
+            return Err(
+                "Clock difference between machines exceeds 5 minutes; fix system time before starting remote jobs."
+                    .into(),
+            );
+        }
+        check_remote_job_expiry(job, false, local_now_ms)?;
+        check_remote_job_expiry(job, false, server_now_ms)?;
+
+        // Frozen Alfred ceiling: mode & workers.
+        job.ceiling.check_mode(job.mode)?;
+        job.ceiling.check_workers(&job.destination.workers)?;
+
+        // Destination and agent validation on this machine.
+        let available_profiles = if job.destination.new_thread {
+            if job.destination.thread_id.is_some() {
+                return Err("A new thread job cannot also name an existing thread.".into());
+            }
+            if let Some(title) = &job.destination.new_thread_title {
+                validate_plain_label(title, MAX_SYNC_TITLE_LEN, "New thread title")?;
+            }
+            self.saved_handoff_profiles()?
+        } else {
+            if job.destination.new_thread_title.is_some() {
+                return Err("An existing thread job cannot include a new-thread title.".into());
+            }
+            let thread_id = job
+                .destination
+                .thread_id
+                .as_deref()
+                .filter(|id| bounded_id(id))
+                .ok_or("Missing destination thread id.")?;
+            self.require_not_trashed(thread_id)?;
+            let reader = self.store().room_reader()?;
+            let room = reader
+                .room(thread_id)?
+                .ok_or("The destination thread is unavailable on this machine.")?;
+            if !thread_belongs_to_project(&reader, thread_id, &room, &checked_project)? {
+                return Err("The destination thread is outside the allowed project.".into());
+            }
+            room.snapshot.participants
+        };
+
+        for worker_id in &job.destination.workers {
+            let mut matches = available_profiles
+                .iter()
+                .filter(|p| p.id.as_str() == worker_id.as_str());
+            let profile = matches
+                .next()
+                .ok_or_else(|| format!("Unknown agent `{worker_id}` on this machine."))?;
+            if matches.next().is_some() {
+                return Err(format!("Agent `{worker_id}` is ambiguous on this machine."));
+            }
+            if !crate::assistant_service::task_worker_eligible(profile) {
+                return Err(format!("Agent `{worker_id}` cannot run delegated work."));
+            }
+            job.ceiling.check_worker_profile(profile)?;
+            if job.mode == TaskMode::Isolated
+                && !crate::assistant_isolation::isolated_capable(profile)
+            {
+                return Err(format!(
+                    "Agent `{worker_id}` cannot run isolated work on this machine."
+                ));
+            }
+        }
+        Ok(tools)
+    }
+
+    /// Plain function (never a command): read this machine's durable remote inbox.
+    /// Any accepted unstarted job from a previous daemon boot is marked
+    /// `held_until_fresh_sync = true` until a fresh sync on this boot confirms no stop.
+    pub fn personal_remote_inbox(&self) -> Result<PersonalRemoteInbox, String> {
+        let _guard = self
+            .personal_remote
+            .machine_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut inbox = self.store().personal_remote_inbox()?.unwrap_or_default();
+        for entry in &mut inbox.jobs {
+            if entry.disposition == RemoteInboxDisposition::Accepted
+                && !entry.started
+                && entry.run_id.is_none()
+                && entry.accepted_boot_id.as_deref()
+                    != Some(self.personal_remote.boot_nonce.as_str())
+            {
+                entry.held_until_fresh_sync = true;
+            }
+        }
+        Ok(inbox)
+    }
+
+    /// Step 5 seam (plain function, never a command): queue an unconfirmed result or question
+    /// receipt for `link_id` in `personal-remote-inbox-v1.json` and wake the carrier.
+    pub fn personal_remote_queue_receipt(
+        &self,
+        link_id: &str,
+        report: MachineSyncReport,
+    ) -> Result<(), String> {
+        if !is_valid_link_id(link_id) {
+            return Err("Invalid link id.".into());
+        }
+        if matches!(report, MachineSyncReport::Status { .. }) {
+            return Err("Use personal_remote_update_job_status for status snapshots.".into());
+        }
+        {
+            let _guard = self
+                .personal_remote
+                .machine_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut inbox = self.store().personal_remote_inbox()?.unwrap_or_default();
+            if !inbox
+                .pending_receipts
+                .iter()
+                .any(|p| p.link_id == link_id && p.report.report_id() == report.report_id())
+            {
+                inbox.pending_receipts.push(RemotePendingReceipt {
+                    link_id: link_id.to_owned(),
+                    report,
+                    rejected: false,
+                    rejected_at: None,
+                });
+                self.store().save_personal_remote_inbox(&inbox)?;
+            }
+        }
+        self.notify_machine_change(MachineChange::LocalInboxChanged {
+            link_id: link_id.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// Step 5 seam (plain function, never a command): advance a durable inbox job's status
+    /// and bump its latest-state revision so the carrier sends it to Alfred's host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn personal_remote_update_job_status(
+        &self,
+        link_id: &str,
+        job_id: &str,
+        reported_state: RemoteJobState,
+        machine_task_id: Option<String>,
+        thread_id: Option<String>,
+        run_id: Option<String>,
+        machine_status: Option<TaskStatus>,
+        reported_cost_micros: Option<u64>,
+        unknown_cost_turns: Option<u64>,
+    ) -> Result<RemoteInboxJob, String> {
+        let updated = {
+            let _guard = self
+                .personal_remote
+                .machine_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut inbox = self.store().personal_remote_inbox()?.unwrap_or_default();
+            let entry = inbox
+                .jobs
+                .iter_mut()
+                .find(|j| j.link_id == link_id && j.job_id == job_id)
+                .ok_or("That remote inbox job does not exist.")?;
+            entry.reported_state = reported_state;
+            if let Some(v) = machine_task_id {
+                entry.machine_task_id = Some(v);
+            }
+            if let Some(v) = thread_id {
+                entry.thread_id = Some(v);
+            }
+            if let Some(v) = run_id {
+                entry.run_id = Some(v);
+                entry.started = true;
+                entry.held_until_fresh_sync = false;
+            }
+            if let Some(v) = machine_status {
+                entry.machine_status = Some(v);
+            }
+            if let Some(v) = reported_cost_micros {
+                entry.reported_cost_micros = Some(v);
+            }
+            if let Some(v) = unknown_cost_turns {
+                entry.unknown_cost_turns = entry.unknown_cost_turns.max(v);
+            }
+            entry.revision = entry.revision.saturating_add(1);
+            entry.updated_at = now();
+            let out = entry.clone();
+            self.store().save_personal_remote_inbox(&inbox)?;
+            out
+        };
+        self.notify_machine_change(MachineChange::LocalInboxChanged {
+            link_id: link_id.to_owned(),
+        });
+        Ok(updated)
     }
 
     /// Plain local command: generate a fresh per-link Ed25519 key for
@@ -1181,6 +3643,30 @@ impl Host {
             return Ok(None);
         }
         let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let ledger = self.store().personal_link_keys()?.unwrap_or_default();
+        let Some(entry) = ledger.keys.iter().find(|k| k.active && k.link_id == link_id) else {
+            return Ok(None);
+        };
+        hex_decode_32(&entry.secret_hex).map(Some)
+    }
+
+    /// Daemon-internal helper (never a command): verify BOTH a saved thread-link permission
+    /// and an active per-link key exist for `link_id`.
+    /// Returns `Ok(Some(seed))` when active, `Ok(None)` when the lookup succeeded and either
+    /// permission or key is gone, and `Err(_)` on any transient local read error.
+    pub fn personal_link_active_secret(&self, link_id: &str) -> Result<Option<[u8; 32]>, String> {
+        if !is_valid_link_id(link_id) {
+            return Ok(None);
+        }
+        let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let allows = self.store().personal_machine()?.unwrap_or_default();
+        let has_allow = allows
+            .allows
+            .iter()
+            .any(|a| a.link_id == link_id && a.alfred_endpoint_id.is_some());
+        if !has_allow {
+            return Ok(None);
+        }
         let ledger = self.store().personal_link_keys()?.unwrap_or_default();
         let Some(entry) = ledger.keys.iter().find(|k| k.active && k.link_id == link_id) else {
             return Ok(None);
@@ -1283,64 +3769,68 @@ impl Host {
             return Err("Too many allowed projects.".into());
         }
         let local = self.local_host_id()?;
-        let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut allows = self.store().personal_machine()?.unwrap_or_default();
-        let existing = allows
-            .allows
-            .iter()
-            .find(|a| a.assistant_id == assistant_id && a.assistant_host_id == assistant_host_id)
-            .cloned()
-            .ok_or("This machine is not linked to that assistant.")?;
-        if existing.link_id.is_empty() || existing.alfred_endpoint_id.is_none() {
-            return Err(
-                "This saved permission only allows single commands. Link this machine for threads first."
-                    .into(),
-            );
-        }
-        let mut validated: Vec<AllowedRemoteProject> = Vec::with_capacity(projects.len());
-        for entry in projects {
-            let candidate = ProjectRef {
-                host_id: local.clone(),
-                workspace_id: entry.workspace_id,
-                cwd: entry.cwd,
-            };
-            let checked = self.validate_project_identity(candidate)?;
-            if validated
+        let out = {
+            let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let mut allows = self.store().personal_machine()?.unwrap_or_default();
+            let existing = allows
+                .allows
                 .iter()
-                .any(|p| p.workspace_id == checked.workspace_id || p.cwd == checked.cwd)
-            {
-                return Err("The same project was listed twice.".into());
+                .find(|a| a.assistant_id == assistant_id && a.assistant_host_id == assistant_host_id)
+                .cloned()
+                .ok_or("This machine is not linked to that assistant.")?;
+            if existing.link_id.is_empty() || existing.alfred_endpoint_id.is_none() {
+                return Err(
+                    "This saved permission only allows single commands. Link this machine for threads first."
+                        .into(),
+                );
             }
-            let name = entry
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty() && n.chars().count() <= 128 && !n.chars().any(char::is_control))
-                .map(str::to_owned)
-                .unwrap_or_else(|| self.delegation_project(&checked));
-            validated.push(AllowedRemoteProject {
-                workspace_id: checked.workspace_id,
-                cwd: checked.cwd,
-                tools: entry.tools,
-                name: Some(name),
-            });
-        }
-        let updated = allows
-            .allows
-            .iter_mut()
-            .find(|a| a.assistant_id == assistant_id && a.assistant_host_id == assistant_host_id)
-            .ok_or("This machine is not linked to that assistant.")?;
-        updated.projects = validated;
-        let out = updated.clone();
-        self.store().save_personal_machine(&allows)?;
+            let mut validated: Vec<AllowedRemoteProject> = Vec::with_capacity(projects.len());
+            for entry in projects {
+                let candidate = ProjectRef {
+                    host_id: local.clone(),
+                    workspace_id: entry.workspace_id,
+                    cwd: entry.cwd,
+                };
+                let checked = self.validate_project_identity(candidate)?;
+                if validated
+                    .iter()
+                    .any(|p| p.workspace_id == checked.workspace_id || p.cwd == checked.cwd)
+                {
+                    return Err("The same project was listed twice.".into());
+                }
+                let name = entry
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty() && n.len() <= MAX_SYNC_NAME_LEN && !n.chars().any(char::is_control))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| shorten_utf8_bytes(&self.delegation_project(&checked), MAX_SYNC_NAME_LEN, false));
+                validated.push(AllowedRemoteProject {
+                    workspace_id: checked.workspace_id,
+                    cwd: checked.cwd,
+                    tools: entry.tools,
+                    name: Some(name),
+                });
+            }
+            let updated = allows
+                .allows
+                .iter_mut()
+                .find(|a| a.assistant_id == assistant_id && a.assistant_host_id == assistant_host_id)
+                .ok_or("This machine is not linked to that assistant.")?;
+            updated.projects = validated;
+            let out = updated.clone();
+            self.store().save_personal_machine(&allows)?;
+            out
+        };
+        self.notify_machine_change(MachineChange::LocalAllowChanged);
         Ok(out)
     }
 
     /// Protected local-only command: turn a remote assistant off on THIS machine.
-    /// Works completely offline: removes this machine's own permission and ONLY
-    /// this assistant's link key first, cancels unstarted jobs for this remote
-    /// assistant, and lets already-running jobs carry on as ordinary threads
-    /// that stop reporting to Alfred.
+    /// Works completely offline: refuses this machine's own host id before changing
+    /// anything, removes this machine's own permission and ONLY this assistant's
+    /// link key first, cancels unstarted jobs for this remote assistant, and lets
+    /// already-running jobs carry on as ordinary threads that stop reporting to Alfred.
     pub fn personal_machine_disallow(
         &self,
         assistant_id: &str,
@@ -1351,24 +3841,69 @@ impl Host {
         if !bounded_id(assistant_id) || !bounded_id(assistant_host_id) {
             return Err("Choose a valid remote assistant.".into());
         }
+        let local = self.local_host_id()?;
+        if assistant_host_id == local {
+            return Err("Cannot disallow an assistant that lives on this machine.".into());
+        }
         let owner = AssistantRef {
             host_id: assistant_host_id.to_owned(),
             assistant_id: assistant_id.to_owned(),
         };
         let removed = {
-            let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let mut lock_state = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
             let mut allows = self.store().personal_machine()?.unwrap_or_default();
             let before = allows.allows.len();
-            allows
-                .allows
-                .retain(|a| !(a.assistant_id == assistant_id && a.assistant_host_id == assistant_host_id));
+            let mut removed_link_ids: Vec<String> = Vec::new();
+            allows.allows.retain(|a| {
+                let drop_it =
+                    a.assistant_id == assistant_id && a.assistant_host_id == assistant_host_id;
+                if drop_it && !a.link_id.is_empty() {
+                    removed_link_ids.push(a.link_id.clone());
+                }
+                !drop_it
+            });
             let removed = allows.allows.len() != before;
             if removed {
                 self.store().save_personal_machine(&allows)?;
             }
             self.remove_link_keys_locked(assistant_id, assistant_host_id)?;
+            for lid in &removed_link_ids {
+                lock_state.projects_cache.remove(lid);
+                lock_state.report_last_sent_seq.retain(|(k, _), _| k != lid);
+            }
+            if !removed_link_ids.is_empty() {
+                if let Some(mut inbox) = self.store().personal_remote_inbox()? {
+                    let mut changed = false;
+                    let ts = now();
+                    for job in &mut inbox.jobs {
+                        if removed_link_ids.contains(&job.link_id)
+                            && job.disposition == RemoteInboxDisposition::Accepted
+                            && !job.started
+                            && job.run_id.is_none()
+                        {
+                            job.disposition = RemoteInboxDisposition::Stopped;
+                            job.reported_state = RemoteJobState::Stopped;
+                            job.machine_status = Some(TaskStatus::Cancelled);
+                            job.held_until_fresh_sync = false;
+                            job.updated_at = ts;
+                            changed = true;
+                        }
+                    }
+                    let before_receipts = inbox.pending_receipts.len();
+                    inbox
+                        .pending_receipts
+                        .retain(|r| !removed_link_ids.contains(&r.link_id));
+                    if inbox.pending_receipts.len() != before_receipts {
+                        changed = true;
+                    }
+                    if changed {
+                        self.store().save_personal_remote_inbox(&inbox)?;
+                    }
+                }
+            }
             removed
         };
+        self.notify_machine_change(MachineChange::LocalAllowChanged);
         let (cancelled_tasks, detached_tasks, affected_workspaces) = self
             .assistant_tasks
             .cancel_unstarted_for_remote_owner(
@@ -1399,6 +3934,157 @@ impl Host {
             Ok((job.clone(), settled))
         })
     }
+}
+
+fn apply_confirmed_report_ids(
+    inbox: &mut PersonalRemoteInbox,
+    link_id: &str,
+    confirmed_report_ids: &[String],
+) -> bool {
+    let mut changed = false;
+    for id in confirmed_report_ids {
+        if let Some((job_id, rev)) = parse_status_report_id(id) {
+            if let Some(job) = inbox
+                .jobs
+                .iter_mut()
+                .find(|j| j.link_id == link_id && j.job_id == job_id)
+            {
+                let next = job.confirmed_revision.max(rev.min(job.revision));
+                if next != job.confirmed_revision {
+                    job.confirmed_revision = next;
+                    changed = true;
+                }
+            }
+        } else {
+            let before = inbox.pending_receipts.len();
+            inbox
+                .pending_receipts
+                .retain(|p| !(p.link_id == link_id && p.report.report_id() == id));
+            if inbox.pending_receipts.len() != before {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn apply_rejected_report_ids(
+    inbox: &mut PersonalRemoteInbox,
+    link_id: &str,
+    rejected_report_ids: &[String],
+    now_ms: u64,
+) -> bool {
+    let mut changed = false;
+    for id in rejected_report_ids {
+        if let Some((job_id, rev)) = parse_status_report_id(id) {
+            if let Some(job) = inbox
+                .jobs
+                .iter_mut()
+                .find(|j| j.link_id == link_id && j.job_id == job_id)
+            {
+                let next = job.rejected_revision.max(rev.min(job.revision));
+                if next != job.rejected_revision {
+                    job.rejected_revision = next;
+                    changed = true;
+                }
+            }
+        } else {
+            for pending in inbox
+                .pending_receipts
+                .iter_mut()
+                .filter(|p| p.link_id == link_id && p.report.report_id() == id)
+            {
+                if !pending.rejected {
+                    pending.rejected = true;
+                    pending.rejected_at.get_or_insert(now_ms);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn prune_remote_inbox(inbox: &mut PersonalRemoteInbox, now_ms: u64) -> bool {
+    let mut changed = false;
+
+    for tomb in &mut inbox.stopped_jobs {
+        if tomb.expires_at.is_none() {
+            if let Some(job) = inbox
+                .jobs
+                .iter()
+                .find(|j| j.link_id == tomb.link_id && j.job_id == tomb.job_id && j.expires_at > 0)
+            {
+                tomb.expires_at = Some(job.expires_at);
+                changed = true;
+            }
+        }
+    }
+
+    let before_stops = inbox.stopped_jobs.len();
+    inbox.stopped_jobs.retain(|s| {
+        if !s.confirmed {
+            return true;
+        }
+        let prune_after = match s.expires_at {
+            Some(exp) => exp.saturating_add(MAX_CLOCK_SKEW_MS),
+            None => s
+                .stopped_at
+                .saturating_add(REMOTE_JOB_TTL_MS)
+                .saturating_add(MAX_CLOCK_SKEW_MS),
+        };
+        now_ms < prune_after
+    });
+    if inbox.stopped_jobs.len() != before_stops {
+        changed = true;
+    }
+
+    let job_prune_times: HashMap<(String, String), u64> = inbox
+        .jobs
+        .iter()
+        .map(|j| ((j.link_id.clone(), j.job_id.clone()), j.prune_after_ms()))
+        .collect();
+    let before_receipts = inbox.pending_receipts.len();
+    inbox.pending_receipts.retain(|p| {
+        if !p.rejected {
+            return true;
+        }
+        let prune_after = job_prune_times
+            .get(&(p.link_id.clone(), p.report.job_id().to_owned()))
+            .copied()
+            .unwrap_or_else(|| {
+                p.rejected_at
+                    .unwrap_or(0)
+                    .saturating_add(REMOTE_JOB_TTL_MS)
+                    .saturating_add(MAX_CLOCK_SKEW_MS)
+            });
+        now_ms < prune_after
+    });
+    if inbox.pending_receipts.len() != before_receipts {
+        changed = true;
+    }
+
+    let active_receipt_jobs: BTreeSet<(String, String)> = inbox
+        .pending_receipts
+        .iter()
+        .filter(|p| !p.rejected)
+        .map(|p| (p.link_id.clone(), p.report.job_id().to_owned()))
+        .collect();
+    let before_jobs = inbox.jobs.len();
+    inbox.jobs.retain(|j| {
+        if !j.is_finished()
+            || !j.last_revision_settled()
+            || active_receipt_jobs.contains(&(j.link_id.clone(), j.job_id.clone()))
+        {
+            return true;
+        }
+        now_ms < j.prune_after_ms()
+    });
+    if inbox.jobs.len() != before_jobs {
+        changed = true;
+    }
+
+    changed
 }
 
 #[cfg(test)]

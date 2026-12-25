@@ -49,6 +49,22 @@ pub(crate) fn check_device_epoch(data: &Path, device: &crate::devices::Device) -
     Ok(())
 }
 
+/// Linux machine-link authority requires a current, nonempty trust epoch
+/// matching `MachineLink.confined_epoch`. A missing epoch on either side is a refusal.
+pub(crate) fn check_machine_epoch(data: &Path, link_epoch: Option<&str>) -> Result<(), String> {
+    let current = epoch(data)
+        .filter(|e| !e.trim().is_empty())
+        .ok_or_else(|| "this Linux machine is not trusted; run trust-host and link this machine again".to_string())?;
+    let expected = link_epoch
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| "this machine link was created before trust and must be linked again".to_string())?;
+    if expected != current {
+        return Err("this machine link belongs to an older Linux trust epoch and must be linked again".into());
+    }
+    Ok(())
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }

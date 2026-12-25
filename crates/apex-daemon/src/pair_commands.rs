@@ -135,8 +135,13 @@ mod pairing {
             }
             PairRequest::PairApprove { invitation, claim_id } => {
                 let (inv, claim) = (id16("invitation", &invitation)?, id16("claim_id", &claim_id)?);
-                // It fsyncs devices.json under the pairing lock, a std mutex.
-                let approved = tokio::task::spawn_blocking(move || daemon.invites.approve(&inv, &claim, &daemon.devices, now_ms())).await;
+                // It fsyncs devices.json under machine_lock -> pairing lock so a pairing approval
+                // can never race with adding a machine carrier key using the same endpoint ID.
+                let approved = tokio::task::spawn_blocking(move || {
+                    daemon.host.with_machine_lock(|| {
+                        daemon.invites.approve(&inv, &claim, &daemon.devices, now_ms())
+                    })
+                }).await;
                 let device = approved.map_err(|_| Refusal::new("the approval failed unexpectedly", "registry"))?.map_err(refused)?;
                 Ok(json!({ "device": device }))
             }

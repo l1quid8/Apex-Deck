@@ -653,6 +653,10 @@ test('desktop main daemon:send enforces this desktop\'s own saved host and tier 
     }
   }
   assert.equal(mod.pairedFullRemoteCommands.has('personal_link_key'), false, 'personal_link_key must never be in pairedFullRemoteCommands');
+  // Guard (Fix 0b): break by adding 'personal_machine_sync' back to protectedCommands in desktop/provenance.mjs.
+  assert.equal(mod.protectedCommands.has('personal_machine_sync'), false, 'personal_machine_sync must never be signable by desktop provenance');
+  assert.equal(mod.needsAttestation('personal_machine_sync', false), false, 'personal_machine_sync must never enter desktop attestation');
+  assert.equal(mod.pairedFullRemoteCommands.has('personal_machine_sync'), false, 'personal_machine_sync must never be in pairedFullRemoteCommands');
 
   // An invented protected personal_* command is refused on paired Full through daemon:send.
   mod.protectedCommands.add('personal_something_new');

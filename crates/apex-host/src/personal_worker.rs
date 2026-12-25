@@ -1599,7 +1599,7 @@ impl Host {
                     let effective_ceiling = frozen_remote.ceiling.tighten(&live_ceiling);
                     effective_ceiling.check_mode(frozen.mode)?;
                     effective_ceiling.check_workers(&frozen.destination.workers)?;
-                    Ok(crate::personal_remote::RemoteJob::new(crate::personal_remote::NewRemoteJob {
+                    let job = crate::personal_remote::RemoteJob::new(crate::personal_remote::NewRemoteJob {
                         id: frozen.request_id.clone(),
                         link_id: frozen_remote.link_id.clone(),
                         host_id: frozen.project.host_id.clone(),
@@ -1616,7 +1616,9 @@ impl Host {
                         budget_day: effective_ceiling.budget_day,
                         ceiling: effective_ceiling,
                         created_at: at,
-                    }))
+                    });
+                    job.check_fits_wire_budget()?;
+                    Ok(job)
                 })();
                 match admit_result {
                     Ok(job) => {
@@ -1817,7 +1819,18 @@ impl Host {
         let saved=self.personal_get(assistant_id)?.events.into_iter().find(|e|e.id==event_id).and_then(|e|e.saved_reply).ok_or("Saved handoff unavailable.")?;
         self.recover_saved_reply(&WorkerTools::real(self.data_dir()),assistant_id,event_id,&asked,saved,context::Seen {screen:false,report:false})?;
         let latest = self.personal_get(assistant_id)?;
-        lookup_outcome(&latest)?.ok_or("The handoff could not be admitted; its failure is saved in the conversation.".into())
+        if let Some(outcome) = lookup_outcome(&latest)? {
+            return Ok(outcome);
+        }
+        if let Some(failure) = latest
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.event_id.as_deref() == Some(event_id) && m.kind == "delegation_failed")
+        {
+            return Err(failure.text.clone());
+        }
+        Err("The handoff could not be admitted; its failure is saved in the conversation.".into())
     }
 
     /// The gateway: everything is re-checked in one locked read right before

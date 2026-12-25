@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "personal_machine_threads_v1", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -640,6 +640,44 @@ export type Look = {
 } & Record<string, unknown>;
 
 /**
+ * One report sent by a linked machine inside `personal_machine_sync`.
+ * Latest-state `Status` snapshots are strictly separate from `Result` and `Question` receipts.
+ */
+export type MachineSyncReport = {
+  acceptedAt?: number | null;
+  jobId: string;
+  kind: "status";
+  machineStatus?: TaskStatus | null;
+  machineTaskId?: string | null;
+  refusalReason?: string | null;
+  reportId: string;
+  reportedCostMicros?: number | null;
+  revision: number;
+  runId?: string | null;
+  state: RemoteJobState;
+  threadId?: string | null;
+  unknownCostTurns?: number | null;
+} | {
+  acceptedAt?: number | null;
+  jobId: string;
+  kind: "result";
+  receiptId: string;
+  reportId: string;
+  runId?: string | null;
+  text: string;
+} | {
+  acceptedAt?: number | null;
+  jobId: string;
+  kind: "question";
+  receiptId: string;
+  reportId: string;
+  requestId?: string | null;
+  runId?: string | null;
+  text: string;
+  threadId?: string | null;
+};
+
+/**
  * What an image or video bot makes, as the person set it. Each choice is
  * sent only when the model lists it.
  */
@@ -896,7 +934,36 @@ export type QuietHours = {
   start: string;
 };
 
+export type RemoteAgentInfo = {
+  id: string;
+  isolatedCapable?: boolean;
+  name: string;
+};
+
+/** Lifecycle state of a `RemoteJob` on Alfred's host. */
+export type RemoteJobState = "waiting" | "sent" | "accepted" | "settled" | "refused" | "stopped" | "cancelled" | "expired";
+
+/**
+ * A remote project advertised by a linked machine on Alfred's host.
+ * `cwd` is opaque plain text owned by that remote machine; Alfred's host
+ * never calls `canonicalize`, `file_name` or `same_project_path` on it.
+ */
+export type RemoteProjectInfo = {
+  agents?: Array<RemoteAgentInfo>;
+  cwd: string;
+  name: string;
+  threads?: Array<RemoteThreadInfo>;
+  tools: RemoteProjectTools;
+  workspaceId: string;
+};
+
 export type RemoteProjectTools = "ask" | "full";
+
+export type RemoteThreadInfo = {
+  id: string;
+  title: string;
+  workers?: Array<RemoteAgentInfo>;
+};
 
 /** One usage reset a provider granted. */
 export type ResetCredit = {
@@ -1307,6 +1374,8 @@ export type TaskRef = {
   source: string;
   taskId: string;
 };
+
+export type TaskStatus = "proposed" | "needs_clarification" | "queued" | "running" | "needs_you" | "ready_for_review" | "applying" | "done" | "failed" | "cancelled" | "interrupted";
 
 export type TelemetryLayerMode = "off" | "minimal" | "full";
 
@@ -2240,6 +2309,15 @@ export type Command = {
     assistantId: string;
   };
   cmd: "personal_link_key";
+} | {
+  args: {
+    clockMs?: number | null;
+    confirmedStopIds?: Array<string>;
+    projects?: Array<RemoteProjectInfo> | null;
+    projectsShortened?: boolean;
+    reports?: Array<MachineSyncReport>;
+  };
+  cmd: "personal_machine_sync";
 } | {
   args: {
     assistantHostId: string;
@@ -5011,6 +5089,13 @@ export interface Commands {
     opId: string;
     output?: string | null;
     taskId: string;
+  };
+  personal_machine_sync: {
+    clockMs?: number | null;
+    confirmedStopIds?: Array<string>;
+    projects?: Array<RemoteProjectInfo> | null;
+    projectsShortened?: boolean;
+    reports?: Array<MachineSyncReport>;
   };
   personal_machine_unlink: {
     assistantId: string;

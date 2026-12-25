@@ -20,7 +20,8 @@ use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
 use crate::pairing::invites::{ClaimConn, InviteId, PairError};
 use crate::pairing::{self, Transcript};
-use crate::protocol::{self, Daemon, Ended, Trust, DEVICE_MAX_FRAME, HELLO_WAIT};
+use crate::protocol::{self, Daemon, Ended, Trust, DEVICE_MAX_FRAME, HELLO_WAIT, MACHINE_MAX_FRAME};
+use crate::devices::DeviceLookup;
 use crate::{devices, files};
 
 /// The ALPN a paired phone dials.
@@ -51,6 +52,7 @@ pub mod close {
     pub const BYE: u32 = 0;
     pub const NOT_PAIRED: u32 = 1;
     pub const REVOKED: u32 = 2;
+    pub const SUPERSEDED: u32 = 3;
     pub use crate::pairing::close::*;
 }
 
@@ -124,51 +126,137 @@ pub async fn accept(daemon: Arc<Daemon>, endpoint: Endpoint) {
 /// Serve one authenticated connection.
 pub async fn serve(daemon: Arc<Daemon>, connection: Connection) {
     let id = connection.remote_id().to_string();
-    // Hear of revokes before the check, so one in between isn't missed.
+    // Hear of revokes and machine link changes BEFORE any lookup, so one in between isn't missed.
     let mut revokes = daemon.devices.subscribe();
-    // Linux admission uses the same fail-closed policy as every protocol
-    // command/frame; Mac and Windows do not need a Linux trust record.
-    if daemon.uses_linux_device_policy() {
-        if let Some(device) = daemon.devices.get(&id) {
-            if let Err(why) = crate::trust_host::check_device_epoch(&daemon.data, &device) {
-                connection.close(close::NOT_PAIRED.into(), why.as_bytes());
-                return;
-            }
-        }
-    }
-    if daemon.devices.get(&id).is_none() {
-        connection.close(close::NOT_PAIRED.into(), b"this device isn't paired with this machine");
-        return;
-    }
-    let stream = tokio::select! {
-        stream = tokio::time::timeout(HELLO_WAIT, connection.accept_bi()) => stream,
-        _ = async {
-            loop {
-                match revokes.recv().await {
-                    Ok(revoked) if revoked == id => return,
-                    Ok(_) => {}
-                    Err(_) if daemon.devices.get(&id).is_none() => return,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
-                    Err(_) => {}
-                }
-            }
-        } => {
-            connection.close(close::REVOKED.into(), b"revoked");
+    let machine_changes = daemon.host.subscribe_machine_changes();
+
+    match daemon.devices.lookup_status(&id) {
+        Err(_) => {
+            // Unreadable device registry must fail closed and never fall through to machine lookup.
+            connection.close(close::NOT_PAIRED.into(), b"paired device registry unavailable");
             return;
         }
-    };
-    let Ok(Ok((send, recv))) = stream else {
-        connection.close(close::BYE.into(), b"no stream");
-        return;
-    };
-    let (input, output) = protocol::lines_up_to(recv, send, DEVICE_MAX_FRAME);
-    let ended = protocol::serve(daemon, Trust::Device(id), input, output).await;
-    let (code, reason): (u32, &[u8]) = match ended {
-        Ended::Closed => (close::BYE, b"bye"),
-        Ended::Refused => (close::NOT_PAIRED, b"refused"),
-        Ended::Revoked => (close::REVOKED, b"revoked"),
-    };
-    connection.close(code.into(), reason);
+        Ok(DeviceLookup::Revoked) => {
+            // A revoked device must NEVER fall through to machine link lookup.
+            connection.close(close::NOT_PAIRED.into(), b"this device isn't paired with this machine");
+            return;
+        }
+        Ok(DeviceLookup::Live(device)) => {
+            // Linux admission uses the same fail-closed policy as every protocol
+            // command/frame; Mac and Windows do not need a Linux trust record.
+            if daemon.uses_linux_device_policy() {
+                if let Err(why) = crate::trust_host::check_device_epoch(&daemon.data, &device) {
+                    connection.close(close::NOT_PAIRED.into(), why.as_bytes());
+                    return;
+                }
+            }
+            let stream = tokio::select! {
+                stream = tokio::time::timeout(HELLO_WAIT, connection.accept_bi()) => stream,
+                _ = async {
+                    loop {
+                        match revokes.recv().await {
+                            Ok(revoked) if revoked == id => return,
+                            Ok(_) => {}
+                            Err(_) if daemon.devices.get(&id).is_none() => return,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                            Err(_) => {}
+                        }
+                    }
+                } => {
+                    connection.close(close::REVOKED.into(), b"revoked");
+                    return;
+                }
+            };
+            let Ok(Ok((send, recv))) = stream else {
+                connection.close(close::BYE.into(), b"no stream");
+                return;
+            };
+            let (input, output) = protocol::lines_up_to(recv, send, DEVICE_MAX_FRAME);
+            let ended = protocol::serve(daemon, Trust::Device(id), input, output).await;
+            let (code, reason): (u32, &[u8]) = match ended {
+                Ended::Closed => (close::BYE, b"bye"),
+                Ended::Refused => (close::NOT_PAIRED, b"refused"),
+                Ended::Revoked => (close::REVOKED, b"revoked"),
+                Ended::Superseded => (close::SUPERSEDED, b"superseded"),
+            };
+            connection.close(code.into(), reason);
+        }
+        Ok(DeviceLookup::Unknown) => {
+            let auth = match daemon.host.lookup_machine_link_by_carrier(&id) {
+                Ok(Some(auth)) => auth,
+                Ok(None) | Err(_) => {
+                    connection.close(close::NOT_PAIRED.into(), b"this device isn't paired with this machine");
+                    return;
+                }
+            };
+            if daemon.uses_linux_device_policy() {
+                if let Err(why) = crate::trust_host::check_machine_epoch(&daemon.data, auth.confined_epoch.as_deref()) {
+                    connection.close(close::NOT_PAIRED.into(), why.as_bytes());
+                    return;
+                }
+                if let Err(why) = daemon.require_confinement().await {
+                    connection.close(close::NOT_PAIRED.into(), why.as_bytes());
+                    return;
+                }
+            }
+            let generation = match daemon.host.register_machine_connection(&auth.link_id, &id) {
+                Ok(gen) => gen,
+                Err(why) => {
+                    connection.close(close::NOT_PAIRED.into(), why.as_bytes());
+                    return;
+                }
+            };
+            let mut guard = protocol::MachineGuard::new(
+                Arc::clone(&daemon),
+                auth.link_id.clone(),
+                id.clone(),
+                auth.confined_epoch.clone(),
+                generation,
+                machine_changes,
+                revokes,
+            );
+            let stream = tokio::select! {
+                stream = tokio::time::timeout(HELLO_WAIT, connection.accept_bi()) => Ok(stream),
+                end = guard.cut_off() => Err(end),
+            };
+            let (machine_changes, revokes) = guard.into_receivers();
+            let (send, recv) = match stream {
+                Ok(Ok(Ok(streams))) => streams,
+                Ok(_) => {
+                    daemon.host.unregister_machine_connection(&auth.link_id, generation);
+                    connection.close(close::BYE.into(), b"no stream");
+                    return;
+                }
+                Err(end) => {
+                    daemon.host.unregister_machine_connection(&auth.link_id, generation);
+                    let (code, reason): (u32, &[u8]) = match end {
+                        Ended::Superseded => (close::SUPERSEDED, b"superseded"),
+                        _ => (close::REVOKED, b"revoked"),
+                    };
+                    connection.close(code.into(), reason);
+                    return;
+                }
+            };
+            let (input, output) = protocol::lines_up_to(recv, send, MACHINE_MAX_FRAME);
+            let ended = protocol::serve_machine_with_generation(
+                daemon,
+                auth.link_id,
+                id,
+                Some((generation, machine_changes)),
+                Some(revokes),
+                input,
+                output,
+            )
+            .await;
+            let (code, reason): (u32, &[u8]) = match ended {
+                Ended::Closed => (close::BYE, b"bye"),
+                Ended::Refused => (close::NOT_PAIRED, b"refused"),
+                Ended::Revoked => (close::REVOKED, b"revoked"),
+                Ended::Superseded => (close::SUPERSEDED, b"superseded"),
+            };
+            connection.close(code.into(), reason);
+        }
+    }
 }
 
 /// A pairing line is at most this long.
@@ -301,11 +389,16 @@ pub async fn pair_serve(daemon: Arc<Daemon>, connection: Connection, host: iroh:
         return connection.close(close::BYE.into(), b"no keying material");
     }
     let phone = connection.remote_id();
+    let phone_id = phone.to_string();
+    // Refuse pairing a device whose endpoint ID is already a live machine carrier key.
+    if let Err(why) = daemon.host.with_machine_lock(|| daemon.host.check_not_live_carrier(&phone_id)) {
+        return pair_end(&mut output, &connection, json!({ "err": why }), close::PAIR_DENIED, b"refused").await;
+    }
     let transcript = Transcript { invitation: &ask.invitation, challenge: &challenge, host: host.as_bytes(), phone: phone.as_bytes(), ekm: &ekm };
     let proof_ok = pairing::verify(&secret, &transcript, &ask.proof);
     let code = pairing::code(&secret, &transcript);
     let conn = Arc::new(PairConn { connection: connection.clone(), closing: Default::default(), runtime: tokio::runtime::Handle::current() });
-    let claim = match daemon.invites.claim(&daemon.devices, &ask.invitation, &phone.to_string(), &ask.label, code, proof_ok, conn, now) {
+    let claim = match daemon.invites.claim(&daemon.devices, &ask.invitation, &phone_id, &ask.label, code, proof_ok, conn, now) {
         Ok(claim) => claim,
         Err(e) => {
             let (line, code) = refuse(e);
@@ -890,5 +983,177 @@ mod tests {
         })
         .await;
         assert!(freed.is_ok(), "UDP port {port} must be free after Turn off");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn linux_policy_machine_requires_matching_epoch_and_confinement() {
+        // Real Linux-policy check (daemon_with_policy(..., true)) verifying:
+        // 1. Missing host epoch refuses machine connection.
+        // 2. Missing MachineLink.confined_epoch refuses machine connection.
+        // 3. Matching nonempty epoch + successful confinement admits and completes sync.
+        // 4. Rotating the trust epoch revokes the live machine connection and blocks save.
+        // 5. Failed confinement refuses machine connection.
+        let data = crate::devices::tests::folder();
+        std::fs::write(data.0.join("host-id"), "host-1").unwrap();
+        let (daemon, server) = daemon_with_policy(&data.0, true).await;
+        let alfred_dir = data.0.join("alfred");
+        std::fs::create_dir_all(&alfred_dir).unwrap();
+        let alfred = daemon
+            .host
+            .personal_create(
+                serde_json::from_value(json!({
+                    "name": "Alfred",
+                    "style": "Direct",
+                    "folder": alfred_dir,
+                    "workspaceVersion": 4,
+                    "profile": {
+                        "id": "alfred",
+                        "display_name": "Alfred",
+                        "backend": { "kind": "open_ai_compatible", "base_url": "http://127.0.0.1:1/v1", "model": "text" },
+                        "access": "full",
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        // Pre-trust link: host has NO trust epoch yet, so link.confined_epoch is None.
+        let pre_key = SecretKey::generate();
+        let pre_id = pre_key.public().to_string();
+        daemon
+            .host
+            .personal_machine_link_with(
+                &alfred.id,
+                "pc-pre",
+                "PrePC",
+                r"C:\Users\Tyler\repo",
+                Some("link-pre"),
+                Some(&pre_id),
+                Some("windows"),
+            )
+            .unwrap();
+
+        // (1) Missing host epoch -> refused!
+        let c1 = bind(pre_key.clone(), None, 0).await.unwrap();
+        let conn1 = c1.connect(local_addr(&server), super::ALPN).await.unwrap();
+        let closed1 = super::pair_phone::closed_with(&conn1).await;
+        assert_eq!(closed1.0, close::NOT_PAIRED, "missing host epoch must refuse: {closed1:?}");
+
+        // Establish Linux trust epoch on the host; pre-trust link still has confined_epoch == None!
+        let epoch1 = crate::trust_host::run_no_reboot(&data.0, true).unwrap();
+        assert!(!epoch1.is_empty());
+
+        // (2) Host has epoch, but MachineLink.confined_epoch is None -> refused!
+        let c2 = bind(pre_key, None, 0).await.unwrap();
+        let conn2 = c2.connect(local_addr(&server), super::ALPN).await.unwrap();
+        let closed2 = super::pair_phone::closed_with(&conn2).await;
+        assert_eq!(closed2.0, close::NOT_PAIRED, "missing link epoch must refuse: {closed2:?}");
+
+        // (3) New link created AFTER trust gets confined_epoch == Some(epoch1) -> admitted!
+        let cur_key = SecretKey::generate();
+        let cur_id = cur_key.public().to_string();
+        daemon
+            .host
+            .personal_machine_link_with(
+                &alfred.id,
+                "pc-cur",
+                "CurPC",
+                r"C:\Users\Tyler\repo",
+                Some("link-cur"),
+                Some(&cur_id),
+                Some("windows"),
+            )
+            .unwrap();
+        let link = daemon.host.lookup_machine_link("link-cur", &cur_id).unwrap().unwrap();
+        assert_eq!(link.confined_epoch.as_deref(), Some(epoch1.as_str()));
+
+        let mut machine = Phone::dial(cur_key.clone(), &server).await;
+        let hello = machine
+            .call(json!({ "id": 0, "cmd": "hello", "args": { "protocol": 1 } }))
+            .await
+            .unwrap();
+        assert!(hello.get("ok").is_some(), "{hello}");
+        let sync = machine
+            .call(json!({ "id": 1, "cmd": "personal_machine_sync", "args": { "reports": [] } }))
+            .await
+            .unwrap();
+        assert!(sync.get("ok").is_some(), "{sync}");
+
+        // (4) Rotate trust epoch while connected -> next sync refused & connection closed REVOKED!
+        let epoch2 = crate::trust_host::run_no_reboot(&data.0, true).unwrap();
+        assert_ne!(epoch2, epoch1);
+        let after_rotate = machine
+            .call(json!({ "id": 2, "cmd": "personal_machine_sync", "args": { "reports": [] } }))
+            .await;
+        assert!(
+            !after_rotate.as_ref().is_some_and(|r| r.get("ok").is_some()),
+            "rotated epoch must never save sync: {after_rotate:?}"
+        );
+        assert_eq!(machine.closed_with().await, Some(close::REVOKED.into()));
+
+        // (5) Failed confinement refuses machine connection even with a matching epoch!
+        let data2 = crate::devices::tests::folder();
+        std::fs::write(data2.0.join("host-id"), "host-2").unwrap();
+        let _epoch_fail = crate::trust_host::run_no_reboot(&data2.0, true).unwrap();
+        let host2 = apex_host::test_support::isolated_host_assuming_verified_ui(
+            HostPaths { data: data2.0.clone(), downloads: None },
+            tokio::runtime::Handle::current(),
+        );
+        let daemon2 = Arc::new(Daemon {
+            voice: crate::voice::VoiceServer::new(&data2.0),
+            host: host2,
+            host_id: "host-2".into(),
+            boot_id: "boot-2".into(),
+            token: None,
+            devices: Arc::new(Devices::open(&data2.0)),
+            gateway_keys: Arc::new(crate::gateway_keys::GatewayKeys::load(&data2.0).unwrap()),
+            gateway: Default::default(),
+            data: data2.0.clone(),
+            linux_device_policy: Some(true),
+            confinement: Default::default(),
+            invites: Default::default(),
+            remote: Default::default(),
+        });
+        daemon2.confinement.set(Err("confinement probe failed".into())).unwrap();
+        let server2 = bind(key(&data2.0).unwrap(), None, 0).await.unwrap();
+        tokio::spawn(accept(Arc::clone(&daemon2), server2.clone()));
+
+        let a2_dir = data2.0.join("alfred");
+        std::fs::create_dir_all(&a2_dir).unwrap();
+        let a2 = daemon2
+            .host
+            .personal_create(
+                serde_json::from_value(json!({
+                    "name": "Alfred",
+                    "style": "Direct",
+                    "folder": a2_dir,
+                    "workspaceVersion": 4,
+                    "profile": {
+                        "id": "alfred",
+                        "display_name": "Alfred",
+                        "backend": { "kind": "open_ai_compatible", "base_url": "http://127.0.0.1:1/v1", "model": "text" },
+                        "access": "full",
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let key2 = SecretKey::generate();
+        daemon2
+            .host
+            .personal_machine_link_with(
+                &a2.id,
+                "pc-2",
+                "PC2",
+                r"C:\Users\Tyler\repo",
+                Some("link-2"),
+                Some(&key2.public().to_string()),
+                Some("windows"),
+            )
+            .unwrap();
+        let c_fail = bind(key2, None, 0).await.unwrap();
+        let conn_fail = c_fail.connect(local_addr(&server2), super::ALPN).await.unwrap();
+        let closed_fail = super::pair_phone::closed_with(&conn_fail).await;
+        assert_eq!(closed_fail.0, close::NOT_PAIRED, "failed confinement must refuse: {closed_fail:?}");
     }
 }

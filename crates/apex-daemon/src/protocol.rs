@@ -29,7 +29,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
 use crate::authority;
-use crate::devices::{Device, Devices};
+use crate::devices::{Device, DeviceLookup, Devices};
 use crate::gateway_keys::GatewayKeys;
 
 /// The protocol version `hello` must name.
@@ -41,7 +41,7 @@ pub const PROTOCOL: u64 = 1;
 /// Full configuration is the sole grant, so a separate revoke would be misleading.
 /// `voice_server_v1` is added at
 /// runtime where the platform supports local voice (see `OPTIONAL_CAPABILITIES`).
-pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1"];
+pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "personal_machine_threads_v1", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1"];
 /// Capabilities a daemon lists only when it has them.
 pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1"];
 
@@ -103,6 +103,9 @@ pub const MAX_FRAME: usize = 32 * 1024 * 1024;
 
 /// The same for a remote device, which also bounds what one attachment may be.
 pub const DEVICE_MAX_FRAME: usize = 8 * 1024 * 1024;
+
+/// Maximum JSON line size for a `Trust::Machine` sync session.
+pub const MACHINE_MAX_FRAME: usize = apex_host::personal_remote::MACHINE_MAX_FRAME_BYTES;
 
 /// How long a WebSocket client may take to connect and say hello.
 pub const HELLO_WAIT: Duration = Duration::from_secs(10);
@@ -297,6 +300,9 @@ pub enum Trust {
     /// A remote device, by the endpoint ID its transport authenticated. It
     /// must be in the registry and not revoked; `hello`'s token is ignored.
     Device(String),
+    /// A linked remote machine carrying thread jobs for one link. Enters its
+    /// own separate loop before event subscription, replay, voice, and ordinary dispatch.
+    Machine { link_id: String, endpoint_id: String },
 }
 
 /// How a session ended, so a transport can say why when it closes.
@@ -308,6 +314,8 @@ pub enum Ended {
     Refused,
     /// The device was revoked (or removed) while connected.
     Revoked,
+    /// A newer carrier connection took over this machine link.
+    Superseded,
 }
 
 /// Frames read from and written to a byte stream, one JSON value per line.
@@ -328,6 +336,9 @@ struct Reply {
     cmd: String,
     result: Result<Value, String>,
 }
+
+/// Interval used by both `Guard` and `MachineGuard` for Linux host-trust epoch rechecks.
+const LINUX_TRUST_POLL: Duration = Duration::from_millis(100);
 
 /// A remote device's session: who it is, and word of revokes.
 struct Guard {
@@ -362,10 +373,10 @@ impl Guard {
                     Ok(id) if id == self.id => return,
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {},
                     Err(broadcast::error::RecvError::Closed) => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(LINUX_TRUST_POLL).await;
                     }
                 },
-                _ = tokio::time::sleep(Duration::from_millis(100)), if self.linux_trust_data.is_some() => {},
+                _ = tokio::time::sleep(LINUX_TRUST_POLL), if self.linux_trust_data.is_some() => {},
             }
         }
     }
@@ -462,6 +473,535 @@ fn delivers(guard: &Option<Guard>, envelope: &Envelope) -> Result<bool, Stop> {
     }
 }
 
+/// RAII guard that unregisters a live machine connection's generation when the session ends.
+struct MachineConnGuard {
+    host: Arc<Host>,
+    link_id: String,
+    generation: u64,
+}
+
+impl Drop for MachineConnGuard {
+    fn drop(&mut self) {
+        self.host.unregister_machine_connection(&self.link_id, self.generation);
+    }
+}
+
+/// Recheck inside `machine_lock` + `PERSONAL` right before saving a sync mutation:
+/// device registry must be readable and never match a live or revoked device, and on Linux
+/// both confinement and a matching nonempty trust epoch are required.
+pub(crate) fn check_machine_pre_save(
+    daemon: &Daemon,
+    endpoint_id: &str,
+    link: &apex_host::personal::MachineLink,
+) -> Result<(), String> {
+    match daemon.devices.lookup_status(endpoint_id) {
+        Ok(DeviceLookup::Unknown) => {}
+        Ok(DeviceLookup::Revoked) => return Err("This endpoint id is a revoked device.".into()),
+        Ok(DeviceLookup::Live(_)) => return Err("A paired device id cannot authenticate as a machine link.".into()),
+        Err(why) => return Err(format!("Paired device registry unavailable: {why}")),
+    }
+    if daemon.uses_linux_device_policy() {
+        daemon
+            .confinement
+            .get()
+            .ok_or_else(|| "The sandbox probe has not completed.".to_string())?
+            .clone()?;
+        crate::trust_host::check_machine_epoch(&daemon.data, link.confined_epoch.as_deref())?;
+    }
+    Ok(())
+}
+
+/// Check that a live `Trust::Machine` session is still authorized and still the newest
+/// connection generation for `link_id`.
+pub(crate) fn check_machine_live(
+    daemon: &Daemon,
+    link_id: &str,
+    endpoint_id: &str,
+    generation: u64,
+) -> Result<(), Ended> {
+    match daemon.devices.lookup_status(endpoint_id) {
+        Ok(DeviceLookup::Unknown) => {}
+        Ok(DeviceLookup::Revoked | DeviceLookup::Live(_)) | Err(_) => return Err(Ended::Revoked),
+    }
+    let auth = match daemon.host.lookup_machine_link(link_id, endpoint_id) {
+        Ok(Some(auth)) => auth,
+        Ok(None) | Err(_) => return Err(Ended::Revoked),
+    };
+    if daemon.uses_linux_device_policy() {
+        if daemon.confinement.get().is_none_or(|res| res.is_err()) {
+            return Err(Ended::Revoked);
+        }
+        if crate::trust_host::check_machine_epoch(&daemon.data, auth.confined_epoch.as_deref()).is_err() {
+            return Err(Ended::Revoked);
+        }
+    }
+    if !daemon.host.is_machine_generation_current(link_id, generation) {
+        return Err(Ended::Superseded);
+    }
+    Ok(())
+}
+
+/// Live guard for a `Trust::Machine` session, using the same interval and approach as `Guard`:
+/// checks in-memory device/generation/confinement state and (on Linux) `host-trust.json`
+/// against the link's admitted `confined_epoch`, without running a full `lookup_machine_link`
+/// on every 100 ms idle tick. Full `check_machine_live` and `check_machine_pre_save` still run
+/// right before every save and every send.
+pub(crate) struct MachineGuard {
+    linux_trust_data: Option<std::path::PathBuf>,
+    daemon: Arc<Daemon>,
+    link_id: String,
+    endpoint_id: String,
+    confined_epoch: Option<String>,
+    generation: u64,
+    machine_changes: broadcast::Receiver<apex_host::personal_remote::MachineChange>,
+    device_revokes: broadcast::Receiver<String>,
+}
+
+impl MachineGuard {
+    pub(crate) fn new(
+        daemon: Arc<Daemon>,
+        link_id: String,
+        endpoint_id: String,
+        confined_epoch: Option<String>,
+        generation: u64,
+        machine_changes: broadcast::Receiver<apex_host::personal_remote::MachineChange>,
+        device_revokes: broadcast::Receiver<String>,
+    ) -> Self {
+        Self {
+            linux_trust_data: daemon.uses_linux_device_policy().then(|| daemon.data.clone()),
+            daemon,
+            link_id,
+            endpoint_id,
+            confined_epoch,
+            generation,
+            machine_changes,
+            device_revokes,
+        }
+    }
+
+    /// Return the broadcast receivers so `serve_machine_with_generation` can reuse them
+    /// without any gap between `accept_bi` and the sync loop.
+    #[cfg(feature = "remote")]
+    pub(crate) fn into_receivers(
+        self,
+    ) -> (
+        broadcast::Receiver<apex_host::personal_remote::MachineChange>,
+        broadcast::Receiver<String>,
+    ) {
+        (self.machine_changes, self.device_revokes)
+    }
+
+    /// Idle check matching `Guard::device()`: in-memory device & generation check plus Linux
+    /// `host-trust.json` epoch check, without reading `personal-assistants.json`.
+    fn check_idle(&self) -> Result<(), Ended> {
+        match self.daemon.devices.lookup_status(&self.endpoint_id) {
+            Ok(DeviceLookup::Unknown) => {}
+            Ok(DeviceLookup::Revoked | DeviceLookup::Live(_)) | Err(_) => {
+                return Err(Ended::Revoked);
+            }
+        }
+        if let Some(data) = &self.linux_trust_data {
+            if self.daemon.confinement.get().is_none_or(|res| res.is_err()) {
+                return Err(Ended::Revoked);
+            }
+            if crate::trust_host::check_machine_epoch(data, self.confined_epoch.as_deref())
+                .is_err()
+            {
+                return Err(Ended::Revoked);
+            }
+        }
+        if !self
+            .daemon
+            .host
+            .is_machine_generation_current(&self.link_id, self.generation)
+        {
+            return Err(self.check_live().err().unwrap_or(Ended::Superseded));
+        }
+        Ok(())
+    }
+
+    /// Full check right before every send (re-reads link, device registry, confinement, epoch, generation).
+    fn check_live(&self) -> Result<(), Ended> {
+        check_machine_live(&self.daemon, &self.link_id, &self.endpoint_id, self.generation)
+    }
+
+    /// Resolves as soon as this machine link is unlinked, its trust epoch changes,
+    /// its device registry check fails, or a newer carrier connection takes over.
+    pub(crate) async fn cut_off(&mut self) -> Ended {
+        use apex_host::personal_remote::MachineChange;
+        loop {
+            if let Err(end) = self.check_idle() {
+                return end;
+            }
+            tokio::select! {
+                change = self.machine_changes.recv() => match change {
+                    Ok(MachineChange::LinkRevoked { link_id: lid, .. }) if lid == self.link_id => {
+                        return Ended::Revoked;
+                    }
+                    Ok(MachineChange::ConnectionSuperseded { link_id: lid, generation: gen })
+                        if lid == self.link_id && gen != self.generation =>
+                    {
+                        return self.check_live().err().unwrap_or(Ended::Superseded);
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Err(end) = self.check_live() {
+                            return end;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        tokio::time::sleep(LINUX_TRUST_POLL).await;
+                        if let Err(end) = self.check_live() {
+                            return end;
+                        }
+                    }
+                },
+                rev = self.device_revokes.recv() => match rev {
+                    Ok(id) if id == self.endpoint_id => {
+                        if let Err(end) = self.check_idle() {
+                            return end;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Err(end) = self.check_idle() {
+                            return end;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        tokio::time::sleep(LINUX_TRUST_POLL).await;
+                    }
+                },
+                _ = tokio::time::sleep(LINUX_TRUST_POLL), if self.linux_trust_data.is_some() => {}
+            }
+        }
+    }
+}
+
+/// Send one frame on a `Trust::Machine` session, rechecking full authorization and generation
+/// right before sending and racing the write against revocation or takeover.
+async fn machine_send<O: Sink<String> + Unpin>(
+    guard: &mut MachineGuard,
+    output: &mut O,
+    frame: String,
+) -> Result<(), Ended> {
+    guard.check_live()?;
+    if frame.len() > MACHINE_MAX_FRAME {
+        return Err(Ended::Closed);
+    }
+    tokio::select! {
+        sent = output.send(frame) => sent.map_err(|_| Ended::Closed),
+        end = guard.cut_off() => Err(end),
+    }
+}
+
+/// Parse the single `hello` frame accepted by a `Trust::Machine` session.
+fn read_machine_hello(text: &str) -> Result<Value, String> {
+    const EXAMPLE: &str = r#"{"id":0,"cmd":"hello","args":{"protocol":1}}"#;
+    let value: Value = serde_json::from_str(text).unwrap_or_default();
+    let id = value.get("id").cloned().unwrap_or(Value::Null);
+    if value["cmd"] != "hello" {
+        return Err(refusal(id, format!("say hello first, like {EXAMPLE}")));
+    }
+    let args = &value["args"];
+    if args["protocol"] != json!(PROTOCOL) {
+        return Err(refusal(id, format!("this daemon speaks protocol {PROTOCOL}, not {}", args["protocol"])));
+    }
+    Ok(id)
+}
+
+/// Dedicated protocol loop for `Trust::Machine`.
+/// Never subscribes to host events, never replays events, never opens voice,
+/// never uses `read_request` or ordinary command dispatch.
+/// Accepts exactly one `hello`, then ONLY `personal_machine_sync`.
+pub(crate) async fn serve_machine_with_generation<I, E, O>(
+    daemon: Arc<Daemon>,
+    link_id: String,
+    endpoint_id: String,
+    registered: Option<(u64, broadcast::Receiver<apex_host::personal_remote::MachineChange>)>,
+    device_revokes: Option<broadcast::Receiver<String>>,
+    mut input: I,
+    mut output: O,
+) -> Ended
+where
+    I: Stream<Item = Result<String, E>> + Unpin,
+    E: std::fmt::Display,
+    O: Sink<String> + Unpin,
+{
+    // Subscribe BEFORE looking up the link so an unlink in between is never missed.
+    let (pre_gen, machine_changes) = match registered {
+        Some((g, rx)) => (Some(g), rx),
+        None => (None, daemon.host.subscribe_machine_changes()),
+    };
+    let device_revokes = device_revokes.unwrap_or_else(|| daemon.devices.subscribe());
+
+    // Identity check: device registry must be readable and endpoint must not be a live or revoked device.
+    match daemon.devices.lookup_status(&endpoint_id) {
+        Ok(DeviceLookup::Unknown) => {}
+        Ok(DeviceLookup::Revoked) => {
+            let _ = output.send(refusal(Value::Null, "this device was revoked")).await;
+            let _ = output.close().await;
+            return Ended::Refused;
+        }
+        Ok(DeviceLookup::Live(_)) => {
+            let _ = output.send(refusal(Value::Null, "a paired device id cannot use a machine link")).await;
+            let _ = output.close().await;
+            return Ended::Refused;
+        }
+        Err(why) => {
+            let _ = output.send(refusal(Value::Null, format!("paired device registry unavailable: {why}"))).await;
+            let _ = output.close().await;
+            return Ended::Refused;
+        }
+    }
+
+    // Look up the exact (link_id, carrier_id) pair.
+    let auth = match daemon.host.lookup_machine_link(&link_id, &endpoint_id) {
+        Ok(Some(auth)) => auth,
+        Ok(None) | Err(_) => {
+            let _ = output.send(refusal(Value::Null, "this machine isn't linked")).await;
+            let _ = output.close().await;
+            return Ended::Refused;
+        }
+    };
+
+    // Linux admission requires both successful confinement and a matching nonempty trust epoch.
+    if daemon.uses_linux_device_policy() {
+        if let Err(why) = crate::trust_host::check_machine_epoch(&daemon.data, auth.confined_epoch.as_deref()) {
+            let _ = output.send(refusal(Value::Null, why)).await;
+            let _ = output.close().await;
+            return Ended::Refused;
+        }
+        if let Err(why) = daemon.require_confinement().await {
+            let _ = output.send(refusal(Value::Null, why)).await;
+            let _ = output.close().await;
+            return Ended::Refused;
+        }
+    }
+
+    let generation = match pre_gen {
+        Some(gen) => gen,
+        None => match daemon.host.register_machine_connection(&link_id, &endpoint_id) {
+            Ok(gen) => gen,
+            Err(why) => {
+                let _ = output.send(refusal(Value::Null, why)).await;
+                let _ = output.close().await;
+                return Ended::Refused;
+            }
+        },
+    };
+    let _conn_guard = MachineConnGuard {
+        host: Arc::clone(&daemon.host),
+        link_id: link_id.clone(),
+        generation,
+    };
+    let mut guard = MachineGuard::new(
+        Arc::clone(&daemon),
+        link_id.clone(),
+        endpoint_id.clone(),
+        auth.confined_epoch.clone(),
+        generation,
+        machine_changes,
+        device_revokes,
+    );
+
+    // Expect exactly one `hello` frame within HELLO_WAIT.
+    let first = tokio::select! {
+        first = tokio::time::timeout(HELLO_WAIT, input.next()) => first.unwrap_or(None),
+        end = guard.cut_off() => return end,
+    };
+    let Some(Ok(first)) = first else { return Ended::Closed };
+    if first.len() > MACHINE_MAX_FRAME {
+        let _ = output.send(refusal(Value::Null, "hello frame exceeds machine size limit")).await;
+        let _ = output.close().await;
+        return Ended::Refused;
+    }
+    let hello_id = match read_machine_hello(&first) {
+        Ok(id) => id,
+        Err(why) => {
+            let _ = machine_send(&mut guard, &mut output, why).await;
+            let _ = output.close().await;
+            return Ended::Refused;
+        }
+    };
+
+    // Re-verify right before sending Welcome. No host events are subscribed or replayed.
+    if let Err(end) = guard.check_live() {
+        return end;
+    }
+    let welcome = Welcome {
+        max_frame_bytes: MACHINE_MAX_FRAME,
+        host_id: daemon.host_id.clone(),
+        boot_id: daemon.boot_id.clone(),
+        protocol: PROTOCOL,
+        last_seq: 0,
+        resumed: false,
+        version: env!("CARGO_PKG_VERSION"),
+        capabilities: CAPABILITIES.to_vec(),
+        build_commit: crate::build_info::commit(),
+        build_dirty: crate::build_info::dirty(),
+        build_identity: linux_nightly_build_identity(),
+        access: None,
+        addrs: None,
+    };
+    let welcome_frame = json!({ "id": hello_id, "ok": welcome }).to_string();
+    if let Err(end) = machine_send(&mut guard, &mut output, welcome_frame).await {
+        return end;
+    }
+
+    // Machine sync loop: accepts ONLY `personal_machine_sync`. Every other request kind
+    // ends in a refusal, and no host event is ever sent.
+    loop {
+        let frame = tokio::select! {
+            frame = input.next() => frame,
+            end = guard.cut_off() => return end,
+        };
+        match frame {
+            None => {
+                let _ = output.close().await;
+                return Ended::Closed;
+            }
+            Some(Err(why)) => {
+                let _ = machine_send(
+                    &mut guard,
+                    &mut output,
+                    refusal(Value::Null, format!("closing the connection: a frame was too long or unreadable ({why})")),
+                )
+                .await;
+                return Ended::Closed;
+            }
+            Some(Ok(text)) => {
+                if let Err(end) = guard.check_live() {
+                    return end;
+                }
+                if text.len() > MACHINE_MAX_FRAME {
+                    let _ = machine_send(
+                        &mut guard,
+                        &mut output,
+                        refusal(Value::Null, "Message exceeds the machine sync size limit."),
+                    )
+                    .await;
+                    return Ended::Closed;
+                }
+                let value: Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Err(end) = machine_send(
+                            &mut guard,
+                            &mut output,
+                            refusal(Value::Null, format!("not JSON: {e}")),
+                        )
+                        .await
+                        {
+                            return end;
+                        }
+                        continue;
+                    }
+                };
+                let Some(obj) = value.as_object() else {
+                    if let Err(end) = machine_send(
+                        &mut guard,
+                        &mut output,
+                        refusal(Value::Null, "This machine connection may only call personal_machine_sync."),
+                    )
+                    .await
+                    {
+                        return end;
+                    }
+                    continue;
+                };
+                let id_val = obj.get("id").cloned().unwrap_or(Value::Null);
+                let Some(req_id) = obj.get("id").and_then(Value::as_u64) else {
+                    if let Err(end) = machine_send(
+                        &mut guard,
+                        &mut output,
+                        refusal(id_val, "This machine connection may only call personal_machine_sync."),
+                    )
+                    .await
+                    {
+                        return end;
+                    }
+                    continue;
+                };
+                if obj.get("cmd").and_then(Value::as_str) != Some("personal_machine_sync") {
+                    if let Err(end) = machine_send(
+                        &mut guard,
+                        &mut output,
+                        refusal(json!(req_id), "This machine connection may only call personal_machine_sync."),
+                    )
+                    .await
+                    {
+                        return end;
+                    }
+                    continue;
+                }
+                // `MachineSyncRequest` has `deny_unknown_fields` and omits link/host/assistant/carrier,
+                // so any attempt to pass link/host/assistant arguments is refused.
+                let raw_args = obj.get("args").cloned().unwrap_or_else(|| json!({}));
+                let sync_request: apex_host::personal_remote::MachineSyncRequest = match serde_json::from_value(raw_args) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        if let Err(end) = machine_send(
+                            &mut guard,
+                            &mut output,
+                            refusal(json!(req_id), format!("Invalid personal_machine_sync arguments: {e}")),
+                        )
+                        .await
+                        {
+                            return end;
+                        }
+                        continue;
+                    }
+                };
+                let _permit = match daemon.host.maintenance.enter() {
+                    Ok(p) => p,
+                    Err(why) => {
+                        if let Err(end) = machine_send(
+                            &mut guard,
+                            &mut output,
+                            refusal(json!(req_id), why),
+                        )
+                        .await
+                        {
+                            return end;
+                        }
+                        continue;
+                    }
+                };
+                let d = Arc::clone(&daemon);
+                let lid = link_id.clone();
+                let ep = endpoint_id.clone();
+                let sync_fut = tokio::task::spawn_blocking(move || {
+                    d.host.personal_machine_sync_verified(&lid, &ep, Some(generation), sync_request, |link| {
+                        check_machine_pre_save(&d, &ep, link)
+                    })
+                });
+                let sync_res = tokio::select! {
+                    res = sync_fut => res,
+                    end = guard.cut_off() => return end,
+                };
+                // Recheck link id, carrier id, generation, devices, and Linux epoch just before sending.
+                if let Err(end) = guard.check_live() {
+                    return end;
+                }
+                let reply_frame = match sync_res {
+                    Ok(Ok(response)) => json!({ "id": req_id, "ok": response }).to_string(),
+                    Ok(Err(why)) => refusal(json!(req_id), why),
+                    Err(_) => refusal(json!(req_id), "Machine sync failed unexpectedly."),
+                };
+                let reply_frame = if reply_frame.len() > MACHINE_MAX_FRAME {
+                    refusal(json!(req_id), "Machine sync reply exceeds frame size limit.")
+                } else {
+                    reply_frame
+                };
+                if let Err(end) = machine_send(&mut guard, &mut output, reply_frame).await {
+                    return end;
+                }
+            }
+        }
+    }
+}
+
 /// Serve one client until it goes away.
 ///
 /// Every command runs on its own task, so a slow one never holds up the rest,
@@ -473,6 +1013,11 @@ where
     E: std::fmt::Display,
     O: Sink<String> + Unpin,
 {
+    // Machine links run in a completely separate loop before event subscription,
+    // replay, voice, search grants, or ordinary request dispatch.
+    if let Trust::Machine { link_id, endpoint_id } = trust {
+        return serve_machine_with_generation(daemon, link_id, endpoint_id, None, None, input, output).await;
+    }
     // This connection's id. It is made here and handed to the host with every
     // command; nothing a client sends can name it, or another connection's.
     let session: Arc<str> = Arc::from(crate::identity::random_hex(16));
@@ -497,6 +1042,7 @@ where
             match trust {
                 Trust::Local => input.next().await,
                 Trust::Token | Trust::Device(_) => tokio::time::timeout(HELLO_WAIT, input.next()).await.unwrap_or(None),
+                Trust::Machine { .. } => unreachable!("handled by serve_machine_with_generation"),
             }
         } => first,
         _ = cut_off(&mut guard) => return Ended::Revoked,
@@ -840,11 +1386,18 @@ where
                         let frame = match trust {
                             Trust::Local => match if daemon.devices.requires_ui_receipt() && !matches!(request, DevicesRequest::List {} | DevicesRequest::Revoke { .. }) {
                                 Err("Changing a phone grant requires a protected receipt from the installed Mac UI".into())
-                            } else { manage(&daemon.devices, request) } {
+                            } else {
+                                let add = matches!(request, DevicesRequest::Add { .. });
+                                if add {
+                                    daemon.host.with_machine_lock(|| manage(&daemon.devices, request))
+                                } else {
+                                    manage(&daemon.devices, request)
+                                }
+                            } {
                                 Ok(value) => json!({ "id": id, "ok": value }),
                                 Err(why) => json!({ "id": id, "err": why }),
                             },
-                            Trust::Token | Trust::Device(_) => json!({ "id": id, "err": "not allowed from a remote connection" }),
+                            Trust::Token | Trust::Device(_) | Trust::Machine { .. } => json!({ "id": id, "err": "not allowed from a remote connection" }),
                         };
                         if let Err(stop) = send(&mut output, &mut guard, frame.to_string()).await {
                             return stop.into();
@@ -866,7 +1419,7 @@ where
                                 Ok(value) => json!({ "id": id, "ok": value }),
                                 Err(why) => json!({ "id": id, "err": why }),
                             },
-                            Trust::Token | Trust::Device(_) => json!({ "id": id, "err": "not allowed from a remote connection" }),
+                            Trust::Token | Trust::Device(_) | Trust::Machine { .. } => json!({ "id": id, "err": "not allowed from a remote connection" }),
                         };
                         if let Err(stop) = send(&mut output, &mut guard, frame.to_string()).await {
                             return stop.into();
@@ -889,7 +1442,7 @@ where
                                 let _ = frames_tx.send(frame.to_string());
                             });
                         }
-                        Trust::Token | Trust::Device(_) => {
+                        Trust::Token | Trust::Device(_) | Trust::Machine { .. } => {
                             if let Err(stop) = send(&mut output, &mut guard, refusal(json!(id), "not allowed from a remote connection")).await {
                                 return stop.into();
                             }
@@ -901,6 +1454,9 @@ where
                             daemon.require_confinement().await
                         } else { Ok(()) };
                         let allowed = match &guard {
+                            _ if matches!(&*command, Command::PersonalMachineSync { .. }) => {
+                                Err("personal_machine_sync is only allowed over a linked machine connection.".into())
+                            }
                             _ if trust != Trust::Local && matches!(&*command, Command::PrintTurn { .. }
                                 | Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) => {
                                 Err("Print mode requires a local terminal connection.".into())
@@ -1173,7 +1729,14 @@ async fn execute_management_command(daemon: &Arc<Daemon>, mut command: Value) ->
     match read_request(&command.to_string()).map_err(invalid)? {
         (_, Request::Devices(request)) => {
             let devices = Arc::clone(&daemon.devices);
-            tokio::task::spawn_blocking(move || manage(&devices, request)).await
+            let host = Arc::clone(&daemon.host);
+            tokio::task::spawn_blocking(move || {
+                if matches!(request, DevicesRequest::Add { .. }) {
+                    host.with_machine_lock(|| manage(&devices, request))
+                } else {
+                    manage(&devices, request)
+                }
+            }).await
                 .map_err(|_| crate::pair_commands::Refusal::new("Phone grant write failed unexpectedly", "registry"))?
                 .map_err(|why| crate::pair_commands::Refusal::new(why, "registry"))
         }
@@ -2664,5 +3227,262 @@ mod tests {
         assert_eq!(refused["err"], "This reply (git_status) is too large to send over this connection (32.0 MB; the limit is 32.0 MB).");
         let sent: Value = serde_json::from_str(&reply_frame(&None, reply(DEVICE_MAX_FRAME)).ok().unwrap()).unwrap();
         assert_eq!(sent["ok"].as_str().map(str::len), Some(DEVICE_MAX_FRAME));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn machine_trust_own_loop_allows_only_one_hello_and_own_sync_and_sends_no_events() {
+        let (daemon, data) = daemon();
+        std::fs::write(data.0.join("host-id"), "host-1").unwrap();
+        let alfred_folder = data.0.join("alfred");
+        std::fs::create_dir_all(&alfred_folder).unwrap();
+        let alfred = daemon
+            .host
+            .personal_create(
+                serde_json::from_value(json!({
+                    "name": "Alfred",
+                    "style": "Direct",
+                    "folder": alfred_folder,
+                    "workspaceVersion": 4,
+                    "profile": {
+                        "id": "alfred",
+                        "display_name": "Alfred",
+                        "backend": { "kind": "open_ai_compatible", "base_url": "http://127.0.0.1:1/v1", "model": "text" },
+                        "access": "full",
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let link_id = "link-proto-1";
+        let carrier_id = "a".repeat(64);
+        daemon
+            .host
+            .personal_machine_link_with(
+                &alfred.id,
+                "pc-proto",
+                "PC",
+                r"C:\Users\Tyler\repo",
+                Some(link_id),
+                Some(&carrier_id),
+                Some("windows"),
+            )
+            .unwrap();
+
+        let mut client = connect_to(
+            &daemon,
+            Trust::Machine {
+                link_id: link_id.into(),
+                endpoint_id: carrier_id.clone(),
+            },
+        );
+        let welcome = client.hello().await;
+        assert!(welcome.get("ok").is_some(), "{welcome}");
+        assert!(welcome["ok"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("personal_machine_threads_v1")));
+
+        // Emit a host event: Trust::Machine MUST NEVER receive any event!
+        daemon.host.events().emit(pty("secret-terminal"));
+        assert!(
+            frames_for(&mut client, Duration::from_millis(60)).await.is_empty(),
+            "Trust::Machine must never receive host events"
+        );
+
+        // Second hello is refused!
+        client.send(json!({ "id": 1, "cmd": "hello", "args": { "protocol": 1 } })).await;
+        let second_hello = client.next().await.unwrap();
+        assert!(second_hello["err"].is_string(), "{second_hello}");
+
+        // Every other request kind (not only other Host commands!) is refused:
+        // voice frames, voice requests, maintenance, input_closed, devices, gateway, pairing, remote, provenance, host commands.
+        let forbidden: Vec<(u64, Value)> = vec![
+            (2, json!({ "id": 2, "cmd": "voice_server_status", "args": {} })),
+            (3, json!({ "id": 3, "cmd": "maintenance_begin", "args": { "reason": "test" } })),
+            (4, json!({ "id": 4, "cmd": "input_closed", "args": {} })),
+            (5, json!({ "id": 5, "cmd": "devices_list", "args": {} })),
+            (6, json!({ "id": 6, "cmd": "gateway_status", "args": {} })),
+            (7, json!({ "id": 7, "cmd": "gateway_keys_list", "args": {} })),
+            (8, json!({ "id": 8, "cmd": "pair_start", "args": { "tier": "full", "threads": "all" } })),
+            (9, json!({ "id": 9, "cmd": "remote_info", "args": {} })),
+            (10, json!({ "id": 10, "cmd": "pty_list", "args": {} })),
+            (11, json!({ "id": 11, "cmd": "pty_spawn", "args": { "id": "p", "cols": 80, "rows": 24 } })),
+            (12, json!({ "id": 12, "cmd": "personal_list", "args": {} })),
+            (13, json!({ "id": 13, "cmd": "personal_send", "args": { "assistantId": alfred.id, "requestId": "r1", "text": "hi" } })),
+            (14, json!({ "id": 14, "cmd": "session_load", "args": {} })),
+        ];
+        // Also send a raw voice frame (no id) — refused without leaking anything.
+        client.send(json!({ "voice": { "channel": 1, "bin": "AA==" } })).await;
+        let voice_refusal = client.next().await.unwrap();
+        assert!(voice_refusal["err"].is_string(), "{voice_refusal}");
+
+        for (id, frame) in forbidden {
+            client.send(frame).await;
+            let reply = client.next().await.unwrap();
+            assert_eq!(reply["id"], json!(id));
+            assert!(reply["err"].is_string(), "expected refusal for id {id}: {reply}");
+            assert!(reply.get("ok").is_none());
+        }
+
+        // Sync arguments naming linkId, hostId, assistantId, or carrierId are refused!
+        for (id, extra_key, extra_val) in [
+            (20u64, "linkId", link_id),
+            (21, "hostId", "pc-proto"),
+            (22, "assistantId", alfred.id.as_str()),
+            (23, "carrierId", carrier_id.as_str()),
+        ] {
+            client
+                .send(json!({
+                    "id": id,
+                    "cmd": "personal_machine_sync",
+                    "args": { extra_key: extra_val, "reports": [] }
+                }))
+                .await;
+            let reply = client.next().await.unwrap();
+            assert_eq!(reply["id"], json!(id));
+            assert!(reply["err"].is_string(), "sync with {extra_key} must be refused: {reply}");
+        }
+
+        // Valid `personal_machine_sync` succeeds using ONLY connection identity!
+        client
+            .send(json!({ "id": 30, "cmd": "personal_machine_sync", "args": { "reports": [] } }))
+            .await;
+        let ok = client.next().await.unwrap();
+        assert_eq!(ok["id"], json!(30));
+        assert!(ok.get("ok").is_some(), "{ok}");
+        assert!(ok["ok"]["jobs"].is_array());
+        assert!(ok["ok"]["stops"].is_array());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn personal_machine_sync_refused_for_local_token_and_paired_device() {
+        let (daemon, _data) = daemon();
+        let phone = add(&daemon, 1);
+
+        let mut local = connect_to(&daemon, Trust::Local);
+        local.hello().await;
+        local.send(json!({ "id": 1, "cmd": "personal_machine_sync", "args": { "reports": [] } })).await;
+        let r_local = local.until_reply(1).await.pop().unwrap();
+        assert!(r_local["err"].is_string(), "Trust::Local must refuse personal_machine_sync: {r_local}");
+
+        let mut tok = connect_to(&daemon, Trust::Token);
+        tok.send(json!({ "id": 0, "cmd": "hello", "args": { "protocol": 1, "token": "secret" } })).await;
+        assert!(tok.next().await.unwrap().get("ok").is_some());
+        tok.send(json!({ "id": 2, "cmd": "personal_machine_sync", "args": { "reports": [] } })).await;
+        let r_tok = tok.until_reply(2).await.pop().unwrap();
+        assert!(r_tok["err"].is_string(), "Trust::Token must refuse personal_machine_sync: {r_tok}");
+
+        let (mut dev, _session) = connect_device(&daemon, &phone, 1 << 16);
+        dev.hello().await;
+        dev.send(json!({ "id": 3, "cmd": "personal_machine_sync", "args": { "reports": [] } })).await;
+        let r_dev = dev.until_reply(3).await.pop().unwrap();
+        assert!(r_dev["err"].is_string(), "Trust::Device must refuse personal_machine_sync: {r_dev}");
+    }
+
+    // Guard (Fix 8): break by replacing `self.check_idle()` with `self.check_live()` inside `MachineGuard::cut_off` in protocol.rs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn machine_guard_linux_idle_poll_skips_full_lookup_and_catches_epoch_rotation() {
+        if crate::trust_host::tests::isolated_process() {
+            return;
+        }
+        let data = crate::devices::tests::folder();
+        std::fs::write(data.0.join("host-id"), "host-linux-poll").unwrap();
+        let epoch1 = crate::trust_host::run_no_reboot(&data.0, true).unwrap();
+        let host = apex_host::test_support::isolated_host_assuming_verified_ui(
+            HostPaths { data: data.0.clone(), downloads: None },
+            tokio::runtime::Handle::current(),
+        );
+        let daemon = Arc::new(Daemon {
+            voice: crate::voice::VoiceServer::new(&data.0),
+            host,
+            host_id: "host-linux-poll".into(),
+            boot_id: "boot-linux-poll".into(),
+            token: None,
+            devices: Arc::new(Devices::open(&data.0)),
+            gateway_keys: Arc::new(crate::gateway_keys::GatewayKeys::load(&data.0).unwrap()),
+            gateway: Default::default(),
+            data: data.0.clone(),
+            linux_device_policy: Some(true),
+            confinement: Default::default(),
+            #[cfg(feature = "remote")]
+            invites: Default::default(),
+            #[cfg(feature = "remote")]
+            remote: Default::default(),
+        });
+        daemon.confinement.set(Ok(())).unwrap();
+
+        let alfred_dir = data.0.join("alfred");
+        std::fs::create_dir_all(&alfred_dir).unwrap();
+        let alfred = daemon
+            .host
+            .personal_create(
+                serde_json::from_value(json!({
+                    "name": "Alfred",
+                    "style": "Direct",
+                    "folder": alfred_dir,
+                    "workspaceVersion": 4,
+                    "profile": {
+                        "id": "alfred",
+                        "display_name": "Alfred",
+                        "backend": { "kind": "open_ai_compatible", "base_url": "http://127.0.0.1:1/v1", "model": "text" },
+                        "access": "full",
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let link_id = "link-linux-poll";
+        let carrier_id = "c".repeat(64);
+        daemon
+            .host
+            .personal_machine_link_with(
+                &alfred.id,
+                "pc-linux-poll",
+                "PC",
+                r"C:\Users\Tyler\repo",
+                Some(link_id),
+                Some(&carrier_id),
+                Some("windows"),
+            )
+            .unwrap();
+
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (their_read, their_write) = tokio::io::split(theirs);
+        let (input, output) = lines_up_to(their_read, their_write, MACHINE_MAX_FRAME);
+        let session = tokio::spawn(serve(
+            Arc::clone(&daemon),
+            Trust::Machine {
+                link_id: link_id.into(),
+                endpoint_id: carrier_id.clone(),
+            },
+            input,
+            output,
+        ));
+        let (read, write) = tokio::io::split(ours);
+        let (read, write) = lines(read, write);
+        let mut client = Client { read, write, _data: None };
+
+        let welcome = client.hello().await;
+        assert!(welcome.get("ok").is_some(), "{welcome}");
+        client
+            .send(json!({ "id": 1, "cmd": "personal_machine_sync", "args": { "reports": [] } }))
+            .await;
+        let sync = client.next().await.unwrap();
+        assert!(sync.get("ok").is_some(), "{sync}");
+
+        // Wait across multiple 100 ms Linux poll ticks while idle: ZERO full lookups may run!
+        let lookups_before = daemon.host.machine_link_lookup_count();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let lookups_after = daemon.host.machine_link_lookup_count();
+        assert_eq!(
+            lookups_after, lookups_before,
+            "idle Linux 100 ms recheck must not run full lookup_machine_link"
+        );
+        assert!(!session.is_finished(), "session stays open while epoch matches");
+
+        // Rotating host-trust.json still cuts off the idle session promptly via check_idle!
+        let epoch2 = crate::trust_host::run_no_reboot(&data.0, true).unwrap();
+        assert_ne!(epoch2, epoch1);
+        assert_eq!(ended_within(session, Duration::from_secs(2)).await, Ended::Revoked);
     }
 }

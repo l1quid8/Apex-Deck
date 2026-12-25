@@ -347,3 +347,12 @@ test('Connections shows the live Sendblue stream, a line alert and the last deli
   assert.match(textOf(tree), /Polling fallback on /);
   assert.ok(!findAll(tree, node => node.props?.role === 'alert').some(node => textOf(node).includes('blocked')));
 });
+
+test('test 12: Connections shows the Update Deck line when either side lacks personal_machine_threads_v1', () => {
+  const { lane } = fakeLane({ machineThreadsProblem: 'Update Deck on Studio VPS' });
+  const h = mount({ lane, initial: 'connections' });
+  const tree = h.render();
+  const status = find(tree, node => node.props?.role === 'status');
+  assert.ok(status, 'expected status message in Connections');
+  assert.equal(textOf(status), 'Update Deck on Studio VPS');
+});

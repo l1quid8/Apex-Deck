@@ -323,3 +323,41 @@ test('unchanged assistant polls stay quiet while revisions and connection change
  await f.collection.refresh();
  assert.equal(updates,4);
 });
+
+test('test 12: machineThreadsProblem names the older machine and thread linking rolls back on local failure', async () => {
+ const f = fixture();
+ f.options.hosts = [
+  { id: 'local', name: 'My Mac', remote: false },
+  { id: 'a', name: 'Studio VPS', remote: true, transport: 'paired', hostEndpointId: 'e'.repeat(64), addrs: ['127.0.0.1:41641'] },
+  { id: 'b', name: 'B', remote: true },
+ ];
+ f.collection.update(f.options);
+ f.routes.local.supports = cap => cap === 'personal_machine_threads_v1';
+ f.routes.a.supports = () => false;
+ await f.collection.refresh();
+ assert.equal(f.collection.lane(ref('alpha')).machineThreadsProblem, 'Update Deck on Studio VPS');
+ await assert.rejects(f.collection.lane(ref('alpha')).linkThisMachineForThreads('/Users/me/repo'), /Update Deck on Studio VPS/);
+ assert.equal(f.calls.some(([, cmd]) => cmd === 'personal_link_key' || cmd === 'personal_machine_link'), false);
+
+ // Flip: VPS is updated, local is older.
+ f.routes.a.supports = cap => cap === 'personal_machine_threads_v1';
+ f.routes.local.supports = () => false;
+ assert.equal(f.collection.lane(ref('alpha')).machineThreadsProblem, 'Update Deck on My Mac');
+ await assert.rejects(f.collection.lane(ref('alpha')).linkThisMachineForThreads('/Users/me/repo'), /Update Deck on My Mac/);
+
+ // Both support personal_machine_threads_v1: key -> link -> allow, rolling back on allow refusal.
+ f.routes.local.supports = cap => cap === 'personal_machine_threads_v1';
+ assert.equal(f.collection.lane(ref('alpha')).machineThreadsProblem, undefined);
+ f.handlers['local:personal_link_key'] = () => ({ linkId: 'link-99', publicId: 'f'.repeat(64) });
+ f.handlers['a:personal_machine_link'] = () => ({ assistant: record('alpha', 'asst-1', 3) });
+ f.handlers['local:personal_machine_allow'] = () => { throw new Error('denied locally'); };
+ f.handlers['a:personal_machine_unlink'] = () => ({ assistant: record('alpha', 'asst-1', 4) });
+ await assert.rejects(f.collection.lane(ref('alpha')).linkThisMachineForThreads('/Users/me/repo'), /denied locally/);
+ const linkCalls = f.calls.filter(([, cmd]) => ['personal_link_key', 'personal_machine_link', 'personal_machine_allow', 'personal_machine_unlink'].includes(cmd));
+ assert.deepEqual(linkCalls.map(([h, cmd]) => `${h}:${cmd}`), [
+  'local:personal_link_key',
+  'a:personal_machine_link',
+  'local:personal_machine_allow',
+  'a:personal_machine_unlink',
+ ]);
+});

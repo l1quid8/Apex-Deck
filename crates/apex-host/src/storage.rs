@@ -43,6 +43,15 @@ struct PersonalLinkKeysDocument {
 
 impl VersionedDocument for PersonalLinkKeysDocument {}
 
+#[derive(Serialize, Deserialize)]
+struct PersonalRemoteInboxDocument {
+    version: u32,
+    #[serde(flatten)]
+    inbox: crate::personal_remote::PersonalRemoteInbox,
+}
+
+impl VersionedDocument for PersonalRemoteInboxDocument {}
+
 impl VersionedDocument for crate::personal::PersonalDocument {
     const FIRST_VERSION: u32 = 0;
     const MIGRATIONS: &'static [crate::authority_file::Migration] = &[|bytes| {
@@ -438,6 +447,11 @@ pub struct Store {
     // Hold only this gate while the broker admits a print turn. Unrelated
     // room and settings writes can proceed while the broker is responding.
     profile_changes: RwLock<()>,
+    /// Monotonic version bumped whenever anything the remote projects catalog depends on changes
+    /// (rooms, archive/trash/title metadata, profiles, workspaces, allowed projects).
+    remote_catalog_version: std::sync::atomic::AtomicU64,
+    /// Counts actual room-file disk reads (`room_file`), used to verify catalog caching.
+    room_file_reads: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     fail_room_save: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -446,6 +460,43 @@ pub struct Store {
     before_manifest: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_room_file: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// True when a `session.json` save changed anything the remote projects catalog depends on:
+/// profiles, workspaces, or chat/archived pane titles and archive flags.
+fn session_remote_catalog_changed(current: &serde_json::Value, next: &serde_json::Value) -> bool {
+    if current.get("profiles") != next.get("profiles")
+        || current.get("workspaces") != next.get("workspaces")
+    {
+        return true;
+    }
+    fn pane_catalog_facts(session: &serde_json::Value) -> Vec<(String, bool, String)> {
+        let mut out: Vec<(String, bool, String)> = session["panes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let archived = p["archived"] == true;
+                let is_chat = p["kind"] == "chat";
+                if !archived && !is_chat {
+                    return None;
+                }
+                let id = p["id"].as_str()?.to_owned();
+                let title = if is_chat {
+                    p["title"]
+                        .as_str()
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                Some((id, archived, title))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+    pane_catalog_facts(current) != pane_catalog_facts(next)
 }
 
 /// The window resends a refused layout save through the broker on this text.
@@ -457,6 +508,8 @@ impl Store {
             root,
             writes: Mutex::new(()),
             profile_changes: RwLock::new(()),
+            remote_catalog_version: std::sync::atomic::AtomicU64::new(1),
+            room_file_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fail_room_save: Default::default(),
             #[cfg(test)]
@@ -488,6 +541,18 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn after_next_room_file(&self, pause: impl FnOnce() + Send + 'static) {
         *self.after_room_file.lock().unwrap() = Some(Box::new(pause));
+    }
+
+    pub(crate) fn bump_remote_catalog(&self) {
+        self.remote_catalog_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn remote_catalog_version(&self) -> u64 {
+        self.remote_catalog_version.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn room_file_reads(&self) -> u64 {
+        self.room_file_reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The folder Deck keeps its own files in, so a promotion can refuse it
@@ -632,6 +697,9 @@ impl Store {
             }
         }
         self.write_held(&self.root.join("session.json"), &next)?;
+        if session_remote_catalog_changed(&current, &next) {
+            self.bump_remote_catalog();
+        }
         Ok(next)
     }
 
@@ -672,6 +740,7 @@ impl Store {
         fields.insert("savedBy".into(), serde_json::json!("agent-profile"));
         fields.insert("profileSavedBy".into(), serde_json::json!("agent-profile"));
         self.write_held(&self.root.join("session.json"),&session)?;
+        self.bump_remote_catalog();
         Ok(session)
     }
 
@@ -703,6 +772,7 @@ impl Store {
         fields.insert("profileSavedBy".into(), json!("agent-profile"));
         fields.insert("savedBy".into(), json!("agent-profile"));
         self.write_held(&self.root.join("session.json"), &session)?;
+        self.bump_remote_catalog();
         Ok((session, previous))
     }
 
@@ -883,7 +953,9 @@ impl Store {
 
     pub fn save_personal_machine(&self, allows: &crate::personal_settings::MachineAllows) -> Result<(), String> {
         MachineGrantsDocument { version: 1, grants: allows.clone() }
-            .write_to(&self.root.join("personal-machine.json")).map_err(|e| e.to_string())
+            .write_to(&self.root.join("personal-machine.json")).map_err(|e| e.to_string())?;
+        self.bump_remote_catalog();
+        Ok(())
     }
 
     /// Per-link carrier keys kept in their own protected ledger on this machine.
@@ -895,6 +967,17 @@ impl Store {
     pub fn save_personal_link_keys(&self, keys: &crate::personal_remote::PersonalLinkKeys) -> Result<(), String> {
         PersonalLinkKeysDocument { version: 1, keys: keys.clone() }
             .write_to(&self.root.join("personal-link-keys-v1.json")).map_err(|e| e.to_string())
+    }
+
+    /// Durable remote thread job inbox and stop tombstones on this machine.
+    pub fn personal_remote_inbox(&self) -> Result<Option<crate::personal_remote::PersonalRemoteInbox>, String> {
+        PersonalRemoteInboxDocument::read_optional(&self.root.join("personal-remote-inbox-v1.json"))
+            .map(|doc| doc.map(|d| d.inbox)).map_err(|e| e.to_string())
+    }
+
+    pub fn save_personal_remote_inbox(&self, inbox: &crate::personal_remote::PersonalRemoteInbox) -> Result<(), String> {
+        PersonalRemoteInboxDocument { version: 1, inbox: inbox.clone() }
+            .write_to(&self.root.join("personal-remote-inbox-v1.json")).map_err(|e| e.to_string())
     }
 
     /// The folder every saved file lives in.
@@ -921,6 +1004,7 @@ impl Store {
 
     /// The room file as saved: its permission fields are not to be trusted.
     fn room_file(&self, id: &str) -> Result<Option<SavedRoom>, String> {
+        self.room_file_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let room = self.read(&self.room_path(id))?;
         #[cfg(test)] {
             let pause = self.after_room_file.lock().unwrap().take();
@@ -1087,6 +1171,7 @@ impl Store {
             }
             Ok(())
         }).map_err(|error| error.to_string())?;
+        self.bump_remote_catalog();
         Ok(outcome)
     }
 
@@ -1193,6 +1278,17 @@ impl Store {
             }
             None => 0,
         };
+        let catalog_changed = before.is_none()
+            || initial_meta.is_some()
+            || authorities
+                .get(id)
+                .and_then(|v| serde_json::from_value::<RoomAuthority>(v.clone()).ok())
+                .is_none_or(|prev| {
+                    prev.kind != room.snapshot.kind
+                        || prev.cwd != room.cwd
+                        || prev.participants != room.snapshot.participants
+                        || prev.assistant_project != assistant_project
+                });
         if let Some(mut meta) = initial_meta {
             #[cfg(test)]
             if self.fail_meta_save.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1226,6 +1322,9 @@ impl Store {
                 Ok(()) => why,
                 Err(undo) => format!("{why} (and the previous chat file could not be restored: {undo})"),
             });
+        }
+        if catalog_changed {
+            self.bump_remote_catalog();
         }
         let upto = room.snapshot.transcript.len();
         if upto < previous || (upto == 0 && (!preserve_reply_details || before.is_none())) {
@@ -1504,7 +1603,9 @@ impl Store {
         if let Err(why) = self.copy_steps_held(source, target, fork.snapshot.transcript.len()) {
             eprintln!("[apex-deck] could not copy saved steps from {source} to {target}: {why}");
         }
-        sync_directory(parent).map_err(|e| e.to_string())
+        sync_directory(parent).map_err(|e| e.to_string())?;
+        self.bump_remote_catalog();
+        Ok(())
     }
 
     /// Save a new room `id`. Refuses an id that already has a saved room, or
@@ -1523,7 +1624,9 @@ impl Store {
         sync_directory(parent).map_err(|e| e.to_string())?;
         // A protected explicit import can move a room back to this host, or
         // retry a failed transfer. Implicit room_create remains fenced.
-        self.imported_room_held(id)
+        self.imported_room_held(id)?;
+        self.bump_remote_catalog();
+        Ok(())
     }
 
     /// Give up on one promote request for good. Under the same write lock as
@@ -1673,7 +1776,9 @@ impl Store {
         };
         metas.insert(source.to_owned(), chat);
         metas.insert(intent.target.clone(), work_meta);
-        self.write_held(&self.root.join("chat-meta-v1.json"), metas)
+        self.write_held(&self.root.join("chat-meta-v1.json"), metas)?;
+        self.bump_remote_catalog();
+        Ok(())
     }
 
     /// Remove what a move wrote under `target` and drop its note, so the same
@@ -1769,6 +1874,7 @@ impl Store {
                 Err(e) => return Err(format!("Could not delete chat: {e}")),
             }
         }
+        self.bump_remote_catalog();
         Ok(())
     }
 
@@ -1785,7 +1891,9 @@ impl Store {
         self.require_room_not_deleted(id)?;
         let mut metas = self.chat_metas_held()?;
         metas.insert(id.into(), meta.clone());
-        self.write_held(&self.root.join("chat-meta-v1.json"), &metas)
+        self.write_held(&self.root.join("chat-meta-v1.json"), &metas)?;
+        self.bump_remote_catalog();
+        Ok(())
     }
 
     pub fn update_chat_meta(
@@ -1826,6 +1934,7 @@ impl Store {
             .ok_or("Thread metadata revision exhausted.")?;
         metas.insert(id.into(), meta.clone());
         self.write_held(&self.root.join("chat-meta-v1.json"), &metas)?;
+        self.bump_remote_catalog();
         Ok(Some(meta))
     }
 
@@ -1936,6 +2045,7 @@ impl Store {
             return Err("Injected metadata save failure.".into());
         }
         self.write_held(&self.root.join("chat-meta-v1.json"), &metas)?;
+        self.bump_remote_catalog();
         Ok((meta, applied_children))
     }
 

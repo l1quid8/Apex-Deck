@@ -432,6 +432,19 @@ pub enum Command {
         assistant_id: String,
         assistant_host_id: String,
     },
+    /// Machine-carrier sync; accepted ONLY on an authenticated `Trust::Machine` connection.
+    PersonalMachineSync {
+        #[serde(default)]
+        projects: Option<Vec<crate::personal_remote::RemoteProjectInfo>>,
+        #[serde(default)]
+        projects_shortened: bool,
+        #[serde(default)]
+        reports: Vec<crate::personal_remote::MachineSyncReport>,
+        #[serde(default)]
+        confirmed_stop_ids: Vec<String>,
+        #[serde(default)]
+        clock_ms: Option<u64>,
+    },
     PersonalExecuteLocal {
         assistant_id: String,
         assistant_host_id: String,
@@ -1866,6 +1879,9 @@ impl Command {
             | ThreadParentRead { .. } => {
                 Policy::OPEN
             }
+            // Never signable and never admissible via Host::call*; refused flatly at every entry.
+            // Only the daemon's dedicated Trust::Machine loop serves personal_machine_sync.
+            PersonalMachineSync { .. } => Policy::OPEN,
             // Local
             PreviewProbe { .. } | TrustStatus { .. } | OpenTarget { .. } => Policy::OPEN,
             // Api
@@ -2125,22 +2141,34 @@ impl Caller {
 impl Host {
     /// Run `command` and answer with what the matching method returns, as JSON.
     pub async fn call(self: &Arc<Self>, command: Command) -> Result<Value, String> {
+        if matches!(command, Command::PersonalMachineSync { .. }) {
+            return Err("personal_machine_sync is only allowed over a linked machine connection.".into());
+        }
         self.call_with_client_capability(command, apex_core::GeneratedUiCapability::Unsupported)
             .await
     }
 
     /// An in-process call with a client capability and no connection.
     pub async fn call_with_client_capability(self: &Arc<Self>, command: Command, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
+        if matches!(command, Command::PersonalMachineSync { .. }) {
+            return Err("personal_machine_sync is only allowed over a linked machine connection.".into());
+        }
         self.call_from(command, Caller::in_process(capability)).await
     }
 
     /// Session context is supplied by the authenticated transport, never from
     /// a command argument or durable room setting. This host does not execute UI.
     pub async fn call_from(self: &Arc<Self>, command: Command, caller: Caller) -> Result<Value, String> {
+        if matches!(command, Command::PersonalMachineSync { .. }) {
+            return Err("personal_machine_sync is only allowed over a linked machine connection.".into());
+        }
         self.call_from_inner(command, caller, false).await
     }
 
     async fn call_from_inner(self: &Arc<Self>, command: Command, caller: Caller, from_device: bool) -> Result<Value, String> {
+        if matches!(command, Command::PersonalMachineSync { .. }) {
+            return Err("personal_machine_sync is only allowed over a linked machine connection.".into());
+        }
         #[cfg(feature="test-support")]
         if crate::test_support::isolated(self.data_dir())
             && !matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. }) {
@@ -2197,6 +2225,9 @@ impl Host {
     /// session. Ordinary local/CLI calls retain the public receipt gate above.
     pub async fn call_from_device(self: &Arc<Self>, intent: Value, endpoint: String, session: String, request_id: u64, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
         let command = Command::from_json(intent.clone())?;
+        if matches!(command, Command::PersonalMachineSync { .. }) {
+            return Err("personal_machine_sync is only allowed over a linked machine connection.".into());
+        }
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
@@ -2264,6 +2295,9 @@ impl Host {
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<Value, String> {
         let command = Command::from_json(intent)?;
+        if matches!(command, Command::PersonalMachineSync { .. }) {
+            return Err("personal_machine_sync is only allowed over a linked machine connection.".into());
+        }
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
@@ -2313,6 +2347,9 @@ impl Host {
     /// probe has really run and passed, the terminal app's typed surface is
     /// admitted here. Anything else keeps the ordinary receipt gate.
     pub async fn call_from_local_linux_cli(self: &Arc<Self>, command: Command, caller: Caller) -> Result<Value, String> {
+        if matches!(command, Command::PersonalMachineSync { .. }) {
+            return Err("personal_machine_sync is only allowed over a linked machine connection.".into());
+        }
         if !cfg!(target_os = "linux") || !local_linux_cli_surface(&command) {
             return self.call_from(command, caller).await;
         }
@@ -2834,6 +2871,9 @@ impl Host {
                     blocking(move || host.personal_link_key(&assistant_id, &assistant_host_id))
                         .await?,
                 )
+            }
+            PersonalMachineSync { .. } => {
+                Err("personal_machine_sync is only allowed over a linked machine connection.".into())
             }
             PersonalExecuteLocal {
                 assistant_id,
@@ -4529,7 +4569,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 324);
+        assert_eq!(names.len(), 325);
         for name in [
             "personal_remote_projects_set",
             "personal_machine_disallow",

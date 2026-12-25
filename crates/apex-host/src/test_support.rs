@@ -12,7 +12,13 @@ pub fn isolated_host_assuming_verified_ui(
     runtime: tokio::runtime::Handle,
 ) -> Arc<Host> {
     std::fs::create_dir_all(&paths.data).unwrap();
-    let root = paths.data.canonicalize().unwrap();
+    register_isolated(&paths.data);
+    Host::new(paths, runtime)
+}
+/// Mark an existing temporary folder as a test fixture, for tests that use a
+/// data folder without starting a host in it.
+pub fn register_isolated(data: &Path) {
+    let root = data.canonicalize().unwrap();
     let temporary = std::env::temp_dir().canonicalize().unwrap();
     assert!(
         root.starts_with(&temporary) && root != temporary,
@@ -23,7 +29,6 @@ pub fn isolated_host_assuming_verified_ui(
         .lock()
         .unwrap()
         .insert(root);
-    Host::new(paths, runtime)
 }
 /// Where an isolated fixture keeps the protected document for `ledger`, so a
 /// test can tell it apart from legacy user JSON at `ledger` itself.
@@ -172,4 +177,104 @@ pub fn seed_search_store(host: &Arc<Host>, threads: usize, bytes_each: usize) ->
         }, false).unwrap();
     }
     written
+}
+
+/// Return this isolated fixture host's local `host-id`.
+pub fn host_id(host: &Host) -> Result<String, String> {
+    if !isolated(host.data_dir()) {
+        return Err("test_support::host_id requires an isolated fixture host.".into());
+    }
+    host.local_host_id()
+}
+
+/// Number of saved rooms on this isolated fixture host.
+pub fn room_count(host: &Host) -> Result<usize, String> {
+    if !isolated(host.data_dir()) {
+        return Err("test_support::room_count requires an isolated fixture host.".into());
+    }
+    Ok(host.store().room_ids()?.len())
+}
+
+/// Total room-file disk reads (`Store::room_file`) performed on this isolated fixture host.
+pub fn room_read_count(host: &Host) -> u64 {
+    assert!(
+        isolated(host.data_dir()),
+        "test_support::room_read_count requires an isolated fixture host."
+    );
+    host.store().room_file_reads()
+}
+
+/// Queue a `RemoteJob` directly onto an isolated fixture assistant's `remote_jobs`.
+#[allow(clippy::too_many_arguments)]
+pub fn queue_remote_job(
+    host: &Host,
+    assistant_id: &str,
+    link_id: &str,
+    job_id: &str,
+    project: &crate::personal_workspace::ProjectRef,
+    brief: &str,
+    workers: Vec<String>,
+    mode: crate::assistant_tasks::TaskMode,
+    created_at: u64,
+) -> Result<crate::personal_remote::RemoteJob, String> {
+    if !isolated(host.data_dir()) {
+        return Err("test_support::queue_remote_job requires an isolated fixture host.".into());
+    }
+    let job = crate::personal_remote::RemoteJob::new(crate::personal_remote::NewRemoteJob {
+        id: job_id.into(),
+        link_id: link_id.into(),
+        host_id: project.host_id.clone(),
+        project: project.clone(),
+        source_event_id: format!("ev-{job_id}"),
+        delegation_id: format!("del-{job_id}"),
+        announcement_id: format!("ann-{job_id}"),
+        original_request: brief.into(),
+        brief: brief.into(),
+        destination: crate::assistant_tasks::TaskDestination {
+            thread_id: None,
+            workers: workers.clone(),
+            new_thread: true,
+            new_thread_title: Some("Build".into()),
+        },
+        mode,
+        review_criteria: vec![],
+        ceiling: crate::personal_remote::AlfredCeiling {
+            auto_start: true,
+            read_only: mode == crate::assistant_tasks::TaskMode::ReadOnly,
+            local_only: false,
+            allowed_endpoints: None,
+            max_workers: workers.len().max(1),
+            allowed_workers: workers,
+            daily_limit_micros: None,
+            spend_limit_micros: None,
+            budget_day: None,
+            unknown_cost_ok: true,
+        },
+        budget_day: None,
+        spend_limit_micros: None,
+        created_at,
+    });
+    host.change_assistant(assistant_id, |a| {
+        a.remote_jobs.push(job.clone());
+        Ok(())
+    })?;
+    Ok(job)
+}
+
+/// Save an empty Work room on an isolated fixture host for remote-catalog tests.
+pub fn save_test_room(
+    host: &Host,
+    id: &str,
+    cwd: Option<String>,
+    title: &str,
+) -> Result<(), String> {
+    if !isolated(host.data_dir()) {
+        return Err("test_support::save_test_room requires an isolated fixture host.".into());
+    }
+    let snapshot = apex_core::Room::new(vec![], apex_core::RoomOptions::default()).snapshot();
+    host.store()
+        .save_room(id, &crate::storage::SavedRoom { cwd, mounts: vec![], snapshot })?;
+    let mut meta = host.store().chat_meta(id)?.unwrap_or_default();
+    meta.title = title.into();
+    host.store().save_chat_meta(id, &meta)
 }

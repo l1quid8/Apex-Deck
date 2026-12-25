@@ -35,7 +35,7 @@ for (const command of ["monitor_assign", "monitor_connect", "monitor_watch_save"
   "personal_handoff_select", "personal_handoff_control", "personal_create", "personal_conversation_new", "personal_send", "personal_ship", "personal_admin_trust_set", "personal_admin_execute", "personal_admin_undo", "personal_react", "personal_decide_always", "personal_decide", "personal_cancel", "personal_task_lifecycle", "project_task_lifecycle", "personal_todo", "personal_archive", "personal_reply_cancel", "personal_pause", "personal_schedule_cancel",
   "personal_configure", "personal_workspace_configure", "personal_project_delegate", "personal_avatar_generate", "personal_avatar_cancel", "personal_permission_set", "personal_rule_add", "personal_rule_remove", "personal_memory_add", "personal_memory_correct",
   "personal_memory_forget", "personal_notices_seen", "personal_push_register", "personal_machine_link", "personal_machine_unlink",
-  "personal_machine_claim", "personal_machine_result", "personal_machine_allow", "personal_remote_projects_set", "personal_machine_disallow", "personal_link_key", "personal_execute_local",
+  "personal_machine_claim", "personal_machine_result", "personal_machine_allow", "personal_remote_projects_set", "personal_machine_disallow", "personal_link_key", "personal_machine_sync", "personal_execute_local",
   "project_memory_save", "project_memory_forget", "project_memory_stage", "project_memory_promote",
   "personal_browser_session", "personal_browser_take_over", "personal_browser_input",
   "browser_tab_open", "browser_tab_close", "browser_tab_control", "browser_tab_share", "browser_tab_input", "browser_tab_resize", "browser_tab_upload", "browser_tab_stop"]) rawWrites.add(command);

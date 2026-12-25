@@ -841,7 +841,7 @@ async function finishQuit() {
   await localVoice.shutdown();
   // Sign-ins in the docked browser last: app.exit doesn't wait for Chromium to save them.
   await flushProfile();
-  // The daemon Deck started ends with it; a daemon it found, or the LaunchAgent, goes on.
+  // The daemon Deck started is detached and keeps running after Deck quits (`stop()` is a no-op), just like a daemon Deck found or the background service.
   if (local?.owned) await local.stop();
   app.exit(0);
 }

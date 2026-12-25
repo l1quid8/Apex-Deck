@@ -1385,6 +1385,7 @@ impl crate::Host {
             if deleted.is_empty() { assistant.extra.remove("deletedDelegatedTasks"); } else { assistant.extra.insert("deletedDelegatedTasks".into(), serde_json::to_value(deleted).map_err(|error|error.to_string())?); }
             if purged.is_empty() { assistant.extra.remove("purgedDelegatedTaskIds"); } else { assistant.extra.insert("purgedDelegatedTaskIds".into(),serde_json::json!(purged)); }
         }
+        self.overlay_machine_last_seen(&mut assistants);
         Ok(assistants)
     }
 

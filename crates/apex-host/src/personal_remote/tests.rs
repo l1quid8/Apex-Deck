@@ -1829,3 +1829,2481 @@ async fn recovery_only_tightens_frozen_ceiling_and_unlink_settles_jobs() {
     let after_unlink = vps.host.personal_get(&alfred.id).unwrap();
     assert_eq!(after_unlink.remote_jobs[0].state, RemoteJobState::Cancelled);
 }
+
+fn add_saved_worker(host: &Host, id: &str, name: &str, isolated: bool) {
+    let mut session = host
+        .session_load()
+        .unwrap()
+        .unwrap_or_else(|| json!({ "version": 1, "workspaces": [], "profiles": [] }));
+    let backend = if isolated {
+        json!({ "kind": "agent", "tool": "claude_code" })
+    } else {
+        json!({ "kind": "scripted", "lines": ["ok"] })
+    };
+    session["profiles"].as_array_mut().unwrap().push(json!({
+        "id": id,
+        "display_name": name,
+        "persona": "",
+        "access": "full",
+        "backend": backend,
+    }));
+    host.session_save(session).unwrap();
+}
+
+fn setup_linked_pair(
+    vps: &TestHost,
+    pc: &TestHost,
+    access: &str,
+    tools: RemoteProjectTools,
+) -> (PersonalAssistant, ProjectRef, LinkKeyInfo) {
+    let alfred = vps.create_assistant("Alfred", access);
+    let project = pc.save_workspace("ws-deck", "apex-deck", "apex-deck");
+    add_saved_worker(&pc.host, "jigga", "Opussy", true);
+    let alfred_ep = "a".repeat(64);
+    let folder = pc.root.join("allow-folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let key = pc.host.personal_link_key(&alfred.id, "vps").unwrap();
+    vps.host
+        .personal_machine_link_with(
+            &alfred.id,
+            "pc",
+            "PC",
+            &project.cwd,
+            Some(&key.link_id),
+            Some(&key.public_id),
+            Some("windows"),
+        )
+        .unwrap();
+    pc.host
+        .personal_machine_allow_with_link(
+            &alfred.id,
+            "vps",
+            &folder.to_string_lossy(),
+            Some(&key.link_id),
+            Some(&alfred_ep),
+            vec!["127.0.0.1:19999".into()],
+        )
+        .unwrap();
+    pc.host
+        .personal_remote_projects_set(
+            &alfred.id,
+            "vps",
+            vec![AllowedRemoteProject {
+                workspace_id: project.workspace_id.clone(),
+                cwd: project.cwd.clone(),
+                tools,
+                name: Some("apex-deck".into()),
+            }],
+        )
+        .unwrap();
+    (alfred, project, key)
+}
+
+fn queue_job_on_vps(
+    vps: &TestHost,
+    alfred_id: &str,
+    link_id: &str,
+    job_id: &str,
+    project: &ProjectRef,
+    created_at: u64,
+    mode: TaskMode,
+) -> RemoteJob {
+    let job = RemoteJob::new(NewRemoteJob {
+        id: job_id.into(),
+        link_id: link_id.into(),
+        host_id: project.host_id.clone(),
+        project: project.clone(),
+        source_event_id: format!("ev-{job_id}"),
+        delegation_id: format!("del-{job_id}"),
+        announcement_id: format!("ann-{job_id}"),
+        original_request: "Fix login".into(),
+        brief: "Fix login".into(),
+        destination: TaskDestination {
+            thread_id: None,
+            workers: vec!["jigga".into()],
+            new_thread: true,
+            new_thread_title: Some("Login".into()),
+        },
+        mode,
+        review_criteria: vec![],
+        ceiling: AlfredCeiling {
+            auto_start: true,
+            read_only: mode == TaskMode::ReadOnly,
+            local_only: false,
+            allowed_endpoints: None,
+            max_workers: 1,
+            allowed_workers: vec!["jigga".into()],
+            daily_limit_micros: None,
+            spend_limit_micros: None,
+            budget_day: None,
+            unknown_cost_ok: true,
+        },
+        budget_day: None,
+        spend_limit_micros: None,
+        created_at,
+    });
+    vps.host
+        .change_assistant(alfred_id, |a| {
+            a.remote_jobs.push(job.clone());
+            Ok(())
+        })
+        .unwrap();
+    job
+}
+
+// Guard (Fix 10): break by removing `Settled` from `(Sent, ...)` in `RemoteJob::can_transition_to` in personal_remote.rs.
+#[test]
+fn small_fix_1_sent_to_settled_and_bad_update_isolation() {
+    let make_sent = |id: &str| {
+        let mut job = RemoteJob::new(NewRemoteJob {
+            id: id.into(),
+            link_id: "link-1".into(),
+            host_id: "pc".into(),
+            project: ProjectRef {
+                host_id: "pc".into(),
+                workspace_id: "ws-1".into(),
+                cwd: r"C:\Users\Tyler\repo".into(),
+            },
+            source_event_id: "ev-1".into(),
+            delegation_id: "ev-1:0".into(),
+            announcement_id: "ann-1".into(),
+            original_request: "Fix".into(),
+            brief: "Fix".into(),
+            destination: TaskDestination {
+                thread_id: None,
+                workers: vec!["jigga".into()],
+                new_thread: true,
+                new_thread_title: Some("Fix".into()),
+            },
+            mode: TaskMode::Isolated,
+            review_criteria: vec![],
+            ceiling: AlfredCeiling::default(),
+            budget_day: None,
+            spend_limit_micros: None,
+            created_at: 10_000_000,
+        });
+        job.mark_sent(10_005_000).unwrap();
+        job
+    };
+
+    // Allowed Sent -> Settled for Done, ReadyForReview, Failed, and Interrupted
+    // when accepted_at is present and before expires_at, preserving all ids.
+    for status in [
+        TaskStatus::Done,
+        TaskStatus::ReadyForReview,
+        TaskStatus::Failed,
+        TaskStatus::Interrupted,
+    ] {
+        let mut job = make_sent("job-ok");
+        assert!(job.can_transition_to(RemoteJobState::Settled));
+        let changed = job
+            .apply_status_update(RemoteStatusUpdate {
+                revision: 2,
+                state: RemoteJobState::Settled,
+                machine_task_id: Some("task-9".into()),
+                thread_id: Some("room-9".into()),
+                run_id: Some("run-9".into()),
+                machine_status: Some(status),
+                accepted_at: Some(10_006_000),
+                refusal_reason: None,
+                reported_cost_micros: Some(1234),
+                unknown_cost_turns: Some(1),
+            })
+            .unwrap();
+        assert!(changed);
+        assert_eq!(job.state, RemoteJobState::Settled);
+        assert_eq!(job.accepted_at, Some(10_006_000));
+        assert_eq!(job.machine_task_id.as_deref(), Some("task-9"));
+        assert_eq!(job.thread_id.as_deref(), Some("room-9"));
+        assert_eq!(job.run_id.as_deref(), Some("run-9"));
+        assert_eq!(job.machine_status, Some(status));
+        assert_eq!(job.machine_revision, 2);
+    }
+
+    // Refused without accepted_at, or with accepted_at >= expires_at, or far before sent_at,
+    // AND does NOT bump machine_revision or block subsequent valid updates!
+    let mut job = make_sent("job-bad");
+    assert!(job
+        .apply_status_update(RemoteStatusUpdate {
+            revision: 3,
+            state: RemoteJobState::Settled,
+            machine_task_id: Some("task-bad".into()),
+            thread_id: Some("room-bad".into()),
+            run_id: Some("run-bad".into()),
+            machine_status: Some(TaskStatus::Done),
+            accepted_at: None,
+            refusal_reason: None,
+            reported_cost_micros: None,
+            unknown_cost_turns: None,
+        })
+        .is_err());
+    assert_eq!(job.state, RemoteJobState::Sent);
+    assert_eq!(job.machine_revision, 0);
+    assert!(job.machine_task_id.is_none());
+
+    let expires = job.expires_at;
+    assert!(job
+        .apply_status_update(RemoteStatusUpdate {
+            revision: 4,
+            state: RemoteJobState::Settled,
+            machine_task_id: Some("task-late".into()),
+            thread_id: None,
+            run_id: None,
+            machine_status: Some(TaskStatus::Failed),
+            accepted_at: Some(expires),
+            refusal_reason: None,
+            reported_cost_micros: None,
+            unknown_cost_turns: None,
+        })
+        .is_err());
+    assert_eq!(job.state, RemoteJobState::Sent);
+    assert_eq!(job.machine_revision, 0);
+
+    // A later valid update at revision 1 STILL succeeds (bad updates never blocked it).
+    assert!(job
+        .apply_status_update(RemoteStatusUpdate {
+            revision: 1,
+            state: RemoteJobState::Settled,
+            machine_task_id: Some("task-good".into()),
+            thread_id: Some("room-good".into()),
+            run_id: Some("run-good".into()),
+            machine_status: Some(TaskStatus::Interrupted),
+            accepted_at: Some(10_006_000),
+            refusal_reason: None,
+            reported_cost_micros: None,
+            unknown_cost_turns: None,
+        })
+        .unwrap());
+    assert_eq!(job.state, RemoteJobState::Settled);
+    assert_eq!(job.machine_task_id.as_deref(), Some("task-good"));
+}
+
+// Guard (Fix 10): break by removing `if assistant_host_id == local` in `Host::personal_machine_disallow` in personal_remote.rs.
+#[tokio::test]
+async fn small_fix_2_disallow_refuses_local_host_id_before_mutating() {
+    let pc = TestHost::new("pc");
+    let local_assistant = pc.create_assistant("LocalAlfred", "ask");
+    let proj = pc.save_workspace("ws-local", "repo", "repo");
+    let owner = TaskOwner {
+        workspace_id: proj.workspace_id.clone(),
+        cwd: proj.cwd.clone(),
+        host_id: "pc".into(),
+        conversation_id: "conv-local".into(),
+    };
+    let task = pc
+        .host
+        .assistant_tasks
+        .prepare_handoff(HandoffPreparation {
+            request_id: "local-unstarted".into(),
+            batch_id: "local-unstarted".into(),
+            owner,
+            revision: 1,
+            original_request: "Local work".into(),
+            brief: "Local work".into(),
+            destination: TaskDestination {
+                thread_id: Some("t1".into()),
+                workers: vec!["jigga".into()],
+                new_thread: false,
+                new_thread_title: None,
+            },
+            mode: TaskMode::ReadOnly,
+            review_criteria: vec![],
+            context: None,
+            lineage: Some(AssistantLineage {
+                assistant: AssistantRef {
+                    host_id: "pc".into(),
+                    assistant_id: local_assistant.id.clone(),
+                },
+                project: proj,
+                source_event_id: "pe-1".into(),
+                delegation_id: "local-unstarted".into(),
+            }),
+        })
+        .unwrap();
+
+    let err = pc
+        .host
+        .personal_machine_disallow(&local_assistant.id, "pc")
+        .unwrap_err();
+    assert!(err.contains("this machine"), "{err}");
+
+    // Local unstarted task must still be untouched!
+    let after = pc.host.assistant_tasks.get(&task.id).unwrap().unwrap();
+    assert_eq!(after.status, TaskStatus::Proposed);
+}
+
+#[tokio::test]
+async fn test_3_reconnect_drop_repeat_restart_and_separate_receipts() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+    let t0 = 1_700_000_000_000u64;
+
+    // Initial sync sends ticked projects and populates Alfred's machine catalog.
+    let pass0 = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0).unwrap();
+    assert!(pass0.request.projects.is_some());
+    let resp0 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pass0.request, t0, |_| Ok(()))
+        .unwrap();
+    let _ = pc.host.personal_remote_apply_at(&key.link_id, resp0, t0).unwrap();
+
+    // Queue a job on VPS.
+    let job = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "job-reconnect-1", &project, t0 + 1_000, TaskMode::Isolated);
+
+    // 1. Drop the answer AFTER Alfred saved `Sent`!
+    let pass1 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(pass0.projects_hash.as_str()), t0 + 2_000)
+        .unwrap();
+    assert!(pass1.request.projects.is_none(), "unchanged projects are not resent");
+    let dropped_resp1 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pass1.request, t0 + 2_000, |_| Ok(()))
+        .unwrap();
+    assert_eq!(dropped_resp1.jobs.len(), 1);
+    assert_eq!(
+        vps.host.personal_get(&alfred.id).unwrap().remote_jobs[0].state,
+        RemoteJobState::Sent,
+        "Sent must be saved BEFORE the answer leaves"
+    );
+    // (dropped_resp1 is never delivered to pc!)
+
+    // 2. Next sync re-offers the Sent job; PC accepts it and saves durable inbox outcome
+    //    (with ZERO threads created in Step 4!).
+    let pass2 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(pass1.projects_hash.as_str()), t0 + 3_000)
+        .unwrap();
+    let resp2 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pass2.request, t0 + 3_000, |_| Ok(()))
+        .unwrap();
+    assert_eq!(resp2.jobs.len(), 1);
+    let applied2 = pc
+        .host
+        .personal_remote_apply_at(&key.link_id, resp2.clone(), t0 + 3_000)
+        .unwrap();
+    assert_eq!(applied2.accepted_job_ids, vec![job.id.clone()]);
+    assert!(pc.host.store().room_ids().unwrap().is_empty(), "Step 4 must NOT create any thread");
+
+    // 3. Repeat the exact same sync answer: stays idempotent (still 1 inbox entry).
+    let applied_dup = pc
+        .host
+        .personal_remote_apply_at(&key.link_id, resp2, t0 + 3_500)
+        .unwrap();
+    assert!(applied_dup.accepted_job_ids.is_empty());
+    assert_eq!(pc.host.personal_remote_inbox().unwrap().jobs.len(), 1);
+
+    // 4. Restart PC (new Host on same data dir) while accepted job is still unstarted:
+    //    it MUST be held_until_fresh_sync until a fresh sync confirms no stop!
+    let pc_restarted = Host::new(
+        HostPaths {
+            data: pc.root.join("data"),
+            downloads: None,
+        },
+        tokio::runtime::Handle::current(),
+    );
+    let held_inbox = pc_restarted.personal_remote_inbox().unwrap();
+    assert_eq!(held_inbox.jobs.len(), 1);
+    assert!(
+        held_inbox.jobs[0].held_until_fresh_sync,
+        "unstarted accepted job must stay held after restart until fresh sync confirms no stop"
+    );
+
+    // 5. Simulate lost Accepted reply + direct Sent -> Settled transition + separate result & question receipts!
+    //    Advance status to Settled on PC (without Alfred ever having seen Accepted), and queue result + question receipts.
+    pc_restarted
+        .personal_remote_update_job_status(
+            &key.link_id,
+            &job.id,
+            RemoteJobState::Settled,
+            Some("task-pc-1".into()),
+            Some("room-pc-1".into()),
+            Some("run-pc-1".into()),
+            Some(TaskStatus::Done),
+            Some(4200),
+            None,
+        )
+        .unwrap();
+    pc_restarted
+        .personal_remote_queue_receipt(
+            &key.link_id,
+            MachineSyncReport::Result {
+                report_id: "res-report-1".into(),
+                job_id: job.id.clone(),
+                receipt_id: "run-pc-1:done".into(),
+                run_id: Some("run-pc-1".into()),
+                accepted_at: Some(t0 + 3_000),
+                text: "All login tests passed.".into(),
+            },
+        )
+        .unwrap();
+    pc_restarted
+        .personal_remote_queue_receipt(
+            &key.link_id,
+            MachineSyncReport::Question {
+                report_id: "q-report-1".into(),
+                job_id: job.id.clone(),
+                receipt_id: "q-pc-1".into(),
+                run_id: Some("run-pc-1".into()),
+                thread_id: Some("room-pc-1".into()),
+                request_id: Some("req-q-1".into()),
+                accepted_at: Some(t0 + 3_000),
+                text: "Should I update the migration too?".into(),
+            },
+        )
+        .unwrap();
+
+    // Restart VPS too (new Host on same data dir) before syncing!
+    let vps_restarted = Host::new(
+        HostPaths {
+            data: vps.root.join("data"),
+            downloads: None,
+        },
+        tokio::runtime::Handle::current(),
+    );
+    let pass3 = pc_restarted
+        .personal_remote_outbox_at(&key.link_id, &[], None, t0 + 10_000)
+        .unwrap();
+    // Pass JSON across the wire (roundtrip serde_json!).
+    let wire_req: MachineSyncRequest =
+        serde_json::from_str(&serde_json::to_string(&pass3.request).unwrap()).unwrap();
+    let resp3 = vps_restarted
+        .personal_machine_sync_verified_at(
+            &key.link_id,
+            &key.public_id,
+            None,
+            wire_req.clone(),
+            t0 + 10_000,
+            |_| Ok(()),
+        )
+        .unwrap();
+    let wire_resp: MachineSyncResponse =
+        serde_json::from_str(&serde_json::to_string(&resp3).unwrap()).unwrap();
+    assert!(wire_resp.confirmed_report_ids.contains(&"res-report-1".to_string()));
+    assert!(wire_resp.confirmed_report_ids.contains(&"q-report-1".to_string()));
+
+    // Verify Alfred saved Settled (Sent -> Settled!) + both outside-text messages atomically!
+    let alfred_after = vps_restarted.personal_get(&alfred.id).unwrap();
+    let rj = &alfred_after.remote_jobs[0];
+    assert_eq!(rj.state, RemoteJobState::Settled);
+    assert_eq!(rj.accepted_at, Some(t0 + 3_000));
+    assert_eq!(rj.machine_task_id.as_deref(), Some("task-pc-1"));
+    assert_eq!(rj.thread_id.as_deref(), Some("room-pc-1"));
+    assert_eq!(rj.run_id.as_deref(), Some("run-pc-1"));
+    assert_eq!(rj.machine_status, Some(TaskStatus::Done));
+    let result_msgs: Vec<_> = alfred_after
+        .messages
+        .iter()
+        .filter(|m| m.text.contains("All login tests passed."))
+        .collect();
+    let q_msgs: Vec<_> = alfred_after
+        .messages
+        .iter()
+        .filter(|m| m.text.contains("Should I update the migration too?"))
+        .collect();
+    assert_eq!(result_msgs.len(), 1);
+    assert_eq!(q_msgs.len(), 1);
+    assert_eq!(
+        result_msgs[0].outside,
+        Some(OutsideSource::Report),
+        "result report must be marked OutsideSource::Report"
+    );
+    assert_eq!(
+        q_msgs[0].outside,
+        Some(OutsideSource::Report),
+        "question report must be marked OutsideSource::Report"
+    );
+
+    // Replaying the exact same wire_req on VPS must NOT duplicate messages!
+    let resp3_dup = vps_restarted
+        .personal_machine_sync_verified_at(
+            &key.link_id,
+            &key.public_id,
+            None,
+            wire_req,
+            t0 + 11_000,
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert!(resp3_dup.confirmed_report_ids.contains(&"res-report-1".to_string()));
+    let alfred_after_dup = vps_restarted.personal_get(&alfred.id).unwrap();
+    assert_eq!(
+        alfred_after_dup
+            .messages
+            .iter()
+            .filter(|m| m.text.contains("All login tests passed."))
+            .count(),
+        1
+    );
+
+    // Apply confirmations on PC: pending receipts clear!
+    pc_restarted
+        .personal_remote_apply_at(&key.link_id, wire_resp, t0 + 10_000)
+        .unwrap();
+    assert!(pc_restarted.personal_remote_inbox().unwrap().pending_receipts.is_empty());
+}
+
+#[tokio::test]
+async fn test_4_stops_before_sending_after_sending_unknown_tombstone_and_away() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+    let t0 = 1_700_000_000_000u64;
+
+    // 1. Stop BEFORE sending: Waiting -> Cancelled immediately; never offered to PC!
+    let j_before = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "job-stop-before", &project, t0, TaskMode::Isolated);
+    let (stopped_job, settled) = vps.host.stop_remote_job(&alfred.id, &j_before.id).unwrap();
+    assert!(settled);
+    assert_eq!(stopped_job.state, RemoteJobState::Cancelled);
+
+    // 2. Stop AFTER sending (before PC accepts) AND stop arrives BEFORE a late copy of the job!
+    let j_tomb = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "job-stop-tomb", &project, t0 + 1_000, TaskMode::Isolated);
+    let pass1 = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0 + 2_000).unwrap();
+    let resp_with_job = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pass1.request, t0 + 2_000, |_| Ok(()))
+        .unwrap();
+    assert_eq!(resp_with_job.jobs.len(), 1);
+    assert_eq!(resp_with_job.jobs[0].id, j_tomb.id);
+    // Drop resp_with_job initially; stop on VPS while PC is away!
+    let (_, settled) = vps.host.stop_remote_job(&alfred.id, &j_tomb.id).unwrap();
+    assert!(!settled, "Sent job transitions to stop_requested until machine confirms");
+
+    // PC receives the stop first (unknown job id!) -> saves stop tombstone!
+    let pass2 = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0 + 3_000).unwrap();
+    let resp_stop = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pass2.request, t0 + 3_000, |_| Ok(()))
+        .unwrap();
+    assert_eq!(resp_stop.stops.len(), 1);
+    assert_eq!(resp_stop.stops[0].job_id, j_tomb.id);
+    assert!(resp_stop.jobs.is_empty());
+    pc.host.personal_remote_apply_at(&key.link_id, resp_stop, t0 + 3_000).unwrap();
+    assert!(pc
+        .host
+        .personal_remote_inbox()
+        .unwrap()
+        .stopped_jobs
+        .iter()
+        .any(|s| s.job_id == j_tomb.id));
+
+    // Now the late/reordered copy of `j_tomb` arrives on PC: saved tombstone MUST beat it!
+    let late_outcome = pc
+        .host
+        .personal_remote_apply_at(&key.link_id, resp_with_job, t0 + 4_000)
+        .unwrap();
+    assert!(late_outcome.accepted_job_ids.is_empty());
+    assert_eq!(late_outcome.stopped_job_ids, vec![j_tomb.id.clone()]);
+    let tomb_entry = pc
+        .host
+        .personal_remote_inbox()
+        .unwrap()
+        .jobs
+        .into_iter()
+        .find(|j| j.job_id == j_tomb.id)
+        .unwrap();
+    assert_eq!(tomb_entry.disposition, RemoteInboxDisposition::Stopped);
+
+    // Also test stop + job in the SAME sync answer: stops are applied BEFORE jobs!
+    let j_same = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "job-stop-same-pass", &project, t0 + 5_000, TaskMode::Isolated);
+    let same_answer = MachineSyncResponse {
+        stops: vec![MachineSyncStop {
+            job_id: j_same.id.clone(),
+            stop_requested_at: t0 + 5_500,
+        }],
+        jobs: vec![j_same.clone()],
+        server_now_ms: t0 + 5_500,
+        ..Default::default()
+    };
+    let same_outcome = pc.host.personal_remote_apply_at(&key.link_id, same_answer, t0 + 5_500).unwrap();
+    assert!(same_outcome.accepted_job_ids.is_empty());
+    assert_eq!(same_outcome.stopped_job_ids, vec![j_same.id.clone()]);
+
+    // 3. Accepted unstarted job held across restart gets stopped when fresh sync carries a stop!
+    let j_hold = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "job-stop-after-restart", &project, t0 + 6_000, TaskMode::Isolated);
+    let p_hold = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0 + 6_100).unwrap();
+    let r_hold = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, p_hold.request, t0 + 6_100, |_| Ok(()))
+        .unwrap();
+    pc.host.personal_remote_apply_at(&key.link_id, r_hold, t0 + 6_100).unwrap();
+    // Restart PC, then stop on VPS while PC is away.
+    let pc2 = Host::new(
+        HostPaths {
+            data: pc.root.join("data"),
+            downloads: None,
+        },
+        tokio::runtime::Handle::current(),
+    );
+    assert!(pc2
+        .personal_remote_inbox()
+        .unwrap()
+        .jobs
+        .iter()
+        .find(|j| j.job_id == j_hold.id)
+        .unwrap()
+        .held_until_fresh_sync);
+    vps.host.stop_remote_job(&alfred.id, &j_hold.id).unwrap();
+    // Fresh sync on restarted PC receives the stop -> transitions to Stopped, never released!
+    let p_fresh = pc2.personal_remote_outbox_at(&key.link_id, &[], None, t0 + 7_000).unwrap();
+    let r_fresh = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, p_fresh.request, t0 + 7_000, |_| Ok(()))
+        .unwrap();
+    let o_fresh = pc2.personal_remote_apply_at(&key.link_id, r_fresh, t0 + 7_000).unwrap();
+    assert_eq!(o_fresh.stopped_job_ids, vec![j_hold.id.clone()]);
+    let held_after = pc2
+        .personal_remote_inbox()
+        .unwrap()
+        .jobs
+        .into_iter()
+        .find(|j| j.job_id == j_hold.id)
+        .unwrap();
+    assert_eq!(held_after.disposition, RemoteInboxDisposition::Stopped);
+}
+
+#[tokio::test]
+async fn test_5_inbox_rejections_limits_clock_skew_last_seen_and_secret_redaction() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Ask);
+    let unticked_project = pc.save_workspace("ws-unticked", "secret-repo", "secret-repo");
+    let t0 = 1_700_000_000_000u64;
+
+    // 1. Secret key NEVER appears in LinkKeyInfo or Debug of PersonalLinkKeyRecord.
+    let ledger = pc.host.store().personal_link_keys().unwrap().unwrap();
+    let rec = ledger.keys.iter().find(|k| k.link_id == key.link_id).unwrap();
+    let dbg = format!("{rec:?}");
+    assert!(!dbg.contains(&rec.secret_hex), "Debug must redact secret_hex");
+    assert!(dbg.contains("[REDACTED]"));
+
+    // 2. Outbox sends ONLY ticked projects (never unticked) and omits when unchanged.
+    let pass1 = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0).unwrap();
+    let sent_projects = pass1.request.projects.as_ref().unwrap();
+    assert_eq!(sent_projects.len(), 1);
+    assert_eq!(sent_projects[0].workspace_id, project.workspace_id);
+    assert_ne!(sent_projects[0].workspace_id, unticked_project.workspace_id);
+    let pass2 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(pass1.projects_hash.as_str()), t0 + 1_000)
+        .unwrap();
+    assert!(pass2.request.projects.is_none(), "unchanged project list must not be resent");
+
+    // 3. `last_seen`: in-memory updates every sync, persisted at most once a minute, online within 20s.
+    let _ = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pass1.request, t0, |_| Ok(()))
+        .unwrap();
+    assert_eq!(vps.host.machine_last_seen(&key.link_id), Some(t0));
+    assert!(vps.host.is_machine_online(&key.link_id, t0 + MACHINE_ONLINE_WINDOW_MS - 1));
+    assert!(!vps.host.is_machine_online(&key.link_id, t0 + MACHINE_ONLINE_WINDOW_MS));
+    let persisted_t0 = vps.host.store().personal().unwrap().unwrap().assistants[0].machines[0].last_seen;
+    assert_eq!(persisted_t0, Some(t0));
+
+    // 10 seconds later: in-memory updates, disk does NOT yet persist (< 60s).
+    let _ = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pass2.request.clone(), t0 + 10_000, |_| Ok(()))
+        .unwrap();
+    assert_eq!(vps.host.machine_last_seen(&key.link_id), Some(t0 + 10_000));
+    let persisted_10s = vps.host.store().personal().unwrap().unwrap().assistants[0].machines[0].last_seen;
+    assert_eq!(persisted_10s, Some(t0), "last_seen must persist at most once a minute");
+    // Overlaid onto personal_list so UI sees fresh last_seen!
+    assert_eq!(vps.host.personal_list().unwrap()[0].machines[0].last_seen, Some(t0 + 10_000));
+
+    // After 60 seconds: disk persists!
+    let _ = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pass2.request, t0 + MACHINE_LAST_SEEN_PERSIST_MS, |_| Ok(()))
+        .unwrap();
+    let persisted_60s = vps.host.store().personal().unwrap().unwrap().assistants[0].machines[0].last_seen;
+    assert_eq!(persisted_60s, Some(t0 + MACHINE_LAST_SEEN_PERSIST_MS));
+
+    // 4. Receiving-side rejections in `personal_remote_apply_at`:
+    //    unknown link, unticked project, old link id, in-place mode, unknown agent, expired (>24h),
+    //    clock skew (>5 min), and changed job under used id.
+    let make_candidate = |id: &str, link_id: &str, proj: ProjectRef, mode: TaskMode, worker: &str, created: u64| {
+        RemoteJob::new(NewRemoteJob {
+            id: id.into(),
+            link_id: link_id.into(),
+            host_id: "pc".into(),
+            project: proj,
+            source_event_id: format!("ev-{id}"),
+            delegation_id: format!("del-{id}"),
+            announcement_id: format!("ann-{id}"),
+            original_request: "Do work".into(),
+            brief: "Do work".into(),
+            destination: TaskDestination {
+                thread_id: None,
+                workers: vec![worker.into()],
+                new_thread: true,
+                new_thread_title: Some("Work".into()),
+            },
+            mode,
+            review_criteria: vec![],
+            ceiling: AlfredCeiling {
+                auto_start: true,
+                read_only: false,
+                local_only: false,
+                allowed_endpoints: None,
+                max_workers: 1,
+                allowed_workers: vec![worker.into()],
+                daily_limit_micros: None,
+                spend_limit_micros: None,
+                budget_day: None,
+                unknown_cost_ok: true,
+            },
+            budget_day: None,
+            spend_limit_micros: None,
+            created_at: created,
+        })
+    };
+
+    // Unknown Alfred / unknown link id refused outright.
+    assert!(pc
+        .host
+        .personal_remote_apply_at(
+            "unknown-link",
+            MachineSyncResponse {
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .is_err());
+
+    let bad_jobs = vec![
+        make_candidate("bad-unticked", &key.link_id, unticked_project.clone(), TaskMode::Isolated, "jigga", t0),
+        make_candidate("bad-old-link", "old-link-id", project.clone(), TaskMode::Isolated, "jigga", t0),
+        make_candidate("bad-in-place", &key.link_id, project.clone(), TaskMode::InPlace, "jigga", t0),
+        make_candidate("bad-agent", &key.link_id, project.clone(), TaskMode::Isolated, "ghost", t0),
+        make_candidate("bad-expired", &key.link_id, project.clone(), TaskMode::Isolated, "jigga", t0 - REMOTE_JOB_TTL_MS - 1),
+    ];
+    let bad_outcome = pc
+        .host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: bad_jobs,
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    assert!(bad_outcome.accepted_job_ids.is_empty());
+    assert_eq!(bad_outcome.refused_job_ids.len(), 5);
+
+    // Clock skew > 5 min refuses acceptance on PC!
+    let skewed_job = make_candidate("bad-skew", &key.link_id, project.clone(), TaskMode::Isolated, "jigga", t0);
+    let skew_outcome = pc
+        .host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![skewed_job],
+                server_now_ms: t0 + MAX_CLOCK_SKEW_MS + 10_000,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    assert!(skew_outcome.accepted_job_ids.is_empty());
+    assert_eq!(skew_outcome.refused_job_ids, vec!["bad-skew".to_string()]);
+
+    // Valid job accepted (Proposed because PC set Ask even though Alfred is Full),
+    // then mutated job under the SAME id is rejected!
+    let good_job = make_candidate("good-1", &key.link_id, project.clone(), TaskMode::Isolated, "jigga", t0);
+    let good_outcome = pc
+        .host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![good_job.clone()],
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    assert_eq!(good_outcome.accepted_job_ids, vec!["good-1".to_string()]);
+    let saved_good = pc
+        .host
+        .personal_remote_inbox()
+        .unwrap()
+        .jobs
+        .into_iter()
+        .find(|j| j.job_id == "good-1")
+        .unwrap();
+    assert_eq!(saved_good.machine_status, Some(TaskStatus::Proposed), "PC Ask holds job as Proposed");
+
+    let mut mutated = good_job;
+    mutated.brief = "TAMPERED BRIEF".into();
+    mutated.content_hash = mutated.compute_content_hash();
+    let mutated_outcome = pc
+        .host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![mutated],
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    assert_eq!(mutated_outcome.rejected_changed_job_ids, vec!["good-1".to_string()]);
+
+    // 5. Over-limit sync requests are REFUSED (never silently truncated)!
+    let too_many_projects = MachineSyncRequest {
+        projects: Some(
+            (0..=MAX_SYNC_PROJECTS)
+                .map(|i| RemoteProjectInfo {
+                    workspace_id: format!("ws-{i}"),
+                    cwd: format!("/tmp/p{i}"),
+                    name: format!("p{i}"),
+                    tools: RemoteProjectTools::Ask,
+                    threads: vec![],
+                    agents: vec![],
+                })
+                .collect(),
+        ),
+        clock_ms: Some(t0),
+        ..Default::default()
+    };
+    assert!(vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, too_many_projects, t0, |_| Ok(()))
+        .is_err());
+
+    let too_long_report = MachineSyncRequest {
+        reports: vec![MachineSyncReport::Result {
+            report_id: "r-big".into(),
+            job_id: "any-job".into(),
+            receipt_id: "rc-1".into(),
+            run_id: None,
+            accepted_at: Some(t0),
+            text: "x".repeat(MAX_SYNC_REPORT_TEXT_LEN + 1),
+        }],
+        clock_ms: Some(t0),
+        ..Default::default()
+    };
+    assert!(vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, too_long_report, t0, |_| Ok(()))
+        .is_err());
+
+    // 6. Cross-link job ownership check (Fix 4): link B reporting on link A's job never applies
+    //    or mutates anything, and returns its id in `rejectedReportIds` without failing the whole sync.
+    let mac_link = "link-mac-other";
+    let mac_carrier = "3".repeat(64);
+    vps.host
+        .personal_machine_link_with(&alfred.id, "mac", "Mac", "/Users/tyler/repo", Some(mac_link), Some(&mac_carrier), Some("macos"))
+        .unwrap();
+    let pc_job = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "pc-only-job", &project, t0, TaskMode::Isolated);
+    let cross_link_req = MachineSyncRequest {
+        reports: vec![MachineSyncReport::Result {
+            report_id: "stolen".into(),
+            job_id: pc_job.id.clone(),
+            receipt_id: "rc-stolen".into(),
+            run_id: None,
+            accepted_at: Some(t0),
+            text: "Fake result from another machine".into(),
+        }],
+        clock_ms: Some(t0),
+        ..Default::default()
+    };
+    let cross_resp = vps
+        .host
+        .personal_machine_sync_verified_at(mac_link, &mac_carrier, None, cross_link_req, t0, |_| Ok(()))
+        .unwrap();
+    assert_eq!(cross_resp.rejected_report_ids, vec!["stolen".to_string()]);
+    assert!(cross_resp.confirmed_report_ids.is_empty());
+    let alfred_after_cross = vps.host.personal_get(&alfred.id).unwrap();
+    assert!(!alfred_after_cross.messages.iter().any(|m| m.text.contains("Fake result")));
+    assert_eq!(
+        alfred_after_cross.remote_jobs.iter().find(|j| j.id == pc_job.id).unwrap().state,
+        RemoteJobState::Waiting
+    );
+
+    // 7. Unknown field in MachineSyncRequest (linkId / hostId / assistantId) is refused!
+    assert!(serde_json::from_value::<MachineSyncRequest>(json!({
+        "linkId": key.link_id,
+        "reports": []
+    }))
+    .is_err());
+    assert!(serde_json::from_value::<MachineSyncRequest>(json!({
+        "hostId": "pc",
+        "reports": []
+    }))
+    .is_err());
+    assert!(serde_json::from_value::<MachineSyncRequest>(json!({
+        "assistantId": alfred.id,
+        "reports": []
+    }))
+    .is_err());
+
+    // 8. Step 4 created zero threads on PC.
+    assert!(pc.host.store().room_ids().unwrap().is_empty());
+}
+
+// Guard (Fix 0): break by locking `self.personal_remote.machine_lock` inside
+// `Host::overlay_machine_last_seen` in personal_remote.rs (or calling `self.changed`
+// while holding `machine_lock` in `personal_machine_unlink`).
+#[tokio::test]
+async fn fix_0_concurrent_unlink_and_personal_list_completes_without_deadlock() {
+    let vps = TestHost::new("vps-fix0");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let host = Arc::clone(&vps.host);
+    let alfred_id = alfred.id.clone();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut handles = Vec::new();
+
+    for worker in 0..2usize {
+        let host = Arc::clone(&host);
+        let alfred_id = alfred_id.clone();
+        let tx = done_tx.clone();
+        handles.push(std::thread::spawn(move || {
+            let machine_host = format!("pc-conc-{worker}");
+            let base = (worker as u64 + 1) * 10_000;
+            for i in 0..20u64 {
+                let link_id = format!("link-conc-{worker}-{i}");
+                let carrier_id = format!("{:064x}", base + i);
+                host.personal_machine_link_with(
+                    &alfred_id,
+                    &machine_host,
+                    "PC",
+                    r"C:\Users\Tyler\repo",
+                    Some(&link_id),
+                    Some(&carrier_id),
+                    Some("windows"),
+                )
+                .unwrap();
+                let _ = host
+                    .personal_machine_sync_verified_at(
+                        &link_id,
+                        &carrier_id,
+                        None,
+                        MachineSyncRequest {
+                            clock_ms: Some(1_700_000_000_000 + i),
+                            ..Default::default()
+                        },
+                        1_700_000_000_000 + i,
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                host.personal_machine_unlink(&alfred_id, &machine_host).unwrap();
+            }
+            let _ = tx.send(());
+        }));
+    }
+
+    for _ in 0..2usize {
+        let host = Arc::clone(&host);
+        let alfred_id = alfred_id.clone();
+        let tx = done_tx.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..80 {
+                let list = host.personal_list().unwrap();
+                assert!(!list.is_empty());
+                let got = host.personal_get(&alfred_id).unwrap();
+                assert_eq!(got.id, alfred_id);
+            }
+            let _ = tx.send(());
+        }));
+    }
+    drop(done_tx);
+
+    for _ in 0..4 {
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("concurrent unlink and personal_list deadlocked");
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+
+// Guard (Fix 0b): break by moving `PersonalMachineSync` back into `Policy::PROTECTED`
+// or removing the early flat refusal in `Host::call` / `call_from_inner` / `call_from_local_linux_cli` in command.rs.
+#[tokio::test]
+async fn fix_0b_personal_machine_sync_is_not_signable_and_refused_at_every_entry() {
+    let vps = TestHost::new("vps-fix0b");
+    let intent = json!({ "cmd": "personal_machine_sync", "args": { "reports": [] } });
+    let cmd = crate::Command::from_json(intent.clone()).unwrap();
+
+    assert!(
+        !cmd.requires_provenance(),
+        "personal_machine_sync must never require or accept desktop provenance signatures"
+    );
+    assert!(
+        !crate::command::local_linux_cli_surface(&cmd),
+        "personal_machine_sync must never enter the Linux CLI surface"
+    );
+
+    let caller = crate::Caller::in_process(apex_core::GeneratedUiCapability::Unsupported);
+    for (label, res) in [
+        ("call", vps.host.call(cmd.clone()).await),
+        (
+            "call_with_client_capability",
+            vps.host
+                .call_with_client_capability(
+                    cmd.clone(),
+                    apex_core::GeneratedUiCapability::Unsupported,
+                )
+                .await,
+        ),
+        ("call_from", vps.host.call_from(cmd.clone(), caller.clone()).await),
+        (
+            "call_from_local_linux_cli",
+            vps.host
+                .call_from_local_linux_cli(cmd.clone(), caller.clone())
+                .await,
+        ),
+        (
+            "call_from_device",
+            vps.host
+                .call_from_device(
+                    intent.clone(),
+                    "f".repeat(64),
+                    "sess-0b".into(),
+                    1,
+                    apex_core::GeneratedUiCapability::Unsupported,
+                )
+                .await,
+        ),
+        (
+            "call_from_confined_device",
+            vps.host
+                .call_from_confined_device(
+                    intent,
+                    caller,
+                    Arc::new(|| panic!("check closure must never run for personal_machine_sync")),
+                )
+                .await,
+        ),
+        (
+            "call_assuming_verified_ui_for_test",
+            vps.host.call_assuming_verified_ui_for_test(cmd.clone()).await,
+        ),
+        (
+            "call_with_client_capability_assuming_verified_ui_for_test",
+            vps.host
+                .call_with_client_capability_assuming_verified_ui_for_test(
+                    cmd.clone(),
+                    apex_core::GeneratedUiCapability::Unsupported,
+                )
+                .await,
+        ),
+        (
+            "call_from_session_assuming_verified_ui_for_test",
+            vps.host
+                .call_from_session_assuming_verified_ui_for_test(cmd, "sess-0b-local")
+                .await,
+        ),
+    ] {
+        let err = res.expect_err(&format!("{label} must refuse personal_machine_sync"));
+        assert!(
+            err.contains("personal_machine_sync"),
+            "{label} returned unexpected error: {err}"
+        );
+    }
+}
+
+// Guard (Fix 1): break by returning `Err(e)` instead of `continue` on `reader.room(thread_id)` error
+// in `build_remote_projects_catalog` in personal_remote.rs.
+#[tokio::test]
+async fn fix_1_unreadable_room_is_skipped_when_building_project_catalog() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (_alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+
+    let make_work_room = |cwd: &str| crate::storage::SavedRoom {
+        cwd: Some(cwd.to_owned()),
+        mounts: vec![],
+        snapshot: apex_core::Room::new(vec![], apex_core::RoomOptions::default()).snapshot(),
+    };
+    pc.host
+        .store()
+        .save_room("good-room", &make_work_room(&project.cwd))
+        .unwrap();
+    let mut good_meta = pc.host.store().chat_meta("good-room").unwrap().unwrap_or_default();
+    good_meta.title = "Healthy Thread".into();
+    pc.host.store().save_chat_meta("good-room", &good_meta).unwrap();
+
+    pc.host
+        .store()
+        .save_room("corrupt-room", &make_work_room(&project.cwd))
+        .unwrap();
+    let hex_name: String = "corrupt-room".bytes().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(
+        pc.root.join("data").join("saved-chats-v1").join("rooms").join(format!("{hex_name}.json")),
+        b"{not valid json at all!!!",
+    )
+    .unwrap();
+
+    let pass = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], None, 1_700_000_000_000)
+        .unwrap();
+    let projects = pass.request.projects.unwrap();
+    assert_eq!(projects.len(), 1);
+    let ids: Vec<&str> = projects[0].threads.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["good-room"]);
+}
+
+// Guard (Fix 2): break by replacing `shorten_utf8_bytes(..., MAX_SYNC_TITLE_LEN, false)`
+// with `.chars().take(MAX_SYNC_TITLE_LEN)` in `build_remote_projects_catalog` in personal_remote.rs.
+#[tokio::test]
+async fn fix_2_multibyte_utf8_titles_names_and_reasons_stay_within_byte_limits() {
+    let sample = "🚀é".repeat(50); // 100 chars, 300 UTF-8 bytes
+    let cut_name = shorten_utf8_bytes(&sample, MAX_SYNC_NAME_LEN, false);
+    assert!(cut_name.len() <= MAX_SYNC_NAME_LEN);
+    assert!(!cut_name.is_empty());
+    let cut_reason = shorten_utf8_bytes(&"🔥é".repeat(300), MAX_SYNC_REASON_LEN, true);
+    assert!(cut_reason.len() <= MAX_SYNC_REASON_LEN);
+    assert!(!cut_reason.is_empty());
+
+    let vps = TestHost::new("vps-fix2");
+    let pc = TestHost::new("pc-fix2");
+    let alfred = vps.create_assistant("Alfred", "full");
+    let long_proj_name = "🚀é".repeat(45); // 90 chars, 270 bytes > MAX_SYNC_NAME_LEN (128)
+    let project = pc.save_workspace("ws-utf8", &long_proj_name, "utf8-repo");
+    add_saved_worker(&pc.host, "jigga", &"🔧ü".repeat(45), true); // 90 chars, 270 bytes > 128
+
+    let key = pc.host.personal_link_key(&alfred.id, "vps-fix2").unwrap();
+    let alfred_ep = "a".repeat(64);
+    let allow_dir = pc.root.join("allow-folder");
+    std::fs::create_dir_all(&allow_dir).unwrap();
+    vps.host
+        .personal_machine_link_with(
+            &alfred.id,
+            "pc-fix2",
+            "PC",
+            &project.cwd,
+            Some(&key.link_id),
+            Some(&key.public_id),
+            Some("windows"),
+        )
+        .unwrap();
+    pc.host
+        .personal_machine_allow_with_link(
+            &alfred.id,
+            "vps-fix2",
+            &allow_dir.to_string_lossy(),
+            Some(&key.link_id),
+            Some(&alfred_ep),
+            vec!["127.0.0.1:19999".into()],
+        )
+        .unwrap();
+    pc.host
+        .personal_remote_projects_set(
+            &alfred.id,
+            "vps-fix2",
+            vec![AllowedRemoteProject {
+                workspace_id: project.workspace_id.clone(),
+                cwd: project.cwd.clone(),
+                tools: RemoteProjectTools::Full,
+                name: None,
+            }],
+        )
+        .unwrap();
+
+    // Room with a multibyte worker display_name and a 140-char / 420-byte title (> 200 bytes).
+    let worker_cfg: apex_core::ParticipantConfig = serde_json::from_value(json!({
+        "id": "jigga",
+        "display_name": "🔧ü".repeat(45),
+        "persona": "",
+        "access": "full",
+        "backend": { "kind": "agent", "tool": "claude_code" },
+    }))
+    .unwrap();
+    let mut snapshot = apex_core::Room::new(vec![], apex_core::RoomOptions::default()).snapshot();
+    snapshot.participants.push(worker_cfg);
+    pc.host
+        .store()
+        .save_room(
+            "utf8-room",
+            &crate::storage::SavedRoom {
+                cwd: Some(project.cwd.clone()),
+                mounts: vec![],
+                snapshot,
+            },
+        )
+        .unwrap();
+    let mut meta = pc.host.store().chat_meta("utf8-room").unwrap().unwrap_or_default();
+    meta.title = "🔥ñ".repeat(70); // 140 chars, 420 bytes > MAX_SYNC_TITLE_LEN (200)
+    pc.host.store().save_chat_meta("utf8-room", &meta).unwrap();
+
+    // Also seed a refused inbox entry with an over-long multibyte refusal_reason (> 1000 bytes).
+    let t0 = 1_700_000_000_000u64;
+    let mut inbox = pc.host.store().personal_remote_inbox().unwrap().unwrap_or_default();
+    inbox.jobs.push(RemoteInboxJob {
+        link_id: key.link_id.clone(),
+        assistant_host_id: "vps-fix2".into(),
+        assistant_id: alfred.id.clone(),
+        job_id: "job-utf8-refuse".into(),
+        content_hash: "sha256:abc".into(),
+        disposition: RemoteInboxDisposition::Refused,
+        revision: 1,
+        confirmed_revision: 0,
+        rejected_revision: 0,
+        expires_at: t0 + REMOTE_JOB_TTL_MS,
+        reported_state: RemoteJobState::Refused,
+        accepted_at: None,
+        refusal_reason: Some("🔥é".repeat(300)),
+        machine_task_id: None,
+        thread_id: None,
+        run_id: None,
+        machine_status: None,
+        reported_cost_micros: None,
+        unknown_cost_turns: 0,
+        project: project.clone(),
+        mode: TaskMode::Isolated,
+        tools: RemoteProjectTools::Ask,
+        held_until_fresh_sync: false,
+        started: false,
+        accepted_boot_id: None,
+        updated_at: t0,
+    });
+    pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
+
+    let pass = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], None, t0)
+        .unwrap();
+    validate_sync_request(&pass.request).unwrap();
+    let projects = pass.request.projects.as_ref().unwrap();
+    assert!(projects[0].name.len() <= MAX_SYNC_NAME_LEN);
+    assert!(projects[0].agents[0].name.len() <= MAX_SYNC_NAME_LEN);
+    assert!(projects[0].threads[0].title.len() <= MAX_SYNC_TITLE_LEN);
+    assert!(projects[0].threads[0].workers[0].name.len() <= MAX_SYNC_NAME_LEN);
+    if let MachineSyncReport::Status { refusal_reason, .. } = &pass.request.reports[0] {
+        assert!(refusal_reason.as_ref().unwrap().len() <= MAX_SYNC_REASON_LEN);
+    } else {
+        panic!("expected status report");
+    }
+
+    // Accepted cleanly by Alfred's host.
+    vps.host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pass.request, t0, |_| Ok(()))
+        .unwrap();
+
+    // Receiver MUST STILL refuse over-byte titles and reasons!
+    let over_title_req = MachineSyncRequest {
+        projects: Some(vec![RemoteProjectInfo {
+            workspace_id: "ws-utf8".into(),
+            cwd: project.cwd.clone(),
+            name: "ok".into(),
+            tools: RemoteProjectTools::Full,
+            threads: vec![RemoteThreadInfo {
+                id: "t1".into(),
+                title: "é".repeat(101), // 101 chars, 202 bytes > 200
+                workers: vec![],
+            }],
+            agents: vec![],
+        }]),
+        clock_ms: Some(t0),
+        ..Default::default()
+    };
+    assert!(validate_sync_request(&over_title_req).is_err());
+
+    let over_reason_req = MachineSyncRequest {
+        reports: vec![MachineSyncReport::Status {
+            report_id: "status:j1:1".into(),
+            job_id: "j1".into(),
+            revision: 1,
+            state: RemoteJobState::Refused,
+            machine_task_id: None,
+            thread_id: None,
+            run_id: None,
+            machine_status: None,
+            accepted_at: None,
+            refusal_reason: Some("é".repeat(501)), // 501 chars, 1002 bytes > 1000
+            reported_cost_micros: None,
+            unknown_cost_turns: None,
+        }],
+        clock_ms: Some(t0),
+        ..Default::default()
+    };
+    assert!(validate_sync_request(&over_reason_req).is_err());
+}
+
+// Guard (Fix 3): break by raising `MACHINE_SYNC_JSON_BUDGET` above `MACHINE_MAX_FRAME_BYTES`,
+// removing `job.check_fits_wire_budget()?` in personal_worker.rs, or calling `job.mark_sent` before the budget check.
+#[tokio::test]
+async fn fix_3_sync_messages_stay_under_900kb_budget_and_oversized_single_job_refused() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+    let t0 = 1_700_000_000_000u64;
+
+    // Initial catalog sync so Alfred knows the project & worker.
+    let p0 = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0).unwrap();
+    let r0 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, p0.request, t0, |_| Ok(()))
+        .unwrap();
+    pc.host.personal_remote_apply_at(&key.link_id, r0, t0).unwrap();
+    let mut last_hash = p0.projects_hash;
+
+    // (a) Single job that could never fit is refused with a plain reason when Alfred saves it.
+    let sent = vps
+        .host
+        .personal_send(&alfred.id, "req-huge-job", "Run huge job")
+        .unwrap();
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            a.events
+                .iter_mut()
+                .find(|e| e.id == sent.event_id)
+                .unwrap()
+                .state = EventState::Done;
+            Ok(())
+        })
+        .unwrap();
+    let huge_err = vps
+        .host
+        .commit_resolved_personal_handoff(
+            &alfred.id,
+            &sent.event_id,
+            "x".repeat(MACHINE_SYNC_JSON_BUDGET),
+            project.clone(),
+            TaskDestination {
+                thread_id: None,
+                workers: vec!["jigga".into()],
+                new_thread: true,
+                new_thread_title: Some("Huge".into()),
+            },
+            TaskMode::Isolated,
+            "Starting huge".into(),
+        )
+        .unwrap_err();
+    assert!(huge_err.contains("too large"), "expected plain size refusal: {huge_err}");
+    assert!(vps.host.personal_get(&alfred.id).unwrap().remote_jobs.is_empty());
+
+    // (b) 64 jobs with long briefs (~30 KB each, ~1.9 MB total): each answer stays <= 900,000 bytes,
+    //     sets `more_jobs = true`, and ONLY calls `mark_sent` on jobs included in that answer!
+    let long_brief = "b".repeat(30_000);
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            for i in 0..64 {
+                a.remote_jobs.push(RemoteJob::new(NewRemoteJob {
+                    id: format!("job-big-{i:02}"),
+                    link_id: key.link_id.clone(),
+                    host_id: project.host_id.clone(),
+                    project: project.clone(),
+                    source_event_id: format!("ev-big-{i}"),
+                    delegation_id: format!("del-big-{i}"),
+                    announcement_id: format!("ann-big-{i}"),
+                    original_request: "Big".into(),
+                    brief: long_brief.clone(),
+                    destination: TaskDestination {
+                        thread_id: None,
+                        workers: vec!["jigga".into()],
+                        new_thread: true,
+                        new_thread_title: Some("Big".into()),
+                    },
+                    mode: TaskMode::Isolated,
+                    review_criteria: vec![],
+                    ceiling: AlfredCeiling {
+                        auto_start: true,
+                        read_only: false,
+                        local_only: false,
+                        allowed_endpoints: None,
+                        max_workers: 1,
+                        allowed_workers: vec!["jigga".into()],
+                        daily_limit_micros: None,
+                        spend_limit_micros: None,
+                        budget_day: None,
+                        unknown_cost_ok: true,
+                    },
+                    budget_day: None,
+                    spend_limit_micros: None,
+                    created_at: t0,
+                }));
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let p1 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&last_hash), t0 + 1_000)
+        .unwrap();
+    let r1 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, p1.request, t0 + 1_000, |_| Ok(()))
+        .unwrap();
+    assert!(json_byte_len(&r1) <= MACHINE_SYNC_JSON_BUDGET);
+    assert!(r1.more_jobs, "remaining jobs must request an immediate next pass");
+    assert!(!r1.jobs.is_empty() && r1.jobs.len() < 64);
+    let sent_in_r1: BTreeSet<String> = r1.jobs.iter().map(|j| j.id.clone()).collect();
+    let after_r1 = vps.host.personal_get(&alfred.id).unwrap();
+    for job in &after_r1.remote_jobs {
+        if sent_in_r1.contains(&job.id) {
+            assert_eq!(job.state, RemoteJobState::Sent);
+        } else {
+            assert_eq!(
+                job.state,
+                RemoteJobState::Waiting,
+                "mark_sent must NOT be called on job {} not in this answer",
+                job.id
+            );
+        }
+    }
+    pc.host.personal_remote_apply_at(&key.link_id, r1, t0 + 1_000).unwrap();
+
+    // Drain remaining jobs over immediate passes until all 64 are accepted on Alfred's host.
+    let mut t = t0 + 2_000;
+    for _ in 0..8 {
+        let p = pc
+            .host
+            .personal_remote_outbox_at(&key.link_id, &[], Some(&last_hash), t)
+            .unwrap();
+        assert!(json_byte_len(&p.request) <= MACHINE_SYNC_JSON_BUDGET);
+        let r = vps
+            .host
+            .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, p.request, t, |_| Ok(()))
+            .unwrap();
+        assert!(json_byte_len(&r) <= MACHINE_SYNC_JSON_BUDGET);
+        let more = r.more_jobs;
+        pc.host.personal_remote_apply_at(&key.link_id, r, t).unwrap();
+        t += 100;
+        if !more && pc.host.personal_remote_inbox().unwrap().jobs.len() == 64 {
+            break;
+        }
+    }
+    assert_eq!(pc.host.personal_remote_inbox().unwrap().jobs.len(), 64);
+    // Confirm the final batch of Accepted status reports.
+    let pf = pc.host.personal_remote_outbox_at(&key.link_id, &[], Some(&last_hash), t).unwrap();
+    let rf = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pf.request, t, |_| Ok(()))
+        .unwrap();
+    pc.host.personal_remote_apply_at(&key.link_id, rf, t).unwrap();
+    t += 100;
+
+    // (c) 64 reports of 16,000 bytes (~1.03 MB total): split cleanly under 900,000 bytes with has_more!
+    let big_text = "r".repeat(MAX_SYNC_REPORT_TEXT_LEN);
+    for i in 0..64 {
+        pc.host
+            .personal_remote_queue_receipt(
+                &key.link_id,
+                MachineSyncReport::Result {
+                    report_id: format!("res-big-{i:02}"),
+                    job_id: "job-big-00".into(),
+                    receipt_id: format!("rc-big-{i:02}"),
+                    run_id: Some("run-1".into()),
+                    accepted_at: Some(t0 + 1_000),
+                    text: big_text.clone(),
+                },
+            )
+            .unwrap();
+    }
+    let pr1 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&last_hash), t)
+        .unwrap();
+    assert!(json_byte_len(&pr1.request) <= MACHINE_SYNC_JSON_BUDGET);
+    assert!(pr1.has_more, "64 x 16KB reports must split into an immediate next pass");
+    assert!(!pr1.request.reports.is_empty() && pr1.request.reports.len() < 64);
+    let rr1 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pr1.request, t, |_| Ok(()))
+        .unwrap();
+    pc.host.personal_remote_apply_at(&key.link_id, rr1, t).unwrap();
+    t += 100;
+
+    let pr2 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&last_hash), t)
+        .unwrap();
+    assert!(json_byte_len(&pr2.request) <= MACHINE_SYNC_JSON_BUDGET);
+    assert!(!pr2.has_more);
+    let rr2 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, pr2.request, t, |_| Ok(()))
+        .unwrap();
+    pc.host.personal_remote_apply_at(&key.link_id, rr2, t).unwrap();
+    assert!(pc.host.personal_remote_inbox().unwrap().pending_receipts.is_empty());
+
+    // (d) Project list exceeding 900,000 bytes drops threads from the end and sets `projectsShortened: true`.
+    let workers: Vec<apex_core::ParticipantConfig> = (0..MAX_SYNC_WORKERS_PER_THREAD)
+        .map(|w| {
+            serde_json::from_value(json!({
+                "id": format!("worker-{w:02}"),
+                "display_name": format!("W{w:02}-{}", "a".repeat(115)),
+                "persona": "",
+                "access": "full",
+                "backend": { "kind": "agent", "tool": "claude_code" },
+            }))
+            .unwrap()
+        })
+        .collect();
+    for idx in 0..190usize {
+        let mut snapshot = apex_core::Room::new(vec![], apex_core::RoomOptions::default()).snapshot();
+        snapshot.participants = workers.clone();
+        let rid = format!("big-room-{idx:03}");
+        pc.host
+            .store()
+            .save_room(
+                &rid,
+                &crate::storage::SavedRoom {
+                    cwd: Some(project.cwd.clone()),
+                    mounts: vec![],
+                    snapshot,
+                },
+            )
+            .unwrap();
+        let mut meta = pc.host.store().chat_meta(&rid).unwrap().unwrap_or_default();
+        meta.title = format!("Room-{idx:03}-{}", "t".repeat(170));
+        pc.host.store().save_chat_meta(&rid, &meta).unwrap();
+    }
+    let t_cat = t + REMOTE_PROJECTS_REBUILD_INTERVAL_MS + 100;
+    let p_cat = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&last_hash), t_cat)
+        .unwrap();
+    assert!(json_byte_len(&p_cat.request) <= MACHINE_SYNC_JSON_BUDGET);
+    assert!(p_cat.request.projects_shortened);
+    let sent_threads = &p_cat.request.projects.as_ref().unwrap()[0].threads;
+    assert!(sent_threads.len() < 190 && !sent_threads.is_empty());
+    assert_eq!(sent_threads[0].id, "big-room-000", "threads must be dropped from the end");
+    assert_ne!(
+        sent_threads.last().unwrap().id,
+        "big-room-189",
+        "trailing threads must be dropped to fit budget"
+    );
+    validate_sync_request(&p_cat.request).unwrap();
+    last_hash = p_cat.projects_hash;
+    let _ = last_hash;
+}
+
+// Guard (Fix 4): break by returning `Err` on cross-link/unknown reports in `personal_machine_sync_verified_at`
+// or removing `sort_by_key` rotation in `personal_remote_outbox_at`.
+#[tokio::test]
+async fn fix_4_bad_reports_rejected_without_blocking_link_and_clock_skew_retried_without_starving() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+    let t0 = 1_700_000_000_000u64;
+
+    // Link a second machine `mac_link` on Alfred.
+    let mac_link = "link-mac-fix4";
+    let mac_carrier = "4".repeat(64);
+    vps.host
+        .personal_machine_link_with(
+            &alfred.id,
+            "mac-fix4",
+            "Mac",
+            "/Users/tyler/repo",
+            Some(mac_link),
+            Some(&mac_carrier),
+            Some("macos"),
+        )
+        .unwrap();
+
+    // (a) Unknown job vs another link's job return the EXACT same response (nothing revealed),
+    //     and `confirmed_stop_ids` belonging elsewhere are ignored without failing.
+    let mut pc_job = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "pc-secret-job", &project, t0, TaskMode::Isolated);
+    pc_job.mark_sent(t0 + 100).unwrap();
+    let _ = pc_job.request_stop(t0 + 200).unwrap();
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            a.remote_jobs[0] = pc_job.clone();
+            Ok(())
+        })
+        .unwrap();
+
+    let make_probe = |job_id: &str| MachineSyncRequest {
+        reports: vec![MachineSyncReport::Result {
+            report_id: "rep-probe".into(),
+            job_id: job_id.into(),
+            receipt_id: "rc-probe".into(),
+            run_id: None,
+            accepted_at: Some(t0 + 150),
+            text: "Forged".into(),
+        }],
+        confirmed_stop_ids: vec![job_id.into()],
+        clock_ms: Some(t0 + 300),
+        ..Default::default()
+    };
+    let resp_other = vps
+        .host
+        .personal_machine_sync_verified_at(mac_link, &mac_carrier, None, make_probe("pc-secret-job"), t0 + 300, |_| Ok(()))
+        .unwrap();
+    let resp_unknown = vps
+        .host
+        .personal_machine_sync_verified_at(mac_link, &mac_carrier, None, make_probe("no-such-job"), t0 + 300, |_| Ok(()))
+        .unwrap();
+    assert_eq!(resp_other.rejected_report_ids, vec!["rep-probe".to_string()]);
+    assert_eq!(resp_unknown.rejected_report_ids, vec!["rep-probe".to_string()]);
+    assert_eq!(resp_other.confirmed_report_ids, resp_unknown.confirmed_report_ids);
+    assert_eq!(resp_other.stops, resp_unknown.stops);
+    assert_eq!(resp_other.jobs, resp_unknown.jobs);
+    // pc-secret-job was completely untouched by mac_link's report and confirmed_stop_id!
+    let after_probe = vps.host.personal_get(&alfred.id).unwrap();
+    assert_eq!(after_probe.remote_jobs[0].state, RemoteJobState::Sent);
+    assert!(after_probe.remote_jobs[0].stop_confirmed_at.is_none());
+    assert!(!after_probe.messages.iter().any(|m| m.text.contains("Forged")));
+
+    // (b) One refused status update + one unknown-job receipt + one valid update in the SAME sync:
+    //     valid update applies & confirms, bad ones go to `rejectedReportIds`, machine keeps them
+    //     marked rejected and never re-sends them!
+    let mut j_bad = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "job-bad-status", &project, t0, TaskMode::Isolated);
+    let mut j_good = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "job-good-status", &project, t0, TaskMode::Isolated);
+    j_bad.mark_sent(t0 + 100).unwrap();
+    j_good.mark_sent(t0 + 100).unwrap();
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            a.remote_jobs = vec![j_bad.clone(), j_good.clone()];
+            Ok(())
+        })
+        .unwrap();
+
+    // Seed PC inbox with a bad Settled status (accepted_at: None -> refused by apply_status_update!),
+    // a valid Accepted status for j_good, and a Result receipt for an unknown job.
+    let mut inbox = PersonalRemoteInbox::default();
+    inbox.jobs.push(RemoteInboxJob {
+        link_id: key.link_id.clone(),
+        assistant_host_id: "vps".into(),
+        assistant_id: alfred.id.clone(),
+        job_id: "job-bad-status".into(),
+        content_hash: j_bad.content_hash.clone(),
+        disposition: RemoteInboxDisposition::Accepted,
+        revision: 1,
+        confirmed_revision: 0,
+        rejected_revision: 0,
+        expires_at: j_bad.expires_at,
+        reported_state: RemoteJobState::Settled,
+        accepted_at: None, // Invalid Sent -> Settled without accepted_at!
+        refusal_reason: None,
+        machine_task_id: None,
+        thread_id: None,
+        run_id: None,
+        machine_status: Some(TaskStatus::Done),
+        reported_cost_micros: None,
+        unknown_cost_turns: 0,
+        project: project.clone(),
+        mode: TaskMode::Isolated,
+        tools: RemoteProjectTools::Full,
+        held_until_fresh_sync: false,
+        started: false,
+        accepted_boot_id: None,
+        updated_at: t0 + 200,
+    });
+    inbox.jobs.push(RemoteInboxJob {
+        link_id: key.link_id.clone(),
+        assistant_host_id: "vps".into(),
+        assistant_id: alfred.id.clone(),
+        job_id: "job-good-status".into(),
+        content_hash: j_good.content_hash.clone(),
+        disposition: RemoteInboxDisposition::Accepted,
+        revision: 1,
+        confirmed_revision: 0,
+        rejected_revision: 0,
+        expires_at: j_good.expires_at,
+        reported_state: RemoteJobState::Accepted,
+        accepted_at: Some(t0 + 200),
+        refusal_reason: None,
+        machine_task_id: None,
+        thread_id: None,
+        run_id: None,
+        machine_status: Some(TaskStatus::Queued),
+        reported_cost_micros: None,
+        unknown_cost_turns: 0,
+        project: project.clone(),
+        mode: TaskMode::Isolated,
+        tools: RemoteProjectTools::Full,
+        held_until_fresh_sync: false,
+        started: false,
+        accepted_boot_id: None,
+        updated_at: t0 + 200,
+    });
+    inbox.pending_receipts.push(RemotePendingReceipt {
+        link_id: key.link_id.clone(),
+        report: MachineSyncReport::Result {
+            report_id: "res-unknown-job".into(),
+            job_id: "missing-job".into(),
+            receipt_id: "rc-missing".into(),
+            run_id: None,
+            accepted_at: Some(t0 + 200),
+            text: "Orphan result".into(),
+        },
+        rejected: false,
+        rejected_at: None,
+    });
+    pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
+
+    let p1 = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0 + 300).unwrap();
+    let hash = p1.projects_hash.clone();
+    assert_eq!(p1.request.reports.len(), 3);
+    let r1 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, p1.request, t0 + 300, |_| Ok(()))
+        .unwrap();
+    assert_eq!(r1.confirmed_report_ids, vec!["status:job-good-status:1".to_string()]);
+    assert!(r1.rejected_report_ids.contains(&"status:job-bad-status:1".to_string()));
+    assert!(r1.rejected_report_ids.contains(&"res-unknown-job".to_string()));
+    let alfred_mid = vps.host.personal_get(&alfred.id).unwrap();
+    assert_eq!(alfred_mid.remote_jobs[0].state, RemoteJobState::Sent);
+    assert_eq!(alfred_mid.remote_jobs[0].machine_revision, 0);
+    assert_eq!(alfred_mid.remote_jobs[1].state, RemoteJobState::Accepted);
+
+    pc.host.personal_remote_apply_at(&key.link_id, r1, t0 + 300).unwrap();
+    let pc_inbox = pc.host.personal_remote_inbox().unwrap();
+    // Machine kept BOTH rejected items marked rejected...
+    let bad_entry = pc_inbox.jobs.iter().find(|j| j.job_id == "job-bad-status").unwrap();
+    assert_eq!(bad_entry.rejected_revision, 1);
+    let bad_receipt = pc_inbox
+        .pending_receipts
+        .iter()
+        .find(|p| p.report.report_id() == "res-unknown-job")
+        .unwrap();
+    assert!(bad_receipt.rejected);
+    // ...and NEVER sends them again!
+    let p2 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&hash), t0 + 400)
+        .unwrap();
+    assert!(p2.request.reports.is_empty(), "rejected reports must not be sent again");
+
+    // (c) 64 clock-skewed reports are NOT rejected and do NOT prevent a 65th non-skewed report
+    //     from being sent and confirmed; once clock is fixed, skewed reports succeed!
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            // Keep job-good-status (already Accepted!), add 64 Sent jobs for skewed first-time acceptance.
+            a.remote_jobs.retain(|j| j.id == "job-good-status");
+            for i in 0..64 {
+                let mut j = RemoteJob::new(NewRemoteJob {
+                    id: format!("job-skew-{i:02}"),
+                    link_id: key.link_id.clone(),
+                    host_id: project.host_id.clone(),
+                    project: project.clone(),
+                    source_event_id: format!("ev-sk-{i}"),
+                    delegation_id: format!("del-sk-{i}"),
+                    announcement_id: format!("ann-sk-{i}"),
+                    original_request: "Skew".into(),
+                    brief: "Skew".into(),
+                    destination: TaskDestination {
+                        thread_id: None,
+                        workers: vec!["jigga".into()],
+                        new_thread: true,
+                        new_thread_title: Some("Skew".into()),
+                    },
+                    mode: TaskMode::Isolated,
+                    review_criteria: vec![],
+                    ceiling: AlfredCeiling::default(),
+                    budget_day: None,
+                    spend_limit_micros: None,
+                    created_at: t0,
+                });
+                j.mark_sent(t0 + 100).unwrap();
+                a.remote_jobs.push(j);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut skew_inbox = PersonalRemoteInbox::default();
+    for i in 0..64 {
+        skew_inbox.jobs.push(RemoteInboxJob {
+            link_id: key.link_id.clone(),
+            assistant_host_id: "vps".into(),
+            assistant_id: alfred.id.clone(),
+            job_id: format!("job-skew-{i:02}"),
+            content_hash: format!("sha256:sk-{i}"),
+            disposition: RemoteInboxDisposition::Accepted,
+            revision: 1,
+            confirmed_revision: 0,
+            rejected_revision: 0,
+            expires_at: t0 + REMOTE_JOB_TTL_MS,
+            reported_state: RemoteJobState::Accepted,
+            accepted_at: Some(t0 + 200),
+            refusal_reason: None,
+            machine_task_id: None,
+            thread_id: None,
+            run_id: None,
+            machine_status: Some(TaskStatus::Queued),
+            reported_cost_micros: None,
+            unknown_cost_turns: 0,
+            project: project.clone(),
+            mode: TaskMode::Isolated,
+            tools: RemoteProjectTools::Full,
+            held_until_fresh_sync: false,
+            started: false,
+            accepted_boot_id: None,
+            updated_at: t0 + 200,
+        });
+    }
+    // 65th report: Result for ALREADY Accepted `job-good-status` (not blocked by clock skew!).
+    skew_inbox.pending_receipts.push(RemotePendingReceipt {
+        link_id: key.link_id.clone(),
+        report: MachineSyncReport::Result {
+            report_id: "res-good-unblocked".into(),
+            job_id: "job-good-status".into(),
+            receipt_id: "rc-good-unblocked".into(),
+            run_id: Some("run-g".into()),
+            accepted_at: Some(t0 + 200),
+            text: "Good job finished!".into(),
+        },
+        rejected: false,
+        rejected_at: None,
+    });
+    pc.host.store().save_personal_remote_inbox(&skew_inbox).unwrap();
+
+    let skewed_pc_clock = t0 + MAX_CLOCK_SKEW_MS + 60_000;
+    let ps1 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&hash), skewed_pc_clock)
+        .unwrap();
+    assert_eq!(ps1.request.reports.len(), MAX_SYNC_REPORTS);
+    assert!(ps1.has_more);
+    let rs1 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, ps1.request, t0 + 500, |_| Ok(()))
+        .unwrap();
+    assert!(
+        rs1.rejected_report_ids.is_empty(),
+        "clock-skewed reports must NOT be rejected: {:?}",
+        rs1.rejected_report_ids
+    );
+    pc.host.personal_remote_apply_at(&key.link_id, rs1, t0 + 500).unwrap();
+
+    // Pass 2 (still skewed): the 65th non-skewed report MUST rotate to the front and be confirmed!
+    let ps2 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&hash), skewed_pc_clock + 100)
+        .unwrap();
+    assert!(
+        ps2.request
+            .reports
+            .iter()
+            .any(|r| r.report_id() == "res-good-unblocked"),
+        "clock-skewed reports must not starve the 65th report"
+    );
+    let rs2 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, ps2.request, t0 + 600, |_| Ok(()))
+        .unwrap();
+    assert!(rs2.confirmed_report_ids.contains(&"res-good-unblocked".to_string()));
+    assert!(rs2.rejected_report_ids.is_empty());
+    pc.host.personal_remote_apply_at(&key.link_id, rs2, t0 + 600).unwrap();
+
+    // Once clock skew clears, the 64 held-back reports ARE retried and confirmed!
+    let ps3 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&hash), t0 + 1_000)
+        .unwrap();
+    let rs3 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, ps3.request, t0 + 1_000, |_| Ok(()))
+        .unwrap();
+    assert_eq!(rs3.confirmed_report_ids.len(), 64);
+    assert!(rs3.rejected_report_ids.is_empty());
+}
+
+// Guard (Fix 5): break by removing `if !response.more_stops` in `personal_remote_apply_at`
+// or removing `job.stop_confirmed_at.is_some()` check in `personal_machine_sync_verified_at`.
+#[tokio::test]
+async fn fix_5_more_stops_holds_jobs_and_drains_over_64_accepted_stops() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+    let t0 = 1_700_000_000_000u64;
+
+    // Seed 70 Accepted jobs on both VPS and PC, plus 1 brand-new Waiting job on VPS.
+    let mut inbox = PersonalRemoteInbox::default();
+    vps.host
+        .change_assistant(&alfred.id, |a| {
+            for i in 0..70 {
+                let id = format!("stop-acc-{i:02}");
+                let mut job = RemoteJob::new(NewRemoteJob {
+                    id: id.clone(),
+                    link_id: key.link_id.clone(),
+                    host_id: project.host_id.clone(),
+                    project: project.clone(),
+                    source_event_id: format!("ev-{id}"),
+                    delegation_id: format!("del-{id}"),
+                    announcement_id: format!("ann-{id}"),
+                    original_request: "Work".into(),
+                    brief: "Work".into(),
+                    destination: TaskDestination {
+                        thread_id: None,
+                        workers: vec!["jigga".into()],
+                        new_thread: true,
+                        new_thread_title: Some("Work".into()),
+                    },
+                    mode: TaskMode::Isolated,
+                    review_criteria: vec![],
+                    ceiling: AlfredCeiling {
+                        auto_start: true,
+                        read_only: false,
+                        local_only: false,
+                        allowed_endpoints: None,
+                        max_workers: 1,
+                        allowed_workers: vec!["jigga".into()],
+                        daily_limit_micros: None,
+                        spend_limit_micros: None,
+                        budget_day: None,
+                        unknown_cost_ok: true,
+                    },
+                    budget_day: None,
+                    spend_limit_micros: None,
+                    created_at: t0,
+                });
+                job.mark_sent(t0 + 100).unwrap();
+                job.apply_status_update(RemoteStatusUpdate {
+                    revision: 1,
+                    state: RemoteJobState::Accepted,
+                    machine_task_id: None,
+                    thread_id: None,
+                    run_id: None,
+                    machine_status: Some(TaskStatus::Queued),
+                    accepted_at: Some(t0 + 200),
+                    refusal_reason: None,
+                    reported_cost_micros: None,
+                    unknown_cost_turns: None,
+                })
+                .unwrap();
+                job.request_stop(t0 + 500).unwrap();
+                inbox.jobs.push(RemoteInboxJob {
+                    link_id: key.link_id.clone(),
+                    assistant_host_id: "vps".into(),
+                    assistant_id: alfred.id.clone(),
+                    job_id: id,
+                    content_hash: job.content_hash.clone(),
+                    disposition: RemoteInboxDisposition::Accepted,
+                    revision: 1,
+                    confirmed_revision: 1,
+                    rejected_revision: 0,
+                    expires_at: job.expires_at,
+                    reported_state: RemoteJobState::Accepted,
+                    accepted_at: Some(t0 + 200),
+                    refusal_reason: None,
+                    machine_task_id: None,
+                    thread_id: None,
+                    run_id: None,
+                    machine_status: Some(TaskStatus::Queued),
+                    reported_cost_micros: None,
+                    unknown_cost_turns: 0,
+                    project: project.clone(),
+                    mode: TaskMode::Isolated,
+                    tools: RemoteProjectTools::Full,
+                    held_until_fresh_sync: true,
+                    started: false,
+                    accepted_boot_id: Some("previous-boot".into()),
+                    updated_at: t0 + 200,
+                });
+                a.remote_jobs.push(job);
+            }
+            Ok(())
+        })
+        .unwrap();
+    // Pre-existing unconfirmed stop tombstone not in the first 64 stops.
+    inbox.stopped_jobs.push(RemoteStopTombstone {
+        link_id: key.link_id.clone(),
+        job_id: "pre-existing-unknown-stop".into(),
+        stopped_at: t0 + 400,
+        confirmed: false,
+        expires_at: Some(t0 + REMOTE_JOB_TTL_MS),
+    });
+    pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
+
+    // Brand-new waiting job on VPS: must NOT be offered while `moreStops` is true!
+    let waiting_job = queue_job_on_vps(&vps, &alfred.id, &key.link_id, "job-new-after-stops", &project, t0 + 600, TaskMode::Isolated);
+
+    // Restart PC so all 70 accepted jobs are held across restart.
+    let pc2 = Host::new(
+        HostPaths {
+            data: pc.root.join("data"),
+            downloads: None,
+        },
+        tokio::runtime::Handle::current(),
+    );
+
+    // Pass 1: VPS sends 64 stops, sets moreStops=true, offers ZERO jobs.
+    let p1 = pc2.personal_remote_outbox_at(&key.link_id, &[], None, t0 + 1_000).unwrap();
+    let hash = p1.projects_hash.clone();
+    // Clear pre-existing-unknown-stop from Pass 1's confirmed_stop_ids to test missing-stop preservation.
+    let mut req1 = p1.request;
+    req1.confirmed_stop_ids.clear();
+    let r1 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, req1, t0 + 1_000, |_| Ok(()))
+        .unwrap();
+    assert_eq!(r1.stops.len(), MAX_SYNC_STOPS_PER_RESPONSE);
+    assert!(r1.more_stops, "moreStops must be true when > 64 stops are waiting");
+    assert!(r1.jobs.is_empty(), "no job may be offered while moreStops is true");
+    assert_eq!(
+        vps.host
+            .personal_get(&alfred.id)
+            .unwrap()
+            .remote_jobs
+            .iter()
+            .find(|j| j.id == waiting_job.id)
+            .unwrap()
+            .state,
+        RemoteJobState::Waiting
+    );
+
+    // Even if a peer sends jobs alongside moreStops=true, PC must NOT accept them or release held jobs!
+    let mut r1_with_sneaky_job = r1.clone();
+    r1_with_sneaky_job.jobs.push(waiting_job.clone());
+    let o1 = pc2
+        .personal_remote_apply_at(&key.link_id, r1_with_sneaky_job, t0 + 1_000)
+        .unwrap();
+    assert!(o1.accepted_job_ids.is_empty(), "no job may be accepted while moreStops is true");
+
+    let inbox_after_1 = pc2.personal_remote_inbox().unwrap();
+    let held_69 = inbox_after_1.jobs.iter().find(|j| j.job_id == "stop-acc-69").unwrap();
+    assert!(
+        held_69.held_until_fresh_sync,
+        "held job left out of first 64 stops must NOT be released while moreStops is true"
+    );
+    let tomb_pre = inbox_after_1
+        .stopped_jobs
+        .iter()
+        .find(|s| s.job_id == "pre-existing-unknown-stop")
+        .unwrap();
+    assert!(
+        !tomb_pre.confirmed,
+        "missing stop record must NOT be marked confirmed while moreStops is true"
+    );
+
+    // Pass 2: PC confirms the 64 received stops -> VPS drops confirmed Accepted stops and sends remaining 6!
+    let p2 = pc2
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&hash), t0 + 2_000)
+        .unwrap();
+    assert!(p2.request.confirmed_stop_ids.len() >= 64);
+    let r2 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, p2.request, t0 + 2_000, |_| Ok(()))
+        .unwrap();
+    assert!(!r2.more_stops, "second pass must finish remaining stops");
+    assert_eq!(r2.stops.len(), 6, "host must send the exact 6 remaining stops on pass 2");
+    assert!(
+        r2.stops.iter().all(|s| !r1.stops.iter().any(|old| old.job_id == s.job_id)),
+        "host must send different stops on pass 2 after Accepted stops were confirmed"
+    );
+    assert_eq!(r2.jobs.len(), 1);
+    assert_eq!(r2.jobs[0].id, waiting_job.id);
+    let o2 = pc2.personal_remote_apply_at(&key.link_id, r2, t0 + 2_000).unwrap();
+    assert_eq!(o2.accepted_job_ids, vec![waiting_job.id]);
+    let inbox_after_2 = pc2.personal_remote_inbox().unwrap();
+    let job_69 = inbox_after_2.jobs.iter().find(|j| j.job_id == "stop-acc-69").unwrap();
+    assert_eq!(job_69.disposition, RemoteInboxDisposition::Stopped);
+    let tomb_pre_after_2 = inbox_after_2
+        .stopped_jobs
+        .iter()
+        .find(|s| s.job_id == "pre-existing-unknown-stop")
+        .unwrap();
+    assert!(tomb_pre_after_2.confirmed);
+
+    // Pass 3: PC confirms remaining stops -> VPS returns zero stops and moreStops=false; passes end!
+    let p3 = pc2
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&hash), t0 + 3_000)
+        .unwrap();
+    let r3 = vps
+        .host
+        .personal_machine_sync_verified_at(&key.link_id, &key.public_id, None, p3.request, t0 + 3_000, |_| Ok(()))
+        .unwrap();
+    assert!(r3.stops.is_empty());
+    assert!(!r3.more_stops);
+}
+
+// Guard (Fix 6): break by removing `prune_remote_inbox` calls in `personal_remote_outbox_at` and
+// `personal_remote_apply_at`, or removing `+ MAX_CLOCK_SKEW_MS` in `RemoteInboxJob::prune_after_ms`.
+#[tokio::test]
+async fn fix_6_inbox_prunes_settled_entries_and_confirmed_stops_only_after_expiry_plus_skew() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (_alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+    let t0 = 1_700_000_000_000u64;
+    let exp = t0 + REMOTE_JOB_TTL_MS;
+
+    // Confirm `personal_remote_apply_at` persists `expires_at` on accepted entries.
+    let offered = RemoteJob::new(NewRemoteJob {
+        id: "job-save-exp".into(),
+        link_id: key.link_id.clone(),
+        host_id: "pc".into(),
+        project: project.clone(),
+        source_event_id: "ev-exp".into(),
+        delegation_id: "del-exp".into(),
+        announcement_id: "ann-exp".into(),
+        original_request: "Work".into(),
+        brief: "Work".into(),
+        destination: TaskDestination {
+            thread_id: None,
+            workers: vec!["jigga".into()],
+            new_thread: true,
+            new_thread_title: Some("Work".into()),
+        },
+        mode: TaskMode::Isolated,
+        review_criteria: vec![],
+        ceiling: AlfredCeiling {
+            auto_start: true,
+            read_only: false,
+            local_only: false,
+            allowed_endpoints: None,
+            max_workers: 1,
+            allowed_workers: vec!["jigga".into()],
+            daily_limit_micros: None,
+            spend_limit_micros: None,
+            budget_day: None,
+            unknown_cost_ok: true,
+        },
+        budget_day: None,
+        spend_limit_micros: None,
+        created_at: t0,
+    });
+    pc.host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![offered],
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    let saved_exp = pc.host.personal_remote_inbox().unwrap().jobs[0].expires_at;
+    assert_eq!(saved_exp, exp, "expires_at must be saved with the inbox entry");
+
+    // Seed all pruning cases directly into the inbox.
+    let make_entry = |id: &str, disp: RemoteInboxDisposition, state: RemoteJobState, rev: u64, conf: u64, rej: u64| RemoteInboxJob {
+        link_id: key.link_id.clone(),
+        assistant_host_id: "vps".into(),
+        assistant_id: "asst-1".into(),
+        job_id: id.into(),
+        content_hash: format!("sha256:{id}"),
+        disposition: disp,
+        revision: rev,
+        confirmed_revision: conf,
+        rejected_revision: rej,
+        expires_at: exp,
+        reported_state: state,
+        accepted_at: None,
+        refusal_reason: None,
+        machine_task_id: None,
+        thread_id: None,
+        run_id: None,
+        machine_status: None,
+        reported_cost_micros: None,
+        unknown_cost_turns: 0,
+        project: project.clone(),
+        mode: TaskMode::Isolated,
+        tools: RemoteProjectTools::Full,
+        held_until_fresh_sync: false,
+        started: false,
+        accepted_boot_id: None,
+        updated_at: t0,
+    };
+    let inbox = PersonalRemoteInbox {
+        jobs: vec![
+            make_entry("fin-confirmed", RemoteInboxDisposition::Refused, RemoteJobState::Refused, 1, 1, 0),
+            make_entry("fin-rejected", RemoteInboxDisposition::Stopped, RemoteJobState::Stopped, 1, 0, 1),
+            make_entry("fin-unconfirmed", RemoteInboxDisposition::Refused, RemoteJobState::Refused, 2, 1, 0),
+            make_entry("still-running", RemoteInboxDisposition::Accepted, RemoteJobState::Accepted, 1, 1, 0),
+        ],
+        stopped_jobs: vec![
+            RemoteStopTombstone {
+                link_id: key.link_id.clone(),
+                job_id: "stop-known-conf".into(),
+                stopped_at: t0,
+                confirmed: true,
+                expires_at: Some(exp),
+            },
+            RemoteStopTombstone {
+                link_id: key.link_id.clone(),
+                job_id: "stop-unknown-conf".into(),
+                stopped_at: t0 + 10_000,
+                confirmed: true,
+                expires_at: None,
+            },
+            RemoteStopTombstone {
+                link_id: key.link_id.clone(),
+                job_id: "stop-unconfirmed".into(),
+                stopped_at: t0,
+                confirmed: false,
+                expires_at: Some(exp),
+            },
+        ],
+        pending_receipts: vec![],
+        alfred_paused: BTreeMap::new(),
+    };
+    pc.host.store().save_personal_remote_inbox(&inbox).unwrap();
+
+    // 1 ms before expires_at + MAX_CLOCK_SKEW_MS: NOTHING may be pruned yet!
+    let _ = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], None, exp + MAX_CLOCK_SKEW_MS - 1)
+        .unwrap();
+    let before = pc.host.personal_remote_inbox().unwrap();
+    assert_eq!(before.jobs.len(), 4);
+    assert_eq!(before.stopped_jobs.len(), 3);
+
+    // At expires_at + MAX_CLOCK_SKEW_MS: finished confirmed/rejected jobs & known confirmed stop drop!
+    let _ = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], None, exp + MAX_CLOCK_SKEW_MS)
+        .unwrap();
+    let mid = pc.host.personal_remote_inbox().unwrap();
+    let mid_job_ids: Vec<&str> = mid.jobs.iter().map(|j| j.job_id.as_str()).collect();
+    assert_eq!(mid_job_ids, vec!["fin-unconfirmed", "still-running"]);
+    let mid_stop_ids: Vec<&str> = mid.stopped_jobs.iter().map(|s| s.job_id.as_str()).collect();
+    assert_eq!(mid_stop_ids, vec!["stop-unknown-conf", "stop-unconfirmed"]);
+
+    // At stopped_at + REMOTE_JOB_TTL_MS + MAX_CLOCK_SKEW_MS: unknown confirmed stop drops too!
+    let _ = pc
+        .host
+        .personal_remote_outbox_at(
+            &key.link_id,
+            &[],
+            None,
+            t0 + 10_000 + REMOTE_JOB_TTL_MS + MAX_CLOCK_SKEW_MS,
+        )
+        .unwrap();
+    let end = pc.host.personal_remote_inbox().unwrap();
+    let end_stop_ids: Vec<&str> = end.stopped_jobs.iter().map(|s| s.job_id.as_str()).collect();
+    assert_eq!(end_stop_ids, vec!["stop-unconfirmed"]);
+    assert_eq!(end.jobs.len(), 2);
+}
+
+// Guard (Fix 7): break by always setting `should_rebuild = true` in `personal_remote_outbox_at`,
+// or nesting the `saved_ids` loop inside `allowed_projects` in `build_remote_projects_catalog`.
+#[tokio::test]
+async fn fix_7_project_catalog_cached_per_link_reads_each_room_once_and_zero_when_unchanged() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (alfred, proj_a, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+    let proj_b = pc.save_workspace("ws-b", "other-repo", "other-repo");
+    pc.host
+        .personal_remote_projects_set(
+            &alfred.id,
+            "vps",
+            vec![
+                AllowedRemoteProject {
+                    workspace_id: proj_a.workspace_id.clone(),
+                    cwd: proj_a.cwd.clone(),
+                    tools: RemoteProjectTools::Full,
+                    name: Some("apex-deck".into()),
+                },
+                AllowedRemoteProject {
+                    workspace_id: proj_b.workspace_id.clone(),
+                    cwd: proj_b.cwd.clone(),
+                    tools: RemoteProjectTools::Ask,
+                    name: Some("other-repo".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+    let save_work = |id: &str, cwd: &str, title: &str| {
+        let saved = crate::storage::SavedRoom {
+            cwd: Some(cwd.to_owned()),
+            mounts: vec![],
+            snapshot: apex_core::Room::new(vec![], apex_core::RoomOptions::default()).snapshot(),
+        };
+        pc.host.store().save_room(id, &saved).unwrap();
+        let mut meta = pc.host.store().chat_meta(id).unwrap().unwrap_or_default();
+        meta.title = title.into();
+        pc.host.store().save_chat_meta(id, &meta).unwrap();
+    };
+    save_work("room-a1", &proj_a.cwd, "Thread A1");
+    save_work("room-a2", &proj_a.cwd, "Thread A2");
+    save_work("room-b1", &proj_b.cwd, "Thread B1");
+
+    let t0 = 1_700_000_000_000u64;
+    let reads_0 = pc.host.store().room_file_reads();
+    let pass1 = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0).unwrap();
+    let reads_1 = pc.host.store().room_file_reads();
+    assert_eq!(
+        reads_1 - reads_0,
+        3,
+        "2 projects x 3 rooms must read each room ONCE (3), not once per project (6)"
+    );
+    assert_eq!(pass1.request.projects.as_ref().unwrap().len(), 2);
+
+    // Unchanged pass (both within 5s and > 5s later): ZERO room reads!
+    let pass2 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&pass1.projects_hash), t0 + 1_000)
+        .unwrap();
+    assert!(pass2.request.projects.is_none());
+    assert_eq!(
+        pc.host.store().room_file_reads() - reads_1,
+        0,
+        "unchanged pass must read ZERO rooms"
+    );
+
+    // Change a room within 5s: throttled until 5s have passed, while report changes STILL go out at once!
+    save_work("room-b2", &proj_b.cwd, "Thread B2");
+    let reads_after_save = pc.host.store().room_file_reads();
+    pc.host
+        .personal_remote_queue_receipt(
+            &key.link_id,
+            MachineSyncReport::Result {
+                report_id: "res-fast".into(),
+                job_id: "j-fast".into(),
+                receipt_id: "rc-fast".into(),
+                run_id: None,
+                accepted_at: Some(t0),
+                text: "Immediate report".into(),
+            },
+        )
+        .unwrap();
+    let pass3 = pc
+        .host
+        .personal_remote_outbox_at(&key.link_id, &[], Some(&pass1.projects_hash), t0 + 2_000)
+        .unwrap();
+    assert_eq!(pass3.request.reports.len(), 1, "report changes must still go out at once");
+    assert_eq!(
+        pc.host.store().room_file_reads() - reads_after_save,
+        0,
+        "catalog rebuild must wait for 5s throttle"
+    );
+
+    // At t0 + 5s: rebuild runs once, reads each of the 4 rooms once, and sends the updated catalog!
+    let reads_before_rebuild = pc.host.store().room_file_reads();
+    let pass4 = pc
+        .host
+        .personal_remote_outbox_at(
+            &key.link_id,
+            &[],
+            Some(&pass1.projects_hash),
+            t0 + REMOTE_PROJECTS_REBUILD_INTERVAL_MS,
+        )
+        .unwrap();
+    assert_eq!(pc.host.store().room_file_reads() - reads_before_rebuild, 4);
+    let proj_b_threads = &pass4.request.projects.as_ref().unwrap()[1].threads;
+    assert!(proj_b_threads.iter().any(|t| t.id == "room-b2"));
+
+    // Subsequent pass with no change (even > 5s later) reads ZERO rooms!
+    let reads_after_rebuild = pc.host.store().room_file_reads();
+    let pass5 = pc
+        .host
+        .personal_remote_outbox_at(
+            &key.link_id,
+            &[],
+            Some(&pass4.projects_hash),
+            t0 + REMOTE_PROJECTS_REBUILD_INTERVAL_MS + 10_000,
+        )
+        .unwrap();
+    assert!(pass5.request.projects.is_none());
+    assert_eq!(pc.host.store().room_file_reads() - reads_after_rebuild, 0);
+}
+
+// Guard (Fix 9): break by reverting `validate_incoming_remote_job` to check only `room.cwd`
+// instead of calling the shared `thread_belongs_to_project` helper in personal_remote.rs.
+#[tokio::test]
+async fn fix_9_chat_offered_by_assistant_project_is_accepted_as_job_destination() {
+    let vps = TestHost::new("vps");
+    let pc = TestHost::new("pc");
+    let (_alfred, project, key) = setup_linked_pair(&vps, &pc, "full", RemoteProjectTools::Full);
+    let t0 = 1_700_000_000_000u64;
+
+    let worker_cfg: apex_core::ParticipantConfig = serde_json::from_value(json!({
+        "id": "jigga",
+        "display_name": "Opussy",
+        "persona": "",
+        "access": "full",
+        "backend": { "kind": "agent", "tool": "claude_code" },
+    }))
+    .unwrap();
+    let make_chat = || {
+        let mut snapshot = apex_core::Room::new(vec![], apex_core::RoomOptions::default())
+            .with_kind(apex_core::RoomKind::Chat)
+            .snapshot();
+        snapshot.participants.push(worker_cfg.clone());
+        crate::storage::SavedRoom {
+            cwd: None,
+            mounts: vec![],
+            snapshot,
+        }
+    };
+
+    // Talk-only chat associated with `project` via protected `assistant_project` (cwd == None).
+    pc.host
+        .store()
+        .save_room_with_chat_project("chat-owned-1", &make_chat(), Some(project.clone()))
+        .unwrap();
+    let mut meta = pc.host.store().chat_meta("chat-owned-1").unwrap().unwrap_or_default();
+    meta.title = "Project Chat".into();
+    pc.host.store().save_chat_meta("chat-owned-1", &meta).unwrap();
+
+    // Talk-only chat NOT associated with `project`.
+    pc.host
+        .store()
+        .save_room_with_chat_project("chat-other-1", &make_chat(), None)
+        .unwrap();
+
+    // Outbox offers `chat-owned-1` and NOT `chat-other-1`.
+    let pass = pc.host.personal_remote_outbox_at(&key.link_id, &[], None, t0).unwrap();
+    let offered_ids: Vec<&str> = pass.request.projects.as_ref().unwrap()[0]
+        .threads
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(offered_ids, vec!["chat-owned-1"]);
+
+    let make_thread_job = |job_id: &str, thread_id: &str| {
+        RemoteJob::new(NewRemoteJob {
+            id: job_id.into(),
+            link_id: key.link_id.clone(),
+            host_id: "pc".into(),
+            project: project.clone(),
+            source_event_id: format!("ev-{job_id}"),
+            delegation_id: format!("del-{job_id}"),
+            announcement_id: format!("ann-{job_id}"),
+            original_request: "Discuss".into(),
+            brief: "Discuss".into(),
+            destination: TaskDestination {
+                thread_id: Some(thread_id.into()),
+                workers: vec!["jigga".into()],
+                new_thread: false,
+                new_thread_title: None,
+            },
+            mode: TaskMode::ReadOnly,
+            review_criteria: vec![],
+            ceiling: AlfredCeiling {
+                auto_start: true,
+                read_only: true,
+                local_only: false,
+                allowed_endpoints: None,
+                max_workers: 1,
+                allowed_workers: vec!["jigga".into()],
+                daily_limit_micros: None,
+                spend_limit_micros: None,
+                budget_day: None,
+                unknown_cost_ok: true,
+            },
+            budget_day: None,
+            spend_limit_micros: None,
+            created_at: t0,
+        })
+    };
+
+    let outcome = pc
+        .host
+        .personal_remote_apply_at(
+            &key.link_id,
+            MachineSyncResponse {
+                jobs: vec![
+                    make_thread_job("job-chat-owned", "chat-owned-1"),
+                    make_thread_job("job-chat-other", "chat-other-1"),
+                ],
+                server_now_ms: t0,
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
+    assert_eq!(outcome.accepted_job_ids, vec!["job-chat-owned".to_string()]);
+    assert_eq!(outcome.refused_job_ids, vec!["job-chat-other".to_string()]);
+}

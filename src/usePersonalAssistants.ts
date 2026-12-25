@@ -7,7 +7,7 @@ import { browserCaller } from "./browserTabs.ts";
 import { subscribeToImports } from "./legacyImportRefresh.ts";
 import type { Backend, HostEntry } from "./backend";
 import { assistantIdentityKey, projectIdentityKey, type AssistantRef, type AssistantLook } from "./assistantIdentity.ts";
-import { ASSISTANT_FOLDER, ASSISTANT_PROFILE, linkThisMacOn, requestId, runMachineBridge } from "./personalAssistant.ts";
+import { ASSISTANT_FOLDER, ASSISTANT_PROFILE, linkThisMacOn, linkThisMachineForThreadsOn, machineThreadsUpdateLine, requestId, runMachineBridge } from "./personalAssistant.ts";
 import type { AssistantProjectBinding } from "./assistantIdentity.ts";
 import type { PersonalTask, PersonalTodo } from "./personalAssistant.ts";
 import type { PersonalAssistantRecord, PersonalLane, PersonalSettings, ConnectorState, BrowserView, BrowserInput, SendblueStatus, SendblueTestReceipt } from "./personalAssistant.ts";
@@ -31,7 +31,7 @@ type AssistantMutation =
   | "personal_send" | "personal_task_lifecycle" | "personal_workspace_configure";
 
 export type PersonalAssistantsOptions = {
-  hosts: Pick<HostEntry, "id" | "name" | "remote">[];
+  hosts: Pick<HostEntry, "id" | "name" | "remote" | "transport" | "hostEndpointId" | "addrs">[];
   hostBackend: (routeHostId: string) => Backend;
   offlineHost: (routeHostId: string) => boolean;
   open?: boolean; device?: string; bridge?: boolean;
@@ -271,10 +271,19 @@ export class PersonalAssistantsCollection {
     const currentThread = this.options.currentThread?.(row.routeHostId,row.ref.hostId,row.ref);
     const permittedThread = view?.hostId === row.ref.hostId && view.focusedThreadId === currentThread?.id && row.assistant.projects?.some(binding =>
       binding.tools !== "off" && binding.project.hostId === currentThread?.project?.hostId && binding.project.cwd === currentThread.project.cwd);
+    const hostName = this.hosts.get(row.routeHostId)?.name ?? row.routeHostId;
+    const localHost = this.options.hosts.find(h => !h.remote);
+    const localRoute = localHost && !this.options.offlineHost(localHost.id)
+      ? (() => { try { return this.options.hostBackend(localHost.id); } catch { return undefined; } })()
+      : undefined;
+    const remoteHostEntry = this.options.hosts.find(h => h.id === row.routeHostId);
+    const machineThreadsProblem = remoteHostEntry?.remote
+      ? machineThreadsUpdateLine(localRoute, localHost?.name ?? LOCAL_HOST_NAME, route, hostName)
+      : undefined;
     return {
       ref: { ...row.ref }, routeHostId: row.routeHostId, draftKey: key, attachmentKey: key,
       currentThread: permittedThread && currentThread ? {...currentThread,project:currentThread.project && {...currentThread.project}} : undefined,
-      name: row.assistant.name, assistant: row.assistant, hostName: this.hosts.get(row.routeHostId)?.name ?? row.routeHostId, offline: this.offline(row), problem: this.hosts.get(row.routeHostId)?.problem,
+      name: row.assistant.name, assistant: row.assistant, hostName, offline: this.offline(row), problem: this.hosts.get(row.routeHostId)?.problem,
       designRoute: route.supports?.("design_context_v1") && route.supports?.("assistant_live_context_v1") ? row.routeHostId : undefined,
       send: async (text, design) => after("personal_send", { requestId: request(), text, ...await sendContext(design) }),
       readSteps: async eventId => {
@@ -344,6 +353,7 @@ export class PersonalAssistantsCollection {
       cancelSchedule: scheduleId => after("personal_schedule_cancel", { requestId: request(), scheduleId }),
       seeNotices: () => after("personal_notices_seen", { upTo: Date.now() }),
       localHostId: this.localHostId,
+      machineThreadsProblem,
       linkThisMac: async folder => {
         need(); const mac = this.options.hosts.find(h => !h.remote); if (!mac || this.options.offlineHost(mac.id)) throw new Error(`${LOCAL_HOST_NAME}'s Deck isn't running.`);
         const local = this.options.hostBackend(mac.id), localId = this.owner(local);
@@ -352,6 +362,38 @@ export class PersonalAssistantsCollection {
           if (this.options.hostBackend(mac.id) !== local || this.owner(local) !== localId || this.options.offlineHost(mac.id)) throw new Error(`${LOCAL_HOST_NAME}'s identity changed while linking.`);
         };
         const linked = await linkThisMacOn({ local, vps: route, assistantId: need(), assistantHostId: row.ref.hostId, folder, assertOwner });
+        this.localHostId = linked.hostId;
+        this.validate(linked.assistant, row.ref.hostId);
+        if (linked.assistant.id !== row.ref.assistantId) throw new Error("The machine link returned a different assistant.");
+        const current = this.rows.get(key);
+        if (current?.epoch === epoch && linked.assistant.revision > current.assistant.revision) this.rows.set(key, { ...current, assistant: linked.assistant, written: ++this.clock });
+        this.emit();
+      },
+      linkThisMachineForThreads: async folder => {
+        need();
+        const mac = this.options.hosts.find(h => !h.remote);
+        if (!mac || this.options.offlineHost(mac.id)) throw new Error(`${LOCAL_HOST_NAME}'s Deck isn't running.`);
+        const local = this.options.hostBackend(mac.id), localId = this.owner(local);
+        const assertVpsOwner = () => { need(); };
+        const assertOwner = () => {
+          need();
+          if (this.options.hostBackend(mac.id) !== local || this.owner(local) !== localId || this.options.offlineHost(mac.id)) throw new Error(`${LOCAL_HOST_NAME}'s identity changed while linking.`);
+        };
+        const remoteEntry = this.options.hosts.find(h => h.id === row.routeHostId);
+        const linked = await linkThisMachineForThreadsOn({
+          local,
+          vps: route,
+          assistantId: need(),
+          assistantHostId: row.ref.hostId,
+          localHostId: localId,
+          folder,
+          alfredEndpointId: remoteEntry?.hostEndpointId ?? "",
+          alfredAddrs: remoteEntry?.addrs ?? [],
+          localName: mac.name || LOCAL_HOST_NAME,
+          remoteName: hostName,
+          assertOwner,
+          assertVpsOwner,
+        });
         this.localHostId = linked.hostId;
         this.validate(linked.assistant, row.ref.hostId);
         if (linked.assistant.id !== row.ref.assistantId) throw new Error("The machine link returned a different assistant.");

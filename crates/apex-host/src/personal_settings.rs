@@ -109,9 +109,6 @@ impl MachineAllow {
 }
 
 fn read_linux_trust_epoch(data_dir: &std::path::Path) -> Option<String> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
     let bytes = std::fs::read(data_dir.join("host-trust.json")).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     if value["trusted"].as_bool() != Some(true) {
@@ -418,76 +415,135 @@ impl crate::Host {
             .as_ref()
             .and_then(|_| read_linux_trust_epoch(self.data_dir()));
         let threads_capable = link_id.is_some() && carrier_id.is_some();
-        let _machine_guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let updated = self.change_personal(|assistants| {
-            // Ensure carrier_id and link_id are never shared across two different links.
+        let (updated, revoked_old) = {
+            let mut lock_state = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(cid) = carrier_id.as_deref() {
-                if assistants.iter().any(|a| {
-                    a.machines.iter().any(|m| {
-                        !(a.id == id && m.host_id == host_id)
-                            && m.carrier_id.as_deref() == Some(cid)
-                    })
-                }) {
-                    return Err("That machine carrier key is already linked elsewhere.".into());
+                self.check_carrier_not_device(cid)?;
+            }
+            let mut replaced: Vec<(String, Option<String>)> = Vec::new();
+            let updated = self.change_personal(|assistants| {
+                // Ensure carrier_id and link_id are never shared across two different links.
+                if let Some(cid) = carrier_id.as_deref() {
+                    if assistants.iter().any(|a| {
+                        a.machines.iter().any(|m| {
+                            !(a.id == id && m.host_id == host_id)
+                                && m.carrier_id.as_deref() == Some(cid)
+                        })
+                    }) {
+                        return Err("That machine carrier key is already linked elsewhere.".into());
+                    }
+                }
+                if let Some(lid) = link_id.as_deref() {
+                    if assistants.iter().any(|a| {
+                        a.machines.iter().any(|m| {
+                            !(a.id == id && m.host_id == host_id)
+                                && m.link_id.as_deref() == Some(lid)
+                        })
+                    }) {
+                        return Err("That machine link id is already in use.".into());
+                    }
+                }
+                let assistant = assistants
+                    .iter_mut()
+                    .find(|a| a.id == id)
+                    .ok_or("That assistant doesn't exist on this machine.")?;
+                if assistant.archived_at.is_some() {
+                    return Err("This assistant is archived. Restore it before changing linked machines.".into());
+                }
+                if host_id == assistant.host_id {
+                    return Err("The assistant already lives on this machine.".into());
+                }
+                let before = assistant.clone();
+                for old in assistant.machines.iter().filter(|m| m.host_id == host_id) {
+                    if let Some(old_lid) = old.link_id.as_ref() {
+                        if link_id.as_deref() != Some(old_lid.as_str())
+                            || old.carrier_id != carrier_id
+                            || old.confined_epoch != confined_epoch
+                        {
+                            replaced.push((old_lid.clone(), old.carrier_id.clone()));
+                        }
+                    }
+                }
+                crate::personal_remote::settle_remote_jobs_for_unlinked_host(
+                    assistant,
+                    host_id,
+                    link_id.as_deref(),
+                    now(),
+                );
+                assistant.machines.retain(|m| m.host_id != host_id);
+                assistant.machines.push(MachineLink {
+                    host_id: host_id.to_owned(),
+                    name: name.to_owned(),
+                    folder: folder.to_owned(),
+                    last_seen: None,
+                    link_id,
+                    carrier_id,
+                    os,
+                    confined_epoch,
+                    projects: Vec::new(),
+                    threads_capable,
+                });
+                if *assistant != before {
+                    assistant.revision += 1;
+                }
+                Ok(assistant.clone())
+            })?;
+            for (old_lid, _) in &replaced {
+                lock_state.active_generations.remove(old_lid);
+                lock_state.last_seen_saved.remove(old_lid);
+            }
+            if !replaced.is_empty() {
+                let mut seen = self.personal_remote.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+                for (old_lid, _) in &replaced {
+                    seen.remove(old_lid);
                 }
             }
-            if let Some(lid) = link_id.as_deref() {
-                if assistants.iter().any(|a| {
-                    a.machines.iter().any(|m| {
-                        !(a.id == id && m.host_id == host_id)
-                            && m.link_id.as_deref() == Some(lid)
-                    })
-                }) {
-                    return Err("That machine link id is already in use.".into());
-                }
-            }
-            let assistant = assistants
-                .iter_mut()
-                .find(|a| a.id == id)
-                .ok_or("That assistant doesn't exist on this machine.")?;
-            if assistant.archived_at.is_some() {
-                return Err("This assistant is archived. Restore it before changing linked machines.".into());
-            }
-            if host_id == assistant.host_id {
-                return Err("The assistant already lives on this machine.".into());
-            }
-            let before = assistant.clone();
-            crate::personal_remote::settle_remote_jobs_for_unlinked_host(
-                assistant,
-                host_id,
-                link_id.as_deref(),
-                now(),
-            );
-            assistant.machines.retain(|m| m.host_id != host_id);
-            assistant.machines.push(MachineLink {
-                host_id: host_id.to_owned(),
-                name: name.to_owned(),
-                folder: folder.to_owned(),
-                last_seen: None,
-                link_id,
-                carrier_id,
-                os,
-                confined_epoch,
-                projects: Vec::new(),
-                threads_capable,
+            (updated, replaced)
+        };
+        for (old_lid, old_cid) in revoked_old {
+            self.notify_machine_change(crate::personal_remote::MachineChange::LinkRevoked {
+                link_id: old_lid,
+                carrier_id: old_cid,
             });
-            if *assistant != before {
-                assistant.revision += 1;
-            }
-            Ok(assistant.clone())
-        })?;
+        }
         Ok(Changed { assistant: updated })
     }
 
     pub fn personal_machine_unlink(&self, id: &str, host_id: &str) -> Result<Changed, String> {
-        let _machine_guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.changed(id, |assistant| {
-            let before = assistant.machines.len();
-            assistant.machines.retain(|m| m.host_id != host_id);
-            if before == assistant.machines.len() { return Err("That machine isn't linked.".into()); }
-            crate::personal_remote::settle_remote_jobs_for_unlinked_host(assistant, host_id, None, now());
-            Ok(())
-        })
+        let removed_links = {
+            let mut lock_state = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let mut removed: Vec<(String, Option<String>)> = Vec::new();
+            self.change_assistant(id, |assistant| {
+                let before = assistant.machines.len();
+                for m in assistant.machines.iter().filter(|m| m.host_id == host_id) {
+                    if let Some(lid) = m.link_id.as_ref() {
+                        removed.push((lid.clone(), m.carrier_id.clone()));
+                    }
+                }
+                assistant.machines.retain(|m| m.host_id != host_id);
+                if before == assistant.machines.len() { return Err("That machine isn't linked.".into()); }
+                crate::personal_remote::settle_remote_jobs_for_unlinked_host(assistant, host_id, None, now());
+                Ok(())
+            })?;
+            for (lid, _) in &removed {
+                lock_state.active_generations.remove(lid);
+                lock_state.last_seen_saved.remove(lid);
+            }
+            if !removed.is_empty() {
+                let mut seen = self.personal_remote.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+                for (lid, _) in &removed {
+                    seen.remove(lid);
+                }
+            }
+            removed
+        };
+        for (lid, cid) in removed_links {
+            self.notify_machine_change(crate::personal_remote::MachineChange::LinkRevoked {
+                link_id: lid,
+                carrier_id: cid,
+            });
+        }
+        Ok(Changed { assistant: self.personal_get(id)? })
     }
 
     fn machine_allows(&self) -> Result<MachineAllows, String> {
@@ -524,33 +580,43 @@ impl crate::Host {
         let link_id = link_id.map(str::trim).filter(|s| !s.is_empty());
         let alfred_endpoint_id = alfred_endpoint_id.map(str::trim).filter(|s| !s.is_empty());
         let has_link_fields = link_id.is_some() || alfred_endpoint_id.is_some() || !alfred_addrs.is_empty();
-        let _guard = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let (final_link_id, final_endpoint, final_addrs) = if has_link_fields {
-            let endpoint = alfred_endpoint_id
-                .filter(|id| crate::personal_remote::is_valid_endpoint_id(id))
-                .ok_or("Linking for threads requires Alfred's valid endpoint id.")?
-                .to_owned();
-            let addrs = clean_alfred_addrs(alfred_addrs)?;
-            let activated = self.activate_link_key_locked(assistant_id, assistant_host_id, link_id)?;
-            (activated, Some(endpoint), addrs)
-        } else {
-            self.remove_link_keys_locked(assistant_id, assistant_host_id)?;
-            (String::new(), None, Vec::new())
+        let allow = {
+            let mut lock_state = self.personal_remote.machine_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (final_link_id, final_endpoint, final_addrs) = if has_link_fields {
+                let endpoint = alfred_endpoint_id
+                    .filter(|id| crate::personal_remote::is_valid_endpoint_id(id))
+                    .ok_or("Linking for threads requires Alfred's valid endpoint id.")?
+                    .to_owned();
+                let addrs = clean_alfred_addrs(alfred_addrs)?;
+                let activated = self.activate_link_key_locked(assistant_id, assistant_host_id, link_id)?;
+                (activated, Some(endpoint), addrs)
+            } else {
+                self.remove_link_keys_locked(assistant_id, assistant_host_id)?;
+                (String::new(), None, Vec::new())
+            };
+            let allow = MachineAllow {
+                host_id: local_host_id,
+                assistant_id: assistant_id.into(),
+                assistant_host_id: assistant_host_id.into(),
+                folder,
+                link_id: final_link_id,
+                alfred_endpoint_id: final_endpoint,
+                alfred_addrs: final_addrs,
+                projects: Vec::new(),
+            };
+            let mut allows = self.machine_allows()?;
+            for old in allows.allows.iter().filter(|a| a.assistant_id == allow.assistant_id && a.assistant_host_id == allow.assistant_host_id) {
+                if !old.link_id.is_empty() && old.link_id != allow.link_id {
+                    lock_state.projects_cache.remove(&old.link_id);
+                    lock_state.report_last_sent_seq.retain(|(k, _), _| k != &old.link_id);
+                }
+            }
+            allows.allows.retain(|a| !(a.assistant_id == allow.assistant_id && a.assistant_host_id == allow.assistant_host_id));
+            allows.allows.push(allow.clone());
+            self.store().save_personal_machine(&allows)?;
+            allow
         };
-        let allow = MachineAllow {
-            host_id: local_host_id,
-            assistant_id: assistant_id.into(),
-            assistant_host_id: assistant_host_id.into(),
-            folder,
-            link_id: final_link_id,
-            alfred_endpoint_id: final_endpoint,
-            alfred_addrs: final_addrs,
-            projects: Vec::new(),
-        };
-        let mut allows = self.machine_allows()?;
-        allows.allows.retain(|a| !(a.assistant_id == allow.assistant_id && a.assistant_host_id == allow.assistant_host_id));
-        allows.allows.push(allow.clone());
-        self.store().save_personal_machine(&allows)?;
+        self.notify_machine_change(crate::personal_remote::MachineChange::LocalAllowChanged);
         Ok(allow)
     }
 
