@@ -416,9 +416,17 @@ ERRORS = ("Could not send", "Could not load the chat", "Protected provenance", "
 
 
 def card_for(session, marker):
+    """The approval card whose request names `marker`, opened if need be.
+
+    A closed card says only who asks and for what kind of thing, so open it and
+    let the next look read the whole request.
+    """
     for panel in find_all(session.root(), role=("panel", "section", "landmark", "dialog", "alert"), contains="Allow or deny"):
         if any(marker in name_of(node) for node, _ in walk(panel, limit=8)):
             return panel
+        for node in find_all(panel, role=BUTTONS):
+            if has_state(node, Atspi.StateType.EXPANDABLE) and not has_state(node, Atspi.StateType.EXPANDED):
+                click(node, f"{name_of(node)!r} to show the request")
     return None
 
 
