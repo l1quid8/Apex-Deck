@@ -344,31 +344,35 @@ test("garbage or blocked storage falls back instead of throwing", () => {
   assert.equal(phoneAppearance.savePhoneThinkingIndicator({ setItem: () => { throw new Error("full"); } }, DEFAULT_THINKING_INDICATOR), false);
 });
 
-test("the phrase shimmers on a continuous loop, tinted by the saved colour", () => {
+test("the light sweeps the words on a continuous loop, tinted by the saved colour", () => {
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  const phrase = css.match(/\n\.lc-phrase \{[^}]+\}/)?.[0] ?? "";
-  assert.match(phrase, /animation: lc-shimmer [\d.]+s linear infinite/);
-  assert.match(phrase, /background-clip: text/);
-  assert.match(phrase, /-webkit-background-clip: text/);
-  assert.match(phrase, /color: transparent/);
+  const rule = (selector) => css.split(`\n${selector} {`)[1]?.split("}")[0] ?? "";
   // The band is tinted from the chosen ink, never a hardcoded colour.
-  assert.match(phrase, /--lc-shine-hi: color-mix\(in srgb, var\(--lc-ink\)/);
-  // The sweep runs at a steady cadence and loops the full gradient.
-  assert.match(css, /@keyframes lc-shimmer \{\s*from \{ background-position: 100% 0; \}\s*to \{ background-position: 0% 0; \}/);
+  assert.match(rule(".lc"), /--lc-shine-hi: color-mix\(in srgb, var\(--lc-ink\)/);
+  assert.match(rule(".lc-phrase"), /color: var\(--lc-shine-base\)/);
+  const band = rule(".lc-shine > span");
+  const copy = rule(".lc-shine > span::before");
+  assert.match(band, /mask-image: linear-gradient\(/);
+  assert.match(copy, /content: attr\(data-text\)/);
+  assert.match(copy, /color: var\(--lc-shine-hi\)/);
+  // The band and the copy behind it travel equal and opposite distances in the
+  // same time, so the copy never moves: 200% of a third of the band, against
+  // two thirds of the band.
+  assert.equal(band.match(/animation: lc-shimmer ([\d.]+s linear infinite)/)?.[1], copy.match(/animation: lc-shimmer-words ([\d.]+s linear infinite)/)?.[1]);
+  assert.match(copy, /width: calc\(100% \/ 3\)/);
+  assert.match(css, /@keyframes lc-shimmer \{\s*from \{ transform: translateX\(calc\(-200% \/ 3\)\); \}\s*to \{ transform: translateX\(0\); \}/);
+  assert.match(css, /@keyframes lc-shimmer-words \{\s*from \{ transform: translateX\(200%\); \}\s*to \{ transform: translateX\(0\); \}/);
   // Cycling drives the words from the very ink the shape is drawn with, so the
   // two cannot drift apart the way a separate hue rotation can.
-  assert.match(css, /\.lc\[data-cycle="true"\] \.lc-phrase \{\s*--lc-shine-base: var\(--lc-ink\);/);
-  assert.doesNotMatch(css, /lc-shine-hue/);
-  // Reduced motion freezes it to one flat colour.
-  const reduced = css.match(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]{0,400}?\.lc-phrase \{[^}]+\}/)?.[0] ?? "";
-  assert.match(reduced, /animation: none/);
-  assert.match(reduced, /color: var\(--lc-shine-base\)/);
+  assert.match(rule('.lc[data-cycle="true"]'), /--lc-shine-base: var\(--lc-ink\);/);
+  // Reduced motion leaves the words in one flat colour.
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[^{}]*\.lc-shine \{ display: none; \}/);
   // The waiting amber still wins over the default grey, and over the cycle.
-  assert.match(css, /\.lc\[data-mode="waiting"\] \.lc-phrase \{\s*--lc-shine-base: var\(--warn\);/);
-  assert.ok(css.indexOf('.lc[data-mode="waiting"] .lc-phrase') > css.indexOf('.lc[data-cycle="true"] .lc-phrase'), 'amber is declared after the cycle so it wins');
+  assert.match(rule('.lc[data-mode="waiting"]'), /--lc-shine-base: var\(--warn\);/);
+  assert.ok(css.indexOf('\n.lc[data-mode="waiting"] {') > css.indexOf('\n.lc[data-cycle="true"] {'), "amber is declared after the cycle so it wins");
 });
 
-test("the glyph publishes each frame's ink so the words follow the shape", () => {
+test("the glyph publishes its ink so the words follow the shape", () => {
   const glyph = readFileSync(new URL("../src/ThinkingGlyph.tsx", import.meta.url), "utf8");
   // One colour sequence feeds both the canvas and the words.
   assert.match(glyph, /const ink = cycle \? inkAt\(seconds\) : hex;/);
@@ -392,8 +396,8 @@ test("the live line carries the saved ink and the cycle flag for the sweep", () 
 test("the phone keeps the sweep and its amber state", () => {
   const phoneCss = readFileSync(new URL("../src/phone/phone.css", import.meta.url), "utf8");
   // The phone override recolours the band rather than replacing the sweep with a flat colour.
-  assert.match(phoneCss, /\.ph-working\.asking \.lc\[data-mode="waiting"\] \.lc-phrase,\s*\n\.ph-working \.lc\[data-mode="waiting"\] \.lc-phrase \{ --lc-shine-base: var\(--amber\); \}/);
-  assert.doesNotMatch(phoneCss, /\.ph-working[^{]*\.lc-phrase \{[^}]*color: var\(--amber\)/);
+  assert.match(phoneCss, /\.ph-working \.lc\[data-mode="waiting"\] \{ --lc-shine-base: var\(--amber\); \}/);
+  assert.doesNotMatch(phoneCss, /\.ph-working[^{]*\.lc-(phrase|shine)[^{]*\{/);
 });
 
 test("desktop and phone display the same contextual batch only on normal turns", () => {
