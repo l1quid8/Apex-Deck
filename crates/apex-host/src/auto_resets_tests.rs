@@ -1,7 +1,7 @@
 use super::*;
 use crate::project_process::TestDataDir;
 use apex_core::ResetCredit;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 const CODEX: AgentTool = AgentTool::Codex;
 const END: u64 = 1_000_000;
@@ -15,11 +15,14 @@ struct Inner {
     now: u64,
     /// Codex's credits as the account holds them.
     credits: Vec<(String, Option<u64>)>,
-    known: Option<ResetCredits>,
+    /// What was last read for each account.
+    known: HashMap<String, ResetCredits>,
     read_fails: bool,
     reads: u32,
     account: String,
     signed_out: bool,
+    /// The login changes to this account, with these credits, during the next read.
+    switches_to: Option<(String, Vec<(String, Option<u64>)>)>,
     answers: VecDeque<Result<ResetOutcome, ResetFailure>>,
     /// How long each spend takes.
     slow: u64,
@@ -46,8 +49,10 @@ impl Fake {
         }
         let credits: Vec<ResetCredit> = inner.credits.iter()
             .map(|(id, expires_at)| ResetCredit { id: id.clone(), title: None, description: None, granted_at: 0, expires_at: *expires_at }).collect();
-        inner.known = Some(ResetCredits { available: credits.len() as u64, credits });
-        inner.known.clone()
+        let credits = ResetCredits { available: credits.len() as u64, credits };
+        let account = inner.account.clone();
+        inner.known.insert(account, credits.clone());
+        Some(credits)
     }
     fn at(&self, now: u64) -> &Self {
         self.0.lock().unwrap().now = now;
@@ -68,18 +73,31 @@ impl Provider for Fake {
     fn now(&self) -> u64 {
         self.0.lock().unwrap().now
     }
-    fn known(&self, tool: AgentTool) -> Option<ResetCredits> {
-        (tool == CODEX).then(|| self.0.lock().unwrap().known.clone()).flatten()
+    fn known(&self, tool: AgentTool, account: &str) -> Option<ResetCredits> {
+        (tool == CODEX).then(|| self.0.lock().unwrap().known.get(account).cloned()).flatten()
     }
-    async fn fresh(&self, _: AgentTool) -> Option<ResetCredits> {
-        self.read()
+    async fn fresh(&self, tool: AgentTool, account: &str) -> Option<ResetCredits> {
+        if tool != CODEX {
+            return None;
+        }
+        {
+            let mut inner = self.0.lock().unwrap();
+            if let Some((next, credits)) = inner.switches_to.take() {
+                (inner.account, inner.credits) = (next, credits);
+                // Whose answer that is can't be said, so it is nobody's.
+                return None;
+            }
+        }
+        let credits = self.read();
+        credits.filter(|_| self.0.lock().unwrap().account == account)
     }
     async fn account(&self, _: AgentTool) -> Option<String> {
         let inner = self.0.lock().unwrap();
         (!inner.signed_out).then(|| inner.account.clone())
     }
-    async fn spend(&self, _: AgentTool, credit: &str, key: &str) -> Result<ResetOutcome, ResetFailure> {
+    async fn spend(&self, _: AgentTool, account: &str, credit: &str, key: &str) -> Result<ResetOutcome, ResetFailure> {
         let mut inner = self.0.lock().unwrap();
+        assert_eq!(inner.account, account, "a try goes to the account it was made for");
         let at = inner.now;
         inner.spends.push((at, credit.to_string(), key.to_string()));
         inner.now += inner.slow;
@@ -317,8 +335,9 @@ async fn a_credit_without_an_expiry_is_never_used() {
 
 #[tokio::test]
 async fn another_account_does_not_lose_a_credit_of_the_same_name() {
-    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[]));
     let auto = on(&dir);
+    sign_in(&fake, "first", &[("a", END)]);
     auto.round(&fake).await;
     fake.0.lock().unwrap().account = "second".into();
     run(&auto, &fake, END - 300, END + 30).await;
@@ -455,6 +474,197 @@ async fn a_credit_that_was_going_to_be_skipped_is_not_reported_as_missed() {
     auto.round(fake.at(END - 290)).await;
     auto.round(fake.at(END + 500)).await;
     assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+}
+
+#[tokio::test]
+async fn a_reset_an_older_version_used_still_counts_after_an_update() {
+    let dir = TestDataDir::new();
+    // The older version saved Codex credits without an account.
+    let fake = Fake::new(END - 300, &[("a", Some(END)), ("b", Some(END + 60)), ("later", Some(END + 9000))]);
+    on(&dir).round(&fake).await;
+    assert_eq!(fake.spends().len(), 1);
+    sign_in(&fake, "first", &[("b", END + 60), ("later", END + 9000)]);
+    let auto = on(&dir);
+    run(&auto, &fake, END - 280, END + 90).await;
+    assert_eq!(fake.spends().len(), 1, "b is skipped, as a was just used");
+    // One it only knew of isn't tried twice either.
+    run(&auto, &fake, END + 8600, END + 9100).await;
+    assert_eq!(fake.spends().len(), 2);
+    assert_eq!(kinds(&auto), [AutoResetKind::Used, AutoResetKind::Used]);
+}
+
+#[tokio::test]
+async fn a_login_that_stops_saying_whose_it_is_does_not_use_a_second_reset() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[]));
+    let auto = on(&dir);
+    sign_in(&fake, "first", &[("a", END), ("b", END + 60)]);
+    auto.round(&fake).await;
+    sign_in(&fake, "", &[("b", END + 60)]);
+    run(&auto, &fake, END - 280, END + 90).await;
+    assert_eq!(fake.spends().len(), 1);
+}
+
+#[tokio::test]
+async fn a_login_that_changes_during_the_read_uses_one_reset_of_its_own() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[]));
+    let auto = on(&dir);
+    sign_in(&fake, "first", &[("a", END)]);
+    auto.round(&fake).await;
+    // The second account's grants, the first of the same name.
+    fake.0.lock().unwrap().switches_to = Some(("second".into(), vec![("a".into(), Some(END)), ("b".into(), Some(END + 60))]));
+    auto.round(fake.at(END - 300)).await;
+    assert!(fake.spends().is_empty(), "nothing is sent for an account that has left");
+    run(&auto, &fake, END - 290, END + 90).await;
+    let keys: Vec<String> = fake.spends().into_iter().map(|s| s.2).collect();
+    assert_eq!(keys, [key_of(&id_of(CODEX, "second", "a", END), 0)]);
+}
+
+#[tokio::test]
+async fn one_accounts_deadline_is_never_taken_for_anothers() {
+    let day = 24 * 60 * 60;
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[]));
+    let auto = on(&dir);
+    sign_in(&fake, "first", &[("a", END)]);
+    auto.round(&fake).await;
+    // The other account's grant of that name ends a day later, and can't be
+    // read until the first one's deadline has passed.
+    {
+        let mut inner = fake.0.lock().unwrap();
+        inner.account = "second".into();
+        inner.credits = vec![("a".into(), Some(END + day))];
+        inner.read_fails = true;
+    }
+    run(&auto, &fake, END - 900, END + 90).await;
+    assert!(fake.spends().is_empty());
+    fake.0.lock().unwrap().read_fails = false;
+    fake.read();
+    run(&auto, &fake, END + day - 400, END + day + 30).await;
+    assert_eq!(fake.spends().iter().map(|s| s.0).collect::<Vec<_>>(), [END + day - 300]);
+}
+
+#[tokio::test]
+async fn a_deadline_that_moved_is_not_used_at_the_old_one() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 200, &[("a", Some(END))]));
+    fake.answer([Ok(ResetOutcome::NothingToReset)]);
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    sign_in(&fake, "", &[("a", END + 9000)]);
+    run(&auto, &fake, END - 180, END + 30).await;
+    assert_eq!(fake.spends().len(), 1);
+    assert!(auto.view().results.is_empty(), "{:?}", auto.view().results);
+}
+
+#[tokio::test]
+async fn coming_back_to_an_account_in_time_still_uses_its_reset() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 5000, &[]));
+    let auto = on(&dir);
+    sign_in(&fake, "first", &[("a", END)]);
+    auto.round(&fake).await;
+    sign_in(&fake, "second", &[("b", END + 9000)]);
+    run(&auto, &fake, END - 4900, END - 1000).await;
+    // Nothing has read the first account's plan again.
+    {
+        let mut inner = fake.0.lock().unwrap();
+        inner.account = "first".into();
+        inner.credits = vec![("a".into(), Some(END))];
+        inner.known.remove("first");
+    }
+    run(&auto, &fake, END - 900, END + 30).await;
+    assert_eq!(fake.times(), [300]);
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+}
+
+#[tokio::test]
+async fn a_new_login_is_read_without_waiting_for_the_next_poll() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 900, &[]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    {
+        let mut inner = fake.0.lock().unwrap();
+        inner.account = "second".into();
+        inner.credits = vec![("a".into(), Some(END))];
+    }
+    run(&auto, &fake, END - 890, END + 30).await;
+    assert_eq!(fake.times(), [300]);
+
+    // One that can't be read is left to the poll after a few tries.
+    let reads = {
+        let mut inner = fake.0.lock().unwrap();
+        inner.account = "third".into();
+        inner.read_fails = true;
+        inner.reads
+    };
+    run(&auto, &fake, END + 100, END + 1000).await;
+    assert_eq!(fake.0.lock().unwrap().reads - reads, READS);
+}
+
+#[tokio::test]
+async fn a_reset_that_ran_out_on_another_account_is_said_so() {
+    for refused in [false, true] {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 5000, &[]));
+        let auto = on(&dir);
+        sign_in(&fake, "first", &[("a", END)]);
+        auto.round(&fake).await;
+        if refused {
+            fake.answer([Ok(ResetOutcome::NothingToReset)]);
+            auto.round(fake.at(END - 300)).await;
+        }
+        sign_in(&fake, "second", &[]);
+        // Without a try, it leaves well before the last five minutes.
+        auto.round(fake.at(if refused { END - 290 } else { END - 4000 })).await;
+        auto.round(fake.at(END - 285)).await;
+        assert_eq!(auto.wait(fake.now()).as_secs(), TICK, "nothing here is due for this account");
+        run(&auto, &fake, END - 280, END + 30).await;
+        let results = auto.view().results;
+        assert_eq!(results.iter().map(|r| (r.kind, r.text.as_str())).collect::<Vec<_>>(),
+            [(AutoResetKind::Missed, "A Codex reset on another account reached its deadline before Deck could use it.")]);
+    }
+}
+
+#[tokio::test]
+async fn a_reset_used_by_hand_in_the_last_seconds_is_not_called_unused() {
+    let refused = || {
+        let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+        fake.answer((0..40).map(|_| Ok(ResetOutcome::NothingToReset)));
+        (dir, fake)
+    };
+    // Which one the provider picked may not be known.
+    for credit in [Some("a"), None] {
+        let (dir, fake) = refused();
+        let auto = on(&dir);
+        run(&auto, &fake, END - 300, END - 10).await;
+        auto.used_by_hand(CODEX, "", credit, END - 2);
+        auto.round(fake.at(END + 1)).await;
+        assert!(auto.view().results.is_empty(), "{:?}", auto.view().results);
+    }
+    // The answer came just after the deadline, when it had been reported.
+    let (dir, fake) = refused();
+    let auto = on(&dir);
+    run(&auto, &fake, END - 300, END).await;
+    assert_eq!(kinds(&auto), [AutoResetKind::Refused]);
+    assert!(!auto.used_by_hand(CODEX, "", Some("other"), END + 1));
+    assert!(auto.used_by_hand(CODEX, "", Some("a"), END + 1));
+    assert!(auto.view().results.is_empty());
+}
+
+#[tokio::test]
+async fn after_a_restart_another_accounts_used_reset_hides_nothing() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[]));
+    let auto = on(&dir);
+    sign_in(&fake, "first", &[("a", END)]);
+    auto.round(&fake).await;
+    assert_eq!(auto.view().done.len(), 1);
+    // The other account's grant has the same name.
+    sign_in(&fake, "second", &[("a", END + 9000)]);
+    let auto = on(&dir);
+    assert!(auto.view().done.is_empty(), "nobody is known to be signed in yet");
+    assert!(!auto.look_up_accounts(&fake).await);
+    assert!(auto.view().done.is_empty());
+    // Back on the first, it shows as done before any round.
+    sign_in(&fake, "first", &[]);
+    let auto = on(&dir);
+    assert!(auto.look_up_accounts(&fake).await);
+    assert_eq!(auto.view().done.len(), 1);
 }
 
 #[test]

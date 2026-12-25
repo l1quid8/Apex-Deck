@@ -29,6 +29,8 @@ const LIMITED: u64 = 60;
 const RECHECK: u64 = 60;
 /// How often the credits are read when nothing else has asked for them.
 const POLL: u64 = 30 * 60;
+/// How many reads are tried after a login changes.
+const READS: u32 = 3;
 /// One deadline can read a little differently from one time to the next.
 const SAME_DEADLINE: u64 = 60;
 /// The clock is looked at this often, so waking from sleep is noticed.
@@ -47,7 +49,8 @@ pub enum AutoResetKind {
     Refused,
     /// Every try failed.
     Failed,
-    /// The deadline passed while Deck wasn't running.
+    /// The deadline passed while Deck wasn't running, or another account was
+    /// signed in.
     Missed,
 }
 
@@ -143,6 +146,9 @@ struct State {
     read_at: BTreeMap<String, u64>,
     /// Who each provider was last signed in as.
     accounts: BTreeMap<String, String>,
+    /// Providers whose login changed, and how many reads of the new account's
+    /// credits to still try before leaving it to the next poll.
+    unread: BTreeMap<String, u32>,
 }
 
 pub(crate) struct AutoResets {
@@ -155,13 +161,14 @@ pub(crate) struct AutoResets {
 /// The providers and the clock, so tests never touch a real credit.
 pub(crate) trait Provider: Sync {
     fn now(&self) -> u64;
-    /// The credits last read, without reading.
-    fn known(&self, tool: AgentTool) -> Option<ResetCredits>;
-    /// The credits read now. `None` when they couldn't be.
-    fn fresh(&self, tool: AgentTool) -> impl Future<Output = Option<ResetCredits>> + Send;
+    /// The credits last read for `account`, without reading.
+    fn known(&self, tool: AgentTool, account: &str) -> Option<ResetCredits>;
+    /// The credits read now. `None` when they couldn't be, or aren't `account`'s.
+    fn fresh(&self, tool: AgentTool, account: &str) -> impl Future<Output = Option<ResetCredits>> + Send;
     /// Who is signed in. `None` when that can't be read.
     fn account(&self, tool: AgentTool) -> impl Future<Output = Option<String>> + Send;
-    fn spend(&self, tool: AgentTool, credit: &str, key: &str) -> impl Future<Output = Result<ResetOutcome, ResetFailure>> + Send;
+    /// Fails without asking when `account` isn't the one signed in.
+    fn spend(&self, tool: AgentTool, account: &str, credit: &str, key: &str) -> impl Future<Output = Result<ResetOutcome, ResetFailure>> + Send;
 }
 
 fn slot(tool: AgentTool) -> String {
@@ -176,9 +183,26 @@ fn id_of(tool: AgentTool, account: &str, credit: &str, expires_at: u64) -> Strin
 }
 
 /// Whether `account` holds this credit. The id is made from the account, so
-/// the account itself never has to be saved.
+/// the account itself never has to be saved. One saved without an account (by
+/// a version that couldn't tell Codex logins apart, or when the login doesn't
+/// say) may be anyone's, so it counts as this one's: skipping a credit is
+/// better than using two.
 fn owned(id: &str, t: &Tracked, tool: AgentTool, account: &str) -> bool {
-    t.tool == tool && id == id_of(tool, account, &t.credit, t.expires_at)
+    t.tool == tool && [account, ""].iter().any(|account| id == id_of(tool, account, &t.credit, t.expires_at))
+}
+
+/// Whether this credit is the signed-in account's, as far as is known.
+fn current(accounts: &BTreeMap<String, String>, id: &str, t: &Tracked) -> bool {
+    accounts.get(&slot(t.tool)).is_none_or(|account| owned(id, t, t.tool, account))
+}
+
+/// Whether `t` is the credit listed as `credit` with the deadline `at`.
+fn same(t: &Tracked, credit: &str, at: u64) -> bool {
+    t.credit == credit && t.expires_at.abs_diff(at) <= SAME_DEADLINE
+}
+
+fn lists(credits: &ResetCredits, t: &Tracked) -> bool {
+    credits.credits.iter().any(|c| c.expires_at.is_some_and(|at| same(t, &c.id, at)))
 }
 
 fn unix_now() -> u64 {
@@ -201,6 +225,10 @@ fn used_text(tool: AgentTool, left: u64) -> String {
     format!("{} reset used automatically, {when} before it expired.", provider_short_name(tool))
 }
 
+fn away_text(tool: AgentTool) -> String {
+    format!("A {} reset on another account reached its deadline before Deck could use it.", provider_short_name(tool))
+}
+
 impl State {
     fn result(&mut self, id: &str, provider: AgentTool, kind: AutoResetKind, text: String) {
         self.record.results.retain(|r| r.id != id);
@@ -210,27 +238,26 @@ impl State {
     /// Take in a provider's list. True when something changed.
     fn observe(&mut self, tool: AgentTool, account: &str, credits: &ResetCredits, now: u64) -> bool {
         let before = self.record.credits.clone();
-        let same = |t: &Tracked, credit: &str, at: u64| t.tool == tool && t.credit == credit && t.expires_at.abs_diff(at) <= SAME_DEADLINE;
-        let listed: Vec<(&str, u64)> = credits.credits.iter().filter_map(|c| Some((c.id.as_str(), c.expires_at?))).collect();
         // One that left the list early was used elsewhere. During the last
         // five minutes it stays, in case it comes back or a try is unclear.
-        self.record.credits.retain(|_, t| {
-            t.tool != tool || t.stage != Stage::Waiting || t.expires_at <= now + LEAD || listed.iter().any(|(id, at)| same(t, id, *at))
+        self.record.credits.retain(|id, t| {
+            t.stage != Stage::Waiting || t.expires_at <= now + LEAD || !owned(id, t, tool, account) || lists(credits, t)
         });
-        // Refused or turned away, then gone from the list before its deadline:
-        // probably used by the person, so Deck can't say that it went unused.
+        // Gone from the list before its deadline: probably used by the
+        // person, so Deck can't say that it went unused or was missed.
         for (id, t) in &mut self.record.credits {
-            if t.stage == Stage::Waiting && !t.unsure && t.expires_at > now && owned(id, t, tool, account) && !listed.iter().any(|(credit, at)| same(t, credit, *at)) {
+            if t.stage == Stage::Waiting && !t.unsure && t.expires_at > now && owned(id, t, tool, account) && !lists(credits, t) {
+                t.watched = true;
                 t.last = Last::Nothing;
             }
         }
-        for (credit, at) in listed {
+        for (credit, at) in credits.credits.iter().filter_map(|c| Some((c.id.as_str(), c.expires_at?))) {
             if at <= now {
                 continue;
             }
             let id = id_of(tool, account, credit, at);
             // Another account can hold a credit with the same name.
-            let known = self.record.credits.iter().any(|(known, t)| same(t, credit, at) && (*known == id || *known == id_of(tool, account, credit, t.expires_at)));
+            let known = self.record.credits.iter().any(|(known, t)| same(t, credit, at) && owned(known, t, tool, account));
             if !known {
                 self.record.credits.insert(id, Tracked {
                     tool, credit: credit.to_string(), expires_at: at, stage: Stage::Waiting,
@@ -244,9 +271,10 @@ impl State {
 
     /// Resets one after the other gain almost nothing, so of an account's
     /// credits that expire together only one is used. Finish the others once
-    /// it is. True when there were any.
+    /// it is. True when there were any. When the login doesn't say whose it
+    /// is, one used on any account counts.
     fn finish_siblings(&mut self, tool: AgentTool, account: &str) -> bool {
-        let used: Vec<u64> = self.record.credits.iter().filter(|(id, t)| t.stage == Stage::Used && owned(id, t, tool, account)).map(|(_, t)| t.expires_at).collect();
+        let used: Vec<u64> = self.record.credits.iter().filter(|(id, t)| t.tool == tool && t.stage == Stage::Used && (account.is_empty() || owned(id, t, tool, account))).map(|(_, t)| t.expires_at).collect();
         let mut found = false;
         for (id, t) in &mut self.record.credits {
             if t.stage == Stage::Waiting && used.iter().any(|at| t.expires_at.abs_diff(*at) <= LEAD) && owned(id, t, tool, account) {
@@ -257,12 +285,32 @@ impl State {
         found
     }
 
-    /// Mark `tool`'s credits in their last five minutes as watched. `None` when
-    /// there are none, and true when one only just got there.
+    /// The person used `credit`, or one the provider picked, from Deck itself,
+    /// so what Deck made of its own tries no longer holds.
+    fn used_by_hand(&mut self, tool: AgentTool, account: &str, credit: Option<&str>, now: u64) {
+        for (id, t) in &mut self.record.credits {
+            // It may only be answered just after the deadline.
+            let recent = t.expires_at <= now + LEAD && t.expires_at + LEAD > now;
+            if !recent || t.stage == Stage::Used || !owned(id, t, tool, account) || credit.is_some_and(|credit| credit != t.credit) {
+                continue;
+            }
+            if credit.is_some() {
+                t.unsure = false;
+            }
+            if !t.unsure {
+                t.watched = true;
+                t.last = Last::Nothing;
+                self.record.results.retain(|r| r.id != *id);
+            }
+        }
+    }
+
+    /// Mark the signed-in account's credits in their last five minutes as
+    /// watched. `None` when there are none, and true when one only just got there.
     fn watch(&mut self, tool: AgentTool, now: u64) -> Option<bool> {
         let mut found = None;
-        for t in self.record.credits.values_mut() {
-            if t.tool == tool && t.stage == Stage::Waiting && t.expires_at > now && t.expires_at <= now + LEAD {
+        for (id, t) in &mut self.record.credits {
+            if t.tool == tool && current(&self.accounts, id, t) && t.stage == Stage::Waiting && t.expires_at > now && t.expires_at <= now + LEAD {
                 found = Some(found.unwrap_or(false) | !t.watched);
                 t.watched = true;
             }
@@ -280,8 +328,12 @@ impl State {
             let Some(t) = self.record.credits.get_mut(&id) else { continue };
             t.stage = Stage::Done;
             let (tool, name, watched, last) = (t.tool, provider_short_name(t.tool), t.watched, t.last.clone());
+            let (away, unsure) = (!current(&self.accounts, &id, t), t.unsure);
             match last {
-                Last::Refused => self.result(&id, tool, AutoResetKind::Refused, format!("{name} had nothing to reset, so this credit expired unused.")),
+                // Another login took over, so what became of it can't be seen.
+                Last::Refused | Last::Failed(_) if away && !unsure => self.result(&id, tool, AutoResetKind::Missed, away_text(tool)),
+                Last::Nothing if away && !watched && enabled => self.result(&id, tool, AutoResetKind::Missed, away_text(tool)),
+                Last::Refused => self.result(&id, tool, AutoResetKind::Refused, format!("{name} had nothing to reset when Deck last tried, and this credit has reached its deadline.")),
                 Last::Failed(why) => self.result(&id, tool, AutoResetKind::Failed, format!("Deck couldn't confirm a {name} reset before it expired: {why}")),
                 // It may have been used somewhere else, so only say what this computer knows.
                 Last::Nothing if !watched && enabled => self.result(&id, tool, AutoResetKind::Missed, format!("A {name} reset reached its deadline while Deck wasn't running or this computer was asleep.")),
@@ -332,10 +384,11 @@ impl AutoResets {
         AutoResetsState {
             enabled,
             lead_seconds: LEAD,
-            notice: enabled && !state.record.noticed && state.record.credits.values().any(|t| t.stage == Stage::Waiting),
-            // Another account can hold a waiting credit with the same name.
+            notice: enabled && !state.record.noticed && state.record.credits.iter().any(|(id, t)| t.stage == Stage::Waiting && current(&state.accounts, id, t)),
+            // Another account can hold a waiting credit with the same name,
+            // so none are given until it is known who is signed in.
             done: state.record.credits.iter()
-                .filter(|(id, t)| t.stage != Stage::Waiting && state.accounts.get(&slot(t.tool)).is_none_or(|account| owned(id, t, t.tool, account)))
+                .filter(|(id, t)| t.stage != Stage::Waiting && state.accounts.contains_key(&slot(t.tool)) && current(&state.accounts, id, t))
                 .map(|(_, t)| AutoResetCredit { provider: t.tool, credit: t.credit.clone() }).collect(),
             results: state.record.results.clone(),
         }
@@ -379,13 +432,38 @@ impl AutoResets {
         if !self.on(&state) {
             return Duration::from_secs(TICK);
         }
-        let next = state.record.credits.values().filter(|t| t.stage == Stage::Waiting)
-            .map(|t| {
+        let next = state.record.credits.iter().filter(|(id, t)| t.stage == Stage::Waiting && current(&state.accounts, id, t))
+            .map(|(_, t)| {
                 let due = (t.expires_at - LEAD.min(t.expires_at)).max(state.next.get(&slot(t.tool)).copied().unwrap_or(0));
                 due.min(t.expires_at).saturating_sub(now)
             })
             .min().unwrap_or(TICK);
         Duration::from_secs(next.clamp(1, TICK))
+    }
+
+    /// Learn who is signed in. True when a client has something new to show.
+    async fn look_up_accounts(&self, provider: &impl Provider) -> bool {
+        let before = self.view();
+        for tool in TOOLS {
+            if let Some(account) = provider.account(tool).await {
+                self.lock().accounts.insert(slot(tool), account);
+            }
+        }
+        before != self.view()
+    }
+
+    /// The person used one of `account`'s credits from Deck itself. True when
+    /// a client has something new to show.
+    fn used_by_hand(&self, tool: AgentTool, account: &str, credit: Option<&str>, now: u64) -> bool {
+        let before = self.view();
+        let mut state = self.lock();
+        if state.unreadable {
+            return false;
+        }
+        state.used_by_hand(tool, account, credit, now);
+        self.save_or_log(&state);
+        drop(state);
+        before != self.view()
     }
 
     /// Look at every credit once, using any that is due. True when a client
@@ -423,30 +501,51 @@ impl AutoResets {
             self.watch(tool, provider.now());
             return;
         };
-        self.lock().accounts.insert(slot(tool), account.clone());
-        if let Some(credits) = provider.known(tool) {
+        {
+            let mut state = self.lock();
+            if state.accounts.insert(slot(tool), account.clone()).is_some_and(|was| was != account) {
+                state.read_at.remove(&slot(tool));
+                state.unread.insert(slot(tool), READS);
+            }
+        }
+        if let Some(credits) = provider.known(tool, &account) {
             self.take_in(tool, &account, &credits, provider.now());
         }
         let started = provider.now();
-        let recheck = {
+        let (due, recheck) = {
             let mut state = self.lock();
-            if !self.on(&state) || state.next.get(&slot(tool)).is_some_and(|at| started < *at) {
+            if !self.on(&state) {
                 return;
             }
-            let Some(first) = state.watch(tool, started) else { return };
-            state.next.insert(slot(tool), started + RETRY);
-            first || state.read_at.get(&slot(tool)).is_none_or(|at| started >= at + RECHECK)
+            let blocked = state.next.get(&slot(tool)).is_some_and(|at| started < *at);
+            let first = if blocked { None } else { state.watch(tool, started) };
+            if first.is_some() {
+                state.next.insert(slot(tool), started + RETRY);
+            }
+            let old = state.read_at.get(&slot(tool)).is_none_or(|at| started >= at + RECHECK);
+            let unread = state.unread.contains_key(&slot(tool));
+            (first.is_some(), first == Some(true) || (old && (first.is_some() || unread)))
         };
         if recheck {
             self.lock().read_at.insert(slot(tool), started);
             // A failed read doesn't mean the credit is gone, so the try goes ahead.
-            if let Some(credits) = provider.fresh(tool).await {
-                self.take_in(tool, &account, &credits, provider.now());
+            let read = provider.fresh(tool, &account).await;
+            if let Some(credits) = &read {
+                self.take_in(tool, &account, credits, provider.now());
+            }
+            let mut state = self.lock();
+            let left = state.unread.remove(&slot(tool)).unwrap_or(0);
+            if read.is_none() && left > 1 {
+                state.unread.insert(slot(tool), left - 1);
             }
         }
-        let listed = provider.known(tool);
+        // The login may have changed during the read.
+        if !due || provider.account(tool).await.as_ref() != Some(&account) {
+            return;
+        }
+        let listed = provider.known(tool, &account);
         let Some((id, credit, key, was_unsure)) = self.claim(tool, &account, listed.as_ref(), provider.now()) else { return };
-        let answer = provider.spend(tool, &credit, &key).await;
+        let answer = provider.spend(tool, &account, &credit, &key).await;
         self.settle(tool, &account, &id, was_unsure, answer, provider.now());
     }
 
@@ -467,8 +566,8 @@ impl AutoResets {
         due.sort();
         for (_, id) in due {
             let t = state.record.credits.get_mut(&id)?;
-            // Already used elsewhere.
-            if !t.unsure && listed.is_some_and(|list| !list.credits.iter().any(|c| c.id == t.credit)) {
+            // Already used elsewhere, or its deadline moved.
+            if !t.unsure && listed.is_some_and(|list| !lists(list, t)) {
                 continue;
             }
             let was = t.clone();
@@ -537,20 +636,20 @@ impl Provider for Live<'_> {
         unix_now()
     }
 
-    fn known(&self, tool: AgentTool) -> Option<ResetCredits> {
-        apex_adapters::known_reset_credits(tool)
+    fn known(&self, tool: AgentTool, account: &str) -> Option<ResetCredits> {
+        apex_adapters::known_reset_credits(tool, account)
     }
 
-    async fn fresh(&self, tool: AgentTool) -> Option<ResetCredits> {
-        tokio::time::timeout(READ_TIMEOUT, apex_adapters::fresh_reset_credits(tool, &self.host.usage_build_context())).await.ok().flatten()
+    async fn fresh(&self, tool: AgentTool, account: &str) -> Option<ResetCredits> {
+        tokio::time::timeout(READ_TIMEOUT, apex_adapters::fresh_reset_credits(tool, account, &self.host.usage_build_context())).await.ok().flatten()
     }
 
     async fn account(&self, tool: AgentTool) -> Option<String> {
         apex_adapters::reset_account(tool).await
     }
 
-    async fn spend(&self, tool: AgentTool, credit: &str, key: &str) -> Result<ResetOutcome, ResetFailure> {
-        let reply = self.host.spend_reset(tool, Some(credit.to_string()), Some(key.to_string())).await?;
+    async fn spend(&self, tool: AgentTool, account: &str, credit: &str, key: &str) -> Result<ResetOutcome, ResetFailure> {
+        let reply = self.host.spend_reset(tool, Some(credit.to_string()), Some(key.to_string()), Some(account)).await?;
         Ok(match reply.outcome {
             UsageResetOutcome::Reset => ResetOutcome::Reset,
             UsageResetOutcome::NothingToReset => ResetOutcome::NothingToReset,
@@ -567,6 +666,11 @@ impl Host {
         let weak = Arc::downgrade(self);
         let wake = Arc::clone(&self.auto_resets.wake);
         self.runtime().spawn(async move {
+            if let Some(host) = weak.upgrade() {
+                if host.auto_resets.look_up_accounts(&Live { host: &host }).await {
+                    host.emit(HostEvent::AutoResetsChanged {});
+                }
+            }
             let mut wait = Duration::from_secs(TICK);
             let mut polled_at = None;
             loop {
@@ -588,12 +692,29 @@ impl Host {
         });
     }
 
-    /// Fill the shared plan cache for the providers this machine's agents use.
+    /// The person pressed **Use**, and this is what the provider said.
+    pub(crate) async fn note_reset_by_hand(&self, tool: AgentTool, credit: Option<&str>, outcome: UsageResetOutcome) {
+        if !matches!(outcome, UsageResetOutcome::Reset | UsageResetOutcome::AlreadyRedeemed) {
+            return;
+        }
+        let Some(account) = apex_adapters::reset_account(tool).await else { return };
+        if self.auto_resets.used_by_hand(tool, &account, credit, unix_now()) {
+            self.emit(HostEvent::AutoResetsChanged {});
+        }
+    }
+
+    /// Read the credits of the providers this machine's agents use.
     async fn read_resets_of_saved_agents(&self) {
         let Ok(profiles) = self.chat_saved_profiles() else { return };
-        let context = self.usage_build_context();
+        let context = &self.usage_build_context();
         let used = TOOLS.into_iter().filter(|tool| profiles.iter().any(|p| matches!(&p.backend, apex_core::Backend::Agent { tool: t, .. } if t == tool)));
-        futures::future::join_all(used.map(|tool| tokio::time::timeout(READ_TIMEOUT, apex_adapters::plan_usage(tool, None, &context)))).await;
+        // An answer a chat left in the shared cache doesn't say whose it is, so
+        // it isn't enough.
+        futures::future::join_all(used.map(|tool| async move {
+            if let Some(account) = apex_adapters::reset_account(tool).await {
+                let _ = tokio::time::timeout(READ_TIMEOUT, apex_adapters::fresh_reset_credits(tool, &account, context)).await;
+            }
+        })).await;
     }
 
     pub fn auto_resets_get(&self) -> AutoResetsState {

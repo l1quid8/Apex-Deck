@@ -133,13 +133,17 @@ fn request_id_ok(id: &str) -> bool {
 
 /// Use reset grant `grant`. `request` names the attempt: asking again with
 /// it after a failure asks about the same claim, so it can't spend twice.
-pub(crate) async fn consume_reset(grant: &str, request: &str) -> Result<ResetOutcome, ResetFailure> {
+/// Nothing is sent when `account` is given and isn't the one signed in.
+pub(crate) async fn consume_reset(grant: &str, request: &str, account: Option<&str>) -> Result<ResetOutcome, ResetFailure> {
     const SIGN_IN: &str = "Sign in to Claude Code again to use resets.";
     if !grant_id_ok(grant) || !request_id_ok(request) {
         return Err("Claude gave a malformed reset credit.".into());
     }
     let token = access_token().await.ok_or(SIGN_IN)?;
     let organization = organization().await.ok_or(SIGN_IN)?;
+    if account.is_some_and(|account| account != organization) {
+        return Err(ResetFailure::other_account());
+    }
     let reply = reqwest::Client::new()
         .post(format!("{API}/api/organizations/{organization}/reset_rate_limits"))
         .bearer_auth(token)

@@ -370,21 +370,26 @@ impl Host {
         credit: Option<String>,
         key: Option<String>,
     ) -> Result<UsageResetReply, String> {
-        Ok(self.spend_reset(tool, credit, key).await?)
+        let reply = self.spend_reset(tool, credit.clone(), key, None).await?;
+        self.note_reset_by_hand(tool, credit.as_deref(), reply.outcome).await;
+        Ok(reply)
     }
 
     /// `usage_plan_reset`, keeping why it failed for a caller that tries again.
+    /// With `account`, nothing is sent unless that is who is signed in.
     pub(crate) async fn spend_reset(
         &self,
         tool: AgentTool,
         credit: Option<String>,
         key: Option<String>,
+        account: Option<&str>,
     ) -> Result<UsageResetReply, apex_adapters::ResetFailure> {
         let context = self.usage_build_context();
         let (outcome, plan) = apex_adapters::use_plan_reset(
             tool,
             credit.as_deref(),
             key.as_deref(),
+            account,
             &context,
         )
         .await?;
