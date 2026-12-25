@@ -15,7 +15,7 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
-        with: { ref: 45fedaa024ad5aa23f14c9bdc4c7fcd153acfb12, fetch-depth: 0 }
+        with: { ref: 8e1a85435516c97649f409a6877859be4c8d792c, fetch-depth: 0 }
       - uses: actions/checkout@v5
         with: { path: bench-src }
       - uses: actions/setup-node@v4
@@ -37,4 +37,4 @@ jobs:
           keep "entries, busy, dividerAt"; t "as reviewed"
           git checkout -q -- src; keep "entries, busy, dividerAt, participants"; t "without suggestions"
           git checkout -q -- src; keep "entries, busy, dividerAt, participants, questionState[pane.id]"; t "without the git card"
-          git checkout -q 45fedaa024ad5aa23f14c9bdc4c7fcd153acfb12 -- src
+          git checkout -q 8e1a85435516c97649f409a6877859be4c8d792c -- src
