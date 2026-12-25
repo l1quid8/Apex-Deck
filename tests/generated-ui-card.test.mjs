@@ -143,8 +143,8 @@ test('scrolling a running card updates its visible bounds without stopping it',(
   place(bounds){calls.push(bounds);}
  }
  let ref=0;
- const component=new Function('React','useState','useRef','useEffect','GeneratedRun','window','document','getComputedStyle','innerWidth','innerHeight','MutationObserver',code+'\nreturn GeneratedAnswerCard;')(
-  React,x=>[x,()=>{}],x=>({current:ref++===1?slot:x}),fn=>effects.push(fn),Run,window,document,()=>({visibility:'visible'}),1000,800,class{observe(){} disconnect(){}});
+ const component=new Function('React','useState','useRef','useEffect','GeneratedRun','window','document','getComputedStyle','innerWidth','innerHeight','MutationObserver','pageObserver',code+'\nreturn GeneratedAnswerCard;')(
+  React,x=>[x,()=>{}],x=>({current:ref++===1?slot:x}),fn=>effects.push(fn),Run,window,document,()=>({visibility:'visible'}),1000,800,class{observe(){} disconnect(){}},()=>({observe(){},disconnect(){}}));
  component(props);effects.forEach(fn=>fn());
  listeners.get('scroll')();
  assert.deepEqual(calls,[{x:20,y:80,width:500,height:300}]);
