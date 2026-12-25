@@ -65,11 +65,14 @@ fn fingerprint(path: &Path, wall: SystemTime) -> Option<Print> {
     let mut hash = Sha256::new();
     let mut newest = (i64::MIN, 0);
     add(path, &mut hash, &mut newest).ok()?;
-    let changed = UNIX_EPOCH + Duration::new(newest.0.try_into().ok()?, newest.1.try_into().ok()?);
-    if wall.duration_since(changed).ok()? < SETTLED {
-        return None;
-    }
+    settled(newest, wall)?;
     Some(Print(hash.finalize().into()))
+}
+/// None for a change a moment ago, or at a time that cannot be right.
+fn settled((seconds, nanos): (i64, i64), wall: SystemTime) -> Option<()> {
+    let changed = Duration::new(seconds.try_into().ok()?, nanos.try_into().ok()?);
+    let age = wall.duration_since(UNIX_EPOCH.checked_add(changed)?).ok()?;
+    (age >= SETTLED).then_some(())
 }
 
 /// Full checks that passed, each for one `rule` and one exact state of the files.
@@ -285,6 +288,21 @@ mod tests {
         assert!(files
             .check_at("rule", &missing, now, later, || Err("asked".into()))
             .is_err());
+    }
+
+    #[test]
+    fn a_change_time_that_cannot_be_right_is_never_settled() {
+        let wall = UNIX_EPOCH + Duration::from_secs(100);
+        assert!(settled((98, 0), wall).is_some());
+        for wrong in [
+            (98, 1),
+            (101, 0),
+            (-1, 0),
+            (1, -1),
+            (i64::MAX, 1_000_000_000),
+        ] {
+            assert!(settled(wrong, wall).is_none(), "{wrong:?}");
+        }
     }
 
     #[test]
