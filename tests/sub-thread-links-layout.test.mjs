@@ -36,9 +36,9 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
         roomState:async id=>({recovery_seq:1,snapshot:{participants:[bot],options:{policy:'mention',max_bot_hops:3},...rooms[id]},active:[],approvals:[]}),
         roomClose:async()=>{},roomSteps:async()=>null,onRoomEvent:async()=>()=>{},onPtyData:async()=>()=>{},onPtyExit:async()=>()=>{}};
       const targets=[{id:'c1',title:'Token reuse test',branchOriginSeq:11,startedAt:9000},{id:'c2',title:long,startedAt:3500},{id:'c3',title:'Older one'}];
-      window.fixture={asked:[],revealed:[],show(id,props={}){root.render(React.createElement(ChatPane,{key:id,pane:{id,workspaceId:'w1',kind:'chat',title:id},cwd:'/tmp/project',agents:[],backend,focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[],
+      window.fixture={asked:[],revealed:[],show(id,props={}){root.render(React.createElement('div',{className:'pane-body',style:{height:'100vh'}},React.createElement(ChatPane,{key:id,pane:{id,workspaceId:'w1',kind:'chat',title:id},cwd:'/tmp/project',agents:[],backend,focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[],
         subThreads:id==='p1'?targets:[],parentThread:id==='c1'?{id:'p1',title:'Auth refactor, renamed',open:true}:undefined,
-        onOpenThreadCitation:target=>window.fixture.asked.push(target),onCitationRevealed:(...args)=>window.fixture.revealed.push(args),...props}));}};
+        onOpenThreadCitation:target=>window.fixture.asked.push(target),onCitationRevealed:(...args)=>window.fixture.revealed.push(args),...props})));}};
       window.ready=true;`),
     '/links-phone': page(`
       import '/src/phone/phone.css'; import {ParentThreadLink,SubThreadLinks} from '/src/SubThreadLinks.tsx'; import {RunnerWork} from '/src/runner/RunnerWork.tsx';
@@ -100,12 +100,14 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
           lines:[...box.querySelectorAll('.sub-link-said')].map(n=>n.getBoundingClientRect().height/parseFloat(getComputedStyle(n).lineHeight)),head:!!box.closest('.transcript')};});
         assert.equal(child.title,'Auth refactor, renamed','the title it has now'); assert.ok(child.top&&child.head,'first in the conversation, not in the title area');
         assert.ok(child.lines[0]<1.2&&child.lines[1]>1.5&&child.lines[1]<2.2,'at most two lines each while folded '+JSON.stringify(child));
+        const place=()=>{const n=document.querySelector('.transcript');return {over:n.scrollHeight-n.clientHeight,top:n.scrollTop};};
+        const folded=await run(deck,place);
         await run(deck,()=>document.querySelector('.sub-link-quote').click());
         await wait(deck,()=>{const n=document.querySelector('.sub-link-quote[aria-expanded="true"] .sub-link-said:last-child');return n&&n.getBoundingClientRect().height>3*parseFloat(getComputedStyle(n).lineHeight);},'the whole reply');
         // It is taller than the pane. The pane was at its end, and must not follow the end past the quote's start.
         await run(deck,()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(done,50)))));
-        const opened=await run(deck,()=>{const n=document.querySelector('.transcript');return {over:n.scrollHeight-n.clientHeight,top:n.scrollTop};});
-        assert.ok(opened.over>400&&opened.top===0,'the quote opens at its start '+JSON.stringify(opened));
+        const opened=await run(deck,place);
+        assert.ok(opened.over-folded.over>400&&Math.abs(opened.top-folded.top)<=1,'the quote opens at its start '+JSON.stringify({folded,opened}));
         await run(deck,()=>document.querySelector('.sub-links.parent .sub-link').click());
         assert.deepEqual(await run(deck,()=>window.fixture.asked),[{roomId:'p1',messageRef:'origin:11'}]);
 
@@ -123,10 +125,10 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
           rows:[...document.querySelectorAll('.sub-link')].map(n=>{const b=n.getBoundingClientRect(),t=n.querySelector('.sub-link-title');return {h:b.height,r:b.right,whole:t.scrollWidth<=t.clientWidth+1,one:t.getBoundingClientRect().height<1.6*parseFloat(getComputedStyle(t).fontSize)};})}));
         assert.ok(g.rows.every(r=>r.h>=44&&r.h<46&&r.r<=g.frame+0.5&&r.one),'phone rows are one line, tall enough to tap and inside the screen '+JSON.stringify(g));
         assert.deepEqual(g.rows.map(r=>r.whole),[false,true,false],'phone: only the long titles are cut short '+JSON.stringify(g));
-        const folded=()=>{const n=document.querySelector('.ph-said[data-seq="3"]');return {seen:n.checkVisibility(),found:!!n.querySelector('.ph-msg.search-found'),under:document.querySelector('.ph-fold-links').checkVisibility()};};
-        assert.deepEqual(await run(phone,folded),{seen:false,found:false,under:true},'goal work starts folded');
+        const fold=()=>{const n=document.querySelector('.ph-said[data-seq="3"]');return {seen:n.checkVisibility(),found:!!n.querySelector('.ph-msg.search-found'),under:document.querySelector('.ph-fold-links').checkVisibility()};};
+        assert.deepEqual(await run(phone,fold),{seen:false,found:false,under:true},'goal work starts folded');
         await run(phone,()=>window.land());
-        assert.deepEqual(await run(phone,folded),{seen:true,found:true,under:false},'landing on a reply inside it unfolds it');
+        assert.deepEqual(await run(phone,fold),{seen:true,found:true,under:false},'landing on a reply inside it unfolds it');
         app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}
     });
