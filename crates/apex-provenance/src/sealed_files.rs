@@ -109,22 +109,42 @@ mod tests {
     use super::*;
     use std::{cell::Cell, os::unix::fs::PermissionsExt, path::PathBuf};
 
+    /// The installed files, alone in a folder that belongs to this test only.
     struct Tree(PathBuf);
     impl Tree {
         fn new(name: &str) -> Self {
-            let root =
+            let own =
                 std::env::temp_dir().join(format!("apex-sealed-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&own);
+            let root = own.join("installed");
             std::fs::create_dir_all(root.join("Resources/deep")).unwrap();
             std::fs::write(root.join("program"), b"the program").unwrap();
             std::fs::write(root.join("Resources/deep/page"), b"the page").unwrap();
             std::os::unix::fs::symlink("program", root.join("link")).unwrap();
             Self(root)
         }
+        /// Wait until this disk gives a file changed now another time than the
+        /// files so far, however coarse its clock is.
+        fn next_tick(&self) {
+            let probe = self.0.join("../clock");
+            let changed = || {
+                std::fs::write(&probe, b"tick").unwrap();
+                let meta = std::fs::metadata(&probe).unwrap();
+                (meta.ctime(), meta.ctime_nsec())
+            };
+            let (first, start) = (changed(), Instant::now());
+            while changed() == first {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "the clock stands still"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
     impl Drop for Tree {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
         }
     }
     /// The files as if they had been installed a while ago.
@@ -181,10 +201,7 @@ mod tests {
             (
                 "swapped by a rename, same size and modification time",
                 |root| {
-                    let (page, other) = (
-                        root.join("Resources/deep/page"),
-                        root.join("../apex-sealed-swap"),
-                    );
+                    let (page, other) = (root.join("Resources/deep/page"), root.join("../swap"));
                     let before = std::fs::metadata(&page).unwrap().modified().unwrap();
                     std::fs::write(&other, b"the PAGE").unwrap();
                     std::fs::File::options()
@@ -230,8 +247,7 @@ mod tests {
             let (mut files, now) = (SealedFiles::default(), Instant::now());
             assert_eq!(full_checks(&mut files, &tree.0, now), 1);
             assert_eq!(full_checks(&mut files, &tree.0, now), 0);
-            // Longer than one tick of a coarse file system clock.
-            std::thread::sleep(Duration::from_millis(20));
+            tree.next_tick();
             change(&tree.0);
             let refused = files.check_at("rule", &tree.0, now, later, || Err("changed".into()));
             assert_eq!(refused.unwrap_err(), "changed", "{name}");
@@ -275,7 +291,7 @@ mod tests {
     fn a_change_during_the_full_check_is_not_missed() {
         let tree = Tree::new("during");
         let (mut files, now) = (SealedFiles::default(), Instant::now());
-        std::thread::sleep(Duration::from_millis(20));
+        tree.next_tick();
         let edit = || std::fs::write(tree.0.join("program"), b"the PROGRAM").unwrap();
         files
             .check_at("rule", &tree.0, now, later, || {

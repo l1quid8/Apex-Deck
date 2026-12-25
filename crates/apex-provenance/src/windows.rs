@@ -1095,10 +1095,16 @@ mod tests {
         std::fs::write(&path, b"the program").unwrap();
         let sha256 = digest_file(&File::open(&path).unwrap()).unwrap();
         let (mut cache, now) = (SignatureCache::default(), Instant::now());
+        assert!(file_has_digest(&File::open(&path).unwrap(), &sha256, &mut cache, now));
+        // Kept, so an unchanged program costs the next request no full read.
+        let file = File::open(&path).unwrap();
+        let identity = || module_identity(&file).ok().map(|id| (id, sha256.clone()));
+        cache.verify_unchanged(now, identity, || Err("read in full again".into())).unwrap();
+        drop(file);
         let mut has = |sha256: &str| {
             file_has_digest(&File::open(&path).unwrap(), sha256, &mut cache, now)
         };
-        assert!(has(&sha256) && has(&sha256));
+        assert!(has(&sha256));
         assert!(!has(&"0".repeat(64)), "one digest answered for another");
 
         let written = std::fs::metadata(&path).unwrap().modified().unwrap();

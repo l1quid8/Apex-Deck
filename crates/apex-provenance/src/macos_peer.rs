@@ -95,23 +95,25 @@ mod tests {
     const SOCKET: &str = "APEX_TEST_PEER_SOCKET";
 
     /// Not a test of its own: this program, run again from a signed bundle, is
-    /// the peer that the tests below look at. It connects, then waits.
+    /// the peer that the tests below look at. It connects again each time its
+    /// last connection is closed.
     #[test]
     fn act_as_the_peer() {
         let Some(socket) = std::env::var_os(SOCKET) else {
             return;
         };
-        let mut stream = UnixStream::connect(socket).unwrap();
-        stream.write_all(b"x").unwrap();
-        let _ = stream.read(&mut [0]);
+        while let Ok(mut stream) = UnixStream::connect(&socket) {
+            let _ = stream.write_all(b"x");
+            let _ = stream.read(&mut [0]);
+        }
     }
 
     /// A signed app bundle holding a copy of this program, and its running copy.
     struct App {
         root: PathBuf,
         rule: String,
-        child: Child,
-        stream: UnixStream,
+        child: std::cell::RefCell<Child>,
+        listener: UnixListener,
     }
     impl App {
         fn start(name: &str, sign: &[&str]) -> Self {
@@ -158,27 +160,44 @@ mod tests {
                 .unwrap();
             let socket = root.join("s");
             let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
             let child = Command::new(contents.join("MacOS/Deck"))
                 .args(["--exact", "macos_peer::tests::act_as_the_peer"])
                 .env(SOCKET, &socket)
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.read_exact(&mut [0]).unwrap();
             let rule = format!("identifier \"dev.apexdeck.peer-test\" and cdhash H\"{hash}\"");
             Self {
                 root,
                 rule,
-                child,
-                stream,
+                child: child.into(),
+                listener,
             }
         }
         fn file(&self, name: &str) -> PathBuf {
             self.root.join("Deck.app/Contents").join(name)
         }
+        /// The peer of a new connection. Fails, rather than waits, without one.
         fn peer(&self) -> Peer {
-            let (uid, peer) = Peer::capture(&self.stream);
+            let start = std::time::Instant::now();
+            let mut stream = loop {
+                match self.listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+                }
+                let ended = self.child.borrow_mut().try_wait().unwrap();
+                assert!(ended.is_none(), "the peer ended early: {ended:?}");
+                assert!(start.elapsed() < Duration::from_secs(30), "no connection");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            // On macOS it takes this over from the listener.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            stream.read_exact(&mut [0]).unwrap();
+            let (uid, peer) = Peer::capture(&stream);
             assert_eq!(uid, unsafe { libc::geteuid() });
             peer.unwrap()
         }
@@ -194,8 +213,9 @@ mod tests {
     }
     impl Drop for App {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let child = self.child.get_mut();
+            let _ = child.kill();
+            let _ = child.wait();
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
