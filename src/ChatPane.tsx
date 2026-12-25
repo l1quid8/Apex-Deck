@@ -136,6 +136,8 @@ import { DEFAULT_THINKING_INDICATOR, type ThinkingIndicator } from "./thinkingMo
 import { companionModeFor, companionStatusFor } from "./liveCompanionState.ts";
 import { applyStepEvent, createStepsIndexLoader, currentActivityLabel, dropStepsFrom, emptyTurnSteps, hasLiveActivityWindow, restoreTurnSteps, readReplySteps, savedEntry, type TurnSteps } from "./workSteps.ts";
 import { applyProgressEvent, restoreProgress, type TurnProgress as TurnProgressMap } from "./turnProgress.ts";
+import { createLiveText } from "./liveText.ts";
+import { LiveReplies, type DrawReply } from "./LiveReplies.tsx";
 import { turnFilesFor } from "./turnChanges";
 import { nextReviewNumber, reviewDraft, reviewFileNames, reviewPatch, reviewPatches, reviewerRows } from "./review";
 import { RichText } from "./RichText";
@@ -760,6 +762,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   /** Each running turn: when it began, the steps taken so far, and whether
    *  the bot is thinking, using a tool, or writing right now. */
   const [working, setWorking] = useState<Record<string, TurnProgress>>({});
+  /** Words streamed since drafts and working last changed. */
+  const [liveText] = useState(() => createLiveText());
   /** The clock, ticking once a second while any turn runs, for "12s". */
   const [now, setNow] = useState(() => Date.now());
   /** Tokens each participant has used in this thread, saved with it. */
@@ -1103,6 +1107,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   }, [profileMode, composerMounted, dock?.slot]);
   /** Open approval cards wholly out of view, oldest first. */
   const [cardsAway, setCardsAway] = useState<CardBox[]>([]);
+  const cardsAwayNow = useRef("");
   /** Find the open cards on screen and note which are out of view. */
   const measureCards = () => {
     const el = scroller.current;
@@ -1113,7 +1118,11 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       return { by: card.dataset.by ?? "", request: card.dataset.request ?? "", top: box.top, bottom: box.bottom };
     });
     const away = cardsOutOfView(boxes, view.top, view.bottom);
-    setCardsAway((old) => (old.map((c) => c.request).join("\n") === away.map((c) => c.request).join("\n") ? old : away));
+    // This runs with every word. Setting the same cards would still redraw the chat.
+    const requests = away.map((c) => c.request).join("\n");
+    if (requests === cardsAwayNow.current) return;
+    cardsAwayNow.current = requests;
+    setCardsAway(away);
   };
   /** Bring a card to the middle of the view and put focus on its Allow once. */
   const showCard = (request: string) => {
@@ -1298,13 +1307,27 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       apply: applyHolds,
       fail: error => notify(`Could not refresh paused agents: ${String(error)}`, "error"),
     });
+    const addWords = (id: string, text: string) => {
+      const event = { type: "delta" as const, id, text };
+      setTurnProgress((progress) => applyProgressEvent(progress, event));
+      setDrafts((d) => ({ ...d, [id]: (d[id] ?? "") + text }));
+      setWorking((w) => {
+        const turn = w[id];
+        if (!turn) return w;
+        return { ...w, [id]: { ...turn, work: applyStepEvent(turn.work, event), phase: "writing" } };
+      });
+    };
     const onEvent = (event: RoomEvent) => {
       if (!alive) return;
       if (recoveredState && representedRoomEvent(recoveredState, event)) return;
       if (event.type === "message_added") {
         if (!messageNumbers.accept(event.message)) return;
       }
-      setTurnProgress((progress) => applyProgressEvent(progress, event));
+      // Anything but more words needs the chat's own state up to date first.
+      if (event.type !== "delta") {
+        for (const [id, text] of liveText.take()) addWords(id, text);
+        setTurnProgress((progress) => applyProgressEvent(progress, event));
+      }
       recordApproval(pane.id, event, backend.host?.id);
       recordQuestion(pane.id, event);
       if (event.type === "question_requested") reportApprovals();
@@ -1385,12 +1408,9 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           setWorking((w) => ({ ...w, [event.id]: { startedAt: Date.now(), steps: [], work: emptyTurnSteps, phase: "thinking" } }));
           break;
         case "delta":
-          setDrafts((d) => ({ ...d, [event.id]: (d[event.id] ?? "") + event.text }));
-          setWorking((w) => {
-            const turn = w[event.id];
-            if (!turn) return w;
-            return { ...w, [event.id]: { ...turn, work: applyStepEvent(turn.work, event), phase: "writing" } };
-          });
+          if (liveText.add(event.id, event.text)) break;
+          addWords(event.id, event.text);
+          liveText.open(event.id);
           break;
         case "activity":
           setWorking((w) => {
@@ -1566,6 +1586,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         if (state.cwd && state.cwd !== cwd) folderChanged.current?.(state.cwd);
         closeGitCard();
         recoveredState = state;
+        liveText.clear();
         setTurnProgress(restoreProgress(state.progress, state.active));
         refreshSteps.current();
         messageNumbers.restore(saved.transcript);
@@ -1681,11 +1702,14 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   }, [running, quickSettings]);
 
   /** Open a file, folder or web address a message links to. A local server opens in the Browser tab. */
+  // Every message on screen holds this, so it has to stay the same when the App redraws.
+  const openCitation = useRef(onOpenThreadCitation);
+  openCitation.current = onOpenThreadCitation;
   const openTarget = useCallback((target: string, reveal = false) => {
     if (isThreadCitationUrl(target)) {
       const parsed = parseThreadCitationLink(target);
-      if (parsed && onOpenThreadCitation) {
-        onOpenThreadCitation(parsed);
+      if (parsed && openCitation.current) {
+        openCitation.current(parsed);
       } else {
         notify("Source unavailable.", "info");
       }
@@ -1695,7 +1719,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const address = /^https?:\/\//i.test(target) ? normalizeAddress(target) : null;
     if (address && isLocalHost(new URL(address).hostname) && preview.current) return preview.current(address, false);
     backend.openTarget(target, cwd || null, reveal).catch((error) => notify(`Could not open ${target}: ${String(error)}`, "error"));
-  }, [backend, cwd, talkOnly, notify, onOpenThreadCitation]);
+  }, [backend, cwd, talkOnly, notify]);
 
   // Paths named in code spans, asked about once per folder; a file written
   // later is picked up when the thread is opened again.
@@ -2042,6 +2066,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         shownSendErrors.current.add(error);
         throw error;
       } finally {
+        liveText.clear();
         setDrafts({});
         setWorking({});
         to.forEach(id => turnQueue.idle(id));
@@ -3604,6 +3629,9 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const { title, subtitle } = replyHeading(replyNames, agentName(id), modelWords(model, groups));
     return <span className="speaker">{title}{subtitle && <><span className="speaker-sep" aria-hidden="true">·</span><small className="speaker-model">{subtitle}</small></>}</span>;
   };
+  /** The replies being written, each drawn by `draw`. New words redraw these alone. */
+  const liveReplies = (draw: DrawReply<TurnProgress>) =>
+    <LiveReplies text={liveText} drafts={drafts} working={working} onGrow={() => settle.current()} draw={draw} />;
   /** Stopping only stops Deck waiting: a picture or video the provider already started may still be billed. */
   const chargeWarning = (ids: string[]) => {
     const kinds = new Set(ids.map((id) => mediaOf(configOf(id))).filter(Boolean));
@@ -4707,8 +4735,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         })}
         {decisionSeq === null && decisionCard}
         {Object.entries(turnProgress).filter(([, turn]) => turn.outcome).map(([id, turn]) => <InterruptedSteps key={`ended-${id}`} name={agentName(id)} turn={turn} renderText={(text) => <Markdown text={text} onOpen={openTarget} />} />)}
-        {transcriptMounted.current && Object.entries(drafts).map(([id, partial]) => {
-          const turn = working[id];
+        {transcriptMounted.current && liveReplies(([id, partial], turn) => {
           const steps = turn?.steps ?? [];
           // Long turns take many steps; the latest few say where it is.
           const shown = steps.slice(-MAX_STEPS_SHOWN);

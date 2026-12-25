@@ -26,6 +26,29 @@ export interface ListItem {
   text: string;
 }
 
+/** Whether two blocks would draw the same. A reply still being written parses afresh with every word. */
+export function sameBlock(a: Block, b: Block): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "rule": return true;
+    case "paragraph":
+    case "quote": return a.text === (b as typeof a).text;
+    case "heading": return a.level === (b as typeof a).level && a.text === (b as typeof a).text;
+    case "code": return a.language === (b as typeof a).language && a.text === (b as typeof a).text;
+    case "list": {
+      const other = b as typeof a;
+      return a.ordered === other.ordered && a.items.length === other.items.length &&
+        a.items.every((item, i) => item.depth === other.items[i].depth && item.number === other.items[i].number && item.text === other.items[i].text);
+    }
+    case "table": {
+      const other = b as typeof a;
+      const sameRow = (one: string[], two: string[]) => one.length === two.length && one.every((cell, i) => cell === two[i]);
+      return sameRow(a.header, other.header) && a.rows.length === other.rows.length && a.rows.every((row, i) => sameRow(row, other.rows[i]));
+    }
+  }
+}
+
 const FENCE = /^\s{0,3}(```+|~~~+)\s*([\w+#.-]*)\s*$/;
 const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const RULE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
