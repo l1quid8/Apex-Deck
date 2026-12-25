@@ -2366,7 +2366,10 @@ impl Host {
                         let result: assistant_git::GitSnapshot = serde_json::from_value(data["resultSnapshot"].clone()).map_err(|e|e.to_string())?;
                         let gate = self.checkout_gate(Path::new(&input.owner.cwd));
                         let _lease = gate.acquire(task.id.clone(), Arc::new(AtomicBool::new(false))).await.map_err(|e|format!("Could not reserve the project for task integration: {e:?}"))?;
-                        let plan = assistant_git::stage_integration(Path::new(&input.owner.cwd), &baseline, &result.commit, &task.id, self.assistant_data_dir())?;
+                        let result_commit = if data["baselineAccepted"] == true {
+                            assistant_git::after_accepted(self.data_dir(), &baseline.root, &task.id, &baseline.commit, &result.commit)?
+                        } else { result.commit };
+                        let plan = assistant_git::stage_integration(Path::new(&input.owner.cwd), &baseline, &result_commit, &task.id, self.assistant_data_dir())?;
                         let checks: Vec<Vec<String>> = data["checks"].as_array().cloned().unwrap_or_default().into_iter().filter_map(|v|serde_json::from_value(v).ok()).collect();
                         let cargo_target_dir = data["cargoTargetDir"].as_str().map(Path::new);
                         let process_dir = crate::assistant_isolation::operation_process_dir(self.assistant_data_dir(), &task.id)?;
@@ -4974,10 +4977,15 @@ mod tests {
         assert_eq!(ready.status, TaskStatus::ReadyForReview, "{:?}", ready.result);
         settled(&f, &ready);
         assert!(!journal.exists(), "the first acceptance's journal can't stand for the next one");
-        assert!(ready.result_data.as_ref().unwrap()["integrationPlan"].is_null());
+        let data = ready.result_data.as_ref().unwrap();
+        assert!(data["integrationPlan"].is_null());
+        assert_eq!(data["baselineSnapshot"]["commit"], accepted.result_data.as_ref().unwrap()["resultCommit"], "the next review starts from what was accepted");
         assert_eq!(std::fs::read_to_string(f.root.join("tracked.txt")).unwrap(), "first version\n", "reopening takes nothing back");
 
+        // The same line again, which would conflict with the accepted one if
+        // the merge still started from before it.
         let ready = set_isolated_result(&f, &ready, "tracked.txt", "second version\n");
+        assert!(ready.result_data.as_ref().unwrap()["reviewDiff"].as_str().unwrap().contains("-first version"));
         assert_eq!(act_on(&f, &ready, "accept").status, TaskStatus::Done);
         assert_eq!(std::fs::read_to_string(f.root.join("tracked.txt")).unwrap(), "second version\n");
         assert_eq!(std::fs::read_to_string(f.root.join("mine.txt")).unwrap(), "written since\n");

@@ -795,6 +795,7 @@ impl AssistantTasks {
             && !task.result_data.as_ref().is_some_and(|data|data["humanApproved"] == true) {
             return Err(TaskError::new(TaskErrorKind::InvalidTransition, "This cancelled proposal was never approved. Create and approve a new proposal."));
         }
+        let accepted = task.status == TaskStatus::Done;
         task.status = TaskStatus::Interrupted;
         task.control.desired_state = DesiredState::Running;
         task.control.pause_reason = None;
@@ -808,6 +809,14 @@ impl AssistantTasks {
                 // An accepted change is already in the project. Kept on an
                 // interrupted task, its plan reads as one that was cut short.
                 for settled in ["integrationPlan", "applyJournal", "archiveSuggestedAtMs"] { data.remove(settled); }
+                // What was accepted is where the next review and merge start.
+                // It was captured in the task's own folder, and merges check
+                // that a baseline belongs to the project's.
+                if let Some(mut result) = data.get("resultSnapshot").filter(|result| accepted && result.is_object()).cloned() {
+                    result["root"] = data.get("baselineSnapshot").map_or(serde_json::Value::Null, |baseline| baseline["root"].clone());
+                    data.insert("baselineSnapshot".into(), result);
+                    data.insert("baselineAccepted".into(), serde_json::json!(true));
+                }
             }
         }
         let result = task.clone();
@@ -2009,12 +2018,13 @@ mod tests {
         let attempt = |key: &str, status: TaskStatus| {
             let task = store.submit_human_request(request(key, "Fix it"), "Fix it".into(), Some(destination())).unwrap();
             let (_, run) = store.begin_attempt(&task.id, task.revision, &owner()).unwrap();
-            store.finish_attempt(&task.id, &run, TaskOutcome {status,result:None,result_data:Some(serde_json::json!({"integrationPlan":{},"applyJournal":"apply.json"})),usage:None}).unwrap()
+            store.finish_attempt(&task.id, &run, TaskOutcome {status,result:None,result_data:Some(serde_json::json!({"integrationPlan":{},"applyJournal":"apply.json","baselineSnapshot":{"commit":"before","root":"/project"},"resultSnapshot":{"commit":"after","root":"/worktree"}})),usage:None}).unwrap()
         };
         let stopped = attempt("reopen-stopped", TaskStatus::Cancelled);
         assert!(stop_can_retry(&stopped));
         let reopened = store.reopen(&stopped.id, stopped.revision, &owner()).unwrap();
         assert_eq!((reopened.status, reopened.attempts.len()), (TaskStatus::Interrupted, 1));
+        assert_eq!(reopened.result_data.as_ref().unwrap()["baselineSnapshot"]["commit"], "before", "nothing was accepted");
 
         let ready = attempt("reopen-accepted", TaskStatus::ReadyForReview);
         assert!(store.reopen(&ready.id, ready.revision, &owner()).is_err());
@@ -2026,6 +2036,7 @@ mod tests {
         assert_eq!(reopened.status, TaskStatus::Interrupted);
         assert!(reopened.result_data.as_ref().unwrap().get("integrationPlan").is_none());
         assert!(reopened.result_data.as_ref().unwrap().get("applyJournal").is_none());
+        assert_eq!(reopened.result_data.as_ref().unwrap()["baselineSnapshot"], serde_json::json!({"commit":"after","root":"/project"}));
 
         // Deck itself ended this one before it started.
         let queued = store.submit_human_request(request("reopen-refused", "Fix it"), "Fix it".into(), Some(destination())).unwrap();

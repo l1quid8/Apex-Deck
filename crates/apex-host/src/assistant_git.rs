@@ -474,6 +474,36 @@ pub fn capture_result(project_data: &Path, worktree: &Path, task_id: &str) -> Re
     capture(project_data, worktree, task_id, "result")
 }
 
+/// A reopened job's result, placed after the one that was already accepted.
+/// Snapshots only follow the worktree's own commits, so without this the next
+/// merge would start before the accepted change and conflict with it.
+pub(crate) fn after_accepted(project_data: &Path, root: &Path, task_id: &str, accepted: &str, result: &str) -> Result<String, String> {
+    if !safe_component(task_id) {
+        return Err("Invalid task id.".into());
+    }
+    let tree = git(project_data, root, &["rev-parse", &format!("{result}^{{tree}}")])?;
+    let commit = String::from_utf8_lossy(&run_git(project_data,
+        root,
+        None,
+        &[
+            "-c",
+            "user.name=ApexAgent",
+            "-c",
+            "user.email=apexagent@localhost",
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            accepted,
+            "-p",
+            result,
+        ],
+        Some(format!("ApexAgent {task_id} reopened\n").as_bytes()),
+    )?)
+    .trim()
+    .to_string();
+    git(project_data, root, &["update-ref", &format!("refs/apex/tasks/{task_id}/snapshots/{commit}"), &commit])?;
+    Ok(commit)
+}
 pub fn review_diff(project_data: &Path, root: &Path, baseline: &str, result: &str) -> Result<String, String> {
     git(project_data,
         root,
