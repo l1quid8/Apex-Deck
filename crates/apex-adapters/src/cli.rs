@@ -2086,7 +2086,7 @@ ERROR: {\"type\":\"error\",\"status\":400,\"error\":{\"type\":\"invalid_request_
         let last_heard = Mutex::new(Instant::now() - Duration::from_secs(60));
         let asking = AtomicBool::new(false);
         let timed = Timed { retire_session: AtomicBool::new(false), inner: &Never, last_heard: &last_heard, asking: &asking };
-        let mut waiting = timed.decide(ProposedAction { kind: ActionKind::Tool, title: "probe: place_order".into(), detail: "{}".into(), expires_at: None, risky: false });
+        let mut waiting = timed.decide(ProposedAction { kind: ActionKind::Tool, title: "probe: place_order".into(), detail: "{}".into(), expires_at: None, risky: false, every_time: false });
         assert!(waiting.as_mut().now_or_never().is_none());
         assert!(asking.load(Ordering::SeqCst));
         drop(waiting);
@@ -2134,7 +2134,7 @@ ERROR: {\"type\":\"error\",\"status\":400,\"error\":{\"type\":\"invalid_request_
         let asking = AtomicBool::new(false);
         let inner = Noted(&asking);
         let timed = Timed { retire_session: AtomicBool::new(false), inner: &inner, last_heard: &last_heard, asking: &asking };
-        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A".into(), expires_at: None, risky: false };
+        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A".into(), expires_at: None, risky: false, every_time: false };
         let answer = timed.decide_plan(start).now_or_never().expect("answered");
         assert_eq!(answer.note.as_deref(), Some("Do NOT do step 2"));
         assert!(!asking.load(Ordering::SeqCst));

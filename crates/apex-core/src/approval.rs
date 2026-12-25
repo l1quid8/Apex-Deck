@@ -68,6 +68,18 @@ pub struct ProposedAction {
     /// would cover, and the saved rule remembers it.
     #[serde(default)]
     pub risky: bool,
+    /// Asked every time, whatever the participant's access: placing, changing
+    /// or closing a trade (`trade::is_trade`). The card offers no "Always
+    /// allow", and a rule saved before this existed doesn't answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub every_time: bool,
+}
+
+impl ProposedAction {
+    /// Whether the person answers this one each time, with no saved rule.
+    pub fn asked_every_time(&self) -> bool {
+        self.every_time || self.kind.asked_every_time()
+    }
 }
 
 /// Something the person chose "Always allow" for. Saved with the thread.
@@ -239,6 +251,7 @@ impl Approver for PrintApprover<'_> {
             detail: questions.into_iter().map(|q| q.question).collect::<Vec<_>>().join("\n"),
             expires_at: None,
             risky: false,
+            every_time: false,
         }).await;
         Answer::Skipped
     }
@@ -440,7 +453,7 @@ mod tests {
     #[test]
     fn a_rule_records_when_it_was_allowed_and_whether_it_was_risky() {
         let bot = ParticipantId::new("null");
-        let tweet = ProposedAction { kind: ActionKind::Tool, title: "x-mcp: post_tweet".into(), detail: "{}".into(), expires_at: None, risky: true };
+        let tweet = ProposedAction { kind: ActionKind::Tool, title: "x-mcp: post_tweet".into(), detail: "{}".into(), expires_at: None, risky: true, every_time: false };
         let before = now_seconds();
         let rule = AllowedRule::new(&bot, &tweet);
         assert!(rule.allowed_at >= before && rule.allowed_at <= now_seconds());
@@ -507,7 +520,7 @@ mod tests {
 
     #[test]
     fn with_nobody_to_ask_everything_is_rejected() {
-        let action = ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: "rm -rf /".into(), expires_at: None, risky: false };
+        let action = ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: "rm -rf /".into(), expires_at: None, risky: false, every_time: false };
         assert_eq!(block_on(NoApprover.decide(action)), Decision::Reject);
     }
 
@@ -516,9 +529,9 @@ mod tests {
         let desk = ApprovalDesk::default();
         let bot = ParticipantId::new("codex");
         let other_bot = ParticipantId::new("claude");
-        let app = |name: &str| ProposedAction { kind: ActionKind::Other, title: "cua_repl asks permission".into(), detail: format!("Allow Computer Use to use \"{name}\"?"), expires_at: None, risky: false };
-        let order = |qty: u32| ProposedAction { kind: ActionKind::Tool, title: "robinhood: place_order".into(), detail: format!("{{\"qty\":{qty}}}"), expires_at: None, risky: false };
-        let run = |cmd: &str| ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: cmd.into(), expires_at: None, risky: false };
+        let app = |name: &str| ProposedAction { kind: ActionKind::Other, title: "cua_repl asks permission".into(), detail: format!("Allow Computer Use to use \"{name}\"?"), expires_at: None, risky: false, every_time: false };
+        let order = |qty: u32| ProposedAction { kind: ActionKind::Tool, title: "robinhood: place_order".into(), detail: format!("{{\"qty\":{qty}}}"), expires_at: None, risky: false, every_time: false };
+        let run = |cmd: &str| ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: cmd.into(), expires_at: None, risky: false, every_time: false };
         assert!(desk.allow_always(&bot, &app("Brave Browser")));
         assert!(!desk.allow_always(&bot, &app("Brave Browser")), "already allowed");
         desk.allow_always(&bot, &order(1));
@@ -535,7 +548,7 @@ mod tests {
     fn allowed_rules_can_be_listed_restored_and_forgotten() {
         let desk = ApprovalDesk::default();
         let bot = ParticipantId::new("codex");
-        let run = |cmd: &str| ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: cmd.into(), expires_at: None, risky: false };
+        let run = |cmd: &str| ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: cmd.into(), expires_at: None, risky: false, every_time: false };
         desk.allow_always(&bot, &run("npm test"));
         desk.allow_always(&bot, &run("cargo test"));
         let saved = desk.allowed();

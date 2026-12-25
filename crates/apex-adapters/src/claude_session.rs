@@ -638,6 +638,7 @@ impl ClaudeProcess {
                                     detail: plan,
                                     expires_at: None,
                                     risky: false,
+                                    every_time: false,
                                 })
                                 .await
                         };

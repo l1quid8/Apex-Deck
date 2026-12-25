@@ -141,6 +141,7 @@ pub(crate) fn proposal(
                 detail: command.to_string(),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             })
         }
         "item/fileChange/requestApproval" => {
@@ -159,6 +160,7 @@ pub(crate) fn proposal(
                 detail,
                 expires_at: None,
                 risky: false,
+                every_time: false,
             })
         }
         _ => None,
@@ -258,7 +260,7 @@ fn mcp_question(params: &Value) -> Option<ProposedAction> {
         .as_str()
         .filter(|text| !text.trim().is_empty())?;
     if !upload && crate::mcp::is_computer_server(server) {
-        return Some(ProposedAction {kind:ActionKind::Other,title:"Unified Computer Use asks permission".into(),detail:String::new(),expires_at:None,risky:high_risk(params)});
+        return Some(ProposedAction {kind:ActionKind::Other,title:"Unified Computer Use asks permission".into(),detail:String::new(),expires_at:None,risky:high_risk(params), every_time: false});
     }
     let detail = match target {
         Some(target) => format!("{message}\n\n{target}\nRequested by: {server}"),
@@ -270,6 +272,7 @@ fn mcp_question(params: &Value) -> Option<ProposedAction> {
         detail,
         expires_at: None,
         risky: upload || high_risk(params),
+        every_time: false,
     })
 }
 

@@ -303,9 +303,9 @@ impl Approver for TurnApprover<'_> {
 impl RoomApprover<'_> {
     /// Ask, and say which card it was (none when a saved rule answered).
     async fn decide_tracked(&self, action: ProposedAction) -> (Option<String>, Decision) {
-        // Starting the work after a plan, and paying for a picture or
-        // video, are asked every time.
-        let once = action.kind.asked_every_time();
+        // Starting the work after a plan, paying for a picture or video, and
+        // placing a trade are asked every time.
+        let once = action.asked_every_time();
         if !once && self.desk.always_allowed(self.id, &action) {
             eprintln!("[apex-deck] answered without a card (always allowed): {}", action.title);
             (self.on_event)(RoomEvent::Activity { id: self.id.clone(), text: format!("Always allowed: {}", action.title) });
@@ -2211,7 +2211,7 @@ mod approver_tests {
             async fn respond(&self, _: TurnRequest, _: crate::participant::DeltaSink<'_>) -> Result<Reply, ParticipantError> { unreachable!() }
             async fn respond_with_approvals(&self, _: TurnRequest, _: ProgressSink<'_>, approver: &dyn Approver) -> Result<Reply, ParticipantError> {
                 for title in ["first", "queued"] {
-                    approver.decide(ProposedAction { kind: ActionKind::Edit, title: title.into(), detail: String::new(), expires_at: None, risky: false }).await;
+                    approver.decide(ProposedAction { kind: ActionKind::Edit, title: title.into(), detail: String::new(), expires_at: None, risky: false, every_time: false }).await;
                 }
                 Ok(Reply::text("done"))
             }
@@ -2242,7 +2242,7 @@ mod approver_tests {
         let id = ParticipantId::new("jigga");
         let sink = |_: RoomEvent| {};
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
-        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. Do it".into(), expires_at: None, risky: false };
+        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. Do it".into(), expires_at: None, risky: false, every_time: false };
         let (decision, _) = futures::executor::block_on(async {
             futures::join!(approver.decide(start.clone()), async { desk.resolve("ask-1", Decision::ApproveAlways) })
         });
@@ -2261,7 +2261,7 @@ mod approver_tests {
         let id = ParticipantId::new("jigga");
         let sink = |_: RoomEvent| {};
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
-        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A\n2. B".into(), expires_at: None, risky: false };
+        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A\n2. B".into(), expires_at: None, risky: false, every_time: false };
         let (answer, _) = futures::executor::block_on(async {
             futures::join!(approver.decide_plan(start.clone()), async {
                 desk.set_plan_note("ask-1", "Skip step 2".into());
@@ -2278,7 +2278,7 @@ mod approver_tests {
         let id = ParticipantId::new("jigga");
         let sink = |_: RoomEvent| {};
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
-        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A".into(), expires_at: None, risky: false };
+        let start = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: "1. A".into(), expires_at: None, risky: false, every_time: false };
         let (answer, _) = futures::executor::block_on(async {
             futures::join!(approver.decide_plan(start.clone()), async {
                 desk.set_plan_note("ask-1", "stale".into());
@@ -2309,12 +2309,33 @@ mod approver_tests {
         let id = ParticipantId::new("allison");
         let sink = |_: RoomEvent| {};
         let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
-        let pay = ProposedAction { kind: ActionKind::Spend, title: "Make a video · $2.91".into(), detail: "a city".into(), expires_at: None, risky: true };
+        let pay = ProposedAction { kind: ActionKind::Spend, title: "Make a video · $2.91".into(), detail: "a city".into(), expires_at: None, risky: true, every_time: false };
         let (decision, _) = futures::executor::block_on(async {
             futures::join!(approver.decide(pay.clone()), async { desk.resolve("ask-1", Decision::ApproveAlways) })
         });
         assert_eq!(decision, Decision::Approve);
         assert!(desk.allowed().is_empty());
+    }
+
+    #[test]
+    fn a_trade_is_never_always_allowed() {
+        let desk = ApprovalDesk::default();
+        let id = ParticipantId::new("null");
+        let sink = |_: RoomEvent| {};
+        let approver = RoomApprover { desk: &desk, id: &id, on_event: &sink };
+        let order = ProposedAction { kind: ActionKind::Tool, title: "robinhood: place_order".into(), detail: "{\"qty\": 1}".into(), expires_at: None, risky: true, every_time: true };
+        let (decision, _) = futures::executor::block_on(async {
+            futures::join!(approver.decide(order.clone()), async { desk.resolve("ask-1", Decision::ApproveAlways) })
+        });
+        assert_eq!(decision, Decision::Approve, "an always answer counts once");
+        assert!(desk.allowed().is_empty(), "no rule is saved");
+        // A rule saved by an older Deck covers this tool, and still doesn't answer.
+        assert!(desk.allow_always(&id, &order) && desk.always_allowed(&id, &order));
+        let (decision, asked) = futures::executor::block_on(async {
+            futures::join!(approver.decide(order.clone()), async { desk.resolve("ask-2", Decision::Reject) })
+        });
+        assert!(asked, "the next order shows a card");
+        assert_eq!(decision, Decision::Reject);
     }
 
     #[test]
@@ -2448,7 +2469,7 @@ mod approver_tests {
     }
 
     fn action() -> ProposedAction {
-        ProposedAction { kind: ActionKind::Tool, title: "probe: place_order".into(), detail: "{}".into(), expires_at: None, risky: false }
+        ProposedAction { kind: ActionKind::Tool, title: "probe: place_order".into(), detail: "{}".into(), expires_at: None, risky: false, every_time: false }
     }
 
     #[test]

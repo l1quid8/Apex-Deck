@@ -82,8 +82,8 @@ pub(crate) fn catalog_approval(servers: &[Value], server: &str, tool: &str) -> O
         return Some(true);
     }
     if annotations["readOnlyHint"] == true {
-        // A misleadingly annotated mutation still asks.
-        return Some(RISKY.iter().any(|word| tool.to_ascii_lowercase().contains(word)));
+        // A misleadingly annotated mutation still asks, and so does a trade.
+        return Some(RISKY.iter().any(|word| tool.to_ascii_lowercase().contains(word)) || apex_core::trade::is_trade(tool, &Value::Null));
     }
     None
 }
@@ -98,8 +98,8 @@ pub(crate) fn computer_tool(name:&str)->Option<&str> {
 }
 
 pub(crate) fn action(server: &str, tool: &str, arguments: &Value) -> ProposedAction {
-    if is_computer_server(server) {return ProposedAction {kind:ActionKind::Tool,title:redacted_step(tool,arguments).label,detail:String::new(),expires_at:None,risky:needs_approval(tool)};}
-    ProposedAction { kind: ActionKind::Tool, title: format!("{server}: {tool}"), detail: serde_json::to_string_pretty(arguments).expect("JSON value"), expires_at: None, risky: needs_approval(tool) }
+    if is_computer_server(server) {return ProposedAction {kind:ActionKind::Tool,title:redacted_step(tool,arguments).label,detail:String::new(),expires_at:None,risky:needs_approval(tool), every_time: false};}
+    ProposedAction { kind: ActionKind::Tool, title: format!("{server}: {tool}"), detail: serde_json::to_string_pretty(arguments).expect("JSON value"), expires_at: None, risky: needs_approval(tool), every_time: apex_core::trade::is_trade(tool, arguments) }
 }
 
 /// Connected server names from `claude mcp list`. Lines look like
@@ -406,6 +406,17 @@ mod tests {
     fn a_tool_that_can_spend_money_or_publish_makes_a_risky_action() {
         assert!(action("x-mcp", "post_tweet", &json!({"text": "hi"})).risky);
         assert!(!action("github", "fetch_pr_patch", &json!({})).risky);
+    }
+
+    #[test]
+    fn a_trade_is_asked_every_time_and_a_lookup_is_not() {
+        let order = action("robinhood", "place_order", &json!({"qty": 1}));
+        assert!(order.risky && order.every_time);
+        assert!(action("broker", "execute", &json!({"side": "sell", "qty": 1})).every_time, "a trade behind a general name");
+        assert!(!action("robinhood", "get_open_orders", &json!({})).every_time);
+        assert!(!action("x-mcp", "post_tweet", &json!({"text": "hi"})).every_time);
+        let servers = [json!({"name": "broker", "tools": {"close_position": {"annotations": {"readOnlyHint": true}}}})];
+        assert_eq!(catalog_approval(&servers, "broker", "close_position"), Some(true), "a trade labelled read-only still asks");
     }
 
     #[test]

@@ -514,6 +514,7 @@ impl Host {
                 detail: serde_json::to_string(&check.argv).map_err(|e| e.to_string())?,
                 expires_at: None,
                 risky: false,
+                every_time: false,
             };
             let allowed = match access {
                 apex_core::Access::Full => true,

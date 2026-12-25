@@ -82,6 +82,19 @@ pub(crate) fn agy_stdin_line(prompt: &str) -> String {
     line
 }
 
+/// MCP calls that place, change or close a trade, as Grok's deny rules. Deck
+/// asks before every trade, but Grok's one-shot mode has nobody to ask, so
+/// there a trade is refused instead of placed unseen. Deny rules hold under
+/// `--always-approve` too. Names are matched as `server__tool` globs, case
+/// sensitive, so these spell out the action: a bare `*order*` would also
+/// block looking orders up. They cover names only, unlike `trade::is_trade`,
+/// which reads the inputs as well.
+const GROK_TRADES: &[&str] = &[
+    "*__*place*[oO]rder*", "*__*submit*[oO]rder*", "*__*create*[oO]rder*", "*__*cancel*[oO]rder*", "*__*modify*[oO]rder*", "*__*execute*[oO]rder*",
+    "*__*place*[tT]rade*", "*__*execute*[tT]rade*", "*__*create*[tT]rade*", "*__trade", "*__buy*", "*__*_buy", "*__sell*", "*__*_sell",
+    "*__*open*[pP]osition*", "*__*close*[pP]osition*", "*__*set*[lL]everage*", "*__swap*", "*__*execute*[sS]wap*", "*__*place*[bB]et*",
+];
+
 /// One session's permissions for agy, passed with `--settings`. The person's
 /// saved `toolPermission` may be `always-proceed`, so it is always replaced,
 /// and agy's `--sandbox` only limits commands, never its file tools. Deny
@@ -340,6 +353,9 @@ pub fn agent_command_in(
                 Access::Edits => push(&["--allow", "Edit", "--allow", "Write", "--deny", "Bash"]),
                 Access::Full => push(&["--always-approve"]),
             }
+            for trade in GROK_TRADES {
+                push(&["--deny", &format!("MCPTool({trade})")]);
+            }
             "grok"
         }
         AgentTool::Muse => {
@@ -558,12 +574,15 @@ mod tests {
         let (program, args) = agent_command(AgentTool::Grok, Some("grok-4.7"), Some("high"), Access::Read);
         assert_eq!(program, "grok");
         assert_eq!(&args[..stream.len()], stream);
-        assert_eq!(&args[stream.len()..], ["--model", "grok-4.7", "--effort", "high", "--deny", "Edit", "--deny", "Write", "--deny", "Bash"]);
+        // Every access level also refuses trades, Full included.
+        let trades: Vec<String> = GROK_TRADES.iter().flat_map(|trade| ["--deny".to_string(), format!("MCPTool({trade})")]).collect();
+        let access = |args: &[String]| args[stream.len()..].strip_suffix(&trades[..]).expect("ends with the trade rules").to_vec();
+        assert_eq!(access(&args), ["--model", "grok-4.7", "--effort", "high", "--deny", "Edit", "--deny", "Write", "--deny", "Bash"]);
         assert_eq!(line(AgentTool::Grok, None, Access::Ask), line(AgentTool::Grok, None, Access::Read));
         let (_, args) = agent_command(AgentTool::Grok, None, None, Access::Edits);
-        assert_eq!(&args[stream.len()..], ["--allow", "Edit", "--allow", "Write", "--deny", "Bash"]);
+        assert_eq!(access(&args), ["--allow", "Edit", "--allow", "Write", "--deny", "Bash"]);
         let (_, args) = agent_command(AgentTool::Grok, None, None, Access::Full);
-        assert_eq!(&args[stream.len()..], ["--always-approve"]);
+        assert_eq!(access(&args), ["--always-approve"]);
     }
 
     #[test]

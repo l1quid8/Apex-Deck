@@ -977,6 +977,7 @@ impl EventReader {
                     .join("\n"),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             };
         }
         if tool == "Bash" {
@@ -997,6 +998,7 @@ impl EventReader {
                 detail: command,
                 expires_at: None,
                 risky: false,
+                every_time: false,
             };
         }
         let detail = serde_json::to_string_pretty(input).unwrap_or_default();
@@ -1006,6 +1008,7 @@ impl EventReader {
             detail,
             expires_at: None,
             risky: false,
+            every_time: false,
         }
     }
 
@@ -2262,7 +2265,8 @@ mod tests {
                 title: "Edit a.txt".into(),
                 detail: "-hi\n+hello\n".into(),
                 expires_at: None,
-                risky: false
+                risky: false,
+                every_time: false,
             }
         );
         let write = reader.claude_action(
@@ -2284,7 +2288,8 @@ mod tests {
                 title: "Run a command · Remove the build folder".into(),
                 detail: "rm -rf build".into(),
                 expires_at: None,
-                risky: false
+                risky: false,
+                every_time: false,
             }
         );
         let bare = reader.claude_action("Bash", &serde_json::json!({"command":"ls","description":"  "}));

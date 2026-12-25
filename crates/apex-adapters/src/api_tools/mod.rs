@@ -560,6 +560,7 @@ impl<'a> Turn<'a> {
                 detail: format!("{what} {}", resolved.path.display()),
                 expires_at: None,
                 risky: false,
+                every_time: false,
             })
         }
     }
@@ -568,7 +569,7 @@ impl<'a> Turn<'a> {
         if self.plan {
             return Need::Refuse("Plan mode is on, so nothing may be changed. Present the plan with exit_plan_mode.".into());
         }
-        let card = || ProposedAction { kind: ActionKind::Edit, title: format!("{verb} {}", resolved.shown), detail: diff.to_string(), expires_at: None, risky: false };
+        let card = || ProposedAction { kind: ActionKind::Edit, title: format!("{verb} {}", resolved.shown), detail: diff.to_string(), expires_at: None, risky: false, every_time: false };
         match self.access {
             Access::Read => {
                 self.approver.access_denied(card());
@@ -586,7 +587,7 @@ impl<'a> Turn<'a> {
         if self.plan {
             return Need::Refuse("Plan mode is on, so no commands may be run. Present the plan with exit_plan_mode.".into());
         }
-        let card = || ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: command.to_string(), expires_at: None, risky: false };
+        let card = || ProposedAction { kind: ActionKind::Command, title: "Run a command".into(), detail: command.to_string(), expires_at: None, risky: false, every_time: false };
         match self.access {
             Access::Read => {
                 self.approver.access_denied(card());
@@ -798,7 +799,7 @@ impl<'a> Turn<'a> {
                 let need = if self.access == Access::Full && !self.plan {
                     Need::Free
                 } else {
-                    Need::Ask(ProposedAction { kind: ActionKind::Other, title: format!("Fetch {url}"), detail: url.clone(), expires_at: None, risky: false })
+                    Need::Ask(ProposedAction { kind: ActionKind::Other, title: format!("Fetch {url}"), detail: url.clone(), expires_at: None, risky: false, every_time: false })
                 };
                 if let Err(why) = self.allowed(need).await {
                     return (step, Err(why));
@@ -871,7 +872,7 @@ impl<'a> Turn<'a> {
                     return (step, Err("This agent has read-only access, so it can't start the work. Give the plan as your reply.".into()));
                 }
                 (self.progress)(Progress::Activity("Waiting for you: start the work?"));
-                let action = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: plan, expires_at: None, risky: false };
+                let action = ProposedAction { kind: ActionKind::Plan, title: "Start the work?".into(), detail: plan, expires_at: None, risky: false, every_time: false };
                 let answer = self.approver.decide_plan(action).await;
                 if answer.decision.approved() {
                     self.plan = false;
@@ -1054,7 +1055,8 @@ impl<'a> Turn<'a> {
         // call for the half it can use instead of failing on a picture it can't see.
         let arguments = without_screenshot_for_text_only_models(name.as_str(), &tool_name, arguments, self.can_read_images);
         let catalog = [json!({"name": name, "tools": {tool_name.clone(): definition}})];
-        let risky = crate::mcp::catalog_approval(&catalog, &name, &tool_name).unwrap_or_else(|| crate::mcp::needs_approval(&tool_name));
+        let risky = crate::mcp::catalog_approval(&catalog, &name, &tool_name).unwrap_or_else(|| crate::mcp::needs_approval(&tool_name))
+            || apex_core::trade::is_trade(&tool_name, &arguments);
         let need = if self.trusted_computer && name == crate::computer::SERVER {
             Need::Free
         } else if !risky {
@@ -1063,7 +1065,7 @@ impl<'a> Turn<'a> {
             Need::Refuse(format!("Plan mode is on, and `{tool_name}` could change things. Include it in the plan instead."))
         } else {
             let mut action = if private {
-                ProposedAction { kind: ActionKind::Tool, title: label.clone(), detail: "Computer content hidden".into(), expires_at: None, risky: true }
+                ProposedAction { kind: ActionKind::Tool, title: label.clone(), detail: "Computer content hidden".into(), expires_at: None, risky: true, every_time: false }
             } else {
                 crate::mcp::action(&name, &tool_name, &arguments)
             };

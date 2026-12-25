@@ -349,7 +349,7 @@ impl Job<'_> {
         let name = self.model.label.as_deref().unwrap_or(&self.model.id);
         let settings = std::iter::once(name.to_string()).chain(details.iter().cloned()).collect::<Vec<_>>().join(" · ");
         on_progress(Progress::Activity("Waiting for your OK"));
-        let action = ProposedAction { kind: ActionKind::Spend, title: format!("{what} · {price}"), detail: format!("{settings}\n\n{prompt}"), expires_at: None, risky: true };
+        let action = ProposedAction { kind: ActionKind::Spend, title: format!("{what} · {price}"), detail: format!("{settings}\n\n{prompt}"), expires_at: None, risky: true, every_time: false };
         let approved = self.approver.decide(action).await.approved();
         if !approved {
             eprintln!("[apex-deck] media job declined: model={} cost={price}", self.model.id);

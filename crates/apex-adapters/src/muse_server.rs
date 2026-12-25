@@ -173,7 +173,11 @@ pub(crate) fn proposal(params: &Value) -> Option<ProposedAction> {
         ),
         other => (ActionKind::Other, format!("{tool} ({other})"), raw.to_string()),
     };
-    Some(ProposedAction { kind, title, detail, expires_at: None, risky: false })
+    // A trade is asked every time and never offers "Always allow".
+    let name = subject["toolName"].as_str().unwrap_or(tool);
+    let name = crate::mcp::claude_tool(name).map_or(name, |(_, tool)| tool);
+    let trade = kind == ActionKind::Tool && apex_core::trade::is_trade(name, &serde_json::from_str(raw).unwrap_or(Value::Null));
+    Some(ProposedAction { kind, title, detail, expires_at: None, risky: trade, every_time: trade })
 }
 
 fn capitalized(word: &str) -> String {
@@ -485,7 +489,7 @@ pub(crate) async fn run(
             "userInput/request" => {
                 if approver.stop_on_approval() {
                     approver.access_denied(ProposedAction { kind: ActionKind::Other, title: "Answer a Muse question".into(),
-                        detail: params["question"].as_str().unwrap_or("Muse requested user input.").into(), risky: false, expires_at: None });
+                        detail: params["question"].as_str().unwrap_or("Muse requested user input.").into(), risky: false, expires_at: None, every_time: false });
                 }
                 if let Some(id) = message.get("id") {
                     let _ = send(&mut stdin, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Apex Deck cannot show Muse's questions" } })).await;
@@ -894,6 +898,15 @@ mod tests {
         assert_eq!(stopped.len(), 1);
         assert_eq!((stopped[0].key.as_str(), stopped[0].status), ("i1", StepStatus::Stopped));
         assert!(feed.finish(StepStatus::Stopped).is_empty());
+    }
+
+    #[test]
+    fn a_trade_is_asked_every_time() {
+        let ask = |tool: &str, raw: &str| proposal(&json!({ "toolName": tool, "rawArgs": raw, "subject": { "kind": "tool", "toolName": tool } })).unwrap();
+        let order = ask("mcp__robinhood__place_order", r#"{"qty":1}"#);
+        assert!(order.every_time && order.risky);
+        assert!(ask("execute", r#"{"side":"buy"}"#).every_time);
+        assert!(!ask("mcp__trade_desk__get_quote", "{}").every_time, "the server's name doesn't count");
     }
 
     #[test]
