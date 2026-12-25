@@ -3,6 +3,7 @@
 //
 //   node scripts/measure-busy-chats.mjs            a table
 //   node scripts/measure-busy-chats.mjs --profile  also where the script time goes
+//   node scripts/measure-busy-chats.mjs --browser  with a Preview docked beside them
 //
 // Builds the real App as a release does, with a pretend host: three threads of
 // 60 messages, each with one agent at work. "working" has nothing arriving, so
@@ -18,6 +19,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOMS = ['a', 'b', 'c'];
+const DOCKED = process.argv.includes('--browser');
+const PANES = DOCKED ? [...ROOMS, 'p'] : ROOMS;
 const reply = (n) => `## Step ${n}: the sync path
 
 I looked at \`src/sync/engine.ts\` and \`src/sync/queue.ts\`. The retry **doubles** each time, which is why the second run felt slow.
@@ -47,8 +50,8 @@ const transcript = Array.from({ length: 60 }, (_, seq) => ({
 }));
 const session = {
   version: 1, canvasVersion: 1, workspaces: [{ id: 'w', name: 'Sample', path: '' }], activeWorkspace: 'w', focusedPane: 'a', section: 'threads',
-  panes: ROOMS.map((id) => ({ id, workspaceId: 'w', kind: 'chat', title: `Thread ${id}` })), profiles: [], profileRevision: 0,
-  arrangements: { ':threads': { mode: 'vertical', order: ROOMS, zoom: 1, focusShare: 0.58 } }, rightPanel: { open: false, tabs: [], active: 'dashboard' },
+  panes: PANES.map((id) => id === 'p' ? { id, workspaceId: 'w', kind: 'preview', deck: 'threads', title: 'Preview', url: 'http://localhost:3000/' } : { id, workspaceId: 'w', kind: 'chat', title: `Thread ${id}` }), profiles: [], profileRevision: 0,
+  arrangements: { ':threads': { mode: 'vertical', order: PANES, zoom: 1, focusShare: 0.58 } }, rightPanel: { open: false, tabs: [], active: 'dashboard' },
 };
 
 /** The App's own browser backend, holding these threads and handing the page an emit(). */
@@ -64,7 +67,8 @@ function pretendHost(backend: any): any {
   (window as any).emit = (room: string, event: any) => listeners.forEach((cb) => cb(room, event));
   const bot = { id: 'bot', display_name: 'Builder', persona: '', access: 'read', effort: null, backend: { kind: 'scripted', lines: ['ok'] } };
   const snapshot = { participants: [bot], options: { policy: 'mention', max_bot_hops: 0 }, changes: [], transcript: ${JSON.stringify(transcript)} };
-  return { ...backend,
+  const docked = { show: async () => {}, bounds() {}, hide: async () => null, navigate: async () => {}, reload: async () => {}, back: async () => {}, forward: async () => {}, close: async () => {}, onState: () => () => {}, zoom: () => 1 };
+  return { ...backend, ...(${DOCKED} ? { browser: docked } : {}),
     roomState: async () => ({ snapshot, active: [], approvals: [], questions: [], mounts: [] }),
     onRoomEvent: async (cb: any) => { listeners.add(cb); return () => listeners.delete(cb); } };
 }`;
@@ -115,16 +119,17 @@ async function inElectron() {
   const refresh = await run('let n=0,on=true;const count=()=>{n++;if(on)requestAnimationFrame(count)};requestAnimationFrame(count);await new Promise(r=>setTimeout(r,2000));on=false;return Math.round(n/2)');
   await measure('idle');
   const step = (i) => ({ type: 'work_step', id: 'bot', step: { key: `s${i}`, parent: null, kind: 'command', label: `Read file ${i}.ts`, detail: `cat ${i}.ts`, folder: null, output: i < 11 ? 'ok' : null, exit_code: i < 11 ? 0 : null, duration_ms: i < 11 ? 300 : null, status: i < 11 ? 'done' : 'running' } });
-  await run(`window.rooms=${JSON.stringify(saved.panes.map((pane) => pane.id))};for(const event of ${JSON.stringify([{ type: 'turn_started', id: 'bot' }, ...Array.from({ length: 12 }, (_, i) => step(i))])})rooms.forEach(room=>emit(room,event))`);
+  await run(`window.rooms=${JSON.stringify(saved.panes.filter((pane) => pane.kind === 'chat').map((pane) => pane.id))};for(const event of ${JSON.stringify([{ type: 'turn_started', id: 'bot' }, ...Array.from({ length: 12 }, (_, i) => step(i))])})rooms.forEach(room=>emit(room,event))`);
   await sleep(1500);
   if (await run('return document.querySelectorAll(".working-line").length') !== 3) throw new Error('three chats should be at work');
+  if (saved.panes.length > 3 && await run('return document.querySelector(".browser-place")?.getBoundingClientRect().width ?? 0') < 1) throw new Error('the Preview should be docked');
   await measure('working');
   await run(`const words=${JSON.stringify(words)};let seq=1000;rooms.forEach((room,n)=>{let at=n*200;setInterval(()=>{
     if(at<words.length){emit(room,{type:'delta',id:'bot',text:words.slice(at,at+=16)});return;}
     at=0;emit(room,{type:'message_added',message:{seq:seq++,speaker:{kind:'bot',id:'bot'},text:words,at:Date.now()}});emit(room,{type:'turn_started',id:'bot'});
   },40)})`);
   await measure('streaming');
-  console.log(`\nThree chats, display at ${refresh} frames a second`);
+  console.log(`\nThree chats${saved.panes.length > 3 ? ' and a docked Preview' : ''}, display at ${refresh} frames a second`);
   console.table(rows);
   app.exit(0);
 }

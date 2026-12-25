@@ -37,6 +37,7 @@ export function ThinkingGlyph({ runKey, prefs, shell, still = false }: {
     let stop: (() => void) | undefined;
     let start = 0;
     let onScreen = true;
+    let gone = false;
     const words = shell?.current;
     const tick = (now: number) => {
       // The light keeps moving over the words while the shape waits on a person.
@@ -47,6 +48,8 @@ export function ThinkingGlyph({ runKey, prefs, shell, still = false }: {
       paint(shown.current);
     };
     const syncMotion = () => {
+      // An observer can still report once after it is disconnected.
+      if (gone) return;
       stop?.();
       stop = undefined;
       if (motion?.matches) shown.current = 0;
@@ -75,6 +78,7 @@ export function ThinkingGlyph({ runKey, prefs, shell, still = false }: {
     syncMotion();
     motion?.addEventListener("change", syncMotion);
     return () => {
+      gone = true;
       observer.disconnect();
       sight?.disconnect();
       motion?.removeEventListener("change", syncMotion);
