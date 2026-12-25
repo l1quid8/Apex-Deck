@@ -71,12 +71,14 @@ test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back la
           before:!!(document.querySelector('.transcript-content > .sub-links').compareDocumentPosition(document.querySelector('[data-seq="0"]'))&Node.DOCUMENT_POSITION_FOLLOWING),
           afterMine:document.querySelector('.human-row[data-seq="2"] + .sub-links .sub-link-title').textContent,
           tall:[...document.querySelectorAll('.sub-link')].map(n=>n.getBoundingClientRect().height),
+          whole:[...document.querySelectorAll('.sub-link-title')].map(n=>n.scrollWidth<=n.clientWidth),
           wide:[...document.querySelectorAll('.sub-link')].every(n=>n.getBoundingClientRect().right<=document.querySelector('.transcript').getBoundingClientRect().right),
         }));
         assert.deepEqual(parent.inReply,['Token reuse test'],'the anchored one is inside the reply it was started from');
         assert.equal(parent.first,'Older one'); assert.equal(parent.before,true,'one with no time sits above the conversation');
         assert.match(parent.afterMine,/^A sub-thread whose title/,'a menu one goes where the thread was when it was started');
         assert.ok(parent.wide&&parent.tall.every(h=>Math.abs(h-parent.tall[0])<0.5),'a long title stays on one line '+JSON.stringify(parent));
+        assert.deepEqual(parent.whole,[true,true,false],'only the long title is cut short');
         await run(deck,()=>document.querySelector('.bubble.bot[data-seq="1"] .sub-link').click());
         assert.deepEqual(await run(deck,()=>window.fixture.asked),[{roomId:'c1',messageRef:null}]);
 
