@@ -1,0 +1,350 @@
+use super::*;
+use crate::project_process::TestDataDir;
+use apex_core::ResetCredit;
+use std::collections::VecDeque;
+
+const CODEX: AgentTool = AgentTool::Codex;
+const END: u64 = 1_000_000;
+
+/// A provider with a fake clock. Never reaches a real account.
+#[derive(Default)]
+struct Fake(Mutex<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    now: u64,
+    /// Codex's credits as the account holds them.
+    credits: Vec<(String, Option<u64>)>,
+    known: Option<ResetCredits>,
+    read_fails: bool,
+    reads: u32,
+    account: String,
+    signed_out: bool,
+    answers: VecDeque<Result<ResetOutcome, ResetFailure>>,
+    /// How long each spend takes.
+    slow: u64,
+    /// When, which credit, and with what key.
+    spends: Vec<(u64, String, String)>,
+}
+
+impl Fake {
+    fn new(now: u64, credits: &[(&str, Option<u64>)]) -> Self {
+        let fake = Self::default();
+        {
+            let mut inner = fake.0.lock().unwrap();
+            inner.now = now;
+            inner.credits = credits.iter().map(|(id, at)| (id.to_string(), *at)).collect();
+        }
+        fake.read();
+        fake
+    }
+    fn read(&self) -> Option<ResetCredits> {
+        let mut inner = self.0.lock().unwrap();
+        inner.reads += 1;
+        if inner.read_fails {
+            return None;
+        }
+        let credits: Vec<ResetCredit> = inner.credits.iter()
+            .map(|(id, expires_at)| ResetCredit { id: id.clone(), title: None, description: None, granted_at: 0, expires_at: *expires_at }).collect();
+        inner.known = Some(ResetCredits { available: credits.len() as u64, credits });
+        inner.known.clone()
+    }
+    fn at(&self, now: u64) -> &Self {
+        self.0.lock().unwrap().now = now;
+        self
+    }
+    fn answer(&self, answers: impl IntoIterator<Item = Result<ResetOutcome, ResetFailure>>) {
+        self.0.lock().unwrap().answers = answers.into_iter().collect();
+    }
+    fn spends(&self) -> Vec<(u64, String, String)> {
+        self.0.lock().unwrap().spends.clone()
+    }
+    fn times(&self) -> Vec<u64> {
+        self.spends().iter().map(|(at, ..)| END - at).collect()
+    }
+}
+
+impl Provider for Fake {
+    fn now(&self) -> u64 {
+        self.0.lock().unwrap().now
+    }
+    fn known(&self, tool: AgentTool) -> Option<ResetCredits> {
+        (tool == CODEX).then(|| self.0.lock().unwrap().known.clone()).flatten()
+    }
+    async fn fresh(&self, _: AgentTool) -> Option<ResetCredits> {
+        self.read()
+    }
+    async fn account(&self, _: AgentTool) -> Option<String> {
+        let inner = self.0.lock().unwrap();
+        (!inner.signed_out).then(|| inner.account.clone())
+    }
+    async fn spend(&self, _: AgentTool, credit: &str, key: &str) -> Result<ResetOutcome, ResetFailure> {
+        let mut inner = self.0.lock().unwrap();
+        let at = inner.now;
+        inner.spends.push((at, credit.to_string(), key.to_string()));
+        inner.now += inner.slow;
+        inner.answers.pop_front().unwrap_or(Ok(ResetOutcome::Reset))
+    }
+}
+
+fn failed(why: &str) -> Result<ResetOutcome, ResetFailure> {
+    Err(why.into())
+}
+
+/// Runs rounds from `from` to `to` at the pace the host would.
+async fn run(auto: &AutoResets, fake: &Fake, from: u64, to: u64) {
+    fake.at(from);
+    while fake.now() <= to {
+        auto.round(fake).await;
+        let next = fake.now() + auto.wait(fake.now()).as_secs();
+        fake.at(next);
+    }
+}
+
+fn kinds(auto: &AutoResets) -> Vec<AutoResetKind> {
+    auto.view().results.iter().map(|r| r.kind).collect()
+}
+
+fn on(dir: &TestDataDir) -> AutoResets {
+    AutoResets::open(dir.path(), true)
+}
+
+#[tokio::test]
+async fn a_credit_is_used_once_with_five_minutes_left() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    run(&auto, &fake, END - 1000, END + 30).await;
+    assert_eq!(fake.times(), [300]);
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+    assert_eq!(auto.view().results[0].text, "Codex reset used automatically, 5 min before it expired.");
+    assert_eq!(auto.view().done, [AutoResetCredit { provider: CODEX, credit: "a".into() }]);
+}
+
+#[tokio::test]
+async fn waking_late_tries_at_once() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 5000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    assert!(fake.spends().is_empty());
+    auto.round(fake.at(END - 40)).await;
+    assert_eq!(fake.times(), [40]);
+    assert_eq!(auto.view().results[0].text, "Codex reset used automatically, less than a minute before it expired.");
+}
+
+#[tokio::test]
+async fn failures_are_tried_every_fifteen_seconds_with_one_key() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 400, &[("a", Some(END))]));
+    fake.answer((0..40).map(|_| failed("no internet")));
+    let auto = on(&dir);
+    run(&auto, &fake, END - 400, END + 30).await;
+    assert_eq!(fake.times(), (1..=20).rev().map(|n| n * 15).collect::<Vec<_>>());
+    let spends = fake.spends();
+    assert!(spends.iter().all(|s| s.2 == spends[0].2));
+    assert_eq!(kinds(&auto), [AutoResetKind::Failed]);
+    assert!(auto.view().results[0].text.contains("no internet"));
+}
+
+#[tokio::test]
+async fn a_clear_refusal_moves_to_a_new_key_and_is_reported_once() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.answer([Ok(ResetOutcome::NothingToReset), failed("timeout"), Ok(ResetOutcome::NothingToReset), Ok(ResetOutcome::Reset)]);
+    let auto = on(&dir);
+    run(&auto, &fake, END - 300, END + 30).await;
+    let keys: Vec<String> = fake.spends().into_iter().map(|s| s.2).collect();
+    assert_eq!(keys.len(), 4);
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(keys[1], keys[2], "an unclear answer keeps its key");
+    assert_ne!(keys[2], keys[3]);
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.answer((0..40).map(|_| Ok(ResetOutcome::NothingToReset)));
+    let auto = on(&dir);
+    run(&auto, &fake, END - 300, END + 30).await;
+    assert_eq!(kinds(&auto), [AutoResetKind::Refused]);
+}
+
+#[tokio::test]
+async fn a_rate_limit_waits_a_minute() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.answer([Err(ResetFailure { why: "too fast".into(), limited: true }), failed("x"), Ok(ResetOutcome::Reset)]);
+    let auto = on(&dir);
+    run(&auto, &fake, END - 300, END + 30).await;
+    assert_eq!(fake.times(), [300, 240, 225]);
+}
+
+#[tokio::test]
+async fn a_slow_request_is_followed_right_after_it_ends() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.0.lock().unwrap().slow = 25;
+    fake.answer([failed("timeout"), Ok(ResetOutcome::Reset)]);
+    let auto = on(&dir);
+    run(&auto, &fake, END - 300, END - 200).await;
+    // The clock is read in whole seconds, and never sooner than one.
+    assert_eq!(fake.times(), [300, 274]);
+}
+
+#[tokio::test]
+async fn a_credit_already_used_is_left_alone() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    // Used elsewhere since the last read, so only the recheck can tell.
+    fake.0.lock().unwrap().credits.clear();
+    run(&auto, &fake, END - 300, END + 30).await;
+    assert!(fake.spends().is_empty());
+    assert!(auto.view().results.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_recheck_does_not_stop_the_try() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    fake.0.lock().unwrap().read_fails = true;
+    auto.round(fake.at(END - 300)).await;
+    assert_eq!(fake.times(), [300]);
+}
+
+#[tokio::test]
+async fn an_unclear_try_that_went_through_counts_as_used() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.answer([failed("timeout"), Ok(ResetOutcome::AlreadyRedeemed)]);
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    // The provider took it, so it is no longer listed.
+    fake.0.lock().unwrap().credits.clear();
+    fake.read();
+    run(&auto, &fake, END - 285, END + 30).await;
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+    assert_eq!(fake.spends().len(), 2);
+}
+
+#[tokio::test]
+async fn another_computers_use_is_not_reported_here() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.answer([Ok(ResetOutcome::AlreadyRedeemed)]);
+    let auto = on(&dir);
+    run(&auto, &fake, END - 300, END + 30).await;
+    assert_eq!(fake.spends().len(), 1);
+    assert!(auto.view().results.is_empty());
+}
+
+#[tokio::test]
+async fn only_one_of_a_stack_is_used_even_after_a_restart() {
+    // Codex lists each credit; Claude keeps listing one grant with fewer left.
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END)), ("b", Some(END)), ("later", Some(END + 9000))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    let auto = on(&dir);
+    run(&auto, &fake, END - 280, END + 30).await;
+    assert_eq!(fake.spends().len(), 1);
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+    // One that expires much later still gets its turn.
+    run(&auto, &fake, END + 8700, END + 9100).await;
+    assert_eq!(fake.spends().len(), 2);
+    assert_eq!(fake.spends()[1].1, "later");
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_key_and_does_not_repeat_a_message() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 300, &[("a", Some(END))]));
+    fake.answer([failed("timeout"), Ok(ResetOutcome::Reset)]);
+    on(&dir).round(&fake).await;
+    let auto = on(&dir);
+    auto.round(fake.at(END - 270)).await;
+    let spends = fake.spends();
+    assert_eq!(spends.len(), 2);
+    assert_eq!(spends[0].2, spends[1].2);
+    let id = auto.view().results[0].id.clone();
+    auto.seen(false, &[id]).unwrap();
+    let auto = on(&dir);
+    run(&auto, &fake, END - 200, END + 30).await;
+    assert!(auto.view().results.is_empty());
+    assert_eq!(fake.spends().len(), 2);
+}
+
+#[tokio::test]
+async fn a_deadline_that_passed_while_deck_was_closed_is_reported_as_missed() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    on(&dir).round(&fake).await;
+    let auto = on(&dir);
+    assert!(auto.round(fake.at(END + 500)).await);
+    assert!(fake.spends().is_empty());
+    assert_eq!(kinds(&auto), [AutoResetKind::Missed]);
+}
+
+#[tokio::test]
+async fn off_means_nothing_is_used_or_reported() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    assert!(auto.view().notice);
+    auto.set(false).unwrap();
+    assert!(!auto.view().notice);
+    run(&auto, &fake, END - 900, END + 30).await;
+    assert!(fake.spends().is_empty() && auto.view().results.is_empty());
+    assert!(!on(&dir).view().enabled, "the choice is kept");
+}
+
+#[tokio::test]
+async fn an_unreadable_record_spends_nothing_until_chosen_again() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 200, &[("a", Some(END))]));
+    std::fs::write(dir.path().join("auto-resets.json"), "{").unwrap();
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    assert!(!auto.view().enabled && fake.spends().is_empty());
+    auto.set(true).unwrap();
+    auto.round(&fake).await;
+    assert_eq!(fake.spends().len(), 1);
+}
+
+#[tokio::test]
+async fn a_try_that_cannot_be_saved_is_not_made() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 200, &[("a", Some(END))]));
+    let auto = AutoResets::open(&dir.path().join("missing"), true);
+    auto.round(&fake).await;
+    assert!(fake.spends().is_empty());
+}
+
+#[tokio::test]
+async fn a_credit_without_an_expiry_is_never_used() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END, &[("a", None)]));
+    let auto = on(&dir);
+    run(&auto, &fake, END, END + 600).await;
+    assert!(fake.spends().is_empty() && !auto.view().notice);
+}
+
+#[tokio::test]
+async fn another_account_does_not_lose_a_credit_of_the_same_name() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    fake.0.lock().unwrap().account = "second".into();
+    run(&auto, &fake, END - 300, END + 30).await;
+    // Only the signed-in account's own credit was used, and only once.
+    assert_eq!(fake.spends().len(), 1);
+    assert_eq!(fake.spends()[0].2, key_of(&id_of(CODEX, "second", "a", END), 0));
+}
+
+#[tokio::test]
+async fn an_unreadable_login_waits_instead_of_guessing_whose_credit_it_is() {
+    let (dir, fake) = (TestDataDir::new(), Fake::new(END - 1000, &[("a", Some(END))]));
+    let auto = on(&dir);
+    auto.round(&fake).await;
+    fake.0.lock().unwrap().signed_out = true;
+    run(&auto, &fake, END - 300, END - 200).await;
+    assert!(fake.spends().is_empty());
+    fake.0.lock().unwrap().signed_out = false;
+    auto.round(&fake).await;
+    assert_eq!(fake.spends().len(), 1);
+    assert_eq!(kinds(&auto), [AutoResetKind::Used]);
+}
+
+#[test]
+fn keys_are_uuids_both_providers_accept() {
+    let key = key_of(&id_of(CODEX, "", "a", END), 0);
+    assert_eq!(key.len(), 36);
+    assert_eq!(key.as_bytes()[14], b'4');
+    assert_eq!(key, key_of(&id_of(CODEX, "", "a", END), 0), "the same on every computer");
+}

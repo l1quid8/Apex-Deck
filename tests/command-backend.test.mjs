@@ -198,6 +198,9 @@ const COMMANDS = [
   ['roomDelete', ['t'], 'room_delete', { id: 't' }],
   ['usageSnapshot', [], 'usage_snapshot', {}],
   ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-1'], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-1' }],
+  ['autoResetsGet', [], 'auto_resets_get', {}],
+  ['autoResetsSet', [false], 'auto_resets_set', { enabled: false }],
+  ['autoResetsSeen', [true, ['r1']], 'auto_resets_seen', { notice: true, results: ['r1'] }],
   ['financeSnapshot', [], 'finance_snapshot', {}],
   ['financeKeysSave', ['cid', 'sec'], 'finance_keys_save', { clientId: 'cid', secret: 'sec' }],
   ['financeKeysRemove', [], 'finance_keys_remove', {}],
@@ -348,7 +351,7 @@ test('settings changes reach subscribers without altering their payload', async 
 test('every method is accounted for in this file', () => {
   const backend = commandBackend(recording(), stubShell());
   const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
-    'onAssistantNavigate', 'onAssistantStream', 'onFinanceChanged', 'onSkillsChanged',
+    'onAssistantNavigate', 'onAssistantStream', 'onFinanceChanged', 'onSkillsChanged', 'onAutoResetsChanged',
     'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone', 'roomRunnersList']);
   assert.deepEqual(Object.keys(backend).filter(k => !known.has(k)), []);
 });

@@ -2,7 +2,9 @@ import { useEffect, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 
 import { availableCount, clockCountdown, exactDeadline, liveCredits, outcomeLine, resetAsk, SOON_SECONDS, type ResetOutcome } from "./resetCredits.ts";
-import type { PlanWindow, ResetCredit, ResetCredits } from "./types";
+import { AUTO_USE_TITLE, autoUseHint, autoUseLine, setAutoResets, useAutoResets } from "./autoResets.ts";
+import type { Backend } from "./backend";
+import type { AgentTool, PlanWindow, ResetCredit, ResetCredits } from "./types";
 import { countdown } from "./battery";
 import { ResetIcon } from "./QuickControls";
 
@@ -43,6 +45,9 @@ interface Props {
   windows: PlanWindow[];
   /** The provider's name, such as "Codex". */
   provider: string;
+  tool: AgentTool;
+  /** The machine that holds the credits, for its automatic use of them. */
+  backend: Backend;
   /** Spend `credit`, or the provider's pick when null. */
   use(credit: ResetCredit | null): Promise<ResetOutcome>;
 }
@@ -50,8 +55,9 @@ interface Props {
 /** The Resets cell of a bot's quick menu: a count on the reset icon and the time to
  *  the next expiry, opening under the icon strip into one card per credit, each counting down to the
  *  second. Use asks in place before it spends anything. */
-export function QuickResets({ credits, windows, provider, use }: Props) {
+export function QuickResets({ credits, windows, provider, tool, backend, use }: Props) {
   const now = useSeconds();
+  const auto = useAutoResets(backend);
   const [open, setOpen] = useState(false);
   /** The credit being asked about; null for the provider's pick, undefined when not asking. */
   const [asking, setAsking] = useState<ResetCredit | null | undefined>(undefined);
@@ -82,12 +88,14 @@ export function QuickResets({ credits, windows, provider, use }: Props) {
 
   const card = (credit: ResetCredit) => {
     const soon = credit.expires_at != null && credit.expires_at - now < SOON_SECONDS;
+    const line = autoUseLine(auto, tool, credit, now);
     return (
       <div key={credit.id} className={soon ? "reset-credit soon" : "reset-credit"}>
         <span className="reset-credit-title">{credit.title ?? "Usage reset"}</span>
         <span className="reset-credit-expiry" {...hover(credit)}>
-          {credit.expires_at != null ? <>Expires in <time dateTime={new Date(credit.expires_at * 1000).toISOString()}>{clockCountdown(credit.expires_at, now)}</time></> : "Never expires"}
+          {line ? <time dateTime={new Date(line.at * 1000).toISOString()}>{line.text}</time> : credit.expires_at != null ? <>Expires in <time dateTime={new Date(credit.expires_at * 1000).toISOString()}>{clockCountdown(credit.expires_at, now)}</time></> : "Never expires"}
         </span>
+        {line && <span className="reset-credit-deadline">Expires {exactDeadline(credit.expires_at!)}</span>}
         <button type="button" className="reset-credit-use" onClick={() => ask(credit)}>Use</button>
       </div>
     );
@@ -126,6 +134,15 @@ export function QuickResets({ credits, windows, provider, use }: Props) {
             </div>
           )}
           {live.length > 0 && count > live.length && <p className="muted reset-more">+{count - live.length} more</p>}
+          {auto && (
+            <label className="reset-auto">
+              <span><b>{AUTO_USE_TITLE}</b><small>{autoUseHint(auto.leadSeconds)}</small></span>
+              <input type="checkbox" role="switch" checked={auto.enabled} onChange={(event) => {
+                setStatus(null);
+                setAutoResets(backend, event.currentTarget.checked).catch((error) => setStatus({ text: `Couldn't save that: ${error instanceof Error ? error.message : String(error)}`, good: false }));
+              }} />
+            </label>
+          )}
         </div>
       )}
       {status && <p className={status.good ? "reset-status good quick-wide" : "reset-status meh quick-wide"} role="status">{status.text}</p>}

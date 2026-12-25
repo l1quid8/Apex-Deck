@@ -66,7 +66,7 @@ pub fn command_needs(command: &Command) -> Need {
         AgentBotModels { .. } => Need::Paired,
         // Host-scoped plan meters, reset redemption, and saved-profile prepaid balances:
         // reads only saved profiles and installed tools on this machine, never caller URLs.
-        UsageSnapshot {} | UsagePlanReset { .. } => Need::Paired,
+        UsageSnapshot {} | UsagePlanReset { .. } | AutoResetsGet {} | AutoResetsSet { .. } | AutoResetsSeen { .. } => Need::Paired,
         // BYOK Plaid Trial Finance subsystem:
         // - Invariant 1 (vs `ApiKeySave` / `ApiBalance`, which are `Need::Never`):
         //   `FinanceKeysSave` / `FinanceKeysRemove` and all `Finance*` calls hardcode the
@@ -203,7 +203,7 @@ pub fn event_needs(event: &HostEvent) -> Need {
         HostEvent::PtyData { .. } | HostEvent::PtyExit { .. } | HostEvent::PtyRenamed { .. } => Need::Paired,
         HostEvent::SessionChanged(_) => Need::Paired,
         HostEvent::SettingsChanged(_) => Need::Paired,
-        HostEvent::FinanceChanged {} => Need::Paired,
+        HostEvent::FinanceChanged {} | HostEvent::AutoResetsChanged {} => Need::Paired,
         HostEvent::SkillsChanged {} => Need::Paired,
         HostEvent::QuitRequested(_) => Need::Never,
     }
@@ -527,7 +527,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         AgentBotModels { .. } => None,
         RoomBotBalance { .. } => None,
         RoomPlanReset { .. } => None,
-        UsageSnapshot {} | UsagePlanReset { .. } => None,
+        UsageSnapshot {} | UsagePlanReset { .. } | AutoResetsGet {} | AutoResetsSet { .. } | AutoResetsSeen { .. } => None,
         FinanceSnapshot {} | FinanceKeysSave { .. } | FinanceKeysRemove {}
         | FinanceLinkBegin { .. } | FinanceLinkComplete { .. } | FinanceLinkExchange { .. }
         | FinanceSync { .. } | FinanceItemUnlink { .. } => None,
@@ -706,6 +706,9 @@ pub(crate) mod tests {
             ("room_plan_reset", true, json!({ "room": "mine", "tool": "codex" })),
             ("usage_snapshot", true, json!({})),
             ("usage_plan_reset", true, json!({ "tool": "codex" })),
+            ("auto_resets_get", true, json!({})),
+            ("auto_resets_set", true, json!({ "enabled": false })),
+            ("auto_resets_seen", true, json!({ "notice": true, "results": [] })),
             ("finance_snapshot", true, json!({})),
             ("finance_keys_save", true, json!({ "clientId": "cid_12345678", "secret": "sec_12345678" })),
             ("finance_keys_remove", true, json!({})),
@@ -951,6 +954,7 @@ pub(crate) mod tests {
             (HostEvent::SessionChanged(json!({})), true),
             (HostEvent::SettingsChanged(json!({})), true),
             (HostEvent::FinanceChanged {}, true),
+            (HostEvent::AutoResetsChanged {}, true),
             (HostEvent::SkillsChanged {}, true),
             (HostEvent::QuitRequested(1), false),
         ]

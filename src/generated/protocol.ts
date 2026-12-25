@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "finance_v1", "skills_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -103,6 +103,20 @@ export type AssistantProjectBinding = {
 export type AssistantRef = {
   assistantId: string;
   hostId: string;
+};
+
+export type AutoResetCredit = {
+  credit: string;
+  provider: AgentTool;
+};
+
+export type AutoResetKind = "used" | "refused" | "failed" | "missed";
+
+export type AutoResetResult = {
+  id: string;
+  kind: AutoResetKind;
+  provider: AgentTool;
+  text: string;
 };
 
 export type AvatarKind = "pixel" | "image";
@@ -1507,6 +1521,19 @@ export type WorkflowKey = {
   head: string;
   repo: string;
   root: string;
+};
+
+/** What a client shows about automatic resets on this computer. */
+export type AutoResetsState = {
+  /** Credits still listed that Deck won't use, or won't use again. */
+  done: Array<AutoResetCredit>;
+  enabled: boolean;
+  /** How long before its deadline a credit is used, in seconds. */
+  leadSeconds: number;
+  /** The person hasn't yet been told that Deck does this, and a credit is waiting. */
+  notice: boolean;
+  /** What happened, until someone has seen it. */
+  results: Array<AutoResetResult>;
 };
 
 export type Command = {
@@ -3384,6 +3411,20 @@ export type Command = {
   cmd: "usage_plan_reset";
 } | {
   args: Record<string, never>;
+  cmd: "auto_resets_get";
+} | {
+  args: {
+    enabled: boolean;
+  };
+  cmd: "auto_resets_set";
+} | {
+  args: {
+    notice?: boolean;
+    results?: Array<string>;
+  };
+  cmd: "auto_resets_seen";
+} | {
+  args: Record<string, never>;
   cmd: "finance_snapshot";
 } | {
   args: {
@@ -3794,6 +3835,9 @@ export type HostEvent = {
   payload: unknown;
 } | {
   name: "finance-changed";
+  payload: Record<string, never>;
+} | {
+  name: "auto-resets-changed";
   payload: Record<string, never>;
 } | {
   name: "skills-changed";
@@ -4249,6 +4293,14 @@ export interface Commands {
     includeDiffs?: boolean;
     owner: TaskOwner;
     requestId?: string | null;
+  };
+  auto_resets_get: Record<string, never>;
+  auto_resets_seen: {
+    notice?: boolean;
+    results?: Array<string>;
+  };
+  auto_resets_set: {
+    enabled: boolean;
   };
   backend_stop: {
     bootId: string;
@@ -5740,6 +5792,7 @@ export interface HostEvents {
     revision: number;
     workspaceId: string;
   };
+  "auto-resets-changed": Record<string, never>;
   "finance-changed": Record<string, never>;
   "personal-changed": {
     assistantId: string;

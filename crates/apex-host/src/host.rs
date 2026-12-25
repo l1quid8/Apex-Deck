@@ -306,6 +306,7 @@ pub struct Host {
     runner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
     pub(crate) finance: Arc<crate::finance::Finance>,
+    pub(crate) auto_resets: crate::auto_resets::AutoResets,
     /// When the worker loop next looks for Sendblue texts.
     pub(crate) sendblue: crate::personal_sendblue::Schedule,
     /// One lock per assistant around its Sendblue polling state, so a poll, a
@@ -524,6 +525,9 @@ impl Host {
         let computer = crate::computer::Computer::new(&paths.data);
         let tool_inventory = crate::tool_inventory::ToolInventoryStore::load(&paths.data);
         let finance = crate::finance::Finance::new(paths.data.clone());
+        // A dev copy runs beside the installed app with its own switch, so it
+        // mustn't spend a credit the person told the real app to leave alone.
+        let auto_resets = crate::auto_resets::AutoResets::open(&paths.data, !dev_hmr);
         apply_user_identity(&store.settings().ok().flatten().unwrap_or_default());
         apex_adapters::set_code_mode_enabled(
             &paths.data,
@@ -623,6 +627,7 @@ impl Host {
             fold_queue,
             runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer, git_settings, auto_compact, skills,
             finance,
+            auto_resets,
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
             sendblue_stream: Default::default(),
