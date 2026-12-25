@@ -11781,8 +11781,8 @@ mod tests {
     /// `TurnLifecycleHook::on_retired` while it still owns the agent's slot, so
     /// tools published by the next reply survive whether background retirement
     /// runs before or after that next reply.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn next_reply_published_tools_survive_background_retirement() {
+    #[test]
+    fn next_reply_published_tools_survive_background_retirement() {
         use apex_core::Participant;
         struct ToolBot {
             config: ParticipantConfig,
@@ -11839,6 +11839,19 @@ mod tests {
         }
 
         for queued_before_update in [false, true] {
+            // shutdown() does not join background writers. Drop the runtime before
+            // removing the fixture so a late save cannot race Windows directory removal.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let path = runtime.block_on(run_case(queued_before_update));
+            drop(runtime);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+
+        async fn run_case(queued_before_update: bool) -> std::path::PathBuf {
             let label = if queued_before_update {
                 "tools-survive-queued-first"
             } else {
@@ -12020,8 +12033,15 @@ mod tests {
                 !live.iter().any(|s| s.token == "old-tool"),
                 "{label}: stale old-tool remained in {live:?}"
             );
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while host.chains.load(Ordering::SeqCst) != 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("reply chains must finish saving before teardown");
             host.shutdown();
-            std::fs::remove_dir_all(path).unwrap();
+            path
         }
     }
 

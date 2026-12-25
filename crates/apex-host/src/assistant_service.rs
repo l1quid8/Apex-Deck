@@ -5367,7 +5367,7 @@ mod tests {
         let folders = f.host.personal_get(&assistant).unwrap().allowed_folders;
         f.host.change_assistant(&assistant, |a| { a.allowed_folders.clear(); Ok(()) }).unwrap();
         let refused = reopen_in_thread(&f, &done, "One more thing.").unwrap_err();
-        assert!(refused.contains("no existing folder grant"), "{refused}");
+        assert!(refused.contains("Allow the project folder in Connections first"), "{refused}");
         assert_eq!(saved_task(&f, &task), done);
         f.host.change_assistant(&assistant, |a| { a.allowed_folders = folders; Ok(()) }).unwrap();
         reopen_in_thread(&f, &done, "One more thing.").unwrap();
