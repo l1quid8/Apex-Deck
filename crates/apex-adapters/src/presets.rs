@@ -85,15 +85,57 @@ pub(crate) fn agy_stdin_line(prompt: &str) -> String {
 /// MCP calls that place, change or close a trade, as Grok's deny rules. Deck
 /// asks before every trade, but Grok's one-shot mode has nobody to ask, so
 /// there a trade is refused instead of placed unseen. Deny rules hold under
-/// `--always-approve` too. Names are matched as `server__tool` globs, case
-/// sensitive, so these spell out the action: a bare `*order*` would also
-/// block looking orders up. They cover names only, unlike `trade::is_trade`,
-/// which reads the inputs as well.
-const GROK_TRADES: &[&str] = &[
-    "*__*place*[oO]rder*", "*__*submit*[oO]rder*", "*__*create*[oO]rder*", "*__*cancel*[oO]rder*", "*__*modify*[oO]rder*", "*__*execute*[oO]rder*",
-    "*__*place*[tT]rade*", "*__*execute*[tT]rade*", "*__*create*[tT]rade*", "*__trade", "*__buy*", "*__*_buy", "*__sell*", "*__*_sell",
-    "*__*open*[pP]osition*", "*__*close*[pP]osition*", "*__*set*[lL]everage*", "*__swap*", "*__*execute*[sS]wap*", "*__*place*[bB]et*",
-];
+/// `--always-approve` too.
+///
+/// The rules are case-sensitive globs (`*`, `?`, `[...]`) over
+/// `server__tool`, and an allow rule can't make an exception to one. So they
+/// spell out verb and noun: a bare `*order*` would also block looking orders
+/// up. Names are all they see, unlike `trade::is_trade`, which reads the
+/// inputs as well, and an unusual name can still get past them.
+fn grok_trades() -> Vec<String> {
+    let mut rules = Vec::new();
+    let both = |word: &str| {
+        let (first, rest) = word.split_at(1);
+        format!("[{first}{}]{rest}", first.to_uppercase())
+    };
+    // `place_order`, `hlPlaceOrder` and `place_market_order`, then
+    // `COINBASE_PLACE_ORDER`. The verb must end there, so
+    // `get_replaced_orders` is left alone.
+    let mut deny = |verbs: &[&str], noun: &str| {
+        for verb in verbs {
+            rules.push(format!("*__*{}[_A-Z]*{}*", both(verb), &noun[1..]));
+            rules.push(format!("*__*{}_*{}*", verb.to_uppercase(), noun.to_uppercase()));
+        }
+    };
+    deny(&["place", "submit", "cancel", "modify", "execute", "amend", "close"], "order");
+    deny(&["place", "execute", "submit", "close"], "trade");
+    deny(&["close", "reduce", "increase", "flip", "reverse", "exit"], "position");
+    deny(&["set", "update", "change", "adjust"], "leverage");
+    deny(&["add"], "margin");
+    deny(&["execute"], "swap");
+    deny(&["place"], "bet");
+    // These verbs also make borders and reminders, so the noun is whole.
+    for verb in ["create", "update", "edit", "replace", "new", "send"] {
+        for noun in ["_order*", "_*_order*", "Order*", "[A-Z]*Order*"] {
+            rules.push(format!("*__*{}{noun}", both(verb)));
+        }
+        rules.push(format!("*__*{}_ORDER*", verb.to_uppercase()));
+    }
+    rules.extend([
+        "*__create_trade*", "*__createTrade*", "*__open_trade", "*__openTrade", "*__trade", "*__TRADE",
+        "*__trade[_A-Z]*tock*", "*__trade[_A-Z]*oken*", "*__trade[_A-Z]*rypto*", "*__trade[_A-Z]*ption*", "*__trade[_A-Z]*erp*",
+        "*__buy", "*__buy[_A-Z]*", "*__*_buy", "*__*[a-z]Buy", "*__*_buy_[stcml]*", "*__*BUY", "*__*BUY_[STCML]*",
+        "*__sell", "*__sell[_A-Z]*", "*__*_sell", "*__*[a-z]Sell", "*__*_sell_[stcml]*", "*__*SELL", "*__*SELL_[STCML]*",
+        "*__open[_A-Z]*osition*", "*__*_open_position", "*__*[a-z]OpenPosition", "*__*OPEN_POSITION",
+        "*__*open_long", "*__*open_short", "*__*[oO]penLong", "*__*[oO]penShort", "*__go_long*", "*__go_short*", "*__short_s*",
+        "*__swap", "*__swap[_A-Z]*oken*", "*__swap[_A-Z]*oin*", "*__swap[_A-Z]*rypto*",
+        "*__*stop_loss*", "*__*[sS]topLoss*", "*__*STOP_LOSS*", "*__*take_profit*", "*__*[tT]akeProfit*", "*__*TAKE_PROFIT*",
+        "*__*railing_stop*", "*__*railingStop*", "*__*[sS]et_tp", "*__*[sS]etT[pP]", "*__*[sS]et_sl", "*__*[sS]etS[lL]", "*__*[tT][pP][sS][lL]*",
+        "*__*xercise[_O]*ption*", "*__*[lL]iquidate*", "*__*wager*",
+        "*__*rders[._]place", "*__*rders[._]create", "*__*rders[._]submit", "*__*rders[._]cancel", "*__*rders[._]modify",
+    ].map(String::from));
+    rules
+}
 
 /// One session's permissions for agy, passed with `--settings`. The person's
 /// saved `toolPermission` may be `always-proceed`, so it is always replaced,
@@ -353,7 +395,7 @@ pub fn agent_command_in(
                 Access::Edits => push(&["--allow", "Edit", "--allow", "Write", "--deny", "Bash"]),
                 Access::Full => push(&["--always-approve"]),
             }
-            for trade in GROK_TRADES {
+            for trade in grok_trades() {
                 push(&["--deny", &format!("MCPTool({trade})")]);
             }
             "grok"
@@ -575,7 +617,7 @@ mod tests {
         assert_eq!(program, "grok");
         assert_eq!(&args[..stream.len()], stream);
         // Every access level also refuses trades, Full included.
-        let trades: Vec<String> = GROK_TRADES.iter().flat_map(|trade| ["--deny".to_string(), format!("MCPTool({trade})")]).collect();
+        let trades: Vec<String> = grok_trades().iter().flat_map(|trade| ["--deny".to_string(), format!("MCPTool({trade})")]).collect();
         let access = |args: &[String]| args[stream.len()..].strip_suffix(&trades[..]).expect("ends with the trade rules").to_vec();
         assert_eq!(access(&args), ["--model", "grok-4.7", "--effort", "high", "--deny", "Edit", "--deny", "Write", "--deny", "Bash"]);
         assert_eq!(line(AgentTool::Grok, None, Access::Ask), line(AgentTool::Grok, None, Access::Read));
@@ -583,6 +625,32 @@ mod tests {
         assert_eq!(access(&args), ["--allow", "Edit", "--allow", "Write", "--deny", "Bash"]);
         let (_, args) = agent_command(AgentTool::Grok, None, None, Access::Full);
         assert_eq!(access(&args), ["--always-approve"]);
+    }
+
+    /// The names Grok is given, which it matches as `server__tool`.
+    #[test]
+    fn grok_refuses_trades_by_name_and_still_looks_orders_up() {
+        let rules: Vec<_> = grok_trades().iter().map(|rule| globset::Glob::new(rule).unwrap().compile_matcher()).collect();
+        let refused = |tool: &str| rules.iter().any(|rule| rule.is_match(format!("marketplace__{tool}")));
+        for tool in ["place_order", "placeOrder", "hl_place_order", "hlPlaceOrder", "place_market_order", "COINBASE_PLACE_ORDER", "create_order", "createMarketOrder",
+            "COINBASE_CREATE_ORDER", "update_order", "edit_order", "replace_order", "new_order", "send_order", "amend_order", "cancel_order", "cancel_all_orders", "cancelAllOrders", "modify_order",
+            "submit_order", "execute_trade", "place_trade", "create_trade", "close_trade", "trade", "trade_stock", "buy", "buy_stock", "buyStock", "market_buy", "marketBuy", "hl_buy_token",
+            "sell", "sell_token", "limit_sell", "MARKET_SELL", "open_position", "openPosition", "hl_open_position", "close_position", "close_all_positions", "closePosition",
+            "reduce_position", "flip_position", "open_long", "open_short", "openShort", "short_stock", "set_leverage", "updateLeverage", "add_margin", "swap", "swap_tokens", "execute_swap",
+            "place_bet", "set_stop_loss", "updateStopLoss", "modify_take_profit", "setTakeProfit", "set_trailing_stop", "set_tp", "setSL", "set_tpsl",
+            "exercise_option", "liquidate", "orders.place", "orders.cancel"] {
+            assert!(refused(tool), "{tool}");
+            assert!(apex_core::trade::is_trade(tool, &serde_json::Value::Null), "{tool} is refused, so it is a trade");
+        }
+        for tool in ["get_orders", "get_open_orders", "getOpenOrders", "list_orders", "order_history", "order_status", "order_book", "open_orders", "get_order_status", "get_replaced_orders",
+            "get_closed_orders", "get_updated_orders", "list_sell_orders", "get_buying_power", "buying_power", "seller_info", "get_positions", "get_open_positions", "getOpenPositions", "get_trades",
+            "trade_history", "recent_trades", "get_leverage", "get_quote", "swap_nodes", "set_loss_function", "create_border", "updateBorder", "create_reminder", "send_message", "short_url", "set_title", "get_asset"] {
+            assert!(!refused(tool), "{tool}");
+        }
+        // An npm-installed Grok starts through cmd.exe, which takes 8191
+        // characters, folder and model included.
+        let length: usize = agent_command(AgentTool::Grok, Some("grok-4.7"), Some("high"), Access::Full).1.iter().map(|arg| arg.len() + 3).sum();
+        assert!(length < 7500, "{length}");
     }
 
     #[test]

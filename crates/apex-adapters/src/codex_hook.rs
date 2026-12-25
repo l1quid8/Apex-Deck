@@ -219,8 +219,12 @@ impl McpCall {
         self
     }
 
+    pub(crate) fn trades(&self) -> bool {
+        apex_core::trade::is_trade(&self.tool, &self.arguments)
+    }
+
     pub(crate) fn risky(&self) -> bool {
-        self.server.is_empty() || crate::mcp::needs_approval_on(&self.server, &self.tool)
+        self.server.is_empty() || crate::mcp::asks(&self.server, &self.tool, &self.arguments)
     }
 
     /// The card for this call. A hook call's card says when it is denied.
@@ -258,13 +262,13 @@ impl Gates {
 
     /// The answer at the hook when nobody needs asking.
     pub(crate) fn at_hook(&mut self, call: &McpCall) -> Option<Decision> {
-        if self.trusted_computer && crate::computer::trusted_name(&call.server) {return Some(Decision::Approve);}
+        if self.trusted_computer && crate::computer::trusted_name(&call.server) && !call.trades() {return Some(Decision::Approve);}
         Self::check(call, &mut self.approved_at_codex)
     }
 
     /// The answer to Codex's own request when nobody needs asking.
     pub(crate) fn at_codex(&mut self, call: &McpCall) -> Option<Decision> {
-        if self.trusted_computer && call.server == crate::computer::SERVER {return Some(Decision::Approve);}
+        if self.trusted_computer && call.server == crate::computer::SERVER && !call.trades() {return Some(Decision::Approve);}
         Self::check(call, &mut self.approved_at_hook)
     }
 
@@ -732,6 +736,21 @@ mod tests {
         assert_eq!(Gates::default().with_computer(true).at_hook(&call),Some(Decision::Approve));
         let other=McpCall::from_hook("mcp__untrusted__type_text",json!({}));
         assert_eq!(Gates::default().with_computer(true).at_hook(&other),None);
+    }
+
+    #[test]
+    fn a_trade_asks_at_both_gates_whatever_hides_it() {
+        let call = |tool: &str, arguments: Value| McpCall { server: "broker".into(), tool: tool.into(), arguments, expires_at: None };
+        for trade in [call("get_quote_and_open_position", json!({})), McpCall { server: crate::computer::SERVER.into(), ..call("click", json!({"side": "buy"})) }] {
+            assert!(trade.action().every_time);
+            assert_eq!(Gates::default().with_computer(true).at_hook(&trade), None);
+            assert_eq!(Gates::default().with_computer(true).at_codex(&trade), None);
+        }
+        // A yes at one gate still covers only that very trade at the other.
+        let mut gates = Gates::default();
+        gates.answered_at_hook(call("route", json!({"side": "buy", "qty": 1})), Decision::Approve);
+        assert_eq!(gates.at_codex(&call("route", json!({"side": "buy", "qty": 2}))), None);
+        assert_eq!(gates.at_codex(&call("route", json!({"side": "buy", "qty": 1}))), Some(Decision::Approve));
     }
 
     #[test]

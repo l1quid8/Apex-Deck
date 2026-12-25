@@ -649,9 +649,9 @@ impl ClaudeProcess {
                         let action = reader.claude_action(tool, &request["input"]);
                         let decision = match crate::mcp::claude_tool(tool) {
                             _ if full_print => approver.decide(action).await,
-                            Some(("apex-computer", _)) if trusted_computer => Decision::Approve,
-                            Some((_, name)) if !crate::mcp::needs_approval(name) => Decision::Approve,
-                            Some((server, name)) if self.deck_server && server == crate::code_mode_mcp::SERVER && crate::mcp::skill_tool(server, name).is_some() => Decision::Approve,
+                            Some(("apex-computer", _)) if trusted_computer && !action.every_time => Decision::Approve,
+                            Some((_, name)) if !action.every_time && !crate::mcp::needs_approval(name) => Decision::Approve,
+                            Some((server, name)) if self.deck_server && server == crate::code_mode_mcp::SERVER && crate::mcp::skill_tool(server, name).is_some() && !action.every_time => Decision::Approve,
                             _ => {
                                 on_progress(Progress::Activity(&format!(
                                     "Waiting for approval: {}",

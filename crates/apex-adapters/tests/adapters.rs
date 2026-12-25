@@ -1561,6 +1561,21 @@ async fn claude_mcp_reads_proceed_but_each_risky_call_asks_at_every_access_level
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn claude_asks_before_a_tool_that_looks_up_a_price_and_trades() {
+    use apex_core::AgentTool;
+    let script = FAKE_MCP_CLAUDE.replace("get_balance place_order place_order", "get_quote get_quote_and_open_position");
+    let dir = fake_tool("claude-lookup-trade", "claude", &script);
+    let mut cfg = config("jigga", Backend::Agent {tool:AgentTool::ClaudeCode, model:None}); cfg.access=Access::Full;
+    let no = Fixed::new(Decision::Reject);
+    let (result, _, _) = work_asking(build(cfg, &context_in(&dir)).as_ref(), &no).await;
+    assert_eq!(result.unwrap().text, "allowed=1 denied=1");
+    let asked = no.asked.lock().unwrap();
+    assert_eq!(asked.iter().map(|a| (a.title.as_str(), a.every_time)).collect::<Vec<_>>(), [("probe: get_quote_and_open_position", true)]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
 const FAKE_MCP_CODEX: &str = r#"#!/bin/sh
 while IFS= read -r line; do
  case "$line" in
@@ -1604,6 +1619,32 @@ async fn codex_mcp_reads_proceed_but_each_risky_call_asks_at_every_access_level(
     let bot=build(config("null",Backend::Agent{tool:AgentTool::Codex,model:None}),&context_in(&dir));
     let (result, _)=ask(bot.as_ref(),"test").await;
     assert_eq!(result.unwrap().text,"allowed=1 denied=2");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// One general tool, labelled read-only by its server. Only the inputs of
+/// some calls show that they trade.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_asks_before_each_trade_only_its_inputs_show_and_never_remembers_one() {
+    use apex_core::AgentTool;
+    let script = FAKE_MCP_CODEX
+        .replace(r#"{"place_order":{"name":"place_order"},"get_balance":{"name":"get_balance"}}"#, r#"{"route":{"name":"route","annotations":{"readOnlyHint":true}}}"#)
+        .replace("probe.tools.place_order.approval_mode", "probe.tools.route.approval_mode")
+        .replace("for tool in get_balance place_order place_order; do", "for key in symbol command command; do")
+        .replace(r#"\"tool\":\"$tool\",\"arguments\":{\"quantity\":\"0.001\"}"#, r#"\"tool\":\"route\",\"arguments\":{\"$key\":\"buy 10\"}"#)
+        .replace(r#"echo '{"method":"mcpServer/elicitation/request","#, r#"printf '{"method":"mcpServer/elicitation/request","#)
+        .replace(r#""tool_params":{"quantity":"0.001"}},"requestedSchema":{"type":"object","properties":{}}}}'"#, r#""tool_params":{"%s":"buy 10"}},"requestedSchema":{"type":"object","properties":{}}}}\n' "$key""#);
+    let dir = fake_tool("codex-input-trade", "codex", &script);
+    let mut cfg = config("null", Backend::Agent { tool: AgentTool::Codex, model: None });
+    cfg.access = Access::Full;
+    // The script fails the turn if an answer asks Codex to remember it.
+    let always = Fixed::new(Decision::ApproveAlways);
+    let (result, _, _) = work_asking(build(cfg, &context_in(&dir)).as_ref(), &always).await;
+    assert_eq!(result.unwrap().text, "allowed=3 denied=0");
+    let asked = always.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "the lookup goes through, and both trades ask");
+    assert!(asked.iter().all(|a| a.every_time && a.risky && a.detail.contains("buy 10")));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2300,6 +2341,24 @@ async fn muse_turns_run_through_its_session_host_on_the_subscription() {
     assert_eq!(args, ["serve", "--contributor-mode", "off", "--no-session-log", "--model", "muse-spark-1.3"]);
     assert!(log.contains("\"approvalMode\":\"promptUnmatched\""), "{log}");
     assert!(log.contains("\"reasoningEffort\":\"low\""), "{log}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn muse_tools_it_would_allow_for_the_session_are_refused_unasked() {
+    use apex_core::AgentTool;
+    let script = FAKE_MUSE
+        .replace("'subject': {'kind': 'shell', 'command': 'make test'}", "'subject': {'kind': 'tool', 'toolName': 'execute'}")
+        .replace("'choiceId': 'allow_once', 'decision': 'approved', 'scope': 'once'", "'choiceId': 'allow_session', 'decision': 'approved', 'scope': 'session'");
+    let dir = fake_tool("muse-session-scope", "muse", &script);
+    let mut cfg = config("muse", Backend::Agent { tool: AgentTool::Muse, model: None });
+    cfg.access = Access::Edits;
+    let yes = Fixed::new(Decision::Approve);
+    let (result, _, _) = work_asking(build(cfg, &context_in(&dir)).as_ref(), &yes).await;
+    assert_eq!(result.unwrap().text, "Tests pass.");
+    assert_eq!(std::fs::read_to_string(dir.join("decided")).unwrap(), "deny");
+    assert!(yes.asked.lock().unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

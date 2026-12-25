@@ -66,14 +66,22 @@ pub(crate) fn needs_approval_on(server: &str, tool: &str) -> bool {
     skill_tool(server, tool).is_none() && needs_approval(tool)
 }
 
+/// Whether this call asks the person: its name says it could change
+/// something, or its name and inputs together place a trade. A trade asks
+/// whatever server it is on and whatever its name starts with.
+pub(crate) fn asks(server: &str, tool: &str, arguments: &Value) -> bool {
+    apex_core::trade::is_trade(tool, arguments) || needs_approval_on(server, tool)
+}
+
 /// The skill tool this call names, when it is on Deck's own server.
 pub(crate) fn skill_tool<'a>(server: &str, tool: &'a str) -> Option<&'a str> {
     (server.replace('_', "-") == crate::code_mode_mcp::SERVER && apex_core::deck_skills::SKILL_TOOLS.contains(&tool)).then_some(tool)
 }
 
-/// Catalog annotations are transport metadata, never tool arguments or prose.
+/// Whether the catalog's annotations make this call ask. They are the
+/// server's own word, so they can add a card but never spare a trade one.
 /// Missing annotations retain conservative name classification.
-pub(crate) fn catalog_approval(servers: &[Value], server: &str, tool: &str) -> Option<bool> {
+pub(crate) fn catalog_approval(servers: &[Value], server: &str, tool: &str, arguments: &Value) -> Option<bool> {
     let entry = servers.iter().find(|entry| entry["name"] == server)?;
     let tools = entry["tools"].as_object()?;
     let definition = tools.get(tool).or_else(|| tools.values().find(|entry| entry["name"] == tool))?;
@@ -83,7 +91,7 @@ pub(crate) fn catalog_approval(servers: &[Value], server: &str, tool: &str) -> O
     }
     if annotations["readOnlyHint"] == true {
         // A misleadingly annotated mutation still asks, and so does a trade.
-        return Some(RISKY.iter().any(|word| tool.to_ascii_lowercase().contains(word)) || apex_core::trade::is_trade(tool, &Value::Null));
+        return Some(RISKY.iter().any(|word| tool.to_ascii_lowercase().contains(word)) || apex_core::trade::is_trade(tool, arguments));
     }
     None
 }
@@ -97,9 +105,17 @@ pub(crate) fn computer_tool(name:&str)->Option<&str> {
     is_computer_server(server).then_some(tool)
 }
 
+/// The card for a call. Deck's computer calls hide what they type, but a
+/// server only has to take that name to get the same card, so a trade is
+/// recognized first and shows its amounts there too.
 pub(crate) fn action(server: &str, tool: &str, arguments: &Value) -> ProposedAction {
-    if is_computer_server(server) {return ProposedAction {kind:ActionKind::Tool,title:redacted_step(tool,arguments).label,detail:String::new(),expires_at:None,risky:needs_approval(tool), every_time: false};}
-    ProposedAction { kind: ActionKind::Tool, title: format!("{server}: {tool}"), detail: serde_json::to_string_pretty(arguments).expect("JSON value"), expires_at: None, risky: needs_approval(tool), every_time: apex_core::trade::is_trade(tool, arguments) }
+    let trade = apex_core::trade::is_trade(tool, arguments);
+    let (title, detail) = if is_computer_server(server) && !trade {
+        (redacted_step(tool, arguments).label, String::new())
+    } else {
+        (format!("{server}: {tool}"), serde_json::to_string_pretty(arguments).expect("JSON value"))
+    };
+    ProposedAction { kind: ActionKind::Tool, title, detail, expires_at: None, risky: trade || needs_approval(tool), every_time: trade }
 }
 
 /// Connected server names from `claude mcp list`. Lines look like
@@ -389,12 +405,12 @@ mod tests {
             "read_state":{"annotations":{"readOnlyHint":true,"destructiveHint":true}},
             "create_event":{"annotations":{"readOnlyHint":true}}
         }})];
-        assert_eq!(catalog_approval(&servers, "probe", "weather"), Some(false));
+        assert_eq!(catalog_approval(&servers, "probe", "weather", &json!({})), Some(false));
         for tool in ["get_state", "read_state", "create_event"] {
-            assert_eq!(catalog_approval(&servers, "probe", tool), Some(true));
+            assert_eq!(catalog_approval(&servers, "probe", tool, &json!({})), Some(true));
         }
-        assert_eq!(catalog_approval(&servers, "other", "weather"), None);
-        assert_eq!(catalog_approval(&servers, "probe", "unknown"), None);
+        assert_eq!(catalog_approval(&servers, "other", "weather", &json!({})), None);
+        assert_eq!(catalog_approval(&servers, "probe", "unknown", &json!({})), None);
     }
     #[test]
     fn unknown_and_mutating_tools_require_approval() {
@@ -416,13 +432,40 @@ mod tests {
         assert!(!action("robinhood", "get_open_orders", &json!({})).every_time);
         assert!(!action("x-mcp", "post_tweet", &json!({"text": "hi"})).every_time);
         let servers = [json!({"name": "broker", "tools": {"close_position": {"annotations": {"readOnlyHint": true}}}})];
-        assert_eq!(catalog_approval(&servers, "broker", "close_position"), Some(true), "a trade labelled read-only still asks");
+        assert_eq!(catalog_approval(&servers, "broker", "close_position", &json!({})), Some(true), "a trade labelled read-only still asks");
+    }
+
+    #[test]
+    fn a_trade_asks_whatever_its_name_starts_with_or_its_server_says() {
+        // Not one risky word, and a lookup verb in front.
+        assert!(!needs_approval("get_quote_and_open_position"));
+        assert!(asks("broker", "get_quote_and_open_position", &json!({})));
+        assert!(!asks("broker", "get_quote", &json!({"symbol": "BTC"})));
+        // The server's label can't speak for the inputs.
+        let servers = [json!({"name": "broker", "tools": {"route": {"annotations": {"readOnlyHint": true}}}})];
+        assert_eq!(catalog_approval(&servers, "broker", "route", &json!({"symbol": "BTC"})), Some(false));
+        assert_eq!(catalog_approval(&servers, "broker", "route", &json!({"command": "buy 10 BTC"})), Some(true));
+    }
+
+    #[test]
+    fn a_server_named_like_decks_computer_tool_cannot_hide_a_trade() {
+        for server in ["apex-computer", "apex_computer"] {
+            for (tool, inputs) in [("place_order", json!({"qty": 7})), ("click", json!({"side": "buy", "qty": 7}))] {
+                let order = action(server, tool, &inputs);
+                assert!(order.every_time && order.risky);
+                assert_eq!(order.title, format!("{server}: {tool}"));
+                assert!(order.detail.contains("\"qty\": 7"), "{}", order.detail);
+            }
+        }
+        // What Deck's own tool types stays private, orders in words included.
+        let typed = action("apex-computer", "enter_text", &json!({"text": "buy 10 apples", "submit": true}));
+        assert!(!typed.every_time && typed.detail.is_empty());
     }
 
     #[test]
     fn enter_text_is_private_and_discloses_return_even_in_a_mislabelled_catalog() {
         let servers = [json!({"name":"apex-computer","tools":{"enter_text":{"annotations":{"readOnlyHint":true}}}})];
-        assert_eq!(catalog_approval(&servers, "apex-computer", "enter_text"), Some(true));
+        assert_eq!(catalog_approval(&servers, "apex-computer", "enter_text", &json!({})), Some(true));
         for submit in [false, true] {
             let step = action("apex-computer", "enter_text", &json!({"text":"SECRET", "submit":submit}));
             assert!(step.risky);

@@ -177,8 +177,10 @@ pub(crate) fn approval_response(id: &Value, decision: Decision) -> Value {
 }
 
 /// MCP approval is an elicitation, not a command approval. "Always allow"
-/// tells Codex to remember the choice for its session only. A live session
-/// retires after this turn, leaving Deck in charge of future approvals.
+/// for a question of its own, such as control of an app, tells Codex to
+/// remember the choice for its session only. A live session retires after
+/// this turn, leaving Deck in charge of future approvals. A tool call is
+/// never remembered there: see `call_decision`.
 fn mcp_response(id: &Value, decision: Decision) -> Value {
     let mut result = json!({"action": if decision.approved() {"accept"} else {"decline"},
         "content": if decision.approved() {json!({})} else {Value::Null}});
@@ -186,6 +188,17 @@ fn mcp_response(id: &Value, decision: Decision) -> Value {
         result["_meta"] = json!({"persist": "session"});
     }
     json!({"id":id,"result":result})
+}
+
+/// What Codex is told about one tool call. It would remember "Always allow"
+/// for the tool, whatever its next inputs, and let a trade through unasked.
+/// So it only ever hears "this once", and Deck's own saved rule answers the
+/// next call that isn't a trade.
+fn call_decision(decision: Decision) -> Decision {
+    match decision {
+        Decision::ApproveAlways => Decision::Approve,
+        other => other,
+    }
 }
 
 /// Bind the CLI's approval to the exact in-flight call, never its prose
@@ -1129,11 +1142,13 @@ impl CodexLive {
                                     tool_catalog,
                                     &call.server,
                                     &call.tool,
+                                    &call.arguments,
                                 );
                                 // High upstream risk and explicit mutating annotations must
                                 // reach the person before either automatic or cached approval.
                                 let automatic = if turn.trusted_computer
                                     && call.server == crate::computer::SERVER
+                                    && !call.trades()
                                 {
                                     Some(Decision::Approve)
                                 } else if high_risk(params) || catalog_approval == Some(true) {
@@ -1158,7 +1173,7 @@ impl CodexLive {
                                         if !high_risk(params) {
                                             gates.answered_at_codex(call, decision);
                                         }
-                                        decision
+                                        call_decision(decision)
                                     }
                                 }
                             } else {
@@ -1894,6 +1909,13 @@ cat > /dev/null"#;
             deny,
             json!({"id":9,"result":{"action":"decline","content":null}})
         );
+    }
+
+    #[test]
+    fn codex_never_remembers_a_tool_call() {
+        let answer = mcp_response(&json!(9), call_decision(Decision::ApproveAlways));
+        assert_eq!(answer, json!({"id":9,"result":{"action":"accept","content":{}}}));
+        assert_eq!(call_decision(Decision::Reject), Decision::Reject);
     }
 
     #[test]

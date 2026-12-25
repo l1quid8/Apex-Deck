@@ -177,6 +177,7 @@ pub(crate) fn proposal(params: &Value) -> Option<ProposedAction> {
     let name = subject["toolName"].as_str().unwrap_or(tool);
     let name = crate::mcp::claude_tool(name).map_or(name, |(_, tool)| tool);
     let trade = kind == ActionKind::Tool && apex_core::trade::is_trade(name, &serde_json::from_str(raw).unwrap_or(Value::Null));
+    let title = if kind == ActionKind::Tool || offers_once(params) { title } else { format!("{title} · Muse allows this until the reply ends") };
     Some(ProposedAction { kind, title, detail, expires_at: None, risky: trade, every_time: trade })
 }
 
@@ -188,11 +189,21 @@ fn capitalized(word: &str) -> String {
     }
 }
 
+/// Whether Muse offers to approve just this one request.
+fn offers_once(params: &Value) -> bool {
+    params["availableChoices"].as_array().is_some_and(|choices| choices.iter().any(|c| c["decision"] == "approved" && c["scope"] == "once"))
+}
+
 /// The offered choice that carries out `decision`. Always allow is kept by
 /// Deck's own per-thread list, so Muse is only ever told "this once" and
 /// never writes a lasting rule of its own that Deck could not take back.
+/// A tool is only ever approved once: approved for the session, its next
+/// call could be a trade nobody sees. Where Muse offers a command, file or
+/// connection only for the session, that is what its card says.
 pub(crate) fn choice(params: &Value, decision: Decision) -> Option<String> {
     let choices = params["availableChoices"].as_array()?;
+    // Deck's own computer tools have their own grants, checked per call.
+    let tool = params["subject"]["kind"] == "tool" && params["toolName"].as_str().and_then(crate::mcp::computer_tool).is_none();
     let pick = |wanted: &str, once: bool| {
         choices
             .iter()
@@ -201,7 +212,7 @@ pub(crate) fn choice(params: &Value, decision: Decision) -> Option<String> {
             .map(str::to_string)
     };
     if decision.approved() {
-        pick("approved", true).or_else(|| pick("approved", false))
+        pick("approved", true).or_else(|| if tool { None } else { pick("approved", false) })
     } else {
         pick("denied", true).or_else(|| pick("denied", false)).or_else(|| pick("abort", false))
     }
@@ -465,7 +476,12 @@ pub(crate) async fn run(
                 let computer_call = params["toolName"].as_str().is_some_and(|tool| crate::mcp::computer_tool(tool).is_some());
                 let decision = match proposal(params) {
                     // The bundled helper enforces its own thread and app grants.
-                    Some(_) if turn.trusted_computer && computer_call => Decision::Approve,
+                    Some(action) if turn.trusted_computer && computer_call && !action.every_time => Decision::Approve,
+                    // No use asking for a yes that can't be passed on.
+                    Some(action) if action.kind == ActionKind::Tool && !offers_once(params) => {
+                        on_progress(Progress::Activity(&format!("Refused, because Muse can't allow it just once: {}", action.title)));
+                        Decision::Reject
+                    }
                     // Helpers Muse started run under the same rules, so
                     // their requests are put to the person too.
                     Some(action) => {
@@ -907,6 +923,27 @@ mod tests {
         assert!(order.every_time && order.risky);
         assert!(ask("execute", r#"{"side":"buy"}"#).every_time);
         assert!(!ask("mcp__trade_desk__get_quote", "{}").every_time, "the server's name doesn't count");
+    }
+
+    #[test]
+    fn a_tool_is_never_approved_for_the_whole_session() {
+        let mut params = json!({ "toolName": "execute", "rawArgs": "{}", "subject": { "kind": "tool", "toolName": "execute" }, "availableChoices": [
+            { "choiceId": "allow_session", "decision": "approved", "scope": "session" },
+            { "choiceId": "deny", "decision": "denied", "scope": "once" }
+        ] });
+        assert!(!offers_once(&params));
+        for decision in [Decision::Approve, Decision::ApproveAlways] {
+            assert_eq!(choice(&params, decision), None);
+        }
+        assert_eq!(choice(&params, Decision::Reject).as_deref(), Some("deny"));
+        // Deck's own computer tools carry their own grants.
+        params["toolName"] = json!("mcp__apex-computer__click");
+        assert_eq!(choice(&params, Decision::Approve).as_deref(), Some("allow_session"));
+        // A command can still run that way, and its card says so.
+        params["toolName"] = json!("bash");
+        params["subject"] = json!({ "kind": "shell", "command": "make" });
+        assert_eq!(choice(&params, Decision::Approve).as_deref(), Some("allow_session"));
+        assert_eq!(proposal(&params).unwrap().title, "Run a command · Muse allows this until the reply ends");
     }
 
     #[test]

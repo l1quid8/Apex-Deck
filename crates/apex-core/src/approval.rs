@@ -163,9 +163,9 @@ pub enum Decision {
     Approve,
     /// Approve, and don't ask again about the same thing in this thread. The
     /// rule is saved with the thread and lasts until the person removes it
-    /// in thread details. Codex is told to remember it only for its own
-    /// session, which ends with the turn, so the saved list is the only
-    /// lasting record.
+    /// in thread details. Codex is told to remember it only for a question of
+    /// its own, never for a tool call, and only until its session ends with
+    /// the turn, so the saved list is the only lasting record.
     ApproveAlways,
     Reject,
 }
@@ -268,6 +268,17 @@ impl Approver for NoApprover {
     }
 }
 
+/// An id no other card or question has had, in any chat or run of Deck. A
+/// delayed answer, from a phone notification say, can outlive the desk that
+/// asked, and must not land on a newer card.
+fn request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static PROCESS_EPOCH: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+    });
+    format!("ask-{:x}-{:x}-{:x}", *PROCESS_EPOCH, std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Questions waiting for an answer: the id they were asked under, who asked,
 /// and the channel the answer goes back through.
 type Waiting<T> = Mutex<HashMap<String, (Option<ParticipantId>, oneshot::Sender<T>)>>;
@@ -276,7 +287,6 @@ type Waiting<T> = Mutex<HashMap<String, (Option<ParticipantId>, oneshot::Sender<
 #[derive(Default)]
 pub struct ApprovalDesk {
     waiting: Waiting<Decision>,
-    next: AtomicU64,
     /// "Always allow" answers, oldest first.
     always: Mutex<Vec<AllowedRule>>,
     /// Questions waiting for words, not a yes or no.
@@ -329,7 +339,7 @@ impl ApprovalDesk {
     }
 
     fn open_owned(&self, owner: Option<ParticipantId>) -> (String, oneshot::Receiver<Decision>) {
-        let id = format!("ask-{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
+        let id = request_id();
         let (sender, receiver) = oneshot::channel();
         self.waiting.lock().unwrap().insert(id.clone(), (owner, sender));
         (id, receiver)
@@ -339,13 +349,7 @@ impl ApprovalDesk {
     /// question is dropped (stop, or the desk goes away) the receiver gets
     /// an error, which callers show as dropped and tell the bot was skipped.
     pub fn open_question_for(&self, participant: ParticipantId) -> (String, oneshot::Receiver<Answer>) {
-        // A delayed phone notification can outlive this desk and its room.
-        static NEXT_QUESTION: AtomicU64 = AtomicU64::new(0);
-        static PROCESS_EPOCH: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
-        });
-        let sequence = NEXT_QUESTION.fetch_add(1, Ordering::Relaxed);
-        let id = format!("ask-{:x}-{:x}-{sequence:x}", *PROCESS_EPOCH, std::process::id());
+        let id = request_id();
         let (sender, receiver) = oneshot::channel();
         self.asking.lock().unwrap().insert(id.clone(), (Some(participant), sender));
         (id, receiver)
@@ -382,6 +386,19 @@ impl ApprovalDesk {
     /// The instruction left for `request`, once.
     pub fn take_plan_note(&self, request: &str) -> Option<String> {
         self.plan_notes.lock().unwrap().remove(request)
+    }
+
+    /// The one card waiting now.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> String {
+        let waiting = self.waiting.lock().unwrap();
+        assert_eq!(waiting.len(), 1);
+        waiting.keys().next().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_notes_left(&self) -> usize {
+        self.plan_notes.lock().unwrap().len()
     }
 
     /// Take a proposal down without an answer, as when the tool that asked
@@ -503,6 +520,14 @@ mod tests {
         assert!(desk.resolve(&second, Decision::Approve));
         assert!(!desk.resolve(&second, Decision::Reject), "already answered");
         assert!(!desk.resolve("ask-999", Decision::Approve), "never asked");
+        // Reopening a chat makes a new desk. A late answer to the old one's
+        // card must not reach whatever the new one asks first.
+        let (old, _) = ApprovalDesk::default().open();
+        let reopened = ApprovalDesk::default();
+        let (new, mut answer) = reopened.open();
+        assert_ne!(old, new);
+        assert!(!reopened.resolve(&old, Decision::Approve));
+        assert!(answer.try_recv().unwrap().is_none(), "still waiting");
         assert_eq!(block_on(second_answer), Ok(Decision::Approve));
 
         assert_eq!(desk.reject_all(), 1);

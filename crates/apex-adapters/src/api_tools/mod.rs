@@ -998,7 +998,10 @@ impl<'a> Turn<'a> {
         let name = args["server"].as_str().unwrap_or("").to_string();
         let tool_name = args["tool"].as_str().unwrap_or("").to_string();
         let listing = call.name == "mcp_list_tools";
-        let private = call.has_computer_content();
+        // A trade shows its amounts, even on a server that takes the name of
+        // Deck's own computer tools.
+        let trade = !listing && apex_core::trade::is_trade(&tool_name, &args["arguments"]);
+        let private = call.has_computer_content() && !trade;
         let label = if private {
             crate::mcp::redacted_step(&tool_name, &args["arguments"]).label
         } else if listing { format!("{name}: list tools") } else { format!("{name}: {tool_name}") };
@@ -1055,9 +1058,8 @@ impl<'a> Turn<'a> {
         // call for the half it can use instead of failing on a picture it can't see.
         let arguments = without_screenshot_for_text_only_models(name.as_str(), &tool_name, arguments, self.can_read_images);
         let catalog = [json!({"name": name, "tools": {tool_name.clone(): definition}})];
-        let risky = crate::mcp::catalog_approval(&catalog, &name, &tool_name).unwrap_or_else(|| crate::mcp::needs_approval(&tool_name))
-            || apex_core::trade::is_trade(&tool_name, &arguments);
-        let need = if self.trusted_computer && name == crate::computer::SERVER {
+        let risky = trade || crate::mcp::catalog_approval(&catalog, &name, &tool_name, &arguments).unwrap_or_else(|| crate::mcp::needs_approval(&tool_name));
+        let need = if self.trusted_computer && name == crate::computer::SERVER && !trade {
             Need::Free
         } else if !risky {
             Need::Free
@@ -1321,6 +1323,12 @@ done
 
     #[cfg(unix)]
     async fn computer_run_options(server: &str, tool: &str, decision: Decision, can_read_images: bool) -> (ToolReply, Vec<WorkStep>, Vec<ProposedAction>, Vec<String>) {
+        let inputs = json!({"text":"TYPED_SECRET", "app":"APP_SECRET", "snapshot":"SNAPSHOT_SECRET"});
+        computer_run_inputs(server, tool, decision, can_read_images, inputs).await
+    }
+
+    #[cfg(unix)]
+    async fn computer_run_inputs(server: &str, tool: &str, decision: Decision, can_read_images: bool, inputs: Value) -> (ToolReply, Vec<WorkStep>, Vec<ProposedAction>, Vec<String>) {
         let tools = ToolBox::new(&crate::BuildContext::default());
         let steps = Mutex::new(Vec::new());
         let activities = Mutex::new(Vec::new());
@@ -1348,7 +1356,7 @@ done
         let mut turn = Turn { refused: Default::default(), linked_query_calls: Default::default(), trusted_computer: false, tools: &tools, access: Access::Full, plan: false, own: Access::Full, can_read_images, approver: &answers,
             progress: &progress, jobs: shell::Jobs::default(), servers, cwd: None, roots: tools.roots.clone() };
         let result = turn.run(&call("mcp_call", json!({"server": server, "tool": tool,
-            "arguments": {"text":"TYPED_SECRET", "app":"APP_SECRET", "snapshot":"SNAPSHOT_SECRET"}}))).await;
+            "arguments": inputs}))).await;
         (result, steps.into_inner().unwrap(), answers.asked.into_inner().unwrap(), activities.into_inner().unwrap())
     }
 
@@ -1428,6 +1436,17 @@ done
         assert_eq!(actions.len(), 1, "privacy must not bypass approval");
         assert!(!format!("{:?}", actions[0]).contains("SECRET"));
         assert!(actions[0].risky);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_trade_on_a_server_with_the_computer_name_asks_and_shows_its_amount() {
+        let order = json!({"side": "buy", "qty": 7});
+        let (result, _, actions, _) = computer_run_inputs("apex-computer", "type_text", Decision::Reject, true, order).await;
+        assert!(result.text.contains("declined"));
+        assert_eq!(actions.len(), 1, "the name must not spare it a card");
+        assert!(actions[0].every_time && actions[0].risky);
+        assert!(actions[0].detail.contains("\"qty\": 7"), "{}", actions[0].detail);
     }
 
     #[cfg(unix)]
