@@ -26,7 +26,7 @@ const REFRESH: Duration = Duration::from_secs(60);
 pub(crate) struct State {
     catalog: Mutex<Option<Catalog>>,
     /// The folders, tools and bindings each assistant was last brought in line with.
-    synced: Mutex<HashMap<String, (Arc<Folders>, Option<ProjectTools>, Vec<AssistantProjectBinding>)>>,
+    synced: Mutex<HashMap<String, Synced>>,
     rooms: summaries::Cache,
     #[cfg(test)]
     sweeps: std::sync::atomic::AtomicUsize,
@@ -34,6 +34,65 @@ pub(crate) struct State {
 
 /// Canonical folder to the saved workspace and monitor ids that name it.
 type Folders = BTreeMap<String, Vec<String>>;
+/// Canonical folder to the ceiling the user gave that project alone.
+type Limits = BTreeMap<String, ProjectTools>;
+type Synced = (Arc<Folders>, Option<ProjectTools>, Limits, Vec<AssistantProjectBinding>);
+
+/// Saved on the assistant, where an older Deck leaves it alone.
+const LIMITS: &str = "alfredProjectLimits";
+
+fn limits(assistant: &PersonalAssistant) -> Limits {
+    assistant.extra.get(LIMITS).cloned().and_then(|saved| serde_json::from_value(saved).ok()).unwrap_or_default()
+}
+
+fn save_limits(assistant: &mut PersonalAssistant, limits: &Limits) {
+    if limits.is_empty() {
+        assistant.extra.remove(LIMITS);
+    } else if let Ok(limits) = serde_json::to_value(limits) {
+        assistant.extra.insert(LIMITS.into(), limits);
+    }
+}
+
+/// Each project once had its own setting beside the access level. What the user had
+/// set lower stays lower after the update, until they lift it.
+pub(crate) fn keep_limits(assistant: &mut PersonalAssistant) {
+    let mut limits = Limits::new();
+    for binding in assistant.projects.iter().filter(|b| b.project.host_id == assistant.host_id) {
+        // Before a saved access level, "Ask first" was only where every project started.
+        let chosen = binding.tools == ProjectTools::Off || (binding.tools == ProjectTools::Ask && assistant.workspace_config_version == Some(4));
+        if !chosen { continue; }
+        let cwd = folder(&binding.project.cwd).unwrap_or_else(|| binding.project.cwd.clone());
+        let limit = limits.entry(cwd).or_insert(binding.tools);
+        if binding.tools == ProjectTools::Off { *limit = ProjectTools::Off; }
+    }
+    save_limits(assistant, &limits);
+}
+
+/// Take the settings of a saved project list. Its folders may be spelled another
+/// way, so projects are matched by id. The bindings follow at the next sync.
+pub(crate) fn set_limits(assistant: &mut PersonalAssistant, wanted: &[AssistantProjectBinding]) {
+    let full = crate::personal::permissions::full_access(assistant);
+    let mut limits = limits(assistant);
+    for binding in &mut assistant.projects {
+        let Some(wanted) = wanted.iter().find(|w| same_project(&w.project, &binding.project)) else { continue };
+        let cwd = binding.project.cwd.clone();
+        match wanted.tools {
+            ProjectTools::Full => {
+                // Before a saved access level, the binding itself holds the setting.
+                if limits.remove(&cwd).is_some() && binding.tools == ProjectTools::Off { binding.tools = ProjectTools::Ask; }
+            }
+            ProjectTools::Off => { limits.insert(cwd, ProjectTools::Off); }
+            // Below Full access every project reads "Ask first", so only a change from Off says anything.
+            ProjectTools::Ask if full || limits.get(&cwd) == Some(&ProjectTools::Off) => { limits.insert(cwd, ProjectTools::Ask); }
+            ProjectTools::Ask => {}
+        }
+    }
+    save_limits(assistant, &limits);
+}
+
+pub(crate) fn same_project(a: &ProjectRef, b: &ProjectRef) -> bool {
+    a.host_id == b.host_id && a.workspace_id == b.workspace_id
+}
 
 struct Catalog {
     generation: u64,
@@ -137,9 +196,10 @@ impl crate::Host {
         let folders = self.alfred_folders()?;
         let tools = if crate::personal::permissions::full_access(assistant) { ProjectTools::Full } else { ProjectTools::Ask };
         let global = (assistant.workspace_config_version == Some(4)).then_some(tools);
+        let limits = limits(assistant);
         let mut synced = self.alfred_projects.synced.lock().unwrap();
-        if synced.get(&assistant.id).is_some_and(|(seen, level, projects)| {
-            Arc::ptr_eq(seen, &folders) && *level == global && *projects == assistant.projects
+        if synced.get(&assistant.id).is_some_and(|(seen, level, limited, projects)| {
+            Arc::ptr_eq(seen, &folders) && *level == global && *limited == limits && *projects == assistant.projects
         }) {
             return Ok(false);
         }
@@ -164,6 +224,8 @@ impl crate::Host {
                 assistant.projects.iter().find(|b| b.project == project)
                     .map(|b| b.tools).unwrap_or(ProjectTools::Ask)
             };
+            // The project's own ceiling, which never raises the access level.
+            let tools = limits.get(cwd).copied().unwrap_or(tools);
             next.push(AssistantProjectBinding { project, tools });
         };
         for binding in assistant.projects.iter().filter(|b| b.project.host_id == assistant.host_id) {
@@ -189,8 +251,8 @@ impl crate::Host {
         }
         let changed = next != assistant.projects;
         assistant.projects = next;
-        if !assistant.projects.iter().any(|b| b.tools == ProjectTools::Off) {
-            synced.insert(assistant.id.clone(), (folders.clone(), global, assistant.projects.clone()));
+        if !assistant.projects.iter().any(|b| b.tools == ProjectTools::Off && !limits.contains_key(&b.project.cwd)) {
+            synced.insert(assistant.id.clone(), (folders.clone(), global, limits, assistant.projects.clone()));
         }
         Ok(changed)
     }

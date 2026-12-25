@@ -529,13 +529,14 @@ mod personal_workspace_tests {
         host.session_save(json!({"version":1,"workspaces":[{"id":"project","path":root.join("project/../project"),"hostId":"local"}]})).unwrap();
         host.change_assistant("asst-1",|assistant| { assistant.tasks.push(serde_json::from_value(pending_task(&project)).unwrap()); Ok(()) }).unwrap();
         let active=host.personal_get("asst-1").unwrap();
-        // Leaving a project out used to turn it off. That can't be done now, so it is said, not ignored.
-        for projects in [json!([]),json!([{"project":expected[0]["project"],"tools":"off"}])] {
-            let error=configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":projects,"settings":{"name":"Renamed"}})).await.unwrap_err();
-            assert!(error.contains("can't be turned off here"),"{error}");
-            assert_eq!(host.personal_get("asst-1").unwrap(),active);
-        }
-        configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":[saved_too],"settings":{"name":"Renamed"}})).await.unwrap();
+        // Leaving a project out used to take it away. That can't be done now, so it is said, not ignored.
+        let error=configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":[],"settings":{"name":"Renamed"}})).await.unwrap_err();
+        assert!(error.contains("can't be taken off the list"),"{error}");
+        assert_eq!(host.personal_get("asst-1").unwrap(),active);
+        // Turning its tools off still works, and so does turning them on again.
+        let off=configure(&host,json!({"assistantId":"asst-1","expectedRevision":active.revision,"projects":[{"project":expected[0]["project"],"tools":"off"}]})).await.unwrap();
+        assert_eq!(off["assistant"]["projects"][0]["tools"],"off");
+        configure(&host,json!({"assistantId":"asst-1","expectedRevision":off["assistant"]["revision"],"projects":[saved_too],"settings":{"name":"Renamed"}})).await.unwrap();
         let saved=host.personal_get("asst-1").unwrap();
         assert_eq!(saved.name, "Renamed");
         assert_eq!(json!(saved.projects), expected);

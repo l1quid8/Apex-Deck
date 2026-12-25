@@ -136,7 +136,7 @@ pub(super) fn may_hold(assistant:&PersonalAssistant,event:&crate::personal::Pers
     (acts||holds(assistant,Ask::Apps)||holds(assistant,Ask::Browser)) && !why(assistant,&permission_operation(assistant,event)).is_empty()
 }
 /// Holds only an explicit computer request, before registration or model work.
-/// Native per-app grants remain a second independent gate after this approval.
+/// Below Full access, per-app grants remain a second gate after this approval.
 pub(super) fn hold_for_permission(assistant:&mut PersonalAssistant,event:&crate::personal::PersonalEvent,at:u64)->bool {
     use crate::personal::{TaskStatus,EventState,PersonalTask,TaskKind,DecisionKind};
     let Some(event) = assistant.events.iter().find(|saved| saved.id == event.id && saved.state == EventState::Processing) else {
@@ -154,10 +154,11 @@ pub(super) fn hold_for_permission(assistant:&mut PersonalAssistant,event:&crate:
     let event_id = event.id.clone();
     let id=assistant.next_task_id();
     let mut decision=super::open_decision(assistant,DecisionKind::Approve,&operation,at);
-    decision.prompt=format!("Allow computer tools for this reply only? Native app approvals still apply. Changing permissions invalidates this approval. {held}").trim_end().to_owned();
+    let apps=if crate::personal::permissions::full_access(assistant) {"With Full access, this covers every app until the reply ends."} else {"Each app still asks on its own."};
+    decision.prompt=format!("Allow computer tools for this reply only? {apps} Changing permissions invalidates this approval. {held}").trim_end().to_owned();
     assistant.tasks.push(PersonalTask{responsibility_id:None,deleted_at:None,id:id.clone(),goal:"Use computer for this reply".into(),completion_criteria:vec![],target_host:assistant.host_id.clone(),status:TaskStatus::NeedsYou,class:ToolClass::Write,operation:Some(operation),decision:Some(decision),receipts:vec![],from_event:event_id.clone(),max_attempts:1,created_at:at,updated_at:at,last_update:Some("Waiting for permission for this reply.".into()),kind:TaskKind::Command,wait:None,runs_done:0,parent:None,schedule_id:None,assignment:None});
     if let Some(saved)=assistant.events.iter_mut().find(|e|e.id==event_id) {saved.state=EventState::Held;}
-    assistant.post("system","approval","Allow once: computer tools for this reply. Native app approvals still apply.".into(),Some(id),Some(event_id),at);
+    assistant.post("system","approval",format!("Allow once: computer tools for this reply. {apps}"),Some(id),Some(event_id),at);
     true
 }
 pub(super) fn apply_permission_reach(assistant:&PersonalAssistant,event:&crate::personal::PersonalEvent,reports:bool,base:Reach)->Reach {
@@ -175,8 +176,8 @@ fn held_reach(assistant:&PersonalAssistant,event:&crate::personal::PersonalEvent
     use crate::alfred::policy::{holds,Ask};
     if !matches!(base,Reach::Tools(_))||once_approved(assistant,event) {return base}
     if holds(assistant,Ask::Apps)||holds(assistant,Ask::Browser) {return Reach::Off("using apps or the browser is on the Always ask list, so the user has to allow this reply")}
-    // A click can send or delete, so without a yes it may only look.
-    if holds(assistant,Ask::Send)||holds(assistant,Ask::Delete) {return Reach::Tools(Access::Read)}
+    // A click can send, delete, edit or run something, so without a yes it may only look.
+    if [Ask::Send,Ask::Delete,Ask::Files,Ask::Commands].into_iter().any(|ask|holds(assistant,ask)) {return Reach::Tools(Access::Read)}
     base
 }
 /// Intercept before ordinary task decisions: this releases one held reply and
@@ -246,6 +247,14 @@ mod tests {
             assert!(may_hold(&assistant, &act));
             assert!(hold_for_permission(&mut assistant, &act, 2));
             assert_eq!(assistant.tasks.len(), 1);
+            let card = &assistant.tasks[0].decision.as_ref().unwrap().prompt;
+            assert_eq!(card.contains("covers every app"), access == Access::Full, "{card}");
+            assert_eq!(card.contains("Each app still asks"), access == Access::Ask, "{card}");
+            for ask in [crate::alfred::policy::Ask::Files, crate::alfred::policy::Ask::Commands] {
+                assistant.policy.as_mut().unwrap().always_ask = vec![ask];
+                assert!(may_hold(&assistant, &act), "{ask:?} alone holds a click");
+                assert_eq!(held_reach(&assistant, &act, Reach::Tools(access)), Reach::Tools(Access::Read), "{ask:?}");
+            }
             assistant.policy.as_mut().unwrap().always_ask.clear();
             assert!(!may_hold(&assistant, &act), "nothing on the list, nothing to ask");
         }

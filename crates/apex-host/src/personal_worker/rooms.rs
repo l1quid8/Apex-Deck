@@ -879,9 +879,12 @@ impl Host {
         let targets: Vec<ParticipantId> = split(op.argv.get(1).map(String::as_str).unwrap_or_default()).into_iter().map(ParticipantId::new).collect();
         let said = op.argv.get(2).map(|text| text.trim()).filter(|text| !text.is_empty()).unwrap_or(RESUME_TEXT);
         // The chat's history stays honest about who wrote this.
-        let text = format!("{} (assistant, for the user; {task_id}): {said}", assistant.name);
         let request = format!("assistant:{}:{task_id}", assistant.id);
         let saved = self.store().room(&room.thread)?.ok_or("That chat has no saved data.")?;
+        // Deck holds agents with less than Full access itself. One that has it is told.
+        let full = saved.snapshot.participants.iter().any(|p| targets.contains(&p.id) && p.access == apex_core::Access::Full);
+        let note = if full { crate::alfred::policy::note_for_agents(assistant) } else { String::new() };
+        let text = format!("{} (assistant, for the user; {task_id}): {said}{note}", assistant.name);
         let already = saved.snapshot.client_messages.contains_key(&request)
             || saved.snapshot.transcript.iter().any(|m| m.text == text);
         if !already {

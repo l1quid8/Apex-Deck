@@ -99,3 +99,32 @@ fn a_rule_changed_in_an_older_app_shows_among_the_preferences() {
     rule_removed(&mut a, "Ask before changes");
     assert!(a.policy.as_ref().unwrap().preferences.is_empty());
 }
+
+#[test]
+fn removing_things_from_deck_is_held_by_the_default_list() {
+    let mut a = assistant();
+    migrate(&mut a, 1);
+    // The older "Copilot" setting refused these, whatever the access level.
+    for tool in ["app.agent.delete", "app.project.remove", "app.project.memory_forget", "app.thread.delete"] {
+        assert_eq!(admin_asks_first(&a, tool), Some(Ask::Delete), "{tool}");
+    }
+}
+
+#[test]
+fn another_agents_deletion_or_spending_is_never_waved_through() {
+    let mut a = assistant();
+    migrate(&mut a, 1);
+    let mut task: PersonalTask = serde_json::from_value(json!({
+        "id":"pt-1","goal":"Approve","completionCriteria":[],"targetHost":"h","status":"running","fromEvent":"pe-1","maxAttempts":1,"createdAt":0,"updatedAt":0,
+        "decision":{"id":"pd-1","kind":"approve","paramsHash":"x","prompt":"Approve","status":"approved","openedAt":0,"decidedByEvent":"permission:{}"}
+    })).unwrap();
+    let ask = |kind: &str, title: &str| json!({"kind":kind,"title":title,"detail":"","risky":false});
+    assert!(approval_gate(&a, &task, &ask("edit", "Edit a.txt")).is_ok());
+    for title in ["Delete a.txt", "Delete 1 and edit 2 files", "Edit files"] {
+        assert!(approval_gate(&a, &task, &ask("edit", title)).unwrap_err().contains("Deleting for good"), "{title}");
+    }
+    // A yes to Alfred's own card covers the deletion it names, never a price it doesn't show.
+    task.decision.as_mut().unwrap().decided_by_event = Some("pe-2".into());
+    assert!(approval_gate(&a, &task, &ask("edit", "Delete a.txt")).is_ok());
+    assert!(approval_gate(&a, &task, &ask("spend", "Make a picture")).is_err());
+}

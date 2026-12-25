@@ -549,14 +549,12 @@ impl Host {
             if assistant.revision != input.expected_revision {
                 return Err("The assistant changed. Refresh before saving this draft.".into());
             }
-            // Every project is always on now. An older app's list may repeat what is
-            // saved, but one that leaves a project out can't be honoured, so say so.
+            // Every project is always listed now. A list sets what each one allows, but
+            // one that leaves a project out can't be honoured, so say so.
             let read_only = profile.as_ref().or(assistant.profile.as_ref()).is_some_and(|p| p.access == apex_core::Access::Read);
             if let Some(wanted) = input.projects.as_ref().filter(|_| !read_only) {
-                // By id: the app may spell the folder without following a link in its path.
-                let same = |a: &ProjectRef, b: &ProjectRef| a.host_id == b.host_id && a.workspace_id == b.workspace_id;
-                if assistant.projects.iter().any(|b| b.tools != ProjectTools::Off && !wanted.iter().any(|w| same(&w.project, &b.project) && w.tools != ProjectTools::Off)) {
-                    return Err(format!("{} works in every project now, so one can't be turned off here. Nothing was saved. Update this app, or set its access to Read only.", assistant.name));
+                if assistant.projects.iter().any(|b| b.tools != ProjectTools::Off && !wanted.iter().any(|w| crate::alfred::projects::same_project(&w.project, &b.project))) {
+                    return Err(format!("{} sees every project now, so one can't be taken off the list. Nothing was saved. Set that project's tools to Off instead.", assistant.name));
                 }
             }
             let before = assistant.clone();
@@ -587,7 +585,10 @@ impl Host {
                 assistant.profile = Some(profile);
                 assistant.workspace_config_version = Some(4);
             }
-            // Every thread is always listed and the access level alone decides the tools.
+            // The access level decides the tools, up to what each project allows.
+            if let Some(wanted) = input.projects.as_ref() {
+                crate::alfred::projects::set_limits(assistant, wanted);
+            }
             self.keep_alfred_projects(assistant);
             if *assistant != before {
                 assistant.revision += 1;

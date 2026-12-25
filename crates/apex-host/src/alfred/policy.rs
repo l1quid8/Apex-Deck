@@ -104,6 +104,13 @@ pub(crate) fn worker_asks(assistant: &PersonalAssistant) -> Vec<Ask> {
     EVERY.into_iter().filter(|ask| list.contains(ask) && matches!(ask, Send | Delete | Browser | Apps | Files | Reading | Commands)).collect()
 }
 
+/// What an agent with Full access is told along with a message from Alfred.
+pub(crate) fn note_for_agents(assistant: &PersonalAssistant) -> String {
+    let asks = worker_asks(assistant);
+    if asks.is_empty() { return String::new(); }
+    format!("\n\nAsk the user in this thread before any of these: {}.", labels(&asks))
+}
+
 fn reason(ask: Ask) -> String { format!("\"{}\" is on your Always ask list.", label(ask)) }
 
 /// An assistant not migrated yet is held to what `migrate` would give it.
@@ -123,8 +130,8 @@ fn touched(op: &OperationSpec) -> Vec<Ask> {
     let tool = op.tool.as_str();
     if tool.starts_with("app.") { return admin::touched(tool); }
     if tool.starts_with("model.") { return vec![]; }
-    // A click can send or delete, and nothing here can see which.
-    if tool.starts_with("computer.") { return vec![Send, Delete, Browser, Apps]; }
+    // A click can send, delete, edit or run something, and nothing here can see which.
+    if tool.starts_with("computer.") { return vec![Send, Delete, Browser, Apps, Files, Commands]; }
     match tool {
         crate::personal_worker::COMMAND_TOOL => command::operation(op),
         "browser.open" => vec![Browser, Send],
@@ -169,14 +176,16 @@ pub(crate) fn needs_person(assistant: &PersonalAssistant, operation: &OperationS
 /// Another agent's request, judged by what it would do once the assistant says yes.
 pub(crate) fn approval_gate(assistant: &PersonalAssistant, task: &PersonalTask, action: &Value) -> Result<(), String> {
     crate::personal::permissions::check_every_time(action)?;
+    // A third party's spending request is separate from Alfred's own model calls, and
+    // a yes to his card doesn't cover it, because the card doesn't show the price.
+    if action["kind"] == "spend" { return Err("Only you can approve another agent's spending. Answer it in the thread.".into()); }
     let marker = task.decision.as_ref().and_then(|decision| decision.decided_by_event.as_deref()).unwrap_or_default();
     if authorization_is_human_once(marker) { return Ok(()); }
     let text = |key: &str| action[key].as_str().unwrap_or_default();
     let mut touched = match text("kind") {
         "command" => command::line(text("detail")),
-        "edit" => if text("title").starts_with("Delete ") { vec![Ask::Delete, Ask::Files] } else { vec![Ask::Files] },
-        // A third party's spending request is separate from Alfred's own model calls.
-        "spend" => return Err("Only you can approve another agent's spending. Answer it in the thread.".into()),
+        // "Edit files" is all an agent says when it hasn't said which, or how.
+        "edit" => if text("title").starts_with("Delete ") || text("title") == "Edit files" { vec![Ask::Delete, Ask::Files] } else { vec![Ask::Files] },
         _ => EVERY.to_vec(),
     };
     // The agent's own tool marked it as able to spend or publish.
@@ -195,7 +204,7 @@ pub(crate) fn prompt(assistant: &PersonalAssistant) -> String {
     let held: Vec<&str> = EVERY.into_iter().filter(|ask| list.contains(ask)).map(label).collect();
     if !held.is_empty() {
         out.push_str(&format!("Always ask first: {}. The app holds these for the user's approval, also with Full access, so don't say one is done until its result shows it.\n", held.join(", ")));
-        if list.iter().any(|ask| matches!(ask, Ask::Send | Ask::Delete | Ask::Browser | Ask::Apps)) {
+        if list.iter().any(|ask| matches!(ask, Ask::Send | Ask::Delete | Ask::Browser | Ask::Apps | Ask::Files | Ask::Commands)) {
             out.push_str("Before you can click or type on the computer, the user has to allow it: ask them to start a message with \"Use my computer to\".\n");
         }
     }
@@ -282,6 +291,7 @@ pub(crate) fn rule_removed(assistant: &mut PersonalAssistant, text: &str) {
 /// Fold the older permission systems into `Policy` once. Never loosens anything.
 pub fn migrate(assistant: &mut PersonalAssistant, _at: u64) {
     if assistant.policy.is_some() { return; }
+    super::projects::keep_limits(assistant);
     let mut policy = Policy { always_ask: carried_over(assistant), ..Policy::default() };
     let rules: Vec<(String, u64)> = assistant.rules.iter()
         .map(|rule| (rule_words(&rule.text), rule.created_at))

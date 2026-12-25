@@ -233,7 +233,7 @@ async fn full_access_executes_commands_without_requiring_the_program_name_in_fol
 
 #[tokio::test]
 async fn full_access_authorization_rechecks_runtime_project_folder_and_operation_without_revision_changes() {
-    for change in ["ask","read","legacy","folder","budget","exception","operation","cancel","pause"] {
+    for change in ["ask","read","legacy","projectAsk","projectOff","folder","budget","exception","operation","cancel","pause"] {
         let f = Fixture::new(); f.project_chat(crate::personal_workspace::ProjectTools::Full); f.full_access();
         // Leave the permission revision at zero: runtime changes must still revoke queued authority.
         let fake = Fake::new(true); fake.say(&room_reply(rooms::RENAME,&[THREAD,"tyler is cool"]));
@@ -244,6 +244,8 @@ async fn full_access_authorization_rechecks_runtime_project_folder_and_operation
                 "ask" => a.profile.as_mut().unwrap().access=apex_core::Access::Ask,
                 "read" => a.profile.as_mut().unwrap().access=apex_core::Access::Read,
                 "legacy" => a.workspace_config_version=None,
+                "projectAsk" => limit_project(a,crate::personal_workspace::ProjectTools::Ask),
+                "projectOff" => limit_project(a,crate::personal_workspace::ProjectTools::Off),
                 "folder" => a.allowed_folders.clear(),
                 "budget" => a.budget.daily_limit_micros=Some(0),
                 "exception" => a.policy.as_mut().unwrap().always_ask.push(crate::alfred::policy::Ask::Tidy),
@@ -330,7 +332,7 @@ async fn full_access_schedules_execute_on_each_fire_and_after_restart_without_ap
 
 #[tokio::test]
 async fn full_access_schedules_pause_when_original_authority_or_recurrence_changes() {
-    for change in ["ask","read","legacy","folder","privacy","budget","exception","revision","argv","interval","daily","restart"] {
+    for change in ["ask","read","legacy","projectAsk","projectOff","folder","privacy","budget","exception","revision","argv","interval","daily","restart"] {
         let mut f=Fixture::new();f.project_chat(crate::personal_workspace::ProjectTools::Full);f.full_access();
         let fake=Fake::new(true);fake.say(r#"{"reply":"Scheduled.","schedule":{"goal":"Check disk","argv":["df"],"everyMinutes":5}}"#);
         f.host.personal_send(&f.id,"full-schedule","Keep doing that every five minutes.").unwrap();f.drain(&fake.tools()).await;
@@ -340,6 +342,8 @@ async fn full_access_schedules_pause_when_original_authority_or_recurrence_chang
             "ask"|"restart"=>a.profile.as_mut().unwrap().access=apex_core::Access::Ask,
             "read"=>a.profile.as_mut().unwrap().access=apex_core::Access::Read,
             "legacy"=>a.workspace_config_version=None,
+            "projectAsk"=>limit_project(a,crate::personal_workspace::ProjectTools::Ask),
+            "projectOff"=>limit_project(a,crate::personal_workspace::ProjectTools::Off),
             "folder"=>a.allowed_folders.clear(),
             "privacy"=>a.privacy.local_only=true,
             "budget"=>a.budget.daily_limit_micros=Some(0),
@@ -6307,4 +6311,25 @@ async fn a_full_access_schedule_keeps_running_after_an_update() {
     assert_eq!(a.schedules[0].status, ScheduleStatus::Active);
     assert_eq!(fake.runs(), 1);
     assert!(a.policy.is_some() && !a.messages.iter().any(|m| m.text.starts_with("Paused schedule")));
+}
+
+/// The user gives the first project a ceiling of its own.
+fn limit_project(a: &mut PersonalAssistant, tools: crate::personal_workspace::ProjectTools) {
+    a.projects[0].tools = tools;
+    let wanted = a.projects.clone();
+    crate::alfred::projects::set_limits(a, &wanted);
+}
+
+#[tokio::test]
+async fn full_access_asks_in_a_project_set_to_ask_first_and_a_yes_runs_it_once() {
+    let f = Fixture::new(); f.project_chat(crate::personal_workspace::ProjectTools::Full); f.full_access();
+    f.host.change_assistant(&f.id, |a| { limit_project(a, crate::personal_workspace::ProjectTools::Ask); Ok(()) }).unwrap();
+    let fake = Fake::new(true); fake.say(&room_reply(rooms::RENAME, &[THREAD, "tyler is cool"]));
+    f.host.personal_send(&f.id, "limited", "rename the thread to tyler is cool").unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.task().status, TaskStatus::NeedsYou);
+    f.decide("yes", true);
+    f.drain(&fake.tools()).await;
+    assert_eq!(f.task().status, TaskStatus::Done);
+    assert_eq!(f.host.store().chat_meta(THREAD).unwrap().unwrap().title, "tyler is cool");
 }

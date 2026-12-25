@@ -34,7 +34,7 @@ export type Place = "settings" | "memory" | "watches" | "actions" | "notices" | 
 /** The small message after a change. `undo` puts back exactly what that change replaced. */
 export type Toast = { id: number; text: string; undo?: () => void; problem?: boolean };
 /** Only what changes. `profile` is merged into the saved profile. */
-export type Change = { folderGrant?: PersonalWorkspaceConfigure["folderGrant"]; settings?: PersonalWorkspaceConfigure["settings"]; profile?: Partial<ParticipantConfig>; avatar?: AvatarSelection };
+export type Change = { folderGrant?: PersonalWorkspaceConfigure["folderGrant"]; settings?: PersonalWorkspaceConfigure["settings"]; profile?: Partial<ParticipantConfig>; avatar?: AvatarSelection; projects?: PersonalWorkspaceConfigure["projects"] };
 
 export type AlfredEnv = {
   lane: PersonalLane; backend: Backend; phone?: boolean;

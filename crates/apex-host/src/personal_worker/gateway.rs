@@ -228,8 +228,9 @@ pub fn gate(assistant: &PersonalAssistant, task: &PersonalTask, asked: Option<&s
             return Gate::Refuse("The operation's folder is outside this assistant's existing folder grants.");
         }
         if private {return Gate::Refuse("The operation reads outside this assistant's existing folder grants.")}
-        if project_asks || profile_asks {return Gate::Refuse("This operation is outside the assistant's current project access.")}
-        if held {return Gate::Ask}
+        if profile_asks {return Gate::Refuse("This operation is outside the assistant's current project access.")}
+        // A project the user set to Ask first asks, also with Full access.
+        if held || project_asks {return Gate::Ask}
         return Gate::Run(ActionMode::Auto);
     }
     // A confirmed global exception can satisfy Ask first on the local host.
@@ -333,6 +334,9 @@ mod tests {
         assert!(matches!(gate(&assistant,&ancestor,None),Gate::Refuse(_)),"ancestor scans cannot bypass Off");
         assistant.projects[0].tools=crate::personal_workspace::ProjectTools::Ask;
         assert_eq!(gate(&assistant,&task,None),Gate::Ask);
+        assistant.profile.as_mut().unwrap().access=apex_core::Access::Full;
+        assert_eq!(gate(&assistant,&task,None),Gate::Ask,"Full cannot weaken project Ask first");
+        assistant.profile.as_mut().unwrap().access=apex_core::Access::Ask;
         assistant.projects[0].tools=crate::personal_workspace::ProjectTools::Full;
         assistant.modes.write=ActionMode::HandOff;
         assert_eq!(gate(&assistant,&task,None),Gate::HandOff);

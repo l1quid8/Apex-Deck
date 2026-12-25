@@ -4,6 +4,7 @@ import { useBackLayer } from "../backLayers.ts";
 import { ArrowLeft } from "../phone/icons";
 import { AlfredProvider, PARENT, TITLE, clock, useAlfred, type AlfredEnv, type PageId } from "./useAlfred.tsx";
 import { Group, LinkRow } from "./kit.tsx";
+import { limited } from "./parts/Limits.tsx";
 import { neverAsk } from "./neverAsk.ts";
 
 const Banner = lazy(() => import("./parts/Banner.tsx"));
@@ -27,8 +28,8 @@ class Part extends Component<{ name: string; children: ReactNode }, { error?: Er
 
 function Main() {
   const { record, policy, access, name, phone, open, go } = useAlfred(), quiet = record.quietHours;
-  const always = policy.alwaysAsk.length, never = access === "ask" ? neverAsk(record).length : 0;
-  const exceptions = [always && `${always} always ask`, never && `${never} never ask`, policy.preferences.length && `${policy.preferences.length} preferences`].filter(Boolean).join(", ");
+  const always = policy.alwaysAsk.length, never = access === "ask" ? neverAsk(record).length : 0, own = limited(record, access).length;
+  const exceptions = [always && `${always} always ask`, never && `${never} never ask`, policy.preferences.length && `${policy.preferences.length} preferences`, own && `${own} project${own === 1 ? "" : "s"} with a limit`].filter(Boolean).join(", ");
   return <div className="al-page">
     <Group><Part name="Identity"><Identity /></Part></Group>
     <Group><Part name="Model"><Model /></Part></Group>

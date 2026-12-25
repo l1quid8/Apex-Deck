@@ -123,3 +123,59 @@ async fn sync_binds_known_local_folders_without_adding_folder_grants() {
     assert_eq!(assistant.projects[0].tools, ProjectTools::Ask);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn a_project_the_user_had_limited_keeps_its_limit_through_an_update_until_it_is_lifted() {
+    let root = temp("limits");
+    let data = root.join("data");
+    let paths = ["asks", "off", "full"].map(|name| root.join(name));
+    for path in paths.iter().chain([&data]) { std::fs::create_dir(path).unwrap(); }
+    std::fs::write(data.join("host-id"), "h").unwrap();
+    let host: Arc<Host> = Host::new(crate::HostPaths { data, downloads: None }, tokio::runtime::Handle::current());
+    host.store().save_session(&json!({"version":1,"workspaces":[
+        {"id":"asks","path":text(&paths[0])},{"id":"off","path":text(&paths[1])},{"id":"full","path":text(&paths[2])}
+    ]})).unwrap();
+    let level = |a: &PersonalAssistant, id: &str| a.projects.iter().find(|b| b.project.workspace_id == id).unwrap().tools;
+    let bound = |id: &str, path: &Path, tools: &str| json!({"project":{"hostId":"h","workspaceId":id,"cwd":text(path)},"tools":tools});
+
+    // As the older Deck saved it: Full access, with two projects set lower.
+    let mut a = assistant();
+    a.workspace_config_version = Some(4);
+    a.profile = Some(serde_json::from_value(json!({"id":"p","display_name":"P","backend":{"kind":"scripted"},"access":"full"})).unwrap());
+    a.projects = serde_json::from_value(json!([bound("asks", &paths[0], "ask"), bound("off", &paths[1], "off"), bound("full", &paths[2], "full")])).unwrap();
+    host.adopt_alfred(&mut a, 1);
+    for _ in 0..2 {
+        assert_eq!([level(&a, "asks"), level(&a, "off"), level(&a, "full")], [ProjectTools::Ask, ProjectTools::Off, ProjectTools::Full]);
+        // Later passes and a restart keep them, and so does going down and up again.
+        a = serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
+        a.profile.as_mut().unwrap().access = Access::Ask;
+        host.sync_alfred_projects(&mut a).unwrap();
+        assert_eq!([level(&a, "asks"), level(&a, "off"), level(&a, "full")], [ProjectTools::Ask, ProjectTools::Off, ProjectTools::Ask]);
+        a.profile.as_mut().unwrap().access = Access::Full;
+        assert!(host.sync_alfred_projects(&mut a).unwrap());
+        assert!(!host.sync_alfred_projects(&mut a).unwrap(), "a limited project doesn't make every pass work");
+    }
+    // Lifting one leaves the other.
+    let mut wanted = a.projects.clone();
+    wanted.iter_mut().find(|b| b.project.workspace_id == "asks").unwrap().tools = ProjectTools::Full;
+    set_limits(&mut a, &wanted);
+    host.sync_alfred_projects(&mut a).unwrap();
+    assert_eq!([level(&a, "asks"), level(&a, "off")], [ProjectTools::Full, ProjectTools::Off]);
+    // An older app can still set one lower.
+    wanted.iter_mut().for_each(|b| b.tools = ProjectTools::Ask);
+    set_limits(&mut a, &wanted);
+    host.sync_alfred_projects(&mut a).unwrap();
+    assert_eq!([level(&a, "asks"), level(&a, "off"), level(&a, "full")], [ProjectTools::Ask; 3]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_ask_first_nobody_chose_is_not_kept_as_a_limit() {
+    let mut a = assistant();
+    a.projects = serde_json::from_value(json!([
+        {"project":{"hostId":"h","workspaceId":"one","cwd":"/gone/one"},"tools":"ask"},
+        {"project":{"hostId":"h","workspaceId":"two","cwd":"/gone/two"},"tools":"off"}
+    ])).unwrap();
+    keep_limits(&mut a);
+    assert_eq!(limits(&a).into_iter().collect::<Vec<_>>(), [("/gone/two".to_owned(), ProjectTools::Off)]);
+}

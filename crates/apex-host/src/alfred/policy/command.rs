@@ -109,7 +109,9 @@ fn special(argv: &[String]) -> Vec<Ask> {
     if INTERPRETERS.contains(&name) {
         let safe = match (name, args.as_slice()) {
             ("python" | "pypy", ["-m", module, ..]) => matches!(*module, "pytest" | "unittest" | "mypy" | "ruff" | "black" | "flake8" | "pyflakes"),
-            ("node" | "nodejs", [first, ..]) if matches!(*first, "--test" | "--check") => !["-e", "-p", "-r", "--eval", "--print", "--require", "--import"].iter().any(|flag| starts(flag)),
+            // `--test` runs any file it is given, so only ones named as tests.
+            ("node" | "nodejs", [first, rest @ ..]) if matches!(*first, "--test" | "--check") => !["-e", "-p", "-r", "--eval", "--print", "--require", "--import"].iter().any(|flag| starts(flag))
+                && (*first == "--check" || rest.iter().all(|a| a.starts_with('-') || a.contains("test") || a.contains("spec"))),
             ("deno", [first, ..]) => matches!(*first, "test" | "fmt" | "lint" | "check"),
             ("swift", [first, ..]) => matches!(*first, "build" | "test"),
             _ => false,
@@ -132,11 +134,16 @@ fn special(argv: &[String]) -> Vec<Ask> {
         "gh" => return gh(&args),
         "find" | "fd" => {
             if starts("-exec") || starts("-ok") || has("-x") || has("-X") || starts("--exec") { return every(); }
-            if has("-delete") { out.push(Ask::Delete); }
+            if has("-delete") || starts("-fprint") || starts("-fls") { out.push(Ask::Delete); }
         }
+        // These can replace what a file held. Whether a plain copy or move would, the words don't say.
+        "cp" | "mv" | "ln" => if long(&args, "--force") || args.iter().any(|a| (a.starts_with('-') && !a.starts_with("--") && a.contains('f')) || a.starts_with("/dev/")) { out.push(Ask::Delete); },
+        "uniq" => if words().count() > 1 { out.push(Ask::Delete); },
+        "tree" => if starts("-o") { out.push(Ask::Delete); },
         "rg" if starts("--pre") || starts("--hostname-bin") => return every(),
         // GNU accepts shortened long options.
         "sort" if starts("--co") => return every(),
+        "sort" => if long(&args, "--output") || args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('o')) { out.push(Ask::Delete); },
         "man" if starts("-P") || starts("--pager") => return every(),
         "tar" => {
             if ["--to-command", "--checkpoint-action", "--use-compress-program", "--rsh-command", "--info-script", "--new-volume-script"].iter().any(|option| long(&args, option)) || starts("-I") || starts("-F") { return every(); }
@@ -169,7 +176,7 @@ fn special(argv: &[String]) -> Vec<Ask> {
             if starts("--config") || starts("-Z") { return every(); }
             match words().find(|a| !a.starts_with('+')) {
                 Some("publish" | "yank" | "owner" | "login") => out.push(Ask::Send),
-                Some("build" | "check" | "test" | "clippy" | "fmt" | "doc" | "run" | "bench" | "metadata" | "tree" | "update" | "add" | "remove" | "fetch" | "version" | "search" | "clean" | "nextest") | None => {}
+                Some("build" | "check" | "test" | "clippy" | "fmt" | "doc" | "bench" | "metadata" | "tree" | "update" | "add" | "remove" | "fetch" | "version" | "search" | "clean" | "nextest") | None => {}
                 Some(_) => return every(),
             }
         }
@@ -209,6 +216,8 @@ fn risky_name(word: &str, out: &mut Vec<Ask>) {
 
 /// Only line printing and plain substitution; sed can also write files and run programs.
 fn plain_sed(args: &[&str]) -> bool {
+    // Together these leave a file with only the lines printed.
+    if args.contains(&"-n") && args.contains(&"-i") { return false; }
     let mut script_seen = false;
     for arg in args {
         if arg.starts_with('-') {
@@ -278,9 +287,20 @@ fn git(args: &[&str]) -> Vec<Ask> {
             if rest.iter().any(|a| a.contains("://") || a.contains('@')) { out.push(Ask::Send); }
         }
         "grep" => if rest.iter().any(|a| a.starts_with("-O")) || long("--open-files-in-pager") { return every(); },
-        "config" => if rest.iter().any(|a| { let a = a.to_lowercase(); ["alias", "hook", "pager", "command", "program", "editor", "external", "textconv", "fsmonitor", "helper", "driver"].iter().any(|word| a.contains(word)) }) { return every(); },
-        "diff" | "show" | "log" => if long("--ext-diff") { return every(); },
-        "status" | "add" | "commit" | "merge" | "remote" | "rev-parse" | "ls-files" | "describe" | "blame" | "init" | "mv" | "apply" | "am"
+        "config" => {
+            let names = |words: &[&str]| rest.iter().any(|a| { let a = a.to_lowercase(); words.iter().any(|word| a.contains(word)) });
+            if names(&["alias", "hook", "pager", "command", "program", "editor", "external", "textconv", "fsmonitor", "helper", "driver", "include"]) { return every(); }
+            let reads = rest.first().is_some_and(|a| matches!(*a, "get" | "list" | "-l" | "--list") || a.starts_with("--get"));
+            if !reads && names(&["remote", "url", "proxy"]) { out.push(Ask::Send); }
+        }
+        "diff" | "show" | "log" => {
+            if long("--ext-diff") { return every(); }
+            if long("--output") { out.push(Ask::Delete); }
+        }
+        // Where later pushes go.
+        "remote" => if ["add", "set-url", "rename", "remove", "rm"].iter().any(|word| has(word)) { out.push(Ask::Send); },
+        "mv" => if short('f') || long("--force") { out.push(Ask::Delete); },
+        "status" | "add" | "commit" | "merge" | "rev-parse" | "ls-files" | "describe" | "blame" | "init" | "apply" | "am"
         | "cherry-pick" | "revert" | "shortlog" | "cat-file" | "ls-tree" | "merge-base" | "rev-list" | "for-each-ref" | "symbolic-ref" | "version" => {}
         // Anything else may be a saved shortcut that runs a shell.
         _ => return every(),
@@ -315,6 +335,8 @@ fn gh(args: &[&str]) -> Vec<Ask> {
                 .or_else(|| matches!(*a, "-X" | "--method").then(|| args.get(i + 1).copied().unwrap_or("")));
             method.is_some_and(|m| !m.eq_ignore_ascii_case("GET"))
                 || ["-f", "-F", "--field", "--raw-field", "--input", "--hostname"].iter().any(|flag| a.starts_with(flag))
+                // A whole address can be any site's.
+                || a.contains("://")
         }),
         // An unknown word may be a saved shortcut or an add-on.
         "alias" | "extension" | "config" | "secret" | "variable" | "ssh-key" | "gpg-key" | "codespace" | "cache" | "project" | "ruleset" | "org" | "browse" => false,
@@ -358,6 +380,24 @@ mod tests {
         }
         for text in ["git checkout -b feature", "git checkout -b feature main", "git switch main", "git switch -c feature", "git rebase main", "git log --stat", "git status", "git reset --soft main", "git fetch origin main"] {
             assert!(!line(text).contains(&Ask::Delete), "{text}");
+        }
+    }
+
+    #[test]
+    fn commands_that_run_replace_or_send_through_a_side_door_are_held() {
+        for text in ["cargo run", "node --test x.js", "node x.test.js", "sed -i -n 999999p notes.md", "sed -n -i 1p notes.md", "git config include.path x"] {
+            assert_eq!(line(text), EVERY.to_vec(), "{text}");
+        }
+        for text in ["cp /dev/null notes.md", "cp -rf a b", "mv notes.md /dev/null", "mv --force a b", "ln -sf a b", "git mv -f a b", "sort -o notes.md x", "uniq a b", "git diff --output=notes.md", "find . -fprint notes.md"] {
+            assert!(line(text).contains(&Ask::Delete), "{text}");
+        }
+        for text in ["git remote set-url origin x", "git remote add other x", "git config remote.origin.url x", "gh api https://example.com/x"] {
+            assert!(line(text).contains(&Ask::Send), "{text}");
+        }
+        for text in ["cargo test", "node --test", "node --test tests/a.test.mjs", "node --check x.js", "cp a b", "mv a b", "git mv a b", "sed -n 1,5p a", "sed -i s/a/b/ x", "sort a", "uniq a",
+            "git remote -v", "git remote show", "git config --get remote.origin.url", "git config user.name x", "git diff --stat", "gh api repos/a/b", "npm run build", "make all"] {
+            let asks = line(text);
+            assert!(!asks.contains(&Ask::Delete) && !asks.contains(&Ask::Send), "{text}: {asks:?}");
         }
     }
 

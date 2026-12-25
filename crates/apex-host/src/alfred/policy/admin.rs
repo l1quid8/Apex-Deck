@@ -15,11 +15,11 @@ pub(super) fn touched(tool: &str) -> Vec<Ask> {
         "app.agent.list" | "app.thread.list" | "app.thread.read" | "app.project.list" | "app.project.memory_list"
         | "app.assistant.list" | "app.assistant.schedule_list" | "app.settings.get"
         | "app.ui.focus_thread" | "app.ui.open_project" | "app.ui.open_settings" => vec![],
-        "app.agent.create" | "app.agent.update" | "app.project.add" | "app.project.rename" | "app.project.remove"
+        "app.agent.create" | "app.agent.update" | "app.project.add" | "app.project.rename"
         | "app.project.memory_save" | "app.settings.update" | "app.settings.code_mode"
         | "app.settings.reply_suggestions" => vec![Deck],
         "app.assistant.pause" | "app.assistant.schedule_cancel" => vec![Deck, Work],
-        "app.agent.delete" | "app.project.memory_forget" => vec![Delete, Deck],
+        "app.agent.delete" | "app.project.remove" | "app.project.memory_forget" => vec![Delete, Deck],
         "app.thread.create" | "app.thread.send" | "app.thread.stop" | "app.thread.add_agent" | "app.thread.remove_agent" => vec![Work],
         "app.thread.configure" => vec![Deck, Tidy],
         "app.thread.pin" | "app.thread.rename" | "app.thread.archive" | "app.thread.restore" | "app.thread.trash" => vec![Tidy],
