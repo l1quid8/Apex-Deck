@@ -832,10 +832,18 @@ fn tree_files(project_data: &Path, root: &Path, tree: &str) -> Result<std::colle
         .split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| p.to_vec()).collect())
 }
 
+/// Whether the project already has exactly the file this change puts there.
+/// Asked for files that no capture includes, such as ignored ones.
+fn holds_merged_file(project_data: &Path, plan: &IntegrationPlan, path: &str) -> Result<bool, String> {
+    if !std::fs::symlink_metadata(plan.root.join(safe_relative(path)?)).is_ok_and(|meta| meta.is_file()) { return Ok(false); }
+    let wanted = git(project_data, &plan.root, &["rev-parse", &format!("{}:{path}", plan.merged_commit)])?;
+    Ok(git(project_data, &plan.root, &["hash-object", "--", path])?.trim() == wanted.trim())
+}
+
 /// Refuse to write where the project has something the captured tree doesn't:
 /// an ignored file, or one left out of the capture for its size or its name.
 /// The review never saw it, and nothing could bring it back.
-fn refuse_unseen_files(plan: &IntegrationPlan, seen: &std::collections::BTreeSet<Vec<u8>>, merged: &std::collections::BTreeSet<Vec<u8>>) -> Result<(), String> {
+fn refuse_unseen_files(project_data: &Path, plan: &IntegrationPlan, seen: &std::collections::BTreeSet<Vec<u8>>, merged: &std::collections::BTreeSet<Vec<u8>>) -> Result<(), String> {
     let in_the_way = |path: &Path| format!(
         "{} is already in the project, but Git ignores it or Deck leaves it out, so this change would overwrite it unseen. Move or rename it, then accept again.",
         path.strip_prefix(&plan.root).unwrap_or(path).display()
@@ -870,7 +878,7 @@ fn refuse_unseen_files(plan: &IntegrationPlan, seen: &std::collections::BTreeSet
             Ok(meta) if meta.is_dir() => {
                 if let Some(found) = unseen_inside(&to, &known)? { return Err(in_the_way(&found)); }
             }
-            Ok(_) if !renamed(&to, path) => return Err(in_the_way(&to)),
+            Ok(_) if !renamed(&to, path) && !holds_merged_file(project_data, plan, path)? => return Err(in_the_way(&to)),
             _ => {}
         }
     }
@@ -907,7 +915,7 @@ pub fn apply_integration(project_data: &Path, plan: &IntegrationPlan, journal_pa
     // Git's merged tree defines file leaves. A deleted file can now be a
     // directory in scratch, and a deleted child can have a file ancestor.
     let merged_leaves = tree_files(project_data, &plan.root, &plan.merged_commit)?;
-    refuse_unseen_files(plan, &tree_files(project_data, &plan.root, &expected.tree)?, &merged_leaves)?;
+    refuse_unseen_files(project_data, plan, &tree_files(project_data, &plan.root, &expected.tree)?, &merged_leaves)?;
     let mut journal = ApplyJournal {
         version: 1,
         task_id: plan.task_id.clone(),
@@ -1004,7 +1012,20 @@ pub fn apply_integration(project_data: &Path, plan: &IntegrationPlan, journal_pa
         &["rev-parse", &format!("{}^{{tree}}", plan.merged_commit)],
     )?;
     if applied.tree != expected_tree.trim() {
-        return Err("The applied working files do not match the verified integration tree. The task remains recoverable for review.".into());
+        // A capture leaves out what Git ignores, even when this change added
+        // it, so those files are compared one by one. Anything else is wrong.
+        let captured = tree_files(project_data, &plan.root, &applied.tree)?;
+        let differing = run_git(project_data, &plan.root, None, &["diff", "--no-renames", "--name-only", "-z", &applied.tree, expected_tree.trim(), "--"], None)?;
+        for path in differing.split(|b| *b == 0).filter(|path| !path.is_empty()) {
+            let left_out = match std::str::from_utf8(path) {
+                Ok(name) => merged_leaves.contains(path) && !captured.contains(path)
+                    && plan.changed_paths.iter().any(|changed| changed == name) && holds_merged_file(project_data, plan, name)?,
+                Err(_) => false,
+            };
+            if !left_out {
+                return Err("The applied working files do not match the verified integration tree. The task remains recoverable for review.".into());
+            }
+        }
     }
     journal.phase = "applied".into();
     write_journal(journal_path, &journal)
