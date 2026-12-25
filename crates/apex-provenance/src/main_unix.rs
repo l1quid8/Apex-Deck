@@ -58,6 +58,22 @@ fn cli_submission(command: &serde_json::Value) -> bool {
         | "room_set_options" | "room_create" | "room_set_trashed"
         | "agent_profile_save" | "provider_setup_begin" | "backend_stop"))
 }
+/// The connected process's user, and whether it is the pinned app, daemon or CLI.
+#[cfg(target_os = "macos")]
+fn peer_roles(stream: &UnixStream, config: &Config, installed: &mut macos_peer::SealedFiles) -> (u32, bool, bool, bool) {
+    let (uid, peer) = macos_peer::Peer::capture(stream);
+    let mut is = |role: Peer, hash: Option<&str>| {
+        peer.as_ref().is_some_and(|peer| {
+            peer_requirement(role, hash).is_some_and(|rule| peer.trusted(&rule, installed))
+        })
+    };
+    let app = is(Peer::App, config.ui_cdhash.as_deref());
+    let daemon = is(Peer::Daemon, Some(&config.daemon_cdhash))
+        || is(Peer::Daemon, config.daemon_standalone_cdhash.as_deref());
+    let cli = is(Peer::Cli, config.cli_cdhash.as_deref())
+        || is(Peer::Cli, config.cli_standalone_cdhash.as_deref());
+    (uid, app, daemon, cli)
+}
 fn atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let temporary = path.with_extension("pending");
     // Only the root-owned parent can contain this name. Do not follow even a
@@ -293,21 +309,9 @@ fn run() -> Result<(), String> {
         #[cfg(not(target_os="linux"))]
         let (trusted, daemon_uid, uid, trusted_daemon, trusted_cli, cli_uid) = {
             #[cfg(target_os = "macos")]
-            let (uid, peer) = macos_peer::Peer::capture(&stream);
+            let (uid, app, daemon, cli) = peer_roles(&stream, &config, &mut installed);
             #[cfg(not(target_os = "macos"))]
-            let uid = u32::MAX;
-            let mut is = |role: Peer, hash: Option<&str>| {
-                let Some(rule) = peer_requirement(role, hash) else { return false };
-                #[cfg(target_os = "macos")]
-                return peer.as_ref().is_some_and(|peer| peer.trusted(&rule, &mut installed));
-                #[cfg(not(target_os = "macos"))]
-                { let _ = rule; false }
-            };
-            let app = is(Peer::App, config.ui_cdhash.as_deref());
-            let daemon = is(Peer::Daemon, Some(&config.daemon_cdhash))
-                || is(Peer::Daemon, config.daemon_standalone_cdhash.as_deref());
-            let cli = is(Peer::Cli, config.cli_cdhash.as_deref())
-                || is(Peer::Cli, config.cli_standalone_cdhash.as_deref());
+            let (uid, app, daemon, cli) = (u32::MAX, false, false, false);
             (app, uid, uid, daemon, cli, uid)
         };
         #[cfg(target_os="linux")]
@@ -590,14 +594,20 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    #[cfg(target_os = "macos")]
     fn native_audit_token_rejects_an_unpinned_same_user_process() {
         let (a, _b) = UnixStream::pair().unwrap();
-        for role in [Peer::App, Peer::Daemon, Peer::Cli] {
-            let (uid, trusted) = peer(&a, Some("0000000000000000000000000000000000000000"), role);
-            #[cfg(target_os = "macos")]
-            assert_eq!(uid, unsafe { libc::geteuid() });
-            assert!(!trusted, "unsigned local peer cannot claim {role:?}");
-        }
+        let zero = Some("0".repeat(40));
+        let config = Config {
+            ui_cdhash: zero.clone(),
+            daemon_cdhash: "0".repeat(40),
+            cli_cdhash: zero.clone(),
+            cli_standalone_cdhash: zero.clone(),
+            daemon_standalone_cdhash: zero,
+        };
+        let (uid, app, daemon, cli) = peer_roles(&a, &config, &mut Default::default());
+        assert_eq!(uid, unsafe { libc::geteuid() });
+        assert!(!app && !daemon && !cli, "unsigned local peer claimed a role");
     }
 
     #[test]
