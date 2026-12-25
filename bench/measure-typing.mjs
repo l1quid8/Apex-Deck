@@ -54,6 +54,7 @@ async function inElectron() {
   const { app, BrowserWindow } = await import('electron');
   const { url, profile } = JSON.parse(process.env.APEX_MEASURE);
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  app.on('window-all-closed', () => {});
   await app.whenReady();
   const rows = {};
   for (const test of CASES) {
