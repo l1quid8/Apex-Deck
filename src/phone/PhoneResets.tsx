@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 
 import { availableCount, clockCountdown, exactDeadline, liveCredits, outcomeLine, resetAsk, SOON_SECONDS, type ResetOutcome } from "../resetCredits.ts";
 import { useBackLayer } from "../backLayers.ts";
-import type { PlanWindow, ResetCredit, ResetCredits } from "../types";
+import { AUTO_USE_TITLE, autoUseHint, autoUseLine, setAutoResets, useAutoResets } from "../autoResets.ts";
+import type { Backend } from "../backend";
+import type { AgentTool, PlanWindow, ResetCredit, ResetCredits } from "../types";
 import { ChevronDown, ChevronUp } from "./icons";
 
 /** The time in Unix seconds, read again every second. */
@@ -18,11 +20,14 @@ function useSeconds(): number {
 /** The bot sheet's Resets group: the count and the next expiry, opening in
  *  place into one row per credit, each counting down to the second with its
  *  exact deadline under it (a phone has no hover). Use asks in place first. */
-export function PhoneResets({ credits, windows, provider, offline, embedded = false, label, use }: {
+export function PhoneResets({ credits, windows, provider, tool, backend, offline, embedded = false, label, use }: {
   credits: ResetCredits;
   windows: PlanWindow[];
   /** The provider's name, such as "Codex". */
   provider: string;
+  tool: AgentTool;
+  /** The machine that holds the credits, for its automatic use of them. */
+  backend: Backend;
   /** Why the machine can't take it right now; empty while it's online. */
   offline: string;
   /** Render attached inside a provider usage card without a detached section header. */
@@ -33,6 +38,7 @@ export function PhoneResets({ credits, windows, provider, offline, embedded = fa
   use(credit: ResetCredit | null): Promise<ResetOutcome>;
 }) {
   const now = useSeconds();
+  const auto = useAutoResets(backend);
   const [open, setOpen] = useState(false);
   /** The credit being asked about; null for the provider's pick, undefined when not asking. */
   const [asking, setAsking] = useState<ResetCredit | null | undefined>(undefined);
@@ -59,13 +65,14 @@ export function PhoneResets({ credits, windows, provider, offline, embedded = fa
 
   const row = (credit: ResetCredit | null) => {
     const soon = credit?.expires_at != null && credit.expires_at - now < SOON_SECONDS;
+    const line = credit && autoUseLine(auto, tool, credit, now);
     return (
       <div key={credit?.id ?? "pick"} className={`ph-reset${soon ? " soon" : ""}`}>
         <span className="ph-grow">
           <strong>{credit ? credit.title ?? "Usage reset" : count === 1 ? "1 reset" : `${count} resets`}</strong>
           {credit?.expires_at != null ? <>
-            <small className="ph-reset-left">Expires in <time dateTime={new Date(credit.expires_at * 1000).toISOString()}>{clockCountdown(credit.expires_at, now)}</time></small>
-            <small>{exactDeadline(credit.expires_at)}</small>
+            <small className="ph-reset-left">{line ? <time dateTime={new Date(line.at * 1000).toISOString()}>{line.text}</time> : <>Expires in <time dateTime={new Date(credit.expires_at * 1000).toISOString()}>{clockCountdown(credit.expires_at, now)}</time></>}</small>
+            <small>{line && "Expires "}{exactDeadline(credit.expires_at)}</small>
           </> : <small>{credit ? "Never expires" : "Expiry not given"}</small>}
         </span>
         <button type="button" disabled={Boolean(offline)} onClick={() => ask(credit)}>Use</button>
@@ -98,6 +105,16 @@ export function PhoneResets({ credits, windows, provider, offline, embedded = fa
         {live.map(row)}
         {live.length === 0 && count > 0 && row(null)}
         {live.length > 0 && count > live.length && <p className="ph-reset-more">+{count - live.length} more</p>}
+        {auto && (
+          <div className="ph-reset ph-reset-auto">
+            <span className="ph-grow"><strong>{AUTO_USE_TITLE}</strong><small>{autoUseHint(auto.leadSeconds)}</small></span>
+            <button type="button" role="switch" aria-checked={auto.enabled} aria-label={AUTO_USE_TITLE} disabled={Boolean(offline)}
+              className={`ph-composer-switch${auto.enabled ? " on" : ""}`} onClick={() => {
+                setStatus(null);
+                setAutoResets(backend, !auto.enabled).catch((error) => setStatus({ text: `Couldn't save that: ${error instanceof Error ? error.message : String(error)}`, good: false }));
+              }}><span /></button>
+          </div>
+        )}
       </>}
     </div>
     {(status || (offline && open)) && <p className={`ph-sheet-text ph-turn-note ${status?.good ? "ph-mint" : "ph-amber"}`} role="status">

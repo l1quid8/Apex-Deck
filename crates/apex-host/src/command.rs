@@ -1332,6 +1332,17 @@ pub enum Command {
         #[serde(default)]
         key: Option<String>,
     },
+    AutoResetsGet {},
+    AutoResetsSet {
+        enabled: bool,
+    },
+    /// Put away the first-use notice, results, or both.
+    AutoResetsSeen {
+        #[serde(default)]
+        notice: bool,
+        #[serde(default)]
+        results: Vec<String>,
+    },
     FinanceSnapshot {},
     FinanceKeysSave {
         client_id: String,
@@ -1721,6 +1732,9 @@ impl Command {
             | RoomDismissAgentCopy { .. }
             | UsageSnapshot { .. }
             | UsagePlanReset { .. }
+            | AutoResetsGet { .. }
+            | AutoResetsSet { .. }
+            | AutoResetsSeen { .. }
             | FinanceSnapshot { .. }
             | FinanceKeysSave { .. }
             | FinanceKeysRemove { .. }
@@ -3545,6 +3559,9 @@ impl Host {
             UsagePlanReset { tool, credit, key } => {
                 reply(self.usage_plan_reset(tool, credit, key).await?)
             }
+            AutoResetsGet {} => reply(self.auto_resets_get()),
+            AutoResetsSet { enabled } => reply(self.auto_resets_set(enabled)?),
+            AutoResetsSeen { notice, results } => reply(self.auto_resets_seen(notice, &results)?),
             FinanceSnapshot {} => reply(self.finance_snapshot().await?),
             FinanceKeysSave { client_id, secret } => {
                 reply(self.finance_keys_save(client_id, secret).await?)
@@ -4346,7 +4363,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 318);
+        assert_eq!(names.len(), 321);
         for name in [
             "worktree_managed",
             "folder_create",
@@ -4358,6 +4375,9 @@ mod tests {
             "linked_thread_query",
             "usage_snapshot",
             "usage_plan_reset",
+            "auto_resets_get",
+            "auto_resets_set",
+            "auto_resets_seen",
             "finance_snapshot",
             "finance_keys_save",
             "finance_keys_remove",

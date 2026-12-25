@@ -204,6 +204,7 @@ import {
   SectionGrid, SectionThread, More, Paperclip, Plug, Plus, Settings, X,
 } from "./icons";
 import { PhoneResets } from "./PhoneResets";
+import { AutoResetNotices } from "../AutoResetNotices";
 import { resolveMessage, type MergedHit, type MessageTarget } from "../globalSearch";
 import { PhoneMore } from "./PhoneMore";
 import { PhoneUsage } from "./PhoneUsage";
@@ -4490,6 +4491,11 @@ export function PhoneApp() {
             );
           })}
         </nav>}
+        {!inChat && !notice && !projectUndo && (
+          <div className="ph-auto-resets">
+            <AutoResetNotices card="ph-auto-reset" hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online").map(host => ({ id: host.machine.id, name: host.machine.name, backend: host.backend }))} />
+          </div>
+        )}
         {projectUndo && (
           <div className={`ph-undo${notice ? " ph-undo-up" : ""}`} role="status">
             <span>{projectUndo.name} removed.</span>
@@ -4702,9 +4708,10 @@ export function PhoneApp() {
               tokens={tokenWords(room.used[who.id])}
               resets={(() => {
                 const credits = provider ? room.credits[provider] : undefined;
-                const spend = phoneHost(openLink.id)?.backend.roomPlanReset;
-                if (!provider || !credits || !spend || gatewayPlan(config)) return null;
-                return <PhoneResets credits={credits} windows={planOf(room.plans, provider, planModel(config)) ?? []} provider={toolName(provider)} offline={openLink.status !== "online" ? downLine(openLink) : ""} use={(credit) => {
+                const resetBackend = phoneHost(openLink.id)?.backend;
+                const spend = resetBackend?.roomPlanReset;
+                if (!provider || !credits || !resetBackend || !spend || gatewayPlan(config)) return null;
+                return <PhoneResets credits={credits} windows={planOf(room.plans, provider, planModel(config)) ?? []} provider={toolName(provider)} tool={provider} backend={resetBackend} offline={openLink.status !== "online" ? downLine(openLink) : ""} use={(credit) => {
                   const which = `${openLink.id}:${provider}:${credit?.id ?? ""}`;
                   const key = resetKeys.current.get(which) ?? crypto.randomUUID();
                   resetKeys.current.set(which, key);

@@ -552,16 +552,78 @@ async fn plan_usage_within(tool: AgentTool, model: Option<&str>, context: &Build
 
 pub use codex_server::ResetOutcome;
 
+/// Why a usage reset could not be asked for or answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetFailure {
+    pub why: String,
+    /// The provider turned the request away for coming too soon, so nothing
+    /// was spent and the next try should wait.
+    pub limited: bool,
+}
+
+impl ResetFailure {
+    pub(crate) fn limited(why: impl Into<String>) -> Self {
+        Self { why: why.into(), limited: true }
+    }
+}
+
+impl From<String> for ResetFailure {
+    fn from(why: String) -> Self {
+        Self { why, limited: false }
+    }
+}
+
+impl From<&str> for ResetFailure {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+impl From<ResetFailure> for String {
+    fn from(failure: ResetFailure) -> Self {
+        failure.why
+    }
+}
+
+/// `tool`'s reset credits from its last successful plan read, without reading.
+pub fn known_reset_credits(tool: AgentTool) -> Option<apex_core::ResetCredits> {
+    plan_cache::last(tool)?.reset_credits
+}
+
+/// `tool`'s reset credits read now, past the shared cache. `None` when they
+/// could not be read, which says nothing about whether a credit is still there.
+pub async fn fresh_reset_credits(tool: AgentTool, context: &BuildContext) -> Option<apex_core::ResetCredits> {
+    let plan = plan_usage_within(tool, None, context, Some(std::time::Duration::ZERO)).await?;
+    // While a failed read is waited out, the answer is only the last one known.
+    if plan_usage_retry_in(tool, None).is_some() {
+        return None;
+    }
+    plan.reset_credits
+}
+
+/// What tells one signed-in account from another where a provider's credit ids
+/// may be the same for both. Claude names grants, not people; Codex names each credit.
+/// `None` when the login can't be read, so nothing can be said about whose credits these are.
+pub async fn reset_account(tool: AgentTool) -> Option<String> {
+    match tool {
+        AgentTool::ClaudeCode => claude_usage::organization().await,
+        _ => Some(String::new()),
+    }
+}
+
 /// Use one of a provider's usage resets: `credit`, or the next one when
 /// `None`. Codex and Claude offer them. `key` names the person's attempt; asking
 /// again with the same key after a failure can't spend a second credit, and
 /// a fresh one is made when it is `None`. Gives what happened and, when the
 /// plan could be read after, where it stands now, which is also what the
 /// next `plan_usage` gives.
-pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&str>, context: &BuildContext) -> Result<(ResetOutcome, Option<PlanUsage>), String> {
+pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&str>, context: &BuildContext) -> Result<(ResetOutcome, Option<PlanUsage>), ResetFailure> {
     let key = key.map_or_else(attempt_key, str::to_string);
     let (outcome, mut plan) = match tool {
-        AgentTool::Codex => codex_server::consume_reset(start_codex_server(context)?, credit, &key).await?,
+        AgentTool::Codex => codex_server::consume_reset(start_codex_server(context)?, credit, &key).await.map_err(|why| {
+            let limited = why.contains("429") || why.to_lowercase().contains("too many requests");
+            ResetFailure { why, limited }
+        })?,
         AgentTool::ClaudeCode => {
             // Claude needs a grant named; without one, use the one it lists first.
             let grant = credit
@@ -572,7 +634,7 @@ pub async fn use_plan_reset(tool: AgentTool, credit: Option<&str>, key: Option<&
             let plan = if outcome == ResetOutcome::NothingToReset { None } else { claude_usage::read_plan().await.ok() };
             (outcome, plan)
         }
-        _ => return Err("only Codex and Claude offer usage resets".to_string()),
+        _ => return Err("only Codex and Claude offer usage resets".into()),
     };
     if outcome == ResetOutcome::Reset {
         // The windows started over even if reading them after failed: try

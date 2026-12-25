@@ -123,6 +123,7 @@ import { SidebarHandle } from "./SidebarHandle";
 import { SIDEBAR_DEFAULT, loadWidths, saveWidths, type Sidebar, type SidebarWidths } from "./sidebars";
 import { threadPaneStatus, workingFor } from "./composerStatus";
 import { approvalSnapshot, dueEscalations, escalationKey, openCards, subscribeApprovals } from "./approvals";
+import { AutoResetNotices } from "./AutoResetNotices";
 import { UNDO_MS, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stillRunning, assistantsRunning } from "./closing";
 import { remoteProfileEdit, remoteSessionEdit } from "./sessionSync";
 import { activeAfter, addFolders, listedPanes, openThreadIds, removeWorkspacePanes, reopenThreads, shownWorkspaces } from "./workspaces";
@@ -2601,6 +2602,9 @@ export function App() {
       }
     } finally { handoffBusy.current.delete(batchId); setHandoffWorking([...handoffBusy.current]); }
   };
+  // This computer, and every other machine it is connected to.
+  const autoResetHosts = [{ id: "local", name: hostNameFor("local") }, ...hostList.filter(host => host.remote && host.id !== "local")]
+    .flatMap(host => { try { return [{ id: host.id, name: host.name, backend: hostBackend(host.id) }]; } catch { return []; } });
   /** Connectivity is checked against the captured owner route, never selection. */
   const reachable = (hostId:string) => { if(hostId==='local'||!backend?.machines)return true;try{return backend.machines.connection(hostId).get().status.kind==='connected';}catch{return false;} };
   const offlineHost = (hostId:string) => { if(hostId==='local'||!backend?.machines)return false;try{return dotState(backend.machines.connection(hostId).get().status)==='off';}catch{return true;} };
@@ -4011,28 +4015,27 @@ export function App() {
         const pane = viewPanes.find((p) => p.id === headMenu.id);
         return pane ? <MenuList id={`head:${pane.id}`} entries={paneMenuEntries(pane, "head")} anchor={headMenu.anchor} opener={headMenu.opener} onClose={() => setHeadMenu(null)} /> : null;
       })()}
-      {(undoable || undoableRemove || toasts.length > 0) && (
-        <div className="toasts">
-          {undoable && (
-            <div className="toast" role="status">
-              <span>{undoable.title} deleted.</span>
-              <button onClick={undoDelete}>Undo</button>
-            </div>
-          )}
-          {undoableRemove && (
-            <div className="toast" role="status">
-              <span>{undoableRemove.name} removed.</span>
-              <button onClick={undoRemove}>Undo</button>
-            </div>
-          )}
-          {toasts.map((t) => (
-            <div key={t.id} className="toast" role="status">
-              <span>{t.text}</span>
-              {t.undo && <button onClick={() => { t.undo!(); setToasts((all) => all.filter((x) => x.id !== t.id)); }}>Undo</button>}
-            </div>
-          ))}
-        </div>
-      )}
+      <div className="toasts">
+        <AutoResetNotices card="toast" hosts={autoResetHosts} />
+        {undoable && (
+          <div className="toast" role="status">
+            <span>{undoable.title} deleted.</span>
+            <button onClick={undoDelete}>Undo</button>
+          </div>
+        )}
+        {undoableRemove && (
+          <div className="toast" role="status">
+            <span>{undoableRemove.name} removed.</span>
+            <button onClick={undoRemove}>Undo</button>
+          </div>
+        )}
+        {toasts.map((t) => (
+          <div key={t.id} className="toast" role="status">
+            <span>{t.text}</span>
+            {t.undo && <button onClick={() => { t.undo!(); setToasts((all) => all.filter((x) => x.id !== t.id)); }}>Undo</button>}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

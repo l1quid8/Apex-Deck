@@ -3424,6 +3424,11 @@ kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10
   gap: 8px;
 }
 .toasts > .toast { position: static; transform: none; }
+.auto-reset-notice { max-width: min(460px, calc(100vw - 32px)); }
+.auto-reset-notice > span { flex: 1; min-width: 0; line-height: 1.45; }
+.auto-reset-notice > span > :is(strong, small) { display: block; }
+.auto-reset-notice button { flex: none; }
+.auto-reset-host { color: var(--muted); }
 
 /* Now tier, stage 1: a workspace row is a div so its name can be renamed in place. */
 div.ws-name { cursor: pointer; border: 1px solid transparent; border-radius: 6px; }
@@ -4850,6 +4855,16 @@ button.mod-status:hover { color: var(--text); }
 .reset-credit.soon .reset-credit-expiry { color: var(--warn); }
 .reset-credit-use { grid-row: 1 / span 2; grid-column: 2; padding: 3px 10px; font-size: 12px; }
 .reset-more { margin: 0; font-size: 11px; }
+.reset-credit-deadline { grid-column: 1; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.reset-credit:has(.reset-credit-deadline) .reset-credit-use { grid-row: 1 / span 3; }
+.reset-auto { display: flex; align-items: center; gap: 10px; padding: 4px 10px; cursor: pointer; }
+.reset-auto > span { flex: 1; min-width: 0; font-size: 12px; }
+.reset-auto b { font-weight: 600; }
+.reset-auto input { appearance: none; flex: none; position: relative; width: 34px; height: 20px; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 99px; background: var(--bg); cursor: pointer; }
+.reset-auto input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); transition: transform 120ms ease; }
+.reset-auto input:checked { border-color: var(--accent); background: var(--accent); }
+.reset-auto input:checked::after { transform: translateX(14px); background: var(--accent-ink); }
+.reset-auto small { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; line-height: 1.4; }
 .reset-confirm { display: grid; gap: 8px; padding: 10px; border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line)); border-radius: 8px; background: var(--panel); font-size: 12px; }
 .reset-confirm p { margin: 0; color: var(--muted); }
 .reset-confirm p b { color: var(--text); font-weight: 600; }
