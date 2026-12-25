@@ -426,11 +426,16 @@ impl ExecGuard {
                 if ready.send(Ok((pid, start))).is_err() {
                     monitored.store(false, Ordering::SeqCst);
                 }
+                // A request stays here until an answer: a kernel event that arrives
+                // in the same turn is handled first and must not drop it.
+                let mut admission_request = None;
                 while monitored.load(Ordering::SeqCst) {
                     if stopped.try_recv().is_ok() {
                         break;
                     }
-                    let admission_request = barriers.try_recv().ok();
+                    if admission_request.is_none() {
+                        admission_request = barriers.try_recv().ok();
+                    }
                     let tid = unsafe {
                         libc::waitpid(
                             -1,
@@ -443,7 +448,7 @@ impl ExecGuard {
                         // acknowledgement linearizes dispatch before any later
                         // exec event; revocation then takes the same mutex before
                         // killing/continuing the replacement image.
-                        if let Some(reply) = admission_request {
+                        if let Some(reply) = admission_request.take() {
                             let _ = reply.send(monitored.load(Ordering::SeqCst));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(1));

@@ -127,6 +127,20 @@ fn dispatch_lease_serializes_revocation_before_replacement_continuation() {
     assert!(!std::path::Path::new(&marker).exists());
 }
 
+// The desktop app and the daemon start threads and programs all the time. A
+// request that met one of those events used to be dropped unanswered.
+#[test]
+fn a_lease_is_granted_while_the_image_keeps_starting_processes() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "while :; do ( : ); done"]);
+    let guard = ExecGuard::spawn(command).unwrap();
+    for request in 0..300 {
+        if let Err(error) = guard.lease() {
+            panic!("request {request}: {error}");
+        }
+    }
+}
+
 #[test]
 fn tracer_death_kills_owned_image_and_descendants() {
     if let Some(marker) = std::env::var_os("APEX_TRACER_DEATH_MARKER") {
