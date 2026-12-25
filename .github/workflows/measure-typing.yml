@@ -1,35 +1,44 @@
-# Scratch, never merged. GitHub's own machines only. All versions on one machine, one after another.
-name: measure-typing-ab
+# Scratch, never merged.
+name: typing-review
 on:
   push:
-    branches: [measure/typing-ab]
+    branches: [measure/typing-review-run]
 permissions:
   contents: read
 jobs:
-  ab:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  test:
+    runs-on: windows-latest
     timeout-minutes: 30
     defaults:
       run:
         shell: bash
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
-        with: { fetch-depth: 0 }
+        with: { ref: d0e940214d3961bcaf2ea51be7c8ddcd3ccbba25, fetch-depth: 0 }
+      - uses: actions/checkout@v5
+        with: { path: bench-src }
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
       - run: npm ci
       - run: node -e "import('electron').then(m => console.log(m.default))"
-      - run: cp bench/measure-typing.mjs scripts/
-      - run: |
-          for round in 1 2; do
-            for v in main:2e88cd84f8d3332882fbf927f3ca3f6e38eda9e3 v1:888201c6c29a5b566e89cd6b150002606e3f4b89 v2:3d0eb056a3e77cd04b8667bba377318046e7af0b v3:3d0eb056a3e77cd04b8667bba377318046e7af0b; do
-              git rm -rq --cached src >/dev/null; rm -rf src; git checkout -q ${v#*:} -- src
-              if [ "${v%%:*}" = v3 ]; then sed -i.bak '/^html:has(.appearance-preview-page)/d' src/appearance-studio.css; rm -f src/*.bak; fi
-              echo "VERSION ${v%%:*} round $round"
-              CASES=300,1000 node scripts/measure-typing.mjs
-            done
-          done
+      - run: npx tsc --noEmit
+      - run: node --experimental-strip-types --test --test-concurrency=1 tests/typing-cost.test.mjs tests/chat-startup-render.test.mjs tests/interactive-answers-wiring.test.mjs tests/desktop-reply-decisions.test.mjs tests/busy-chat-cost.test.mjs
+      - name: Older versions must fail
+        if: always()
+        run: |
+          t() { echo "MUTANT $1"; if node --experimental-strip-types --test tests/typing-cost.test.mjs > out.txt 2>&1; then echo "PASSED: $1"; else grep -E "AssertionError|Timed out" out.txt | sort | uniq -c | head -4; fi; }
+          keep() { python - "$1" <<'P'
+          import re,sys
+          s=open('src/ChatPane.tsx',encoding='utf8').read()
+          s,n=re.subn(r'const shownWithMessages = \[.*?\];','const shownWithMessages = ['+sys.argv[1]+'];',s,flags=re.S); assert n==1
+          open('src/ChatPane.tsx','w',encoding='utf8',newline='').write(s)
+          P
+          }
+          keep "entries, busy, dividerAt"; t "as reviewed"
+          git checkout -q -- src; keep "entries, busy, dividerAt, participants"; t "without suggestions"
+          git checkout -q -- src; keep "entries, busy, dividerAt, participants, questionState[pane.id]"; t "without the git card"
+          git checkout -q origin/main -- src; t "main"
+          git checkout -q d0e940214d3961bcaf2ea51be7c8ddcd3ccbba25 -- src
+      - if: always()
+        run: cp bench-src/bench/measure-typing.mjs scripts/ && CASES=300,1000 node scripts/measure-typing.mjs
