@@ -25,6 +25,18 @@ export function closeNeedsConfirm(kind: Pane["kind"], status: PaneStatus): boole
   return kind === "terminal" && (status === "working" || status === "needs_input");
 }
 
+/**
+ * The question before closing one terminal whose machine isn't connected. The
+ * order to end its program can't reach it, so closing only takes the pane away.
+ */
+export function unreachableCloseQuestion(title: string): { title: string; body: string; action: string } {
+  return {
+    title: `${title}'s machine isn't connected.`,
+    body: "Closing the pane now leaves its program running there.",
+    action: "Close anyway",
+  };
+}
+
 /** The words of the question asked before closing a busy terminal. */
 export function closeQuestion(title: string, status: PaneStatus): { title: string; body: string; action: string } {
   return {
@@ -332,16 +344,6 @@ export function assistantsRunning(assistants: readonly AssistantNow[], thisMac: 
 const STATE_WORDS: Record<Running["state"], string> ={ waiting: "Waiting for you", working: "Working", replying: "Replying", idle: "Idle" };
 const STATE_ORDER: Running["state"][] = ["waiting", "working", "replying", "idle"];
 
-/** Running things as a question lists them: most urgent first, at most QUIT_ROWS, then "and n more". */
-function runningRows(busy: Running[]): string[] {
-  const sorted = [...busy].sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state));
-  const rows = sorted
-    .slice(0, QUIT_ROWS)
-    .map((r) => [r.thread ? `${r.name} in ${r.thread}` : r.name, r.workspace, STATE_WORDS[r.state]].filter(Boolean).join(" · "));
-  if (sorted.length > QUIT_ROWS) rows.push(`and ${sorted.length - QUIT_ROWS} more`);
-  return rows;
-}
-
 /**
  * The question asked before quitting, or `null` to quit at once because
  * nothing is running or, with `stopsWork` false, because quitting ends none
@@ -351,7 +353,11 @@ function runningRows(busy: Running[]): string[] {
 export function quitQuestion(busy: Running[], stopsWork = true): { title: string; body: string; rows: string[]; action: string } | null {
   // On another machine, or a daemon this app didn't start, quitting ends nothing.
   if (busy.length === 0 || !stopsWork) return null;
-  const rows = runningRows(busy);
+  const sorted = [...busy].sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state));
+  const rows = sorted
+    .slice(0, QUIT_ROWS)
+    .map((r) => [r.thread ? `${r.name} in ${r.thread}` : r.name, r.workspace, STATE_WORDS[r.state]].filter(Boolean).join(" · "));
+  if (sorted.length > QUIT_ROWS) rows.push(`and ${sorted.length - QUIT_ROWS} more`);
   const title = busy.length === 1 && busy[0].state === "waiting"
     ? `${busy[0].name} is waiting for you.`
     : busy.length === 1 ? "1 agent is still running." : `${busy.length} agents are still running.`;
@@ -375,38 +381,48 @@ export function quitQuestions(unsavedFile: string | null, busy: Running[], stops
 // ------------------------------------------------------- closing them all
 
 /** A pane on the deck when Close all is pressed. */
-export interface PaneNow extends TerminalNow {
+export interface PaneNow {
   id: string;
   kind: Pane["kind"];
+  title: string;
+  workspace: string;
+  /** A terminal whose program is running. */
+  running: boolean;
+  /** Its machine is connected, so ending its program works. */
+  reachable: boolean;
 }
 
 /**
  * What Close all does. `now` closes at once: threads, previews, and terminals
  * whose program has ended or never started. `ask` is every other terminal,
  * however quiet: Deck can't tell a shell at its prompt from a dev server or an
- * editor with unsaved work. Closing one by its own × is a choice about that
- * one, and a sweep of the deck isn't. They stay open unless `question` is
- * confirmed.
+ * editor with unsaved work. They stay open unless `question` is confirmed. It
+ * names them all, without a state that could change while it is open. `stay`
+ * is every running terminal whose program can't be ended from here.
  */
-export function closeAllPlan(panes: PaneNow[]): { now: string[]; ask: string[]; question: Ask | null } {
-  const now: string[] = [], ask: string[] = [], busy: Running[] = [];
-  for (const pane of panes) {
-    if (pane.kind !== "terminal" || pane.exited) { now.push(pane.id); continue; }
-    ask.push(pane.id);
-    const state = pane.status === "needs_input" ? "waiting" : pane.status === "working" ? "working" : "idle";
-    busy.push({ name: pane.title, thread: "", workspace: pane.workspace, state });
-  }
-  if (busy.length === 0) return { now, ask, question: null };
-  const one = busy.length === 1;
+export function closeAllPlan(panes: PaneNow[]): { now: string[]; ask: string[]; stay: string[]; question: Ask | null } {
+  const running = panes.filter((p) => p.kind === "terminal" && p.running);
+  const now = panes.filter((p) => !running.includes(p)).map((p) => p.id);
+  const stay = running.filter((p) => !p.reachable).map((p) => p.id);
+  const asked = running.filter((p) => p.reachable);
+  const one = asked.length === 1;
   return {
     now,
-    ask,
-    question: {
-      title: one ? `${busy[0].name} is still running.` : `${busy.length} terminals are still running.`,
+    ask: asked.map((p) => p.id),
+    stay,
+    question: asked.length === 0 ? null : {
+      title: one ? `${asked[0].title} is still running.` : `${asked.length} terminals are still running.`,
       body: one ? "Closing it ends it and anything it's running." : "Closing them ends them and anything they're running.",
-      rows: runningRows(busy),
+      rows: asked.map((p) => [p.title, p.workspace].filter(Boolean).join(" · ")),
       action: "End and close",
       cancel: "Keep open",
     },
   };
+}
+
+/** Said when Close all leaves terminals of a disconnected machine open. */
+export function stayedOpen(count: number): string {
+  return count === 1
+    ? "1 terminal stayed open because its machine isn't connected."
+    : `${count} terminals stayed open because their machines aren't connected.`;
 }

@@ -124,7 +124,7 @@ import { SIDEBAR_DEFAULT, loadWidths, saveWidths, type Sidebar, type SidebarWidt
 import { threadPaneStatus, workingFor } from "./composerStatus";
 import { approvalSnapshot, dueEscalations, escalationKey, openCards, subscribeApprovals } from "./approvals";
 import { AutoResetNotices } from "./AutoResetNotices";
-import { UNDO_MS, closeAllPlan, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stillRunning, assistantsRunning } from "./closing";
+import { UNDO_MS, closeAllPlan, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stayedOpen, stillRunning, assistantsRunning, unreachableCloseQuestion } from "./closing";
 import { remoteProfileEdit, remoteSessionEdit } from "./sessionSync";
 import { activeAfter, addFolders, listedPanes, openThreadIds, removeWorkspacePanes, reopenThreads, shownWorkspaces } from "./workspaces";
 import { RightPanel } from "./RightPanel";
@@ -1675,6 +1675,9 @@ export function App() {
     takeOff(id);
   };
 
+  /** A terminal whose program is running on a machine that isn't connected: nothing can end it from here. */
+  const cantEnd = (pane: Pane) => pane.kind === "terminal" && isRunning(runs[pane.id]) && !reachable(hostOfPane(pane).hostId);
+
   /** × on a pane head. It never deletes: a thread is closed and stays in the rail. */
   const closePane = (id: string) => {
     if (viewPanes.find((pane) => pane.id === id && (pane as Pane & { assistantTaskId?: string }).assistantTaskId)) {
@@ -1692,7 +1695,8 @@ export function App() {
       return;
     }
     const status = statusOf(pane);
-    if (closeNeedsConfirm(pane.kind, status)) setQuestion({ ...closeQuestion(pane.title, status), onConfirm: () => endPane(id) });
+    if (cantEnd(pane)) setQuestion({ ...unreachableCloseQuestion(pane.title), onConfirm: () => endPane(id) });
+    else if (closeNeedsConfirm(pane.kind, status)) setQuestion({ ...closeQuestion(pane.title, status), onConfirm: () => endPane(id) });
     else endPane(id);
   };
 
@@ -1702,25 +1706,32 @@ export function App() {
    * is running are kept until one question about all of them is answered.
    */
   const closeAllPanes = () => {
-    if (question) return;
+    // A dialog can leave this button in reach of the keyboard. Its question comes first.
+    if ([...document.querySelectorAll<HTMLElement>('[aria-modal="true"]')].some((el) => el.getClientRects().length > 0)) return;
     const plan = closeAllPlan(visiblePanes.map((pane) => ({
       id: pane.id, kind: pane.kind, title: pane.title,
       workspace: workspaces.find((w) => w.id === pane.workspaceId)?.name ?? "",
-      agent: Boolean(pane.agent), exited: !isRunning(runs[pane.id]), status: statusOf(pane),
+      running: isRunning(runs[pane.id]), reachable: !cantEnd(pane),
     })));
     for (const id of plan.now) {
       if (visiblePanes.find((pane) => pane.id === id)?.kind === "chat") closePane(id);
       else endPane(id);
     }
-    const asked = plan.ask.map((id) => ({ id, generation: runs[id]?.generation }));
+    if (plan.stay.length) toast(stayedOpen(plan.stay.length));
+    const asked = plan.ask.map((id) => ({ id, run: runs[id] }));
     if (plan.question) setQuestion({ ...plan.question, onConfirm: () => endAsked.current(asked) });
   };
-  /** Ends what the question was about, as the deck is when it is answered: a terminal popped out or started again since stays. */
-  const endAsked = useRef<(asked: { id: string; generation: number | undefined }[]) => void>(() => {});
+  /**
+   * Ends what the question was about, as the deck is when it is answered. A terminal
+   * popped out since stays, and so does one started again: every start is a new run
+   * object, while its number begins again when the pane is mounted again.
+   */
+  const endAsked = useRef<(asked: { id: string; run: TerminalRun }[]) => void>(() => {});
   endAsked.current = (asked) => {
-    for (const { id, generation } of asked) {
-      if (visiblePanes.some((pane) => pane.id === id) && runs[id]?.generation === generation) endPane(id);
-    }
+    const same = visiblePanes.filter((pane) => asked.some(({ id, run }) => id === pane.id && (runs[id] === run || !isRunning(runs[id]))));
+    const stay = same.filter(cantEnd);
+    for (const pane of same) if (!stay.includes(pane)) endPane(pane.id);
+    if (stay.length) toast(stayedOpen(stay.length));
   };
 
   /** Highlighted text waiting for a sub-thread's message box. It is only put there, never sent. */
@@ -2676,8 +2687,8 @@ export function App() {
   // A restored chat its machine no longer lists (deleted, or moved by the phone) is dropped, not shown empty.
   useEffect(() => { if (openChat && restoredChat(chats.catalog, openChat) === "drop") setOpenChat(null); }, [openChat, chats.catalog]);
   const chatShown = !!openChat && mainView.kind === "workspace" && !creatingAssistant;
-  /** The panes themselves are on screen, with no chat, assistant, new-pane picker, settings or full side panel in their place. */
-  const deckShown = mainView.kind === "workspace" && !creatingAssistant && !chatShown && !picking && !settingsOpen && !sidePanelFull;
+  /** The panes themselves are on screen, with no chat, assistant, new-pane picker, settings or side panel over them. */
+  const deckShown = mainView.kind === "workspace" && !creatingAssistant && !chatShown && !picking && !settingsOpen && !(detailsOpen && (panel.full || overlayDetails));
   const openChatRow = openChat ? findRoom(chats.catalog, openChat.hostId, openChat.room) : null;
   // Unsent text per chat (machine + room), kept here so switching chats doesn't drop it.
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
