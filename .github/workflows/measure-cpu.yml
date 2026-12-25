@@ -1,0 +1,38 @@
+# Scratch branch only. Never merged.
+name: measure-numbers
+on:
+  push:
+    branches: ['measure/numbers']
+permissions:
+  contents: read
+jobs:
+  numbers:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: node -e "import('electron').then((m) => console.log(m.default))"
+      - run: git checkout cecb0f3 -- src
+      - run: node scripts/measure-busy-chats.mjs
+        timeout-minutes: 3
+      - run: git checkout ${{ github.sha }} -- src
+      - run: node scripts/measure-busy-chats.mjs
+        timeout-minutes: 3
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: node scripts/partition-app-tests.mjs run --bucket linux-unit --concurrency 4
