@@ -65,14 +65,6 @@
   letter-spacing: 0.01em;
 }
 
-.rs-state { font-weight: 400; color: var(--muted); }
-
-.rs-dot { font-size: 9px; line-height: 1; }
-.rs-dot.running { color: #22c55e; }
-.rs-dot.paused { color: var(--muted); }
-.rs-dot.needs { color: #b58015; }
-.rs-dot.done { color: var(--mint); }
-
 .rs-close {
   flex: none;
   width: 44px;

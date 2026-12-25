@@ -30,10 +30,7 @@ test('formatInterval writes a cadence in the shortest human unit',()=>{
 test('an empty checklist is never shown as a made-up ratio',()=>{
  const v=runnerView(base,30000);
  assert.equal(v.hasChecklist,false);
- assert.equal(v.activityLine,'Run checkout-api tests');
  assert.deepEqual(runnerStatus(base),{text:'Working',tone:'active'});
- assert.equal(runnerView({...base,checkpoint:{done:'',next:'',blocker:null,criteria:[]}},30000).activityLine,'Working');
- assert.equal(runnerView({...base,checkpoint:null},30000).activityLine,'Working');
 });
 
 test('real criteria drive the count and the quiet pill',()=>{
@@ -45,15 +42,13 @@ test('real criteria drive the count and the quiet pill',()=>{
  assert.deepEqual(runnerStatus({...base,checkpoint:{...base.checkpoint,criteria}}),{text:'1/3',tone:'active'});
 });
 
-test('runs that are over leave the header and say what happened',()=>{
+test('runs that are over leave the header',()=>{
  const done=runnerView({...base,phase:'completed'},30000);
  assert.equal(done.isTerminal,true);
  assert.equal(runnerStatus({...base,phase:'completed'}),null);
- assert.equal(done.activityLine,'Goal completed');
  const ended=runnerView({...base,phase:'ended'},30000);
  assert.equal(ended.isTerminal,true);
  assert.equal(runnerStatus({...base,phase:'ended'}),null);
- assert.equal(ended.activityLine,'Ended');
 });
 
 test('a soft check-in or stuck pause is resumable and needs you; a limit without limitKind is hard',()=>{
@@ -62,35 +57,24 @@ test('a soft check-in or stuck pause is resumable and needs you; a limit without
  assert.equal(checkIn.hardLimit,false);
  assert.equal(checkIn.canResume,true);
  assert.equal(checkIn.needsYou,true);
- assert.equal(checkIn.activityLine,'Check-in');
  const unknownLimit=runnerView({...base,phase:'paused',reason:'limit'},30000);
  assert.equal(unknownLimit.isCheckIn,false);
  assert.equal(unknownLimit.hardLimit,true);
  assert.equal(unknownLimit.canResume,false);
  assert.equal(unknownLimit.needsYou,true);
- assert.equal(unknownLimit.activityLine,'Limit reached');
  const cost=runnerView({...base,phase:'paused',reason:'limit',limitKind:'cost'},30000);
  assert.equal(cost.hardLimit,true);
  assert.equal(cost.canResume,false);
- assert.equal(cost.activityLine,'Cost cap reached');
  const calls=runnerView({...base,phase:'paused',reason:'limit',limitKind:'invocations'},30000);
  assert.equal(calls.hardLimit,true);
  assert.equal(calls.canResume,false);
- assert.equal(calls.activityLine,'Call cap reached');
  assert.equal(runnerView({...base,phase:'paused',reason:'stuck'},30000).isCheckIn,true);
  assert.equal(runnerView({...base,phase:'paused',reason:'human'},30000).isCheckIn,false);
- assert.equal(runnerView({...base,phase:'paused',reason:'human'},30000).activityLine,'Paused');
 });
 
 test('every reason a run stops for by itself needs you, in the header and in the lists',()=>{
  for(const reason of ['approval','question','blocked','stuck','provider_error','provider_usage','configuration','storage'])assert.equal(runnerView({...base,phase:'paused',reason},30000).needsYou,true,reason);
  for(const reason of ['human','none'])assert.equal(runnerView({...base,phase:'paused',reason},30000).needsYou,false,reason);
-});
-
-test('loops carry a schedule label and say what they wait for between runs',()=>{
- const loop=runnerView({...base,kind:'loop',objective:undefined,prompt:'Check CI',phase:'scheduled',intervalSeconds:600,nextRunAt:90000},30000);
- assert.equal(loop.scheduleLabel,'Every 10m');
- assert.equal(loop.activityLine,'Waiting for the next run');
 });
 
 test('an uncapped loop never invents a run denominator',()=>{
@@ -99,13 +83,6 @@ test('an uncapped loop never invents a run denominator',()=>{
  const loop=runnerView({...base,kind:'loop',objective:undefined,prompt:'Check CI',phase:'scheduled',intervalSeconds:600},30000);
  assert.equal(loop.metric,'2 runs');
  assert.equal(runnerView({...base,kind:'loop',objective:undefined,prompt:'x',phase:'scheduled',intervalSeconds:600,usage:{turns:1,invocations:1},limits:{maxTurns:5}},30000).metric,'1/5 runs');
-});
-
-test('elapsed wording grows with the run and stays readable',()=>{
- assert.equal(runnerView(base,30000).elapsedLabel,'30s');
- assert.equal(runnerView(base,160000).elapsedLabel,'2m 40s');
- assert.equal(runnerView(base,3700000).elapsedLabel,'1h 01m');
- assert.equal(runnerView(base,500).elapsedLabel,'');
 });
 
 test('the transcript line holds no controls',()=>{
