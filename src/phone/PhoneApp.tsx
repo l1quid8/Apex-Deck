@@ -213,9 +213,11 @@ import { createFolderUnsupported } from "../typedPath";
 import { addFolders } from "../workspaces";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
-  SectionGrid, SectionThread, More, Plug, Plus, Settings, X,
+  SectionGrid, SectionThread, More, Plug, Plus, Settings, X, Lightning, AskAccess, EditAccess, FullAccess,
 } from "./icons";
 import { PhoneResets } from "./PhoneResets";
+import { AgentMenuUsage } from "./AgentMenuUsage";
+import { compactAgentSpeed, toggleAgentSpeed } from "./agentMenu";
 import { AutoResetNotices } from "../AutoResetNotices";
 import { resolveMessage, type MergedHit, type MessageTarget } from "../globalSearch";
 import { PhoneMore } from "./PhoneMore";
@@ -5150,9 +5152,10 @@ export function PhoneApp() {
           const turn = room.working[who.id];
           const asking = room.approvals.some((card) => card.id === who.id);
           const next = answerers?.paneId === room.id && answerers.ids.includes(who.id);
+          const compactAgent = Capacitor.getPlatform() === "ios";
           const sharing = provider ? room.configs.filter((other) => planProvider(other) === provider && planModel(other) === planModel(config)).length : 0;
           return (
-            <BotSheet key={`${room.id}:${who.id}`} pull={botPanel.pull} who={who} config={config} reported={reported} apiModels={apiModels}
+            <BotSheet key={`${room.id}:${who.id}`} compact={compactAgent} pull={botPanel.pull} who={who} config={config} reported={reported} apiModels={apiModels}
               status={asking ? "Waiting for you" : turn ? `${room.plan ? "Planning" : "Working"} · ${elapsed(Math.max(0, Date.now() - turn.startedAt))}` : next ? "Answers your next message" : "Ready"}
               statusWarn={asking} working={Boolean(turn)} asking={asking}
               meters={botMeters(provider, room.fill[who.id], planOf(room.plans, provider, planModel(config)), new Date(), gatewayPlan(config) ? null : account?.balance ?? null)}
@@ -5163,7 +5166,7 @@ export function PhoneApp() {
                 const resetBackend = phoneHost(openLink.id)?.backend;
                 const spend = resetBackend?.roomPlanReset;
                 if (!provider || !credits || !resetBackend || !spend || gatewayPlan(config)) return null;
-                return <PhoneResets credits={credits} windows={planOf(room.plans, provider, planModel(config)) ?? []} provider={toolName(provider)} tool={provider} backend={resetBackend} offline={openLink.status !== "online" ? downLine(openLink) : ""} use={(credit, account) => {
+                return <PhoneResets compact={compactAgent} credits={credits} windows={planOf(room.plans, provider, planModel(config)) ?? []} provider={toolName(provider)} tool={provider} backend={resetBackend} offline={openLink.status !== "online" ? downLine(openLink) : ""} use={(credit, account) => {
                   const which = `${openLink.id}:${provider}:${account ?? ""}:${credit?.id ?? ""}`;
                   const key = resetKeys.current.get(which) ?? crypto.randomUUID();
                   resetKeys.current.set(which, key);
@@ -5624,7 +5627,7 @@ function BackButton({ label, onClick, className }: { label: string; onClick(): v
   return <button type="button" className={`ph-back${className ? ` ${className}` : ""}`} aria-label={`Back to ${label}`} onClick={onClick}><ChevronLeft size={26} />{label}</button>;
 }
 
-function Sheet({ title, tag, onClose, children, variant, pull }: { title: string; tag?: ReactNode; onClose(): void; children: ReactNode; variant?: "location" | "app-permissions"; pull?: BotPull }) {
+function Sheet({ title, tag, onClose, children, variant, pull, header }: { title: string; tag?: ReactNode; onClose(): void; children: ReactNode; variant?: "location" | "app-permissions" | "agent-compact"; pull?: BotPull; header?: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const backdrop = useRef<HTMLDivElement>(null);
   const anchor = pull?.anchor;
@@ -5677,7 +5680,7 @@ function Sheet({ title, tag, onClose, children, variant, pull }: { title: string
         role={preview ? undefined : "dialog"} aria-modal={preview ? undefined : true} aria-label={title} tabIndex={preview ? undefined : -1} ref={ref} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
         {!anchor && <div className="ph-handle" />}
         <div className={`ph-sheet-title${variant ? ` ph-sheet-title-${variant}` : ""}`}>
-          <h3>{title}{tag}</h3>
+          {header ?? <h3>{title}{tag}</h3>}
           <button type="button" className="ph-icon" aria-label="Close" onClick={onClose}><X size={20} /></button>
         </div>
         <div key={anchor ? title : undefined} className={`ph-sheet-body${variant ? ` ph-sheet-body-${variant}` : ""}`}>{children}</div>
@@ -5690,6 +5693,8 @@ function Sheet({ title, tag, onClose, children, variant, pull }: { title: string
 function BotSheet(props: {
   who: Person; config: ParticipantConfig; reported: ModelChoice[];
   pull?: BotPull;
+  /** Native iOS quick menu; the Android and web sheets keep their existing layout. */
+  compact?: boolean;
   /** What an API bot's provider lists; empty for other bots, or until the machine answers. */
   apiModels: ApiModel[];
   status: string; statusWarn: boolean; working: boolean; asking: boolean;
@@ -5830,6 +5835,77 @@ function BotSheet(props: {
         <p className="ph-sheet-text ph-quiet">{!tool ? `The models ${lister} offers this account.` : props.reported.length ? `The models ${lister} offers this account, then other known ones.` : `The models Deck knows for ${lister}.`}</p>
       </Sheet>
     );
+  }
+
+  if (props.compact) {
+    const fastAvailable = editable && compactAgentSpeed(props.config, model);
+    const showReasoning = editable && levels.length > 0;
+    const showAccess = editable && !!props.accessEditable;
+    const showSettings = showReasoning || fastAvailable || showAccess;
+    const options = accessOptions(tool);
+    const accessIcon = { read: Eye, ask: AskAccess, edits: EditAccess, full: FullAccess };
+    const bolt = fastAvailable && <button type="button" className="ph-agent-bolt" aria-label={speed === "fast" ? "Fast mode on; turn off" : speed === "" ? "Fast mode follows provider setting; turn on" : "Fast mode off; turn on"} aria-pressed={speed === "fast"} title={`${speed === "" ? "Following provider setting. " : ""}${speedHint(tool ?? undefined)}`} onClick={() => {
+      const next = toggleAgentSpeed(speed);
+      setSpeed(next);
+      void apply({ speed: next });
+    }}><Lightning size={20} /></button>;
+    const compactHeader = <div className="ph-agent-menu-head">
+      <Avatar seed={props.who.look.seed} color={props.who.look.color} size="lg" working={props.working && !props.asking} />
+      <span className="ph-agent-menu-name">
+        <strong>{name}</strong>
+        {editable && choices
+          ? <button type="button" className="ph-agent-model" aria-label={`Model: ${modelName(model)}`} disabled={Boolean(props.offline)} onClick={() => setView("models")}><span>{modelName(model)}</span><ChevronDown size={14} /></button>
+          : <small>{editable ? modelName(model) : settingsLine(props.config, props.reported, props.apiModels)}</small>}
+        <small className={props.statusWarn ? "ph-amber" : undefined}>{props.status}</small>
+      </span>
+    </div>;
+    return <Sheet title="In this thread" variant="agent-compact" header={compactHeader} pull={props.pull} onClose={props.onClose}>
+      <AgentMenuUsage name={name} meters={props.meters} resets={props.resets} shared={props.shared} tokens={props.tokens} />
+      {editable && !choices && <form className="ph-srow ph-model-typed" onSubmit={(event) => {
+        event.preventDefault();
+        if (!props.offline && typed.trim() && typed.trim() !== model) { setModel(typed.trim()); void apply({ model: typed.trim() }); }
+      }}>
+        <label className="ph-grow"><strong>Model</strong><input disabled={Boolean(props.offline)} value={typed} onChange={(event) => setTyped(event.target.value)} placeholder="Model name" autoCapitalize="off" autoCorrect="off" spellCheck={false} /></label>
+        <button type="submit" disabled={Boolean(props.offline) || !typed.trim() || typed.trim() === model}>Save</button>
+      </form>}
+      {showSettings && <fieldset className="ph-turn ph-agent-settings" disabled={Boolean(props.offline)} aria-busy={result.saving}>
+        {(showReasoning || fastAvailable) && <div className="ph-agent-effort">
+          {showReasoning ? <ReasoningSlider key={JSON.stringify([model, levels])} compact efforts={levels} value={levels.includes(effort) ? effort : ""}
+            defaultLabel={props.apiModels.find(m => m.id === model)?.default_effort ?? undefined} accessory={bolt}
+            onCommit={(value) => { setEffort(value); if (value !== (levels.includes(effort) ? effort : "")) void apply({ effort: value }); }} />
+            : <div className="ph-agent-fast-only"><span>Fast mode</span>{bolt}</div>}
+          {fastAvailable && speed !== "" && <button type="button" className="ph-agent-speed-default" onClick={() => { setSpeed(""); void apply({ speed: "" }); }}>Use default speed</button>}
+        </div>}
+        {showAccess && <div className="ph-agent-access">
+          <span className="ph-agent-setting-label">Access</span>
+          <div className="ph-agent-access-options" role="radiogroup" aria-label="Access">
+            {options.map(option => {
+              const Icon = accessIcon[option.value];
+              return <button key={option.value} type="button" role="radio" aria-label={option.text} aria-checked={access === option.value} title={option.title} onClick={() => pickAccess(option.value)}>
+                <Icon size={20} />
+                <span className="ph-agent-access-value">{option.value === "read" ? "Read" : option.text}</span>
+              </button>;
+            })}
+          </div>
+          <small className="ph-agent-access-description">{options.find(option => option.value === access)?.title}</small>
+        </div>}
+      </fieldset>}
+      {accessWaits && <p className="ph-sheet-text ph-quiet ph-access-wait" role="status">Applies after this reply. {name} finishes it with its current Access.</p>}
+      {note && <p className="ph-sheet-text ph-quiet">{note}</p>}
+      {editable && <p className={`ph-agent-save-note${result.error ? " ph-red" : props.offline ? " ph-amber" : ""}`} role={result.error ? "alert" : "status"}>
+        {props.offline ? `${props.offline}. Settings can change once it's back.`
+          : result.error ? `Couldn't save: ${result.error}`
+          : result.saving ? "Saving…"
+          : result.saved ? props.working ? `Saved. ${name} finishes this reply first, then uses it.` : "Saved for the next reply."
+          : "Changes save for this thread only."}
+        {fastAvailable && <span className={speed === "fast" ? "ph-agent-fast-cost" : undefined}> Fast may cost more or use more of your plan.</span>}
+      </p>}
+      {props.extra}
+      <div className="ph-agent-menu-actions">
+        <button type="button" onClick={props.onMention}>Mention {name}</button>
+        {props.working && !props.offline && <button type="button" onClick={props.onStop}>Stop {name}</button>}
+      </div>
+    </Sheet>;
   }
 
   return (
