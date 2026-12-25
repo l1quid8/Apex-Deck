@@ -6978,9 +6978,10 @@ impl Host {
             }
             handle.context.clone()
         };
-        let (outcome, plan) =
-            apex_adapters::use_plan_reset(tool, credit.as_deref(), key.as_deref(), &context)
+        let (outcome, plan, whose) =
+            apex_adapters::use_plan_reset(tool, credit.as_deref(), key.as_deref(), None, &context)
                 .await?;
+        self.note_reset_by_hand(tool, whose.as_deref(), credit.as_deref(), outcome.into());
         if let Some(plan) = plan {
             // The plan is the account's, so every open chat shows the change.
             let open: Vec<String> = self.rooms.lock().unwrap().keys().cloned().collect();

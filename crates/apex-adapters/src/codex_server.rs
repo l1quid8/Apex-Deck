@@ -1435,8 +1435,8 @@ impl ResetOutcome {
 /// read where the plan stands. `key` names this one attempt, so asking
 /// again with it can't use a second credit. `child` is started as for
 /// `AppServer`.
-pub(crate) async fn consume_reset(child: OwnedChild, credit: Option<&str>, key: &str) -> Result<(ResetOutcome, Option<PlanUsage>), String> {
-    let mut session = AppServer::start(child).await?;
+pub(crate) async fn consume_reset(child: OwnedChild, credit: Option<&str>, key: &str) -> Result<(ResetOutcome, Option<PlanUsage>), crate::ResetFailure> {
+    let mut session = AppServer::start(child).await.map_err(crate::ResetFailure::unspent)?;
     let outcome = session.ask(&reset_credit_consume(1, credit, key), 1, SETUP_TIMEOUT).await.and_then(|result| {
         let outcome = result["outcome"].as_str().unwrap_or_default();
         ResetOutcome::from_wire(outcome).ok_or_else(|| format!("the app server answered with an unknown outcome {outcome:?}"))
