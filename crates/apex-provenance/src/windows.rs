@@ -1089,6 +1089,22 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore]
+    fn bench_digest() {
+        let path = std::env::temp_dir().join("apex-bench-digest");
+        std::fs::write(&path, vec![7u8; 80_000_000]).unwrap();
+        let sha256 = digest_file(&File::open(&path).unwrap()).unwrap();
+        let mut cache = SignatureCache::default();
+        for n in 0..4 {
+            let t = Instant::now();
+            assert_eq!(digest_file(&File::open(&path).unwrap()).unwrap(), sha256);
+            let full = t.elapsed();
+            let t = Instant::now();
+            assert!(file_has_digest(&File::open(&path).unwrap(), &sha256, &mut cache, Instant::now()));
+            println!("BENCH windows {n}: before {full:?}, after {:?}", t.elapsed());
+        }
+    }
+    #[test]
     fn a_changed_or_swapped_file_loses_its_digest() {
         let path = std::env::temp_dir().join(format!("apex-digest-{}", std::process::id()));
         let other = path.with_extension("other");
