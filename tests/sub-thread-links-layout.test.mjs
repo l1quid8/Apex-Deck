@@ -1,0 +1,115 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import electron from 'electron';
+import { createServer } from 'vite';
+import { runElectronScenario } from './helpers/electron-test.mjs';
+
+// The real ChatPane with the real stylesheets: a parent whose reply has a sub-thread, then that sub-thread.
+// Presses go through the pane's own handlers. The phone's rows are measured with its own stylesheet.
+test('sub-thread links: ↳ under the reply, ↰ at the top, and the way back lands on the reply', { timeout: 200000 }, async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sub-thread-links-'));
+  const page = (body) => `<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="test-root"></div><script type="module">
+    import React from 'react'; import {createRoot} from 'react-dom/client'; import '/src/styles.css';
+    const root=createRoot(document.getElementById('test-root'));
+    const long='A sub-thread whose title is far too long to fit on one line of any phone or any narrow pane';
+    const said=(human,text)=>({human,text,originSeq:human?10:11,speakerLabel:human?'You':'Opussy'});
+    const seed={parentId:'p1',parentTitle:'Auth refactor',branchOriginSeq:11,createdAt:1000,prompt:said(true,'Key replay checks on seq?'),reply:said(false,('Use origin_seq. '+'It stays put on revert. ').repeat(20))};
+    ${body}
+  </script></body></html>`;
+  const pages = {
+    '/links-desktop': page(`
+      import {ChatPane} from '/src/ChatPane.tsx'; import {getBackend} from '/src/backend.ts';
+      const bot={id:'bot',display_name:'Opussy',persona:'',access:'read',effort:null,backend:{kind:'scripted',lines:['[pass]']}};
+      // The parent was cut back once, so each message's place (seq) differs from its stable one (originSeq).
+      const parent=[0,1,2,3].map(seq=>({seq,originSeq:seq+10,at:1000+seq*1000,speaker:seq%2?{kind:'bot',id:'bot'}:{kind:'human'},text:(seq%2?'Answer ':'Question ')+seq}));
+      const rooms={p1:{transcript:parent},c1:{transcript:[],subThreadSeed:seed}};
+      const backend={...await getBackend(),
+        roomCreate:async()=>{throw Error('no room is made here');},
+        roomState:async id=>({recovery_seq:1,snapshot:{participants:[bot],options:{policy:'mention',max_bot_hops:3},...rooms[id]},active:[],approvals:[]}),
+        roomClose:async()=>{},roomSteps:async()=>null,onRoomEvent:async()=>()=>{},onPtyData:async()=>()=>{},onPtyExit:async()=>()=>{}};
+      const targets=[{id:'c1',title:'Token reuse test',branchOriginSeq:11,startedAt:9000},{id:'c2',title:long,startedAt:3500},{id:'c3',title:'Older one'}];
+      window.fixture={asked:[],revealed:[],show(id,props={}){root.render(React.createElement(ChatPane,{key:id,pane:{id,workspaceId:'w1',kind:'chat',title:id},cwd:'/tmp/project',agents:[],backend,focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[],
+        subThreads:id==='p1'?targets:[],parentThread:id==='c1'?{id:'p1',title:'Auth refactor, renamed',open:true}:undefined,
+        onOpenThreadCitation:target=>window.fixture.asked.push(target),onCitationRevealed:(...args)=>window.fixture.revealed.push(args),...props}));}};
+      window.ready=true;`),
+    '/links-phone': page(`
+      import '/src/phone/phone.css'; import {ParentThreadLink,SubThreadLinks} from '/src/SubThreadLinks.tsx';
+      const h=React.createElement;
+      root.render(h('div',{className:'ph-app'},h('div',{className:'phone-frame'},h('main',{className:'ph-content ph-chat'},h('div',{className:'ph-chat-content'},
+        h(ParentThreadLink,{parent:{id:'p1',title:long,open:true},seed,onOpen(){}}),
+        h('section',{className:'ph-said'},h('div',{className:'ph-msg'},'Reply')),
+        h(SubThreadLinks,{targets:[{id:'c1',title:'Token reuse test'},{id:'c2',title:long}],onOpen(){}}))))));
+      window.ready=true;`),
+  };
+  const server = await createServer({ cacheDir: path.join(temp, 'vite-cache'), server: { port: 0 }, logLevel: 'error', plugins: [{ name: 'sub-thread-links-test', configureServer(server) {
+    for (const [url, html] of Object.entries(pages)) server.middlewares.use(url, async (_req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(await server.transformIndexHtml(url, html)); });
+  } }] });
+  await server.listen();
+  const at = `http://localhost:${server.httpServer.address().port}`;
+  const main = path.join(temp, 'main.cjs');
+  fs.writeFileSync(main, `
+    const {app,BrowserWindow}=require('electron'); const assert=require('node:assert/strict');
+    app.whenReady().then(async()=>{
+      const open=async(url,width,height)=>{
+        const win=new BrowserWindow({show:false,width,height,webPreferences:{backgroundThrottling:false}});
+        win.webContents.on('console-message',(_e,...args)=>console.log(url,...args));
+        await win.loadURL(${JSON.stringify(at)}+url); return win;
+      };
+      const run=(win,fn)=>win.webContents.executeJavaScript('('+fn.toString()+')()');
+      const wait=async(win,fn,what)=>{for(let i=0;i<800;i++){if(await run(win,fn))return;await new Promise(r=>setTimeout(r,25));}throw Error('Timed out: '+what+' '+await run(win,()=>document.body.innerText.slice(0,800)));};
+      try {
+        const deck=await open('/links-desktop',900,800);
+        await wait(deck,()=>window.ready,'desktop page');
+        await run(deck,()=>window.fixture.show('p1'));
+        await wait(deck,()=>document.querySelectorAll('.sub-link').length===3,'the parent links');
+        const parent=await run(deck,()=>({
+          inReply:[...document.querySelectorAll('.bubble.bot[data-seq="1"] .sub-link-title')].map(n=>n.textContent),
+          first:document.querySelector('.transcript-content > .sub-links .sub-link-title').textContent,
+          before:!!(document.querySelector('.transcript-content > .sub-links').compareDocumentPosition(document.querySelector('[data-seq="0"]'))&Node.DOCUMENT_POSITION_FOLLOWING),
+          afterMine:document.querySelector('.human-row[data-seq="2"] + .sub-links .sub-link-title').textContent,
+          tall:[...document.querySelectorAll('.sub-link')].map(n=>n.getBoundingClientRect().height),
+          wide:[...document.querySelectorAll('.sub-link')].every(n=>n.getBoundingClientRect().right<=document.querySelector('.transcript').getBoundingClientRect().right),
+        }));
+        assert.deepEqual(parent.inReply,['Token reuse test'],'the anchored one is inside the reply it was started from');
+        assert.equal(parent.first,'Older one'); assert.equal(parent.before,true,'one with no time sits above the conversation');
+        assert.match(parent.afterMine,/^A sub-thread whose title/,'a menu one goes where the thread was when it was started');
+        assert.ok(parent.wide&&parent.tall.every(h=>Math.abs(h-parent.tall[0])<0.5),'a long title stays on one line '+JSON.stringify(parent));
+        await run(deck,()=>document.querySelector('.bubble.bot[data-seq="1"] .sub-link').click());
+        assert.deepEqual(await run(deck,()=>window.fixture.asked),[{roomId:'c1',messageRef:null}]);
+
+        await run(deck,()=>{window.fixture.asked.length=0;window.fixture.show('c1');});
+        await wait(deck,()=>document.querySelector('.sub-links.parent .sub-link-quote'),'the sub-thread link and quote');
+        const child=await run(deck,()=>{const box=document.querySelector('.sub-links.parent');return {title:box.querySelector('.sub-link-title').textContent,top:box===box.parentElement.firstElementChild,
+          lines:[...box.querySelectorAll('.sub-link-said')].map(n=>n.getBoundingClientRect().height/parseFloat(getComputedStyle(n).lineHeight)),head:!!box.closest('.transcript')};});
+        assert.equal(child.title,'Auth refactor, renamed','the title it has now'); assert.ok(child.top&&child.head,'first in the conversation, not in the title area');
+        assert.ok(child.lines[0]<1.2&&child.lines[1]>1.5&&child.lines[1]<2.2,'at most two lines each while folded '+JSON.stringify(child));
+        await run(deck,()=>document.querySelector('.sub-link-quote').click());
+        await wait(deck,()=>{const n=document.querySelector('.sub-link-quote[aria-expanded="true"] .sub-link-said:last-child');return n&&n.getBoundingClientRect().height>3*parseFloat(getComputedStyle(n).lineHeight);},'the whole reply');
+        await run(deck,()=>document.querySelector('.sub-links.parent .sub-link').click());
+        assert.deepEqual(await run(deck,()=>window.fixture.asked),[{roomId:'p1',messageRef:'origin:11'}]);
+
+        // What App does with that: the parent opens and outlines the reply, or just opens when it was reverted away.
+        await run(deck,()=>window.fixture.show('p1',{citationReveal:{id:'r1',messageRef:'origin:11'}}));
+        await wait(deck,()=>document.querySelector('.bubble.bot[data-seq="1"].search-found'),'the outlined reply');
+        assert.deepEqual(await run(deck,()=>window.fixture.revealed),[['r1',false]]);
+        await run(deck,()=>window.fixture.show('p1',{citationReveal:{id:'r2',messageRef:'origin:99'}}));
+        await wait(deck,()=>window.fixture.revealed.length===2,'the missing reply');
+        assert.deepEqual(await run(deck,()=>window.fixture.revealed[1]),['r2',false],'no notice about a source');
+
+        const phone=await open('/links-phone',393,852);
+        await wait(phone,()=>window.ready&&document.querySelectorAll('.sub-link').length===3,'phone page');
+        const g=await run(phone,()=>({frame:document.querySelector('.ph-chat-content').getBoundingClientRect().right,
+          rows:[...document.querySelectorAll('.sub-link')].map(n=>{const b=n.getBoundingClientRect(),t=n.querySelector('.sub-link-title');return {h:b.height,r:b.right,one:t.getBoundingClientRect().height<1.6*parseFloat(getComputedStyle(t).fontSize)};})}));
+        assert.ok(g.rows.every(r=>r.h>=44&&r.h<46&&r.r<=g.frame+0.5&&r.one),'phone rows are one line, tall enough to tap and inside the screen '+JSON.stringify(g));
+        app.exit(0);
+      }catch(error){console.error(error.stack);app.exit(1);}
+    });
+  `);
+  try {
+    const result = await runElectronScenario(electron, main, temp);
+    assert.equal(result.code, 0, result.output);
+  } finally { await server.close(); fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+});

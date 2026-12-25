@@ -80,7 +80,7 @@ import { CodeReview } from "./CodeReview";
 import { getReviewAttention, reviewUnavailable } from "./reviewQueue";
 import { copyMenuItems, paneMenuItems, projectMenuItems, type CopyKind, type PaneMenuAction, type ProjectMenuAction } from "./paneMenu";
 import type { ReplyQuote } from "./reply.ts";
-import { canNavigateThreadCitation, cleanParentId, formatDeleteFamilyTitle, ONE_LEVEL_MAX, readSubThreadFolds, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadKey, subThreadTargets, type SubThreadRequest, writeSubThreadFolds, type ParsedThreadCitationLink, type SubThreadDeletePreview } from "./subThreads.ts";
+import { canNavigateThreadCitation, cleanParentId, formatDeleteFamilyTitle, ONE_LEVEL_MAX, parentThread, readSubThreadFolds, SUB_THREADS_ANCHOR_CAPABILITY, SUB_THREADS_CAPABILITY, subThreadKey, subThreadTargets, type SubThreadRequest, type SubThreadRow, writeSubThreadFolds, type ParsedThreadCitationLink, type SubThreadDeletePreview } from "./subThreads.ts";
 import { ProjectSidebar } from "./Sidebar";
 import { scheduledLoops } from "./scheduledSidebar.ts";
 import { runnerPanelMeta } from "./runner/desktopHost.ts";
@@ -1773,18 +1773,18 @@ export function App() {
     }
   };
 
-  /** The sub-threads of a deck thread: what its machine lists, overlaid with what's saved here. */
-  const subThreadsOf = (parent: Pane) => {
-    const { hostId } = hostOfPane(parent);
-    const rows = new Map<string, { id: string; hostId: string; title: string; parentId?: string; archived?: boolean; trashedAt?: number | null; activeAt?: number; updatedAt?: number }>(
+  /** The sub-threads of a deck thread, and its parent: what its machine lists, overlaid with what's saved here. */
+  const threadRows = (hostId: string): SubThreadRow[] => {
+    const rows = new Map<string, SubThreadRow>(
       (chats.catalog.hosts[hostId]?.rooms ?? []).map((row) => [row.id, row]),
     );
     for (const pane of viewPanes) {
       if (pane.kind !== "chat" || (pane as Pane & { assistantTaskId?: string }).assistantTaskId || hostOfPane(pane).hostId !== hostId) continue;
       const row = rows.get(pane.id);
-      rows.set(pane.id, { ...row, id: pane.id, hostId, title: pane.title, parentId: pane.parentId ?? row?.parentId, archived: pane.archived, activeAt: pane.activeAt ?? row?.updatedAt });
+      // One made a moment ago isn't in its machine's list yet, so it is placed by when it was made here.
+      rows.set(pane.id, { ...row, id: pane.id, hostId, title: pane.title, parentId: pane.parentId ?? row?.parentId, archived: pane.archived, activeAt: pane.activeAt ?? row?.updatedAt, subThreadStartedAt: row ? row.subThreadStartedAt : pane.activeAt });
     }
-    return subThreadTargets([...rows.values()].filter((row) => !deleting.has(row.id)), hostId, parent.id);
+    return [...rows.values()].filter((row) => !deleting.has(row.id));
   };
 
   /** Delete a thread once the undo time runs out. Quitting before then keeps it. */
@@ -2289,11 +2289,14 @@ export function App() {
   const subThreadPaneProps = (pane: Pane, route: Backend) => {
     const { hostId } = hostOfPane(pane);
     const offered = !(pane as Pane & { assistantTaskId?: string }).assistantTaskId && !offlineHost(hostId) && route.supports?.(SUB_THREADS_CAPABILITY) === true;
+    // The links stay while the machine is away: its threads are still listed here.
+    const rows = (pane as Pane & { assistantTaskId?: string }).assistantTaskId ? [] : threadRows(hostId);
     return {
       onSubThread: offered ? (request: SubThreadRequest) => createSubThread(pane, request) : undefined,
       subThreadAnchors: route.supports?.(SUB_THREADS_ANCHOR_CAPABILITY) === true,
       subThreadBlocked: cleanParentId(pane.id, pane.parentId) ? ONE_LEVEL_MAX : undefined,
-      subThreads: offered ? subThreadsOf(pane) : undefined,
+      subThreads: subThreadTargets(rows, hostId, pane.id),
+      parentThread: parentThread(rows, hostId, pane.id, pane.parentId),
       incomingQuotes: waitingQuotes[subThreadKey(hostId, pane.id)]?.[0],
       onIncomingQuotesTaken,
     };
@@ -3217,6 +3220,10 @@ export function App() {
     }
     if (row?.trashedAt) {
       toast("Source unavailable.");
+      return;
+    }
+    if (pane && poppedIds.has(pane.id)) {
+      toast("Close that thread's external window first.");
       return;
     }
     // Expand parent fold if navigating to a hidden sub-thread.

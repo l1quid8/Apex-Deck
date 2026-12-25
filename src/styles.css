@@ -4454,6 +4454,26 @@ button.mod-status:hover { color: var(--text); }
 .fork-line::before, .fork-line::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .fork-line > svg { flex: none; }
 .fork-line > span { max-width: 72%; text-align: center; line-height: 1.45; }
+/* The links between a sub-thread and its parent: quiet rows inside the conversation (SubThreadLinks.tsx).
+   A reply holds its own, right under its text; after your message they line up with the replies. */
+.sub-links { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: 85%; white-space: normal; }
+.bubble > .sub-links { max-width: 100%; margin-top: 8px; }
+.message-row + .sub-links { margin: -10px 0 0 48px; }
+.sub-link { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; min-width: 0; margin-left: -8px; padding: 4px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 12.5px; line-height: 1.4; text-align: left; }
+.sub-link > svg { flex: none; opacity: .8; }
+.sub-link-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sub-link-quote { display: flex; flex-direction: column; gap: 4px; max-width: 100%; margin: 4px 0 0 5px; padding: 2px 0 2px 12px; border: 0; border-left: 2px solid var(--line); border-radius: 0; background: transparent; color: var(--muted); font-size: 12.5px; line-height: 1.5; text-align: left; }
+.sub-link-said { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.sub-link-said > strong { margin-right: 6px; font-weight: 600; }
+.sub-link-quote[aria-expanded="true"] .sub-link-said { display: block; white-space: pre-wrap; }
+@media (hover: hover) {
+  .sub-link:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
+  .sub-link-quote:hover:not(:disabled) { background: transparent; color: var(--text); }
+}
+@media (hover: none) {
+  .sub-link:active:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, transparent); }
+  :is(.sub-link, .sub-link-quote):hover:not(:disabled):not(:active) { background: transparent; }
+}
 .move-ask { margin: 0 0 8px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); font-size: 12.5px; }
 .move-ask p { margin: 0 0 8px; line-height: 1.45; }
 .move-ask div { display: flex; gap: 6px; flex-wrap: wrap; }
